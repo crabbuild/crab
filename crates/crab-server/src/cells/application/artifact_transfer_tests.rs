@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    cells::{action_artifacts::Delete, actions::Key},
+    cells::{
+        action_output::{Delete, Target},
+        actions::Key,
+    },
     tests::{auth_state::DelayedAuth, http::Harness},
 };
 use std::sync::Arc;
@@ -118,7 +121,7 @@ async fn artifact_storage_is_immutable_scoped_verified_and_collected_by_exact_ke
         let (done, ack) = tokio::sync::oneshot::channel();
         let result = Delete {
             key,
-            id: upload.id,
+            target: Target::Artifact(upload.id),
             epoch,
             done,
         }
@@ -138,83 +141,4 @@ async fn artifact_storage_is_immutable_scoped_verified_and_collected_by_exact_ke
     assert_eq!(deletes.lists, 0);
     assert!(upload.read(&repo, key).await.is_err());
     h.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn artifact_alarm_retries_the_same_key_and_preserves_log_expiry() {
-    use crate::cells::{application, runtime};
-    use cellar::sdk::{Cell, HandlerFuture, Invocation, Output, Registry, ShutdownMode};
-
-    // Run against real Cellar storage, advancing only the transaction clock.
-    // Roll back the fixture before forwarding the original initialization.
-    struct Probe(Arc<dyn Cell>);
-    impl Cell for Probe {
-        fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
-            Box::pin(async move {
-                let storage = context.storage()?;
-                storage.transaction_sync(|s| {
-                    let now = unix_now_ms()?;
-                    let ctx = Transaction::alarm(s, now);
-                    let pending = Artifact::new(0, 1, "partial".into(), 1, b"x")?;
-                    assert!(pending.reserve(&ctx).is_err());
-                    ctx.put_document("actions/v1/permits", &[0])?;
-                    pending.reserve(&ctx)?;
-                    let replay = Artifact::new(0, 1, "partial".into(), 1, b"x")?;
-                    assert_eq!(replay.reserve(&ctx)?, pending);
-                    let saved = Artifact::new(0, 2, "saved".into(), 1, b"y")?;
-                    saved.reserve(&ctx)?;
-                    ctx.put_document("actions/v1/permits", &[0usize; 0])?;
-                    assert!(saved.seal(&ctx).is_err());
-                    ctx.put_document("actions/v1/permits", &[0])?;
-                    saved.seal(&ctx)?;
-                    assert_eq!(action_artifacts::visible(&ctx)?.len(), 1);
-                    let log_expiry = Some(now + 120_000);
-                    for time in [now, now + 60_000] {
-                        let tick = Transaction::alarm(s, time);
-                        assert_eq!(
-                            action_artifacts::schedule(&tick, log_expiry)?,
-                            Some(pending.id)
-                        );
-                        assert_eq!(s.get_alarm()?, Some(time + 60_000));
-                    }
-                    action_artifacts::collected(&ctx, pending.id)?;
-                    assert_eq!(action_artifacts::schedule(&ctx, log_expiry)?, None);
-                    assert_eq!(s.get_alarm()?, log_expiry);
-                    assert_eq!(action_artifacts::schedule(&ctx, None)?, None);
-                    assert_eq!(s.get_alarm()?, Some(saved.expires_ms));
-                    let expired = Transaction::alarm(s, saved.expires_ms);
-                    assert!(action_artifacts::visible(&expired)?.is_empty());
-                    assert_eq!(action_artifacts::schedule(&expired, None)?, Some(saved.id));
-                    action_artifacts::collected(&expired, saved.id)?;
-                    assert_eq!(action_artifacts::schedule(&expired, None)?, None);
-                    assert_eq!(s.get_alarm()?, None);
-                    s.rollback()?;
-                    Ok(())
-                })?;
-                self.0.clone().invoke(context, event).await
-            })
-        }
-    }
-    let app = application::compiled(None).unwrap();
-    let router = app.clone();
-    let mut registry = Registry::new(move |ctx, event| router.clone().invoke(ctx, event));
-    for &(_, class) in runtime::CELL_BINDINGS {
-        let app = app.clone();
-        registry = registry
-            .cell(class, move |ctx, id| {
-                Ok(Arc::new(Probe(app.create_cell(ctx, id)?)))
-            })
-            .unwrap();
-    }
-    let local = tempfile::tempdir().unwrap();
-    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cells = runtime::test_node_with_application(
-        local.path(),
-        public.local_addr().unwrap(),
-        Arc::new(registry),
-    )
-    .await;
-    let result = cells.client.initialize(Uuid::now_v7()).await;
-    runtime::finish_shutdown(cells.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
-    result.unwrap();
 }

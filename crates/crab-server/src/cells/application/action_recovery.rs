@@ -117,31 +117,33 @@ pub(super) async fn run(
         .map_err(Error::sdk)?;
     let Some(work) = work else { return Ok(()) };
     let (run, jobs) = match &work {
-        actions::Work::Purge(key, epoch, id) => {
-            use crate::cells::action_artifacts::{Delete, collected};
+        actions::Work::Purge(key, epoch, targets) => {
+            use crate::cells::action_output::Delete;
             storage.sync().await.map_err(Error::sdk)?;
-            let (done, ack) = tokio::sync::oneshot::channel();
-            let request = Delete {
-                key: *key,
-                epoch: *epoch,
-                id: *id,
-                done,
-            };
-            // A failed handoff or lost deletion reply leaves the exact key
-            // charged. Do not block log collection on a busy storage worker.
-            if let Some(host) = host
-                && host
-                    .source_work
-                    .try_send(queue::push::Work::DeleteArtifact(request))
-                    .is_ok()
-                && matches!(
-                    tokio::time::timeout(std::time::Duration::from_secs(10), ack).await,
-                    Ok(Ok(()))
-                )
-            {
-                storage
-                    .transaction_sync(|s| Ok(collected(&Transaction::alarm(s, now), *id)?))
-                    .map_err(Error::sdk)?;
+            for &target in targets {
+                let (done, ack) = tokio::sync::oneshot::channel();
+                let request = Delete {
+                    key: *key,
+                    epoch: *epoch,
+                    target,
+                    done,
+                };
+                // A failed handoff or lost deletion reply leaves the exact key
+                // charged. Do not block log collection on a busy storage worker.
+                if let Some(host) = host
+                    && host
+                        .source_work
+                        .try_send(queue::push::Work::DeleteOutput(request))
+                        .is_ok()
+                    && matches!(
+                        tokio::time::timeout(std::time::Duration::from_secs(10), ack).await,
+                        Ok(Ok(()))
+                    )
+                {
+                    storage
+                        .transaction_sync(|s| Ok(target.collected(&Transaction::alarm(s, now))?))
+                        .map_err(Error::sdk)?;
+                }
             }
             return Ok(());
         }

@@ -1,14 +1,18 @@
-//! Bounded step receipts live in the attempt's private ActionRun Cell.
+//! ActionRun owns page admission and manifests. Only redacted bytes reach repository storage.
 use super::{
     Error, Result,
-    actions::{self, Run},
+    action_output::Target,
+    actions::{self, Key, Run},
     application::{Read, Transaction},
 };
+use crate::{repository::Repository, server::Server};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const EXPIRY: &str = "actions/v1/log-expiry";
+const PAGE_BYTES: u64 = 4096;
 const JOB_BYTES: u64 = 16 * 1024 * 1024;
 const STREAM_BYTES: u32 = 4 * 1024 * 1024;
 #[cfg(not(test))]
@@ -64,8 +68,9 @@ impl Step {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Chunk {
+    bytes: u64,
     index: usize,
     part: usize,
     partial: bool,
@@ -78,6 +83,8 @@ struct Chunk {
 struct Log {
     approved: Vec<String>,
     pages: Vec<Chunk>,
+    pending: Option<Chunk>,
+    deleted: usize,
     sealed: bool,
     digest: String,
 }
@@ -86,16 +93,20 @@ fn key(job: usize) -> String {
     format!("actions/v1/log/{job:02}")
 }
 
-fn chunk_key(job: usize, cursor: usize) -> String {
-    format!("actions/v1/chunk/{job:02}/{cursor:02}")
+pub(super) fn path(
+    repo: &Repository,
+    key: Key,
+    job: usize,
+    cursor: usize,
+) -> object_store::path::Path {
+    repo.layout.repo_path(&format!(
+        "actions/logs/v1/{}/{}/{}/{job}/{cursor}",
+        key.repository, key.run, key.attempt
+    ))
 }
 
 fn expired_key(job: usize) -> String {
     format!("actions/v1/log-expired/{job:02}")
-}
-
-fn checksum(step: &Step) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(step)?)))
 }
 
 impl Log {
@@ -150,16 +161,19 @@ pub(super) struct Record<'a> {
 }
 
 impl Record<'_> {
-    pub(super) fn append(&self, ctx: &Transaction<'_>, value: Value) -> Result<()> {
+    pub(super) fn reserve(&self, ctx: &Transaction<'_>, value: Value) -> Result<Publication> {
         let step: Step = serde_json::from_value(value)?;
         step.render(self.approved)?;
         let mut log = Log::load(ctx, self.run, self.job)?.unwrap_or_else(|| Log {
             approved: self.approved.to_vec(),
             pages: vec![],
+            pending: None,
+            deleted: 0,
             sealed: false,
             digest: String::new(),
         });
-        if log.approved != self.approved
+        if !actions::permits(ctx)?.contains(&self.job)
+            || log.approved != self.approved
             || self.index >= 8
             || step.part >= 8
             || ctx.document::<i64>(EXPIRY)?.is_some()
@@ -175,46 +189,174 @@ impl Record<'_> {
         {
             return Err(Error::Invalid("Invalid Actions log chunk"));
         }
-        let digest = checksum(&step)?;
+        let body = Bytes::from(serde_json::to_vec(&step)?);
+        let bytes = body.len() as u64;
+        if bytes > PAGE_BYTES {
+            return Err(Error::Invalid("Actions log page limit"));
+        }
+        let digest = format!("{:x}", Sha256::digest(&body));
         // A lost delivery may replay only the last immutable page. Sealing
         // is separate because termination can arrive after the final line.
         let last = log.pages.last();
         if let Some(prior) = last.filter(|p| (p.index, p.part) == (self.index, step.part)) {
-            if prior.digest != digest || prior.partial != self.partial {
+            if prior.digest != digest || prior.partial != self.partial || log.pending.is_some() {
+                return Err(Error::RequestConflict);
+            }
+            return Ok(Publication {
+                cursor: log.pages.len() - 1,
+                chunk: prior.clone(),
+                body: None,
+            });
+        }
+        let expected = match last {
+            None => (0, 0),
+            Some(p) if p.partial => (p.index, p.part + 1),
+            Some(p) => (p.index + 1, 0),
+        };
+        if log.sealed || expected != (self.index, step.part) {
+            return Err(Error::RequestConflict);
+        }
+        let mut stdout = step.stdout.bytes;
+        let mut stderr = step.stderr.bytes;
+        if let Some(p) = last.filter(|p| p.partial) {
+            stdout += p.stdout;
+            stderr += p.stderr;
+        }
+        log.check_bytes(stdout, stderr)?;
+        let chunk = Chunk {
+            bytes,
+            index: self.index,
+            part: step.part,
+            partial: self.partial,
+            digest,
+            stdout,
+            stderr,
+        };
+        if let Some(prior) = &log.pending {
+            if *prior != chunk {
+                return Err(Error::RequestConflict);
+            }
+        } else {
+            log.pending = Some(chunk.clone());
+            // Pending writes stay invisible and cannot change the digest of a live read.
+            log.digest = log.digest(self.run, self.job)?;
+            ctx.put_document(&key(self.job), &log)?;
+        }
+        Ok(Publication {
+            cursor: log.pages.len(),
+            chunk,
+            body: Some(body),
+        })
+    }
+
+    pub(super) fn commit(&self, ctx: &Transaction<'_>, Verified(page): Verified) -> Result<()> {
+        let mut log = Log::load(ctx, self.run, self.job)?.ok_or(Error::RequestConflict)?;
+        if !actions::permits(ctx)?.contains(&self.job) || ctx.document::<i64>(EXPIRY)?.is_some() {
+            return Err(Error::RequestConflict);
+        }
+        if page.body.is_some() {
+            if log.pages.len() != page.cursor || log.pending.as_ref() != Some(&page.chunk) {
+                return Err(Error::RequestConflict);
+            }
+            log.pending = None;
+            log.pages.push(page.chunk);
+        } else {
+            if log.pages.last() != Some(&page.chunk) || log.pending.is_some() {
                 return Err(Error::RequestConflict);
             }
             if log.sealed || !self.seal {
                 return Ok(());
             }
-        } else {
-            let expected = match last {
-                None => (0, 0),
-                Some(p) if p.partial => (p.index, p.part + 1),
-                Some(p) => (p.index + 1, 0),
-            };
-            if log.sealed || expected != (self.index, step.part) {
-                return Err(Error::RequestConflict);
-            }
-            let mut stdout = step.stdout.bytes;
-            let mut stderr = step.stderr.bytes;
-            if let Some(p) = last.filter(|p| p.partial) {
-                stdout += p.stdout;
-                stderr += p.stderr;
-            }
-            log.check_bytes(stdout, stderr)?;
-            ctx.put_document(&chunk_key(self.job, log.pages.len()), &step)?;
-            log.pages.push(Chunk {
-                index: self.index,
-                part: step.part,
-                partial: self.partial,
-                digest,
-                stdout,
-                stderr,
-            });
         }
         log.sealed = self.seal;
         log.digest = log.digest(self.run, self.job)?;
         ctx.put_document(&key(self.job), &log)
+    }
+}
+
+pub(super) struct Publication {
+    cursor: usize,
+    chunk: Chunk,
+    body: Option<Bytes>,
+}
+
+// Only a successful storage operation or an exact committed replay can
+// authorize the manifest transaction.
+pub(super) struct Verified(Publication);
+
+impl Publication {
+    pub(super) async fn store(self, server: &Server, run: &Run, job: usize) -> Result<Verified> {
+        let Some(body) = &self.body else {
+            return Ok(Verified(self));
+        };
+        let repo = server
+            .repositories
+            .by_id(run.key.repository)
+            .filter(|r| r.ownership_epoch == run.owner_epoch)
+            .ok_or(Error::AccessDenied)?;
+        let target = path(&repo, run.key, job, self.cursor);
+        server
+            .reserve_asset_storage(&repo, &target, self.chunk.bytes)
+            .await
+            .map_err(Error::sdk)?;
+        // Lost PUT replies replay a strict create. Never overwrite a different page.
+        if let crab_storage::ImmutableCreateOutcome::Existing { bytes, .. } = repo
+            .store
+            .create_or_read_immutable(&target, body.clone(), self.chunk.bytes)
+            .await
+            .map_err(Error::sdk)?
+            && bytes != *body
+        {
+            return Err(Error::RequestConflict);
+        }
+        Ok(Verified(self))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredPage {
+    job: usize,
+    cursor: usize,
+    chunk: Chunk,
+    approved: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Receipt {
+    value: Value,
+    object: Option<StoredPage>,
+}
+
+impl Receipt {
+    pub(crate) async fn read(mut self, repo: &Repository, key: Key) -> Result<Value> {
+        let Some(StoredPage {
+            job,
+            cursor,
+            chunk,
+            approved,
+        }) = self.object
+        else {
+            return Ok(self.value);
+        };
+        if repo.id != key.repository || !(1..=PAGE_BYTES).contains(&chunk.bytes) {
+            return Err(Error::RequestConflict);
+        }
+        let (body, _) = repo
+            .store
+            .get_with_etag_bounded(&path(repo, key, job, cursor), chunk.bytes)
+            .await
+            .map_err(Error::sdk)?;
+        if body.len() as u64 != chunk.bytes
+            || format!("{:x}", Sha256::digest(&body)) != chunk.digest
+        {
+            return Err(Error::Invalid("Actions log chunk integrity failure"));
+        }
+        let step: Step = serde_json::from_slice(&body)?;
+        let mut value = step.render(&approved)?;
+        value["index"] = json!(chunk.index);
+        value["partial"] = json!(chunk.partial);
+        self.value["step"] = value;
+        Ok(self.value)
     }
 }
 
@@ -230,9 +372,13 @@ impl Read for Page {
     const CLASS: &'static str = actions::CLASS;
     const ID: u32 = 3;
     type Input = Self;
-    type Output = Option<Value>;
+    type Output = Option<Receipt>;
 
-    fn execute(ctx: &mut Transaction<'_>, page: Self) -> Result<Option<Value>> {
+    fn execute(ctx: &mut Transaction<'_>, page: Self) -> Result<Option<Receipt>> {
+        let metadata = |value| Receipt {
+            value,
+            object: None,
+        };
         if ctx.document::<Run>(actions::STATE)?.as_ref() != Some(&page.run) {
             return Err(Error::RequestConflict);
         }
@@ -245,34 +391,25 @@ impl Read for Page {
         };
         let expires = ctx.document::<i64>(EXPIRY)?;
         let Some(log) = Log::load(ctx, &page.run, index)? else {
-            return ctx.document(&expired_key(index));
+            return Ok(ctx.document(&expired_key(index))?.map(metadata));
         };
         if expires.is_some_and(|at| ctx.now_ms() >= at) {
-            return Ok(Some(expired(&log)));
+            return Ok(Some(metadata(expired(&log))));
         }
-        if page.cursor > log.pages.len() {
+        if log.pages.is_empty() || page.cursor > log.pages.len() {
             return Ok(None);
         }
-        let step = if let Some(chunk) = log.pages.get(page.cursor) {
-            let step = ctx
-                .document::<Step>(&chunk_key(index, page.cursor))?
-                .ok_or(Error::Invalid("Missing Actions log chunk"))?;
-            if checksum(&step)? != chunk.digest {
-                return Err(Error::Invalid("Actions log chunk integrity failure"));
-            }
-            let mut value = step.render(&log.approved)?;
-            value["index"] = json!(chunk.index);
-            value["partial"] = json!(chunk.partial);
-            Some(value)
-        } else {
-            None
-        };
-        let next = page.cursor + usize::from(step.is_some());
-        Ok(Some(
-            json!({"job":page.job,"cursor":page.cursor,"step":step,"next":next,
+        let object = log.pages.get(page.cursor).cloned().map(|chunk| StoredPage {
+            job: index,
+            cursor: page.cursor,
+            chunk,
+            approved: log.approved,
+        });
+        let next = page.cursor + usize::from(object.is_some());
+        let value = json!({"job":page.job,"cursor":page.cursor,"step":null,"next":next,
             "complete":log.sealed,"eof":log.sealed && next==log.pages.len(),"sha256":log.digest,
-            "expires_ms":expires}),
-        ))
+            "expires_ms":expires});
+        Ok(Some(Receipt { value, object }))
     }
 }
 
@@ -301,38 +438,60 @@ pub(super) fn schedule(ctx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn cleanup(ctx: &Transaction<'_>, run: &Run) -> Result<Option<i64>> {
+pub(super) fn cleanup(ctx: &Transaction<'_>, run: &Run) -> Result<(Option<i64>, Option<Target>)> {
     let Some(until) = ctx.document::<i64>(EXPIRY)? else {
-        return Ok(None);
+        return Ok((None, None));
     };
     if ctx.now_ms() < until {
-        return Ok(Some(until));
+        return Ok((Some(until), None));
     }
     // A command checkpoint can contain a partially consumed log frame.
-    // Delete it too. Bound each transaction to one job and four checkpoints.
     let commands = ctx.documents_after::<Value>("actions/v1/command/", None, 4)?;
     for (key, _) in &commands {
         ctx.delete_document(key)?;
     }
-    let logs = ctx.documents_after::<Log>("actions/v1/log/", None, 2)?;
-    if let Some((key, log)) = logs.first() {
-        let job = key
-            .trim_start_matches("actions/v1/log/")
-            .parse::<usize>()
-            .map_err(Error::sdk)?;
-        if log.pages.len() > 64 || log.digest != log.digest(run, job)? {
-            return Err(Error::Invalid("Actions log cleanup integrity failure"));
-        }
-        for cursor in 0..log.pages.len() {
-            ctx.delete_document(&chunk_key(job, cursor))?;
-        }
-        let mut receipt = expired(log);
+    let Some((key, log)) = ctx
+        .documents_after::<Log>("actions/v1/log/", None, 1)?
+        .pop()
+    else {
+        return Ok(((commands.len() == 4).then_some(ctx.now_ms()), None));
+    };
+    let job = key
+        .trim_start_matches("actions/v1/log/")
+        .parse::<usize>()
+        .map_err(Error::sdk)?;
+    // A pending PUT may have succeeded before a crash. Its key stays charged
+    // until an exact deletion and accounting release have both been confirmed.
+    let total = log.pages.len() + usize::from(log.pending.is_some());
+    if total > 64 || log.deleted >= total || log.digest != log.digest(run, job)? {
+        return Err(Error::Invalid("Actions log cleanup integrity failure"));
+    }
+    let batch = Target::Logs {
+        job,
+        start: log.deleted,
+        end: total.min(log.deleted + 8),
+    };
+    Ok((Some(ctx.now_ms().saturating_add(60_000)), Some(batch)))
+}
+
+pub(super) fn collected(ctx: &Transaction<'_>, job: usize, start: usize, end: usize) -> Result<()> {
+    let mut log = ctx
+        .document::<Log>(&key(job))?
+        .ok_or(Error::RequestConflict)?;
+    let total = log.pages.len() + usize::from(log.pending.is_some());
+    if start != log.deleted || end != total.min(start + 8) {
+        return Err(Error::RequestConflict);
+    }
+    if end == total {
+        let mut receipt = expired(&log);
         receipt["purged"] = json!(true);
         ctx.put_document(&expired_key(job), &receipt)?;
-        ctx.delete_document(key)?;
+        ctx.delete_document(&key(job))?;
+    } else {
+        log.deleted = end;
+        ctx.put_document(&key(job), &log)?;
     }
-    let pending = logs.len() > 1 || commands.len() == 4;
-    Ok(pending.then_some(ctx.now_ms()))
+    ctx.set_alarm(Some(ctx.now_ms()))
 }
 
 #[cfg(test)]
@@ -342,6 +501,7 @@ mod tests {
     #[test]
     fn output_budget_counts_completed_steps_and_each_partial_byte_once() {
         let page = |index, part, partial| Chunk {
+            bytes: 1,
             index,
             part,
             partial,
@@ -353,6 +513,8 @@ mod tests {
             approved: vec![],
             sealed: false,
             digest: String::new(),
+            pending: None,
+            deleted: 0,
             pages: vec![page(0, 0, true), page(0, 1, false), page(1, 0, true)],
         };
         log.check_bytes(STREAM_BYTES, STREAM_BYTES).unwrap();

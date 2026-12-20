@@ -31,7 +31,7 @@ pub(crate) struct Artifact {
     pub sealed: bool,
 }
 
-fn path(repo: &Repository, key: Key, id: Uuid) -> object_store::path::Path {
+pub(super) fn path(repo: &Repository, key: Key, id: Uuid) -> object_store::path::Path {
     repo.layout.repo_path(&format!(
         "actions/artifacts/v1/{}/{}/{}/{id}",
         key.repository, key.run, key.attempt
@@ -168,38 +168,6 @@ impl Artifact {
             return Err(Error::Invalid("Actions artifact integrity failure"));
         }
         Ok(body)
-    }
-}
-
-// This request comes only from an ActionRun alarm after confirmed retirement.
-// The worker never needs an executor key or a live workflow approval.
-pub(crate) struct Delete {
-    pub key: Key,
-    pub epoch: u32,
-    pub id: Uuid,
-    pub done: tokio::sync::oneshot::Sender<()>,
-}
-
-impl Delete {
-    pub(crate) async fn collect(self, server: &Server) -> Result<()> {
-        let repo = server
-            .repositories
-            .by_id(self.key.repository)
-            .filter(|r| r.ownership_epoch == self.epoch)
-            .ok_or(Error::AccessDenied)?;
-        let target = path(&repo, self.key, self.id);
-        match repo.store.delete(&target).await {
-            Ok(()) | Err(crab_storage::StorageError::NotFound { .. }) => {}
-            Err(error) => return Err(Error::sdk(error)),
-        }
-        if let Some(billing) = &server.billing {
-            billing
-                .release_collected(&repo, &[target.to_string()])
-                .await
-                .map_err(Error::sdk)?;
-        }
-        let _ = self.done.send(());
-        Ok(())
     }
 }
 

@@ -2286,10 +2286,12 @@ late engine replies across replacement. The surviving guard still needs
 the local engine. Host failure or simultaneous loss of
 the worker and guard remains outside this protection.
 
+#### Execution logs
+
 The collector encodes only approved line indexes and redaction markers.
 [Writers can page through logs](../../../crates/crab-server/docs/checks.md#execution-logs)
-as commands run. ActionRun stores a checksummed manifest per job and
-at most 64 immutable pages. Each step allows 4 MiB per stream, seven
+as commands run. ActionRun keeps a checksummed manifest per job.
+Repository storage holds up to 64 immutable pages per job. Each step allows 4 MiB per stream, seven
 256-line pages and one final page. Raw output shares a 16 MiB limit
 across both streams and all steps. The collector charges incoming bytes
 and ActionRun checks cumulative receipts, counting each completed step
@@ -2302,20 +2304,37 @@ Consume one complete page and advance the saved byte position atomically.
 Only the final observation can release a new instruction. Stream drain
 still gates a successful seal.
 
-Each page adds a local manifest update and a page write. An authorized
-read checks the attempt, up to 32 job IDs, the deadline, one manifest
-and one page. After confirmed retirement and terminal delivery, a separate
-30-day alarm removes at most one job's pages and four command checkpoints
-per transaction. Expired reads disclose only receipt metadata, even
-before the alarm runs. The source cleanup worker never removes logs.
-No new direct Git or object-store calls are needed. Cell replication and
-checkpoints still carry the bounded records. Idle jobs have no log poller.
+The [log ledger](../../../crates/crab-server/src/cells/action_logs.rs)
+reserves the next page's size and digest before any upload. The parent
+reserves billed storage before a conditional PUT. A lost reply requires
+an exact match at the same repository, run, attempt, job and cursor.
+The parent rechecks the job permit before publishing the page. Unpublished
+pages stay out of the visible count and digest. An authorized read checks
+the attempt, up to 32 job IDs, the deadline and one manifest. It verifies
+the requested object's length and SHA-256 before decoding or rendering.
+
+The [storage test](../../../crates/crab-server/src/cells/application/action_output_tests.rs)
+covers lost replies, revoked permits, corruption and expiry. Budget one
+PUT and up to two verification reads per page attempt, one GET per page
+view and one DELETE per key per collection attempt. No LIST, Git read
+or idle log polling is needed. Each object is at most 4 KiB. Six steps
+with one page each use at most 24 KiB. The 32-job limit bounds an
+attempt to 2,048 objects and 8 MiB. These figures exclude retries, Cell
+replication, billing and the managed frame spool.
+
+After retirement and terminal delivery, the 30-day expiry alarm removes
+up to four frame checkpoints and schedules up to eight page deletions
+for one job per pass, including any outstanding upload. The cursor advances
+only after deletion and billing release. Expired reads return receipt
+metadata even while cleanup retries. Source expiry is independent.
 
 Remaining gates include automatic failover, cross-host partitions, arbitrary
 actions and checkout paths, object-backed logs at the full output
 budget and end-to-end failover. The operator still needs certified
 release media, independent production keys, provenance and upgrade
 evidence. Phase 4 covers opt-in PR updates and required check selection.
+
+#### Phase 1 requirements
 
 The full phase requires the following capabilities.
 
@@ -2463,8 +2482,10 @@ The [process test](../../../crates/crab-server/tests/actions/qualify_process.py)
 verifies the media again, pushes the [two-job fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
 over Git HTTP, signs the returned plan with a disposable issuer and
 restarts with execution enabled. Expect two successful jobs, an exact
-ZIP digest and contents, the same dispatch response and download after
-another restart, no containers and the same two host bridges. Only the
+ZIP digest and contents, the same dispatch response, download and eight
+log pages after another restart, no containers and the same two host
+bridges. Check two pages of 256 redactions followed by the approved
+`build ready` line. Only the
 trusted local operator path is exercised. Dispose of the VM and bucket
 after inspection. Failed runs retain private keys and logs under `TMPDIR`.
 
@@ -3177,7 +3198,7 @@ opens children from signed assignments and stores bounded redacted
 [job logs](../../../crates/crab-server/docs/checks.md#execution-logs).
 The [private runner](#private-runner-qualification) can join after
 dispatch. Recovery after runner loss, production release trust and
-larger object-backed logs remain open.
+qualification at the full log budget remain open.
 
 With the shared driver, both planned handoff and abrupt API VM loss
 passed in 16.05 and 38.11 seconds on the surviving runner. Both rejected

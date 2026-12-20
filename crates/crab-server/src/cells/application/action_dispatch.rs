@@ -389,12 +389,23 @@ pub(super) async fn drive(
         partial,
         seal: !partial && next == count && progress.terminated,
     };
-    // The durable frame checkpoint precedes provider acknowledgement.
-    // Publish the redacted page before releasing another step or result.
+    // The durable frame checkpoint survives a lost PUT reply. Sync the
+    // exact page intent before writing, then commit its manifest and the
+    // remaining frame together before releasing another step or result.
+    let page = storage
+        .transaction_sync(|s| Ok(receipt.reserve(&Transaction::alarm(s, unix_now_ms()?), log)?))
+        .map_err(Error::sdk)?;
+    storage.sync().await.map_err(Error::sdk)?;
+    let server = host
+        .server
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or(Error::Unavailable)?;
+    let page = page.store(&server, run, job).await?;
     storage
         .transaction_sync(|s| {
             let now = unix_now_ms()?;
-            receipt.append(&Transaction::alarm(s, now), log)?;
+            receipt.commit(&Transaction::alarm(s, now), page)?;
             if let Some((key, saved)) = progress.remainder {
                 s.put_json(&key, &saved)?;
                 s.set_alarm(now)?;

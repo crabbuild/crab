@@ -845,6 +845,10 @@ text. Other lines read `[redacted]`. Each stream accepts 4 MiB per step.
 The two streams share 16 MiB across the job, including redacted bytes.
 Exceeding either limit stops collection and leaves earlier pages unsealed.
 
+Each page becomes visible after Crab verifies its redacted contents in
+repository storage. If a page is missing or fails verification, the
+request fails. Retry the same cursor. A failed read cannot establish EOF.
+
 Unknown jobs, missing logs and positions past the current end return 404.
 At the current end, `step` is null. A drained terminal stream seals the
 log (`complete`). The final page then has `eof: true`. Cancellation or
@@ -855,7 +859,8 @@ After retirement and terminal delivery, ActionRun sets `expires_ms` to
 30 days after acknowledgement, independently of source expiry. At that
 deadline reads return `expired: true`, the digest, completeness and page
 count. The cleanup alarm deletes the stored pages and frame checkpoints.
-A `purged: true` receipt confirms page deletion for the job. The run
+A `purged: true` receipt confirms deletion of the job's published pages
+and any outstanding upload, including storage accounting release. The run
 result stays available.
 
 #### Concurrency

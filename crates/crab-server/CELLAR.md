@@ -477,6 +477,16 @@ collection. Earlier pages stay available as incomplete evidence.
 The collector sends only byte counts and indexes into the approved lines.
 Other lines become `[redacted]`. Keep secrets out of the job, including
 approved literals. The observed line order and counts remain visible.
+
+Use fresh development Cells for the object-backed log format. The
+ActionRun manifest references immutable pages under `actions/logs/v1/`
+in repository storage. Back up and restore both roots together. A
+missing page causes a read error. The log deadline is independent of
+source and artifact retention. Leave deletion to the ActionRun alarm,
+which also releases storage charges. See the
+[request budget](../../crab/docs/architecture/crab-actions-runner.md#execution-logs)
+for storage operations and limits.
+
 Use only non-secret single-line
 `NAME=value` entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector
 counts all workspace entries and regular file bytes, including generated

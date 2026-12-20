@@ -349,7 +349,8 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
 
         approval = {k: plan[k] for k in ("commit", "repository", "owner_epoch", "plan_digest")}
         approval.update({k: receipt[k] for k in ("image", "fence_image", "catalog_sha256")})
-        approval.update(profile="crab-steps-v6", executor=executor, expires_ms=int(time.time() + 900) * 1000)
+        approval.update(profile="crab-steps-v6", executor=executor, log_lines=["build ready"],
+                        expires_ms=int(time.time() + 900) * 1000)
         (root / "policy.json").write_text(json.dumps(approval))
         execute("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "authority.pem",
                 "-in", "policy.json", "-out", "policy.sig")
@@ -393,20 +394,33 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 
     def logs(detail, jobs):
         pages = {}
+        assert {job["id"] for job in jobs} == {"build[0]", "check[0]"}
+        deadline = time.monotonic() + 30
         for job in jobs:
             name = urllib.parse.quote(job["id"], safe="")
-            # The fixture emits less than a page per step. Bound this
-            # walk by the executor's eight steps and eight parts per step.
+            # Terminal delivery can precede acknowledgement of the retention deadline.
             for cursor in range(64):
                 url = f"{detail}/jobs/{name}/logs?cursor={cursor}"
                 page = request(url)
+                while page["expires_ms"] is None:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("log retention deadline")
+                    time.sleep(1)
+                    page = request(url)
                 assert page["job"] == job["id"] and page["complete"] and page["step"] is not None
                 assert page["cursor"] == cursor and page["next"] == cursor + 1
+                if job["id"] == "build[0]" and cursor < 3:
+                    step = page["step"]
+                    assert step["index"] == 0 and step["part"] == cursor
+                    assert step["partial"] == (cursor < 2)
+                    expected = ["[redacted]"] * 256 if cursor < 2 else ["build ready"]
+                    assert step["stdout"]["lines"] == expected
                 pages[url] = page
                 if page["eof"]:
                     break
             else:
                 raise AssertionError("missing final job log page")
+        assert len(pages) == 8
         return pages
 
     since = state["since"] if resuming else int(time.time())
@@ -528,8 +542,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             assert sorted(archive.namelist()) == ["data", "sub/note"]
             assert archive.read("data") == bytes(300000) and archive.read("sub/note") == b"artifact"
 
-        if args.cold_replay or args.split:
-            pages = logs(detail, view["jobs"])
+        pages = logs(detail, view["jobs"])
 
     # Cellar retains both host bridges for restart. Never prune the daemon.
     containers, retained = inventory()
@@ -547,10 +560,9 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         replay = request(detail)
         assert replay["status"] == "success"
         assert request(path, binary=True) == payload
-        if args.cold_replay or args.split:
-            assert replay["jobs"] == view["jobs"] and replay["artifacts"] == view["artifacts"]
-            assert logs(detail, replay["jobs"]) == pages
-            print("Restored completed jobs and", len(pages), "log pages after restart", flush=True)
+        assert replay["jobs"] == view["jobs"] and replay["artifacts"] == view["artifacts"]
+        assert logs(detail, replay["jobs"]) == pages
+        print("Restored completed jobs and", len(pages), "log pages after restart", flush=True)
     assert inventory() == (set(), retained)
     starts = starts_since(since)
     if resuming:

@@ -13,6 +13,8 @@ use super::{
 };
 
 mod action_dispatch;
+#[cfg(test)]
+mod action_output_tests;
 mod action_recovery;
 mod artifact_transfer;
 mod catalog_recovery;

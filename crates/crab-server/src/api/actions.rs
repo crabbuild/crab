@@ -547,14 +547,18 @@ pub(super) async fn logs(
                 && e.run.owner_epoch == repo.ownership_epoch
         })
         .ok_or(Error::NotFound)?;
-    let target = Address::ActionRun(entry.run.key);
+    let key = entry.run.key;
+    let target = Address::ActionRun(key);
     let page = Page {
         run: entry.run,
         job,
         cursor: query.cursor,
     };
     let value = app::query_output(cell.client.query::<Page>(target, None, page).await)?
-        .ok_or(Error::NotFound)?;
+        .ok_or(Error::NotFound)?
+        .read(&repo, key)
+        .await
+        .map_err(Error::Cell)?;
     let current = app::repository(&server, &principal, &path)?;
     if current.id != repo.id
         || current.ownership_epoch != repo.ownership_epoch
@@ -564,6 +568,10 @@ pub(super) async fn logs(
             .can_write(repo.id)
     {
         return Err(Error::Forbidden);
+    }
+    let now = crate::cells::unix_now_ms().map_err(Error::Cell)?;
+    if value["expires_ms"].as_i64().is_some_and(|at| now >= at) {
+        return Err(Error::NotFound);
     }
     Ok(Json(value).into_response())
 }

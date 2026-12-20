@@ -2,6 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) mod action_artifacts;
 pub(crate) mod action_logs;
+pub(crate) mod action_output;
 pub(crate) mod actions;
 mod address;
 pub(crate) use address::Address;
