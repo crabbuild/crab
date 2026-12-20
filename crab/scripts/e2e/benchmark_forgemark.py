@@ -15,7 +15,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from benchmark_hosted_git import counted_storage
+from benchmark_hosted_git import counted_storage, percentiles
 from hosted_git import certificates, hosted_round_trip, isolated_client, port
 from run_serverless_git_rustfs import main
 
@@ -114,6 +114,7 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         if traffic:
             time.sleep(0.3)
             before = traffic.counts.copy()
+            storage_start = len(traffic.storage_ms)
             receives = traffic.receives
             errors = traffic.http_errors.copy()
         command = ["forgemark", "-remote", f"https://{uri.netloc}", "-repos", uri.path.lstrip("/"),
@@ -130,6 +131,8 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
             counts = traffic.counts - before
             counts["receive_pack_http_200"] = traffic.receives - receives
             counts["http_errors"] = traffic.http_errors - errors
+            durations = traffic.storage_ms[storage_start:]
+            counts["storage_ms"] = percentiles(durations) if durations else []
         metrics = {k: v for k, v in result.items() if isinstance(v, (int, float))}
         print(json.dumps(dict(target=name, storage=counts, **metrics)), flush=True)
         if not result["ok"] or result["ok"] != result["pushes"] or result["cancelled"]:

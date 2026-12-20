@@ -1,4 +1,7 @@
-# Crab Server group commits on RustFS
+# Crab Server Cellar decision batching on RustFS
+
+See the [release comparison](forgemark-group-release-rustfs.md) for the
+subsequent shared object-store commit implementation.
 
 [Raw ForgeMark results](forgemark-cellar-rustfs.json) · [Harness](../../scripts/e2e/benchmark_forgemark.py) · [Publication design](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes)
 

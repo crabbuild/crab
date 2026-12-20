@@ -104,6 +104,13 @@ http://{address} {{
             counts["in_bytes"] += event["bytes_read"]
             if "/v2/" in unquote(request["uri"]):
                 counts[f"v2_{method}"] += 1
+            if method == "PUT":
+                if "/v2/transactions/records/" in uri.path:
+                    counts["activation_put"] += 1
+                elif "/v2/transactions/committed/" in uri.path:
+                    counts["marker_put"] += 1
+                elif "/v2/plans/" in uri.path and uri.path.endswith("/terminal.json"):
+                    counts["terminal_put"] += 1
             if method == "RANGE" and "/v2/" in uri.path:
                 counts["git_ranges"] += 1
                 counts["git_range_bytes"] += event["size"]
