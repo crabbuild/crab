@@ -89,7 +89,17 @@ member must share the same backend and both domains. If the first attempt
 withdraws before dispatch, pin the remaining group again. Retire the pair
 only after rejection or durable materialization of the whole decision.
 
-After the writes, verify every distinct writer slot and its control record.
+Managed Git uploads can share non-expiring pins within one Cell owner epoch.
+Create both pins before checking either gate and recording writer history.
+The last borrower deletes these pins. The decision uses a separate pair
+that survives an uncertain result. A warm admission and one decision cost
+four pin PUTs, two gate GETs and four deletes, plus history CAS writes on
+the first admission after a sweep. Keep the owner epoch check in the Cell
+decision. Only an owner that has recovered pending work can reap pins from
+displaced epochs.
+
+For renewable leases, verify every distinct writer slot and its control
+record after pinning.
 One post-check clock sample covers the earliest expiry on the same backend.
 Four attempts sharing one pair of claims require two pin PUTs, four GETs
 and one PUT/HEAD clock probe. Separate claims still need separate checks.

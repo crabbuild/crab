@@ -610,10 +610,13 @@ async fn run_request(
             None
         }
     });
-    let admitted_epoch = fence
-        .as_ref()
-        .filter(|f| f.preflight.is_some())
-        .map(|f| f.epoch);
+    let upload_pin = fence.as_ref().filter(|f| f.preflight.is_some()).map(|f| {
+        crab_coordination::PublicationPin {
+            repository: entry.id,
+            epoch: f.epoch,
+            attempt: uuid::Uuid::now_v7(),
+        }
+    });
     let attempt = PublishAttempt {
         fence,
         directory,
@@ -740,11 +743,11 @@ async fn run_request(
                 run(cancel).await
             }
         };
-        match admitted_epoch {
-            Some(epoch) => {
+        match upload_pin {
+            Some(pin) => {
                 Box::pin(entry.git_admission.run(
                     &entry.layout,
-                    epoch,
+                    pin,
                     names,
                     lease_ttl,
                     &cancel,

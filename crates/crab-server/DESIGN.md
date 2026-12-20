@@ -761,20 +761,22 @@ ten seconds. Deployment-wide HTTP capacity still covers all transfer types.
 | Operation | Owner reuse | Required origin evidence |
 | --- | --- | --- |
 | Discover refs | Up to 64 recent activation IDs select terminal records for reuse | Fresh matching head inventories and a verified committed record for each hit, including ref membership |
-| Protect uploads | Overlapping writers on one placement and owner epoch share GC claims for up to ten seconds of admissions | Live global and repository slots, separate ref leases and durable pins for each decision |
+| Protect uploads | Overlapping writers on one placement and owner epoch share GC claims for up to ten seconds of admissions | Upload pins in both domains before checking either gate, separate ref leases and a distinct pin pair per decision |
 | Authorize refs | The Cell checks archive state and both policy versions inside the decision | Retain policy leases for concurrent catalog, membership and default branch changes |
 
 [Ref capture](../crab-metadata/src/capsule_protocol/store.rs) always reads
 unresolved records again. Concurrent readers share the first verified
 read of a selected terminal record. An empty projection costs extra reads. It cannot
-change the visibility of a push. [Admission](../crab-remote/src/publication.rs)
-keeps the paired heartbeats until the last publisher drains. A lost claim
-cancels all borrowers. One durable pin pair covers the ordered decision.
+change the visibility of a push.
 
-The last borrower may use conditional release without a clock probe only
-if **every** borrower confirmed a durable commit. A Git rejection can
-travel in an HTTP 200 response. Missing proof, an error or cancellation
-keeps ordinary release and the expired-writer quarantine.
+[Managed admission](../crab-remote/src/publication.rs) pins the global and
+repository domains before checking either sweep gate and the storage binding.
+The first admission after a sweep records writer history in each domain.
+A sweep must see a pin or finish before the publisher captures state.
+The last borrower retires the upload pins even on rejection. Displaced
+owners cannot authorize new decisions. After recovery the owner sweep can
+reap orphaned pairs from older epochs. A failed upload cleanup can block
+GC and handoff until the owner epoch changes.
 
 ### Group independent Git pushes
 
@@ -789,8 +791,8 @@ requests keep their individual publication turns.
 1. Writers retain their plan and ref leases and GC protection. They read
    LFS locks once and individually check authorization, paths and rulesets
    and reserve events. The queue [pins the decision](../crab-coordination/src/gc_fence/publication_pin.rs)
-   under its first attempt, global before repository. It verifies every
-   distinct slot and incarnation against fresh backend time. If the first
+   under its first attempt, global before repository. It checks that all
+   upload claims still belong to this placement and epoch. If the first
    attempt cancels, the survivors must pin again before dispatch.
 2. The [Repository Cell](src/cells/repository/git_publication.rs) checks the
    owner epoch, placement agreement and distinct refs, attempts and transactions.
@@ -805,11 +807,13 @@ requests keep their individual publication turns.
    A reader of one branch checks that binding without loading sibling refs.
 4. The server waits for the shared immutable marker and verifies the ref epoch.
    Each intent plus that marker proves the individual push. Receipt resolution
-   can persist a terminal copy later. The Cell records materialization for
-   the whole group before any pin retires. Only then can cleanup remove the
-   pending decision. A single writer or sole survivor uses the same path
-   with its original activation and version-one record. Single-decision
-   recovery can verify the exact marker without an eager terminal copy.
+   can persist a terminal copy later. One Cellar command records
+   the activation and a cleanup token and clears the pending decision.
+   Only then can the server delete the decision pins, repository first.
+   The next completion must acknowledge that exact token. A cold owner
+   retries both deletes from the saved identity. A lost acknowledgement
+   leaves either the pending decision or its cleanup token recoverable.
+   Single survivors keep their original activation and version-one record.
 5. [Recovery](src/git/receive/fence.rs) takes plan locks in order, then ref and
    GC leases, and rechecks the exact pending decision. It verifies an existing
    commit or aborts abandoned preparations and retries the entire group.

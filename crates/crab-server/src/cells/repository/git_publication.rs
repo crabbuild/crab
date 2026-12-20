@@ -7,6 +7,14 @@ use crate::cells::{
     application::{Mutation, MutationResult, Read, Transaction},
 };
 
+const CLEANUP: &str = "git/publication/cleanup";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Cleanup {
+    pub(crate) attempt: Uuid,
+    pub(crate) epoch: u64,
+}
+
 const RECENT: &str = "git/publication/recent";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -19,6 +27,7 @@ pub(crate) struct PolicyVersion {
 pub(crate) struct Admission {
     pub(crate) epoch: u64,
     pub(crate) pending: bool,
+    pub(crate) cleanup: Option<Cleanup>,
     pub(crate) protections: Option<super::BranchProtectionSettings>,
     pub(crate) rulesets: super::rulesets::Rulesets,
     pub(crate) recent: Vec<String>,
@@ -37,6 +46,7 @@ impl Read for Admit {
         Ok(Admission {
             epoch: context.owner_epoch()?,
             pending: !pending(context)?.is_empty(),
+            cleanup: context.document(CLEANUP)?,
             protections,
             rulesets,
             recent: context.document(RECENT)?.unwrap_or_default(),
@@ -283,13 +293,35 @@ fn decide(
     Ok(MutationResult::Success(true))
 }
 
+fn activation(members: &[Decision]) -> Result<String> {
+    let capsules = members
+        .iter()
+        .map(|m| match &m.update {
+            Update::Capsule(capsule) => Ok(capsule.clone()),
+            Update::Head(_) => Err(Error::Invalid("expected Git capsule decision")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    match capsules.as_slice() {
+        [only] => Ok(only.activation_id.clone()),
+        _ => crab_write::capsule_protocol::group_activation_id(&capsules)
+            .map_err(|_| Error::Invalid("invalid Git group activation")),
+    }
+}
+
 pub(crate) struct Finish;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Completion {
+    Published {
+        attempts: Vec<Uuid>,
+        retired: Option<Uuid>,
+    },
     Materialized(Uuid),
-    Repaired { attempt: Uuid, activation: String },
+    Repaired {
+        attempt: Uuid,
+        activation: String,
+    },
     PinsRetired(Uuid),
     GroupMaterialized(Vec<Uuid>),
     GroupPinsRetired(Vec<Uuid>),
@@ -310,6 +342,34 @@ impl Mutation for Finish {
         // Stale completions cannot advance a different decision.
         let retire = matches!(&input, Completion::GroupPinsRetired(_));
         let (attempt, repaired_activation) = match input {
+            Completion::Published { attempts, retired } => {
+                let Some(first) = members.first() else {
+                    return Err(Error::Invalid("no pending Git decision"));
+                };
+                if !members.iter().map(|m| m.attempt).eq(attempts)
+                    || members
+                        .iter()
+                        .any(|m| m.billing_owner.is_some() || m.materialized)
+                {
+                    return Err(Error::Invalid("mismatched Git publication completion"));
+                }
+                // Never overwrite the only durable cleanup identity until a
+                // publisher has confirmed both deletes. A stale acknowledgement
+                // leaves the full pending decision for ordinary recovery.
+                if context.document::<Cleanup>(CLEANUP)?.map(|c| c.attempt) != retired {
+                    return Err(Error::Invalid("unconfirmed Git publication cleanup"));
+                }
+                remember(context, activation(&members)?)?;
+                context.put_document(
+                    CLEANUP,
+                    &Cleanup {
+                        attempt: first.attempt,
+                        epoch: first.epoch,
+                    },
+                )?;
+                save(context, &[])?;
+                return Ok(MutationResult::Success(None));
+            }
             Completion::GroupMaterialized(ids) | Completion::GroupPinsRetired(ids) => {
                 if members.len() > 1
                     && members.iter().map(|m| m.attempt).eq(ids)
@@ -318,16 +378,7 @@ impl Mutation for Finish {
                     })
                 {
                     if !retire {
-                        let capsules = members
-                            .iter()
-                            .filter_map(|m| match &m.update {
-                                Update::Capsule(capsule) => Some(capsule.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-                        let id = crab_write::capsule_protocol::group_activation_id(&capsules)
-                            .map_err(|_| Error::Invalid("invalid Git group activation"))?;
-                        remember(context, id)?;
+                        remember(context, activation(&members)?)?;
                         for member in &mut members {
                             member.materialized = true;
                         }

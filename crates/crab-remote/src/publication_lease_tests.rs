@@ -308,6 +308,14 @@ async fn visible_commit_reclaims_a_stale_holder_inside_overlapping_admission() {
     leases.release().await;
 }
 
+fn upload_pin(epoch: u64) -> PublicationPin {
+    PublicationPin {
+        repository: "0195d7c0-0000-7000-8000-000000000001".parse().unwrap(),
+        epoch,
+        attempt: format!("{:032x}", rand::random::<u128>()).parse().unwrap(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_overlapping_writers_on_one_owner_share_gc_claims() {
     let (store, layout) = fixture(&Arc::new(Requests::default()));
@@ -317,12 +325,12 @@ async fn only_overlapping_writers_on_one_owner_share_gc_claims() {
     let run = |name: &str| {
         owner.run(
             &layout,
-            1,
+            upload_pin(1),
             [name.to_owned()],
             TTL,
             &cancel,
             |writers, scope| async move {
-                let holder = writers.leases[0].holder().to_owned();
+                let holder = writers.upload.as_ref().unwrap().pin.attempt;
                 barrier.wait().await;
                 assert!(!scope.is_cancelled());
                 Ok::<_, Error>(holder)
@@ -335,12 +343,12 @@ async fn only_overlapping_writers_on_one_owner_share_gc_claims() {
     owner
         .run(
             &layout,
-            1,
+            upload_pin(1),
             ["refs/heads/a".to_owned()],
             TTL,
             &cancel,
             |writers, _| async move {
-                assert_ne!(holder, writers.leases[0].holder());
+                assert_ne!(holder, writers.upload.as_ref().unwrap().pin.attempt);
                 Ok::<_, Error>(())
             },
         )
@@ -365,23 +373,23 @@ async fn admission_isolates_epoch_changes_and_borrower_cancellation() {
     owner
         .run(
             layout,
-            1,
+            upload_pin(1),
             ["refs/heads/a".to_owned()],
             TTL,
             cancel,
             |first, scope| async move {
                 let cancelled = CancellationToken::new();
                 let cancelled = &cancelled;
-                let first_holder = first.leases[0].holder();
+                let first_holder = first.upload.as_ref().unwrap().pin.attempt;
                 owner
                     .run(
                         layout,
-                        1,
+                        upload_pin(1),
                         ["refs/heads/b".to_owned()],
                         TTL,
                         cancelled,
                         |second, child| async move {
-                            assert_eq!(first_holder, second.leases[0].holder());
+                            assert_eq!(first_holder, second.upload.as_ref().unwrap().pin.attempt);
                             cancelled.cancel();
                             assert!(child.is_cancelled());
                             Ok::<_, Error>(())
@@ -392,12 +400,15 @@ async fn admission_isolates_epoch_changes_and_borrower_cancellation() {
                 owner
                     .run(
                         layout,
-                        2,
+                        upload_pin(2),
                         ["refs/heads/c".to_owned()],
                         TTL,
                         cancel,
                         |third, _| async move {
-                            assert_ne!(first.leases[0].holder(), third.leases[0].holder());
+                            assert_ne!(
+                                first.upload.as_ref().unwrap().pin.attempt,
+                                third.upload.as_ref().unwrap().pin.attempt
+                            );
                             Ok::<_, Error>(())
                         },
                     )
@@ -409,49 +420,90 @@ async fn admission_isolates_epoch_changes_and_borrower_cancellation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shared_cleanup_requires_every_borrower_to_confirm_commit() {
-    let requests = Arc::new(Requests::default());
-    let (_, layout) = fixture(&requests);
+async fn managed_upload_cleanup_preserves_uncertain_decisions_and_closes_lent_writers() {
+    let (store, layout) = fixture(&Arc::new(Requests::default()));
     let owner = OwnerAdmission::default();
     let cancel = CancellationToken::new();
-    let run = async |all_committed: bool| {
-        let first = &requests;
-        owner
-            .run(
-                &layout,
-                1,
-                ["refs/heads/a".to_owned()],
-                TTL,
-                &cancel,
-                |outer, _| {
-                    let inner = owner.run(
-                        &layout,
-                        1,
-                        ["refs/heads/b".to_owned()],
-                        TTL,
-                        &cancel,
-                        move |inner, _| async move {
-                            if all_committed {
-                                inner.mark_committed();
-                            }
-                            // The protocol can carry a rejection inside a successful HTTP response.
-                            Ok::<_, Error>(())
-                        },
-                    );
-                    async move {
-                        inner.await?;
-                        outer.mark_committed();
-                        first.started.store(0, Ordering::Relaxed);
-                        Ok::<_, Error>(())
-                    }
-                },
-            )
+    let decision = upload_pin(1);
+    let mut lent = None;
+    let result = owner
+        .run(
+            &layout,
+            upload_pin(1),
+            ["refs/heads/a".to_owned()],
+            TTL,
+            &cancel,
+            |writers, _| {
+                lent = Some(writers.clone());
+                async move {
+                    writers.pin_publication(decision).await?;
+                    Err::<(), _>(Error::Cancelled)
+                }
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(
+        lent.take()
+            .unwrap()
+            .pin_publication(upload_pin(1))
+            .await
+            .is_err()
+    );
+    for domain in [layout.repo_prefix(), layout.global_prefix()] {
+        assert_eq!(
+            PublicationPin::displaced(store.inner(), domain, decision.repository, 2)
+                .await
+                .unwrap(),
+            vec![decision]
+        );
+        assert!(
+            GcFenceLease::acquire_sweep(store.inner(), domain, TTL)
+                .await
+                .is_err()
+        );
+    }
+    decision
+        .retire_pair(store.inner(), layout.global_prefix(), layout.repo_prefix())
+        .await
+        .unwrap();
+    for domain in [layout.repo_prefix(), layout.global_prefix()] {
+        GcFenceLease::acquire_sweep(store.inner(), domain, TTL)
+            .await
+            .unwrap()
+            .release()
             .await
             .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renewable_cleanup_requires_a_confirmed_commit() {
+    let requests = Arc::new(Requests::default());
+    let (store, layout) = fixture(&requests);
+    let cancel = CancellationToken::new();
+    let run = async |committed: bool| {
+        let requests = &requests;
+        with_leases(
+            &store,
+            &layout,
+            ["refs/heads/a".to_owned()],
+            TTL,
+            &cancel,
+            |writers, _| async move {
+                if committed {
+                    writers.mark_committed();
+                }
+                // Git can report a rejection inside a successful HTTP response.
+                requests.started.store(0, Ordering::Relaxed);
+                Ok::<_, Error>(())
+            },
+        )
+        .await
+        .unwrap();
         requests.started.load(Ordering::Relaxed)
     };
     let conservative = run(false).await;
     let rooted = run(true).await;
-    // Each domain avoids two control/ledger reads and a PUT/HEAD clock probe.
     assert_eq!(conservative, rooted + 8);
 }

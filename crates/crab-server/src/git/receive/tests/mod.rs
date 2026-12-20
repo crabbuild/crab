@@ -1271,13 +1271,17 @@ async fn exercise_group(recover: bool) {
     use uuid::Uuid;
 
     let (store, hold) = hold_activation_commit();
-    let server = catalogued_server(StorageRoot::memory(store, "batch")).await;
+    let mut server = catalogued_server(StorageRoot::memory(store, "batch")).await;
     let repo = server
         .repositories
         .get(&("team".into(), "repo".into()))
         .unwrap();
     let client = server.cells().unwrap();
-    let epoch = client.repository_owner(repo.id).await.unwrap().epoch;
+    let proof = client.repository_owner(repo.id).await.unwrap();
+    let epoch = proof.epoch;
+    Arc::get_mut(&mut server)
+        .unwrap()
+        .route_test_repository_owners(proof.node);
     let cancel = CancellationToken::new();
     let base = open_root(&repo.layout).await.unwrap();
     let mut decisions = Vec::new();
@@ -1425,6 +1429,25 @@ async fn exercise_group(recover: bool) {
         );
         let group = pending().await;
         let id = group[1].attempt;
+        for (attempts, retired) in [
+            (vec![id], None),
+            (
+                group.iter().map(|m| m.attempt).collect(),
+                Some(Uuid::now_v7()),
+            ),
+        ] {
+            assert!(
+                client
+                    .command::<cell::Finish>(
+                        repo.id,
+                        crate::app::mutation_identity().unwrap(),
+                        cell::Completion::Published { attempts, retired }
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(pending().await, group);
+        }
         for completion in [
             cell::Completion::Materialized(id),
             cell::Completion::PinsRetired(id),
@@ -1567,6 +1590,28 @@ async fn exercise_group(recover: bool) {
         .output;
     assert!(!admission.pending);
     if !recover {
+        // Lose the in-memory confirmation and replay the storage state
+        // just after Cell completion, before either delete succeeded.
+        let cleanup = admission.cleanup.unwrap();
+        let pin = crab_coordination::PublicationPin {
+            repository: repo.id,
+            epoch: cleanup.epoch,
+            attempt: cleanup.attempt,
+        };
+        assert_eq!(*repo.retired_git_pin.borrow(), Some(pin.attempt));
+        repo.retired_git_pin.send_replace(None);
+        pin.protect(
+            repo.store.inner(),
+            repo.layout.global_prefix(),
+            repo.layout.repo_prefix(),
+        )
+        .await
+        .unwrap();
+        super::fence::recover_on_owner(&server, &repo, &cancel)
+            .await
+            .unwrap();
+        assert!(pins().await.is_empty());
+        assert_eq!(*repo.retired_git_pin.borrow(), Some(pin.attempt));
         assert_eq!(
             admission.recent,
             activations.iter().cloned().collect::<Vec<_>>()

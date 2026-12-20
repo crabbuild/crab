@@ -100,6 +100,73 @@ impl PublicationPin {
         Ok(result)
     }
 
+    /// Create discovery first so owner replacement can find even a partial pair.
+    /// The caller must drain both writes and retire on definite rejection.
+    pub async fn protect(
+        self,
+        store: &Arc<dyn ObjectStore>,
+        global: &str,
+        repo: &str,
+    ) -> Result<()> {
+        for domain in [global, repo] {
+            let path = self.path(domain)?;
+            create_strict(store, &path, Bytes::new())
+                .await
+                .map_err(|source| store_error(path.as_ref(), source))?;
+        }
+        Ok(())
+    }
+
+    /// Protect uploads before reading either gate. A closed gate must see our
+    /// pins or have finished before we capture any state. Only a Cell decision
+    /// that checks this owner epoch may publish under this admission.
+    pub async fn admit_upload(
+        self,
+        store: &Arc<dyn ObjectStore>,
+        global: &str,
+        repo: &str,
+    ) -> Result<()> {
+        if self.repository.is_nil() || self.attempt.is_nil() || repo == global {
+            return Err(malformed(repo, "invalid publication admission"));
+        }
+        self.protect(store, global, repo).await?;
+        let check = |domain, publisher| async move {
+            let path = gc_fence_path(domain)?;
+            for _ in 0..GC_FENCE_MAX_CAS_ATTEMPTS {
+                let (control, version) = ready_control(store, &path).await?;
+                if control.sweep.is_some() {
+                    sweep::open_for_writer(store, &path, domain).await?;
+                    continue;
+                }
+                if let Some(global) = publisher
+                    && let Some(root) = &control.publication
+                {
+                    root.require(global)?;
+                }
+                if record_admission(store, &path, control, version, None, &mut false).await? {
+                    return Ok(());
+                }
+            }
+            Err(conflict(&path))
+        };
+        // Drain both CAS attempts before the caller can retire a partial pair.
+        let (shared, local) = tokio::join!(check(global, None), check(repo, Some(global)));
+        shared?;
+        local?;
+        Ok(())
+    }
+
+    /// Delete discovery last. Retry both deletes if the local result is uncertain.
+    pub async fn retire_pair(
+        self,
+        store: &Arc<dyn ObjectStore>,
+        global: &str,
+        repo: &str,
+    ) -> Result<()> {
+        self.retire(store, repo).await?;
+        self.retire(store, global).await
+    }
+
     /// Release only a completed or durably fenced publication's exact pin.
     pub async fn retire(self, store: &Arc<dyn ObjectStore>, domain: &str) -> Result<()> {
         let path = self.path(domain)?;
@@ -302,7 +369,7 @@ impl DirectGitPin {
         registered: &mut bool,
     ) -> Result<bool> {
         for _ in 0..GC_FENCE_MAX_CAS_ATTEMPTS {
-            let (mut control, version) = match load_control(&self.store, path).await {
+            let (control, version) = match load_control(&self.store, path).await {
                 Ok(pair) => pair,
                 Err(CoordinationError::ObjectStore {
                     source: object_store::Error::NotFound { .. },
@@ -316,33 +383,8 @@ impl DirectGitPin {
             if let Some(root) = &control.publication {
                 root.require(global)?;
             }
-            if control.epoch == u64::MAX || control.slot_limit() < 2 {
-                return Err(malformed(path, "fence history exhausted"));
-            }
-            let before = control.direct_refs.len();
-            *registered = branch.is_some_and(|name| {
-                control.direct_refs.contains(name)
-                    || (before < GC_FENCE_MAX_WRITERS
-                        && control.direct_refs.insert(name.to_owned()))
-            });
-            if control.direct_epoch == control.epoch && before == control.direct_refs.len() {
+            if record_admission(&self.store, path, control, version, branch, registered).await? {
                 return Ok(self.live());
-            }
-            // Pin removal must not hide a push from a paused GC journal.
-            // One CAS invalidates every plan sealed before this open interval.
-            // A competing gate or writer requires a fresh authority check.
-            control.direct_epoch = control.epoch;
-            match update(
-                &self.store,
-                &Path::from(path),
-                encode(path, &control)?,
-                version,
-            )
-            .await
-            {
-                Ok(_) => return Ok(self.live()),
-                Err(error) if conditional_conflict(&error) => continue,
-                Err(source) => return Err(store_error(path, source)),
             }
         }
         Err(conflict(path))
@@ -364,6 +406,37 @@ impl DirectGitPin {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(source) => Err(store_error(self.key.as_ref(), source)),
         }
+    }
+}
+
+// Pin-based writers leave the same history evidence in both GC domains.
+async fn record_admission(
+    store: &Arc<dyn ObjectStore>,
+    path: &str,
+    mut control: Control,
+    version: UpdateVersion,
+    branch: Option<&str>,
+    registered: &mut bool,
+) -> Result<bool> {
+    if control.epoch == u64::MAX || control.slot_limit() < 2 {
+        return Err(malformed(path, "fence history exhausted"));
+    }
+    let before = control.direct_refs.len();
+    *registered = branch.is_some_and(|name| {
+        control.direct_refs.contains(name)
+            || (before < GC_FENCE_MAX_WRITERS && control.direct_refs.insert(name.to_owned()))
+    });
+    if control.direct_epoch == control.epoch && before == control.direct_refs.len() {
+        return Ok(true);
+    }
+    // Pin removal must not hide a push from a paused GC journal.
+    // One CAS invalidates every plan sealed before this open interval.
+    // A competing gate or writer requires a fresh authority check.
+    control.direct_epoch = control.epoch;
+    match update(store, &Path::from(path), encode(path, &control)?, version).await {
+        Ok(_) => Ok(true),
+        Err(error) if conditional_conflict(&error) => Ok(false),
+        Err(source) => Err(store_error(path, source)),
     }
 }
 

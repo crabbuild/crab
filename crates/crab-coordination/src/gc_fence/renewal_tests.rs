@@ -928,3 +928,95 @@ async fn group_pin_rejects_wrong_domains_and_a_lost_nonleading_writer() {
         pin.retire(&store, lease.domain()).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn owner_upload_checks_both_domains_and_leaves_sweep_history_without_clock_probes() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    let repository = uuid::Uuid::now_v7();
+    let pin = || PublicationPin {
+        repository,
+        epoch: 1,
+        attempt: uuid::Uuid::now_v7(),
+    };
+    for domain in ["global", "repo"] {
+        GcFenceLease::acquire_sweep(&store, domain, TTL)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+    let initial = pin();
+    initial
+        .admit_upload(&store, "global", "repo")
+        .await
+        .unwrap();
+    initial.retire_pair(&store, "global", "repo").await.unwrap();
+    for domain in ["global", "repo"] {
+        let path = gc_fence_path(domain).unwrap();
+        let (control, _) = load_control(&store, &path).await.unwrap();
+        assert!(control.direct_epoch > 0);
+        assert_eq!(control.direct_epoch, control.epoch);
+    }
+    backend.requests.lock().unwrap().clear();
+    let upload = pin();
+    upload.admit_upload(&store, "global", "repo").await.unwrap();
+    let decision = pin();
+    decision.protect(&store, "global", "repo").await.unwrap();
+    assert_eq!(
+        *backend.requests.lock().unwrap(),
+        ["PUT", "PUT", "GET", "GET", "PUT", "PUT"]
+    );
+    upload.retire_pair(&store, "global", "repo").await.unwrap();
+    for domain in ["global", "repo"] {
+        assert!(
+            GcFenceLease::acquire_sweep(&store, domain, TTL)
+                .await
+                .is_err()
+        );
+    }
+    decision
+        .retire_pair(&store, "global", "repo")
+        .await
+        .unwrap();
+    for domain in ["global", "repo"] {
+        GcFenceLease::acquire_sweep(&store, domain, TTL)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn owner_upload_rejects_wrong_publication_root_and_excludes_handoff() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .commit(None, "global")
+        .await
+        .unwrap();
+    let pin = PublicationPin {
+        repository: uuid::Uuid::now_v7(),
+        epoch: 2,
+        attempt: uuid::Uuid::now_v7(),
+    };
+    assert!(pin.admit_upload(&store, "other", "repo").await.is_err());
+    pin.retire_pair(&store, "other", "repo").await.unwrap();
+    let active = PublicationPin {
+        attempt: uuid::Uuid::now_v7(),
+        ..pin
+    };
+    active.admit_upload(&store, "global", "repo").await.unwrap();
+    assert!(PublicationHandoff::acquire(&store, "repo").await.is_err());
+    active.retire_pair(&store, "global", "repo").await.unwrap();
+    PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .abort()
+        .await
+        .unwrap();
+}

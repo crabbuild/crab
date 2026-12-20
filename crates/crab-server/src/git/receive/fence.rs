@@ -79,6 +79,9 @@ impl Fence {
             if admission.epoch != epoch {
                 return Err(unavailable());
             }
+            if let Some(cleanup) = admission.cleanup {
+                retire_completed(repo, cleanup).await?;
+            }
             // The owner sweep reaps displaced pins independently of traffic.
             // Pending decisions still block new publication until recovered.
             if admission.pending {
@@ -256,6 +259,14 @@ pub(crate) async fn recover_on_owner(
     let client = server.cells().ok_or_else(unavailable)?;
     let proof = client.repository_owner(repo.id).await.map_err(authority)?;
     if server.owns_repository(&proof) {
+        let admission = client
+            .query::<git_publication::Admit>(repo.id, None, ())
+            .await
+            .map_err(authority)?
+            .output;
+        if let Some(cleanup) = admission.cleanup {
+            retire_completed(repo, cleanup).await?;
+        }
         recover_and_reap(server, repo, proof.epoch, cancel).await?;
     }
     Ok(())
@@ -433,7 +444,57 @@ async fn recover_group(
     result
 }
 
-pub(super) async fn finish_group(
+/// Called only after the original activation, marker and ref epoch are proven.
+/// Repair and billing keep their explicit multi-step acknowledgement.
+pub(super) async fn finish_published(
+    server: &Server,
+    repo: &Repository,
+    members: &[git_publication::Decision],
+) -> Result<()> {
+    let first = members.first().ok_or_else(unavailable)?;
+    let completion = git_publication::Completion::Published {
+        attempts: members.iter().map(|member| member.attempt).collect(),
+        retired: *repo.retired_git_pin.borrow(),
+    };
+    server
+        .cells()
+        .ok_or_else(unavailable)?
+        .command::<git_publication::Finish>(repo.id, crate::app::mutation_identity()?, completion)
+        .await
+        .map_err(authority)?;
+    retire_completed(
+        repo,
+        git_publication::Cleanup {
+            attempt: first.attempt,
+            epoch: first.epoch,
+        },
+    )
+    .await
+}
+
+async fn retire_completed(repo: &Repository, cleanup: git_publication::Cleanup) -> Result<()> {
+    let observed = *repo.retired_git_pin.borrow();
+    if observed == Some(cleanup.attempt) {
+        return Ok(());
+    }
+    let pin = PublicationPin {
+        repository: repo.id,
+        epoch: cleanup.epoch,
+        attempt: cleanup.attempt,
+    };
+    retire_pin(repo, pin).await.map_err(authority)?;
+    // A delayed sweep must not replace a more recent successful cleanup.
+    repo.retired_git_pin.send_if_modified(|prior| {
+        if *prior != observed {
+            return false;
+        }
+        *prior = Some(cleanup.attempt);
+        true
+    });
+    Ok(())
+}
+
+async fn finish_group(
     server: &Server,
     repo: &Repository,
     members: &[git_publication::Decision],
@@ -779,10 +840,12 @@ async fn retire_fenced_pin(repo: &Repository, pin: PublicationPin) {
 async fn retire_pin(repo: &Repository, pin: PublicationPin) -> crab_coordination::Result<()> {
     // Keep the discovery copy until the repository-local pin is gone so an
     // interrupted cleanup stays visible to the recovery worker.
-    for domain in [repo.layout.repo_prefix(), repo.layout.global_prefix()] {
-        pin.retire(repo.store.inner(), domain).await?;
-    }
-    Ok(())
+    pin.retire_pair(
+        repo.store.inner(),
+        repo.layout.global_prefix(),
+        repo.layout.repo_prefix(),
+    )
+    .await
 }
 
 fn unavailable() -> ReceiveError {

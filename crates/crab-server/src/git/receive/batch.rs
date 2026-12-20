@@ -137,7 +137,7 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
             publications,
         ))
         .await?;
-        if let Err(error) = super::fence::finish_group(server, repo, &decisions).await {
+        if let Err(error) = super::fence::finish_published(server, repo, &decisions).await {
             tracing::warn!(repository = %repo.id, %error, "Git group acknowledgement will be recovered");
         }
     }

@@ -30,6 +30,7 @@ Trace one path: `crates/crab-write/src/generation/mod.rs` → `while_renewing` i
 ## Invariants
 
 - `GcFenceLease::pin_publications` pins one decision under the first attempt before checking all distinct live claims against one backend clock. Keep the original leases through the decision. See [publication pins](docs/leases.md#pin-a-publication-decision).
+- Managed Cell owners can pin uploads before checking both gates and recording writer history. Use distinct pins for the decision. Recover pending work before reaping displaced epochs.
 - Git publishers must confirm the active global prefix after claiming the repository slot or direct pin. Direct pins precede root capture. A registered branch can instead publish only by CAS against its exact granted version. Sweep and handoff must revoke every registered head before capture. Include direct writer history when comparing sealed sweep plans. Use paired claims for Xet. Retention alone never authorizes publication. A handoff cannot delete objects or advance read history.
 
 - while_renewing borrows the lease: await it to completion, then explicitly release. Dropping its future does neither cleanup action.

@@ -11,7 +11,7 @@ use std::{
 };
 
 use crab_coordination::{
-    BATCH_RESOURCE, CoordinationError, GcFenceHeartbeat, GcFenceLease, PushLock,
+    BATCH_RESOURCE, CoordinationError, GcFenceHeartbeat, GcFenceLease, PublicationPin, PushLock,
     PushLockAcquireContext, RenewingPushLock,
 };
 use crab_storage::{Store, StoreLayout};
@@ -91,12 +91,12 @@ pub struct PublicationLeases {
 
 /// GC writer admission that a publication scope lends to its operation.
 ///
-/// It shares the scope's global and repository claims. Only the scope renews
-/// and releases them, so a decision pinned through it cannot outlive the
-/// admission that protects it.
+/// Managed uploads have an owner-epoch pin pair. Other operations borrow
+/// renewable slots. Neither can authorize a decision after its scope closes.
 #[derive(Clone)]
 pub struct GcWriters {
     leases: Vec<GcFenceLease>,
+    upload: Option<Arc<Upload>>,
     rooted: Arc<AtomicBool>,
 }
 
@@ -114,6 +114,39 @@ impl GcWriters {
         attempts: &[&Self],
         pin: crab_coordination::PublicationPin,
     ) -> Result<(), Error> {
+        if let Some(upload) = attempts.first().and_then(|writers| writers.upload.as_ref()) {
+            let layout = &upload.layout;
+            for writers in attempts {
+                let Some(other) = &writers.upload else {
+                    return Err(Error::Cancelled);
+                };
+                if other.pin.repository != pin.repository
+                    || other.pin.epoch != pin.epoch
+                    || other.pin.attempt == pin.attempt
+                    || !other.matches(layout)
+                    || other.closed.load(Ordering::Acquire)
+                {
+                    return Err(Error::Cancelled);
+                }
+            }
+            // Discovery must be durable before the upload pair can drain.
+            // Only a displaced epoch can lose that pair to the owner sweep.
+            pin.protect(
+                layout.store().inner(),
+                layout.global_prefix(),
+                layout.repo_prefix(),
+            )
+            .await?;
+            if attempts.iter().any(|writers| {
+                writers
+                    .upload
+                    .as_ref()
+                    .is_none_or(|claim| claim.closed.load(Ordering::Acquire))
+            }) {
+                return Err(Error::Cancelled);
+            }
+            return Ok(());
+        }
         let mut pairs = Vec::with_capacity(attempts.len());
         for writers in attempts {
             let [global, repo] = writers.leases.as_slice() else {
@@ -141,6 +174,7 @@ impl PublicationLeases {
     #[must_use]
     pub fn gc_writers(&self) -> GcWriters {
         GcWriters {
+            upload: None,
             leases: self.fences.iter().map(|(lease, _)| lease.clone()).collect(),
             rooted: Arc::default(),
         }
@@ -662,79 +696,102 @@ where
     .await
 }
 
-/// Overlapping publishers admitted by one repository owner share paired GC claims.
-/// Bind one instance to one physical repository. No claim survives idle time.
+/// Share GC protection only across overlapping publishers on one Cell owner.
 #[derive(Default)]
 pub struct OwnerAdmission {
     active: tokio::sync::Mutex<Option<Window>>,
 }
 
 struct Window {
-    layout: StoreLayout<Store>,
-    epoch: u64,
     until: Instant,
-    active: Weak<Admission>,
+    borrowers: Weak<()>,
+    upload: Arc<Upload>,
 }
 
-struct Admission {
-    incomplete: AtomicBool,
-    leases: PublicationLeases,
-    lost: CancellationToken,
+struct Upload {
+    layout: StoreLayout<Store>,
+    pin: PublicationPin,
+    closed: AtomicBool,
+}
+
+impl Upload {
+    fn matches(&self, layout: &StoreLayout<Store>) -> bool {
+        self.layout.repo_prefix() == layout.repo_prefix()
+            && self.layout.global_prefix() == layout.global_prefix()
+            && Arc::ptr_eq(self.layout.store().inner(), layout.store().inner())
+    }
+
+    async fn release(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Err(error) = self
+            .pin
+            .retire_pair(
+                self.layout.store().inner(),
+                self.layout.global_prefix(),
+                self.layout.repo_prefix(),
+            )
+            .await
+        {
+            tracing::warn!(%error, "Managed Git upload pins need owner cleanup");
+        }
+    }
 }
 
 impl OwnerAdmission {
     async fn join(
         &self,
         layout: &StoreLayout<Store>,
-        epoch: u64,
-        options: LeaseOptions,
+        pin: PublicationPin,
         cancel: &CancellationToken,
-    ) -> Result<Arc<Admission>, Error> {
+    ) -> Result<(Arc<()>, Arc<Upload>), Error> {
         let mut window = self.active.lock().await;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        // Stop accepting new work well before the first renewal. Even a
-        // continuous stream must drain each generation for GC and handoff.
         let started = Instant::now();
-        if let Some(window) = window.as_ref()
-            && window.epoch == epoch
-            && started < window.until
-            && window.layout.repo_prefix() == layout.repo_prefix()
-            && window.layout.global_prefix() == layout.global_prefix()
-            && Arc::ptr_eq(window.layout.store().inner(), layout.store().inner())
-            && let Some(active) = window.active.upgrade()
+        // Check identity before upgrading. Each strong borrower must participate
+        // in into_inner or a racing final release could leak the pair.
+        if let Some(active) = window.as_ref()
+            && started < active.until
+            && active.upload.pin.repository == pin.repository
+            && active.upload.pin.epoch == pin.epoch
+            && active.upload.matches(layout)
+            && let Some(borrower) = active.borrowers.upgrade()
         {
-            return Ok(active);
+            return Ok((borrower, Arc::clone(&active.upload)));
         }
-        let lost = CancellationToken::new();
-        let leases = PublicationLeases {
-            entries: Vec::new(),
-            holders: BTreeMap::new(),
-            fences: Vec::new(),
-        }
-        .with_gc_fences(layout.store(), layout, options, &lost)
-        .await?;
-        let active = Arc::new(Admission {
-            leases,
-            lost,
-            incomplete: AtomicBool::new(false),
-        });
-        *window = Some(Window {
+        let upload = Arc::new(Upload {
             layout: layout.clone(),
-            epoch,
-            until: started + (options.ttl / 6).min(Duration::from_secs(10)),
-            active: Arc::downgrade(&active),
+            pin,
+            closed: AtomicBool::new(false),
         });
-        Ok(active)
+        if let Err(error) = pin
+            .admit_upload(
+                layout.store().inner(),
+                layout.global_prefix(),
+                layout.repo_prefix(),
+            )
+            .await
+        {
+            upload.release().await;
+            return Err(error.into());
+        }
+        let borrower = Arc::new(());
+        *window = Some(Window {
+            borrowers: Arc::downgrade(&borrower),
+            until: started + Duration::from_secs(10),
+            upload: Arc::clone(&upload),
+        });
+        Ok((borrower, upload))
     }
 
-    /// Keep per-request ref exclusion while borrowing an owner-epoch GC claim.
-    /// Cancellation drains only this operation. Loss of a domain cancels all borrowers.
+    /// Run a Cell-fenced publication with a fresh upload ID distinct from its
+    /// decision. Drain the operation even after cancellation. The Cell must
+    /// reject a displaced owner before any ref CAS can start.
     pub async fn run<T, E, F, Fut>(
         &self,
         layout: &StoreLayout<Store>,
-        epoch: u64,
+        pin: PublicationPin,
         names: impl IntoIterator<Item = String>,
         ttl: Duration,
         cancel: &CancellationToken,
@@ -748,43 +805,28 @@ impl OwnerAdmission {
         let scope = cancel.child_token();
         let options = LeaseOptions::renewing(ttl);
         let refs = acquire_ref_leases(layout.store(), layout, names, options, &scope).await?;
-        let active = match self.join(layout, epoch, options, &scope).await {
+        let (borrower, upload) = match self.join(layout, pin, &scope).await {
             Ok(active) => active,
             Err(error) => {
                 refs.release().await;
                 return Err(error.into());
             }
         };
-        let writers = active.leases.gc_writers();
-        let rooted = Arc::clone(&writers.rooted);
-        let result = if scope.is_cancelled() || active.lost.is_cancelled() {
+        let writers = GcWriters {
+            leases: Vec::new(),
+            upload: Some(Arc::clone(&upload)),
+            rooted: Arc::default(),
+        };
+        let result = if scope.is_cancelled() {
             Err(Error::Cancelled.into())
         } else {
-            let work = operation(writers, scope.clone());
-            tokio::pin!(work);
-            tokio::select! {
-                biased;
-                () = active.lost.cancelled() => {
-                    scope.cancel();
-                    work.await
-                }
-                result = &mut work => result,
-            }
+            operation(writers, scope).await
         };
-        // HTTP success can also report Git rejection. Only an explicit commit
-        // from every borrower permits clock-free CAS release of the shared slots.
-        if !rooted.load(Ordering::Acquire) || result.is_err() || scope.is_cancelled() {
-            active.incomplete.store(true, Ordering::Release);
-        }
-        // Every strong owner calls into_inner. Exactly the last one drains
-        // both heartbeats and releases the slots, including on errors.
+        // A rejected operation can release its upload pair too. An uncertain
+        // Cell decision retains a separate non-expiring recovery pair.
         let release = async move {
-            if let Some(active) = Arc::into_inner(active) {
-                if active.incomplete.load(Ordering::Acquire) || active.lost.is_cancelled() {
-                    active.leases.release().await;
-                } else {
-                    active.leases.release_after_commit().await;
-                }
+            if Arc::into_inner(borrower).is_some() {
+                upload.release().await;
             }
         };
         tokio::join!(release, refs.release());
