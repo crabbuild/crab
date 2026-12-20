@@ -42,8 +42,9 @@ missing marker is repaired before its prepared state is used.
 An exclusive initial import can install its verified run and complete ref map
 in the pristine root with one conditional write. The caller must prove that
 the destination is private and has no per-ref heads. After cutover, only
-checkpoint and maintenance work changes the root. Pushes to distinct existing
-refs share no foreground mutable object.
+checkpoint and maintenance work changes the root. Distinct existing refs
+have independent visibility writes. The first direct writer after a sweep
+also advances [GC history](../../crab-coordination/docs/leases.md#direct-git-publication).
 
 Ref-name creation/deletion acquires independent conflict-domain leases with at
 most 32 admission requests in flight. Each successful claim starts renewal
@@ -95,9 +96,17 @@ ceiling, the writer merges the eligible adjacent pair with the fewest bytes.
 Every resulting run still contains at most 512 capsules; a frontier with no
 eligible pair requires a checkpoint.
 
-Source authentication, immutable upload verification and conditional publication are
-preserved. The worker owns immutable data and cannot publish if its caller is
-cancelled.
+For a pinned direct Git push, `PinnedGitRoot::publish` checks the resulting
+frontier. If the compacted run includes the new leaf, only the compacted
+run needs uploading. A merge of an older prefix can leave the new leaf
+separate. In that case both runs must be stored. Coordinated publication
+always retains the standalone leaf because its repair descriptor names it.
+
+The direct writer records retention for retired sources while it uploads
+and verifies the new runs. Both operations must succeed before the
+conditional ref update. A failure can leave an unreferenced immutable
+object, which remains subject to normal GC. Cancellation before the
+visibility write leaves the old ref intact.
 
 Historical restore publishes a layered checkpoint against the exact fenced
 root. Visibility must authenticate every restored ref and peeled tip. Source
