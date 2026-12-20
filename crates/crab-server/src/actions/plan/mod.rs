@@ -454,32 +454,42 @@ fn steps(
             {
                 *line = Some(loc.at("uses").line);
                 let (name, archive) = catalog::resolve(action)?;
-                let mut args = values(step.get("with"))?;
-                for value in args.values_mut() {
-                    *value = scope.resolve(value)?;
+                let inputs = loc.at("with");
+                if step.contains_key("with") {
+                    *line = Some(inputs.line);
                 }
-                if !match name {
-                    "checkout" => args.iter().all(|(key, value)| match key.as_str() {
-                        "persist-credentials" => {
-                            value.is_boolean() || value == "true" || value == "false"
+                let args = values(step.get("with"))?;
+                if name == "setup-node" && args.is_empty() {
+                    return Err("missing node-version");
+                }
+                for (key, raw) in args {
+                    *line = Some(inputs.at(&key).line);
+                    let value = scope.resolve(&raw)?;
+                    match (name, key.as_str()) {
+                        ("checkout", "persist-credentials") => {
+                            if !(value.is_boolean() || value == "true" || value == "false") {
+                                return Err("invalid persist-credentials");
+                            }
                         }
-                        "path" => value.as_str().is_some_and(checkout_path),
-                        _ => false,
-                    }),
-                    "setup-node" => {
-                        args.len() == 1
-                            && args
-                                .get("node-version")
-                                .is_some_and(|v| v == "22" || v.as_u64() == Some(22))
+                        ("checkout", "path") => {
+                            if !value.as_str().is_some_and(checkout_path) {
+                                return Err("invalid checkout path");
+                            }
+                        }
+                        ("checkout", _) => return Err("unsupported checkout input"),
+                        ("setup-node", "node-version") => {
+                            if value != "22" && value.as_u64() != Some(22) {
+                                return Err("unsupported node-version");
+                            }
+                        }
+                        _ => return Err("unsupported setup-node input"),
                     }
-                    _ => false,
-                } {
-                    return Err("unsupported action inputs");
                 }
                 pins.insert(action.clone(), archive);
             }
             _ => return Err("invalid run or uses step"),
         }
+        *line = Some(loc.at("id").line);
         if let Some(id) = step.get("id")
             && !id
                 .as_str()
@@ -619,6 +629,18 @@ fn build(
                 }
                 "action absent from catalog" | "action revision absent from catalog" => {
                     "Select a revision in the installed action catalog."
+                }
+                "invalid persist-credentials" => "Set persist-credentials to true or false.",
+                "invalid checkout path" => {
+                    "Use a relative workspace path without empty, .. or .git components. Omit path for a root checkout."
+                }
+                "unsupported checkout input" => {
+                    "The checkout planner accepts only path and persist-credentials."
+                }
+                "missing node-version"
+                | "unsupported node-version"
+                | "unsupported setup-node input" => {
+                    "Use node-version 22 for every matrix leg. The setup-node planner accepts no other inputs."
                 }
                 "duplicate YAML key" => "Remove the repeated key in this mapping.",
                 _ => {
@@ -1067,6 +1089,30 @@ jobs:
                 !matches!(value, "maybe" | "false, ref: main"),
                 "{value}"
             );
+        }
+    }
+
+    #[test]
+    fn setup_node_points_to_the_input_that_prevents_admission() {
+        let job = "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4";
+        for (args, line, reason) in [
+            ("", 6, "missing node-version"),
+            ("\n        with: {}", 7, "missing node-version"),
+            (
+                "\n        with:\n          node-version: 24",
+                8,
+                "unsupported node-version",
+            ),
+            (
+                "\n        with:\n          node-version: 22\n          cache: npm",
+                9,
+                "unsupported setup-node input",
+            ),
+        ] {
+            let issue = fixture(&format!("{job}{args}")).err().unwrap();
+            assert_eq!(issue.line, Some(line));
+            assert_eq!(issue.reason, reason);
+            assert!(issue.remediation.contains("node-version 22"));
         }
     }
 

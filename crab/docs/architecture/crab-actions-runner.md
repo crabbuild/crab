@@ -2554,6 +2554,9 @@ The admission fixtures below use the default configuration with execution disabl
   A matrix preview resolved two Ubuntu labels and blocked its dependent.
   A second push changed the output to reference an unknown step. The
   preview returned HTTP 422 with the path, output line and remediation.
+  A third push requested full history with `fetch-depth: 0`. The preview
+  identified the input line, listed supported checkout inputs and left
+  run history empty.
   The dispatch test submitted two matrix legs and a local dependent job.
   The job used `contains(fromJSON(...), github.event_name)` to check a
   list of events, `join` to match the runner input and `startsWith` in its

@@ -443,6 +443,14 @@ Preview always reports `execution_enabled: false`. Review the source
 and the [signed approval scope](../CELLAR.md) before enabling execution.
 Unsupported patterns or a missing comparison return 422.
 
+For an invalid action input, preview and manual dispatch return 422
+with the workflow path, input line and a suggested correction. For
+example, `fetch-depth: 0` points to the `fetch-depth` line. The checkout
+planner accepts only `path` and `persist-credentials`. A workflow requiring
+full history cannot use the current shallow checkout. For setup-node,
+every matrix leg must request Node 22. A missing version points to
+`with` or, when absent, `uses`. No run is queued on rejection.
+
 ### Planning conditions
 
 The Rust planner reads one YAML document from the captured commit. It
