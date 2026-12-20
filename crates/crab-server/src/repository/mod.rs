@@ -97,6 +97,8 @@ pub(crate) struct Repository {
 
 #[derive(Default)]
 struct MaintenanceState {
+    next_move: Option<Instant>,
+    wake: Option<tokio::sync::oneshot::Sender<()>>,
     worker: Option<
         tokio::task::JoinHandle<crate::repository::maintenance::Result<Option<SourceIdentity>>>,
     >,
@@ -112,6 +114,7 @@ pub(crate) enum MaintenanceSchedule {
 }
 
 pub(crate) enum MaintenanceTrigger<'a> {
+    BranchMove,
     Poll(&'a SourceIdentity),
     Repair,
 }
@@ -294,6 +297,8 @@ impl Repository {
         // Keep scheduling serialized until the worker joins, so shutdown
         // cannot release ownership while the previous job is still active.
         let mut state = self.maintenance.lock().await;
+        // Draining must not wait for a scheduled burst window to expire.
+        state.wake.take();
         let Some(task) = state.worker.take() else {
             return Ok(());
         };
@@ -323,7 +328,14 @@ impl Repository {
         trigger: MaintenanceTrigger<'_>,
     ) -> Result<MaintenanceSchedule> {
         let mut state = self.maintenance.lock().await;
+        let branch_move = matches!(trigger, MaintenanceTrigger::BranchMove);
         if matches!(trigger, MaintenanceTrigger::Repair) {
+            // A reader waiting for an index or a namespace change takes
+            // priority over coalescing optional work after branch moves.
+            state.wake.take();
+            state.next_move = None;
+        }
+        if !matches!(trigger, MaintenanceTrigger::Poll(_)) {
             state.completed = None;
         }
         if state
@@ -341,7 +353,9 @@ impl Repository {
             // The worker's exit already forced a control/index probe. Retain the
             // completed source; invalidate would erase completion and reschedule
             // the same epoch.
-            return Ok(MaintenanceSchedule::Completed);
+            if !branch_move {
+                return Ok(MaintenanceSchedule::Completed);
+            }
         }
         if state.worker.is_some() {
             return Ok(MaintenanceSchedule::Running);
@@ -354,16 +368,26 @@ impl Repository {
         {
             return Ok(MaintenanceSchedule::Completed);
         }
-        let permit = match server.maintenance_admission.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => return Ok(MaintenanceSchedule::Deferred),
+        // A burst gets one immediate build and at most one queued rebuild.
+        // Its deadline never slides on new pushes. Waiting uses no permit.
+        let now = Instant::now();
+        let delayed = state.next_move.filter(|at| branch_move && *at > now);
+        let (permit, wake, wait) = if delayed.is_some() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (None, Some(tx), Some(rx))
+        } else {
+            let Ok(permit) = server.maintenance_admission.clone().try_acquire_owned() else {
+                return Ok(MaintenanceSchedule::Deferred);
+            };
+            (Some(permit), None, None)
         };
+        let cancel = server.cancellation.clone();
         let probes = self.browse_probes.clone();
         let maintenance = maintenance::run(
             self.layout.clone(),
             Arc::clone(&server.maintenance_admission),
-            Some(permit),
-            server.cancellation.clone(),
+            permit,
+            cancel.clone(),
             maintenance::Pass::BackgroundMaintenance,
             crate::billing::root_transitions::observer(server, self)?,
             Some(maintenance::ProjectionContext {
@@ -378,7 +402,16 @@ impl Repository {
         );
         *state = MaintenanceState {
             completed: None,
+            wake,
+            next_move: branch_move.then(|| delayed.unwrap_or(now) + Duration::from_secs(30)),
             worker: Some(tokio::spawn(async move {
+                if let (Some(at), Some(wait)) = (delayed, wait) {
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(maintenance::Error::Cancelled),
+                        _ = wait => {},
+                        () = tokio::time::sleep_until(at.into()) => {},
+                    }
+                }
                 let result = maintenance.await;
                 // However the build ended, readers re-probe what it left, and
                 // first-page reads waiting on it stop waiting.

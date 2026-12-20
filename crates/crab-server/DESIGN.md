@@ -995,6 +995,16 @@ cannot reject or undo accepted refs. A subsequent Git fetch independently
 opens a verified snapshot. The separate default-branch operation still
 attempts a readiness reopen after changing symbolic HEAD.
 
+For moves of one existing personal branch, the first request can start
+maintenance immediately. Subsequent moves share a rebuild scheduled up to
+30 seconds later per repository. Further pushes do not extend that timer.
+A waiting job holds no admission permit and opens its view when it runs.
+Explicit repair and shutdown wake the timer. Branch creation and deletion,
+tags, multi-ref updates and organization repositories keep normal scheduling.
+Active builds still finish under the existing worker and sweep rules.
+A busy repository can therefore show pending browse indexes for longer.
+Foreground checkpoints and publication fencing are independent of this timer.
+
 The three-minute maintenance budget applies only to catalog-only publication.
 When Cell-backed Git browsing is enabled, the worker keeps one immutable
 projection rebuild alive until it completes; cancelling and restarting a large

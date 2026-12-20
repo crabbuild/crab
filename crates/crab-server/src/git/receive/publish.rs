@@ -1557,11 +1557,18 @@ async fn report_committed(
     // Fresh Git reads verify their own snapshot and the maintenance worker
     // opens its own view, so reopening here only prolongs the writer leases.
     entry.invalidate().await;
-    if !defer_readiness
-        && let Err(error) = entry
-            .schedule_maintenance(server, MaintenanceTrigger::Repair)
-            .await
-    {
+    let trigger = match request.updates.as_slice() {
+        [update]
+            if entry.owning_organization().is_none()
+                && update.name.starts_with("refs/heads/")
+                && update.old.is_some()
+                && update.new.is_some() =>
+        {
+            MaintenanceTrigger::BranchMove
+        }
+        _ => MaintenanceTrigger::Repair,
+    };
+    if !defer_readiness && let Err(error) = entry.schedule_maintenance(server, trigger).await {
         tracing::warn!(repository = %entry.id, ?error, "committed Git maintenance pending");
     }
     let mut bytes = Vec::new();

@@ -219,7 +219,10 @@ A new branch made 24 writes and 0.2 MB, against 308 and
 Repository Cell LTX fell from 2,565 writes and 488 MB to 448 writes and 25 MB.
 
 Refs are still copied per epoch. Repositories with many refs pay that cost on
-every push. That is the next candidate if measurements show it matters.
+each rebuild. The [maintenance scheduler](../DESIGN.md#keep-readiness-separate-from-acceptance)
+can combine successive moves of existing personal branches into one rebuild.
+This trades up to 30 seconds of scheduling delay for fewer index and Cell
+writes during a burst. Explicit repairs can wake the waiting job.
 
 ## Tests
 
