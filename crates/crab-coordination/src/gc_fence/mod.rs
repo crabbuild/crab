@@ -32,7 +32,7 @@ mod tests;
 mod upgrade;
 mod writer;
 pub use inspection::{CoordinationHolderKind, DomainInspection, inspect_domain};
-pub use publication_pin::PublicationPin;
+pub use publication_pin::{DirectGitPin, PublicationPin};
 use state::*;
 pub use upgrade::upgrade_gc_fence;
 

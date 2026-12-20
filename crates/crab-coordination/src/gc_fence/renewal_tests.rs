@@ -9,6 +9,7 @@ struct PausedUpdateStore {
     lose_response: AtomicBool,
     pause_get_path: Mutex<Option<String>>,
     clock_advance_secs: std::sync::atomic::AtomicU64,
+    list_age_secs: std::sync::atomic::AtomicU64,
     requests: std::sync::Mutex<Vec<&'static str>>,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
@@ -97,7 +98,12 @@ impl ObjectStore for PausedUpdateStore {
         prefix: Option<&Path>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
-        self.inner.list(prefix)
+        use futures_util::TryStreamExt;
+        let age = Duration::from_secs(self.list_age_secs.load(Ordering::SeqCst));
+        Box::pin(self.inner.list(prefix).map_ok(move |mut meta| {
+            meta.last_modified -= age;
+            meta
+        }))
     }
 
     async fn list_with_delimiter(
@@ -701,4 +707,43 @@ async fn lost_activation_response_leaves_the_committed_generation_readable() {
         .await
         .unwrap();
     admitted.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn abandoned_direct_pin_needs_full_quarantine_on_both_clocks() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    ready_control(&store, &gc_fence_path("repo").unwrap())
+        .await
+        .unwrap();
+    let pin = DirectGitPin::acquire(&store, "repo", ".crab")
+        .await
+        .unwrap()
+        .unwrap();
+    let horizon = DEFAULT_GC_FENCE_QUARANTINE + DEFAULT_GC_FENCE_TTL;
+    backend
+        .clock_advance_secs
+        .store(horizon.as_secs() + 1, Ordering::SeqCst);
+    assert!(matches!(
+        PublicationHandoff::acquire(&store, "repo").await,
+        Err(CoordinationError::GcFenceHeld { sweep: false, .. })
+    ));
+    drop(pin);
+    backend.clock_advance_secs.store(0, Ordering::SeqCst);
+    backend
+        .list_age_secs
+        .store(horizon.as_secs() + 1, Ordering::SeqCst);
+    PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .abort()
+        .await
+        .unwrap();
+    backend.list_age_secs.store(0, Ordering::SeqCst);
+    GcFenceLease::acquire_sweep(&store, "repo", TTL)
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
 }

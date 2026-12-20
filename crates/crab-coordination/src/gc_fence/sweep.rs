@@ -135,12 +135,7 @@ async fn finish(
     );
     // The owned lease releases control if the scan is cancelled or fails.
     // A sweep is never exposed before every slot is checked.
-    let admission = async {
-        let epoch = scan(&lease.inner, &control).await?;
-        super::publication_pin::ensure_empty(store, domain).await?;
-        Ok(epoch)
-    };
-    let writer_epoch = match admission.await {
+    let writer_epoch = match scan(&lease.inner, &control).await {
         Ok(epoch) => epoch,
         Err(error) => {
             let _ = lease.release().await;
@@ -185,6 +180,9 @@ async fn scan(inner: &LeaseInner, control: &Control) -> Result<u64> {
             .checked_add(epoch)
             .ok_or_else(|| malformed(&key, "writer history sum exhausted"))?;
     }
+    // Reuse the sweep's backend sample. Validate gate ownership after
+    // listing and any abandoned pin cleanup, before exposing the sweep.
+    super::publication_pin::ensure_empty(&inner.store, &inner.domain, control.epoch, now).await?;
     validate(inner).await?;
     Ok(history)
 }

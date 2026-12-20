@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use crab_staging::StagingAreaReadOnly;
+use crab_write::capsule_protocol::PinnedGitRoot;
 use crab_xet::hash::MerkleHash;
 use gix_object::{Exists, Find, FindHeader};
 use tokio_util::sync::CancellationToken;
@@ -194,8 +195,28 @@ async fn push_in_batches(
     Option<crab_read::capsule_protocol::CapsuleRefView>,
     BTreeMap<String, String>,
 )> {
-    let view = match Box::pin(run_inner(
+    // An advertisement obtained before the pin cannot prove a stable ref
+    // epoch. Helper pushes and compound transactions retain full validation.
+    let pin = if advertised.is_none()
+        && specs.len() == 1
+        && !specs[0].src.is_empty()
+        && config.protected_push.is_none()
+        && config.active_active_replication.is_none()
+        && config.mirror_plan_id.is_none()
+    {
+        check_cancelled(cancel)?;
+        PinnedGitRoot::open(crab_storage::StoreLayout::with_global_prefix(
+            store.as_storage().clone(),
+            router.repo_prefix().to_owned(),
+            router.global_prefix().to_owned(),
+        ))
+        .await?
+    } else {
+        None
+    };
+    let attempt = Box::pin(run_inner(
         config,
+        pin.as_ref(),
         specs,
         store,
         router,
@@ -207,8 +228,15 @@ async fn push_in_batches(
         metrics,
         cancel,
     ))
-    .await?
+    .await;
+    if let Some(pin) = pin
+        && let Err(error) = pin.release().await
     {
+        // The ref may already be committed. Sweep recovery can retire this
+        // unique pin after quarantine without retrying the publication.
+        tracing::warn!(%error, "direct Git pin cleanup failed");
+    }
+    let view = match attempt? {
         Attempt::Finished {
             result,
             view,
@@ -316,6 +344,7 @@ fn with_unattempted(mut committed: PushResult, specs: &[PushSpec], error: CrabEr
 )]
 async fn run_inner(
     config: &PushConfig,
+    pin: Option<&PinnedGitRoot>,
     specs: &[PushSpec],
     store: &crate::storage::store::Store,
     router: &crate::storage::StoreLayout,
@@ -347,7 +376,10 @@ async fn run_inner(
     let view = match advertised {
         Some(view) => view,
         None => {
-            let root = crab_write::capsule_protocol::open_root(&layout).await?;
+            let root = match pin {
+                Some(pin) => pin.root().clone(),
+                None => crab_write::capsule_protocol::open_root(&layout).await?,
+            };
             let requested_refs = specs
                 .iter()
                 .map(|spec| spec.dst.clone())
@@ -452,7 +484,7 @@ async fn run_inner(
             );
             continue;
         }
-        let update = RefUpdate {
+        let mut update = RefUpdate {
             ref_name: spec.dst.clone(),
             old_sha: current.clone(),
             new_sha: new_oid.clone(),
@@ -490,6 +522,9 @@ async fn run_inner(
                 continue;
             }
             if is_fast_forward {
+                // The expected tip was matched and ancestry proven. A lease on
+                // its own does not make the pack a forced replacement.
+                update.force = spec.force;
                 fast_forward_refs.insert(spec.dst.clone());
             }
         }
@@ -713,9 +748,15 @@ async fn run_inner(
         pointers = prepared.pointers.len(),
         "prepared capsule-protocol Git payload"
     );
-    // Even a plain Git push can race an online handoff. Its ref must stay
-    // under the same writer admission as Xet and LFS until visibility.
-    let gc_writer = if config.protected_push.is_some() {
+    // Only an exact, Git-only fast-forward can use repository-only admission.
+    // Shared uploads still need renewable protection through hint publication.
+    let pin = pin.filter(|pin| {
+        prepared.pointers.is_empty()
+            && prepared.lfs_delta_empty
+            && fast_forward_refs.len() == 1
+            && pin.live()
+    });
+    let gc_writer = if config.protected_push.is_some() || pin.is_some() {
         None
     } else {
         use crate::maintenance::GcWriterLeases;
@@ -908,6 +949,7 @@ async fn run_inner(
                             capsule,
                             &payload_objects,
                             &commit_push_ref_head_bases,
+                            None,
                             &scoped,
                         )
                         .await
@@ -923,6 +965,7 @@ async fn run_inner(
                     capsule,
                     &payload_objects,
                     &push_ref_head_bases,
+                    pin,
                     cancel,
                 )
                 .await
@@ -1131,6 +1174,7 @@ async fn publish_capsule(
     capsule: crab_metadata::capsule_protocol::Capsule,
     payload_objects: &[String],
     push_ref_head_bases: &BTreeMap<String, Option<(Bytes, crab_storage::ETag)>>,
+    pin: Option<&PinnedGitRoot>,
     cancel: &CancellationToken,
 ) -> Result<CapsulePublishAttempt> {
     check_cancelled(cancel)?;
@@ -1162,7 +1206,12 @@ async fn publish_capsule(
             if cancel.is_cancelled() {
                 return Err(crab_write::WriteError::Cancelled);
             }
-            crab_write::capsule_protocol::publish_prepared(layout, prepared).await
+            match pin {
+                Some(pin) => pin.publish(prepared).await,
+                None => crab_write::capsule_protocol::publish_prepared(layout, prepared)
+                    .await
+                    .map(|_| ()),
+            }
         }
         .await;
         return match publish {

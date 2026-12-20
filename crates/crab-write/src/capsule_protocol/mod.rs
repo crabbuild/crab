@@ -132,6 +132,79 @@ pub async fn open_root(router: &StoreLayout<Store>) -> Result<RootSnapshot> {
     Ok(load_root(router).await?)
 }
 
+/// Root read after writer admission, held through one direct Git ref CAS.
+#[must_use]
+pub struct PinnedGitRoot {
+    pin: crab_coordination::DirectGitPin,
+    layout: StoreLayout<Store>,
+    root: RootSnapshot,
+}
+
+impl PinnedGitRoot {
+    /// Capture only after the pin excludes restores, sweeps and publication handoffs.
+    pub async fn open(layout: StoreLayout<Store>) -> Result<Option<Self>> {
+        let Some(pin) = crab_coordination::DirectGitPin::acquire(
+            layout.store().inner(),
+            layout.repo_prefix(),
+            layout.global_prefix(),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        match open_root(&layout).await {
+            Ok(root) => Ok(Some(Self { pin, layout, root })),
+            Err(error) => {
+                pin.release().await?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Snapshot whose repository and ref epoch remain fixed until release.
+    pub fn root(&self) -> &RootSnapshot {
+        &self.root
+    }
+
+    /// Long preparation must switch to renewable admission before uploading.
+    pub fn live(&self) -> bool {
+        self.pin.live()
+    }
+
+    /// Commit one exact successor. A restore must close admission and drain
+    /// pins before rotating the ref epoch, so no final root GET is necessary.
+    pub async fn publish(&self, prepared: PreparedCapsulePublication) -> Result<()> {
+        let PreparedCapsulePublication {
+            base,
+            transaction,
+            mut refs,
+            ..
+        } = prepared;
+        if refs.len() != 1
+            || transaction.plan_id().is_some()
+            || base.record().digest() != self.root.record().digest()
+        {
+            return Err(WriteError::Internal(
+                "publication does not match pinned root".into(),
+            ));
+        }
+        let head = refs.remove(0);
+        if !self.live() {
+            return Err(WriteError::Cancelled);
+        }
+        commit_single_ref(&self.layout, head).await?;
+        if !self.live() {
+            verify_ref_epoch(&self.layout, &base).await?;
+        }
+        Ok(())
+    }
+
+    /// Release after draining the visibility write, even on rejection.
+    pub async fn release(self) -> Result<()> {
+        Ok(self.pin.release().await?)
+    }
+}
+
 /// Atomically retarget HEAD without serializing ordinary per-ref publication.
 pub async fn retarget_head(
     router: &StoreLayout<Store>,

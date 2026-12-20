@@ -852,6 +852,7 @@ async fn seed_literal_history(fixture: &PolicyFixture) -> (Vec<u8>, gix_hash::Ob
             capsule,
             &[],
             &BTreeMap::new(),
+            None,
             &CancellationToken::new(),
         )
         .await

@@ -67,6 +67,8 @@ pub struct CountingObjectStore {
     metered_prefix: std::sync::Mutex<Option<Path>>,
     metered_response_bytes: AtomicU64,
     puts: AtomicUsize,
+    deletes: AtomicUsize,
+    lists: AtomicUsize,
     copies: AtomicUsize,
     multipart_starts: AtomicUsize,
     body_reads_enabled: AtomicBool,
@@ -88,6 +90,8 @@ impl CountingObjectStore {
             metered_prefix: std::sync::Mutex::new(None),
             metered_response_bytes: AtomicU64::new(0),
             puts: AtomicUsize::new(0),
+            deletes: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
             copies: AtomicUsize::new(0),
             multipart_starts: AtomicUsize::new(0),
             body_reads_enabled: AtomicBool::new(true),
@@ -181,6 +185,16 @@ impl CountingObjectStore {
         self.puts.load(Ordering::Acquire)
     }
 
+    /// Count direct single-object requests and LIST or delete stream calls.
+    pub fn request_count(&self) -> usize {
+        self.requests().len()
+            + self.put_requests()
+            + self.copy_requests()
+            + self.multipart_starts.load(Ordering::Acquire)
+            + self.deletes.load(Ordering::Acquire)
+            + self.lists.load(Ordering::Acquire)
+    }
+
     /// Return the number of attempted copies, including rejected creates.
     #[must_use]
     pub fn copy_requests(&self) -> usize {
@@ -201,6 +215,8 @@ impl CountingObjectStore {
         self.response_bytes.store(0, Ordering::Release);
         self.metered_response_bytes.store(0, Ordering::Release);
         self.puts.store(0, Ordering::Release);
+        self.deletes.store(0, Ordering::Release);
+        self.lists.store(0, Ordering::Release);
         self.copies.store(0, Ordering::Release);
         self.multipart_starts.store(0, Ordering::Release);
         self.requests.lock().map_or_else(
@@ -316,14 +332,17 @@ impl ObjectStore for CountingObjectStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.deletes.fetch_add(1, Ordering::AcqRel);
         self.inner.delete_stream(locations)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.lists.fetch_add(1, Ordering::AcqRel);
         self.inner.list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.lists.fetch_add(1, Ordering::AcqRel);
         self.inner.list_with_delimiter(prefix).await
     }
 

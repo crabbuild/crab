@@ -27,7 +27,6 @@ use crate::git::push::{
 };
 use crate::git::remote_helper::{AGENT_REBASE_FETCH_REF_FILTERING_ENV, PushSpec};
 use crate::git::url::CrabUrl;
-use crate::replication::StoreResolver;
 
 const INTEGRATION_RETRY_BACKOFF_BASE: Duration = Duration::from_millis(250);
 const INTEGRATION_RETRY_BACKOFF_CAP: Duration = Duration::from_secs(3);
@@ -592,49 +591,45 @@ async fn run_push_once(
             start.elapsed(),
         );
     }
-    let (read_store, router, root) = if config.auth.provider
-        == crate::core::config::AuthProvider::CrabAuth
-    {
-        // Crab Auth deliberately rejects direct `push` credentials. Read the
-        // v2 root with a fetch grant, then obtain the scoped upload grant below.
-        match crate::auth::build_repository_url_store_with_root(
-            &config,
-            parsed_url.clone(),
-            "fetch",
-            cancel,
-        )
-        .await
+    // Crab Auth reads with a fetch grant before obtaining the scoped upload
+    // grant below. A direct push must pin the repository before reading its root.
+    let protected = config.auth.provider == crate::core::config::AuthProvider::CrabAuth;
+    let operation = if protected { "fetch" } else { "push" };
+    let selection = async {
+        let store =
+            crate::auth::build_store(&config, parsed_url.clone(), operation, cancel).await?;
+        let router = crate::storage::StoreLayout::new(store.clone(), parsed_url.repo_path.clone());
+        let root = if !protected
+            && !args.follow_tags
+            && !args.dry_run
+            && specs.len() == 1
+            && !specs[0].src.is_empty()
+            && push_config.active_active_replication.is_none()
         {
-            Ok((store, root)) => {
-                let router =
-                    crate::storage::StoreLayout::new(store.clone(), parsed_url.repo_path.clone());
-                (store, router, root)
-            }
-            Err(error) => {
-                return retryable.fail(
-                    error,
-                    PushFailureStage::StoreResolve,
-                    &specs,
-                    start.elapsed(),
-                );
-            }
-        }
-    } else {
-        let selection = match StoreResolver::new(&config, &parsed_url, cancel)
-            .write_store("push")
-            .await
-        {
-            Ok(selection) => selection,
-            Err(error) => {
-                return retryable.fail(
-                    error,
-                    PushFailureStage::StoreResolve,
-                    &specs,
-                    start.elapsed(),
-                );
-            }
+            crate::core::cdn::verify_qualification_target(
+                store.as_storage(),
+                router.repo_prefix(),
+            )?;
+            None
+        } else {
+            Some(
+                crate::auth::open_repository_root(&store, router.repo_prefix(), &remote_url)
+                    .await?,
+            )
         };
-        (selection.store, selection.router, selection.capsule_root)
+        Ok((store, router, root))
+    }
+    .await;
+    let (read_store, router, root) = match selection {
+        Ok(stores) => stores,
+        Err(error) => {
+            return retryable.fail(
+                error,
+                PushFailureStage::StoreResolve,
+                &specs,
+                start.elapsed(),
+            );
+        }
     };
     let caching_store = match crab_cache_store::CachingStore::new(read_store.clone(), &config.cache)
     {
@@ -656,37 +651,42 @@ async fn run_push_once(
         .collect::<BTreeSet<_>>();
     // Read-only previews retain stable captures. Publishers freshly revalidate
     // edited heads, so unrelated ref movement need not restart tag discovery.
-    let capsule_view = match (args.follow_tags, args.dry_run) {
-        (true, false) => {
-            crab_read::capsule_protocol::open_ref_view_from_root_for_push_discovery(
-                &capsule_layout,
-                root,
-            )
-            .await?
+    let capsule_view = if let Some(root) = root {
+        let view = match (args.follow_tags, args.dry_run) {
+            (true, false) => {
+                crab_read::capsule_protocol::open_ref_view_from_root_for_push_discovery(
+                    &capsule_layout,
+                    root,
+                )
+                .await?
+            }
+            (true, true) => {
+                crab_read::capsule_protocol::open_ref_view_from_root(&capsule_layout, root).await?
+            }
+            (false, true) => {
+                crab_read::capsule_protocol::open_ref_view_from_root_for_refs(
+                    &capsule_layout,
+                    root,
+                    &requested_refs,
+                )
+                .await?
+            }
+            (false, false) => {
+                crab_read::capsule_protocol::open_ref_view_from_root_for_push(
+                    &capsule_layout,
+                    root,
+                    &requested_refs,
+                )
+                .await?
+            }
+        };
+        if args.follow_tags {
+            retain_missing_follow_tags(&mut specs, &explicit_destinations, view.refs());
         }
-        (true, true) => {
-            crab_read::capsule_protocol::open_ref_view_from_root(&capsule_layout, root).await?
-        }
-        (false, true) => {
-            crab_read::capsule_protocol::open_ref_view_from_root_for_refs(
-                &capsule_layout,
-                root,
-                &requested_refs,
-            )
-            .await?
-        }
-        (false, false) => {
-            crab_read::capsule_protocol::open_ref_view_from_root_for_push(
-                &capsule_layout,
-                root,
-                &requested_refs,
-            )
-            .await?
-        }
+        Some(view)
+    } else {
+        None
     };
-    if args.follow_tags {
-        retain_missing_follow_tags(&mut specs, &explicit_destinations, capsule_view.refs());
-    }
     if args.dry_run {
         print_dry_run(&remote_name, &remote_url, &specs);
         let integration =
@@ -735,7 +735,7 @@ async fn run_push_once(
         &specs,
         &publish_store,
         &publish_router,
-        Some(capsule_view),
+        capsule_view,
         &config.transfer_hide_refs,
         staging.reader(),
         caching_store.as_ref(),
@@ -745,6 +745,18 @@ async fn run_push_once(
     .await
     {
         Ok((result, _)) => result,
+        Err(CrabError::NotFound { path })
+            if path == capsule_layout.capsule_root_path().to_string() =>
+        {
+            return retryable.fail(
+                CrabError::RepositoryNotInitialized {
+                    url: remote_url.clone(),
+                },
+                PushFailureStage::StoreResolve,
+                &specs,
+                start.elapsed(),
+            );
+        }
         Err(error) => {
             let stage = push_error_failure_stage(&error);
             return retryable.fail(error, stage, &specs, start.elapsed());
