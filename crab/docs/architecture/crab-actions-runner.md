@@ -2706,10 +2706,27 @@ server configuration, credentials, media, Docker state and bucket.
 Expect the same dispatch receipt, jobs, artifact metadata, ZIP bytes
 and every sealed log page. No sandbox may start during replay.
 
-On the same ARM64 setup the trial passed in 69 seconds. It read six
-log pages before shutdown and six after restart. The ZIP was 300,206
-bytes. See [replacement after disk loss](#replacement-after-disk-loss)
-for the separate trial with a running job.
+The original six-page trial took 69 seconds. On 2026-12-20 the
+object-backed log trial on ARM64 took 105 seconds with Cellar 0.2.4,
+an 8 GiB Linux VM, gVisor and a separate RustFS process. It used the
+Actions changes over `35d547762ef` and test-signed media pinned to
+`981ae4f886a`. The expanded fixture replayed all eight pages and the
+300,206-byte ZIP from an empty local Cellar directory. An independent
+read of the disposable bucket found eight page objects totaling 3,236
+bytes. Line arrays contained only redactions and approved indexes.
+
+The worker-loss trial took 218.7 seconds. The guard stopped the first
+sandbox before restart. The server recovered the cancelled submission,
+released its claim and completed a fresh run. The same eight pages and
+ZIP survived the next restart. See
+[replacement after disk loss](#replacement-after-disk-loss) for the
+separate trial with a running job.
+
+With `--split late` the controller held the pending job without Docker.
+The private runner joined after dispatch. Both jobs, all eight log
+pages and the ZIP replayed after restart in a 226.7-second trial.
+These were separate processes in one VM. The [runner loss
+gate](#private-runner-qualification) remains open.
 
 An earlier single-image qualification key verified the cached ARM64 base manifest
 `sha256:07b2e8de9e0a6a879578d0103012b6cea1317f765d92d9e163ab72efc25d9da4`
