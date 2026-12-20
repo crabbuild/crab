@@ -155,6 +155,7 @@ fn dependency_kind(source: &crab_read::dependency_proof::DependencyProofError) -
 fn coordination_kind(source: &crab_coordination::CoordinationError) -> ErrorKind {
     use crab_coordination::CoordinationError as C;
     match source {
+        C::RefGrant { source } => crate::remote_error::metadata_kind(source),
         C::ObjectStore { source, .. } => crate::remote_error::object_store_kind(source),
         C::PushLockHeld { .. }
         | C::GcFenceHeld { .. }
