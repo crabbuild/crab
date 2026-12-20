@@ -77,6 +77,17 @@ performs one final `CapsuleRun::compact` on a blocking worker. Ordinary push and
 coordinated repair share this path. Four equal-level tail runs can fold early
 when their combined input is at most 1 MiB.
 
+For consecutive updates under one live direct pin, the CLI can consume
+the previous confirmed head and provider token. A new ref CAS must use
+that exact token. A repeated tip needs a fresh read. An uncertain commit
+prevents further publication and preserves the pin for quarantine.
+
+A stream with recent verified leaves uses a 16-way early fold. It keeps
+at most 15 previous leaves with at most 1 MiB of encoded data for that
+fold, keyed by exact run hash. Other inputs come from storage. This
+reduces retention writes during bursts at the cost of more individual
+runs for readers between folds.
+
 Every older carry must fit that same
 budget, so small appends do not repeatedly copy large historical runs. Larger
 inputs retain the ordinary 32-way tier boundaries, accounting for the level of

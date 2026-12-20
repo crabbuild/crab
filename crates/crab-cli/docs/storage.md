@@ -99,6 +99,29 @@ commit can delay a switch or collection for up to five minutes plus a
 See [direct Git publication](../../crab-coordination/docs/leases.md#direct-git-publication)
 for the recovery rules.
 
+### Stream consecutive Git updates
+
+For a producer that needs each commit published independently, keep one
+CLI process open for an existing branch. In a checkout with two new
+linear commits on top of the remote tip, run the following.
+
+```sh
+git rev-parse HEAD^ HEAD | crab push origin --stdin refs/heads/main
+git ls-remote origin refs/heads/main
+```
+
+Send one full lowercase commit ID per line. Wait for `ok <id>` before
+sending the next ID. The final remote tip should match `git rev-parse HEAD`.
+Close stdin when done. The first failure stops the process. Earlier
+acknowledgments remain committed. If the connection breaks, check the
+remote tip before resuming.
+
+Use a separate push for new branches, rewrites, new Xet or LFS content,
+protected remotes and active-active replication. The stream keeps its
+startup configuration and reopens storage admission after one second
+idle or before the next update after ten seconds of continuous use.
+Closing the stream lets a waiting handoff or collection proceed.
+
 ## Hand off a live repository
 
 Crab Server and the standalone CLI can switch publication in place when

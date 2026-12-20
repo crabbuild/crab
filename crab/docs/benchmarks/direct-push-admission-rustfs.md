@@ -180,3 +180,96 @@ The first compacting push after GC took 18 calls, down from 20. In a
 separate trial a relay rejected the compacted upload. The writer never
 issued the ref PUT, released its pin and left the old tip visible. A retry
 succeeded and a second collection and restart preserved Git, Xet and LFS.
+
+## Sequential updates under a shared pin
+
+Compare the previous release build from `11d0c636c15` (the code merged in
+#991) with `3e01bb62af2` built on `3de7c2246ce`. Both used the no-FUSE
+release features above and the same local RustFS version. The stream is
+[opt-in](../../../crates/crab-cli/docs/storage.md#stream-consecutive-git-updates).
+Ordinary one-shot pushes still acquire and release their own pin.
+
+1. Use separate prefixes in one disposable bucket. For each variant seed
+   500 random 8 KiB files and a one-byte file. Push main, then 16 worker
+   branches at the same tip. Precommit linear one-byte edits. Use independent
+   Git checkouts and homes with a local read-only Git object source.
+2. Barrier-start a wave on separate branches at each width. Use 16 updates
+   per writer at widths 1 and 2, then eight each at 4, 8 and 16. Continue
+   each branch from its last acknowledged tip. Reverse variant order
+   between widths. Repeat widths 1 and 2 through a per-writer HTTP relay
+   just after their direct wave, reversing order again.
+3. For the baseline, launch one `crab push origin <oid>:refs/heads/w0` per
+   commit. For the candidate launch `crab push origin --stdin refs/heads/w0`
+   once per wave. Substitute each worker's branch. Send the next ID only
+   after receiving `ok <oid>`. Count launch in the first latency and EOF,
+   cleanup and process exit in throughput. No latency divides batch duration
+   by update count.
+4. Check the bucket for pins, remove all writers and clone into a fresh
+   home. Compare all worker tips, the 500 seed files and strict fsck.
+
+### Direct waves
+
+Each build published 272 timed updates. Values are pushes/s and latency
+in milliseconds from submission through acknowledgment or one-shot exit.
+
+| Writers | One-shot/s | p50 | p95 | Stream/s | p50 | p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.79 | 955 | 3984 | 1.58 | 522 | 1654 |
+| 2 | 2.13 | 723 | 2230 | 4.37 | 332 | 1249 |
+| 4 | 2.45 | 1239 | 3524 | 3.91 | 855 | 1658 |
+| 8 | 4.01 | 1651 | 3777 | 6.31 | 947 | 2456 |
+| 16 | 6.46 | 2349 | 3435 | 6.49 | 1914 | 5843 |
+
+No direct update finished within 100 ms. Throughput flattened at 16
+writers and p95 increased. The shared Mac was running concurrent builds.
+A separate single-writer trace measured a median 237 ms across the two
+serial PUTs of each three-call update. The median time outside the relay's
+requests was 82 ms. These medians are independent.
+
+### Traced waves
+
+| Metric | One-shot | Stream |
+| --- | ---: | ---: |
+| Calls for 16 updates at one writer | 172 | 62 |
+| Calls for 32 updates at two writers | 344 | 170 |
+| GET / PUT / DeleteObjects | 300 / 168 / 48 | 116 / 111 / 5 |
+| Total / mean per update | 516 / 10.75 | 232 / 4.83 |
+| Request / response bytes | 4,219,545 / 7,227,602 | 3,555,138 / 5,152,137 |
+| Final visible bytes after all waves | 26,130,212 | 16,181,393 |
+
+The relay saw no HEAD or LIST calls. Forty of 48 streamed updates used
+three requests each. RustFS received the immutable capsule PUT, its
+verification GET and the conditional ref PUT. Three openers used seven
+calls each. Five compactions used 12–20 including any readmission.
+Both two-writer traces crossed the ten-second limit, retired their pins
+and reopened before the next update. Counts include all five pin deletions.
+The four-call target holds for ordinary successors. It is not a cap on
+individual updates or the mixed workload. Wider folds can leave more
+individual runs to read between compactions.
+
+Both clones passed all comparisons. In a separate live trial the stream
+released its idle pin and rejected the next update after handoff. After
+switching back and collecting the repository, a valid update followed by
+invalid input committed only the acknowledged prefix. A new Xet payload
+required a separate one-shot push. A second collection and fresh clone
+preserved the Git tip, Xet and LFS payloads and passed strict fsck.
+
+### Repeat at low concurrency
+
+A fresh two-branch fixture repeated the one- and two-writer waves. Each
+build contributed another 48 timed and 48 traced pushes. Both cold clones
+passed the same checks.
+
+| Writers | One-shot/s | p50 | p95 | Stream/s | p50 | p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.31 | 642 | 2070 | 1.94 | 412 | 1434 |
+| 2 | 2.50 | 547 | 2775 | 3.02 | 330 | 2149 |
+
+The baseline used 516 calls again. No stream needed readmission in these
+traced waves. Each set of 16 updates used 62 calls including cleanup.
+The 186 calls comprised 78 GETs, 105 PUTs and three DeleteObjects.
+Forty-two updates used three calls, three used seven and three used 12.
+Across both experiments, 82 of 96 streamed updates used three calls and
+the overall average was 4.35. Reaching two calls would require a qualified
+integrity guarantee for immutable uploads or a different publication
+protocol. The RustFS adapter still reads each new capsule back.
