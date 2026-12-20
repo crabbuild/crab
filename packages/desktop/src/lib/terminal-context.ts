@@ -4,7 +4,7 @@ import { resolveScope } from "./hydrateScope";
 import { isCommit, type AgentRun } from "./terminal-runs";
 import type { WorkflowRunState } from "./workflow-types";
 
-interface Selection {
+export interface Selection {
   pr?: Pick<PullRequestDetail, "number" | "title" | "status" | "target_branch" | "source_branch" | "head_sha"> & { paths: string[]; total: number } | null;
   diff?: { path?: string; base?: string | null; head?: string | null; comparison: string; pr?: number;
     start?: number; end?: number; side?: string; endSide?: string; worktree?: string | null } | null;
@@ -22,6 +22,10 @@ interface Selection {
 type RecentRun = WorkflowRunState & { path: string };
 const recent = new Map<string, RecentRun[]>();
 const selection = new Map<string, Selection>();
+
+export function currentSelection(id: string) {
+  return selection.get(id) ?? {};
+}
 
 export function rememberSelection(id: string, fields: Selection) {
   selection.set(id, { ...selection.get(id), ...fields });
@@ -55,6 +59,12 @@ async function storage(id: string, action: string, path?: string) {
   const { items, summary } = await rpc.hydrationStatus(id);
   if (action === "summary") return { summary, count: items.length };
   const entry = items.find(item => item.path === path);
+  if (action === "compare" && path) {
+    const versions = await window.crab.termStorage(id, path);
+    const current = entry?.state === "hydrated" ? entry.logical : versions.working?.size;
+    return { ...versions, hydration: entry?.state ?? null, logicalDelta: current === undefined || !versions.head
+      ? null : current - versions.head.size };
+  }
   if (action === "inspect" && path) return { path, ...await rpc.stat(id, path), hydration: entry ?? null };
   if (action === "estimate") {
     if (path && !entry) throw new Error("Choose a tracked pointer");

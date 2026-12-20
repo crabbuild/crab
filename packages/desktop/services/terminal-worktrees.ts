@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { constants, open, lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { checkoutSnapshot, type WorkingFile } from "./terminal-checkpoints";
+import { pointerMetadata, checkoutSnapshot, type WorkingFile } from "./terminal-checkpoints";
 
 const execute = promisify(execFile);
 async function git(cwd: string, ...args: string[]) {
@@ -70,4 +70,71 @@ export async function reviewCheckout(root: string, base?: string, head?: string)
     }
   }
   return { snapshot, working, added, deleted, binary };
+}
+
+function localPath(file: string) {
+  if (!file || path.isAbsolute(file) || file.includes("\\") || file.split("/").some(piece => !piece || piece === ".." || piece === ".")) {
+    throw new Error("Choose a repository-relative file");
+  }
+}
+
+// Read the pointer blobs themselves. A comparison must not smudge content or
+// download missing objects, even for a partially cloned repository.
+export async function compareStorage(root: string, file: string) {
+  localPath(file);
+  async function blob(index: boolean) {
+    const row = await git(root, "--literal-pathspecs", ...(index ? ["ls-files", "--stage", "-z"] : ["ls-tree", "-z", "HEAD"]), "--", file);
+    if (!row) return null;
+    if (row.split("\0").length !== 2 || row.slice(row.indexOf("\t") + 1, -1) !== file) throw new Error("Choose a single resolved file");
+    const id = row.split(" ")[index ? 1 : 2].split("\t")[0];
+    const size = Number(await git(root, "cat-file", "-s", id));
+    if (size > 4096) return { kind: "git", size };
+    return pointerMetadata(Buffer.from(await git(root, "cat-file", "blob", id)));
+  }
+  const [head, index] = await Promise.all([blob(false), blob(true)]);
+  const target = path.resolve(root, file);
+  let working = null;
+  try {
+    if (await realpath(target) !== path.join(await realpath(root), file)) throw new Error("Cannot inspect a symbolic link");
+    const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) throw new Error("Choose a regular file");
+      const buffer = Buffer.alloc(4097);
+      const { bytesRead } = await handle.read(buffer);
+      working = bytesRead > 4096 ? { kind: "content", size: stat.size } : pointerMetadata(buffer.subarray(0, bytesRead));
+    } finally { await handle.close(); }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return { path: file, head, index, working, transferBytes: null };
+}
+
+export interface PatchSelection { head: string; staged: boolean; file?: string }
+export async function selectedPatch(root: string, selection: PatchSelection, apply?: { cwd: string; branch: string; patch: string }) {
+  const { head, staged, file } = selection;
+  if (file !== undefined) localPath(file);
+  if (!file && !staged) throw new Error("Select a changed file");
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) || (await git(root, "rev-parse", "HEAD")).trim() !== head) {
+    throw new Error("The source branch moved. Review the patch again.");
+  }
+  const patch = await git(root, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--full-index",
+    ...(staged ? ["--cached"] : []), head, "--", ...(file ? [file] : []));
+  if (!patch || Buffer.byteLength(patch) > 65536 || /^(?:Binary files |diff --cc |Submodule )/m.test(patch) || patch.includes("\ufffd")) {
+    throw new Error("Select a tracked text change up to 64 KiB. Stage new files first.");
+  }
+  if (apply) {
+    // Recompute the reviewed patch and verify the fresh destination. Never
+    // accept arbitrary patch text or apply it in the user's parent checkout.
+    const tree = (await worktreeStates(root, async () => [])).find(item => item.path === apply.cwd);
+    if (patch !== apply.patch || !tree || tree.protectedTree || tree.head !== head || tree.branch !== apply.branch ||
+      await realpath(root) === tree.path || await git(tree.path, "status", "--porcelain", "-z")) {
+      throw new Error("Patch or target changed. Review again.");
+    }
+    const process = execute("git", ["apply", "--whitespace=nowarn", "-"], { cwd: tree.path, timeout: 15000 });
+    process.child.stdin?.on("error", () => { /* git apply reports rejection through its exit status. */ });
+    process.child.stdin?.end(patch);
+    await process;
+  }
+  return patch;
 }

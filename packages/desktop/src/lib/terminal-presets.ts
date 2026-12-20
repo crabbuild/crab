@@ -49,6 +49,7 @@ export interface StartupCommand {
   /** Identifier for host-resolved CLI launches. Custom shell commands omit it. */
   agentType?: string;
   preferDaemon?: boolean;
+  isolated?: { kind: string; context: import("./terminal-context").Selection };
 }
 
 export async function preparePreset(command: StartupCommand, value?: string): Promise<StartupCommand> {

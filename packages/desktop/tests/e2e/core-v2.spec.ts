@@ -998,7 +998,7 @@ exit 1
     await command("review audit", "review");
     expect(await read("review")).toEqual({ opened: job.runId });
     const review = page.getByRole("dialog", { name: /audit/ });
-    await expect(review).toContainText("Tests unverified");
+    await expect(review).toContainText("Checks unverified");
     await review.getByText("file", { exact: true }).click();
     await expect(review.locator("diffs-container")).toContainText("Inspect");
     await review.getByText("added", { exact: true }).click();

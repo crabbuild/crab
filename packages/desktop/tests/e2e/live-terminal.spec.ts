@@ -99,7 +99,10 @@ test("installed agent CLIs report from separate background worktrees", async () 
         cwd: job.cwd, shared: false, committed: [], working: [],
       });
       console.log(job.name, "exit", status.exitCode);
-      expect.soft(JSON.parse(await run(cli + "messages " + job.name))).toMatchObject({ queued: 0, received: 1, replied: 1 });
+      expect.soft(JSON.parse(await run(cli + "messages " + job.name))).toMatchObject({
+        queued: 0, received: 1, replied: 1,
+        lastQueuedAt: expect.any(Number), lastReceivedAt: expect.any(Number), lastRepliedAt: expect.any(Number),
+      });
       expect.soft(status).toMatchObject({ exitCode: 0, reported: true });
       expect.soft(reports).toContainEqual({ from: job.name, text: committed + "-" + job.word });
     }
@@ -119,6 +122,30 @@ test("installed agent CLIs report from separate background worktrees", async () 
     await expect(page.getByRole("dialog", { name: /reviewer/ })).toContainText("Overlaps " + jobs[0].name);
     expect(readFileSync(path.join(repo, "marker.txt"), "utf8")).toBe("dirty");
     expect(git(repo, "branch", "--show-current")).toBe("main");
+
+    await page.keyboard.press("Escape");
+    const staged = randomUUID().slice(0, 8);
+    writeFileSync(path.join(repo, "marker.txt"), staged + "\n");
+    git(repo, "add", "marker.txt");
+    writeFileSync(path.join(repo, "marker.txt"), "unstaged");
+    await run(cli + "show changes");
+    await page.getByRole("button", { name: "Ask agent", exact: true }).first().click();
+    await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();
+    await page.getByRole("menuitem", { name: /Start .*Claude/ }).click();
+    const task = page.getByRole("dialog", { name: /Task for claude/ });
+    await task.getByRole("textbox").fill("Read marker.txt. Return only its contents, without editing or publishing anything.");
+    await task.getByRole("button", { name: "OK" }).click();
+    const approval = page.getByRole("alertdialog");
+    await expect(approval).toContainText("+" + staged);
+    await expect(approval).not.toContainText("unstaged");
+    await approval.getByRole("button", { name: "Confirm" }).click();
+    const helper = tabs.filter({ hasText: "staged-" });
+    await expect(helper.locator('[data-program-state="done"]')).toBeVisible({ timeout: 90000 });
+    await helper.hover();
+    await helper.getByRole("button", { name: "Close terminal" }).click();
+    await expect(helper).toHaveCount(0);
+    expect(JSON.parse(await run(cli + "receive"))).toMatchObject([{ runId: expect.stringMatching(/^@/), text: staged }]);
+    expect(readFileSync(path.join(repo, "marker.txt"), "utf8")).toBe("unstaged");
   } finally {
     await app.close();
     await closeFixtureDaemon(path.join(root, "profile"));

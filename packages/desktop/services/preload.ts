@@ -120,6 +120,8 @@ const api = {
   //   → same return type
   termRunHistory: (key: string) => ipcRenderer.invoke("crab:term-restore-state", key, true),
   termWorktrees: (id: string) => ipcRenderer.invoke("crab:term-worktrees", id),
+  termStorage: (id: string, file: string) => ipcRenderer.invoke("crab:term-storage", id, file),
+  termPatch: (id: string, selection: unknown, apply?: unknown) => ipcRenderer.invoke("crab:term-patch", id, selection, apply),
   termReview: (id: string, base?: string, head?: string) => ipcRenderer.invoke("crab:term-review", id, base, head),
   termAgentAck: (id: string, owner: string) => ipcRenderer.invoke("crab:term-agent-ack", id, owner),
   termAgentResult: (id: string, owner: string, attach = false) => ipcRenderer.invoke("crab:term-agent-result", id, owner, attach),
@@ -251,7 +253,11 @@ const api = {
       requests.set(key, controller);
       void result.then(
         value => ipcRenderer.invoke("native:terminal-reply", key, { value }),
-        error => ipcRenderer.invoke("native:terminal-reply", key, { error: error instanceof Error ? error.message : String(error) }),
+        error => ipcRenderer.invoke("native:terminal-reply", key, { error: JSON.stringify({
+          code: typeof error?.code === "string" ? error.code : "REQUEST_FAILED",
+          message: error instanceof Error ? error.message : String(error), retryable: false,
+          suggestedAction: error?.suggestedAction ?? "Check the selected checkout and command arguments",
+        }) }),
       ).finally(() => requests.delete(key));
     };
     ipcRenderer.on("crab:term-helper", handler);

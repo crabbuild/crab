@@ -94,7 +94,9 @@ echo '${report("ready-" + words[index])}'
     await expect.poll(() => existsSync(file) && readFileSync(file, "utf8").trim().length > 0, { timeout: 40000 }).toBe(true);
     const text = readFileSync(file, "utf8");
     if (!/^[{[]/.test(text)) throw new Error(args.split(" ")[0] + " failed: " + text.slice(0, 160));
-    return JSON.parse(text);
+    const result = JSON.parse(text);
+    if (result.code && result.message) throw new Error(result.message);
+    return result;
   }
   const finished = () => page.locator('[data-program-state="done"],[data-program-state="error"],[data-program-state="unreported"]');
   try {
@@ -112,6 +114,8 @@ echo '${report("ready-" + words[index])}'
       version: 1, agents: expect.arrayContaining(["codex", "claude"]), worktrees: true, durable: true,
       requiresConfirmation: expect.arrayContaining(["resume", "merge", "workflow logs"]),
     });
+    expect((await command("schema --json")).commands).toContainEqual(expect.objectContaining({ name: "checks" }));
+    expect((await command("help changes --json")).commands[0].syntax).toContain("--storage");
     const jobs: Array<{ runId: string; cwd: string; durableId: string }> = [];
     for (const [i, agent] of clients.entries()) {
       const option = live ? !i && model ? "--model " + model + " " : "" : "--keep-report ";
@@ -122,7 +126,8 @@ echo '${report("ready-" + words[index])}'
     if (!live) await expect.poll(() => clients.every(name => existsSync(path.join(root, name + ".pid")))).toBe(true);
     if (!live) {
       expect(await command("follow-up task0 'Do not run this draft'")).toMatchObject({ draft: true, submitted: false });
-      expect(await command("messages task0")).toMatchObject({ draft: true, queued: 0 });
+      expect(await command("messages task0")).toMatchObject({ draft: true, queued: 0, saved: false });
+      expect(await command("follow-up task1 'Review after restart' --keep", true)).toMatchObject({ saved: true, submitted: false });
       await expect(call(page, "git_worktree_remove", { repo_id: "durable", path: jobs[0].cwd })).rejects.toThrow(/active terminal/);
     }
     await app.close({ persist: true });
@@ -160,6 +165,13 @@ echo '${report("ready-" + words[index])}'
       await expect(input()).toBeVisible({ timeout: 20000 });
       await expect(finished()).toHaveCount(2, { timeout: 10000 });
     }
+    if (!live) {
+      expect(await command("messages task1")).toMatchObject({ saved: true, draft: true });
+      expect(await command("follow-up task1 --clear")).toMatchObject({ saved: false, draft: false });
+    }
+    await page.getByRole("button", { name: "Terminal options" }).click();
+    await expect(page.getByRole("menuitem", { name: /Unread report · task/ })).toHaveCount(2);
+    await page.keyboard.press("Escape");
     await expect(page.getByText(/^Unread report · task[01]$/).first()).toBeVisible();
     expect((await command("wait --all --timeout 5")).reason).toBe("all");
     expect((await command("wait --attention")).reason).toBe("report");
@@ -220,6 +232,8 @@ echo '${report("ready-" + words[index])}'
     writeFileSync(path.join(jobs[0].cwd, "overlap.txt"), "partial");
     const overlap = await command("changes task0");
     expect(overlap).toMatchObject({ changedAfterExit: true, overlaps: [{ name: "task1", paths: ["overlap.txt"] }] });
+    expect((await command("diff task0 overlap.txt --staged")).patch).toContain("+temporary");
+    expect((await command("diff task0 overlap.txt --unstaged")).patch).toContain("+partial");
     expect(overlap.staged[0].path).toBe("overlap.txt");
     expect(overlap.unstaged[0].path).toBe("overlap.txt");
     expect((await command("changes task1")).untracked[0].path).toBe("overlap.txt");
@@ -228,8 +242,42 @@ echo '${report("ready-" + words[index])}'
     writeFileSync(path.join(jobs[0].cwd, "image.dat"), lfs.replace("4096", "4112"));
     writeFileSync(path.join(jobs[0].cwd, "weights.bin"), readFileSync(path.join(repo, "weights.bin"), "utf8").replace("512", "516"));
     expect((await command("changes task0")).summary.storage).toMatchObject({ git: 1, crab: 1, lfs: 1, pointerBytes: 4628 });
+    expect((await command("changes task0 --storage")).files).toContainEqual(expect.objectContaining({ path: "image.dat", size: 4112, kind: "lfs" }));
     git("-C", jobs[0].cwd, "restore", "image.dat", "weights.bin");
     const [commit] = await command("commits task0");
+    if (!live) {
+      const failing = { ...build, cmd: { argv: ["node", "-e", "process.exit(1)"] } };
+      writeFileSync(path.join(jobs[0].cwd, "test.workflow.yaml"), JSON.stringify({ stages: { build: failing } }));
+      await command("workflow run test.workflow.yaml --stage build --agent task0", true);
+      await expect.poll(async () => (await command("checks task0 --failed")).checks, { timeout: 25000 })
+        .toMatchObject([{ status: "failed", stages: ["build"] }]);
+      git("-C", jobs[0].cwd, "restore", "test.workflow.yaml");
+    }
+    const check = await command("workflow run test.workflow.yaml --stage build --agent task0", true);
+    expect(check.head).toBe(commit.sha);
+    await expect.poll(async () => (await command("checks task0")).status, { timeout: 25000 }).toBe("passed");
+    expect((await command("checks task0 --failed")).checks).toEqual([]);
+    await command("review task0");
+    const review = page.getByRole("dialog", { name: /task0/ });
+    await expect(review).toContainText("Checks passed");
+    const runChecks = review.getByRole("button", { name: "Run checks" });
+    await expect(runChecks).toBeEnabled();
+    if (!live) {
+      await runChecks.click();
+      const approval = page.getByRole("alertdialog");
+      await expect(approval).toContainText(commit.sha);
+      await approval.getByRole("button", { name: "Cancel" }).click();
+      await expect(review.getByRole("alert")).toContainText("Workflow declined");
+    }
+    await page.keyboard.press("Escape");
+    expect(readFileSync(path.join(jobs[0].cwd, "result"), "utf8")).toBe("built");
+    writeFileSync(path.join(jobs[0].cwd, "marker.txt"), "later");
+    expect((await command("checks task0")).status).toBe("stale");
+    git("-C", jobs[0].cwd, "restore", "marker.txt");
+    rmSync(path.join(jobs[0].cwd, "result"));
+    for (const file of [".crab/cache", ".crab/workflow", ".gitignore", "crab.lock"]) {
+      rmSync(path.join(jobs[0].cwd, file), { recursive: true, force: true });
+    }
     expect(commit.subject).toBe("codex change");
     expect((await command("diff task0 codex.txt --committed")).patch).toContain("+content");
     writeFileSync(path.join(repo, "marker.txt"), "manual edit");
@@ -288,6 +336,8 @@ echo '${report("ready-" + words[index])}'
     const progress = await command("events --once");
     expect(progress.events).toContainEqual(expect.objectContaining({ type: "workflow", path: "test.workflow.yaml", stage: "build", status: "done" }));
     expect((await command("context --storage")).count).toBe(2);
+    expect(await command("storage compare image.dat")).toMatchObject({ head: { kind: "lfs", size: 4096 },
+      index: { kind: "lfs" }, working: { kind: "lfs", valid: true }, transferBytes: null });
     expect((await command("storage inspect image.dat")).kind).toBe("lfs");
     expect((await command("storage inspect weights.bin")).kind).toBe("crab");
     expect((await command("storage estimate")).logicalBytes).toBe(4608);

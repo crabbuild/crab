@@ -210,6 +210,9 @@ it("retains only verified checkout metadata and requires a new task after interr
     { ...run, task: "discard this", inbox: ["private"] }, run,
   ]);
   await expect(command("one", "history")).resolves.toEqual([{ ...run, state: "interrupted" }]);
+  await expect(command("one", "wait", "--attention")).resolves.toMatchObject({
+    reason: "attention", jobs: [{ runId: run.runId, state: "interrupted" }],
+  });
   crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: run.branch, head: "a".repeat(40) }] });
   await Promise.all([
     command("one", "continue", run.runId, "new task"),
@@ -387,4 +390,60 @@ it("warns across parent terminals without exposing another helper's mailbox", as
   });
   await expect(command("one", "receive")).resolves.toEqual([]);
   await expect(command("two", "receive")).resolves.toEqual([{ from: "other", text: "private reply" }]);
+});
+
+it("preserves unread reports independently of closed tabs and reused names", async () => {
+  const { helpers, launch, command } = setup();
+  await launch();
+  helpers.exit("child", 0, { output: "", report: "original" });
+  const [first] = helpers.history;
+  helpers.close("child");
+  await launch();
+  expect(await command("one", "status", "worker")).toMatchObject({ unread: 0 });
+  expect(await command("one", "receive")).toEqual([{ from: "worker", text: "original", runId: first.runId }]);
+  expect(helpers.reports("one")).toEqual([]);
+});
+
+it("routes recovered reports by run ID even when two parents used the same name", async () => {
+  const { helpers, command, crab } = setup();
+  const termAgentAck = vi.fn(async () => {});
+  Object.assign(crab, { termAgentAck });
+  for (const label of ["lint", "types"]) {
+    const result = { exitCode: 0, output: "", report: label };
+    helpers.restore({ runId: "@" + label, durableId: label, parentId: "old-" + label, name: "review", cwd: "/" + label,
+      branch: label, agent: "codex", startedAt: 1, reported: false }, "one", result, "/repo");
+    helpers.exit(label, 0, result);
+  }
+  await expect(command("one", "wait", "review")).rejects.toThrow("run ID");
+  expect(await command("one", "wait", "@types")).toMatchObject({ text: "types" });
+  expect(termAgentAck.mock.calls).toEqual([["types", "/repo"]]);
+  expect(await command("one", "status", "@lint")).toMatchObject({ unread: 1 });
+  helpers.close("lint");
+  expect(termAgentAck).toHaveBeenCalledTimes(1);
+  expect(await command("one", "wait", "@lint")).toMatchObject({ text: "lint", runId: "@lint" });
+  expect(termAgentAck).toHaveBeenCalledTimes(2);
+});
+
+it("wakes an attention wait on a missing report while other tasks run", async () => {
+  const { helpers, launch, command, crab } = setup();
+  await launch();
+  crab.termSpawn.mockResolvedValueOnce({ id: "second" });
+  await command("one", "run", "--bg", "--name", "second", "claude", "inspect");
+  const waiting = command("one", "wait", "--attention", "--timeout", "1");
+  helpers.exit("child", 0);
+  await expect(waiting).resolves.toMatchObject({ reason: "attention" });
+});
+
+it("requires explicit consent before keeping a draft and excludes its contents from discovery", async () => {
+  const { helpers, launch, command } = setup();
+  await launch("--durable");
+  vi.mocked(requestConfirmation).mockResolvedValueOnce(false);
+  await expect(command("one", "follow-up", "worker", "sensitive", "--keep")).rejects.toThrow("not saved");
+  expect(helpers.history[0].savedDraft).toBeUndefined();
+  await command("one", "follow-up", "worker", "sensitive", "--keep");
+  expect(helpers.history[0].savedDraft).toBe("sensitive");
+  expect(JSON.stringify(await command("one", "list"))).not.toContain("sensitive");
+  expect(helpers.draft("two", helpers.history[0].runId)).toBeUndefined();
+  await command("one", "follow-up", "worker", "--clear");
+  expect(helpers.history[0].savedDraft).toBeUndefined();
 });

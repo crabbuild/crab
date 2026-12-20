@@ -116,12 +116,12 @@ export async function serve({ directory, profile, invoke, media, disconnected })
         } catch { return refuse(); }
         if (!Array.isArray(args) || !args.length || args.length > 12 ||
             args.some(arg => typeof arg !== "string" || /[\p{Cc}\p{Bidi_Control}]/u.test(arg)) ||
-            (["capabilities", "follow-up", "run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow", "storage", "conflicts"].includes(args[0]) && id !== foreground) || pending.size >= 64 ||
+            (["checks", "capabilities", "follow-up", "run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow", "storage", "conflicts"].includes(args[0]) && id !== foreground) || pending.size >= 64 ||
             client?.readyState !== WebSocket.OPEN) return refuse();
         const key = ++nextRequest;
         const timer = setTimeout(() => response.writeHead(408).end("Terminal unavailable or timed out"),
-          ["run", "continue", "resume", "merge", "cherry-pick", "discard"].includes(args[0]) ? 180000 :
-            args[0] === "wait" ? 605000 : ["context", "conflicts", "storage", "events", "changes", "review", "commits", "diff", "show", "workflow"].includes(args[0]) ? 35000 : 5000);
+          ["follow-up", "run", "continue", "resume", "merge", "cherry-pick", "discard"].includes(args[0]) || (args[0] === "workflow" && args[1] === "run") ? 180000 :
+            args[0] === "wait" ? 605000 : ["checks", "context", "conflicts", "storage", "events", "changes", "review", "commits", "diff", "show", "workflow"].includes(args[0]) ? 35000 : 5000);
         const renderer = client;
         response.on("close", () => {
           // A cancelled wait must not consume the next message. A launch

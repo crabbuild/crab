@@ -1,3 +1,4 @@
+import { currentSelection } from "./lib/terminal-context";
 import { AgentLaunch } from "./components/PresetDropdown";
 import { ApplicationDialogs } from "@/components/ApplicationDialogs";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -159,9 +160,10 @@ function Shell() {
     window.dispatchEvent(new CustomEvent("crab:open-terminal"));
   }, []);
 
-  const launchAgent = (preset: StartupCommand) => {
+  const launchAgent = (preset: StartupCommand, kind?: string) => {
     if (!active?.path || active.is_remote) return;
-    setStartup({ repoId: active.repo_id, preset });
+    const isolated = kind ? { kind, context: currentSelection(active.repo_id) } : undefined;
+    setStartup({ repoId: active.repo_id, preset: { ...preset, isolated } });
     openTerminal();
   };
 

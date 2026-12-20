@@ -1,3 +1,5 @@
+import { useAllAttention } from "../lib/terminal-attention";
+import { useStore } from "../state";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -41,7 +43,7 @@ import {
 // their prompt syntax and can discover the same commands via --skill.
 const reviewPrompt = "Run crab terminal --skill and crab terminal context. Review staged and unstaged changes in this checkout, including Crab/Xet and LFS tracking where relevant. Report risks with file paths. Do not edit, stage, transfer or publish anything. Finish by running crab terminal show changes.";
 
-export const AgentLaunch = createContext<((preset: StartupCommand) => void) | null>(null);
+export const AgentLaunch = createContext<((preset: StartupCommand, kind?: string) => void) | null>(null);
 
 const requests = {
   pr: "Run crab terminal context --pr. Review the selected pull request using locally available refs and identify risks with file and line references.",
@@ -83,6 +85,15 @@ export function AskAgent({ task, prepare }: { task: keyof typeof requests; prepa
     <DropdownMenuContent>
       <DropdownMenuLabel>{!agents ? "Checking CLIs…" : agents.length ? "Review in Terminal" : "No agent CLIs available"}</DropdownMenuLabel>
       {agents?.map(agent => <DropdownMenuItem key={agent.id} onSelect={() => void ask(agent)}>{agent.name}</DropdownMenuItem>)}
+      {!!agents?.length && task !== "conflicts" && <DropdownMenuSub>
+        <DropdownMenuSubTrigger>Work in isolated worktree</DropdownMenuSubTrigger>
+        <DropdownMenuPortal><DropdownMenuSubContent>
+          {agents.map(agent => <DropdownMenuItem key={agent.id} onSelect={() => {
+            prepare?.();
+            launch?.(agent, task);
+          }}>Start {agent.name}</DropdownMenuItem>)}
+        </DropdownMenuSubContent></DropdownMenuPortal>
+      </DropdownMenuSub>}
     </DropdownMenuContent>
   </DropdownMenu>;
 }
@@ -125,10 +136,34 @@ export function PresetDropdown(props: PresetActions) {
 }
 
 // Both terminal entry points share menu behavior and persisted custom commands.
+function AttentionMenu() {
+  const { state } = useStore();
+  const items = useAllAttention();
+  if (!items.length) return null;
+  return <>
+    {[true, false].map(urgent => {
+      const rows = items.filter(item => item.urgent === urgent);
+      return rows.length > 0 && <DropdownMenuGroup key={String(urgent)}>
+        <DropdownMenuLabel>{urgent ? "Needs attention" : "Activity"}</DropdownMenuLabel>
+        {rows.map(({ repoId, tab, label }) => {
+          const repo = state.repos.find(entry => entry.repo_id === repoId);
+          return repo && <DropdownMenuItem key={repoId + "/" + tab} className="max-w-96" onSelect={() => {
+            window.dispatchEvent(new CustomEvent("crab:show-terminal-repo", { detail: repoId }));
+            window.dispatchEvent(new CustomEvent("crab:focus-terminal", { detail: { repoId, tab } }));
+          }}>
+            <span className="truncate">{repo.label} · {label}</span>
+          </DropdownMenuItem>;
+        })}
+      </DropdownMenuGroup>;
+    })}
+    <DropdownMenuSeparator />
+  </>;
+}
+
 export function TerminalPresetMenu({
-  children,
+  children, showAttention,
   onSelect, onSpawnPlain,
-}: PresetActions & { children: ReactElement }) {
+}: PresetActions & { children: ReactElement; showAttention?: boolean }) {
   const [open, setOpen] = useState(false);
   const [commands, setCommands] = useState(() => createPresetManager().getAll());
   const [catalog, setCatalog] = useState<{ agents: DetectedAgent[]; loading: boolean; error?: string }>({ agents: [], loading: true });
@@ -251,6 +286,7 @@ export function TerminalPresetMenu({
       >
         <DropdownMenuTrigger asChild>{children}</DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="min-w-64">
+          {showAttention && <AttentionMenu />}
           <DropdownMenuGroup>
             <DropdownMenuItem onSelect={onSpawnPlain}>
               <Terminal size={13} />

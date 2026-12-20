@@ -6,6 +6,7 @@ export interface ApplicationDialog {
   kind: "prompt" | "confirm";
   message: string;
   initialValue: string;
+  checkbox?: { label: string; changed: (checked: boolean) => void };
   preview?: GitPreview;
   resolve: (result: DialogResult) => void;
 }
@@ -43,6 +44,7 @@ export const applicationDialogs = {
 export function requestPrompt(
   message: string,
   initialValue = "",
+  checkbox?: ApplicationDialog["checkbox"],
 ): Promise<string | null> {
   return new Promise((resolve) => {
     queue.push({
@@ -50,6 +52,7 @@ export function requestPrompt(
       kind: "prompt",
       message,
       initialValue,
+      checkbox,
       resolve: (result) => resolve(typeof result === "string" ? result : null),
     });
     notify();

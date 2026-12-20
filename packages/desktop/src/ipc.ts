@@ -715,6 +715,8 @@ declare global {
       // Terminal — object-based API
       termRunHistory: (key: string) => Promise<{ agentRuns?: unknown }>;
       termWorktrees: (id: string) => ReturnType<typeof import("../services/terminal-worktrees").worktreeStates>;
+      termStorage: typeof import("../services/terminal-worktrees").compareStorage;
+      termPatch: typeof import("../services/terminal-worktrees").selectedPatch;
       termReview: typeof import("../services/terminal-worktrees").reviewCheckout;
       termAgentAck: (id: string, owner: string) => Promise<void>;
       termAgentResult: (id: string, owner: string, attach?: boolean) => Promise<import("../services/terminal-agent-output").AgentResult | null>;

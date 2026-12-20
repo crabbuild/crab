@@ -44,7 +44,17 @@ test("terminal opens a pull request and Ask agent passes only its review metadat
       forge_provider: "github", forge_base_url: origin, forge_token: "local-fixture",
     }));
     const binaryPath = path.join(root, "reviewer");
-    writeFileSync(binaryPath, "#!/bin/sh\ncrab terminal context --pr > ../review-context\n", { mode: 0o755 });
+    writeFileSync(binaryPath, `#!/bin/sh
+if [ "$1" = exec ]; then
+  git rev-parse HEAD > ../isolated-head
+  pwd > ../isolated-path
+  if [ -f selected.txt ]; then cat selected.txt > ../copied; fi
+  echo '{"type":"item.completed","item":{"type":"agent_message","text":"checked"}}'
+  echo '{"type":"turn.completed"}'
+else
+  crab terminal context --pr > ../review-context
+fi
+`, { mode: 0o755 });
     const settings = path.join(root, "settings.json");
     writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex: { binaryPath } } }));
     const app = await desktopApp.launch({ executablePath: packagedExecutable(), args: ["--user-data-dir=" + path.join(root, "profile")],
@@ -70,6 +80,58 @@ test("terminal opens a pull request and Ask agent passes only its review metadat
       const context = readFileSync(path.join(root, "review-context"), "utf8");
       expect(JSON.parse(context)).toMatchObject({ number: 7, status: "closed", head_sha: head, paths: ["model.bin"] });
       expect(context).not.toContain("private");
+      await page.locator("textarea[aria-label='Terminal input']:visible").first().focus();
+      await page.keyboard.type("crab terminal show pr 7");
+      await page.keyboard.press("Enter");
+      await button("Ask agent").click();
+      await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();
+      await page.getByRole("menuitem", { name: /Start .*Codex/ }).click();
+      await button("OK").click();
+      await expect(page.getByRole("alertdialog")).toContainText(head);
+      await button("Confirm").click();
+      await expect.poll(() => result("isolated-head"), { timeout: 15000 }).toContain(head);
+      expect(result("isolated-path")).toContain("repo-crab-pr-");
+      const file = path.join(repo, "selected.txt");
+      writeFileSync(file, "staged version\n");
+      git("add", "selected.txt");
+      writeFileSync(file, "working version\n");
+      await page.locator("textarea[aria-label='Terminal input']:visible").first().focus();
+      await page.keyboard.type("crab terminal show changes");
+      await page.keyboard.press("Enter");
+      await button("Ask agent").first().click({ timeout: 10000 });
+      await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();
+      await page.getByRole("menuitem", { name: /Start .*Codex/ }).click();
+      await button("OK").click({ timeout: 10000 });
+      const preview = page.getByRole("alertdialog");
+      await expect(preview).toContainText("+staged version");
+      await expect(preview).not.toContainText("working version");
+      await button("Confirm").click();
+      await expect.poll(() => result("copied"), { timeout: 15000 }).toBe("staged version\n");
+      expect(readFileSync(file, "utf8")).toBe("working version\n");
+      const unread = button("Agent runs 2 unread");
+      await expect(unread).toBeVisible();
+      const helper = page.locator("[data-tab-id]").filter({ hasText: "staged-" });
+      await helper.hover();
+      await helper.getByRole("button", { name: "Close terminal" }).click();
+      await expect(helper).toHaveCount(0);
+      await unread.click();
+      const report = page.locator("details").filter({ hasText: "Report · staged-" });
+      await report.locator("summary").click();
+      await expect(report).toContainText("checked");
+      await report.getByRole("button", { name: "Mark read" }).click();
+      await expect(report).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(button("Agent runs 1 unread")).toBeVisible();
+
+      const second = path.join(root, "other");
+      git("clone", "--quiet", "--local", repo, second);
+      const other = await call(page, "open_local", { repo_id: "other", path: second });
+      await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle: other, path: second });
+      await expect(button("Agent runs 1 unread")).toBeHidden();
+      await button("Terminal options").click();
+      await page.getByRole("menuitem", { name: /repo · Unread report · pr-/ }).click({ timeout: 8000 });
+      await button("Agent runs 1 unread").click({ timeout: 8000 });
+      await expect(page.locator("summary").filter({ hasText: "Report · pr-" })).toBeVisible();
       expect([...methods]).toEqual(["GET"]);
     } finally { await app.close(); }
   } finally {

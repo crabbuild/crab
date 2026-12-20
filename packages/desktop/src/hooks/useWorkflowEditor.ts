@@ -1,3 +1,4 @@
+import { runWithEvidence, executionNames, workflowStageUpdate } from "../lib/terminal-checks";
 import { rememberWorkflow } from "../lib/terminal-context";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
@@ -380,8 +381,7 @@ export function useWorkflowEditor(repoId: string, repoPath: string | undefined, 
     dispatch({ type: "loaded", workflow: definition, files: state.availableFiles });
     setCatalog(files => files.map(file => file.path === definition.path ? definition : file));
 
-    const stageNames = definition.executions?.filter(stage => !stages || stages.includes(stage.source) || stages.includes(stage.name)).map(stage => stage.name)
-      ?? stages ?? definition.stages.map(stage => stage.name);
+    const stageNames = executionNames(definition, stages);
     const tempRunId = crypto.randomUUID();
     runIdRef.current = tempRunId;
     const progress = (status: WorkflowRunState["status"]) => workflowEvent(repoId, { runId: tempRunId, path: definition.path, status });
@@ -389,7 +389,7 @@ export function useWorkflowEditor(repoId: string, repoPath: string | undefined, 
     dispatch({ type: "run_started", run_id: tempRunId, stages: stageNames });
 
     try {
-      await rpc.workflowRun(repoId, state.workflow.path, tempRunId, stages);
+      await runWithEvidence(repoId, repoPath, definition, tempRunId, stages);
       if (runIdRef.current !== tempRunId) return;
       progress("done");
       dispatch({ type: "run_done", status: "done" });
@@ -399,7 +399,7 @@ export function useWorkflowEditor(repoId: string, repoPath: string | undefined, 
       progress(status);
       dispatch({ type: "run_done", status, error: status === "cancelled" ? undefined : err instanceof Error ? err.message : String(err) });
     } finally { setCancelling(false); }
-  }, [repoId, state.workflow, state.phase, state.availableFiles, busy, flush]);
+  }, [repoId, repoPath, state.workflow, state.phase, state.availableFiles, busy, flush]);
 
   // Run outdated stages only.
   const runOutdated = useCallback(async (stages: string[]) => {
@@ -461,27 +461,12 @@ export function useWorkflowEditor(repoId: string, repoPath: string | undefined, 
       // Terminal error frames carry `error` instead of stage `data`; the RPC
       // rejection reports them without treating them as a stage update.
       if (job_id !== runIdRef.current || !data) return;
-      const statuses: Record<string, StageRunStatus> = {
-        "workflow.stage.started": "running",
-        "workflow.stage.running": "running",
-        "workflow.stage.committed": data.cache_hit ? "cached" : "done",
-        "workflow.stage.failed": "failed",
-        "workflow.stage.not_started": "skipped",
-      };
-      const status = statuses[schema];
-      if (!status || typeof data.stage !== "string") return;
-      // Recursive CLI stage names include the workflow directory/name prefix.
-      const parts = state.workflow?.path.replace(/\\/g, "/").split("/") ?? [];
-      const filename = parts.pop();
-      if (filename?.endsWith(".workflow.yaml")) parts.push(filename.slice(0, -".workflow.yaml".length));
-      const prefix = parts.filter(part => part && part !== ".").join(".");
-      const stage = prefix && data.stage.startsWith(prefix + ".") ? data.stage.slice(prefix.length + 1) : data.stage;
-      const labels: Partial<Record<StageRunStatus, string>> = {
-        running: "Started", cached: "Cached", done: "Completed", failed: "Failed", pending: "Not started", skipped: "Skipped",
-      };
-      const reason = status === "failed" && typeof data.reason === "string" ? `: ${data.reason}` : "";
-      dispatch({ type: "run_output", stage, text: `${stage}: ${labels[status]}${reason}`, error: status === "failed" });
-      if (state.workflow) workflowEvent(repoId, { runId: job_id, path: state.workflow.path, stage, status });
+      if (!state.workflow) return;
+      const update = workflowStageUpdate(state.workflow.path, schema, data);
+      if (!update) return;
+      const { stage, status, text } = update;
+      dispatch({ type: "run_output", stage, text, error: status === "failed" });
+      workflowEvent(repoId, { runId: job_id, path: state.workflow.path, stage, status });
       dispatch({ type: "stage_status", name: stage, status,
         duration_ms: data.duration_ms as number | undefined,
         error: data.reason as string | undefined });

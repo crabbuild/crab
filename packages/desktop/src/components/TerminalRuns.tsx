@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
+import { checkResults } from "../lib/terminal-checks";
 import { rpc } from "../ipc";
 import { rangeFor, runChanges, type AgentRun, type Integration } from "../lib/terminal-runs";
 import { programLabels } from "../lib/terminal-program-status";
@@ -12,13 +13,16 @@ interface Props {
   repo: OpenRepo;
   runs: ReturnType<TerminalHelpers["runs"]>;
   selected: AgentRun | null;
-  onContinue?: (run: AgentRun, resume?: boolean) => void;
+  reports: ReturnType<TerminalHelpers["reports"]>;
+  onRead: (id: string) => void;
+  onCheck?: (path: string) => Promise<void>;
+  onContinue?: (run: AgentRun, resume?: boolean, clear?: boolean) => void;
   onIntegrate?: (action: Integration, sha?: string) => void;
   onSelect: (run: AgentRun | null) => void;
   onClose: () => void;
 }
 
-export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
+export function TerminalRuns({ repo, runs, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
       <DialogContent aria-describedby={undefined} className={selected
@@ -27,9 +31,15 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, on
           {selected ? `${selected.name} · ${selected.agent} · ${selected.branch ?? "Shared checkout"}` : "Agent runs"}
         </DialogTitle>
         {selected ? (
-          <RunReview runs={runs} key={selected.runId} run={selected} repo={repo} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
+          <RunReview runs={runs} key={selected.runId} run={selected} repo={repo} onCheck={onCheck} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
         ) : (
           <div className="max-h-[65vh] space-y-2 overflow-auto">
+            {reports.map((message, index) => <details key={message.runId + ":" + index} className="text-xs">
+              <summary className="cursor-pointer text-primary">Report · {message.from} · {message.runId?.slice(1, 9)}</summary>
+              <p className="my-2 whitespace-pre-wrap break-words select-text">{message.text}</p>
+              {message.runId && reports.find(m => m.runId === message.runId) === message &&
+                <Button size="compact" onClick={() => onRead(message.runId!)}>Mark read</Button>}
+            </details>)}
             {runs.map(run => (
               <div key={run.runId} className="flex items-center gap-3 rounded border border-border p-3 text-xs">
                 <div className="min-w-0 flex-1 space-y-1">
@@ -47,6 +57,8 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, on
                   <p className="truncate font-mono" title={run.cwd}>{run.branch ?? "Shared checkout"}</p>
                   <p className="text-muted-foreground">{new Date(run.startedAt).toLocaleString()}</p>
                 </div>
+                {run.draft && <Button size="compact" variant="ghost" disabled={!onContinue}
+                  onClick={() => onContinue?.(run, false, true)}>Clear draft</Button>}
                 {run.state === "running" && run.durableId && (
                   <Button size="compact" variant="outline" disabled={!onContinue} onClick={() => onContinue?.(run, true)}>
                     {run.draft ? "Edit draft" : "Draft follow-up"}
@@ -54,7 +66,7 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, on
                 )}
                 {run.branch && run.state !== "running" && run.session && (
                   <Button size="compact" variant="outline" disabled={!onContinue}
-                    aria-label={`Resume ${run.name}`} onClick={() => onContinue?.(run, true)}>{"draft" in run && run.draft ? "Review draft" : "Resume"}</Button>
+                    aria-label={`Resume ${run.name}`} onClick={() => onContinue?.(run, true)}>{run.draft ? "Review draft" : "Resume"}</Button>
                 )}
                 {!("unread" in run) && (
                   <Button size="compact" variant="outline" disabled={!onContinue}
@@ -71,7 +83,7 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, on
   );
 }
 
-function RunReview({ repo, run, runs, back, integrate }: { runs: Props["runs"]; repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
+function RunReview({ repo, run, runs, back, integrate, onCheck }: { onCheck?: Props["onCheck"]; runs: Props["runs"]; repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
   const peers = useRef(runs);
   peers.current = runs;
   const [latest, setLatest] = useState(false);
@@ -93,6 +105,30 @@ function RunReview({ repo, run, runs, back, integrate }: { runs: Props["runs"]; 
     }).catch(err => { if (!disposed) setError(err instanceof Error ? err.message : String(err)); });
     return () => { disposed = true; if (owned) release(owned); };
   }, [repo.repo_id, repo.native_session_id, run, revision, latest]);
+
+  const [checks, setChecks] = useState<Awaited<ReturnType<typeof checkResults>>>();
+  const [workflows, setWorkflows] = useState<string[]>([]);
+  const [file, setFile] = useState("");
+  const [notice, setNotice] = useState("");
+  const canCheck = !!integrate;
+  useEffect(() => {
+    if (!result) return;
+    const id = result.handle?.repo_id ?? repo.repo_id;
+    let live = true;
+    let sequence = 0;
+    const update = (event?: Event) => {
+      if (event instanceof CustomEvent && (event.detail.repoId !== repo.repo_id || event.detail.event.stage)) return;
+      const request = ++sequence;
+      void checkResults(id, run.cwd).then(value => { if (live && request === sequence) setChecks(value); });
+    };
+    setChecks(undefined);
+    update();
+    if (canCheck) void rpc.workflowList(id).then(({ files }) => {
+      if (live) setWorkflows(files);
+    }).catch(err => { if (live) setNotice(String(err)); });
+    window.addEventListener("crab:workflow-progress", update);
+    return () => { live = false; window.removeEventListener("crab:workflow-progress", update); };
+  }, [result, repo.repo_id, run.cwd, canCheck]);
 
   const target = result?.handle ? { ...result.handle, path: run.cwd, label: run.name, openedAt: run.startedAt } : repo;
   return (
@@ -117,7 +153,19 @@ function RunReview({ repo, run, runs, back, integrate }: { runs: Props["runs"]; 
       {run.branch && run.exitCode !== undefined && !run.tip && <p className="text-xs text-warning">Final commit unverified. Review in Git → Worktrees.</p>}
       {result && <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
         <span>{run.agent} · {run.exitCode === undefined ? "Exit unverified" : "Exit " + run.exitCode}
-          {run.reported ? " · Agent report received" : ""} · Tests unverified</span>
+          {run.reported ? " · Agent report received" : ""} · Checks {checks?.status ?? "unverified"}</span>
+        {checks?.checks.map(check => <span key={check.id} title={check.head}>{check.path} · {check.stages.join(", ")} · {check.status}</span>)}
+        {!!workflows.length && onCheck && integrate && <>
+          {workflows.length > 1 && <select aria-label="Check workflow" className="max-w-44 bg-background"
+            value={file || workflows[0]} onChange={event => setFile(event.target.value)}>
+            {workflows.map(path => <option key={path}>{path}</option>)}
+          </select>}
+          <Button size="compact" variant="outline" disabled={checks?.status === "running"} onClick={() => {
+            setNotice("");
+            void onCheck(file || workflows[0]).catch(err => setNotice(String(err)));
+          }}>Run checks</Button>
+        </>}
+        {notice && <span role="alert" className="text-warning">{notice}</span>}
         <span>{result.changes.summary.files} paths · Committed +{result.changes.summary.added} −{result.changes.summary.deleted}
           {" · "}{result.changes.summary.binary} binary</span>
         <span>Git {result.changes.summary.storage.git} · LFS {result.changes.summary.storage.lfs} · Crab/Xet {result.changes.summary.storage.crab}

@@ -15,6 +15,7 @@ export interface AgentRun {
   taskBase?: string;
   tasks?: TaskRange[];
   keepReport?: boolean;
+  savedDraft?: string;
   runId: string;
   name: string;
   agent: "codex" | "claude";
@@ -64,7 +65,9 @@ export function readRuns(value: unknown): AgentRun[] {
         files: files.map(({ path, code, fingerprint, partial }) => ({ path, code,
           fingerprint: typeof fingerprint === "string" && /^[a-f0-9]{64}$/.test(fingerprint) ? fingerprint : undefined,
           partial: partial === true || undefined })) })) : undefined;
-    runs.push({ tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
+    const savedDraft = durableId && typeof item.savedDraft === "string" && item.savedDraft.length <= 600 &&
+      !/[\p{Cc}\p{Bidi_Control}]/u.test(item.savedDraft) ? item.savedDraft : undefined;
+    runs.push({ savedDraft, tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
       keepReport: item.keepReport === true || undefined, runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
   }
   return runs;
@@ -140,6 +143,7 @@ async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, s
       !!run.branch && review?.snapshot.head !== head);
     const paths = new Map(committed.map(file => [file.path, file.status.startsWith("D") ? run.base : head]));
     for (const entry of entries) paths.set(entry.path, entry.code.includes("D") ? head : undefined);
+    const storageFiles: { path: string; kind: string; size?: number; hash?: string | null }[] = [];
     const storage = { git: 0, lfs: 0, crab: 0, pointerBytes: 0, unknown: paths.size };
     // Bound native metadata lookups. A deleted path is measured at its source revision.
     if (summarize) {
@@ -148,6 +152,7 @@ async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, s
       for (let i = 0; i < files.length; i += 4) {
         await Promise.all(files.slice(i, i + 4).map(async ([path, rev]) => {
           const info = rev ? await rpc.stat(id, path, rev).catch(() => null) : local.get(path);
+          storageFiles.push({ path, kind: info?.kind ?? "unknown", size: info?.size, hash: info && "pointer_hash" in info ? info.pointer_hash : undefined });
           if (!info) return;
           storage.unknown--;
           storage[info.kind]++;
@@ -164,7 +169,7 @@ async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, s
       base: run.base, head, current, working: entries, committed, commits };
     const retained = retain ? handle : undefined;
     if (retain) handle = undefined;
-    return { changes, handle: retained };
+    return { changes, handle: retained, storageFiles: storageFiles.sort((a, b) => a.path.localeCompare(b.path)) };
   } finally {
     if (handle) await rpc.close(handle.repo_id);
   }
@@ -187,11 +192,13 @@ export function rangeFor(run: AgentRun, latest: boolean) {
 export async function runDiff(repoId: string, run: AgentRun, args: string[], signal: AbortSignal, nativeSession?: string | null) {
   const committed = ["--committed", "--latest", "--all"].includes(args.at(-1) ?? "");
   run = rangeFor(run, args.at(-1) === "--latest");
-  const files = committed ? args.slice(0, -1) : args;
+  const staged = args.at(-1) === "--staged";
+  const unstaged = args.at(-1) === "--unstaged";
+  const files = committed || staged || unstaged ? args.slice(0, -1) : args;
   if (files.length > 1) throw new Error("Choose a single file");
   const { changes, handle } = await runChanges(repoId, run, true);
   try {
-    const paths = committed ? changes.committed : changes.working;
+    const paths = committed ? changes.committed : staged ? changes.staged : unstaged ? changes.unstaged : changes.working;
     if (!files.length && paths.length !== 1) return { paths };
     const path = files[0] ?? paths[0].path;
     if (!paths.some(entry => entry.path === path)) throw new Error("Choose a changed file in this checkout");
@@ -200,12 +207,14 @@ export async function runDiff(repoId: string, run: AgentRun, args: string[], sig
     signal.throwIfAborted();
     const { promise, cancel } = fileDiffCancellable(handle?.repo_id ?? repoId, path, {
       native_session_id: session,
-      before: { kind: "revision", rev: committed ? run.base! : "HEAD" },
-      after: committed ? { kind: "revision", rev: changes.head! } : { kind: "working" },
+      before: unstaged ? { kind: "index" } : { kind: "revision", rev: committed ? run.base! : "HEAD" },
+      after: committed ? { kind: "revision", rev: changes.head! } : staged ? { kind: "index" } : { kind: "working" },
     });
     signal.addEventListener("abort", cancel, { once: true });
     try {
       const result = await promise;
+      if (result.kind === "large_file") return { path, kind: result.kind, status: result.status, before: result.before,
+        after: result.after, old_size: result.old_size, new_size: result.new_size };
       if (result.kind !== "git") return { path, kind: result.kind, message: "Open review for a rich comparison" };
       return { path, patch: result.patch.slice(0, 131072), truncated: result.patch.length > 131072 };
     } finally { signal.removeEventListener("abort", cancel); }
@@ -220,7 +229,8 @@ export async function integrateRun(repoId: string, root: string, run: AgentRun, 
     const { worktrees } = await rpc.gitWorktreeList(repoId);
     const head = await verifyRun(repoId, run, worktrees);
     if (!run.tip) throw new Error("Unverified final commit. Review in Git → Worktrees.");
-    if (run.tip !== head) throw new Error("Worktree advanced after exit. Review it in Git → Worktrees.");
+    if (run.tip !== head) throw Object.assign(new Error("Worktree advanced after exit. Review it in Git → Worktrees."),
+      { code: "WORKTREE_CHANGED", suggestedAction: "review" });
     const target = worktrees.find(tree => tree.path === root);
     if (!target || target.path === run.cwd || !target.branch || target.is_detached || !isCommit(target.head)) {
       throw new Error("Select the parent checkout on a local branch");

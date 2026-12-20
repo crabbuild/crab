@@ -86,7 +86,9 @@ async function launch({ executablePath, args = [], env = process.env, fixtureRoo
         if (persist) {
           // Match the native host's close handshake so settings reach disk before shutdown.
           const action = await page.evaluate(() => new Promise<string>(resolve => {
-            Object.defineProperty(window, "nsh", { value: { postMessage: resolve }, configurable: true });
+            // A repository refresh can publish the command catalog during shutdown.
+            const postMessage = (message: string) => { if (!message.startsWith("catalog:")) resolve(message); };
+            Object.defineProperty(window, "nsh", { value: { postMessage }, configurable: true });
             window.dispatchEvent(new Event("crab:close-request"));
           }));
           if (action !== "close") throw new Error(`Unexpected native close response: ${action}`);

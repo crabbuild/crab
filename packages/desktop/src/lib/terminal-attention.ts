@@ -2,25 +2,28 @@ import { useSyncExternalStore } from "react";
 import { programLabels } from "./terminal-program-status";
 
 type State = keyof typeof programLabels;
-type Attention = { label: string; tab: string; urgent: boolean };
-const byRepo = new Map<string, Attention>();
+type Attention = { repoId: string; label: string; tab: string; urgent: boolean };
+let items: Attention[] = [];
 const listeners = new Set<() => void>();
 
-export function setAttention(id: string, states?: Map<string, State>, unread?: string, describe?: (tab: string, unread: boolean) => string | undefined) {
-  const tabs = [...states ?? []];
-  let next: Attention | undefined;
-  for (const state of ["blocked", "error", "unread", "working", "quiet", "idle"] as const) {
-    const tab = state === "unread" ? unread : tabs.find(([, value]) => value === state)?.[0];
-    if (!tab) continue;
-    const detail = describe?.(tab, state === "unread");
-    next = { tab, label: (state === "unread" ? "Unread report" : programLabels[state]) + (detail ? " · " + detail : ""),
-      urgent: state === "blocked" || state === "error" || state === "unread" };
-    break;
+export function setAttention(repoId: string, states?: Map<string, State>, unread: string[] = [],
+  describe?: (tab: string, unread: boolean) => string | undefined, interrupted: { tab: string; name: string }[] = []) {
+  const next = new Map<string, Attention>();
+  function add(tab: string, label: string, urgent: boolean, detail?: string) {
+    if (!next.has(tab)) next.set(tab, { repoId, label: label + (detail ? " · " + detail : ""), tab, urgent });
   }
-  const previous = byRepo.get(id);
-  if (previous?.tab === next?.tab && previous?.label === next?.label) return;
-  if (next) byRepo.set(id, next);
-  else byRepo.delete(id);
+  for (const state of ["blocked", "error", "unreported", "unread", "interrupted", "working", "quiet", "idle"] as const) {
+    if (state === "unread") {
+      for (const tab of unread) add(tab, "Unread report", true, describe?.(tab, true));
+    } else if (state === "interrupted") {
+      for (const run of interrupted) add(run.tab, "Interrupted", true, run.name);
+    } else {
+      for (const [tab, value] of states ?? []) if (value === state) {
+        add(tab, programLabels[state], state === "blocked" || state === "error" || state === "unreported", describe?.(tab, false));
+      }
+    }
+  }
+  items = [...items.filter(row => row.repoId !== repoId), ...next.values()];
   for (const notify of listeners) notify();
 }
 
@@ -30,5 +33,9 @@ function subscribe(notify: () => void) {
 }
 
 export function useTerminalAttention(id?: string) {
-  return useSyncExternalStore(subscribe, () => id ? byRepo.get(id) : undefined);
+  return useSyncExternalStore(subscribe, () => items.find(item => item.repoId === id));
+}
+
+export function useAllAttention() {
+  return useSyncExternalStore(subscribe, () => items);
 }

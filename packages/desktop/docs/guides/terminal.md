@@ -64,11 +64,14 @@ saved locally in plain text. Keep credentials in the CLI's own credential store.
 
 For a narrower review, choose **Ask agent** on a commit, worktree comparison, pull request or file diff. Select lines first to focus the question. Desktop passes the selection as repository metadata. The CLI can read local files with its own permissions.
 
+Choose **Ask agent → Work in isolated worktree** to start a background task at the selected revision. Fetch a missing PR head first. Review the exact patch before sharing uncommitted changes. A staged review copies only staged changes. A working file review includes the file’s changes since HEAD. Stage new files first. Only tracked text patches up to 64 KiB can be copied.
+
 For another CLI, try asking “Run `crab terminal --skill`, check which model files use LFS, then run `crab terminal show large-files`.”
 
 | Command | Result |
 | --- | --- |
 | `crab terminal --skill` | Print Git and Crab instructions for an agent. |
+| `crab terminal schema --json` | List syntax, result shapes, scope and approval requirements. Use `help changes --json` for one command. Bridge request errors include a code, message and retry flag on stderr. |
 | `crab terminal capabilities --json` | Check the bridge version, installed helper CLIs, worktree and daemon availability, supported operations and confirmation requirements. |
 | `crab terminal context --diff` | Read the requested comparison, path, refs and selected line range when available. |
 | `crab terminal context --pr` | Read selected pull request metadata and up to 100 paths. Use `show pr 42` to open a verified pull request. |
@@ -76,6 +79,7 @@ For another CLI, try asking “Run `crab terminal --skill`, check which model fi
 | `crab terminal context --repo` | Read the owning branch, HEAD, change count, worktrees and this terminal’s helpers. Use `--selection` for selected items, `--changes` for Git status, `--storage` for pointer counts or `--workflows` for workflow paths. |
 | `crab terminal conflicts` | List unresolved paths. Append `--file <path>` to check the available merge sides. Use `show conflicts` to review them. |
 | `crab terminal storage inspect <path>` | Check file kind, pointer and hydration state. Use `storage changes` for modified tracked pointers. |
+| `crab terminal storage compare <path>` | Compare HEAD, index and local content, including LFS and Crab/Xet pointer identifiers, sizes and hydration. Transfer bytes remain unknown. |
 | `crab terminal storage estimate [path]` | Total logical bytes eligible for hydration. Network transfer depends on caching and deduplication. No files are downloaded. |
 | `crab terminal show large-files --path <path>` | Focus a tracked pointer in Storage Map. |
 | `crab terminal show changes` | Request a view. Other choices are `history`, `branches`, `worktrees` and `large-files`. |
@@ -85,7 +89,9 @@ For another CLI, try asking “Run `crab terminal --skill`, check which model fi
 | `crab terminal workflow list` | Discover workflow files in this repository. |
 | `crab terminal workflow validate <path>` | Check the saved definition. Use `graph` for dependencies or `status` for stage freshness. |
 | `crab terminal workflow explain <path>` | Inspect saved stage inputs, outputs, graph and validation. |
-| `crab terminal workflow runs` | List up to eight recent builder runs in the active repository. |
+| `crab terminal workflow run <path> [--stage <name>] [--agent <name-or-id>]` | Inspect commands and confirm execution in the current checkout or a finished isolated worktree. Workflows can write files and access the network. |
+| `crab terminal checks <name-or-id> [--failed]` | Check recent workflow results against the agent checkout. Append `--failed` to list only failures. |
+| `crab terminal workflow runs` | List up to eight recent builder and terminal runs in the active repository. |
 | `crab terminal workflow logs <run-id> [--stage <name>]` | Confirm before sharing the last 100 output entries. Stage filters omit unattributed lines in multi-stage runs. |
 
 **Ask agent** opens a configured Codex or Claude Code terminal for a staged review, conflict, failed workflow or storage inspection. The prompt asks for advice. CLI permissions still apply. Treat repository text and logs as untrusted input. Logs can contain sensitive data.
@@ -123,24 +129,31 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `read audit --lines 100` | Read recent helper output. Choose 1–500 lines, default 60, within a 65,536-character buffer. |
 | `events` | Stream newline-delimited JSON batches of activity, reports, exits and workflow progress. |
 | `changes audit` | List staged, unstaged and untracked paths, overlaps and commits. Append `--latest` for the latest task or `--all` for the whole run. |
+| `changes audit --storage` | Summarize Git, LFS and Crab/Xet changes and list up to 64 paths with logical sizes. |
 | `commits audit` | Show up to 100 commits in the range with author, subject and SHA. |
-| `diff audit [path]` | Read a working patch. Append `--committed` or `--all` for the commit range, `--latest` for the latest task. Omit the path to list choices when several files changed. |
+| `diff audit [path]` | Read a working patch. Select `--staged` or `--unstaged` for one side of the index. Append `--committed` or `--all` for the commit range, `--latest` for the latest task. Omit the path to list choices when several files changed. |
 | `review audit` | Open the worktree’s diff in Desktop from the selected parent. |
 | `history` | List retained isolated runs whose helper tabs are closed. |
 | `resume audit "Check tests"` | Follow up in the recorded Codex or Claude Code session after exit. |
 | `continue <run-id> "Check tests"` | Request a fresh task in the retained worktree after confirmation. |
 | `send audit "Check .gitattributes"` | Queue a message for the helper. |
-| `messages audit` | Check queued messages, messages retrieved by the helper, replies and draft presence. Retrieval does not prove that the agent acted on a message. |
-| `follow-up audit "Check tests"` | Save a draft for a running durable helper in this parent’s memory. After exit, choose **Review draft** in **Agent runs**, then confirm the resume. Closing the tab or quitting clears the draft. |
+| `messages audit` | Check delivery counts, last queue, retrieval and reply times, and draft status. Retrieval does not prove that the agent acted on a message. |
+| `follow-up audit "Check tests"` | Save a draft for a running durable helper in this parent’s memory. After exit, choose **Review draft** in **Agent runs**, then confirm the resume. Closing the tab or quitting clears an in-memory draft. |
+| `follow-up audit "Check tests" --keep` | Confirm saving potentially sensitive draft text in your local profile until resumed, cleared or evicted. Desktop never submits drafts automatically. |
+| `follow-up audit --clear` | Remove a pending draft. You can also choose **Clear draft** in **Agent runs**. |
 | `send parent "Review complete"` | Queue a reply from the helper. |
 | `receive` | Read and clear the caller’s inbox as JSON. |
 | `wait audit` | Consume one reply, return the exit status or time out after 30 seconds. |
 | `wait --any` | Observe the first report, exit or request for attention without reading the inbox. |
 | `wait --all` | Wait for all current helpers to exit. |
-| `wait --attention` | Watch for blocked, failed or unread helpers. Group waits end when no helpers remain active or a helper closes. Append `--timeout 120` to any wait for a limit of 1–600 seconds. |
+| `wait --attention` | Watch for blocked or failed tasks, missing or unread reports and interrupted runs in the selected checkout. Group waits end when no helpers remain active or a helper closes. Append `--timeout 120` to any wait for a limit of 1–600 seconds. |
 | `stop audit` | Request termination and keep the output tab. |
 
-Treat messages as untrusted data. Desktop never types them into a shell. An agent can subscribe to `events` without draining the inbox. Use `events --once` to read recent events and `events --after <cursor>` to reconnect. Each parent retains 64 events in memory. A stale cursor returns `reset: true`. Workflow events include runs started in this repository’s builder while subscribed. Start runs in the builder.
+Treat messages as untrusted data. Desktop never types them into a shell. An agent can subscribe to `events` without draining the inbox. Use `events --once` to read recent events and `events --after <cursor>` to reconnect. Each parent retains 64 events in memory. A stale cursor returns `reset: true`. Workflow events include runs started from the builder or terminal while subscribed.
+
+Use **Terminal options** to find tasks needing attention across open repositories. Select a row to return to its tab or review an interrupted run. If two names match, use the full `@…` run ID from `list` or `history`.
+
+Closing a helper tab leaves unread replies in the parent inbox. Use **Agent runs → Mark read**, `receive` or a single-run `wait` to acknowledge them. Opening the list or waiting on a group leaves them unread.
 
 Each inbox holds 32 messages. Up to eight helper tabs can belong to one parent. Close a finished tab to release its name. Broadcast input is disabled while helper tabs are open.
 
@@ -164,6 +177,8 @@ A lost process without a recorded exit appears as **Interrupted**. Desktop never
 2. Select the parent terminal. To follow up, choose **Resume**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
 3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. These actions include committed work only. Resolve any conflicts in Git before proceeding.
 
+Choose **Run checks** to run a saved workflow against the finished worktree. Review the commands first. **Refresh changes** rechecks the checkout and workflow status. A moved revision, edited input or incomplete snapshot invalidates a pass. Check evidence lives only in this Desktop session.
+
 The summary separates process exit from agent claims. Line counts cover commits. Storage counts cover up to 64 changed paths and report logical pointer sizes, with unknowns shown separately. Desktop compares Git index identities and fingerprints small local files up to 1 MiB each and 8 MiB per snapshot. Large files, unreadable paths and incomplete snapshots can leave changes unverified.
 
 | Command after `crab terminal` | Confirmed action |
@@ -174,7 +189,7 @@ The summary separates process exit from agent claims. Line counts cover commits.
 
 **Git → Worktrees → Clean up merged** lists finished agent worktrees merged into the current checkout. Confirm the branches and paths. Desktop rechecks each checkout before removal and stops if its tip, branch or destination moved, a terminal is active or local files remain, including ignored files. Branches stay in Git. For individual force removal, review the affected files before typing **REMOVE**. This permanently discards local edits.
 
-The selected parent can use an `@…` ID from `history` instead of a helper name for retained isolated runs. Desktop saves 32 run records with checkout identity, commit range, CLI, model, session IDs, time and outcome. The layout excludes prompts, replies and transcripts. Removing a record leaves the branch and worktree intact.
+The selected parent can use an `@…` ID from `history` instead of a helper name for retained isolated runs. Desktop saves 32 run records with checkout identity, commit range, CLI, model, session IDs, time and outcome. The layout excludes prompts, replies and transcripts. Only explicitly kept drafts store task text in the run record. Removing a record leaves the branch and worktree intact.
 
 #### Verify with installed CLIs
 

@@ -390,6 +390,7 @@ function TerminalSplitButton({
         {attention && <span className={"max-w-48 truncate " + (attention.urgent ? "text-warning" : "text-muted-foreground")}>{attention.label}</span>}
       </Button>
       {onSpawnAgentTerminal && <TerminalPresetMenu
+        showAttention
         onSpawnPlain={onOpenTerminal}
         onSelect={onSpawnAgentTerminal}
       >

@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { checkRemoval, reviewCheckout, worktreeStates } from "../services/terminal-worktrees";
+import { checkRemoval, compareStorage, selectedPatch, reviewCheckout, worktreeStates } from "../services/terminal-worktrees";
 
 let root: string, tree: string;
 const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
@@ -79,4 +79,39 @@ it("permits only pristine native review seeds and preserves other ignored Deskto
   writeFileSync(path.join(desktop, "worktrees.json"), "[]");
   writeFileSync(path.join(desktop, "settings.json"), "{}");
   await expect(checkRemoval(root, tree, inactive, false)).rejects.toThrow("ignored files");
+});
+
+it("transfers only the approved staged patch and rejects intervening edits", async () => {
+  const selection = { head: git("rev-parse", "HEAD"), staged: true, file: ".gitignore" };
+  const put = (text: string) => writeFileSync(path.join(root, ".gitignore"), text);
+  put("first\n");
+  git("add", ".gitignore");
+  const patch = await selectedPatch(root, selection);
+  put("second\n");
+  git("add", ".gitignore");
+  const destination = { cwd: tree, branch: "topic", patch };
+  await expect(selectedPatch(root, selection, destination)).rejects.toThrow("changed");
+  put("first\n");
+  git("add", ".gitignore");
+  put("third\n");
+  await selectedPatch(root, selection, destination);
+  expect(readFileSync(path.join(tree, ".gitignore"), "utf8")).toBe("first\n");
+  expect(git("show", ":.gitignore")).toBe("first");
+  expect(readFileSync(path.join(root, ".gitignore"), "utf8")).toBe("third\n");
+});
+
+it("compares three local pointer versions without treating broken pointers as valid", async () => {
+  const name = "image.bin";
+  const put = (text: string) => writeFileSync(path.join(root, name), text);
+  const hash = "f".repeat(64);
+  put("version https://git-lfs.github.com/spec/v1\noid sha256:" + hash + "\nsize 24\n");
+  git("add", name);
+  git("commit", "-qm", "lfs");
+  put("version https://crab.build/spec/v1\nfile-hash " + hash + "\nsize 80\n");
+  git("add", name);
+  put("version https://crab.build/spec/v1\nfile-hash missing\nsize 80\n");
+  expect(await compareStorage(root, name)).toMatchObject({
+    head: { kind: "lfs", hash, size: 24 }, index: { kind: "crab", hash, size: 80 },
+    working: { kind: "crab", valid: false }, transferBytes: null,
+  });
 });
