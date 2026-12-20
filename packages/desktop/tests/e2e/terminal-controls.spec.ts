@@ -242,12 +242,12 @@ test("a local CLI reviews the checkout and requests Changes from its own tab", a
   writeFileSync(cli, `#!/bin/sh
 set -eu
 printf '%s\\n' "$@" > "$HOME/prompt"
-crab terminal context > "$HOME/context"
+crab agent context > "$HOME/context"
 git diff -- sample > "$HOME/diff"
 printf '\\033]7501;state=blocked:app=reviewer\\007'
 read -r answer
 printf '\\033]7501;state=done\\007'
-crab terminal show changes > "$HOME/result"
+crab agent show changes > "$HOME/result"
 `, { mode: 0o755 });
   writeFileSync(proof("agent-settings.json"), JSON.stringify({
     orchestratorAgentConfigs: { codex: { binaryPath: cli, env: {
@@ -266,7 +266,7 @@ crab terminal show changes > "$HOME/result"
     await page.getByRole("menuitem", { name: "OpenAI Codex", exact: true }).press("ArrowRight");
     await page.getByRole("menuitem", { name: "Review checkout in Crab" }).press("Enter");
     await expect(page.locator('[data-program-state="blocked"]')).toHaveText("Needs input", { timeout: 15_000 });
-    expect(readFileSync(proof("prompt"), "utf8").trim().split("\n")).toEqual([expect.stringContaining("crab terminal --skill")]);
+    expect(readFileSync(proof("prompt"), "utf8").trim().split("\n")).toEqual([expect.stringContaining("crab agent --skill")]);
     expect(JSON.parse(readFileSync(proof("context"), "utf8"))).toEqual({ root: repo, cwd: repo });
     expect(readFileSync(proof("diff"), "utf8")).toContain("+edited");
     await page.locator("textarea[aria-label='Terminal input']:visible").press("Enter");

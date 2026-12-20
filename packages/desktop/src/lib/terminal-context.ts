@@ -162,7 +162,7 @@ export async function terminalViewCommand(args: string[], owner: Owner, jobs: Ag
     }
     if (stage && !(await rpc.workflowGet(id, target)).stages.some(item => item.name === stage)) throw new Error("Choose a listed stage");
   }
-  if (action !== "show") throw new Error("Check the command with crab terminal --help");
+  if (action !== "show") throw new Error("Check the command with crab agent --help");
   const path = focusFile ? checkPath(flag) : target;
   const file = (name === "file" || name === "large-files") && path ? await rpc.stat(id, path) : undefined;
   if (name === "pr" && path && /^[1-9][0-9]{0,9}$/.test(path)) {

@@ -11,63 +11,63 @@ use tokio::runtime::Builder;
 
 use crab::core::error::{CrabError, Result};
 
-const GUIDE: &str = r#"crab terminal schema --json
-crab terminal help <command> --json
-crab terminal capabilities --json
-crab terminal context [--repo|--selection|--changes|--storage|--workflows|--pr|--diff]
-crab terminal show pr <number>
-crab terminal conflicts [--file <path>]
-crab terminal show conflicts
-crab terminal storage inspect <path>
-crab terminal storage compare <path>
-crab terminal storage changes
-crab terminal storage estimate [path]
-crab terminal show large-files --path <path>
-crab terminal show <changes|history|branches|worktrees|large-files>
-crab terminal show workflow [path [--stage <name>]]
-crab terminal show file <path>
-crab terminal show commit <full-sha>
-crab terminal workflow list
-crab terminal workflow <validate|status|graph|explain> <path>
-crab terminal workflow runs
-crab terminal workflow run <path> [--stage <name>] [--agent <name|run-id>]
-crab terminal checks <name|run-id> [--failed]
-crab terminal workflow logs <run-id> [--stage <name>]
-crab terminal run --bg --name <name> [--durable [--keep-report]] [--worktree <branch>|--shared] [--model <model>] <codex|claude> "<task>"
-crab terminal list
-crab terminal status <name>
-crab terminal signal <working|blocked|idle|clear>
-crab terminal changes <name|run-id> [--latest|--all|--storage]
-crab terminal tree
-crab terminal attention --json
-crab terminal focus <name|run-id|parent>
-crab terminal peek <name|run-id>
-crab terminal worktree open <name|run-id>
-crab terminal review <name|run-id> [--summary]
-crab terminal read <name> [--lines <1-500>]
-crab terminal events [--once] [--after <cursor>]
-crab terminal commits <name|run-id>
-crab terminal diff <name|run-id> [path] [--committed|--latest|--all|--staged|--unstaged]
-crab terminal merge <name|run-id>
-crab terminal cherry-pick <name|run-id> <full-sha>
-crab terminal discard <name|run-id>
-crab terminal history
-crab terminal resume <name|run-id> "<follow-up>"
-crab terminal continue <run-id> "<new task>"
-crab terminal send <name|parent> "<message>"
-crab terminal messages <name>
-crab terminal follow-up <name> "<draft>" [--keep]
-crab terminal follow-up <name> --clear
-crab terminal receive
-crab terminal wait <name|--any|--all|--attention> [--timeout <seconds>]
-crab terminal stop <name>
+const GUIDE: &str = r#"crab agent schema --json
+crab agent help <command> --json
+crab agent capabilities --json
+crab agent context [--repo|--selection|--changes|--storage|--workflows|--pr|--diff]
+crab agent show pr <number>
+crab agent conflicts [--file <path>]
+crab agent show conflicts
+crab agent storage inspect <path>
+crab agent storage compare <path>
+crab agent storage changes
+crab agent storage estimate [path]
+crab agent show large-files --path <path>
+crab agent show <changes|history|branches|worktrees|large-files>
+crab agent show workflow [path [--stage <name>]]
+crab agent show file <path>
+crab agent show commit <full-sha>
+crab agent workflow list
+crab agent workflow <validate|status|graph|explain> <path>
+crab agent workflow runs
+crab agent workflow run <path> [--stage <name>] [--agent <name|run-id>]
+crab agent checks <name|run-id> [--failed]
+crab agent workflow logs <run-id> [--stage <name>]
+crab agent run --bg --name <name> [--durable [--keep-report]] [--worktree <branch>|--shared] [--model <model>] <codex|claude> "<task>"
+crab agent list
+crab agent status <name>
+crab agent signal <working|blocked|idle|clear>
+crab agent changes <name|run-id> [--latest|--all|--storage]
+crab agent tree
+crab agent attention --json
+crab agent focus <name|run-id|parent>
+crab agent peek <name|run-id>
+crab agent worktree open <name|run-id>
+crab agent review <name|run-id> [--summary]
+crab agent read <name> [--lines <1-500>]
+crab agent events [--once] [--after <cursor>]
+crab agent commits <name|run-id>
+crab agent diff <name|run-id> [path] [--committed|--latest|--all|--staged|--unstaged]
+crab agent merge <name|run-id>
+crab agent cherry-pick <name|run-id> <full-sha>
+crab agent discard <name|run-id>
+crab agent history
+crab agent resume <name|run-id> "<follow-up>"
+crab agent continue <run-id> "<new task>"
+crab agent send <name|parent> "<message>"
+crab agent messages <name>
+crab agent follow-up <name> "<draft>" [--keep]
+crab agent follow-up <name> --clear
+crab agent receive
+crab agent wait <name|--any|--all|--attention> [--timeout <seconds>]
+crab agent stop <name>
 
 Verify the checkout against git rev-parse --show-toplevel before edits.
 Review git status --short --branch, git diff and git diff --cached. Preserve unrelated work.
 Use git check-attr filter -- <path> to distinguish Crab (filter=crab) from LFS (filter=lfs).
 Inspect crab storage status --porcelain and git lfs ls-files as appropriate. Keep existing tracking rules.
 Ask before publishing, rewriting history or transferring large files.
-Use crab terminal show changes for diff review or crab terminal show large-files for storage review.
+Use crab agent show changes for diff review or crab agent show large-files for storage review.
 Run starts a background CLI after confirmation in a new pointer-only worktree at HEAD.
 Use --shared only for tasks requiring the current checkout. Worktrees remain for review.
 Status includes activity and unread reports. Signal describes this terminal only.
@@ -95,7 +95,7 @@ fn session(key: &str) -> Result<String> {
         .filter(|value| !value.is_empty())
         .ok_or_else(|| CrabError::Configuration {
             key: "Open a new local terminal in Crab Desktop".into(),
-            origin: "crab terminal".into(),
+            origin: "crab agent".into(),
         })
 }
 
@@ -104,7 +104,7 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode> {
         .iter()
         .map(|arg| {
             arg.to_str()
-                .ok_or_else(|| io::Error::other("Expected UTF-8 terminal arguments"))
+                .ok_or_else(|| io::Error::other("Expected UTF-8 arguments for crab agent"))
         })
         .collect::<io::Result<Vec<_>>>()?;
     Builder::new_current_thread()
@@ -206,7 +206,7 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
         | ["events"]
         | ["run" | "list" | "send" | "receive" | "wait" | "stop", ..] => "helper",
         _ => {
-            eprintln!("Check the command with crab terminal --help");
+            eprintln!("Check the command with crab agent --help");
             return Ok(ExitCode::FAILURE);
         }
     };
@@ -272,7 +272,7 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
                 if commands.is_empty() {
                     eprintln!(
                         "{}",
-                        json!({"code":"UNKNOWN_COMMAND","message":"Check crab terminal schema --json","retryable":false})
+                        json!({"code":"UNKNOWN_COMMAND","message":"Check crab agent schema --json","retryable":false})
                     );
                     return Ok(ExitCode::FAILURE);
                 }
@@ -328,7 +328,7 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
 // Derive syntax from the same manual agents see with --skill.
 fn command_schema(filter: Option<&str>) -> Vec<serde_json::Value> {
     GUIDE.lines().take_while(|line| !line.is_empty()).filter_map(|line| {
-        let syntax = line.strip_prefix("crab terminal ")?;
+        let syntax = line.strip_prefix("crab agent ")?;
         let name = syntax.split_whitespace().next()?;
         if filter.is_some_and(|wanted| wanted != name) { return None; }
         let confirmed = matches!(name, "run" | "continue" | "resume" | "merge" | "cherry-pick" | "discard")

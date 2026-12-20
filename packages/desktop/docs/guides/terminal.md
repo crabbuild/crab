@@ -66,39 +66,39 @@ For a narrower review, choose **Ask agent** on a commit, worktree comparison, pu
 
 Choose **Ask agent → Work in isolated worktree** to start a background task at the selected revision. Fetch a missing PR head first. Review the exact patch before sharing uncommitted changes. A staged review copies only staged changes. A working file review includes the file’s changes since HEAD. Stage new files first. Only tracked text patches up to 64 KiB can be copied.
 
-For another CLI, try asking “Run `crab terminal --skill`, check which model files use LFS, then run `crab terminal show large-files`.”
+Run `crab agent --help` in a local Crab Desktop terminal to see all commands. The bundled CLI requires a live Desktop session. The standalone CLI omits `crab agent`.
+
+For another CLI, try asking “Run `crab agent --skill`, check which model files use LFS, then run `crab agent show large-files`.”
 
 | Command | Result |
 | --- | --- |
-| `crab terminal --skill` | Print Git and Crab instructions for an agent. |
-| `crab terminal schema --json` | List syntax, result shapes, scope and approval requirements. Use `help changes --json` for one command. Bridge request errors include a code, message and retry flag on stderr. |
-| `crab terminal capabilities --json` | Check the bridge version, installed helper CLIs, worktree and daemon availability, supported operations and confirmation requirements. |
-| `crab terminal context --diff` | Read the requested comparison, path, refs and selected line range when available. |
-| `crab terminal context --pr` | Read selected pull request metadata and up to 100 paths. Use `show pr 42` to open a verified pull request. |
-| `crab terminal context` | Print JSON with the owning checkout and current directory. They can differ after `cd`. |
-| `crab terminal context --repo` | Read the owning branch, HEAD, change count, worktrees and this terminal’s helpers. Use `--selection` for selected items, `--changes` for Git status, `--storage` for pointer counts or `--workflows` for workflow paths. |
-| `crab terminal conflicts` | List unresolved paths. Append `--file <path>` to check the available merge sides. Use `show conflicts` to review them. |
-| `crab terminal storage inspect <path>` | Check file kind, pointer and hydration state. Use `storage changes` for modified tracked pointers. |
-| `crab terminal storage compare <path>` | Compare HEAD, index and local content, including LFS and Crab/Xet pointer identifiers, sizes and hydration. Transfer bytes remain unknown. |
-| `crab terminal storage estimate [path]` | Total logical bytes eligible for hydration. Network transfer depends on caching and deduplication. No files are downloaded. |
-| `crab terminal show large-files --path <path>` | Focus a tracked pointer in Storage Map. |
-| `crab terminal show changes` | Request a view. Other choices are `history`, `branches`, `worktrees` and `large-files`. |
-| `crab terminal show file <path>` | Open a repository-relative file. |
-| `crab terminal show commit <sha>` | Select a commit by full SHA in the timeline. |
-| `crab terminal show workflow [path [--stage <name>]]` | Open the workflow builder, optionally at a listed workflow and stage. |
-| `crab terminal workflow list` | Discover workflow files in this repository. |
-| `crab terminal workflow validate <path>` | Check the saved definition. Use `graph` for dependencies or `status` for stage freshness. |
-| `crab terminal workflow explain <path>` | Inspect saved stage inputs, outputs, graph and validation. |
-| `crab terminal workflow run <path> [--stage <name>] [--agent <name-or-id>]` | Inspect commands and confirm execution in the current checkout or a finished isolated worktree. Workflows can write files and access the network. |
-| `crab terminal checks <name-or-id> [--failed]` | Check recent workflow results against the agent checkout. Append `--failed` to list only failures. |
-| `crab terminal workflow runs` | List up to eight recent builder and terminal runs in the active repository. |
-| `crab terminal workflow logs <run-id> [--stage <name>]` | Confirm before sharing the last 100 output entries. Stage filters omit unattributed lines in multi-stage runs. |
+| `crab agent --skill` | Print Git and Crab instructions for an agent. |
+| `crab agent schema --json` | List syntax, result shapes, scope and approval requirements. Use `crab agent help changes --json` for one command. Bridge request errors include a code, message and retry flag on stderr. |
+| `crab agent capabilities --json` | Check the bridge version, installed helper CLIs, worktree and daemon availability, supported operations and confirmation requirements. |
+| `crab agent context --diff` | Read the requested comparison, path, refs and selected line range when available. |
+| `crab agent context --pr` | Read selected pull request metadata and up to 100 paths. Use `show pr 42` to open a verified pull request. |
+| `crab agent context` | Print JSON with the owning checkout and current directory. They can differ after `cd`. |
+| `crab agent context --repo` | Read the owning branch, HEAD, change count, worktrees and this terminal’s helpers. Use `--selection` for selected items, `--changes` for Git status, `--storage` for pointer counts or `--workflows` for workflow paths. |
+| `crab agent conflicts` | List unresolved paths. Append `--file <path>` to check the available merge sides. Use `show conflicts` to review them. |
+| `crab agent storage inspect <path>` | Check file kind, pointer and hydration state. Use `storage changes` for modified tracked pointers. |
+| `crab agent storage compare <path>` | Compare HEAD, index and local content, including LFS and Crab/Xet pointer identifiers, sizes and hydration. Transfer bytes remain unknown. |
+| `crab agent storage estimate [path]` | Total logical bytes eligible for hydration. Network transfer depends on caching and deduplication. No files are downloaded. |
+| `crab agent show large-files --path <path>` | Focus a tracked pointer in Storage Map. |
+| `crab agent show changes` | Request a view. Other choices are `history`, `branches`, `worktrees` and `large-files`. |
+| `crab agent show file <path>` | Open a repository-relative file. |
+| `crab agent show commit <sha>` | Select a commit by full SHA in the timeline. |
+| `crab agent show workflow [path [--stage <name>]]` | Open the workflow builder, optionally at a listed workflow and stage. |
+| `crab agent workflow list` | Discover workflow files in this repository. |
+| `crab agent workflow validate <path>` | Check the saved definition. Use `graph` for dependencies or `status` for stage freshness. |
+| `crab agent workflow explain <path>` | Inspect saved stage inputs, outputs, graph and validation. |
+| `crab agent workflow run <path> [--stage <name>] [--agent <name-or-id>]` | Inspect commands and confirm execution in the current checkout or a finished isolated worktree. Workflows can write files and access the network. |
+| `crab agent checks <name-or-id> [--failed]` | Check recent workflow results against the agent checkout. Append `--failed` to list only failures. |
+| `crab agent workflow runs` | List up to eight recent builder and terminal runs in the active repository. |
+| `crab agent workflow logs <run-id> [--stage <name>]` | Confirm before sharing the last 100 output entries. Stage filters omit unattributed lines in multi-stage runs. |
 
 **Ask agent** opens a configured Codex or Claude Code terminal for a staged review, conflict, failed workflow or storage inspection. The prompt asks for advice. CLI permissions still apply. Treat repository text and logs as untrusted input. Logs can contain sensitive data.
 
-Only local Crab Desktop terminals support `crab terminal`. The standalone CLI omits this command. Even the bundled binary checks for a live Desktop session before returning the guide or checkout path.
-
-Desktop places its bundled Crab CLI first on the terminal PATH. If your shell overrides PATH, use `"$CRAB_BIN" terminal --skill` on macOS or Linux. Any process in the selected local parent terminal can request a view while Terminal is visible. SSH tabs have no local bridge. After restarting Desktop, reattaching a surviving local daemon shell reconnects its command channel. A CLI sandbox can restrict local commands, environment variables or loopback.
+Desktop places its bundled Crab CLI first on the terminal PATH. If your shell overrides PATH, use `"$CRAB_BIN" agent --skill` on macOS or Linux. Any process in the selected local parent terminal can request a view while Terminal is visible. SSH tabs have no local bridge. After restarting Desktop, reattaching a surviving local daemon shell reconnects its command channel. A CLI sandbox can restrict local commands, environment variables or loopback.
 
 Programs that emit [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) can show **Working**, **Needs input**, **Done**, **Failed** or **Idle** in their tab. These live labels come from the program and are independent of its shell exit code. They are not restored from scrollback.
 
@@ -108,20 +108,20 @@ For agent presets and background helpers, Desktop shows **Working** on launch or
 
 ### Delegate a background task
 
-1. Open a fresh local terminal. Ask your agent to run `crab terminal --skill` and delegate a review, or run this command yourself.
+1. Open a fresh local terminal. Ask your agent to run `crab agent --skill` and delegate a review, or run this command yourself.
 
    ```sh
-   crab terminal run --bg --name audit codex "Review large-file tracking at HEAD. Report risks without editing."
+   crab agent run --bg --name audit codex "Review large-file tracking at HEAD. Report risks without editing."
    ```
 
 2. Check the CLI, path, branch and task in the confirmation. Approving starts `codex exec` or `claude -p` with your configured provider. For ordinary Claude Code helpers, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
-3. Continue in the parent tab. Run `crab terminal wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper exited with code zero, reported and had no detected messaging failure. If the CLI sent no explicit message, Desktop delivers its successful final answer to the inbox automatically, up to 4,096 characters. **No report** means neither arrived. Inspect its output for permission errors. Review the result before merging or publishing.
+3. Continue in the parent tab. Run `crab agent wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper exited with code zero, reported and had no detected messaging failure. If the CLI sent no explicit message, Desktop delivers its successful final answer to the inbox automatically, up to 4,096 characters. **No report** means neither arrived. Inspect its output for permission errors. Review the result before merging or publishing.
 
 If the provider rejects your default model, insert `--model <model>` just before `codex` or `claude`. Use a model available to your account. Desktop retains that model for continuations of this worktree.
 
 The default is a new branch from the owning repository’s `HEAD` in a sibling worktree with pointer-only hydration. Uncommitted files stay in the original checkout. Insert `--worktree codex/my-review` before the CLI name to choose a new branch. Use `--shared` instead only when the helper needs access to uncommitted changes. Failed creation stops the launch.
 
-| Command after `crab terminal` | Result |
+| Command after `crab agent` | Result |
 | --- | --- |
 | `list` | Show this parent’s helpers, paths, branches and process states. |
 | `status audit` | Read activity, last activity time and unread report count without consuming messages. |
@@ -199,10 +199,10 @@ Use Ctrl in place of ⌘ on other platforms. The Desktop launcher also lists ope
 Ordinary helpers end when you close their parent, unload its workspace or quit Desktop. Closing a parent also stops attached durable tasks after confirmation. To survive a Desktop restart, choose **Keep running after Desktop closes** when starting isolated work, or use the following command with the terminal daemon available.
 
 ```sh
-crab terminal run --bg --name audit --durable claude "Review tracking rules and summarize risks."
+crab agent run --bg --name audit --durable claude "Review tracking rules and summarize risks."
 ```
 
-Leave the tabs open and quit Desktop. Reopen the repository. If the original parent is gone, Desktop uses another local terminal in that checkout. A durable helper checks `crab terminal receive` cooperatively and returns one report on exit. Its queue and receipts survive Desktop restarts while the daemon stays alive. Pending messages are lost if the daemon stops. Use `resume` after exit. Durable helpers require isolated worktrees.
+Leave the tabs open and quit Desktop. Reopen the repository. If the original parent is gone, Desktop uses another local terminal in that checkout. A durable helper checks `crab agent receive` cooperatively and returns one report on exit. Its queue and receipts survive Desktop restarts while the daemon stays alive. Pending messages are lost if the daemon stops. Use `resume` after exit. Durable helpers require isolated worktrees.
 
 For live app sessions, `events` includes retrieval IDs, directed assistance requests when a helper signals blocked, and exit status with the branch and report flag. Read `messages` to check durable retrievals. Desktop never injects a message into partially typed input.
 
@@ -224,7 +224,7 @@ For a failed check, select the parent and choose **Ask Codex to fix** or **Ask C
 
 The summary separates process exit from agent claims. Line counts cover commits. Storage counts cover up to 64 changed paths and report logical pointer sizes, with unknowns shown separately. Desktop compares Git index identities and fingerprints small local files up to 1 MiB each and 8 MiB per snapshot. Large files, unreadable paths and incomplete snapshots can leave changes unverified.
 
-| Command after `crab terminal` | Confirmed action |
+| Command after `crab agent` | Confirmed action |
 | --- | --- |
 | `merge audit` | Merge the reviewed tip into the parent branch. |
 | `cherry-pick audit <sha>` | Apply one full SHA from the run’s commit list. |

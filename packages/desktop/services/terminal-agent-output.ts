@@ -25,7 +25,7 @@ function text(value: unknown) {
 
 // Tool failures can happen before a request reaches Desktop. Match only
 // direct commands in structured tool events, never report or output text.
-const messagingCommand = /^(?:(?:\S*\/)?(?:ba|z)?sh\s+-[a-z]*c\s+['"])?(?:\S*\/)?crab\s+terminal\s+(?:receive|send\s+parent)(?:\s|['"]|$)/;
+const messagingCommand = /^(?:(?:\S*\/)?(?:ba|z)?sh\s+-[a-z]*c\s+['"])?(?:\S*\/)?crab\s+agent\s+(?:receive|send\s+parent)(?:\s|['"]|$)/;
 
 export const sessionIdPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 

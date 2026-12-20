@@ -542,7 +542,7 @@ export class TerminalHelpers {
     if (action === "wait" && !child && name?.startsWith("@") && this.inbox.get(id)?.some(message => message.runId === name)) {
       return this.receive(id, name)[0];
     }
-    if (!child || (args.length !== 2 && action !== "wait")) throw new Error("Check the helper name and crab terminal --help");
+    if (!child || (args.length !== 2 && action !== "wait")) throw new Error("Check the helper name and crab agent --help");
     const [childId, job] = child;
     if (action === "stop" && job.exitCode === undefined) {
       await window.crab.termKill(childId);

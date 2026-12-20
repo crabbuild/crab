@@ -472,7 +472,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     const shellPid = readFileSync(proof, "utf8").trim();
     for (const [view, label] of [["changes", "Changes"], ["large-files", "Large Files"]]) {
       await terminal.focus();
-      await page.keyboard.type("crab terminal show " + view);
+      await page.keyboard.type("crab agent show " + view);
       await page.keyboard.press("Enter");
       await expect(page.getByRole("button", { name: label, exact: true })).toHaveAttribute("aria-pressed", "true");
       await page.keyboard.press("Control+Backquote");
@@ -877,8 +877,8 @@ test("a background helper exchanges reports from an isolated worktree", async ()
   writeFileSync(binaryPath, `#!/bin/sh
 set -eu
 if [ "$1" = "--allowedTools" ]; then
-  test "$2" = "Bash(crab terminal receive)"
-  test "$3" = "Bash(crab terminal send parent *)"
+  test "$2" = "Bash(crab agent receive)"
+  test "$3" = "Bash(crab agent send parent *)"
   test "$4" = "--verbose"
   test "$5" = "--output-format"
   test "$6" = "stream-json"
@@ -901,14 +901,14 @@ test "$1" = exec
 test "$2" = "--json"
 case "$3" in
   *"Rejected message"*)
-    if crab terminal send parent ""; then exit 1; fi
+    if crab agent send parent ""; then exit 1; fi
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"fallback answer"}}'
     echo '{"type":"turn.completed"}'
     exit 0
     ;;
   *"Follow up"*)
     test -f inbox.json
-    crab terminal send parent continued
+    crab agent send parent continued
     exit 0
     ;;
 esac
@@ -917,16 +917,16 @@ echo "new version" > added
 git add added
 git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -qm added
 echo "$3" > file
-if CRAB_DESKTOP_TOKEN=invalid crab terminal --skill > denied; then exit 1; fi
+if CRAB_DESKTOP_TOKEN=invalid crab agent --skill > denied; then exit 1; fi
 test ! -s denied
-crab terminal context > context.json
-crab terminal signal blocked
-crab terminal send parent ready
+crab agent context > context.json
+crab agent signal blocked
+crab agent send parent ready
 for i in $(seq 1 300); do
-  message=$(crab terminal receive)
+  message=$(crab agent receive)
   if [ "$message" != "[]" ]; then
     echo "$message" > inbox.json
-    crab terminal send parent complete
+    crab agent send parent complete
     exit 0
   fi
   sleep 0.2
@@ -952,7 +952,7 @@ exit 1
       await expect(page.getByRole("dialog")).toHaveCount(0);
       await terminal.focus();
       await expect(terminal).toBeFocused();
-      await page.keyboard.type("crab terminal " + args + " > " + result + " 2>err || cp err " + result);
+      await page.keyboard.type("crab agent " + args + " > " + result + " 2>err || cp err " + result);
       await page.keyboard.press("Enter");
     }
     async function read(result: string) {
@@ -970,7 +970,7 @@ exit 1
     await expect(page.getByText("Needs input · Permission", { exact: true })).toHaveCount(0);
     await command("--skill", "guide");
     await expect.poll(() => existsSync(path.join(repo, "guide")) && readFileSync(path.join(repo, "guide"), "utf8"))
-      .toContain("crab terminal run --bg");
+      .toContain("crab agent run --bg");
     await command("context", "parent-context");
     expect(await read("parent-context")).toEqual({ root: repo, cwd: repo });
     await command("run --bg --name audit codex 'Inspect $(touch unsafe)'", "job");
