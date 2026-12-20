@@ -763,23 +763,32 @@ requests keep their individual publication turns.
    owner epoch, placement agreement and distinct refs, attempts and transactions.
    One durable decision records the prepared descriptors. A writer that fails
    its checks before submission drops out of the group.
-3. Writers materialize their own ref updates concurrently. Each Git response
-   still requires its own object-store visibility proof. Separate clients
-   can observe different completion times. An atomic multi-ref push retains
-   one transaction.
-4. Completion and pin retirement address one attempt at a time. Recovery
-   drains outstanding decisions in order under the original lease rules.
-   An uncertain command response keeps the pins for recovery.
+3. [Group publication](../crab-write/src/capsule_protocol/group.rs) writes one
+   intent per plan and stages each conditional ref head. A single conditional
+   update of the transaction record from preparing to committed makes every
+   successor visible. Each ref digest maps to its own capsule transaction ID.
+   A reader of one branch checks that binding without loading sibling refs.
+4. The server waits for the shared immutable marker and verifies the ref epoch.
+   Each intent plus that marker proves the individual push. Receipt resolution
+   can persist a terminal copy later. The Cell records materialization for
+   the whole group before any pin retires. Only then can cleanup remove the
+   pending decision. A group reduced to one survivor uses ordinary publication.
+5. [Recovery](src/git/receive/fence.rs) takes plan locks in order, then ref and
+   GC leases, and rechecks the exact pending decision. It verifies an existing
+   commit or aborts abandoned preparations and retries the entire group.
+   A replacement activation requires durable receipts for every original plan
+   before cleanup. Uncertain outcomes keep the decision and pins for retry.
 
-The object store remains authoritative for Git, Xet and LFS. Grouping adds
-no pack format or extra manifest. Retain the entire storage root, including
-shared Xet objects, and the durable Cellar data for pending work and collaboration.
-A copy of the Git prefix alone cannot restore a managed service.
+The object store remains authoritative for committed Git refs, Xet and LFS.
+Retain the full storage root including shared Xet objects. Pending decisions
+and collaboration still require durable Cellar data. A copy of the Git prefix
+alone cannot restore a managed service.
 
-The pending Cell document uses the existing object shape for a single
-decision and an array for a group. Upgrade all potential owners before
-enabling writes on the new build. Drain pending groups before downgrading.
-An older owner cannot repair a grouped document.
+**Upgrade readers first.** Single publications keep version 1 transaction
+records. Groups use version 2. Deploy compatible server owners, CLI, readers
+and maintenance workers before grouped writes. Earlier readers reject group
+records. Draining pending Cell decisions alone cannot downgrade stored records.
+The Cell keeps the existing singleton shape and an ordered array for a group.
 
 ### Acquire resources in one order
 

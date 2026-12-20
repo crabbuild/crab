@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -5,6 +7,9 @@ use crate::error::{MetadataError, Result};
 use crate::validation::validate_content_hash;
 
 const TRANSACTION_RECORD_VERSION: u32 = 1;
+const GROUP_VERSION: u32 = 2;
+/// Maximum number of independent branch transactions in one activation.
+pub const MAX_CAPSULE_GROUP_SIZE: usize = 16;
 /// Largest canonical multi-ref transaction record accepted from storage.
 pub const MAX_CAPSULE_TRANSACTION_RECORD_BYTES: u64 = 16 * 1024;
 
@@ -25,6 +30,8 @@ pub struct CapsuleTransactionRecord {
     activation_id: String,
     transaction_id: String,
     status: CapsuleTransactionStatus,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    members: BTreeMap<String, String>,
 }
 
 impl CapsuleTransactionRecord {
@@ -35,9 +42,65 @@ impl CapsuleTransactionRecord {
             activation_id,
             transaction_id,
             status: CapsuleTransactionStatus::Preparing,
+            members: BTreeMap::new(),
         };
         record.validate()?;
         Ok(record)
+    }
+
+    /// Bind one activation to distinct single-ref transactions by ref-name digest.
+    pub fn preparing_group(
+        activation_id: String,
+        transactions: &[super::CapsuleTransaction],
+    ) -> Result<Self> {
+        let mut members = BTreeMap::new();
+        for transaction in transactions {
+            let [edit] = transaction.edits() else {
+                return Err(contract_error("group member must edit one branch"));
+            };
+            let key = blake3::hash(edit.ref_name().as_bytes())
+                .to_hex()
+                .to_string();
+            if !edit.ref_name().starts_with("refs/heads/")
+                || edit.expected_old().is_none()
+                || edit.new_oid().is_none()
+                || members.insert(key, transaction.id()?).is_some()
+            {
+                return Err(contract_error(
+                    "group requires distinct existing branch updates",
+                ));
+            }
+        }
+        let record = Self {
+            version: GROUP_VERSION,
+            activation_id,
+            transaction_id: group_digest(&members),
+            status: CapsuleTransactionStatus::Preparing,
+            members,
+        };
+        record.validate()?;
+        Ok(record)
+    }
+
+    /// Match a prepared ref to its own transaction, including in a partial ref capture.
+    #[must_use]
+    pub fn matches_ref(&self, reference: &str, transaction: &str) -> bool {
+        if self.members.is_empty() {
+            return self.transaction_id == transaction;
+        }
+        let key = blake3::hash(reference.as_bytes()).to_hex();
+        self.members
+            .get(key.as_str())
+            .is_some_and(|id| id == transaction)
+    }
+
+    /// Check the exact transaction referenced by a plan or coordinator descriptor.
+    #[must_use]
+    pub fn contains_transaction(&self, transaction: &str) -> bool {
+        if self.members.is_empty() {
+            return self.transaction_id == transaction;
+        }
+        self.members.values().any(|id| id == transaction)
     }
 
     /// Decode and verify one canonical transaction record.
@@ -104,8 +167,26 @@ impl CapsuleTransactionRecord {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.version != TRANSACTION_RECORD_VERSION {
-            return Err(contract_error("transaction record version is unsupported"));
+        match self.version {
+            TRANSACTION_RECORD_VERSION if self.members.is_empty() => {}
+            GROUP_VERSION if (2..=MAX_CAPSULE_GROUP_SIZE).contains(&self.members.len()) => {
+                let mut ids = BTreeSet::new();
+                for (key, id) in &self.members {
+                    validate_content_hash(key, "ref digest", "capsule group")?;
+                    validate_content_hash(id, "transaction id", "capsule group")?;
+                    if !ids.insert(id) {
+                        return Err(contract_error("duplicate transaction in capsule group"));
+                    }
+                }
+                if self.transaction_id != group_digest(&self.members) {
+                    return Err(contract_error("capsule group digest mismatch"));
+                }
+            }
+            _ => {
+                return Err(contract_error(
+                    "invalid transaction record version or members",
+                ));
+            }
         }
         validate_content_hash(
             &self.activation_id,
@@ -118,6 +199,15 @@ impl CapsuleTransactionRecord {
             "capsule-protocol transaction record",
         )
     }
+}
+
+fn group_digest(members: &BTreeMap<String, String>) -> String {
+    let mut hash = blake3::Hasher::new_derive_key("crab capsule transaction group v2");
+    for (key, transaction) in members {
+        hash.update(key.as_bytes());
+        hash.update(transaction.as_bytes());
+    }
+    hash.finalize().to_hex().to_string()
 }
 
 fn as_corruption(error: MetadataError) -> MetadataError {
@@ -142,6 +232,38 @@ fn contract_error(reason: impl Into<String>) -> MetadataError {
 #[expect(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_binds_each_ref_to_its_transaction_even_for_single_ref_reads() {
+        use crate::capsule_protocol::{CapsuleRefEdit, CapsuleTransaction};
+        let transactions = ["refs/heads/a", "refs/heads/b"].map(|name| {
+            CapsuleTransaction::new(
+                &"1".repeat(64),
+                vec![CapsuleRefEdit::new(
+                    name,
+                    Some("2".repeat(40)),
+                    Some("3".repeat(40)),
+                    None,
+                )],
+            )
+            .unwrap()
+        });
+        let mut record =
+            CapsuleTransactionRecord::preparing_group("4".repeat(64), &transactions).unwrap();
+        let id = transactions[0].id().unwrap();
+        assert!(record.matches_ref("refs/heads/a", &id));
+        assert!(!record.matches_ref("refs/heads/b", &id));
+        assert!(!record.matches_ref("refs/heads/c", &id));
+        assert!(
+            CapsuleTransactionRecord::preparing_group(
+                "4".repeat(64),
+                &[transactions[0].clone(), transactions[0].clone()]
+            )
+            .is_err()
+        );
+        record.members.pop_first();
+        assert!(record.encode().is_err());
+    }
 
     #[test]
     fn transaction_record_round_trips_canonically() {

@@ -349,3 +349,120 @@ async fn multi_ref_preparation_bounds_reads_and_preserves_exact_ref_order() {
         );
     }
 }
+
+async fn branch_moves(
+    router: &StoreLayout<Store>,
+    count: usize,
+) -> Vec<PreparedCapsulePublication> {
+    let initial = prepared_refs(router, count).await;
+    let base = publish_prepared(router, initial).await.unwrap();
+    let mut moves = Vec::new();
+    for index in 0..count {
+        let edit = CapsuleRefEdit::new(
+            format!("refs/heads/agent-{index:04}"),
+            Some(format!("{:040x}", index + 2)),
+            Some(format!("{:040x}", index + 100)),
+            None,
+        );
+        let transaction = CapsuleTransaction::for_plan_attempt(
+            base.record().digest(),
+            &format!("{:064x}", index + 1),
+            vec![edit],
+        )
+        .unwrap();
+        let capsule = super::tests::capsule(&transaction);
+        moves.push(
+            prepare_publication(router, base.clone(), &transaction, capsule)
+                .await
+                .unwrap(),
+        );
+    }
+    moves
+}
+
+#[tokio::test]
+async fn branch_group_writes_one_activation_and_marker_and_replays_after_commit() {
+    let observer = Arc::new(ConcurrentWrites::default());
+    let store = Store::new(Arc::new(InMemory::new())).with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/group".to_owned());
+    let moves = branch_moves(&router, 4).await;
+    let descriptors = moves
+        .iter()
+        .map(|item| item.coordinated_publication().unwrap())
+        .collect::<Vec<_>>();
+    observer.total.store(0, Ordering::Relaxed);
+    publish_authorized_group(&router, moves).await.unwrap();
+    // One intent and one head per member, plus prepare, visibility CAS and marker.
+    assert_eq!(
+        observer.total.load(Ordering::Relaxed),
+        2 * descriptors.len() + 3
+    );
+    repair_authorized_group(&router, &descriptors)
+        .await
+        .unwrap();
+    let mut activations = std::collections::BTreeSet::new();
+    for index in 1..=4 {
+        let receipt = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
+            router.store(),
+            &router,
+            &format!("{index:064x}"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        activations.insert(receipt.committed_activation_id().to_owned());
+    }
+    assert_eq!(activations.len(), 1);
+}
+
+#[tokio::test]
+async fn conflicting_group_head_aborts_every_member_and_repair_rebinds_the_plans() {
+    let router = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repositories/conflict".to_owned(),
+    );
+    let mut moves = branch_moves(&router, 3).await;
+    let descriptors = moves
+        .iter()
+        .map(|item| item.coordinated_publication().unwrap())
+        .collect::<Vec<_>>();
+    let base = moves[0].base.clone();
+    moves[0].refs[0].original.etag = Some(ETag {
+        e_tag: Some("obsolete".to_owned()),
+        version: None,
+    });
+    assert!(publish_authorized_group(&router, moves).await.is_err());
+    for index in 0..3 {
+        let snapshot = read_ref_head(
+            &router,
+            base.record().root(),
+            &format!("refs/heads/agent-{index:04}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            snapshot.visible.oid(),
+            Some(format!("{:040x}", index + 2).as_str())
+        );
+    }
+    repair_authorized_group(&router, &descriptors)
+        .await
+        .unwrap();
+    repair_authorized_group(&router, &descriptors)
+        .await
+        .unwrap();
+    let mut activations = std::collections::BTreeSet::new();
+    for index in 1..=3 {
+        let receipt = crab_metadata::capsule_protocol::read_capsule_plan_receipt(
+            router.store(),
+            &router,
+            &format!("{index:064x}"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_ne!(receipt.activation_id(), receipt.committed_activation_id());
+        activations.insert(receipt.committed_activation_id().to_owned());
+    }
+    assert_eq!(activations.len(), 1);
+}

@@ -1148,7 +1148,7 @@ async fn resolve_referenced_activations_inner(
                 && head
                     .visible(&BTreeSet::from([activation_id.clone()]))
                     .transaction_id()
-                    != Some(record.transaction_id())
+                    .is_none_or(|id| !record.matches_ref(head.ref_name(), id))
         }) {
             return Err(corrupt(
                 &path,

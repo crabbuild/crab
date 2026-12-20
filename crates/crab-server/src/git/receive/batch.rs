@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crab_coordination::LFS_LOCKS_RESOURCE;
 use crab_lfs::LockRecord;
+use crab_write::capsule_protocol::{self, PreparedCapsulePublication};
 use futures_util::future::join_all;
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -28,6 +29,7 @@ struct Grant {
 
 struct Proposal {
     member: Member,
+    prepared: PreparedCapsulePublication,
     reply: oneshot::Sender<bool>,
     cancel: CancellationToken,
 }
@@ -38,13 +40,18 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
-    pub(super) async fn submit(&self, member: Member) -> crab_write::Result<bool> {
+    pub(super) async fn submit(
+        &self,
+        member: Member,
+        prepared: PreparedCapsulePublication,
+    ) -> crab_write::Result<bool> {
         let unavailable = || super::fence::authority(crate::cells::Error::Unavailable);
         let (reply, result) = oneshot::channel();
         let sender = self.send.lock().await.take().ok_or_else(unavailable)?;
         sender
             .send(Proposal {
                 member,
+                prepared,
                 reply,
                 cancel: self.cancel.clone(),
             })
@@ -63,6 +70,7 @@ async fn decide(
     // A member that fails its own policy or dependency checks drops its ticket
     // without submitting. Never include a rejected member in the decision.
     let mut members = Vec::new();
+    let mut publications = Vec::new();
     let mut replies = Vec::new();
     for proposal in join_all(submissions).await.into_iter().flatten() {
         // A prepared writer can lose its ref or GC lease while another writer
@@ -71,9 +79,14 @@ async fn decide(
             let _ = proposal.reply.send(false);
             continue;
         }
+        publications.push(proposal.prepared);
         members.push(proposal.member);
         replies.push(proposal.reply);
     }
+    let decisions = members
+        .iter()
+        .map(|m| m.decision.clone())
+        .collect::<Vec<_>>();
     let count = members.len();
     let client = server.cells().ok_or(ReceiveError::Cancelled)?;
     let identity = crate::app::mutation_identity()?;
@@ -93,6 +106,28 @@ async fn decide(
     .map_err(super::fence::authority)?
     .output;
     tracing::info!(repository = %repo.id, count, accepted, "Git publication group decision");
+    if accepted {
+        // A positive reply releases the member's leases. Keep every sender
+        // until the object store, including the shared marker, has committed.
+        if count == 1 {
+            let publication = capsule_protocol::coordinate_prepared_publication(
+                &repo.layout,
+                publications.remove(0),
+            )
+            .await?;
+            capsule_protocol::materialize_coordinated_publication(&repo.layout, publication)
+                .await?;
+        } else {
+            Box::pin(capsule_protocol::publish_authorized_group(
+                &repo.layout,
+                publications,
+            ))
+            .await?;
+        }
+        if let Err(error) = super::fence::finish_group(server, repo, &decisions).await {
+            tracing::warn!(repository = %repo.id, %error, "Git group acknowledgement will be recovered");
+        }
+    }
     for reply in replies {
         let _ = reply.send(accepted);
     }
@@ -196,7 +231,7 @@ impl Queue {
                         }
                         let coordinator = async {
                             if let Err(error) = decide(server, repo, proposals).await {
-                                tracing::warn!(repository = %repo.id, %error, "Git group decision unavailable");
+                                tracing::warn!(repository = %repo.id, %error, "Git group publication unavailable");
                             }
                             join_all(drains).await;
                         };

@@ -19,12 +19,13 @@ use crate::{
 pub(crate) enum Proposal {
     Capsule(Box<crab_write::capsule_protocol::PublicationCandidate>),
     Head(git_publication::Head),
+    Group(Box<crab_write::capsule_protocol::PreparedCapsulePublication>),
 }
 
 pub(crate) struct Fence {
     epoch: u64,
     attempt: Uuid,
-    pub(super) ticket: Option<(super::batch::Ticket, String)>,
+    pub(super) ticket: Option<super::batch::Ticket>,
 }
 
 impl Fence {
@@ -123,9 +124,19 @@ impl Fence {
             }
             _ => None,
         };
-        let update = match proposal {
-            Proposal::Capsule(candidate) => git_publication::Update::Capsule(candidate.descriptor),
-            Proposal::Head(head) => git_publication::Update::Head(head),
+        let (update, group) = match (proposal, &self.ticket) {
+            (Proposal::Capsule(candidate), None) => {
+                (git_publication::Update::Capsule(candidate.descriptor), None)
+            }
+            (Proposal::Head(head), None) => (git_publication::Update::Head(head), None),
+            (Proposal::Group(prepared), Some(ticket)) if repo.owning_organization().is_none() => {
+                let reference = prepared.group_branch()?.to_owned();
+                (
+                    git_publication::Update::Capsule(prepared.coordinated_publication()?),
+                    Some((ticket, reference, prepared)),
+                )
+            }
+            _ => return Err(crab_write::WriteError::Cancelled),
         };
         if let Err(error) = writers.pin_publication(pin).await {
             retire_fenced_pin(repo, pin).await;
@@ -142,13 +153,16 @@ impl Fence {
             billing_sequence: None,
             billing_activation: None,
         };
-        let accepted = match &self.ticket {
-            Some((ticket, reference)) => {
+        let accepted = match group {
+            Some((ticket, reference, prepared)) => {
                 ticket
-                    .submit(git_publication::Member {
-                        reference: reference.clone(),
-                        decision,
-                    })
+                    .submit(
+                        git_publication::Member {
+                            reference,
+                            decision,
+                        },
+                        *prepared,
+                    )
                     .await?
             }
             None => {
@@ -269,11 +283,139 @@ pub(crate) async fn recover(
         .await
         .map_err(authority)?
         .output;
-    // Drain in decision order. Each repair rechecks the first outstanding
-    // member after acquiring its leases, just as for a standalone decision.
-    for member in pending {
-        recover_one(server, repo, member, cancel).await?;
+    match pending.as_slice() {
+        [] => Ok(()),
+        [one] => recover_one(server, repo, one.clone(), cancel).await,
+        group => Box::pin(recover_group(server, repo, group, cancel)).await,
     }
+}
+
+async fn recover_group(
+    server: &Server,
+    repo: &Repository,
+    group: &[git_publication::Decision],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if group.iter().any(|item| {
+        item.placement != repo.identity.placement_generation()
+            || item.billing_owner.is_some()
+            || item.materialized != group[0].materialized
+    }) {
+        return Err(unavailable());
+    }
+    if group[0].materialized {
+        return finish_group(server, repo, group).await;
+    }
+    let client = server.cells().ok_or_else(unavailable)?;
+    let mut plans = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut descriptors = Vec::new();
+    for member in group {
+        let git_publication::Update::Capsule(descriptor) = &member.update else {
+            return Err(unavailable());
+        };
+        let transaction = coordinated_transaction(&repo.layout, descriptor).await?;
+        let [edit] = transaction.edits() else {
+            return Err(unavailable());
+        };
+        if !plans.insert(transaction.plan_id().ok_or_else(unavailable)?.to_owned())
+            || !names.insert(edit.ref_name().to_owned())
+        {
+            return Err(unavailable());
+        }
+        descriptors.push(descriptor.clone());
+    }
+    // Match normal plan-before-ref ordering. An attempted plan is precisely
+    // what recovery needs, so acquire its lock without checking for reuse.
+    let scope = cancel.child_token();
+    let mut leases = Vec::new();
+    let result = async {
+        for plan in plans {
+            if scope.is_cancelled() {
+                return Err(ReceiveError::Cancelled);
+            }
+            let lock = crab_coordination::PushLock::acquire_internal(
+                repo.store.inner(),
+                repo.layout.repo_prefix(),
+                &format!("publication-plan-{plan}"),
+                TTL,
+            )
+            .await
+            .map_err(crab_remote::publication::Error::from)?;
+            leases.push(crab_coordination::RenewingPushLock::start(lock, &scope));
+        }
+        crab_remote::publication::with_leases(
+            &repo.store,
+            &repo.layout,
+            names,
+            TTL,
+            &scope,
+            |_, scoped| async move {
+                if client
+                    .query::<git_publication::GetPending>(repo.id, None, ())
+                    .await
+                    .map_err(authority)?
+                    .output
+                    != group
+                {
+                    return Ok(());
+                }
+                if scoped.is_cancelled() {
+                    return Err(ReceiveError::Cancelled);
+                }
+                crab_write::capsule_protocol::repair_authorized_group(&repo.layout, &descriptors)
+                    .await?;
+                finish_group(server, repo, group).await
+            },
+        )
+        .await
+    }
+    .await;
+    for lease in leases.into_iter().rev() {
+        lease.release().await;
+    }
+    result
+}
+
+pub(super) async fn finish_group(
+    server: &Server,
+    repo: &Repository,
+    members: &[git_publication::Decision],
+) -> Result<()> {
+    use git_publication::{Completion, Finish};
+    let pin = |member: &git_publication::Decision| PublicationPin {
+        repository: repo.id,
+        epoch: member.epoch,
+        attempt: member.attempt,
+    };
+    if let [only] = members {
+        return finish(server, repo, pin(only), None).await;
+    }
+    let client = server.cells().ok_or_else(unavailable)?;
+    let ids = members
+        .iter()
+        .map(|member| member.attempt)
+        .collect::<Vec<_>>();
+    client
+        .command::<Finish>(
+            repo.id,
+            crate::app::mutation_identity()?,
+            Completion::GroupMaterialized(ids.clone()),
+        )
+        .await
+        .map_err(authority)?;
+    let retire = members.iter().map(|member| retire_pin(repo, pin(member)));
+    for result in futures_util::future::join_all(retire).await {
+        result.map_err(authority)?;
+    }
+    client
+        .command::<Finish>(
+            repo.id,
+            crate::app::mutation_identity()?,
+            Completion::GroupPinsRetired(ids),
+        )
+        .await
+        .map_err(authority)?;
     Ok(())
 }
 

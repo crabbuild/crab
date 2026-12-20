@@ -131,7 +131,8 @@ pub use store::{
 };
 pub use transaction::{CapsuleRefEdit, CapsuleTransaction};
 pub use transaction_record::{
-    CapsuleTransactionRecord, CapsuleTransactionStatus, MAX_CAPSULE_TRANSACTION_RECORD_BYTES,
+    CapsuleTransactionRecord, CapsuleTransactionStatus, MAX_CAPSULE_GROUP_SIZE,
+    MAX_CAPSULE_TRANSACTION_RECORD_BYTES,
 };
 pub use visibility::CapsuleVisibilityDelta;
 #[cfg(feature = "storage")]

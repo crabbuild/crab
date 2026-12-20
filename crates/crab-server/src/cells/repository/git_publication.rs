@@ -76,7 +76,7 @@ impl Mutation for Decide {
     }
 }
 
-pub(crate) const MAX_BATCH: usize = 16;
+pub(crate) const MAX_BATCH: usize = crab_metadata::capsule_protocol::MAX_CAPSULE_GROUP_SIZE;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -196,6 +196,8 @@ pub(crate) enum Completion {
     Materialized(Uuid),
     Repaired { attempt: Uuid, activation: String },
     PinsRetired(Uuid),
+    GroupMaterialized(Vec<Uuid>),
+    GroupPinsRetired(Vec<Uuid>),
 }
 
 impl Mutation for Finish {
@@ -209,7 +211,29 @@ impl Mutation for Finish {
         input: Completion,
     ) -> Result<MutationResult<Self::Output>> {
         let mut members = pending(context)?;
+        // A group must stay intact for recovery, even after some pins retire.
+        // Stale completions cannot advance a different decision.
+        let retire = matches!(&input, Completion::GroupPinsRetired(_));
         let (attempt, repaired_activation) = match input {
+            Completion::GroupMaterialized(ids) | Completion::GroupPinsRetired(ids) => {
+                if members.len() > 1
+                    && members.iter().map(|m| m.attempt).eq(ids)
+                    && members.iter().all(|m| {
+                        m.billing_owner.is_none() && matches!(m.update, Update::Capsule(_))
+                    })
+                {
+                    if !retire {
+                        for member in &mut members {
+                            member.materialized = true;
+                        }
+                        save(context, &members)?;
+                    } else if members.iter().all(|m| m.materialized) {
+                        save(context, &[])?;
+                    }
+                }
+                return Ok(MutationResult::Success(None));
+            }
+            _ if members.len() > 1 => return Ok(MutationResult::Success(None)),
             Completion::Materialized(attempt) => (attempt, None),
             Completion::Repaired {
                 attempt,

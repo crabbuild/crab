@@ -28,6 +28,8 @@ mod publication_scaling_tests;
 mod compaction;
 use compaction::compact_ref_frontier;
 mod format_upgrade;
+mod group;
+pub use group::{publish_authorized_group, repair_authorized_group};
 mod ref_commit;
 pub use format_upgrade::{publish_format_upgrade_checkpoint, upgrade_unborn};
 
@@ -616,6 +618,21 @@ impl PreparedCapsulePublication {
             })
             .max()
             .unwrap_or_default()
+    }
+
+    /// Identify the existing branch bound to this planned group member.
+    pub fn group_branch(&self) -> Result<&str> {
+        let [edit] = self.transaction.edits() else {
+            return Err(WriteError::Cancelled);
+        };
+        if self.transaction.plan_id().is_none()
+            || edit.expected_old().is_none()
+            || edit.new_oid().is_none()
+            || !edit.ref_name().starts_with("refs/heads/")
+        {
+            return Err(WriteError::Cancelled);
+        }
+        Ok(edit.ref_name())
     }
 
     /// Return the physical frontier bytes retained by one prepared ref successor.
@@ -1460,6 +1477,45 @@ pub async fn materialize_coordinated_repair(
         ));
     }
     let (run, _, transaction) = load_coordinated_publication(router, descriptor).await?;
+    let refs = match prepare_repair(router, &base, descriptor, &run, &transaction).await? {
+        Repair::Visible(activation_id) => {
+            let root = verify_ref_epoch(router, &base).await?;
+            return Ok(CoordinatedRepairOutcome {
+                root,
+                activation_id,
+            });
+        }
+        Repair::Pending(refs) => refs,
+    };
+    let activation_id = activation_id(&descriptor.transaction_id);
+    commit_multi_ref(
+        router,
+        &descriptor.transaction_id,
+        &activation_id,
+        refs,
+        None,
+        observer.map(|save| (base.record(), save)),
+    )
+    .await?;
+    let root = verify_ref_epoch(router, &base).await?;
+    Ok(CoordinatedRepairOutcome {
+        root,
+        activation_id,
+    })
+}
+
+enum Repair {
+    Visible(String),
+    Pending(Vec<PreparedRefHead>),
+}
+
+async fn prepare_repair(
+    router: &StoreLayout<Store>,
+    base: &RootSnapshot,
+    descriptor: &crab_coordination::write_coordinator::CoordinatedCapsulePublication,
+    run: &CapsuleRun,
+    transaction: &CapsuleTransaction,
+) -> Result<Repair> {
     let root = base.record().root();
     let snapshots = futures_util::stream::iter(
         transaction
@@ -1475,11 +1531,7 @@ pub async fn materialize_coordinated_repair(
         ref_state_contains_transaction(&snapshot.visible, &descriptor.transaction_id)
     }) {
         let activation_id = visible_transaction_activation(router, &snapshots, descriptor).await?;
-        let root = verify_ref_epoch(router, &base).await?;
-        return Ok(CoordinatedRepairOutcome {
-            root,
-            activation_id,
-        });
+        return Ok(Repair::Visible(activation_id));
     }
     for (edit, snapshot) in transaction.edits().iter().zip(&snapshots) {
         if snapshot.visible.oid() != edit.expected_old() {
@@ -1493,8 +1545,8 @@ pub async fn materialize_coordinated_repair(
             });
         }
     }
-    let leaf = &run;
-    let pointer = &run_pointer(&run)?;
+    let leaf = run;
+    let pointer = &run_pointer(run)?;
     let generation = base.record().root().generation();
     let transaction_key = descriptor.transaction_id.as_str();
     let prepared =
@@ -1521,21 +1573,7 @@ pub async fn materialize_coordinated_repair(
         .collect::<Vec<_>>();
     upload_immutable_runs(router, compacted).await?;
     let refs = prepared.into_iter().map(|(prepared, _)| prepared).collect();
-    let activation_id = activation_id(&descriptor.transaction_id);
-    commit_multi_ref(
-        router,
-        &descriptor.transaction_id,
-        &activation_id,
-        refs,
-        None,
-        observer.map(|save| (base.record(), save)),
-    )
-    .await?;
-    let root = verify_ref_epoch(router, &base).await?;
-    Ok(CoordinatedRepairOutcome {
-        root,
-        activation_id,
-    })
+    Ok(Repair::Pending(refs))
 }
 
 async fn verify_ref_epoch(
@@ -1597,7 +1635,7 @@ async fn visible_transaction_activation(
             });
         }
         if record.status() == crab_metadata::capsule_protocol::CapsuleTransactionStatus::Committed
-            && record.transaction_id() == descriptor.transaction_id
+            && record.contains_transaction(&descriptor.transaction_id)
         {
             return Ok(record.activation_id().to_owned());
         }
@@ -1631,7 +1669,7 @@ async fn committed_activation_matches(
     };
     let record = crab_metadata::capsule_protocol::CapsuleTransactionRecord::decode(&body)?;
     Ok(record.activation_id() == activation_id
-        && record.transaction_id() == transaction_id
+        && record.contains_transaction(transaction_id)
         && record.status() == crab_metadata::capsule_protocol::CapsuleTransactionStatus::Committed)
 }
 
@@ -1874,7 +1912,7 @@ async fn read_ref_head_from_capture(
     };
     let mut active = std::collections::BTreeSet::new();
     if let Some(activation_id) = head.prepared_activation_id()
-        && resolve_prepared_activation(router, activation_id).await?
+        && resolve_prepared_activation(router, &head, activation_id).await?
     {
         active.insert(activation_id.to_owned());
     }
@@ -1961,8 +1999,12 @@ pub fn ref_state_at_checkpoint(
 
 async fn resolve_prepared_activation(
     router: &StoreLayout<Store>,
+    head: &CapsuleRefHead,
     activation_id: &str,
 ) -> Result<bool> {
+    let candidate = head.visible(&std::collections::BTreeSet::from(
+        [activation_id.to_owned()],
+    ));
     let path = router.capsule_transaction_path(activation_id);
     loop {
         let (body, etag) = router
@@ -1973,10 +2015,14 @@ async fn resolve_prepared_activation(
             )
             .await?;
         let record = crab_metadata::capsule_protocol::CapsuleTransactionRecord::decode(&body)?;
-        if record.activation_id() != activation_id {
+        if record.activation_id() != activation_id
+            || candidate
+                .transaction_id()
+                .is_none_or(|id| !record.matches_ref(head.ref_name(), id))
+        {
             return Err(WriteError::CorruptObject {
                 path: path.to_string(),
-                reason: "transaction record key does not match its activation id".to_owned(),
+                reason: "transaction record does not match its prepared ref".to_owned(),
             });
         }
         match record.status() {
@@ -2063,6 +2109,15 @@ async fn resolve_prepared_activation(
                             crab_metadata::capsule_protocol::CapsuleTransactionRecord::decode(
                                 &actual,
                             )?;
+                        if actual != record.commit()?
+                            && actual != record.abort()?
+                            && actual != record
+                        {
+                            return Err(WriteError::CorruptObject {
+                                path: path.to_string(),
+                                reason: "transaction changed during abort".to_owned(),
+                            });
+                        }
                         return match actual.status() {
                             crab_metadata::capsule_protocol::CapsuleTransactionStatus::Committed => Ok(true),
                             crab_metadata::capsule_protocol::CapsuleTransactionStatus::Aborted => Ok(false),
@@ -2250,15 +2305,27 @@ async fn commit_multi_ref(
     check: Option<&VisibilityCheck<'_>>,
     observer: Option<(&RootRecord, &ActivationObserver<'_>)>,
 ) -> Result<()> {
+    let record = crab_metadata::capsule_protocol::CapsuleTransactionRecord::preparing(
+        activation_id.to_owned(),
+        transaction_id.to_owned(),
+    )?;
+    commit_record(router, record, prepared, check, observer).await
+}
+
+async fn commit_record(
+    router: &StoreLayout<Store>,
+    preparing: crab_metadata::capsule_protocol::CapsuleTransactionRecord,
+    prepared: Vec<PreparedRefHead>,
+    check: Option<&VisibilityCheck<'_>>,
+    observer: Option<(&RootRecord, &ActivationObserver<'_>)>,
+) -> Result<()> {
+    let activation_id = preparing.activation_id();
+    let transaction_id = preparing.transaction_id();
     let conflict_ref = prepared
         .first()
         .map(|item| item.original.head.ref_name().to_owned())
         .ok_or_else(|| WriteError::Internal("multi-ref publication has no refs".to_owned()))?;
     let path = router.capsule_transaction_path(activation_id);
-    let preparing = crab_metadata::capsule_protocol::CapsuleTransactionRecord::preparing(
-        activation_id.to_owned(),
-        transaction_id.to_owned(),
-    )?;
     let preparing_body = preparing.encode()?;
     let record_etag = match router
         .store()
@@ -2318,11 +2385,7 @@ async fn commit_multi_ref(
             Ok((actual, _)) => {
                 let actual =
                     crab_metadata::capsule_protocol::CapsuleTransactionRecord::decode(&actual)?;
-                if actual.activation_id() == activation_id
-                    && actual.transaction_id() == transaction_id
-                    && actual.status()
-                        == crab_metadata::capsule_protocol::CapsuleTransactionStatus::Aborted
-                {
+                if actual == preparing.abort()? {
                     rollback_ref_heads(router, &written).await;
                     return Err(WriteError::RefChanged {
                         ref_name: conflict_ref,

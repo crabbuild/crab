@@ -276,7 +276,7 @@ async fn read_committed_record(
         };
         let record = CapsuleTransactionRecord::decode(&body)?;
         if record.activation_id() != receipt.committed_activation_id()
-            || record.transaction_id() != receipt.transaction.id()?
+            || !record.contains_transaction(&receipt.transaction.id()?)
         {
             return Err(corrupt(
                 path.as_ref(),
