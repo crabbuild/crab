@@ -331,9 +331,30 @@ against an adversarial workflow.
   Xet pointers intact.
 - `actions/setup-node@v4` with `node-version: 22` runs the installed
   JavaScript action offline. The next shell uses its selected Node binary.
+- The two [native artifact actions](docs/checks.md#workflow-artifacts)
+  use the parent for repository storage. The sandbox receives only bounded
+  chunks and step outputs. Sign the updated plan digest before enabling
+  these actions. Only upload files suitable for all repository readers.
 - Checkout path overrides, later checkouts and working directory overrides
   are outside this profile. Other catalog revisions are subject to the
   same planner checks as manual admission.
+
+Cellar 0.2.4 limits `container.exec_output` to 64 KiB. Uploads use
+64 KiB reads. Restores send up to 128 KiB per command through bounded
+arguments. The parent assembles and verifies a complete stored ZIP under
+transfer admission. Budget 16 MiB of file data plus up to 128 KiB of ZIP
+overhead per archive, with additional memory for copies during assembly.
+The collector visits at most 1,024 paths and accepts 16 KiB of file names.
+The object-store fixture measured one PUT and one verification GET per
+new ZIP, one GET per restore or browser download, and one DELETE per
+collection attempt. No LIST or per-file object request is needed. Retries,
+billing and Cell metadata add separate work.
+
+The ActionRun persists the reservation before writing the ZIP and seals
+it before exposing it. After retirement its alarm collects unfinished
+uploads and expired ZIPs, independently of log expiry. Failed deletion
+or a lost reply leaves the key for retry. Ownership changes block cleanup
+until the original ownership record can be reconciled.
 
 Opening, checkout and collection count toward the 60-second lease.
 During staging the parent rechecks authority before every eight chunks

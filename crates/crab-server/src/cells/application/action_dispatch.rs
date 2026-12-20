@@ -15,7 +15,7 @@ use ed25519_dalek::Signer;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
-async fn authority(
+pub(super) async fn authority(
     context: &Context,
     assignment: &Assignment,
 ) -> Result<Option<(Evidence, Lease)>> {
@@ -31,7 +31,7 @@ async fn authority(
     )?)
 }
 
-async fn report(
+pub(super) async fn report(
     context: &Context,
     host: &Enrollment,
     permit: &ExecutorPermit,
@@ -57,7 +57,7 @@ async fn report(
     command_from_alarm::<Report>(context, target, report).await
 }
 
-async fn deliver_lease(
+pub(super) async fn deliver_lease(
     context: &Context,
     host: &Enrollment,
     child: &cellar::sdk::containers::SandboxAllocation,
@@ -345,6 +345,10 @@ pub(super) async fn drive(
         }
     }
     if !submitted {
+        Box::pin(super::artifact_transfer::stage(
+            context, host, &permit, &mut lease, 0, &mut step,
+        ))
+        .await?;
         // A lost submit reply must never leave an unguarded command. Arm
         // the child host before crossing the managed execution boundary.
         deliver_lease(context, host, &child, lease.until).await?;
@@ -409,7 +413,11 @@ pub(super) async fn drive(
         {
             return Ok(());
         }
-        let value = serde_json::to_value(instruction)?;
+        let mut value = serde_json::to_value(instruction)?;
+        Box::pin(super::artifact_transfer::stage(
+            context, host, &permit, &mut lease, next, &mut value,
+        ))
+        .await?;
         executor::resume(context, child, progress.index, value)
             .await
             .map_err(Error::sdk)?;

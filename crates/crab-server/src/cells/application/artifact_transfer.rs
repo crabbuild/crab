@@ -1,0 +1,408 @@
+//! Native v4 artifact steps. Only the parent receives repository storage access.
+use super::{
+    Error, Result, Transaction,
+    action_dispatch::{authority, deliver_lease, report},
+};
+use crate::{
+    actions::plan::artifact_path,
+    cells::{
+        action_artifacts::{self, Artifact, MAX_CONTENT},
+        enrollment::Enrollment,
+        executor::{self, PACK_CHUNK_BYTES},
+        repository::actions::{
+            permits::{Evidence, ExecutorPermit},
+            reports::{LEASE_MS, Lease},
+        },
+        unix_now_ms,
+    },
+    repository::Repository,
+    server::Server,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use cellar::sdk::{
+    Context,
+    containers::{SandboxAllocation, SandboxCatalog, SandboxFailure, SandboxFailureKind},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    io::{Cursor, Write},
+};
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+const MAX_FILES: usize = 128;
+const MAX_NAMES: usize = 16 << 10;
+// Cellar 0.2.4 ChildExecutor limits decoded exec_output to 64 KiB.
+// Larger delivery chunks use argv and cannot be used for reading stdout.
+const READ_BYTES: usize = 64 * 1024;
+const INVALID: Error = Error::Invalid("Invalid Actions artifact");
+
+#[cfg(test)]
+#[path = "artifact_transfer_tests.rs"]
+mod tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    path: String,
+    size: usize,
+    sha256: String,
+}
+
+// Derive the archive paths here. The guest can supply arbitrary bytes but
+// cannot choose the extraction root, object key or repository identity.
+fn selection(files: &[File], base: &str, hidden: bool) -> Result<usize> {
+    if files.len() > MAX_FILES {
+        return Err(INVALID);
+    }
+    let mut seen = BTreeSet::new();
+    let mut names = 0;
+    let mut total = 0;
+    for file in files {
+        let path = &file.path;
+        names += path.len();
+        if !artifact_path(path)
+            || path
+                .split('/')
+                .any(|s| s == "." || (!hidden && s.starts_with('.')))
+            || (base != "."
+                && path != base
+                && !path.strip_prefix(base).is_some_and(|s| s.starts_with('/')))
+            || (path == base && files.len() != 1)
+            || !seen.insert(path.to_lowercase())
+            || names > MAX_NAMES
+            || file.size > MAX_CONTENT - total
+        {
+            return Err(INVALID);
+        }
+        total += file.size;
+    }
+    Ok(total)
+}
+
+fn archive(files: Vec<File>, base: &str, data: Vec<u8>) -> Result<Bytes> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .last_modified_time(zip::DateTime::default())
+        .unix_permissions(0o644);
+    let mut content = &data[..];
+    for file in files {
+        let (bytes, remaining) = content.split_at_checked(file.size).ok_or(INVALID)?;
+        content = remaining;
+        if format!("{:x}", Sha256::digest(bytes)) != file.sha256 {
+            return Err(INVALID);
+        }
+        let name = if file.path == base {
+            file.path.rsplit('/').next().ok_or(INVALID)?
+        } else if base == "." {
+            &file.path
+        } else {
+            file.path
+                .strip_prefix(base)
+                .and_then(|s| s.strip_prefix('/'))
+                .ok_or(INVALID)?
+        };
+        zip.start_file(name, options).map_err(Error::sdk)?;
+        zip.write_all(bytes).map_err(Error::sdk)?;
+    }
+    if !content.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(zip.finish().map_err(Error::sdk)?.into_inner().into())
+}
+
+// The ZIP was built by this server and its full digest has been checked.
+// Send offsets for stored entries so the runner needs no archive library.
+fn offsets(bytes: Bytes) -> Result<Value> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(Error::sdk)?;
+    if !(1..=MAX_FILES).contains(&zip.len()) {
+        return Err(INVALID);
+    }
+    let mut items = Vec::new();
+    for i in 0..zip.len() {
+        let f = zip.by_index(i).map_err(Error::sdk)?;
+        if !f.is_file()
+            || f.compression() != zip::CompressionMethod::Stored
+            || !artifact_path(f.name())
+        {
+            return Err(INVALID);
+        }
+        items.push(json!([f.name(), f.data_start(), f.size()]));
+    }
+    Ok(Value::Array(items))
+}
+
+struct Transfer<'a> {
+    context: &'a Context,
+    child: &'a SandboxAllocation,
+    permit: &'a ExecutorPermit,
+    host: &'a Enrollment,
+    lease: &'a mut Lease,
+    index: usize,
+}
+
+impl Transfer<'_> {
+    async fn check(&mut self, progress: bool) -> Result<()> {
+        let assignment = &self.permit.assignment;
+        if authority(self.context, assignment).await?
+            != Some((self.permit.evidence.clone(), *self.lease))
+            || self.lease.until <= unix_now_ms()?
+            || !self.host.authorizes(&assignment.run, unix_now_ms()?)
+        {
+            return Err(Error::RequestConflict);
+        }
+        // Only confirmed transfer progress can extend staging. For a running
+        // collector deliver the signed expiry before releasing another step.
+        if progress
+            && (self.index > 0 || self.lease.sequence < 4)
+            && self.lease.until < self.lease.deadline
+            && self.lease.until <= unix_now_ms()? + LEASE_MS / 2
+        {
+            self.lease.until = report(self.context, self.host, self.permit, *self.lease, None)
+                .await?
+                .ok_or(Error::RequestConflict)?;
+            self.lease.sequence += 1;
+            if self.index > 0 {
+                deliver_lease(self.context, self.host, self.child, self.lease.until).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn inspect(&self, args: Value) -> Result<Vec<u8>> {
+        let cmd = json!([
+            "/usr/bin/env",
+            "-i",
+            "TMPDIR=/tmp/job",
+            "/probe/runtime/bin/node",
+            "-e",
+            include_str!("artifact.cjs"),
+            args.to_string()
+        ]);
+        let request = json!({"options":{"cmd":cmd},"max_bytes":READ_BYTES});
+        let output = SandboxCatalog::open(self.context)
+            .map_err(Error::sdk)?
+            .execute_child(self.context, self.child, "container.exec_output", request)
+            .await
+            .map_err(|error| {
+                // A definitive refusal cannot produce bytes on a later poll.
+                // Keep capacity and ambiguous transport failures retryable.
+                if error
+                    .downcast_ref::<SandboxFailure>()
+                    .is_some_and(|f| f.kind == SandboxFailureKind::Refused)
+                {
+                    INVALID
+                } else {
+                    Error::sdk(error)
+                }
+            })?;
+        if output["exit_code"] != 0 || output["stderr"] != "" {
+            return Err(INVALID);
+        }
+        STANDARD
+            .decode(output["stdout"].as_str().ok_or(INVALID)?)
+            .map_err(Error::sdk)
+    }
+
+    async fn capture(&mut self, args: &Value) -> Result<Option<Bytes>> {
+        // Before submit the isolated workspace is empty.
+        if self.index == 0 {
+            return Ok(None);
+        }
+        let base = args["path"]
+            .as_str()
+            .ok_or(INVALID)?
+            .split('/')
+            .filter(|s| *s != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        let base = if base.is_empty() { ".".into() } else { base };
+        let hidden = args["include-hidden-files"] == true || args["include-hidden-files"] == "true";
+        let raw = self
+            .inspect(json!({"path":base,"hidden":hidden,"limit":MAX_CONTENT,"files":MAX_FILES}))
+            .await?;
+        let mut files: Vec<File> = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let size = selection(&files, &base, hidden)?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut data = Vec::with_capacity(size);
+        let mut ranges = Vec::new();
+        let mut offset = 0;
+        for f in &files {
+            let mut start = 0;
+            while start < f.size {
+                let n = (READ_BYTES - offset).min(f.size - start);
+                ranges.push((&f.path, f.size, start, n));
+                offset += n;
+                start += n;
+                if offset == READ_BYTES || data.len() + offset == size {
+                    if data.len().is_multiple_of(8 * READ_BYTES) {
+                        self.check(!data.is_empty()).await?;
+                    }
+                    let block = self
+                        .inspect(json!({"ranges":ranges,"limit":offset}))
+                        .await?;
+                    if block.len() != offset {
+                        return Err(INVALID);
+                    }
+                    data.extend(block);
+                    ranges.clear();
+                    offset = 0;
+                }
+            }
+        }
+        let body = tokio::task::spawn_blocking(move || archive(files, &base, data))
+            .await
+            .map_err(Error::sdk)??;
+        Ok(Some(body))
+    }
+
+    async fn transfer(
+        &mut self,
+        server: &Server,
+        repo: &Repository,
+        step: &Value,
+    ) -> Result<Value> {
+        let storage = self.context.storage().map_err(Error::sdk)?;
+        let args = &step["with"];
+        let assignment = &self.permit.assignment;
+        let key = assignment.run.key;
+        let job = assignment.job;
+        let name = args["name"].as_str().unwrap_or("artifact");
+        let now = unix_now_ms()?;
+        let ledger = storage
+            .transaction_sync(|s| Ok(action_artifacts::ledger(&Transaction::alarm(s, now))?))
+            .map_err(Error::sdk)?;
+        let prior = ledger.into_iter().find(|a| a.name == name);
+        if step["uses"] == "actions/download-artifact@v4" {
+            let Some(found) = prior.filter(|a| a.sealed && a.expires_ms > now) else {
+                return Ok(json!({"error":"artifact unavailable"}));
+            };
+            let body = found.read(repo, key).await?;
+            let bytes = body.clone();
+            let files = tokio::task::spawn_blocking(move || offsets(bytes))
+                .await
+                .map_err(Error::sdk)??;
+            for (i, block) in body.chunks(PACK_CHUNK_BYTES).enumerate() {
+                if i.is_multiple_of(8) {
+                    self.check(i != 0).await?;
+                }
+                let path = format!("/tmp/job/artifact-{}-{i}", self.index);
+                executor::publish(self.context, self.child, &path, block)
+                    .await
+                    .map_err(Error::sdk)?;
+            }
+            return Ok(
+                json!({"files":files,"sha256":found.sha256,"chunks":body.len().div_ceil(PACK_CHUNK_BYTES)}),
+            );
+        }
+        if let Some(ref entry) = prior
+            && (entry.job, entry.step) != (job, self.index)
+        {
+            return Ok(json!({"error":"duplicate artifact name"}));
+        }
+        let saved = if let Some(entry) = prior.filter(|a| a.sealed) {
+            entry
+        } else {
+            let Some(body) = self.capture(args).await? else {
+                return Ok(match args["if-no-files-found"].as_str() {
+                    Some("error") => json!({"error":"no files found"}),
+                    Some("ignore") => json!({}),
+                    _ => json!({"warning":"no files found"}),
+                });
+            };
+            let days = args["retention-days"]
+                .as_i64()
+                .or_else(|| args["retention-days"].as_str()?.parse().ok())
+                .unwrap_or(0);
+            let index = self.index;
+            let data = body.clone();
+            let label = name.to_owned();
+            let request =
+                tokio::task::spawn_blocking(move || Artifact::new(job, index, label, days, &data))
+                    .await
+                    .map_err(Error::sdk)??;
+            self.check(false).await?;
+            let reserved = storage
+                .transaction_sync(|s| Ok(request.reserve(&Transaction::alarm(s, unix_now_ms()?))?))
+                .map_err(|error| error.downcast::<Error>().unwrap_or_else(Error::sdk))?;
+            // Persist quota and the exact key before PUT. Replaying a lost
+            // reply must verify the same bytes before publishing the receipt.
+            storage.sync().await.map_err(Error::sdk)?;
+            self.check(false).await?;
+            reserved.store(server, repo, key, body).await?;
+            self.check(false).await?;
+            storage
+                .transaction_sync(|s| Ok(reserved.seal(&Transaction::alarm(s, unix_now_ms()?))?))
+                .map_err(Error::sdk)?;
+            storage.sync().await.map_err(Error::sdk)?;
+            reserved
+        };
+        let url = format!(
+            "/api/repos/{}/{}/actions/runs/{}/artifacts/{}",
+            repo.config.owner, repo.config.name, key.run, saved.id
+        );
+        Ok(json!({"id":saved.id,"sha256":saved.sha256,"url":url}))
+    }
+}
+
+pub(super) async fn stage(
+    context: &Context,
+    host: &Enrollment,
+    permit: &ExecutorPermit,
+    lease: &mut Lease,
+    index: usize,
+    instruction: &mut Value,
+) -> Result<()> {
+    let step = &instruction["step"];
+    if !matches!(
+        step["uses"].as_str(),
+        Some("actions/upload-artifact@v4" | "actions/download-artifact@v4")
+    ) {
+        return Ok(());
+    }
+    let Evidence::Catalog(child) = &permit.evidence else {
+        return Err(Error::RequestConflict);
+    };
+    let server = host
+        .server
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or(Error::Unavailable)?;
+    let run = &permit.assignment.run;
+    let repo = server
+        .repositories
+        .by_id(run.key.repository)
+        .filter(|r| r.ownership_epoch == run.owner_epoch)
+        .ok_or(Error::AccessDenied)?;
+    let mut transfer = Transfer {
+        context,
+        child,
+        permit,
+        host,
+        lease,
+        index,
+    };
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let admission = server.acquire_transfer(&cancel).await.map_err(Error::sdk)?;
+    let result = async {
+        transfer.check(false).await?;
+        let value = transfer.transfer(&server, &repo, step).await;
+        transfer.check(false).await?;
+        match value {
+            Err(Error::Invalid(_)) => Ok(json!({"error":"invalid artifact"})),
+            result => result,
+        }
+    }
+    .await;
+    admission.release().await;
+    instruction["artifact"] = result?;
+    Ok(())
+}

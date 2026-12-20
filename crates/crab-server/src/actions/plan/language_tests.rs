@@ -195,6 +195,7 @@ fn compare_with_github_actions_language_services() {
         PINNED,
         MATRIX,
         "on: push\njobs: {broken: {runs-on: ubuntu-latest, unknown: true}}",
+        include_str!("../../../tests/actions/artifacts.yml"),
     ];
     let mut child = Command::new("node")
         .current_dir("tests/actions/language")

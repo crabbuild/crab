@@ -1262,6 +1262,65 @@ test("native Actions requires a saved request and explicit confirmation to forge
   ]);
 });
 
+test("native Actions downloads an artifact from the displayed run", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  const artifact = "01941d40-a8b2-74ee-b639-8d0671d97037";
+  const run = "**/api/repos/team/project/actions/runs/" + id;
+  await page.route(run + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          path: ".github/workflows/ci.yml",
+          reference: "refs/heads/main",
+          commit: oid,
+          queued_ms: Date.now(),
+        },
+        status: "success",
+        execution_enabled: true,
+        artifacts: [
+          {
+            id: artifact,
+            name: "test-report",
+            bytes: 2048,
+            sha256: "a".repeat(64),
+            expires_ms: Date.now() + 86400000,
+          },
+        ],
+      },
+    }),
+  );
+  let expired = false;
+  await page.route(run + "/artifacts/" + artifact + "*", (route) =>
+    expired
+      ? route.fulfill({ status: 404, json: {} })
+      : route.fulfill({
+          contentType: "application/zip",
+          body: Buffer.alloc(2048),
+        }),
+  );
+  await page.setViewportSize({ width: 375, height: 760 });
+  await page.goto("/team/project/actions/runs/" + id);
+  const files = page.getByRole("region", { name: "Artifacts" });
+  await expect(files.getByText("sha256:" + "a".repeat(64))).toBeVisible();
+  await expect(files.getByText(/2 KB · Expires/)).toBeVisible();
+  expect(await files.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+  const incoming = page.waitForEvent("download");
+  const button = files.getByRole("button", {
+    name: "Download test-report.zip",
+  });
+  await button.click();
+  const download = await incoming;
+  expect(download.suggestedFilename()).toBe("test-report.zip");
+  expect(await download.failure()).toBeNull();
+  expired = true;
+  await button.click();
+  await expect(files.getByRole("alert")).toContainText(
+    "Could not download test-report",
+  );
+});
+
 test("native Actions waits for the first log, follows new parts and stops at expiry", async ({
   page,
 }) => {

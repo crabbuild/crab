@@ -96,6 +96,64 @@ test("the job output budget spans streams and step boundaries", () => {
     }
 });
 
+const artifactReader = fs.readFileSync(join(__dirname, "../../src/cells/application/artifact.cjs"), "utf8");
+
+test("artifact reads verify file boundaries, omit hidden files and refuse links", () => {
+    const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
+    try {
+        const folder = join(dir, "workspace", "dist");
+        fs.mkdirSync(folder, { recursive: true });
+        fs.writeFileSync(join(folder, "note"), "visible");
+        fs.writeFileSync(join(folder, ".secret"), "hidden");
+        const inspect = args => spawnSync(process.execPath, ["-e", artifactReader,
+            JSON.stringify({ limit: 4096, files: 128, path: "dist", ...args })],
+            { env: { TMPDIR: dir }, encoding: "utf8", timeout: 5000 });
+        assert.deepEqual(JSON.parse(inspect({}).stdout), [{ path: "dist/note", size: 7,
+            sha256: createHash("sha256").update("visible").digest("hex") }]);
+        assert.equal(JSON.parse(inspect({ hidden: true }).stdout).length, 2);
+        const ranges = [["dist/note", 7, 2, 3]];
+        assert.equal(inspect({ ranges }).stdout, "sib");
+        assert.notEqual(inspect({ ranges, limit: 2 }).status, 0);
+        fs.renameSync(join(folder, "note"), join(folder, "target"));
+        fs.symlinkSync("target", join(folder, "note"));
+        assert.notEqual(inspect({ ranges }).status, 0);
+        assert.notEqual(inspect({}).status, 0);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("artifact receipt exposes the verified digest and a duplicate upload fails the step", () => {
+    const step = { uses: "actions/upload-artifact@v4", with: { path: "file" } };
+    const result = collect({ run: "echo data > file" }, 60000, [
+        { id: "sent", step, artifact: { id: "abc", url: "/download", sha256: "a".repeat(64) } },
+        { id: "duplicate", step, artifact: { error: "duplicate artifact name" } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const final = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    assert.equal(final.steps.sent.outputs["artifact-digest"], "a".repeat(64));
+    assert.equal(final.steps.duplicate.outcome, "failure");
+    assert.equal(final.failed, true);
+});
+
+test("download rejects changed bytes, path escapes and reserved directories", () => {
+    const step = { uses: "actions/download-artifact@v4", with: { name: "site" } };
+    const digest = createHash("sha256").update("bytes").digest("hex");
+    const attempt = (name, sha256 = digest) => collect(
+        { run: 'printf bytes > "$TMPDIR/artifact-1-0"' }, 60000, [
+            { step, artifact: { files: [[name, 0, 5]], chunks: 1, sha256 } },
+            { step: { run: 'test "$(cat out/file)" = bytes' } },
+        ]);
+    const ok = attempt("out/file");
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(JSON.parse(ok.stdout.trim().split("\n").at(-1)).failed, false);
+    for (const invalid of ["../escape", ".git/config", "/absolute"]) {
+        assert.notEqual(attempt(invalid).status, 0);
+    }
+    assert.notEqual(attempt("out/file", "0".repeat(64)).status, 0);
+
+});
+
 test("a skipped step observes an empty workspace", () => {
     const result = collect(null);
     assert.equal(result.status, 0);

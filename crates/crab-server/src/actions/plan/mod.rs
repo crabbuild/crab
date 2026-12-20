@@ -377,6 +377,14 @@ fn checkout_path(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != ".." && !part.eq_ignore_ascii_case(".git"))
 }
 
+pub(crate) fn artifact_path(path: &str) -> bool {
+    checkout_path(path)
+        && path.len() <= 512
+        && !path.contains(['*', '?', '[', ']', '<', '>', '"', '|'])
+        && !path.starts_with(['!', '~'])
+        && path.split('/').count() <= 16
+}
+
 // The planning catalog only describes the inputs exercised offline. A pin is
 // evidence of a required artifact, never authority to run an unsigned bundle.
 fn steps(
@@ -459,6 +467,12 @@ fn steps(
                     *line = Some(inputs.line);
                 }
                 let args = values(step.get("with"))?;
+                if name == "upload-artifact" && !args.contains_key("path") {
+                    return Err("missing artifact path");
+                }
+                if name == "download-artifact" && !args.contains_key("name") {
+                    return Err("missing artifact name");
+                }
                 if name == "setup-node" && args.is_empty() {
                     return Err("missing node-version");
                 }
@@ -466,6 +480,30 @@ fn steps(
                     *line = Some(inputs.at(&key).line);
                     let value = scope.resolve(&raw)?;
                     match (name, key.as_str()) {
+                        ("upload-artifact" | "download-artifact", "name") => {
+                            if !value.as_str().is_some_and(|s| {
+                                artifact_path(s) && !s.contains('/') && s != "." && s.len() <= 128
+                            }) {
+                                return Err("invalid artifact name");
+                            }
+                        }
+                        ("upload-artifact" | "download-artifact", "path") => {
+                            if !value.as_str().is_some_and(artifact_path) {
+                                return Err("invalid artifact path");
+                            }
+                        }
+                        ("upload-artifact", "if-no-files-found")
+                            if matches!(value.as_str(), Some("ignore" | "warn" | "error")) => {}
+                        ("upload-artifact", "include-hidden-files")
+                            if value.is_boolean() || value == "true" || value == "false" => {}
+                        ("upload-artifact", "retention-days")
+                            if value
+                                .as_u64()
+                                .or_else(|| value.as_str()?.parse().ok())
+                                .is_some_and(|d| d <= 30) => {}
+                        ("upload-artifact" | "download-artifact", _) => {
+                            return Err("unsupported artifact input");
+                        }
                         ("checkout", "persist-credentials") => {
                             if !(value.is_boolean() || value == "true" || value == "false") {
                                 return Err("invalid persist-credentials");
@@ -633,6 +671,15 @@ fn build(
                 "invalid persist-credentials" => "Set persist-credentials to true or false.",
                 "invalid checkout path" => {
                     "Use a relative workspace path without empty, .. or .git components. Omit path for a root checkout."
+                }
+                "missing artifact name" | "invalid artifact name" => {
+                    "Use one artifact name of up to 128 bytes. Downloads require a name from this run."
+                }
+                "invalid artifact path" | "missing artifact path" => {
+                    "Use one workspace-relative file or directory. Globs, multiple paths and .git are unsupported."
+                }
+                "unsupported artifact input" => {
+                    "Use name and path. Uploads also accept if-no-files-found, include-hidden-files and retention-days (0 to 30)."
                 }
                 "unsupported checkout input" => {
                     "The checkout planner accepts only path and persist-credentials."
@@ -1041,6 +1088,31 @@ pub(crate) fn fixture_event(source: &str, event: Event) -> Result<Plan, Diagnost
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_artifacts_require_scoped_inputs_and_reject_source_pins() {
+        let source = include_str!("../../../tests/actions/artifacts.yml");
+        let plan = fixture(source).unwrap();
+        assert!(plan.supports_executor());
+        let encoded = serde_json::to_vec(&plan).unwrap();
+        let restored = serde_json::from_slice::<Plan>(&encoded).unwrap();
+        assert!(restored.matches_catalog());
+        assert_eq!(restored.digest().unwrap(), plan.digest().unwrap());
+        for (from, to) in [
+            ("path: dist,", "path: ../private,"),
+            ("path: dist,", "path: .git/config,"),
+            ("path: dist,", "path: 'dist/*',"),
+            ("name: bundle, path: out", "path: out"),
+            ("name: bundle, path: out", "name: bundle, run-id: 1"),
+            ("retention-days: 1", "retention-days: 31"),
+            (
+                "upload-artifact@v4",
+                "upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+            ),
+        ] {
+            assert!(fixture(&source.replace(from, to)).is_err(), "{to}");
+        }
+    }
 
     #[test]
     fn matrix_resolves_all_legs_before_admission() {

@@ -769,6 +769,36 @@ committed still wins. Repeating the request after the terminal receipt
 returns 204. Unknown runs and runs from a previous ownership epoch return
 404. A writer cancellation leaves the run's `superseded_by` empty.
 
+#### Workflow artifacts
+
+Open a run in **Actions** and choose **Download** beside a named artifact.
+Check the ZIP against the displayed SHA-256. Repository readers can fetch
+the same bytes with
+`GET /api/repos/{owner}/{name}/actions/runs/{run}/artifacts/{artifact}`.
+Access is checked again after reading the object. Expired uploads disappear
+from the run. Artifacts contain the original files without log redaction.
+Keep credentials and other private data out of the upload path.
+
+The [two-job example](../tests/actions/artifacts.yml) uploads `dist` and
+restores its contents under `out` in a dependent job. Both steps run
+locally on an approved executor.
+
+| Action | Supported inputs | Outputs |
+| --- | --- | --- |
+| `actions/upload-artifact@v4` | One workspace-relative file or directory in `path`, optional `name` (default `artifact`) | `artifact-id`, server-relative `artifact-url`, `artifact-digest` |
+| `actions/download-artifact@v4` | One `name` from this attempt, optional destination `path` (default workspace) | `download-path` |
+
+Uploads skip hidden files unless `include-hidden-files` is true. An empty
+selection defaults to `if-no-files-found: warn`. Use `error` to fail or
+`ignore` to skip the warning. Set `retention-days` to 1–30. Omitting it
+or setting it to 0 selects 30 days.
+
+Names are immutable within an attempt and limited to 128 bytes. Each
+upload accepts up to 128 regular files and 16 MiB of content. Each attempt
+allows 64 reservations and 1 GiB of ZIPs. Restoring can replace regular
+files in the destination. Globs, links, `.git`, SHA-pinned artifact actions
+and cross-run downloads are outside this profile.
+
 #### Execution logs
 
 In **Actions**, open a run and select a job. Writers can choose **Follow

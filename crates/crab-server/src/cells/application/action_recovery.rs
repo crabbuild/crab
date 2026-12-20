@@ -108,7 +108,7 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
 pub(super) async fn run(
     context: &Context,
     opening: &tokio::sync::Mutex<()>,
-    executor: Option<&crate::cells::enrollment::Enrollment>,
+    host: Option<&RepositoryHost>,
 ) -> Result<()> {
     let storage = context.storage().map_err(Error::sdk)?;
     let now = unix_now_ms()?;
@@ -117,9 +117,37 @@ pub(super) async fn run(
         .map_err(Error::sdk)?;
     let Some(work) = work else { return Ok(()) };
     let (run, jobs) = match &work {
+        actions::Work::Purge(key, epoch, id) => {
+            use crate::cells::action_artifacts::{Delete, collected};
+            storage.sync().await.map_err(Error::sdk)?;
+            let (done, ack) = tokio::sync::oneshot::channel();
+            let request = Delete {
+                key: *key,
+                epoch: *epoch,
+                id: *id,
+                done,
+            };
+            // A failed handoff or lost deletion reply leaves the exact key
+            // charged. Do not block log collection on a busy storage worker.
+            if let Some(host) = host
+                && host
+                    .source_work
+                    .try_send(queue::push::Work::DeleteArtifact(request))
+                    .is_ok()
+                && matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), ack).await,
+                    Ok(Ok(()))
+                )
+            {
+                storage
+                    .transaction_sync(|s| Ok(collected(&Transaction::alarm(s, now), *id)?))
+                    .map_err(Error::sdk)?;
+            }
+            return Ok(());
+        }
         actions::Work::Dispatch(run, job) => {
             storage.sync().await.map_err(Error::sdk)?;
-            if let Some(executor) = executor
+            if let Some(executor) = host.and_then(|h| h.executor.as_deref())
                 && let Err(error) =
                     action_dispatch::drive(context, opening, executor, run, *job).await
             {

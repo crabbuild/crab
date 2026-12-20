@@ -43,6 +43,12 @@ pub(crate) async fn run(
         // The alarm conveys a hint, never repository authority. Resolve the
         // current catalog and accept only its original UUID and owner epoch.
         let key = match item {
+            Work::DeleteArtifact(request) => {
+                if let Err(error) = request.collect(&server).await {
+                    tracing::warn!(%error,"Actions artifact expiration pending");
+                }
+                continue;
+            }
             Work::Expire(key) => key,
             Work::Refresh(page) => {
                 let event = page.sweep.id;

@@ -12,7 +12,8 @@ let until = initial;
 let stepDeadline = Infinity;
 const ticket = join(process.env.TMPDIR, "lease");
 const root = fs.mkdtempSync(join(process.env.TMPDIR, "crab-"));
-const workspace = join(root, "workspace");
+// The host's isolated artifact reader addresses the same per-job workspace.
+const workspace = join(process.env.TMPDIR, "workspace");
 fs.mkdirSync(workspace);
 function requireValid(condition) {
     if (!condition) throw new Error("incomplete Actions observation");
@@ -244,8 +245,74 @@ function installPack({ chunks, sha256 }) {
     return path;
 }
 
+function restore(artifact, destination, index) {
+    const { chunks, sha256, files } = artifact;
+    requireValid(Number.isInteger(chunks) && chunks > 0 && chunks <= 129);
+    requireValid(Array.isArray(files) && files.length > 0 && files.length <= 128);
+    const blocks = [];
+    for (let i = 0; i < chunks; i++) {
+        remaining();
+        const path = join(process.env.TMPDIR, "artifact-" + index + "-" + i);
+        blocks.push(read(path, 128 * 1024));
+        fs.unlinkSync(path);
+    }
+    const archive = Buffer.concat(blocks);
+    requireValid(createHash("sha256").update(archive).digest("hex") === sha256);
+    function parts(path) {
+        const names = path.split("/");
+        requireValid(names.length <= 16 && names.every(s => s && s !== ".." &&
+            s.toLowerCase() !== ".git" && !/[\\:\x00-\x1f]/.test(s)));
+        return names.filter(s => s !== ".");
+    }
+    const prefix = parts(destination);
+    // Check every parent before creating children. Never follow an existing
+    // symlink or overwrite an existing file through a hard link.
+    let last = 0;
+    const targets = new Set();
+    for (const [name, start, length] of files) {
+        remaining();
+        requireValid(Number.isSafeInteger(start) && Number.isSafeInteger(length) &&
+            length >= 0 && start >= last && start + length <= archive.length);
+        last = start + length;
+        const names = parts(name);
+        requireValid(names.length > 0);
+        const leaf = names.pop();
+        let dir = workspace;
+        for (const part of [...prefix, ...names]) {
+            requireValid(fs.lstatSync(dir).isDirectory());
+            dir = join(dir, part);
+            if (!fs.lstatSync(dir, { throwIfNoEntry: false })) fs.mkdirSync(dir);
+        }
+        requireValid(fs.lstatSync(dir).isDirectory());
+        const target = join(dir, leaf);
+        requireValid(!targets.has(target));
+        targets.add(target);
+        const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+        requireValid(!stat || stat.isFile());
+        const tmp = join(root, "download-" + index + "-" + targets.size);
+        fs.writeFileSync(tmp, archive.subarray(start, last), { flag: "wx", mode: 0o644 });
+        fs.renameSync(tmp, target);
+    }
+    return join(workspace, ...prefix);
+}
+
 let bin;
-async function execute(step, index, output, environment) {
+async function execute(step, index, output, environment, artifact) {
+    if (step.uses === "actions/upload-artifact@v4" || step.uses === "actions/download-artifact@v4") {
+        requireValid(artifact);
+        if (artifact.error) return 1;
+        if (step.uses === "actions/download-artifact@v4") {
+            const path = restore(artifact, step.with.path ?? ".", index);
+            fs.writeFileSync(output, "download-path=" + path + "\n");
+        } else if (artifact.id) {
+            fs.writeFileSync(output, "artifact-id=" + artifact.id + "\nartifact-url=" +
+                artifact.url + "\nartifact-digest=" + artifact.sha256 + "\n");
+        } else if (artifact.warning) {
+            log.stderr.lines.push(null);
+            log.stderr.bytes = Buffer.byteLength(artifact.warning);
+        }
+        return 0;
+    }
     if (step.uses?.startsWith("actions/checkout@")) {
         // A self-contained shallow pack contains only this approved tree.
         // Disable templates, local filters and network fallback.
@@ -297,7 +364,7 @@ async function collect() {
     const env = Object.create(null);
     requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 8);
     for (let index = 0; index < first.count; index++) {
-        const { step, id, file_suffixes } = index === 0 ? first : receive(index);
+        const { step, id, file_suffixes, artifact } = index === 0 ? first : receive(index);
         totals = { stdout: 0, stderr: 0 };
         log = { part: 0, exit: null, stdout: emptyStream(), stderr: emptyStream() };
         if (!step) {
@@ -310,7 +377,7 @@ async function collect() {
             const minutes = step["timeout-minutes"] ?? 60;
             requireValid(Number.isInteger(minutes) && minutes >= 1 && minutes <= 60);
             stepDeadline = performance.now() + minutes * 60000;
-            const status = await execute(step, index, output, environment);
+            const status = await execute(step, index, output, environment, artifact);
             log.exit = status;
             stepDeadline = Infinity;
             const outcome = status === 0 ? "success" : "failure";

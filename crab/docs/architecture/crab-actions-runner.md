@@ -2425,6 +2425,9 @@ cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::signed_http_dispatch_checks_out_the_pushed_commit_and_runs_node \
   --test-threads=1 --nocapture
 cargo test --locked -p crab-server --lib -- \
+  --ignored --exact api::actions::tests::artifact_moves_between_isolated_jobs_and_downloads_as_an_authorized_zip \
+  --test-threads=1 --nocapture
+cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::signed_http_dispatch_streams_a_large_checkout \
   --test-threads=1 --nocapture
 cargo test --locked -p crab-server --lib -- --ignored --exact \
@@ -2891,6 +2894,27 @@ Current and cached server readers must reject both hidden names and SHAs.
 This covers Git only. Xet and LFS data, physical repack, destructive GC
 and release after the last reference remain open.
 
+The [native artifact fixture](../../../crates/crab-server/tests/actions/artifacts.yml)
+uses v4 upload and download tags across two isolated jobs. The
+[parent](../../../crates/crab-server/src/cells/application/artifact_transfer.rs)
+checks the permit and lease, builds a deterministic stored ZIP and
+verifies its digest on read. The [ActionRun ledger](../../../crates/crab-server/src/cells/action_artifacts.rs)
+reserves a name and bytes before PUT. Only sealed, unexpired records
+appear in the [run view](../../../crates/crab-server/docs/checks.md#workflow-artifacts).
+
+On a disposable ARM64 Linux host running Cellar 0.2.4 and gVisor, two
+signed HTTP runs finished in 61 and 57 seconds. Both restored a nested
+file and 300,000 bytes in a fresh job, excluded a hidden file, rejected
+a duplicate upload and served a digest-verified ZIP only to the authorized
+client. The initial 128 KiB read request was refused before guest execution.
+Keep upload reads within Cellar's 64 KiB output limit.
+
+The [storage tests](../../../crates/crab-server/src/cells/application/artifact_transfer_tests.rs)
+advance the transaction clock to exercise cleanup scheduling. Cellar
+reported missing wake sources during shutdown. Exercise lost replies,
+expiry through a restart, billing and ownership transfer before widening
+the limits or enabling this for untrusted jobs.
+
 - Extend capture to pull requests and reconcile pending publications.
   Account for each remaining reference before expiry. Cover hosted
   Git/browser/S3/SDK namespace paths and document direct-storage exclusions.
@@ -2899,8 +2923,8 @@ and release after the last reference remain open.
 - Run checkout at the declared step. Bind the exact SHA and PR merge parents,
   verify HEAD and qualify post-job credential retirement.
 - Deliver the independently installable catalog, Ubuntu images, Node tools,
-  job contexts, read-only identity, local action resolution, artifact transfer
-  and cache services. Qualify the section 4 action set with all GitHub access
+  job contexts, read-only identity, local action resolution, broader artifact
+  support and cache services. Qualify the section 4 action set with all GitHub access
   denied, including a cold setup and an upgrade.
 - Release retention and admission only through the recorded cleanup ordering.
 

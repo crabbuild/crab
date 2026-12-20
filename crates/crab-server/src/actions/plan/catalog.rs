@@ -7,9 +7,15 @@ use sha2::{Digest, Sha256};
 const MANIFEST: &str = include_str!("../../../tests/actions/inputs.sha256");
 
 #[derive(Deserialize, Serialize, PartialEq)]
-pub(super) struct Pin {
-    revision: String,
-    archive_sha256: String,
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Pin {
+    Archive {
+        revision: String,
+        archive_sha256: String,
+    },
+    Native {
+        implementation_sha256: String,
+    },
 }
 
 pub(crate) fn digest() -> String {
@@ -18,6 +24,29 @@ pub(crate) fn digest() -> String {
 
 pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
     let (name, reference) = action.split_once('@').ok_or("expected a pinned action")?;
+    // A native service can implement a tag contract. An explicit commit
+    // always requires the original verified tree.
+    if matches!(
+        name,
+        "actions/upload-artifact" | "actions/download-artifact"
+    ) {
+        if reference != "v4" {
+            return Err("action revision absent from catalog");
+        }
+        static DIGEST: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let implementation = concat!(
+                include_str!("../../cells/application/artifact_transfer.rs"),
+                include_str!("../../cells/application/artifact.cjs"),
+                include_str!("../../cells/shell.cjs"),
+                include_str!("../../cells/action_artifacts.rs"),
+            );
+            format!("{:x}", Sha256::digest(implementation))
+        });
+        let pin = Pin::Native {
+            implementation_sha256: DIGEST.clone(),
+        };
+        return Ok((&name["actions/".len()..], pin));
+    }
     let name = name
         .strip_prefix("actions/")
         .filter(|n| matches!(*n, "checkout" | "setup-node"))
@@ -45,7 +74,7 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
     }
     Ok((
         name,
-        Pin {
+        Pin::Archive {
             revision: revision.into(),
             archive_sha256: checksum.into(),
         },
@@ -75,10 +104,10 @@ fn changing_an_archive_or_catalog_breaks_the_binding() {
     plan.catalog.clear();
     assert!(!plan.matches_catalog());
     plan.catalog = original;
-    plan.pins
-        .get_mut("actions/checkout@v4")
-        .unwrap()
-        .archive_sha256
-        .clear();
+    let Pin::Archive { archive_sha256, .. } = plan.pins.get_mut("actions/checkout@v4").unwrap()
+    else {
+        panic!()
+    };
+    archive_sha256.clear();
     assert!(!plan.matches_catalog());
 }

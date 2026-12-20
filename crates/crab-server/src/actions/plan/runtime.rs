@@ -220,7 +220,13 @@ fn supported_job(job: &Value, read: bool) -> bool {
                 Some(name) if name.starts_with("actions/checkout@") => {
                     read && index == 0 && step["with"]["path"].is_null()
                 }
-                Some(name) => name.starts_with("actions/setup-node@"),
+                Some(name) => {
+                    name.starts_with("actions/setup-node@")
+                        || matches!(
+                            name,
+                            "actions/upload-artifact@v4" | "actions/download-artifact@v4"
+                        )
+                }
             }
     })
 }

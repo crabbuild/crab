@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   CircleDashed,
   CircleX,
+  Download,
   GitBranch,
   GitCommitHorizontal,
   Workflow,
@@ -20,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
+import { date, formatBytes } from "@/lib/format";
 import { RequestIdentity, useRequestLifetime } from "@/lib/request-lifetime";
 import { repoHref } from "@/lib/repository-route";
 
@@ -58,6 +60,13 @@ interface Job {
   runner: string;
   needs: string[];
 }
+interface Artifact {
+  id: string;
+  name: string;
+  bytes: number;
+  sha256: string;
+  expires_ms: number;
+}
 interface Detail {
   run: Source & {
     push: { previous: string | null } | null;
@@ -70,6 +79,7 @@ interface Detail {
   };
   status: string;
   jobs?: Job[];
+  artifacts?: Artifact[];
   executor_jobs?: string[];
   execution_enabled: boolean;
 }
@@ -681,6 +691,8 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
 
 function Run({ repo, csrf, id }: Props & { id: string }) {
   const [job, setJob] = useState<string>();
+  const [downloading, setDownloading] = useState<string>();
+  const [downloadError, setDownloadError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const capture = useRequestLifetime({ scope: repo.id, route: true });
@@ -690,6 +702,37 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
     undefined,
     { interval: (d) => (active(d.status) ? 3000 : null) },
   );
+  async function download(artifact: Artifact) {
+    const lifetime = capture();
+    setDownloading(artifact.id);
+    setDownloadError(undefined);
+    try {
+      const response = await lifetime.fetch(
+        endpoint(repo, `actions/runs/${id}/artifacts/${artifact.id}`),
+      );
+      if (
+        !response.ok ||
+        response.headers.get("content-type") !== "application/zip"
+      )
+        throw new Error();
+      const body = await response.blob();
+      if (!lifetime.current()) return;
+      if (body.size !== artifact.bytes) throw new Error();
+      const href = URL.createObjectURL(body);
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = `${artifact.name}.zip`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(href), 0);
+    } catch {
+      if (lifetime.current())
+        setDownloadError(
+          `Could not download ${artifact.name}. Refresh the run to check access and expiration.`,
+        );
+    } finally {
+      if (lifetime.current()) setDownloading(undefined);
+    }
+  }
   async function cancel() {
     const lifetime = capture();
     setBusy(true);
@@ -805,6 +848,45 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   No executor was approved for this commit and plan. This run
                   cannot start.
                 </p>
+              )}
+              {!!data.artifacts?.length && (
+                <section className="grid min-w-0 gap-2" aria-label="Artifacts">
+                  <h2 className="font-semibold">Artifacts</h2>
+                  {downloadError && (
+                    <p role="alert" className="wrap-anywhere text-sm">
+                      {downloadError}
+                    </p>
+                  )}
+                  <ul className="divide-y rounded-md border">
+                    {data.artifacts.map((artifact) => (
+                      <li key={artifact.id} className="grid gap-1 p-3 text-sm">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            disabled={!!downloading}
+                            className="inline-flex min-w-0 cursor-pointer items-center gap-2 text-left font-medium text-link hover:underline disabled:opacity-60"
+                            onClick={() => download(artifact)}
+                          >
+                            <Download className="size-4 shrink-0" aria-hidden />
+                            <span className="wrap-anywhere">
+                              {downloading === artifact.id
+                                ? "Downloading "
+                                : "Download "}
+                              {artifact.name}.zip
+                            </span>
+                          </button>
+                          <span className="text-xs text-muted-foreground">
+                            {formatBytes(artifact.bytes)} · Expires{" "}
+                            {date(artifact.expires_ms / 1000)}
+                          </span>
+                        </div>
+                        <code className="wrap-anywhere text-xs text-muted-foreground">
+                          sha256:{artifact.sha256}
+                        </code>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
               )}
               {selected && (
                 <div className="grid items-start gap-5 md:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">

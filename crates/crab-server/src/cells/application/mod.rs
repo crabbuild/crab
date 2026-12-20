@@ -14,6 +14,7 @@ use super::{
 
 mod action_dispatch;
 mod action_recovery;
+mod artifact_transfer;
 mod catalog_recovery;
 mod checkout;
 mod dataset_recovery;
@@ -455,12 +456,7 @@ impl Cell for ApplicationCell {
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == actions::CLASS => {
-                    action_recovery::run(
-                        &context,
-                        &self.opening,
-                        self.owner.as_ref().and_then(|h| h.executor.as_deref()),
-                    )
-                    .await?;
+                    action_recovery::run(&context, &self.opening, self.owner.as_deref()).await?;
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == catalog::CLASS => {

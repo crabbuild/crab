@@ -730,6 +730,133 @@ jobs:
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn artifact_moves_between_isolated_jobs_and_downloads_as_an_authorized_zip() {
+    use crate::tests::actions::{image, signed};
+    use ed25519_dalek::SigningKey;
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::{Cursor, Read},
+        time::Duration,
+    };
+    crate::tests::server::init_test_tracing();
+    let source = include_str!("../../tests/actions/artifacts.yml");
+    let plan = crate::actions::plan::fixture(source).unwrap();
+    assert!(plan.supports_executor());
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
+    std::fs::write(path.join(".github/workflows/ci.yml"), source).unwrap();
+    git::success(path, &["add", "."]).await;
+    git::success(path, &["commit", "-m", "build"]).await;
+    let commit = git::success(path, &["rev-parse", "HEAD"]).await;
+    let reviewed = commit.clone();
+    let keys = tempfile::tempdir().unwrap();
+    let dir = keys.path().to_owned();
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let h=Harness::with_executor(crab_storage::Store::new(origin.clone()),move |repo,epoch|{
+        let issuer=SigningKey::from_bytes(&rand::random());
+        let key=SigningKey::from_bytes(&rand::random());
+        signed(&dir,&issuer,&key,json!({
+            "repository":repo,"owner_epoch":epoch,"commit":reviewed,"plan_digest":plan.digest().unwrap(),
+            "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
+            "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
+        }))
+    }).await;
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+    let accepted = h
+        .write(
+            Method::POST,
+            &format!("{ROUTE}/ci.yml/dispatch"),
+            &alice,
+            json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = accepted["run"]["key"]["run"].as_str().unwrap();
+    let detail = format!("{RUNS}/{id}");
+    let view = tokio::time::timeout(Duration::from_secs(360), async {
+        loop {
+            let view = h.json(&detail, &alice).await;
+            if view["executor_jobs"] == json!([]) && view["status"] != "queued" {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    })
+    .await;
+    let view = match view {
+        Ok(view) if view["status"] == "success" => view,
+        other => {
+            h.close().await;
+            panic!(
+                "artifact run failed: {:?}",
+                other.map(|v| v["status"].clone())
+            );
+        }
+    };
+    assert_eq!(view["artifacts"].as_array().unwrap().len(), 1);
+    let record = &view["artifacts"][0];
+    assert_eq!(record["name"], "bundle");
+    let url = format!(
+        "{}{detail}/artifacts/{}",
+        h.origin,
+        record["id"].as_str().unwrap()
+    );
+    let requests = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    requests();
+    let denied = h.http.get(&url).send().await.unwrap();
+    assert!(!denied.status().is_success());
+    assert!(requests().read_bytes < 300_000);
+    let response = h
+        .http
+        .get(&url)
+        .header(header::COOKIE, &alice)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+    let body = response.bytes().await.unwrap();
+    let costs = requests();
+    eprintln!("Actions artifact HTTP download {costs:?}");
+    h.close().await;
+    assert_eq!(record["sha256"], format!("{:x}", Sha256::digest(&body)));
+    assert_eq!(record["bytes"], body.len());
+    let mut archive = zip::ZipArchive::new(Cursor::new(body)).unwrap();
+    assert_eq!(archive.len(), 2);
+    let mut note = String::new();
+    archive
+        .by_name("sub/note")
+        .unwrap()
+        .read_to_string(&mut note)
+        .unwrap();
+    assert_eq!(note, "artifact");
+    let mut data = Vec::new();
+    archive
+        .by_name("data")
+        .unwrap()
+        .read_to_end(&mut data)
+        .unwrap();
+    assert_eq!(data, vec![0u8; 300_000]);
+    assert!(costs.read_bytes >= 300_000 && costs.read_bytes < 600_000);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
 async fn signed_http_dispatch_checks_out_the_pushed_commit_and_runs_node() {
     signed_checkout(false).await;
 }

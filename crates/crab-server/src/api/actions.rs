@@ -568,6 +568,86 @@ pub(super) async fn logs(
     Ok(Json(value).into_response())
 }
 
+pub(super) async fn artifact(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id, artifact)): Path<(String, String, Uuid, Uuid)>,
+) -> Result<Response> {
+    use futures_util::{StreamExt, stream};
+    let path = (owner, name);
+    let repo = app::repository(&server, &principal, &path)?;
+    app::membership(&server, &principal, &repo).await?;
+    let cell = app::repository_cell(&server, &repo)?;
+    let entry = app::query_output(cell.client.query::<queue::Lookup>(repo.id, None, id).await)?
+        .filter(|e| {
+            !e.pending
+                && e.run.enrollment.is_some()
+                && e.run.key.repository == repo.id
+                && e.run.owner_epoch == repo.ownership_epoch
+        })
+        .ok_or(Error::NotFound)?;
+    let key = entry.run.key;
+    let view = app::query_output(
+        cell.client
+            .query::<Inspect>(Address::ActionRun(key), None, entry.run)
+            .await,
+    )?;
+    let record = view
+        .artifacts
+        .iter()
+        .find(|r| r.id == artifact)
+        .ok_or(Error::NotFound)?;
+    let cancel = server.cancellation.child_token();
+    let guard = cancel.clone().drop_guard();
+    let permit = server
+        .acquire_transfer(&cancel)
+        .await
+        .map_err(Error::AttachmentAdmission)?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let body = tokio::select! {
+        ()=cancel.cancelled()=>return Err(Error::CellUnavailable),
+        result=tokio::time::timeout_at(deadline,record.read(&repo,key))=>result.map_err(|_|Error::CellUnavailable)?.map_err(Error::Cell)?,
+    };
+    let current = app::repository(&server, &principal, &path)?;
+    if current.id != repo.id
+        || current.ownership_epoch != repo.ownership_epoch
+        || record.expires_ms <= crate::cells::unix_now_ms().map_err(Error::Cell)?
+    {
+        return Err(Error::NotFound);
+    }
+    app::membership(&server, &principal, &current).await?;
+    // Verify the complete archive before sending headers, then retain the
+    // transfer charge until the reader finishes or disconnects.
+    let size = body.len();
+    let chunks = stream::iter((0..size).step_by(64 * 1024))
+        .map(move |start| {
+            let _ = (&permit, &guard);
+            Ok::<_, std::convert::Infallible>(body.slice(start..(start + 64 * 1024).min(size)))
+        })
+        .take_until(async move {
+            tokio::select! {
+                ()=cancel.cancelled()=>{},
+                ()=tokio::time::sleep_until(deadline)=>{},
+            }
+        });
+    let filename = url::form_urlencoded::byte_serialize(record.name.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    Ok((
+        [
+            ("content-type", "application/zip".into()),
+            ("content-length", size.to_string()),
+            (
+                "content-disposition",
+                format!("attachment; filename*=UTF-8''{filename}.zip"),
+            ),
+            ("cache-control", "private, no-store".into()),
+        ],
+        axum::body::Body::from_stream(chunks),
+    )
+        .into_response())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HistoryPage {
@@ -650,7 +730,7 @@ pub(super) async fn run(
     let pending = view.status == "queued" && !entry.permitted.is_subset(&view.permits);
     Ok(Json(json!({
         "run":view.run, "status":view.status, "superseded_by":superseded_by,
-        "jobs":view.jobs, "reserved_jobs":reserved_jobs, "permits_pending":pending,
+        "jobs":view.jobs, "artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
         "executor_jobs":executor_jobs, "source":entry.source,
         "execution_enabled":view.run.enrollment.is_some()
     })))

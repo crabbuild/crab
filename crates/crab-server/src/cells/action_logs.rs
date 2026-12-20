@@ -293,15 +293,20 @@ pub(super) fn schedule(ctx: &Transaction<'_>) -> Result<()> {
         .document::<i64>(EXPIRY)?
         .unwrap_or_else(|| ctx.now_ms().saturating_add(RETENTION_MS));
     ctx.put_document(EXPIRY, &until)?;
-    ctx.set_alarm(Some(until))
+    // An unfinished upload can be collected now. Sealed artifacts can
+    // expire before or after the log deadline on the same ActionRun alarm.
+    if super::action_artifacts::schedule(ctx, Some(until))?.is_some() {
+        ctx.set_alarm(Some(ctx.now_ms()))?;
+    }
+    Ok(())
 }
 
-pub(super) fn cleanup(ctx: &Transaction<'_>, run: &Run) -> Result<()> {
+pub(super) fn cleanup(ctx: &Transaction<'_>, run: &Run) -> Result<Option<i64>> {
     let Some(until) = ctx.document::<i64>(EXPIRY)? else {
-        return ctx.set_alarm(None);
+        return Ok(None);
     };
     if ctx.now_ms() < until {
-        return ctx.set_alarm(Some(until));
+        return Ok(Some(until));
     }
     // A command checkpoint can contain a partially consumed log frame.
     // Delete it too. Bound each transaction to one job and four checkpoints.
@@ -327,7 +332,7 @@ pub(super) fn cleanup(ctx: &Transaction<'_>, run: &Run) -> Result<()> {
         ctx.delete_document(key)?;
     }
     let pending = logs.len() > 1 || commands.len() == 4;
-    ctx.set_alarm(pending.then_some(ctx.now_ms()))
+    Ok(pending.then_some(ctx.now_ms()))
 }
 
 #[cfg(test)]

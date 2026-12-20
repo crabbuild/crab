@@ -106,6 +106,8 @@ pub(crate) struct Capture {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct View {
+    #[serde(default)]
+    pub artifacts: Vec<super::action_artifacts::Artifact>,
     pub run: Run,
     pub status: String,
     pub jobs: Vec<Job>,
@@ -461,6 +463,7 @@ impl Read for Inspect {
             .document::<Terminal>(RESULT)?
             .map_or_else(|| "queued".into(), |t| t.status);
         Ok(View {
+            artifacts: super::action_artifacts::visible(ctx)?,
             run,
             jobs,
             status,
@@ -527,6 +530,7 @@ pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -
 }
 
 pub(super) enum Work {
+    Purge(Key, u32, Uuid),
     Dispatch(Run, usize),
     Retire(Run, BTreeSet<usize>),
     Finish(Run, String),
@@ -537,8 +541,9 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
     let run = ctx.document::<Run>(STATE)?.ok_or(Error::NotInitialized)?;
     let status = match ctx.document::<Terminal>(RESULT)? {
         Some(result) if result.delivered => {
-            super::action_logs::cleanup(ctx, &run)?;
-            return Ok(None);
+            let logs = super::action_logs::cleanup(ctx, &run)?;
+            return Ok(super::action_artifacts::schedule(ctx, logs)?
+                .map(|id| Work::Purge(run.key, run.owner_epoch, id)));
         }
         Some(result) => result.status,
         None if ctx.now_ms() < run.queue_deadline_ms => {
