@@ -1,11 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { availableWorkflowOutputs, cycleStages, layoutStages, renameStages, stageEdges, stageRunStatus, STAGE_HEIGHT, STAGE_WIDTH, workflowLinks, workflowPathError } from "../src/lib/workflow-graph";
+import { availableWorkflowOutputs, cycleStages, layoutStages, renameStages, stageEdges, stageNameError, stageRunStatus, STAGE_HEIGHT, STAGE_WIDTH, workflowLinks, workflowPathError } from "../src/lib/workflow-graph";
 import type { WorkflowDefinition, WorkflowStage } from "../src/lib/workflow-types";
 
 const stage = (name: string, deps: WorkflowStage["deps"] = [], outs: WorkflowStage["outs"] = []): WorkflowStage => ({ name, cmd: { kind: "shell", value: "true" }, deps, outs, params: [], env: "inherit" });
 const workflow = (path: string, stages: WorkflowStage[]): WorkflowDefinition => ({ path, stages, defaults: {}, params: [], metrics: [], plots: [] });
 
 describe("workflow graph", () => {
+  it("validates stage identities before changing graph keys", () => {
+    const base = "a".repeat(64);
+    for (const valid of ["_fit", "train-2", "fit@batch_1", base, base + "@" + "b".repeat(63)]) {
+      expect(stageNameError(valid, [])).toBeNull();
+    }
+    for (const invalid of ["", "two words", "3d", "fit:", "fit@", "fit@a@b", base + "a", base + "@" + base]) {
+      expect(stageNameError(invalid, [])).toBeTruthy();
+    }
+    expect(stageNameError("fit", ["fit"])).toContain("already exists");
+  });
+
   it("lays out a branch and merge without overlapping readable nodes", () => {
     const stages = [stage("start", [], [{ path: "raw", kind: "file" }]),
       stage("left", [{ kind: "path", value: "raw" }], [{ path: "left", kind: "file" }]),

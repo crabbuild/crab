@@ -1,10 +1,10 @@
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { createReadStream, readFileSync, statSync, writeFileSync, renameSync, unlinkSync, watch } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 
 const types = {
   ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json",
@@ -43,6 +43,16 @@ export async function serve({ directory, profile, invoke, media, disconnected })
   const settings = path.join(profile, "renderer.json");
   const index = readFileSync(path.join(directory, "index.html"), "utf8");
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
+  // A terminal gets a scoped capability for this launch. The WebView's
+  // single-use page URL and privileged IPC key must never enter a shell.
+  const terminalKey = randomBytes(32);
+  const endpointFile = path.join(profile, "terminal-endpoint");
+  const attached = new Map();
+  const tokenForLaunch = id => createHmac("sha256", terminalKey).update(id).digest("hex");
+  const terminalToken = id => attached.get(id) ?? tokenForLaunch(id);
+  let nextRequest = 0;
+  const pending = new Map();
+  let foreground;
   let client;
   // A pane has its own one-use bootstrap, never the primary reload key.
   // Keep its PTY backlog only until the second WebView starts listening.
@@ -89,7 +99,53 @@ export async function serve({ directory, profile, invoke, media, disconnected })
   let origin;
   const server = createServer(async (request, response) => {
     const refuse = () => response.writeHead(404).end();
-    if (request.headers.host !== origin.host || !["GET", "HEAD"].includes(request.method)) return refuse();
+    if (request.headers.host !== origin.host) return refuse();
+    if (request.method === "POST") {
+      if (client?.readyState !== WebSocket.OPEN || request.headers.origin !== undefined ||
+          request.headers["sec-fetch-site"] !== undefined) return refuse();
+      if (request.url === "/terminal/helper") {
+        const id = request.headers["x-crab-terminal"];
+        const size = Number(request.headers["content-length"]);
+        if (!id || request.headers.authorization !== "Bearer " + terminalToken(id) ||
+            !(size > 0 && size <= 8192)) return refuse();
+        let args;
+        try {
+          const chunks = [];
+          for await (const chunk of request) chunks.push(chunk);
+          args = JSON.parse(Buffer.concat(chunks).toString());
+        } catch { return refuse(); }
+        if (!Array.isArray(args) || !args.length || args.length > 12 ||
+            args.some(arg => typeof arg !== "string" || /[\p{Cc}\p{Bidi_Control}]/u.test(arg)) ||
+            (["checks", "capabilities", "follow-up", "run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow", "storage", "conflicts"].includes(args[0]) && id !== foreground) || pending.size >= 64 ||
+            client?.readyState !== WebSocket.OPEN) return refuse();
+        const key = ++nextRequest;
+        const timer = setTimeout(() => response.writeHead(408).end("Terminal unavailable or timed out"),
+          ["follow-up", "run", "continue", "resume", "merge", "cherry-pick", "discard"].includes(args[0]) || (args[0] === "workflow" && args[1] === "run") ? 180000 :
+            args[0] === "wait" ? 605000 : ["checks", "context", "conflicts", "storage", "events", "changes", "review", "commits", "diff", "show", "workflow"].includes(args[0]) ? 35000 : 5000);
+        const renderer = client;
+        response.on("close", () => {
+          // A cancelled wait must not consume the next message. A launch
+          // whose CLI has disappeared must not leave an actionable prompt.
+          if (pending.delete(key) && renderer.readyState === WebSocket.OPEN) {
+            renderer.send(JSON.stringify({ channel: "crab:term-cancel", args: [key] }));
+          }
+          clearTimeout(timer);
+        });
+        pending.set(key, result => {
+          if (result.error !== undefined) response.writeHead(400).end(result.error);
+          else response.writeHead(200).end(JSON.stringify(result.value));
+        });
+        client.send(JSON.stringify({ channel: "crab:term-helper", args: [key, id, args] }));
+        return;
+      }
+      const match = /^\/terminal\/(changes|history|branches|worktrees|large-files)$/.exec(request.url);
+      if (!match || !foreground ||
+          request.headers.authorization !== "Bearer " + terminalToken(foreground)) return refuse();
+      client.send(JSON.stringify({ channel: "crab:term-show", args: [foreground, match[1]] }));
+      foreground = undefined;
+      return response.writeHead(202).end();
+    }
+    if (!["GET", "HEAD"].includes(request.method)) return refuse();
     response.setHeader("Referrer-Policy", "no-referrer");
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
@@ -109,6 +165,7 @@ export async function serve({ directory, profile, invoke, media, disconnected })
           delete pane.settings;
           delete pane.view.snapshot;
         } else {
+          foreground = undefined;
           clearPanes();
           client?.terminate();
           client = undefined;
@@ -207,6 +264,11 @@ export async function serve({ directory, profile, invoke, media, disconnected })
             const timer = setTimeout(() => removePane(token), 30000);
             panes.set(token, { view, settings, timer, cleanup: new Map(), replay: view.kind === "terminal" ? "" : null });
             value = token;
+          } else if (!pane && ws === client && channel === "native:terminal-focus") {
+            foreground = typeof args[0] === "string" ? args[0] : undefined;
+          } else if (!pane && ws === client && channel === "native:terminal-reply") {
+            pending.get(args[0])?.(args[1]);
+            pending.delete(args[0]);
           } else if (channel === "native:settings") {
             if (pane) throw new Error("Only the workspace saves settings.");
             writeFileSync(settings + ".tmp", JSON.stringify(args[0]), { mode: 0o600 });
@@ -230,8 +292,28 @@ export async function serve({ directory, profile, invoke, media, disconnected })
     server.listen(0, "127.0.0.1", resolve);
   });
   origin = new URL("http://127.0.0.1:" + server.address().port);
+  // A daemon shell can outlive the endpoint. Only the public address and
+  // challenge go on disk. Proofs from an earlier launch expire on restart.
+  const challenge = origin.port + ":" + randomBytes(32).toString("hex");
+  writeFileSync(endpointFile + ".tmp", challenge, { mode: 0o600 });
+  renameSync(endpointFile + ".tmp", endpointFile);
   return {
     url: origin.href + entry,
+    challenge,
+    registerProof(id, proof) {
+      if (proof) attached.set(id, proof);
+      else attached.delete(id);
+    },
+    terminalEnv(id) {
+      const token = tokenForLaunch(id);
+      const daemon = id.startsWith("term-d-");
+      if (daemon) attached.set(id, createHmac("sha256", token).update(challenge).digest("base64"));
+      return {
+        ...(daemon ? { CRAB_DESKTOP_ENDPOINT: endpointFile } : {}),
+        CRAB_DESKTOP_PORT: origin.port, CRAB_DESKTOP_TOKEN: token,
+        CRAB_DESKTOP_TERMINAL_ID: id,
+      };
+    },
     send(channel, ...args) {
       const message = JSON.stringify({ channel, args });
       client?.send(message);

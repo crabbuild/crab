@@ -118,6 +118,13 @@ const api = {
   // Legacy positional shim (kept until all call sites migrate):
   //   termSpawn(cwd, shell?, extraEnv?, startupCommand?)
   //   → same return type
+  termRunHistory: (key: string) => ipcRenderer.invoke("crab:term-restore-state", key, true),
+  termWorktrees: (id: string) => ipcRenderer.invoke("crab:term-worktrees", id),
+  termStorage: (id: string, file: string) => ipcRenderer.invoke("crab:term-storage", id, file),
+  termPatch: (id: string, selection: unknown, apply?: unknown) => ipcRenderer.invoke("crab:term-patch", id, selection, apply),
+  termReview: (id: string, base?: string, head?: string) => ipcRenderer.invoke("crab:term-review", id, base, head),
+  termAgentAck: (id: string, owner: string) => ipcRenderer.invoke("crab:term-agent-ack", id, owner),
+  termAgentResult: (id: string, owner: string, attach = false) => ipcRenderer.invoke("crab:term-agent-result", id, owner, attach),
   termAgentList: () => ipcRenderer.invoke("crab:term-agent-list"),
   termAgentCommand: (type: string, args: string[]) => ipcRenderer.invoke("crab:term-agent-command", type, args),
   termSpawn: (
@@ -125,6 +132,7 @@ const api = {
       | string
       | {
           cwd: string;
+          helper?: import("./terminal-agent-command").TerminalHelperCommand;
           ownerPath?: string;
           sessionType?: "daemon" | "in-process";
           shell?: string;
@@ -233,6 +241,37 @@ const api = {
     const handler = (_e: unknown, payload: { sessionId: string; error: string }) => listener(payload);
     ipcRenderer.on("crab:term-log-error", handler);
     return () => { ipcRenderer.removeListener("crab:term-log-error", handler); };
+  },
+  focusTerminal: (id: string | null) => ipcRenderer.invoke("native:terminal-focus", id),
+  onTermHelper: (listener: (id: string, args: string[], controller: AbortController) => Promise<unknown> | undefined) => {
+    const requests = new Map<number, AbortController>();
+    const cancel = (_event: unknown, key: number) => requests.get(key)?.abort();
+    const handler = (_event: unknown, key: number, id: string, args: string[]) => {
+      const controller = new AbortController();
+      const result = listener(id, args, controller);
+      if (!result) return;
+      requests.set(key, controller);
+      void result.then(
+        value => ipcRenderer.invoke("native:terminal-reply", key, { value }),
+        error => ipcRenderer.invoke("native:terminal-reply", key, { error: JSON.stringify({
+          code: typeof error?.code === "string" ? error.code : "REQUEST_FAILED",
+          message: error instanceof Error ? error.message : String(error), retryable: false,
+          suggestedAction: error?.suggestedAction ?? "Check the selected checkout and command arguments",
+        }) }),
+      ).finally(() => requests.delete(key));
+    };
+    ipcRenderer.on("crab:term-helper", handler);
+    ipcRenderer.on("crab:term-cancel", cancel);
+    return () => {
+      ipcRenderer.removeListener("crab:term-helper", handler);
+      ipcRenderer.removeListener("crab:term-cancel", cancel);
+      for (const controller of requests.values()) controller.abort();
+    };
+  },
+  onTermShow: (listener: (id: string, view: string) => void) => {
+    const handler = (_event: unknown, id: string, view: string) => listener(id, view);
+    ipcRenderer.on("crab:term-show", handler);
+    return () => ipcRenderer.removeListener("crab:term-show", handler);
   },
   onTermData: (listener: (evt: { id: string; data: string }) => void) => {
     const handler = (_e: unknown, payload: { id: string; data: string }) => listener(payload);

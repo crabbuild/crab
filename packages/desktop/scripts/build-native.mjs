@@ -107,7 +107,7 @@ if (testing) {
 }
 
 // Match the release CLI feature set without requiring a FUSE driver at app startup.
-const features = ["simd-accel", "tier", "replication-s3-control-plane", "replication-gcs-control-plane", "replication-azure-control-plane", "coordinator-dynamodb", "coordinator-spanner", "coordinator-cosmosdb", "watch", "nfs", "gix-pathmatch"];
+const features = ["desktop-terminal", "simd-accel", "tier", "replication-s3-control-plane", "replication-gcs-control-plane", "replication-azure-control-plane", "coordinator-dynamodb", "coordinator-spanner", "coordinator-cosmosdb", "watch", "nfs", "gix-pathmatch"];
 const args = ["build", "--release", "--locked", "--no-default-features", "-p", "crab-cli", "--bin", "crab", "--bin", "crab-nfs-mount", "-p", "crab-desktop-agent", "--bin", "crab-desktop-agent", "--features", features.map(feature => `crab-cli/${feature}`).join(",")];
 await run("cargo", args, environment);
 

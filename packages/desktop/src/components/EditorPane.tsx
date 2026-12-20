@@ -756,7 +756,9 @@ function TextBody({ repo, tab, markdown = false }: { repo: OpenRepo; tab: Editor
             readOnly={!canEdit}
             onChange={canEdit ? buffer.edit : undefined}
             onSave={canEdit ? buffer.save : undefined}
-            onBlur={canEdit ? buffer.save : undefined}
+            // After a failed save, leaving the editor must not retry over an
+            // external edit. Keep the draft protected until explicit recovery.
+            onBlur={canEdit && !buffer.error ? buffer.save : undefined}
             repoRoot={
               tab.rev === null && !repo.is_remote
                 ? (repo.path ?? undefined)

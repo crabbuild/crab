@@ -1,3 +1,6 @@
+import { AskAgent } from "../components/PresetDropdown";
+import { rememberSelection } from "../lib/terminal-context";
+import type { SelectedLineRange } from "@pierre/diffs";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -35,6 +38,7 @@ export type { CommentsByLine, DiffComment };
 type Comparison = "working" | "unstaged" | "staged";
 
 interface Props {
+  contextRepoId?: string;
   repo: OpenRepo;
   path: string;
   /** Optional A/B ref pair; `null` means working tree vs HEAD. */
@@ -47,6 +51,7 @@ interface Props {
 }
 
 function DiffHeader({
+  action,
   path,
   badge,
   base,
@@ -56,6 +61,7 @@ function DiffHeader({
 }: {
   path: string;
   badge: string;
+  action?: React.ReactNode;
   comparison?: Comparison;
   onComparisonChange?: (value: Comparison) => void;
   base?: string | null;
@@ -68,6 +74,7 @@ function DiffHeader({
         {path}
       </span>
       <span className="chip text-[9px]">{badge}</span>
+      {action}
       <span className="ml-auto">
         {onComparisonChange && comparison ? (
           <Select
@@ -111,7 +118,7 @@ function DiffHeader({
 }
 
 /** Compare selected versions through one cancellable capture operation. */
-export function DiffView({ repo, path, base, head, commentsByLine, onAddComment }: Props) {
+export function DiffView({ repo, contextRepoId, path, base, head, commentsByLine, onAddComment }: Props) {
   const [result, setResult] = useState<FileComparison | null>(null);
   const patch = result?.kind === "git" ? result.patch : null;
   const largeFileDiff = result?.kind === "large_file" ? result : null;
@@ -120,6 +127,7 @@ export function DiffView({ repo, path, base, head, commentsByLine, onAddComment 
   const [refreshKey, setRefreshKey] = useState(0);
   const [stopped, setStopped] = useState(false);
   const cancelRef = useRef<(() => void) | null>(null);
+  const range = useRef<SelectedLineRange | null>(null);
   const [comparison, setComparison] = useState<Comparison>("working");
   const minimap = useSetting("editorMinimap");
   const effective = useEffectiveTheme();
@@ -134,6 +142,7 @@ export function DiffView({ repo, path, base, head, commentsByLine, onAddComment 
   const after: DiffVersion = head ? { kind: "revision", rev: head } : comparison === "staged" ? { kind: "index" } : { kind: "working" };
 
   useEffect(() => {
+    range.current = null;
     let cancelFn: (() => void) | null = null;
     let cancelled = false;
     setResult(null);
@@ -171,6 +180,12 @@ export function DiffView({ repo, path, base, head, commentsByLine, onAddComment 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
       <DiffHeader
+        action={result && <AskAgent task={largeFileDiff ? "largeFile" : "diff"} prepare={() => {
+          const lines = range.current;
+          rememberSelection(contextRepoId ?? repo.repo_id, { diff: { path, base, head, worktree: repo.path,
+            comparison: largeFileDiff ? "large-file" : head ? "revisions" : comparison,
+            start: lines?.start, end: lines?.end, side: lines?.side, endSide: lines?.endSide } });
+        }} />}
         path={path}
         badge={
           result?.kind === "large_file"
@@ -232,7 +247,7 @@ export function DiffView({ repo, path, base, head, commentsByLine, onAddComment 
             <SafePatchDiff
               patch={patch}
               className="gx-patch-diff"
-              options={diffOptions(effective)}
+              options={{ ...diffOptions(effective), enableLineSelection: true, onLineSelected: lines => { range.current = lines; } }}
             />
           )}
           {result?.kind === "git" && (hasComments || onAddComment) && (

@@ -1,4 +1,7 @@
+import { AskAgent } from "../components/PresetDropdown";
+import { rememberSelection } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenuItem, PointMenu } from "@/components/ui/dropdown-menu";
 import {
   Select,
@@ -65,7 +68,7 @@ import { WorkflowSidebar } from "../components/workflow/WorkflowSidebar";
 import { WorkflowTabs, type WorkflowTab } from "../components/workflow/WorkflowTabs";
 import { useWorkflowEditor } from "../hooks/useWorkflowEditor";
 import { artifactPath, availableWorkflowOutputs, cycleStages, layoutStages, stageEdges, stageRunStatus, workflowLinks } from "../lib/workflow-graph";
-import { WorkflowStage } from "../lib/workflow-types";
+import { StageDep, WorkflowStage } from "../lib/workflow-types";
 import { OpenRepo } from "../state";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -150,9 +153,13 @@ function parseEdgeId(id: string): { source: string; target: string } | null {
 
 // ─── Main Component ──────────────────────────────────────────────────────────
 
-function WorkflowEditorInner({ repo, onOpenSource }: Props) {
+function stageOutputs(stage: WorkflowStage) {
+  return stage.outs.map(out => `${stage.name}:${artifactPath("crab.yaml", stage.wdir, out.path)}`);
+}
+
+function WorkflowEditorInner({ repo, onOpenSource, editor, stage, target }: Props & { stage?: string; target?: string; editor: ReturnType<typeof useWorkflowEditor> }) {
   const { state, catalog, fileErrors, operationError, busy, cancelling, layout, saveLayout, actions, statusReport, activeTab } =
-    useWorkflowEditor(repo.repo_id, repo.path);
+    editor;
   const locked = busy || state.phase === "running";
 
   // ReactFlow state
@@ -165,6 +172,7 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
 
   // Dialog visibility
+  const [outputChoice, setOutputChoice] = useState<{ target: string; outputs: string[] } | null>(null);
   const [showNewDialog, setShowNewDialog] = useState(false);
   const [showMigrateWizard, setShowMigrateWizard] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
@@ -203,6 +211,7 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
   const withHistory = useCallback(
     (label: string, mutation: () => void) => {
       if (locked) return;
+      setEditorError(null);
       if (state.workflow) {
         history.push(state.workflow.stages, label);
       }
@@ -259,13 +268,19 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
   }, [buildGraph]);
 
   useEffect(() => {
-    setSelectedStage(null);
-    setFocusTarget(null);
+    const selected = state.activeFile === target && stage ? stage : null;
+    setSelectedStage(selected);
+    setFocusTarget(selected);
     setSelectedEdge(null);
     setContextMenu(null);
+    setOutputChoice(null);
     setEditorError(null);
     history.clear();
-  }, [state.activeFile, history.clear]);
+  }, [state.activeFile, history.clear, stage, target]);
+
+  useEffect(() => {
+    rememberSelection(repo.repo_id, { workflow: state.activeFile, stage: selectedStage });
+  }, [repo.repo_id, state.activeFile, selectedStage]);
 
   useEffect(() => {
     if (nodesInitialized && activeTab === "editor" && state.activeFile !== fitViewDone.current) {
@@ -297,42 +312,41 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
     [layout.positions, saveLayout],
   );
 
-  const handleConnect = useCallback(
-    (connection: Connection) => {
-      if (!state.workflow || !connection.source || !connection.target) return;
+  const connectOutput = useCallback((target: string, value: string) => {
+    setOutputChoice(null);
+    const consumer = state.workflow?.stages.find(stage => stage.name === target);
+    if (locked || !state.workflow || !consumer) return;
+    // Local outputs use the CLI's producer:path identity. Other files can
+    // only be referenced by dependency path relative to the consumer.
+    const dep: StageDep = value.startsWith(":")
+      ? { kind: "path", value: value.slice(1) }
+      : { kind: "stage_out", value };
+    if (consumer.deps.some(d => d.kind === dep.kind && d.value === dep.value)) return;
+    const updated = { ...consumer, deps: [...consumer.deps, dep] };
+    const proposed = state.workflow.stages.map(stage => stage === consumer ? updated : stage);
+    if (cycleStages(proposed).has(target)) {
+      setEditorError(`Adding ${dep.value} to ${target} would create a dependency cycle.`);
+      return;
+    }
+    withHistory("Add connection", () => actions.updateStage(updated));
+  }, [locked, state.workflow, actions, withHistory]);
 
-      const targetStage = state.workflow.stages.find((s) => s.name === connection.target);
-      const sourceStage = state.workflow.stages.find((s) => s.name === connection.source);
-      if (!targetStage || !sourceStage) return;
-      if (sourceStage.foreach || sourceStage.matrix) {
-        setEditorError("Connect template outputs through Edit YAML using their expanded artifact paths.");
-        return;
-      }
-      if (!sourceStage.outs.length) {
-        setEditorError(`Declare an output written by ${sourceStage.name} before connecting it.`);
-        return;
-      }
-      setEditorError(null);
-
-      // Skip if dependency already exists
-      const alreadyConnected = targetStage.deps.some(
-        (d) => d.kind === "stage_out" && d.value.startsWith(`${connection.source}:`),
-      );
-      if (alreadyConnected) return;
-
-      withHistory("Add connection", () => {
-        const outputPath = artifactPath("crab.yaml", sourceStage.wdir, sourceStage.outs[0].path);
-        actions.updateStage({
-          ...targetStage,
-          deps: [
-            ...targetStage.deps,
-            { kind: "stage_out" as const, value: `${connection.source}:${outputPath}` },
-          ],
-        });
-      });
-    },
-    [state.workflow, actions, withHistory],
-  );
+  const handleConnect = useCallback(({ source, target }: Connection) => {
+    if (locked || !state.workflow) return;
+    const producer = state.workflow.stages.find(stage => stage.name === source);
+    if (!producer) return;
+    if (producer.foreach || producer.matrix) {
+      setEditorError("Connect template outputs through Edit YAML using their expanded artifact paths.");
+      return;
+    }
+    if (!producer.outs.length) {
+      setEditorError(`Declare an output written by ${source} before connecting it.`);
+      return;
+    }
+    const outputs = stageOutputs(producer);
+    if (outputs.length === 1) connectOutput(target, outputs[0]);
+    else setOutputChoice({ target, outputs });
+  }, [locked, state.workflow, connectOutput]);
 
   const handleDeleteEdge = useCallback(
     (edgeId: string) => {
@@ -367,12 +381,15 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
       const original = state.workflow.stages.find((s) => s.name === name);
       if (!original) return;
 
-      let newName = `${name}_copy`;
-      let counter = 2;
-      const existingNames = new Set(state.workflow.stages.map((s) => s.name));
-      while (existingNames.has(newName)) {
-        newName = `${name}_copy_${counter++}`;
-      }
+      const existingNames = new Set(state.workflow.stages.map(s => s.name));
+      const base = name.split("@")[0];
+      let counter = 1;
+      let newName: string;
+      do {
+        const suffix = counter === 1 ? "_copy" : `_copy_${counter}`;
+        newName = base.slice(0, 64 - suffix.length) + suffix;
+        counter++;
+      } while (existingNames.has(newName));
 
       withHistory("Duplicate stage", () => {
         actions.addStage({ ...original, name: newName, deps: [], outs: [] });
@@ -409,7 +426,8 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (busy || state.phase === "running") return;
+      if (locked || activeTab !== "editor" || !state.workflow || e.defaultPrevented || e.isComposing ||
+          (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]')))) return;
       const meta = e.metaKey || e.ctrlKey;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target as HTMLElement)?.closest('aside[aria-label="Workflows"]')) return;
@@ -471,7 +489,7 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
 
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [selectedStage, selectedEdge, state.workflow, state.phase, busy, actions, history, handleDeleteEdge, handleDuplicateStage, handleDeleteStage]);
+  }, [selectedStage, selectedEdge, state.workflow, activeTab, locked, actions, history, handleDeleteEdge, handleDuplicateStage, handleDeleteStage]);
 
   // ─── Event Handlers ────────────────────────────────────────────────────────
 
@@ -535,12 +553,28 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
 
   const workflows = useMemo(() => catalog.map(workflow => workflow.path === state.workflow?.path ? state.workflow : workflow), [catalog, state.workflow]);
   const links = useMemo(() => workflowLinks(workflows), [workflows]);
-  const outputOptions = useMemo(() => availableWorkflowOutputs(workflows, state.activeFile ?? "", selectedStageData?.wdir), [workflows, state.activeFile, selectedStageData?.wdir]);
+  const outputOptions = useMemo(() => {
+    const choices = new Map<string, string>();
+    if (!selectedStageData || !state.workflow) return choices;
+    for (const producer of state.workflow.stages) {
+      if (producer === selectedStageData || producer.foreach || producer.matrix) continue;
+      for (const output of stageOutputs(producer)) choices.set(output, output);
+    }
+    for (const output of availableWorkflowOutputs(workflows, state.workflow.path, selectedStageData.wdir)) {
+      choices.set(`:${output.path}`, `${output.file} · ${output.stage} → ${output.path}`);
+    }
+    for (const dep of selectedStageData.deps) {
+      if (dep.kind === "stage_out") choices.delete(dep.value);
+      if (dep.kind === "path") choices.delete(`:${dep.value}`);
+    }
+    return choices;
+  }, [workflows, state.workflow, selectedStageData]);
+  const existingNames = state.workflow?.stages.map(stage => stage.name) ?? [];
   const outdatedCount = statusReport?.stages.filter((s) => s.status === "outdated").length ?? 0;
 
   const openSource = async () => {
     if (!state.activeFile || !(await actions.save())) return;
-    try { setEditorError(null); await onOpenSource(state.activeFile); }
+    try { setEditorError(null); await onOpenSource(state.activeFile); if (state.runState) actions.resetRun(); }
     catch (error) { setEditorError(String(error)); }
   };
 
@@ -560,10 +594,14 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
         <ResizablePanel id="workflow-studio" order={2} minSize={60}>
           <div className="flex h-full min-w-0 flex-col">
             {(operationError || editorError) && (
-              <div role="alert" className="border-b border-destructive/40 bg-destructive/10 px-4 py-2 text-xs text-destructive">
-                {operationError || editorError}
+              <div role="alert" className="flex max-h-32 items-center gap-2 overflow-auto border-b border-destructive/40 bg-destructive/10 px-4 py-2 text-xs text-destructive">
+                <span className="min-w-0 flex-1 break-words">{operationError || editorError}</span>
+                {state.dirty && operationError && <Button variant="outline" size="compact" disabled={locked} onClick={actions.save}>Retry save</Button>}
               </div>
             )}
+            {cycleNodes.size > 0 && <div role="alert" className="max-h-24 overflow-auto break-words border-b border-border px-4 py-2 text-xs text-warning">
+              Remove a dependency to break the cycle involving {Array.from(cycleNodes).join(", ")}.
+            </div>}
               <Tabs value={activeTab} onValueChange={(value) => actions.setActiveTab(value as WorkflowTab)} className="flex min-h-0 flex-1 flex-col">
                 <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-card pr-3">
                   <WorkflowTabs outdatedCount={outdatedCount} />
@@ -581,12 +619,12 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
                         {cancelling ? "Stopping…" : "Cancel"}
                       </Button>
                     ) : activeTab !== "results" && (
-                      <Button variant="default" type="button" className="flex items-center gap-1 text-xs" onClick={() => actions.run()} disabled={busy || (state.phase !== "editing" && state.phase !== "done")}>
+                      <Button variant="default" type="button" className="flex items-center gap-1 text-xs" onClick={() => actions.run()} disabled={busy || !state.workflow?.stages.length || cycleNodes.size > 0 || (state.phase !== "editing" && state.phase !== "done")}>
                         <Play size={14} /> Run All
                       </Button>
                     )}
                     {activeTab !== "results" && state.phase === "done" && (
-                      <Button variant="outline" type="button" className="text-xs" onClick={actions.resetRun}>
+                      <Button variant="outline" type="button" className="text-xs" onClick={actions.resetRun} disabled={locked}>
                         Reset
                       </Button>
                     )}
@@ -647,7 +685,7 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
                               {state.workflow.stages.length}{" "}
                               {state.workflow.stages.length === 1 ? "stage" : "stages"}
                               {state.workflow.executions && state.workflow.executions.length !== state.workflow.stages.length ? ` · ${state.workflow.executions.length} executions` : ""}{" "}
-                              · {state.dirty ? "Unsaved changes" : "Saved"}
+                              · {editor.saving ? "Saving…" : state.dirty ? "Unsaved changes" : "Saved"}
                             </div>
                           </div>
                           <Button variant="outline" type="button" className="flex shrink-0 items-center gap-1 text-xs" disabled={locked} onClick={openSource}>
@@ -707,7 +745,7 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
                           </Button>
 
                           {/* Auto-layout */}
-                          <Button variant="outline" type="button" className={clsx(" flex items-center gap-1 text-xs", state.dirty && "text-primary")} onClick={actions.save} disabled={!state.dirty} title="Save (Ctrl+S)">
+                          <Button variant="outline" type="button" className={clsx(" flex items-center gap-1 text-xs", state.dirty && "text-primary")} onClick={actions.save} disabled={!state.dirty || editor.saving} title="Save (Ctrl+S)">
                             <Save size={14} />
                             {state.dirty && (
                               <span className="h-1.5 w-1.5 rounded-full bg-primary" />
@@ -770,6 +808,7 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
                               {state.runState && (
                                 <Panel position="top-right">
                                   <RunStatusBadge runState={state.runState} />
+                                  {state.runState.status === "failed" && <AskAgent task="workflow" />}
                                 </Panel>
                               )}
                               {showLegend && (
@@ -794,20 +833,25 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
                             </ReactFlow>
                           </div>
 
-                          {/* Status tab */}
                           {selectedStageData && (
                             <fieldset disabled={locked} className="flex min-h-0 shrink-0">
                               <StagePropertiesPanel
-                stage={selectedStageData}
-                workflowOutputs={outputOptions}
-                runStatus={state.runState?.stages.find((s) => s.name === selectedStage) ?? null}
-                onUpdate={(stage) => { withHistory("Update stage", () => actions.updateStage(stage)); }}
-                onRename={(oldName, newName) => { withHistory("Rename", () => actions.renameStage(oldName, newName)); setSelectedStage(newName); }}
-                onDelete={() => handleDeleteStage(selectedStage!)}
-                onClose={() => setSelectedStage(null)}
-                onRun={() => actions.run([selectedStage!])}
-                isRunning={state.phase === "running"}
-              />
+                                key={selectedStageData.name}
+                                stage={selectedStageData}
+                                existingNames={existingNames}
+                                workflowOutputs={outputOptions}
+                                onConnect={value => connectOutput(selectedStageData.name, value)}
+                                runStatus={state.runState?.stages.find(s => s.name === selectedStage) ?? null}
+                                onUpdate={stage => withHistory("Update stage", () => actions.updateStage(stage))}
+                                onRename={(oldName, newName) => {
+                                  withHistory("Rename", () => actions.renameStage(oldName, newName));
+                                  setSelectedStage(newName);
+                                }}
+                                onDelete={() => handleDeleteStage(selectedStageData.name)}
+                                onClose={() => setSelectedStage(null)}
+                                onRun={() => actions.run([selectedStageData.name])}
+                                runDisabled={locked || cycleNodes.size > 0}
+                              />
                             </fieldset>
                           )}
                         </div>
@@ -815,7 +859,8 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
 
                       {/* Context menu */}
                       <TabsContent value="status" className="mt-0 min-h-0 flex-1">
-                        <StatusDashboard repoId={repo.repo_id} workflowPath={state.activeFile} onRunOutdated={actions.runOutdated} onRunAll={() => actions.run()} />
+                        <StatusDashboard report={statusReport} loading={editor.statusLoading} error={editor.statusError}
+                          disabled={locked || state.dirty || cycleNodes.size > 0} onRefresh={actions.fetchStatus} onRunOutdated={actions.runOutdated} />
                       </TabsContent>
 
                       {/* Context menu */}
@@ -845,7 +890,7 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
           onDeleteEdge={handleDeleteEdge}
           onDeleteStage={handleDeleteStage}
           onDuplicate={handleDuplicateStage}
-          onRun={(name) => actions.run([name])}
+          onRun={cycleNodes.size ? undefined : name => actions.run([name])}
           onFreeze={(name) => {
             const stage = state.workflow?.stages.find((s) => s.name === name);
             if (stage) {
@@ -858,9 +903,22 @@ function WorkflowEditorInner({ repo, onOpenSource }: Props) {
       )}
 
       {/* Dialogs */}
+      {outputChoice && (
+        <Dialog open onOpenChange={open => { if (!open) setOutputChoice(null); }}>
+          <DialogContent aria-describedby={undefined}>
+            <DialogTitle className="break-words pr-6">Choose an input for {outputChoice.target}</DialogTitle>
+            <div className="max-h-72 space-y-1 overflow-auto">
+              {outputChoice.outputs.map(output => (
+                <Button key={output} type="button" className="block w-full truncate text-left" title={output}
+                  onClick={() => connectOutput(outputChoice.target, output)}>{output}</Button>
+              ))}
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
       {showNewDialog && (
         <NewStageDialog
-          existingNames={state.workflow?.stages.map((s) => s.name) ?? []}
+          existingNames={existingNames}
           onAdd={handleAddStage}
           onClose={() => setShowNewDialog(false)}
         />
@@ -894,7 +952,7 @@ function ContextMenuPopup({
   onDeleteEdge: (id: string) => void;
   onDeleteStage: (name: string) => void;
   onDuplicate: (name: string) => void;
-  onRun: (name: string) => void;
+  onRun?: (name: string) => void;
   onFreeze: (name: string) => void;
   onAddStage: () => void;
   onAutoLayout: () => void;
@@ -903,7 +961,7 @@ function ContextMenuPopup({
 
   if (menu.kind === "node" && menu.nodeId) {
     const name = menu.nodeId;
-    items.push({ label: "Run this stage", icon: <Play size={12} />, action: () => { onRun(name); onClose(); } });
+    if (onRun) items.push({ label: "Run this stage", icon: <Play size={12} />, action: () => { onRun(name); onClose(); } });
     items.push({ label: "Duplicate", icon: <Copy size={12} />, action: () => { onDuplicate(name); onClose(); } });
     items.push({ label: "Freeze / Unfreeze", icon: <Snowflake size={12} />, action: () => { onFreeze(name); onClose(); } });
     items.push({ label: "Delete stage", icon: <Trash2 size={12} />, action: () => { onDeleteStage(name); onClose(); }, danger: true });
@@ -1061,10 +1119,14 @@ function RunStatusBadge({ runState }: { runState: import("../lib/workflow-types"
 
 // ─── Export ──────────────────────────────────────────────────────────────────
 
-export function WorkflowEditorView({ repo, onOpenSource }: Props) {
+export function WorkflowEditorView({ repo, onOpenSource, active, target, stage }: Props & { active: boolean; stage?: string; target?: string }) {
+  // Keep the save queue and run subscription alive during Git review. The
+  // canvas and its keyboard shortcuts belong only to the visible editor.
+  const editor = useWorkflowEditor(repo.repo_id, repo.path, active, target);
+  if (!active) return null;
   return (
-    <ReactFlowProvider key={repo.repo_id}>
-      <WorkflowEditorInner repo={repo} onOpenSource={onOpenSource} />
+    <ReactFlowProvider>
+      <WorkflowEditorInner stage={stage} target={target} editor={editor} repo={repo} onOpenSource={onOpenSource} />
     </ReactFlowProvider>
   );
 }

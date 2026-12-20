@@ -1,3 +1,4 @@
+import { AskAgent } from "../components/PresetDropdown";
 import { Button } from "@/components/ui/button";
 import { tabVariants } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -43,7 +44,7 @@ import {
   Upload,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ContextMenu, MenuItemDef } from "../components/ContextMenu";
 import { CrabSetupWizard } from "../components/CrabSetupWizard";
 import { LargeFileWizard } from "../components/LargeFileWizard";
@@ -56,7 +57,7 @@ import { useStagingStats } from "../hooks/useStagingStats";
 import { DirEntry, HydrationEntry, rpc, StagingStats } from "../ipc";
 import { CommandContext, executeCommand } from "../lib/command-registry";
 import { formatBytes } from "../lib/format";
-import { isEligible, type HydrateVerb } from "../lib/hydrateScope";
+import { isEligible, storageLabel, type HydrateVerb } from "../lib/hydrateScope";
 import { HydratePage } from "../pages/Hydrate";
 import { OpenRepo } from "../state";
 import { DatasetsView } from "./DatasetsView";
@@ -106,13 +107,13 @@ function getFileIcon(path: string) {
   return { Icon: File, color: "text-primary" };
 }
 
-export function CrabFlowView({ repo, onSelectCommit, onOpenFile }: Props) {
+export function CrabFlowView({ repo, onSelectCommit, onOpenFile, initialPath }: Props & { initialPath?: string }) {
   const crabStatus = useCrabStatus(repo.repo_id);
   const fileTransfers = useFileTransfers(repo);
 
-  const [tab, setTab] = useState<Tab>("files");
+  const [tab, setTab] = useState<Tab>(initialPath ? "storage-map" : "files");
   const [phase, setPhase] = useState<FlowPhase>("browse");
-  const [files, setFiles] = useState<LargeFileEntry[]>([]);
+  const [untrackedFiles, setFiles] = useState<LargeFileEntry[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -204,24 +205,18 @@ export function CrabFlowView({ repo, onSelectCommit, onOpenFile }: Props) {
   // rendered status matches the rest of the panel.
   const [gitStatusByPath, setGitStatusByPath] = useState<Map<string, string>>(new Map());
 
-  // Load files.
+  const scan = useRef(0);
   const loadFiles = useCallback(async () => {
+    const request = ++scan.current;
     setLoading(true);
+    setFiles([]);
     setError(null);
     try {
-      const { entries } = await rpc.list(repo.repo_id, {});
-      const { entries: statusEntries } = await rpc.gitStatus(repo.repo_id);
-
-      const statusMap = new Map<string, string>();
-      for (const e of statusEntries) statusMap.set(e.path, e.code);
-      setGitStatusByPath(statusMap);
-
-      const hydrationMap = new Map<string, HydrationEntry>();
-      if (hydration.byPath) {
-        for (const [path, entry] of hydration.byPath) {
-          hydrationMap.set(path, entry);
-        }
-      }
+      const [{ entries }, { entries: statusEntries }] = await Promise.all([
+        rpc.list(repo.repo_id, {}), rpc.gitStatus(repo.repo_id),
+      ]);
+      if (request !== scan.current) return;
+      setGitStatusByPath(new Map(statusEntries.map(entry => [entry.path, entry.code])));
 
       const thresholdBytes = sizeThreshold * 1024 * 1024;
       const largeFiles: LargeFileEntry[] = [];
@@ -231,12 +226,9 @@ export function CrabFlowView({ repo, onSelectCommit, onOpenFile }: Props) {
         if (entry.kind === "dir" || entry.kind === "submodule") continue;
         seenPaths.add(entry.path);
         const isPointer = entry.kind === "pointer" || entry.kind === "lfs";
-        const hydEntry = hydrationMap.get(entry.path);
         const size = entry.size ?? 0;
 
-        if (isPointer) {
-          largeFiles.push({ path: entry.path, size: hydEntry?.logical ?? size, kind: "pointer", tracked: true });
-        } else if (size >= thresholdBytes) {
+        if (!isPointer && size >= thresholdBytes) {
           largeFiles.push({ path: entry.path, size, kind: "committed", tracked: false });
         }
       }
@@ -255,6 +247,7 @@ export function CrabFlowView({ repo, onSelectCommit, onOpenFile }: Props) {
           size = 0;
         }
 
+        if (request !== scan.current) return;
         if (size > 0 && size < thresholdBytes) continue;
         if (size === 0) {
           const ext = statusEntry.path.split(".").pop()?.toLowerCase() ?? "";
@@ -265,26 +258,26 @@ export function CrabFlowView({ repo, onSelectCommit, onOpenFile }: Props) {
         largeFiles.push({ path: statusEntry.path, size, kind: "untracked", tracked: false });
       }
 
-      largeFiles.sort((a, b) => {
-        if (a.tracked !== b.tracked) return a.tracked ? 1 : -1;
-        return b.size - a.size;
-      });
-      setFiles(largeFiles);
+      setFiles(largeFiles.sort((a, b) => b.size - a.size));
+      const available = new Set(largeFiles.map(file => file.path));
+      setSelected(previous => new Set([...previous].filter(path => available.has(path))));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (request === scan.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (request === scan.current) setLoading(false);
     }
-  }, [repo.repo_id, hydration.byPath, sizeThreshold]);
+  }, [repo.repo_id, repo.native_session_id, sizeThreshold]);
 
-  useEffect(() => { loadFiles(); }, [loadFiles]);
-
-  const untrackedFiles = useMemo(() => files.filter((f) => !f.tracked), [files]);
+  const tracking = tab === "files" && crabStatus.status === "ready";
+  useEffect(() => {
+    if (tracking) void loadFiles();
+    return () => { scan.current++; };
+  }, [loadFiles, tracking]);
 
   // Real staging area stats with auto-refresh on file watcher events
   // and a slow polling fallback. This makes `crab add` from the CLI
   // visible in the desktop without manual refresh.
-  const stagingStatsHook = useStagingStats(repo.repo_id, repo.path);
+  const stagingStatsHook = useStagingStats(tracking ? repo.repo_id : undefined, repo.path);
   const stagingStats = stagingStatsHook.stats;
 
   const toggleSelect = (path: string) => {
@@ -294,11 +287,12 @@ export function CrabFlowView({ repo, onSelectCommit, onOpenFile }: Props) {
   const selectNone = () => setSelected(new Set());
 
   const handleTrack = async () => {
-    if (selected.size === 0) return;
+    if (loading || selected.size === 0) return;
     // Launch the guided wizard instead of inline tracking.
     const selectedFiles = untrackedFiles
       .filter((f) => selected.has(f.path))
       .map((f) => ({ path: f.path, size: f.size }));
+    if (!selectedFiles.length) return;
     setWizardFiles(selectedFiles);
     setShowWizard(true);
   };
@@ -423,10 +417,15 @@ export function CrabFlowView({ repo, onSelectCommit, onOpenFile }: Props) {
           <Loader2 size={14} className="animate-spin" /> Checking repository
           status…
         </div>
+      ) : tab === "storage-map" ? (
+        <PointerMapPanel initialPath={initialPath} repo={repo} onSelectCommit={onSelectCommit} />
+      ) : crabStatus.status === "error" ? (
+        <div role="alert" className="m-4 flex flex-wrap items-center gap-3 break-words text-xs text-destructive">
+          {crabStatus.error}
+          <Button variant="outline" onClick={crabStatus.refresh}>Retry setup check</Button>
+        </div>
       ) : needsSetup ? (
         <CrabSetupWizard repoId={repo.repo_id} onComplete={crabStatus.refresh} />
-      ) : tab === "storage-map" ? (
-        <PointerMapPanel repo={repo} onSelectCommit={onSelectCommit} />
       ) : (
         <FilesPanel
           loading={loading}
@@ -552,9 +551,11 @@ function buildPointerTree(entries: PointerEntry[]): PointerTreeNode[] {
   return sortTree(root.children.map(collapse));
 }
 
-function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCommit?: (sha: string) => void }) {
+function PointerMapPanel({ repo, onSelectCommit, initialPath }: { initialPath?: string; repo: OpenRepo; onSelectCommit?: (sha: string) => void }) {
   const fileTransfers = useFileTransfers(repo);
+  const [focused, setFocused] = useState(initialPath);
   const [data, setData] = useState<PointerEntry[] | null>(null);
+  const [revision, setRevision] = useState(0);
   const [err, setErr] = useState<string | null>(null);
   const [limit, setLimit] = useState<50 | 100 | 250 | 500>(50);
   const [mode, setMode] = useState<StorageViewMode>("list");
@@ -566,8 +567,10 @@ function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCom
     let cancelled = false;
     setData(null);
     setErr(null);
-    rpc
-      .pointerTop(repo.repo_id, { top_n: limit })
+    const files = focused
+      ? rpc.stat(repo.repo_id, focused).then(file => ({ entries: [{ ...file, path: focused }] }))
+      : rpc.pointerTop(repo.repo_id, { top_n: limit });
+    files
       .then((r) => {
         if (!cancelled) setData(r.entries);
       })
@@ -575,7 +578,7 @@ function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCom
         if (!cancelled) setErr(e.message);
       });
     return () => { cancelled = true; };
-  }, [repo.repo_id, limit]);
+  }, [repo.repo_id, repo.native_session_id, limit, revision, focused]);
 
   const totalBytes = useMemo(
     () => (data ?? []).reduce((sum, e) => sum + e.size, 0),
@@ -603,8 +606,9 @@ function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCom
     <div className="relative flex min-h-0 flex-1">
       {/* Main list/tree area */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <div className="flex shrink-0 items-center gap-3 border-b border-border bg-card px-3 py-2 text-[11px] text-muted-foreground">
-          {/* Main list/tree area */}
+        <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border bg-card px-3 py-2 text-[11px] text-muted-foreground">
+          <AskAgent task="storage" />
+          {focused && <Button size="compact" variant="outline" onClick={() => setFocused(undefined)}>Show all files</Button>}
           <div className="flex overflow-hidden rounded border border-border">
             <Button
               variant="ghost"
@@ -645,6 +649,10 @@ function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCom
             </span>
           )}
           <div className="ml-auto flex items-center gap-2">
+            <Button variant="ghost" size="compact" aria-label="Refresh storage map" disabled={!!actionInProgress}
+              onClick={() => { setRevision(value => value + 1); hydration.refresh(); }}>
+              <RefreshCw size={13} />
+            </Button>
             <Select
               value={":" + String(limit)}
               onValueChange={(selectedValue) => {
@@ -668,9 +676,9 @@ function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCom
         </div>
 
         <div className="min-h-0 flex-1 overflow-auto">
-          {err && (
-            <div className="m-4 rounded border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
-              {err}
+          {(err || hydration.error) && (
+            <div role="alert" className="m-4 rounded border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+              {err || hydration.error}
             </div>
           )}
           {!err && data == null && (
@@ -690,6 +698,7 @@ function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCom
                 <span className="shrink-0 w-6 text-right">#</span>
                 <span className="shrink-0 w-3" /> {/* icon spacer */}
                 <span className="min-w-0 flex-1">File</span>
+                <span className="shrink-0 w-16 text-center">Storage</span>
                 <span className="shrink-0 w-16 text-center">Status</span>
                 <span className="shrink-0 w-16 text-right">Size</span>
                 <span className="shrink-0 w-24 text-right">Share</span>
@@ -776,7 +785,7 @@ function PointerListRow({ entry, index, totalBytes, onShowHistory, isActive, hyd
           </span>
         )}
       </div>
-      {/* History side drawer */}
+      <span className="w-16 shrink-0 text-center text-[10px] text-muted-foreground">{storageLabel(entry.kind)}</span>
       <span className={clsx(
         "shrink-0 w-16 text-center rounded px-1.5 py-0.5 text-[10px] font-medium",
         isHydrated ? "bg-success/10 text-success" : "bg-primary/10 text-primary",
@@ -912,7 +921,7 @@ function PointerTreeRow({ node, depth, totalBytes, onShowHistory, activeHistoryP
       <span className="min-w-0 flex-1 truncate font-mono text-foreground">
         {node.name}
       </span>
-      {/* Hydration status badge */}
+      <span className="shrink-0 text-[10px] text-muted-foreground">{storageLabel(entry.kind)}</span>
       <span className={clsx(
         "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium",
         isHydrated ? "bg-success/10 text-success" : "bg-primary/10 text-primary",

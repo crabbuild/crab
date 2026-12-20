@@ -114,6 +114,8 @@ test("closing a detached terminal leaves its owner live and preserves the main p
   await assert.rejects(once(connect(origin, key), "open"));
   assert.equal((await invoke(child, "native:ready")).value, "before");
   assert.match((await invoke(child, "native:settings", { theme: "dark" })).error, /workspace/);
+  assert.match((await invoke(child, "native:terminal-focus", "test")).error, /workspace/);
+  assert.match((await invoke(child, "native:terminal-reply", 1, { value: {} })).error, /workspace/);
   assert.match((await invoke(child, "crab:term-write", "other", "text")).error, /workspace/);
   const live = once(child, "message");
   server.send("crab:term-data", { id: "test", data: "after" });
@@ -158,4 +160,50 @@ test("closing a preview releases owned handles including late replies", async t 
     ["rpc/cancel", { ...repo, op_id: "read" }],
     ["media_close", { media_id: "media" }],
   ]);
+});
+
+test("only the foreground terminal can request a repository view", async t => {
+  const { connect, origin, server } = await fixture(t);
+  await fetch(server.url);
+  const client = connect();
+  await once(client, "open");
+  const request = (id, view, headers = {}) => fetch(origin + "/terminal/" + view, {
+    method: "POST",
+    headers: { authorization: "Bearer " + server.terminalEnv(id).CRAB_DESKTOP_TOKEN, ...headers },
+  });
+  assert.equal((await request("one", "changes")).status, 404);
+  client.send(JSON.stringify({ id: 1, channel: "native:terminal-focus", args: ["one"] }));
+  await once(client, "message");
+  assert.equal((await request("two", "changes")).status, 404);
+  assert.equal((await request("one", "settings")).status, 404);
+  assert.equal((await request("one", "changes", { Origin: "https://example.invalid" })).status, 404);
+  const message = once(client, "message");
+  assert.equal((await request("one", "large-files")).status, 202);
+  assert.deepEqual(JSON.parse((await message)[0]), { channel: "crab:term-show", args: ["one", "large-files"] });
+  assert.equal((await request("one", "changes")).status, 404);
+});
+
+test("helper messages are bound to the calling terminal and only foreground launches reach confirmation", async t => {
+  const { connect, origin, server } = await fixture(t);
+  await fetch(server.url);
+  const client = connect();
+  await once(client, "open");
+  const env = server.terminalEnv("helper");
+  const post = (args, headers = {}) => fetch(origin + "/terminal/helper", {
+    method: "POST", body: JSON.stringify(args),
+    headers: { authorization: "Bearer " + env.CRAB_DESKTOP_TOKEN, "x-crab-terminal": env.CRAB_DESKTOP_TERMINAL_ID, ...headers },
+  });
+  assert.equal((await post(["receive"], { "x-crab-terminal": "another" })).status, 404);
+  assert.equal((await post(["receive"], { Origin: "https://example.invalid" })).status, 404);
+  for (const action of ["capabilities", "follow-up", "run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow"]) {
+    assert.equal((await post([action, "other"])).status, 404);
+  }
+  assert.equal((await post(["send", "parent", "x".repeat(8192)])).status, 404);
+  const event = once(client, "message");
+  const response = post(["send", "parent", "ready"]);
+  const { channel, args } = JSON.parse((await event)[0]);
+  assert.equal(channel, "crab:term-helper");
+  assert.deepEqual(args.slice(1), ["helper", ["send", "parent", "ready"]]);
+  client.send(JSON.stringify({ id: 1, channel: "native:terminal-reply", args: [args[0], { value: { queued: true } }] }));
+  assert.deepEqual(await (await response).json(), { queued: true });
 });

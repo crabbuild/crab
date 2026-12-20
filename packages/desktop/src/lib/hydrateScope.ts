@@ -15,6 +15,12 @@
 import { HydrationEntry } from "../ipc";
 import { matchesAny } from "./glob";
 
+export function storageLabel(kind: string): string {
+  if (kind === "lfs") return "Git LFS";
+  if (kind === "pointer" || kind === "crab") return "Crab / Xet";
+  return "Unknown";
+}
+
 /** Verb governs which files are *eligible* for an action. */
 export type HydrateVerb = "hydrate" | "dehydrate";
 

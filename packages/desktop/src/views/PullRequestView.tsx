@@ -1,3 +1,5 @@
+import { AskAgent } from "../components/PresetDropdown";
+import { rememberSelection, rememberPr } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
 import { tabVariants } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -77,6 +79,7 @@ type TabId = "conversation" | "checks" | "files";
 // ── Status badge (GitHub-style pill) ────────────────────────────────
 
 const STATUS_CONFIG: Record<PullRequestStatus, { bg: string; text: string; icon: typeof GitPullRequest; label: string }> = {
+  closed: { bg: "bg-destructive", text: "text-foreground", icon: GitPullRequest, label: "Closed" },
   draft: { bg: "bg-accent", text: "text-foreground", icon: GitPullRequest, label: "Draft" },
   open: { bg: "bg-success", text: "text-foreground", icon: GitPullRequest, label: "Open" },
   approved: { bg: "bg-success", text: "text-foreground", icon: CheckCircle2, label: "Open" },
@@ -229,6 +232,7 @@ function PullRequestViewInner({ repo, prNumber, detail, onClose, onRefresh }: {
   const [submissionDialogOpen, setSubmissionDialogOpen] = useState(false);
   const { comments, removeComment, submitReview } = usePendingReview();
 
+  useEffect(() => rememberPr(repo.repo_id, detail), [repo.repo_id, detail]);
   const timeline = detail.timeline ?? [];
   const files = detail.changed_files ?? [];
   const checks = detail.checks ?? [];
@@ -272,6 +276,7 @@ function PullRequestViewInner({ repo, prNumber, detail, onClose, onRefresh }: {
             </h1>
             <div className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
               <PrStatusBadge status={detail.status} />
+              <AskAgent task="pr" prepare={() => rememberPr(repo.repo_id, detail)} />
               <span>
                 <span className="font-medium text-foreground">
                   {detail.author}
@@ -1202,6 +1207,11 @@ function FilesTabInner({ files, repo, inlineComments, prNumber, onRefresh, baseB
           </span>
           <DiffBar additions={totalAdditions} deletions={totalDeletions} />
         </div>
+        {activeFile && <AskAgent task="diff" prepare={() => rememberSelection(repo.repo_id, { diff: {
+          comparison: "pull-request", pr: prNumber, base: baseBranch, head: headBranch,
+          path: composerState?.path ?? activeFile, start: composerState?.line, end: composerState?.endLine ?? composerState?.line,
+          side: composerState?.side,
+        } })} />}
         {/* File progress indicator */}
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <Eye size={12} />

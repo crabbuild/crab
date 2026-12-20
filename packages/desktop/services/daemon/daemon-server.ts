@@ -1,3 +1,5 @@
+import { AgentOutput } from "../terminal-agent-output";
+import { saveResult } from "../terminal-checkpoints";
 /**
  * DaemonServer — local IPC server, auth, and request routing.
  *
@@ -110,6 +112,7 @@ export interface DaemonServerOptions {
   socketPath: string;
   tokenPath: string;
   pidPath: string;
+  resultRoot?: string;
   idleTimeoutMs?: number;
   maxSessions?: number;
   spawnSubprocess: SubprocessSpawner;
@@ -134,6 +137,8 @@ interface ConnectedClient {
 // ---------------------------------------------------------------------------
 
 export class DaemonServer {
+  private readonly terminalKeys = new Map<string, string>();
+  private readonly agents = new Map<string, AgentOutput>();
   private server: net.Server | null = null;
   private host: TerminalHost;
   private clients: Map<string, ConnectedClient> = new Map();
@@ -150,6 +155,7 @@ export class DaemonServer {
   private socketPath: string;
   private tokenPath: string;
   private pidPath: string;
+  private resultRoot?: string;
   private onShutdownRequested?: DaemonServerOptions["onShutdownRequested"];
 
   /** Tracks which sessions have backpressure active (PTY paused). */
@@ -176,6 +182,7 @@ export class DaemonServer {
     this.socketPath = opts.socketPath;
     this.tokenPath = opts.tokenPath;
     this.pidPath = opts.pidPath;
+    this.resultRoot = opts.resultRoot;
     this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.onShutdownRequested = opts.onShutdownRequested;
     this.hooks = opts.hooks ?? {};
@@ -601,7 +608,10 @@ export class DaemonServer {
 
       // Fire-and-forget: no response for notifications
       if (!isNotification && request.id) {
-        this.sendResponse(client, { id: request.id, ok: true, payload: result });
+        if (result instanceof Promise) {
+          void result.then(value => this.sendResponse(client, { id: request.id, ok: true, payload: value }),
+            () => this.sendResponse(client, { id: request.id, ok: false, error: "Cannot collect terminal result" }));
+        } else this.sendResponse(client, { id: request.id, ok: true, payload: result });
       }
     } catch (err: unknown) {
       if (!isNotification && request.id) {
@@ -617,9 +627,27 @@ export class DaemonServer {
     payload: Buffer | null,
   ): unknown {
     switch (request.type) {
+      case "agentResult": {
+        const { sessionId, attach } = request.payload;
+        const stream = this.agents.get(sessionId);
+        if (!stream) return null;
+        if (attach && stream.result.exitCode === undefined) {
+          // Never issue a spawn on recovery. A task may have finished while
+          // the renderer was reopening the repository.
+          if (!this.host.hasAttachableSession(sessionId)) throw new Error("Agent is exiting");
+          this.host.createOrAttach({ sessionId, cols: 120, rows: 30, streamClient: this.createStreamClient(client, sessionId) });
+          client.attachedSessions.set(sessionId, Symbol(sessionId));
+        }
+        return stream.read();
+      }
+      case "launchAgent":
       case "createOrAttach": {
         const p = request.payload;
         const streamClient = this.createStreamClient(client, p.sessionId);
+        const root = this.resultRoot;
+        const stream = request.type === "launchAgent" ? new AgentOutput(request.payload.agent, p.cwd,
+          root ? result => saveResult(root, p.sessionId, result, !!request.payload.keepReport) : undefined) : undefined;
+        if (stream && this.agents.has(p.sessionId)) throw new Error("Duplicate agent session");
 
         // beforeSpawn may throw to refuse a new spawn (e.g. quota exceeded).
         // Reattach must bypass new-session quotas so existing long-running
@@ -635,6 +663,7 @@ export class DaemonServer {
           cwd: p.cwd,
           env: p.env,
           command: p.command,
+          agent: stream && "args" in p ? { args: p.args, transform: data => stream.feed(data) } : undefined,
           shell: p.shell,
           startupCommand: p.startupCommand,
           shellReadySupported: p.shellReadySupported,
@@ -649,7 +678,11 @@ export class DaemonServer {
           // Reset idle timer on session create
           this.resetIdleTimer();
           this.metrics.recordSessionSpawned();
-          this.hooks.onSessionCreated?.(p.sessionId, {
+          // Agent metadata is kept by the terminal layout. Never checkpoint
+          // prompts, CLI environment or reports in ordinary shell history.
+          if (p.env?.CRAB_DESKTOP_ENDPOINT && p.env.CRAB_DESKTOP_TOKEN) this.terminalKeys.set(p.sessionId, p.env.CRAB_DESKTOP_TOKEN);
+          if (stream) this.agents.set(p.sessionId, stream);
+          else this.hooks.onSessionCreated?.(p.sessionId, {
             sessionId: p.sessionId,
             cols: p.cols,
             rows: p.rows,
@@ -661,6 +694,8 @@ export class DaemonServer {
           });
         } else {
           this.hooks.onSessionAttached?.(p.sessionId);
+          const key = this.terminalKeys.get(p.sessionId);
+          if (p.challenge && key) return { ...result, terminalProof: crypto.createHmac("sha256", key).update(p.challenge).digest("base64") };
         }
 
         return result;
@@ -743,7 +778,7 @@ export class DaemonServer {
 
       case "checkpoint": {
         const { sessionId } = request.payload;
-        this.hooks.onCheckpointRequested?.(sessionId);
+        if (!this.agents.has(sessionId)) this.hooks.onCheckpointRequested?.(sessionId);
         return null;
       }
 
@@ -957,8 +992,9 @@ export class DaemonServer {
     return {
       id: client.clientId,
       sendData: (_sid: string, data: Buffer) => {
-        // Notify hooks with byte length only (not the data itself)
-        this.hooks.onSessionData?.(sessionId, data.length);
+        // markDirty registers IDs for periodic shell checkpoints. Agent PTYs
+        // have no history entry and may already be gone at the next tick.
+        if (!this.agents.has(sessionId)) this.hooks.onSessionData?.(sessionId, data.length);
 
         // Fan-out: broadcast to ALL clients attached to this session
         for (const c of this.clients.values()) {
@@ -1068,8 +1104,15 @@ export class DaemonServer {
     // Remove from backpressure tracking
     this.backpressuredSessions.delete(sessionId);
 
-    // Notify hooks
-    this.hooks.onSessionExit?.(sessionId, exitCode);
+    this.terminalKeys.delete(sessionId);
+    const stream = this.agents.get(sessionId);
+    if (stream) {
+      stream.finish(exitCode);
+      this.agents.delete(sessionId);
+      this.agents.set(sessionId, stream);
+      const finished = [...this.agents].filter(([, item]) => item.result.exitCode !== undefined);
+      if (finished.length > 32) this.agents.delete(finished[0][0]);
+    } else this.hooks.onSessionExit?.(sessionId, exitCode);
   }
 
   // -------------------------------------------------------------------------

@@ -56,7 +56,7 @@ export function ApplicationDialogs() {
           onCloseAutoFocus={restoreOwner}
           aria-describedby={undefined}
         >
-          <AlertDialogTitle className="text-sm">
+          <AlertDialogTitle className="max-h-[55vh] overflow-auto whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">
             {request.message}
           </AlertDialogTitle>
           {preview && (
@@ -121,6 +121,12 @@ export function ApplicationDialogs() {
             onChange={(event) => setValue(event.target.value)}
             onFocus={(event) => event.currentTarget.select()}
           />
+          {request.checkbox && (
+            <label className="flex items-center gap-2 text-xs">
+              <input type="checkbox" onChange={event => request.checkbox?.changed(event.target.checked)} />
+              {request.checkbox.label}
+            </label>
+          )}
           <div className="flex justify-end gap-2">
             <Button
               type="button"

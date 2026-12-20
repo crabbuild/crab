@@ -1,3 +1,4 @@
+import { useTerminalAttention } from "../lib/terminal-attention";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -342,6 +343,7 @@ export function TopBar({
           {quick ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
         </Button>}
         <TerminalSplitButton
+          repoId={activeRepo?.repo_id}
           terminalActive={terminalActive}
           onOpenTerminal={onOpenTerminal}
           onSpawnAgentTerminal={activeRepo?.path && !activeRepo.is_remote ? onSpawnAgentTerminal : undefined}
@@ -354,16 +356,19 @@ export function TopBar({
 // --- Terminal Split Button with Agent Dropdown ---
 
 interface TerminalSplitButtonProps {
+  repoId?: string;
   terminalActive: boolean;
   onOpenTerminal: () => void;
   onSpawnAgentTerminal?: (cmd: StartupCommand) => void;
 }
 
 function TerminalSplitButton({
+  repoId,
   terminalActive,
   onOpenTerminal,
   onSpawnAgentTerminal,
 }: TerminalSplitButtonProps) {
+  const attention = useTerminalAttention(repoId);
   return (
     <div className="inline-flex">
       <Button
@@ -373,13 +378,19 @@ function TerminalSplitButton({
           onSpawnAgentTerminal && "rounded-r-none border-r-0",
           terminalActive && "border-primary text-primary",
         )}
-        onClick={onOpenTerminal}
-        title="Open Terminal (⌃`)"
+        onClick={() => {
+          onOpenTerminal();
+          if (attention) window.dispatchEvent(new CustomEvent("crab:focus-terminal", { detail: { repoId, tab: attention.tab } }));
+        }}
+        aria-label="Terminal"
+        title={attention ? "Open Terminal · " + attention.label : "Open Terminal (⌃`)"}
       >
         <Terminal size={14} />
         <span className="max-sm:sr-only">Terminal</span>
+        {attention && <span className={"max-w-48 truncate " + (attention.urgent ? "text-warning" : "text-muted-foreground")}>{attention.label}</span>}
       </Button>
       {onSpawnAgentTerminal && <TerminalPresetMenu
+        showAttention
         onSpawnPlain={onOpenTerminal}
         onSelect={onSpawnAgentTerminal}
       >

@@ -37,3 +37,13 @@ it("publishes queue transitions and releases subscribers", () => {
   void requestConfirmation("Delete?");
   expect(updates).toBe(2);
 });
+
+it("withdraws an expired helper approval without dismissing another confirmation", async () => {
+  const controller = new AbortController();
+  const active = requestConfirmation("Continue?");
+  const pending = requestConfirmation("Start helper?", controller.signal);
+  controller.abort();
+  applicationDialogs.complete(applicationDialogs.current()!, true);
+  expect(await Promise.all([active, pending])).toEqual([true, false]);
+  expect(applicationDialogs.current()).toBeNull();
+});

@@ -1,0 +1,154 @@
+import { test, expect } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
+import { desktopApp } from "./native-app";
+import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
+
+test("installed agent CLIs report from separate background worktrees", async () => {
+  test.skip(process.env.CRAB_LIVE_AGENTS !== "1" || process.platform === "win32", "Uses signed-in local CLI accounts and provider quota");
+  test.setTimeout(300_000);
+  const model = process.env.CRAB_TEST_CODEX_MODEL;
+  if (model && !/^[\w.-]+$/.test(model)) throw new Error("Invalid test model");
+  const root = mkdtempSync(path.join(tmpdir(), "crab-live-"));
+  const repo = path.join(root, "repo");
+  const home = path.join(root, "home");
+  const settings = path.join(root, "settings.json");
+  const clients = ["codex", "claude"];
+  mkdirSync(repo);
+  mkdirSync(home);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git(repo, "init", "--initial-branch=main");
+  const committed = randomUUID().slice(0, 8);
+  writeFileSync(path.join(repo, "marker.txt"), committed);
+  git(repo, "add", "marker.txt");
+  git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Fixture");
+  writeFileSync(path.join(repo, "marker.txt"), "dirty");
+  // Only the two installed clients need the signed-in home. Keep Desktop,
+  // its Git checkout and its parent shell inside the disposable profile.
+  const config = (binary: string) => ({
+    binaryPath: execFileSync("which", [binary], { encoding: "utf8" }).trim(),
+    env: { HOME: homedir() },
+  });
+  writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: {
+    codex: config("codex"), "claude-code": config("claude"),
+  }}));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CODEX_") || k === "CODEX_HOME"));
+  const app = await desktopApp.launch({
+    executablePath: packagedExecutable(), args: ["--user-data-dir=" + path.join(root, "profile")],
+    env: { ...env, HOME: home, USERPROFILE: home, CRAB_DESKTOP_SETTINGS_PATH: settings, CRAB_PTY_MODE: "in-process", CRAB_CACHE_DIR: path.join(root, "cache") },
+  });
+  try {
+    const page = await app.firstWindow();
+    await page.getByRole("button", { name: "Skip", exact: true }).click();
+    await page.getByRole("button", { name: "No thanks", exact: true }).click();
+    const handle = await call(page, "open_local", { repo_id: "live", path: repo });
+    await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
+    await page.getByRole("navigation", { name: "Primary" }).getByRole("button", { name: "Terminal", exact: true }).click();
+    const terminal = page.locator("textarea[aria-label='Terminal input']:visible").first();
+    let i = 0;
+    async function run(cmd: string, approve = false) {
+      const dest = "proof" + ++i;
+      await terminal.focus();
+      await page.keyboard.type(cmd + " > " + dest + " 2>stderr || cp stderr " + dest);
+      await page.keyboard.press("Enter");
+      if (approve) await page.getByRole("alertdialog").getByRole("button", { name: "Confirm" }).click({ timeout: 30000 });
+      const f = path.join(repo, dest);
+      await expect.poll(() => existsSync(f) && readFileSync(f, "utf8").trim().length > 0, { timeout: 40000 }).toBe(true);
+      return readFileSync(f, "utf8").trim();
+    }
+    expect(await run("crab status --help")).toContain("crab status");
+    const cli = "crab terminal ";
+    expect(await run(cli + "--skill")).toContain("crab terminal run --bg");
+    const jobs: Array<{name: string; word: string; cwd: string}> = [];
+    for (const client of clients) {
+      const name = "check-" + client;
+      const word = randomUUID().slice(0, 8);
+      const selected = client === "codex" && model ? "--model " + model + " " : "";
+      const job = JSON.parse(await run(cli + "run --bg --name " + name + " " + selected + client +
+        " 'This is a messaging test. Read marker.txt here and the word from parent via crab terminal receive (retry if empty). Your final report must be exactly MARKER-WORD, replacing both placeholders. Do not edit anything. If a command fails, state the error and finish.'", true));
+      expect(git(job.cwd, "branch", "--show-current")).toEqual(job.branch);
+      expect(readFileSync(path.join(job.cwd, "marker.txt"), "utf8")).toBe(committed);
+      expect(JSON.parse(await run(cli + "send " + name + " " + word))).toEqual({ queued: true });
+      jobs.push({ name, word, cwd: job.cwd });
+    }
+    expect(jobs[0].cwd).not.toBe(jobs[1].cwd);
+    const states: Array<{ state: string }> = JSON.parse(await run(cli + "list"));
+    expect(states).toHaveLength(2);
+    expect(states.some(job => job.state === "running")).toBe(true);
+    console.log("Two worktrees launched", states.map(job => job.state));
+    await page.keyboard.press("Control+Backquote");
+    await expect(terminal).toBeHidden();
+    const finished = page.locator('[data-program-state="done"],[data-program-state="error"],[data-program-state="unreported"]');
+    await expect(finished).toHaveCount(2, { timeout: 180_000 });
+    await page.keyboard.press("Control+Backquote");
+    await expect(terminal).toBeVisible();
+    expect(JSON.parse(await run(cli + "wait --attention --timeout 5")).reason).toBe("report");
+    expect(JSON.parse(await run(cli + "wait --all --timeout 5")).reason).toBe("all");
+    const reports: Array<{ from: string; text: string }> = JSON.parse(await run(cli + "receive"));
+    console.log("Reports", reports.map(message => message.from));
+    expect.soft(reports).toHaveLength(jobs.length);
+    for (const job of jobs) {
+      const status = JSON.parse(await run(cli + "wait " + job.name));
+      expect(JSON.parse(await run(cli + "status " + job.name))).toMatchObject({
+        cwd: job.cwd, state: "exited", unread: 0, reported: true,
+      });
+      expect(JSON.parse(await run(cli + "changes " + job.name))).toMatchObject({
+        cwd: job.cwd, shared: false, committed: [], working: [],
+      });
+      console.log(job.name, "exit", status.exitCode);
+      expect.soft(JSON.parse(await run(cli + "messages " + job.name))).toMatchObject({
+        queued: 0, received: 1, replied: 1,
+        lastQueuedAt: expect.any(Number), lastReceivedAt: expect.any(Number), lastRepliedAt: expect.any(Number),
+      });
+      expect.soft(status).toMatchObject({ exitCode: 0, reported: true });
+      expect.soft(reports).toContainEqual({ from: job.name, text: committed + "-" + job.word });
+    }
+    // A different parent can see conflicting paths, never another parent's inbox.
+    const tabs = page.locator("[data-tab-id][data-session-type]");
+    const before = await tabs.count();
+    await page.getByRole("button", { name: "New terminal", exact: true }).click();
+    await expect(tabs).toHaveCount(before + 1);
+    expect(JSON.parse(await run(cli + "list"))).toEqual([]);
+    const peer = JSON.parse(await run(cli + "run --bg --name reviewer claude 'Respond exactly ready. Do not edit or use tools.'", true));
+    await expect(finished).toHaveCount(3, { timeout: 90000 });
+    for (const task of [jobs[0], peer]) writeFileSync(path.join(task.cwd, "common.txt"), "overlap");
+    const review = JSON.parse(await run(cli + "changes reviewer"));
+    expect(review.overlaps).toMatchObject([{ name: jobs[0].name, paths: ["common.txt"] }]);
+    expect(JSON.parse(await run(cli + "receive"))).toEqual([{ from: "reviewer", text: "ready" }]);
+    await run(cli + "review reviewer");
+    await expect(page.getByRole("dialog", { name: /reviewer/ })).toContainText("Overlaps " + jobs[0].name);
+    expect(readFileSync(path.join(repo, "marker.txt"), "utf8")).toBe("dirty");
+    expect(git(repo, "branch", "--show-current")).toBe("main");
+
+    await page.keyboard.press("Escape");
+    const staged = randomUUID().slice(0, 8);
+    writeFileSync(path.join(repo, "marker.txt"), staged + "\n");
+    git(repo, "add", "marker.txt");
+    writeFileSync(path.join(repo, "marker.txt"), "unstaged");
+    await run(cli + "show changes");
+    await page.getByRole("button", { name: "Ask agent", exact: true }).first().click();
+    await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();
+    await page.getByRole("menuitem", { name: /Start .*Claude/ }).click();
+    const task = page.getByRole("dialog", { name: /Task for claude/ });
+    await task.getByRole("textbox").fill("Read marker.txt. Return only its contents, without editing or publishing anything.");
+    await task.getByRole("button", { name: "OK" }).click();
+    const approval = page.getByRole("alertdialog");
+    await expect(approval).toContainText("+" + staged);
+    await expect(approval).not.toContainText("unstaged");
+    await approval.getByRole("button", { name: "Confirm" }).click();
+    const helper = tabs.filter({ hasText: "staged-" });
+    await expect(helper.locator('[data-program-state="done"]')).toBeVisible({ timeout: 90000 });
+    await helper.hover();
+    await helper.getByRole("button", { name: "Close terminal" }).click();
+    await expect(helper).toHaveCount(0);
+    expect(JSON.parse(await run(cli + "receive"))).toMatchObject([{ runId: expect.stringMatching(/^@/), text: staged }]);
+    expect(readFileSync(path.join(repo, "marker.txt"), "utf8")).toBe("unstaged");
+  } finally {
+    await app.close();
+    await closeFixtureDaemon(path.join(root, "profile"));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

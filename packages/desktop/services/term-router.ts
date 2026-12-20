@@ -27,6 +27,11 @@ export interface IpcMainLike {
 
 export interface BrowserWindowLike {
   isDestroyed(): boolean;
+  transport?: {
+    terminalEnv(id: string): Record<string, string>;
+    challenge?: string;
+    registerProof?(id: string, proof?: string): void;
+  };
   webContents: {
     send(channel: string, ...args: unknown[]): void;
   };
@@ -44,6 +49,7 @@ export type SessionType = "daemon" | "in-process";
 
 export interface TermSpawnPayload {
   cwd: string;
+  helper?: import("./terminal-agent-command").TerminalHelperCommand;
   ownerPath?: string;
   sessionType?: SessionType;
   shell?: string;
@@ -141,6 +147,7 @@ export interface TermRouterOptions {
 // ---------------------------------------------------------------------------
 
 export class TermRouter {
+  private readonly getMainWindow: TermRouterOptions["getMainWindow"];
   private readonly ipcMain: IpcMainLike;
   private readonly daemonBridge: DaemonBridge;
   private readonly inProcessBridge: InProcessBridge;
@@ -154,6 +161,7 @@ export class TermRouter {
   private registered = false;
 
   constructor(opts: TermRouterOptions) {
+    this.getMainWindow = opts.getMainWindow;
     this.ipcMain = opts.ipcMain;
     this.daemonBridge = opts.daemonBridge;
     this.inProcessBridge = opts.inProcessBridge;
@@ -233,14 +241,18 @@ export class TermRouter {
    * Register an externally-created session (e.g. from reattach) so that
    * subsequent write/resize/kill calls route to the correct backend.
    */
-  registerSession(rendererId: string, type: SessionType): void {
+  registerSession(rendererId: string, type: SessionType, proof?: string): void {
+    if (proof) this.getMainWindow()?.transport?.registerProof?.(rendererId, proof);
     this.sessionTypeMap.set(rendererId, type);
   }
 
   /** Remove a renderer session from routing without killing the backend. */
   unregisterSession(rendererId: string): void {
+    this.getMainWindow()?.transport?.registerProof?.(rendererId);
     this.sessionTypeMap.delete(rendererId);
   }
+
+  get terminalChallenge() { return this.getMainWindow()?.transport?.challenge; }
 
   /** Remove all registered IPC handlers and clear internal state. */
   dispose(): void {
@@ -258,6 +270,13 @@ export class TermRouter {
   // -------------------------------------------------------------------------
   // Private: spawn
   // -------------------------------------------------------------------------
+
+  private withDesktopEnv(payload: TermSpawnPayload, id: string): TermSpawnPayload {
+    const repo = payload.helper ? payload.cwd : payload.ownerPath;
+    const transport = this.getMainWindow()?.transport;
+    if (!repo || !transport) return payload;
+    return { ...payload, env: { ...payload.env, ...transport.terminalEnv(id) } };
+  }
 
   private async handleSpawn(
     payload: TermSpawnPayload,
@@ -279,9 +298,12 @@ export class TermRouter {
       }
       // IDs outlive this desktop process. Counters would attach new tabs to
       // an old background PTY after relaunch, even in a different repository.
-      const rendererId = `term-d-${randomUUID()}`;
+      const rendererId = (payload.helper ? "term-a-" : "term-d-") + randomUUID();
       try {
-        await this.daemonBridge.handleSpawn(payload, rendererId);
+        // Durable CLIs report through the daemon and can outlive this
+        // process. Do not give them an expiring Desktop command channel.
+        const options = payload.helper ? payload : this.withDesktopEnv(payload, rendererId);
+        await this.daemonBridge.handleSpawn(options, rendererId);
         this.sessionTypeMap.set(rendererId, "daemon");
         return { id: rendererId, resolvedSessionType: "daemon" };
       } catch (err) {
@@ -300,7 +322,8 @@ export class TermRouter {
   ): Promise<TermSpawnResult> {
     const rendererId = `term-l-${randomUUID()}`;
     try {
-      await this.inProcessBridge.handleSpawn(payload, rendererId);
+      const options = this.withDesktopEnv(payload, rendererId);
+      await this.inProcessBridge.handleSpawn(options, rendererId);
       this.sessionTypeMap.set(rendererId, "in-process");
       return {
         id: rendererId,
@@ -349,6 +372,6 @@ export class TermRouter {
       await this.inProcessBridge.handleKill(id);
     }
     // Clean up the routing entry regardless of which bridge handled it.
-    this.sessionTypeMap.delete(id);
+    this.unregisterSession(id);
   }
 }

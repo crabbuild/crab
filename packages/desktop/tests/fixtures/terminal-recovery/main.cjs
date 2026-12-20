@@ -23,7 +23,7 @@ let win;
 startServices(async () => {
   for (const ws of ['a', 'b']) for (const repo of ['one', 'two']) fs.mkdirSync(path.join(root, ws, repo), { recursive: true });
   // Shell startup files belong to the fixture; host customizations must not alter its input protocol.
-  const env = { ...process.env, HOME: root, ZDOTDIR: root, TERM: 'xterm-256color', CRAB_SHELL_INTEGRATION: '1', CRAB_SHELL_INTEGRATION_DIR: path.join(desktop, 'resources/shell-integration') };
+  const env = { ...process.env, HOME: root, ZDOTDIR: root, PATH: process.env.PATH + path.delimiter + path.join(desktop, 'resources/shell-integration'), TERM: 'xterm-256color', CRAB_SHELL_INTEGRATION: '1', CRAB_SHELL_INTEGRATION_DIR: path.join(desktop, 'resources/shell-integration') };
   const daemon = await initializeDaemonSubsystem({
     ipcMain, app, getMainWindow: () => win, getWorkspacePath: () => null,
     socketDir: path.join(root, 'daemon'), daemonEntryPath: daemonEntry,

@@ -49,6 +49,7 @@ export interface SpawnPayload {
   shell?: string;
   env?: Record<string, string>;
   startupCommand?: string;
+  agent?: { agent: "codex" | "claude"; keepReport?: boolean; command: string; args: string[] };
 }
 
 export interface DaemonBridgeOptions {
@@ -166,7 +167,7 @@ export function createDaemonBridge(opts: DaemonBridgeOptions): {
     }
 
     // Preserve session log writing — daemon doesn't own log files
-    if (writeSessionLog) {
+    if (writeSessionLog && !rendererId.startsWith("term-a-")) {
       writeSessionLog(rendererId, data);
     }
   }
@@ -250,7 +251,8 @@ export function createDaemonBridge(opts: DaemonBridgeOptions): {
       : rendererId;
 
     try {
-      const result = await client.request<CreateOrAttachResult>("createOrAttach", {
+      const result = await client.request<CreateOrAttachResult>(payload.agent ? "launchAgent" : "createOrAttach", {
+        ...payload.agent,
         sessionId,
         cols: 120,
         rows: 30,
@@ -258,7 +260,7 @@ export function createDaemonBridge(opts: DaemonBridgeOptions): {
         env: extraEnv,
         shell,
         startupCommand,
-        shellReadySupported: true,
+        shellReadySupported: !payload.agent,
       });
 
       // Map renderer ID ↔ daemon session ID
@@ -321,7 +323,10 @@ export function createDaemonBridge(opts: DaemonBridgeOptions): {
 
     try {
       await client.request("kill", { sessionId });
-    } catch {
+      // Deliver the real exit status to the helper mailbox before unmapping.
+      if (id.startsWith("term-a-")) return;
+    } catch (error) {
+      if (id.startsWith("term-a-")) throw error;
       // Session may already be dead — ignore errors
     }
 

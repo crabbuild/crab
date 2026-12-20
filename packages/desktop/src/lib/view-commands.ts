@@ -1,3 +1,4 @@
+import { requestConfirmation } from "./application-dialogs";
 // Extended view commands for the Command Palette.
 // This module self-registers all view-specific commands when imported (side-effect).
 // Covers: Worktree, Conflict, LargeFile, PullRequest, file-level Stage,
@@ -58,6 +59,9 @@ const worktreeCommands: Command[] = [
     execute: async (ctx: CommandContext, input?: string): Promise<CommandResult> => {
       if (!input) {
         return { success: false, message: "Worktree path is required" };
+      }
+      if (!await requestConfirmation("Remove this worktree and keep its branch?\n" + input)) {
+        return { success: false, message: "Removal cancelled" };
       }
       await rpc.gitWorktreeRemove(ctx.repoId, input);
       return { success: true, message: `Removed worktree at ${input}` };

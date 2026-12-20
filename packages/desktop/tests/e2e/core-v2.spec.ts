@@ -119,11 +119,20 @@ test("workflow sidebar manages files, flushes edits, and runs cross-file depende
     await page.getByRole("button", { name: "Run All", exact: true }).click();
     await expect(sidebar.getByRole("button", { name: "New workflow", exact: true })).toBeDisabled();
     await expect(files.getByRole("button").filter({ hasText: "prepare.workflow.yaml" })).toBeDisabled();
+    const navigation = page.getByRole("navigation", { name: "Primary", exact: true });
+    await navigation.getByRole("button", { name: "Git", exact: true }).click();
+    await expect(sidebar).toHaveCount(0);
+    await navigation.getByRole("button", { name: "Data Workflows", exact: true }).click();
     await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Completed", { exact: true })).toBeVisible({ timeout: 20_000 });
     expect(readFileSync(path.join(repo, "model.txt"), "utf8")).toBe("preparedtrained");
     await expect(page.getByRole("region", { name: "Workflow output", exact: true })).toContainText("prepare.package: Completed");
     await page.screenshot({ path: test.info().outputPath("workflow-cross-file-run.png") });
 
+    await page.getByRole("tab", { name: "Status", exact: true }).click();
+    const status = page.getByRole("tabpanel", { name: /Status/ });
+    await expect(status.getByRole("row").filter({ hasText: "fit" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Run All", exact: true })).toHaveCount(1);
+    await page.getByRole("tab", { name: "Editor", exact: true }).click();
     await sidebar.getByRole("button", { name: "New workflow", exact: true }).click();
     const form = sidebar.getByRole("form", { name: "New workflow", exact: true });
     await form.getByRole("textbox", { name: "Workflow path", exact: true }).fill("a.yml");
@@ -135,6 +144,10 @@ test("workflow sidebar manages files, flushes edits, and runs cross-file depende
     await expect(page.locator('.react-flow__node[data-id="example"]')).toBeVisible();
     await page.locator('.react-flow__node[data-id="example"]').click();
     await inspector.getByRole("textbox", { name: "Stage command", exact: true }).fill("printf managed");
+    await navigation.getByRole("button", { name: "Git", exact: true }).click();
+    await expect.poll(() => readFileSync(path.join(repo, "experiment.workflow.yaml"), "utf8")).toContain("printf managed");
+    await navigation.getByRole("button", { name: "Data Workflows", exact: true }).click();
+    await expect(page.locator('.react-flow__node[data-id="example"]')).toBeVisible();
     await sidebar.getByRole("button", { name: "Rename experiment.workflow.yaml", exact: true }).click();
     const rename = sidebar.getByRole("form", { name: "Rename workflow", exact: true });
     await rename.getByRole("textbox", { name: "Workflow path", exact: true }).fill("report.workflow.yaml");
@@ -146,6 +159,48 @@ test("workflow sidebar manages files, flushes edits, and runs cross-file depende
     await sidebar.getByRole("form", { name: "Delete workflow", exact: true }).getByRole("button", { name: "Delete workflow", exact: true }).click();
     await expect(files.getByRole("button").filter({ hasText: "report.workflow.yaml" })).toHaveCount(0);
     expect(existsSync(path.join(repo, "report.workflow.yaml"))).toBe(false);
+
+    const choices = path.join(repo, "inputs.workflow.yaml");
+    const definition = `stages:
+  source:
+    cmd: ${command("require('fs').writeFileSync('one', 'a'); require('fs').writeFileSync('two', 'b')")}
+    outs: [one, two]
+  consumer:
+    cmd: ${command("require('fs').copyFileSync('two', 'result')")}
+    outs: [result]
+`;
+    writeFileSync(choices, definition);
+    await sidebar.getByRole("button", { name: "Refresh workflows", exact: true }).click();
+    await select("inputs.workflow.yaml");
+    const producer = page.locator('.react-flow__node[data-id="source"]');
+    const consumer = page.locator('.react-flow__node[data-id="consumer"]');
+    await producer.locator(".react-flow__handle.source").dragTo(consumer.locator(".react-flow__handle.target"));
+    const chooser = page.getByRole("dialog", { name: "Choose an input for consumer" });
+    await expect(chooser.getByRole("button", { name: "source:one" })).toBeVisible();
+    await expect(chooser.getByRole("button", { name: "source:two" })).toBeVisible();
+    await chooser.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(chooser).toHaveCount(0);
+    await consumer.click();
+    const name = inspector.getByRole("textbox", { name: "Stage name", exact: true });
+    await name.fill("source");
+    await name.press("Enter");
+    await expect(inspector.getByRole("alert")).toContainText("already exists");
+    await expect(name).toHaveValue("consumer");
+    expect(readFileSync(choices, "utf8")).toBe(definition);
+    const input = inspector.getByRole("combobox", { name: "Use a workflow output" });
+    await chooseSelect(input, { label: "source:two" });
+    await expect(inspector.getByRole("button", { name: "Remove dependency source:two" })).toBeVisible();
+    await page.locator('.react-flow__node[data-id="source"]').click();
+    await chooseSelect(input, { label: "consumer:result" });
+    await expect(page.getByRole("alert").filter({ hasText: "dependency cycle" })).toBeVisible();
+    await navigation.getByRole("button", { name: "Git", exact: true }).click();
+    await expect.poll(() => readFileSync(choices, "utf8")).toMatch(/out: two/);
+    expect(readFileSync(choices, "utf8")).not.toContain("out: result");
+    await navigation.getByRole("button", { name: "Data Workflows", exact: true }).click();
+    await expect(page.locator('.react-flow__node[data-id="consumer"]')).toBeVisible();
+    await page.getByRole("button", { name: "Run All", exact: true }).click();
+    await expect.poll(() => existsSync(path.join(repo, "result")) && readFileSync(path.join(repo, "result"), "utf8")).toBe("b");
+    await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Completed", { exact: true })).toBeVisible();
 
     writeFileSync(path.join(repo, "broken.workflow.yaml"), "stages: [");
     await sidebar.getByRole("button", { name: "Refresh workflows", exact: true }).click();
@@ -415,6 +470,14 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await page.keyboard.press("Enter");
     await expect.poll(() => existsSync(proof) && readFileSync(proof, "utf8").trim().length > 0).toBe(true);
     const shellPid = readFileSync(proof, "utf8").trim();
+    for (const [view, label] of [["changes", "Changes"], ["large-files", "Large Files"]]) {
+      await terminal.focus();
+      await page.keyboard.type("crab terminal show " + view);
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("button", { name: label, exact: true })).toHaveAttribute("aria-pressed", "true");
+      await page.keyboard.press("Control+Backquote");
+      await expect(terminalPage).toBeVisible();
+    }
     await primary.getByRole("button", { name: "Git", exact: true }).click();
     await expect(terminalPage).toBeHidden();
     await page.keyboard.press(process.platform === "darwin" ? "Meta+t" : "Control+t");
@@ -790,6 +853,347 @@ test("native v2 add, push, remote reconstruction, clone and hydration", async ()
 
   } finally {
     await application.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a background helper exchanges reports from an isolated worktree", async () => {
+  test.skip(process.platform === "win32", "Uses a POSIX CLI fixture");
+  test.setTimeout(100_000);
+  const root = mkdtempSync(path.join(tmpdir(), "crab-helper-"));
+  const repo = path.join(root, "repo");
+  const home = path.join(root, "home");
+  const settings = path.join(root, "settings.json");
+  const binaryPath = path.join(root, "fixture codex");
+  mkdirSync(repo);
+  mkdirSync(home);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  git("init", "--initial-branch=main");
+  writeFileSync(path.join(repo, "file"), "committed");
+  git("add", "file");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Initial");
+  writeFileSync(path.join(repo, "file"), "dirty");
+  writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex: { binaryPath }, "claude-code": { binaryPath } } }));
+  writeFileSync(binaryPath, `#!/bin/sh
+set -eu
+if [ "$1" = "--allowedTools" ]; then
+  test "$2" = "Bash(crab terminal receive)"
+  test "$3" = "Bash(crab terminal send parent *)"
+  test "$4" = "--verbose"
+  test "$5" = "--output-format"
+  test "$6" = "stream-json"
+  test "$7" = "-p"
+  test "$#" = 8
+  test "$(cat file)" = dirty
+  echo "$$" > pid
+  exec sleep 60
+fi
+if [ "$1" = "--model" ]; then
+  test "$2" = fixture
+  test "$3" = exec
+  test "$4" = "--json"
+  test "$#" = 5
+  echo "Tool requires approval"
+  exit 0
+fi
+test "$#" = 3
+test "$1" = exec
+test "$2" = "--json"
+case "$3" in
+  *"Follow up"*)
+    test -f inbox.json
+    crab terminal send parent continued
+    exit 0
+    ;;
+esac
+test "$(cat file)" = committed
+echo "new version" > added
+git add added
+git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -qm added
+echo "$3" > file
+if CRAB_DESKTOP_TOKEN=invalid crab terminal --skill > denied; then exit 1; fi
+test ! -s denied
+crab terminal context > context.json
+crab terminal signal blocked
+crab terminal send parent ready
+for i in $(seq 1 300); do
+  message=$(crab terminal receive)
+  if [ "$message" != "[]" ]; then
+    echo "$message" > inbox.json
+    crab terminal send parent complete
+    exit 0
+  fi
+  sleep 0.2
+done
+exit 1
+`, { mode: 0o755 });
+  const application = await desktopApp.launch({
+    executablePath: packagedExecutable(), args: ["--user-data-dir=" + path.join(root, "profile")],
+    env: { ...process.env, HOME: home, USERPROFILE: home, CRAB_DESKTOP_SETTINGS_PATH: settings, CRAB_PTY_MODE: "auto",
+      CRAB_CACHE_DIR: path.join(root, "cache") },
+  });
+  try {
+    const page = await application.firstWindow();
+    page.on("pageerror", error => console.error(error.message));
+    await page.getByRole("button", { name: "Skip", exact: true }).click();
+    await page.getByRole("button", { name: "No thanks", exact: true }).click();
+    await expectDaemonReady(page);
+    const handle = await call(page, "open_local", { repo_id: "helper", path: repo });
+    await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
+    await page.getByRole("navigation", { name: "Primary" }).getByRole("button", { name: "Terminal", exact: true }).click();
+    const terminal = page.locator("textarea[aria-label='Terminal input']:visible").first();
+    async function command(args: string, result: string) {
+      await terminal.focus();
+      await page.keyboard.type("crab terminal " + args + " > " + result + " 2>err || cp err " + result);
+      await page.keyboard.press("Enter");
+    }
+    async function read(result: string) {
+      const file = path.join(repo, result);
+      await expect.poll(() => existsSync(file) && readFileSync(file, "utf8").trim(), { timeout: 12000 }).toBeTruthy();
+      const output = readFileSync(file, "utf8");
+      expect(output).toMatch(/^[{\[0-9]/);
+      return JSON.parse(output);
+    }
+    await terminal.focus();
+    await page.keyboard.type("printf '\\033]7501;state=blocked:msg=UGVybWlzc2lvbg==\\007'; read answer; printf '\\033]7501;state=clear\\007'");
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("Needs input · Permission", { exact: true }).first()).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("Needs input · Permission", { exact: true })).toHaveCount(0);
+    await command("--skill", "guide");
+    await expect.poll(() => existsSync(path.join(repo, "guide")) && readFileSync(path.join(repo, "guide"), "utf8"))
+      .toContain("crab terminal run --bg");
+    await command("context", "parent-context");
+    expect(await read("parent-context")).toEqual({ root: repo, cwd: repo });
+    await command("run --bg --name audit codex 'Inspect $(touch unsafe)'", "job");
+    const dialog = page.getByRole("alertdialog");
+    await expect(dialog).toContainText("Inspect $(touch unsafe)");
+    await dialog.getByRole("button", { name: "Confirm" }).click();
+    const job = await read("job");
+    await expect(page.locator('[data-program-state="blocked"]')).toHaveText("Needs input");
+    await expect(page.getByRole("button", { name: "Agent runs 1 unread" })).toBeVisible();
+    const attentionButton = page.getByRole("button", { name: "Terminal", exact: true }).filter({ hasText: "Needs input" });
+    await expect(attentionButton).toBeVisible();
+    await attentionButton.click();
+    await expect(page.locator('[data-tab-id]').filter({ hasText: "audit" })).toBeVisible();
+    await page.locator('[data-tab-id]').first().click();
+    await command("wait --attention --timeout 2", "attention");
+    expect(await read("attention")).toMatchObject({ reason: "attention", jobs: [{ activity: "blocked", unread: 1 }] });
+    await command("status audit", "running");
+    expect(await read("running")).toMatchObject({ activity: "blocked", state: "running" });
+    await command("wait audit", "ready");
+    expect(await read("ready")).toEqual({ from: "audit", text: "ready" });
+    await expect(page.getByRole("button", { name: "Agent runs", exact: true })).toBeVisible();
+    expect(git("worktree", "list", "--porcelain")).toContain("branch refs/heads/" + job.branch);
+    expect(readFileSync(path.join(job.cwd, "file"), "utf8")).toContain("Inspect $(touch unsafe)");
+    expect(existsSync(path.join(job.cwd, "unsafe"))).toBe(false);
+    expect(readFileSync(path.join(repo, "file"), "utf8")).toBe("dirty");
+    expect(JSON.parse(readFileSync(path.join(job.cwd, "context.json"), "utf8"))).toEqual({ root: job.cwd, cwd: job.cwd });
+    await command("changes audit", "files");
+    expect(await read("files")).toMatchObject({
+      base: git("rev-parse", "HEAD").trim(),
+      working: expect.arrayContaining([expect.objectContaining({ path: "file" })]),
+      committed: [expect.objectContaining({ path: "added" })],
+    });
+    await command("review audit", "review");
+    expect(await read("review")).toEqual({ opened: job.runId });
+    const review = page.getByRole("dialog", { name: /audit/ });
+    await expect(review).toContainText("Checks unverified");
+    await review.getByText("file", { exact: true }).click();
+    await expect(review.locator("diffs-container")).toContainText("Inspect");
+    await review.getByText("added", { exact: true }).click();
+    await expect(review.locator("diffs-container")).toContainText("new version");
+    await review.getByRole("button", { name: "Close", exact: true }).click();
+    await command("send audit 'finish now'", "sent");
+    expect(await read("sent")).toEqual({ queued: true });
+    await command("wait audit", "reply");
+    expect(await read("reply")).toEqual({ from: "audit", text: "complete" });
+    expect(JSON.parse(readFileSync(path.join(job.cwd, "inbox.json"), "utf8"))).toEqual([{ from: "parent", text: "finish now" }]);
+    await command("wait audit", "status");
+    expect(await read("status")).toMatchObject({ state: "exited", exitCode: 0 });
+    await expect(page.locator('[data-program-state="done"]')).toBeVisible();
+
+    await command("run --bg --name monitor --shared claude 'Check uncommitted files'", "shared");
+    await expect(dialog).toContainText("including local changes");
+    await dialog.getByRole("button", { name: "Confirm" }).click();
+    expect(await read("shared")).toMatchObject({ state: "running", cwd: repo });
+    const pid = await read("pid");
+    await command("stop monitor", "stopping");
+    expect(await read("stopping")).toEqual({ stopping: "monitor" });
+    await command("wait monitor", "stopped");
+    expect(await read("stopped")).toMatchObject({ state: "exited", exitCode: expect.any(Number) });
+    expect(() => process.kill(pid, 0)).toThrow();
+    await expect(page.locator('[data-program-state="error"]')).toBeVisible();
+
+    await command("run --bg --name quiet --shared --model fixture codex 'Check file'", "quiet");
+    await expect(dialog).toContainText("codex (fixture)");
+    await dialog.getByRole("button", { name: "Confirm" }).click();
+    await read("quiet");
+    await command("wait quiet", "quiet-status");
+    expect(await read("quiet-status")).toMatchObject({ exitCode: 0, reported: false });
+    await expect(page.locator('[data-program-state="unreported"]')).toHaveText("No report");
+
+    rmSync(path.join(repo, "pid"));
+    await command("run --bg --name busy --shared claude 'Monitor files'", "busy");
+    await dialog.getByRole("button", { name: "Confirm" }).click();
+    expect(await read("busy")).toMatchObject({ state: "running" });
+    const running = await read("pid");
+    await page.keyboard.press("Control+Backquote");
+    await expect(terminal).toBeHidden();
+    expect(() => process.kill(running, 0)).not.toThrow();
+    await page.keyboard.press("Control+Backquote");
+    await expect(terminal).toBeVisible();
+    await page.reload();
+    await expect.poll(() => {
+      try { process.kill(running, 0); return true; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        return false;
+      }
+    }).toBe(false);
+    await expect(terminal).toBeVisible();
+    await expect(page.getByText("busy", { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Agent runs" }).click();
+    await page.getByRole("button", { name: "Review changes for audit" }).click();
+    await expect(review.getByText("added", { exact: true })).toBeVisible();
+    await review.getByRole("button", { name: "Close", exact: true }).click();
+    await command("history", "retained");
+    expect(await read("retained")).toEqual([expect.objectContaining({ runId: job.runId, exitCode: 0, reported: true })]);
+    await command("continue " + job.runId + " 'Follow up'", "continued");
+    await expect(dialog).toContainText("existing worktree");
+    await dialog.getByRole("button", { name: "Confirm" }).click();
+    expect(await read("continued")).toMatchObject({ cwd: job.cwd, branch: job.branch, base: job.base });
+    await command("wait audit", "follow-up");
+    expect(await read("follow-up")).toEqual({ from: "audit", text: "continued" });
+    await expect(page.locator('[data-program-state="done"]')).toBeVisible();
+    await page.reload();
+    await expect(terminal).toBeVisible();
+    await page.getByRole("button", { name: "Agent runs" }).click();
+    await page.getByRole("button", { name: "Continue audit" }).click();
+    const task = page.getByRole("dialog", { name: /New task for audit/ });
+    await task.getByRole("textbox").fill("Follow up from Desktop");
+    await task.getByRole("button", { name: "OK" }).click();
+    await expect(dialog).toContainText(job.cwd);
+    await dialog.getByRole("button", { name: "Confirm" }).click();
+    await expect(page.locator('[data-program-state="done"]')).toBeVisible();
+    await command("receive", "ui-report");
+    expect(await read("ui-report")).toEqual([{ from: "audit", text: "continued" }]);
+    expect(readFileSync(path.join(repo, "file"), "utf8")).toBe("dirty");
+  } finally {
+    try { await closeFixtureTerminals(application, repo); }
+    finally { await application.close(); }
+    await closeFixtureDaemon(path.join(root, "profile"));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reviews both sides of a partially staged file and inspects mixed pointer storage", async () => {
+  test.setTimeout(90_000);
+  const root = mkdtempSync(path.join(tmpdir(), "desktop-review-"));
+  const repo = path.join(root, "repo");
+  mkdirSync(repo);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  const write = (name: string, text: string) => writeFileSync(path.join(repo, name), text);
+  const pointer = (digit: string) => `version https://crab.build/spec/v1\nfile-hash ${digit.repeat(64)}\nsize 512\n`;
+  git("init", "--initial-branch=main");
+  write("weights.bin", pointer("a"));
+  write("image.dat", `version https://git-lfs.github.com/spec/v1\noid sha256:${"b".repeat(64)}\nsize 4096\n`);
+  write("review.txt", "base\n");
+  write("extra.txt", "base\n");
+  git("add", ".");
+  git("config", "user.name", "Desktop");
+  git("config", "user.email", "test@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  git("commit", "-m", "Review fixture");
+  write("review.txt", "index edit\n");
+  git("add", "review.txt");
+  write("review.txt", "worktree edit\n");
+  write("extra.txt", "another edit\n");
+
+  const application = await desktopApp.launch({
+    executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`],
+    env: { ...process.env, HOME: root, USERPROFILE: root, CRAB_CACHE_DIR: path.join(root, "cache"), CRAB_PTY_MODE: "in-process" },
+  });
+  try {
+    const page = await application.firstWindow();
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    const radio = (name: string) => page.getByRole("radio", { name, exact: true });
+    await button("Skip").click();
+    await button("No thanks").click();
+    await expect.poll(async () => (await call(page, "ping", {})).pong).toBe(desktopVersion);
+    const handle = await call(page, "open_local", { repo_id: "review", path: repo });
+    await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
+    const primary = page.getByRole("navigation", { name: "Primary", exact: true });
+    await primary.getByRole("button", { name: "Large Files", exact: true }).click();
+    await button("Storage Map").click();
+    await expect(page.getByText("Crab / Xet", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("Git LFS", { exact: true }).first()).toBeVisible();
+    await button("Hydrate").click();
+    await radio("Custom").click();
+    await radio("Git LFS").click();
+    await expect(page.getByText("image.dat", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("weights.bin", { exact: true })).toHaveCount(0);
+
+    await button("Select visible").click();
+    await radio("Crab / Xet").click();
+    await expect(page.getByText(/Includes hidden selections/)).toBeVisible();
+    await button("Clear all").click();
+    await expect(page.getByText(/Includes hidden selections/)).toHaveCount(0);
+
+    write("weights.bin", pointer("c"));
+    await primary.getByRole("button", { name: "Git", exact: true }).click();
+    const review = button("Review staged review.txt");
+    await review.click();
+    await expect(button("Unstage hunk")).toBeEnabled();
+    await expect(page.getByText("index edit", { exact: true })).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath("review-staged.png") });
+    await expect(button("Stage hunk")).toBeDisabled();
+    await radio("Unstaged").click();
+    await expect(button("Stage hunk")).toBeEnabled();
+    await expect(button("Unstage hunk")).toBeDisabled();
+    await expect(page.getByText("worktree edit", { exact: true })).toBeVisible();
+    await page.getByText("extra.txt", { exact: true }).first().click();
+    await button("Review unstaged review.txt").click({ modifiers: ["Shift"] });
+    const subject = page.getByLabel("Commit subject", { exact: true });
+    await subject.pressSequentially("Review status!");
+    await subject.press("Backspace");
+    await expect(subject).toHaveValue("Review status");
+    expect(git("diff", "--cached", "--name-only")).toBe("review.txt\n");
+    await review.click();
+    await button("Unstage hunk").click();
+    await expect.poll(() => git("show", ":review.txt")).toBe("base\n");
+    expect(readFileSync(path.join(repo, "review.txt"), "utf8")).toBe("worktree edit\n");
+    await page.getByText("weights.bin", { exact: true }).first().click();
+    await expect(page.getByRole("region", { name: "Crab pointer staging for weights.bin" })).toBeVisible();
+    await expect(button("Stage hunk")).toHaveCount(0);
+    await button("Stage entire pointer change").click();
+    await expect.poll(() => git("show", ":weights.bin")).toBe(pointer("c"));
+
+    const notebook = (source: string) => JSON.stringify({
+      cells: [{ cell_type: "code", source, outputs: [{ text: "result" }], execution_count: 1 }],
+    });
+    write("first.ipynb", notebook("first"));
+    write("second.ipynb", notebook("second"));
+    git("add", "first.ipynb", "second.ipynb");
+    write("second.ipynb", notebook("unstaged"));
+    await button("Refresh").click();
+    await expect(button("Review unstaged second.ipynb")).toBeVisible();
+    await button("Strip notebook outputs").click();
+    await expect(page.getByRole("alert").filter({ hasText: "unstaged edits" })).toBeVisible();
+    await expect(button("Commit staged changes")).toBeDisabled();
+    expect(git("show", ":second.ipynb")).toBe(notebook("second"));
+    await button("Review unstaged second.ipynb").hover();
+    await button("Stage second.ipynb").click();
+    await expect(button("Commit staged changes")).toBeEnabled();
+    await button("Commit staged changes").click();
+    await expect.poll(() => git("log", "-1", "--format=%s").trim()).toBe("Review status");
+    for (const [file, source] of [["first.ipynb", "first"], ["second.ipynb", "unstaged"]]) {
+      expect(JSON.parse(git("show", `HEAD:${file}`)).cells[0]).toMatchObject({ source, outputs: [] });
+      expect(readFileSync(path.join(repo, file), "utf8")).toBe(notebook(source));
+    }
+  } finally {
+    await application.close();
+    await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
 });

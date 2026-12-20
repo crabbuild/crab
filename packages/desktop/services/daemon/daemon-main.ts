@@ -385,6 +385,7 @@ async function main(): Promise<void> {
 
   // Create the daemon server with lifecycle hooks wired to durability subsystems
   server = new DaemonServer({
+    resultRoot: controlRoot,
     socketPath,
     tokenPath,
     pidPath,

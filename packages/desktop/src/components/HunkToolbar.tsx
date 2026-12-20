@@ -2,26 +2,7 @@ import { Button } from "@/components/ui/button";
 import clsx from "clsx";
 import { Minus, Plus, Trash2 } from "lucide-react";
 
-/**
- * Per-hunk floating toolbar. Rendered by `<InlinePatchDiff />` at
- * the top of every hunk. Three actions:
- *
- *   - **Stage** — add the hunk to the index. Always available; the
- *     caller drives this off a worktree-vs-index diff so every
- *     hunk shown here is by definition not-yet-staged.
- *   - **Unstage** — reverse-apply `--cached`. Disabled unless the
- *     parent has a staged-side diff for this file (wiring lives in
- *     the view; the toolbar just displays state).
- *   - **Discard** — reverse-apply to the worktree. The consumer
- *     (`<ChangesView />`) routes the intent through a threshold-
- *     aware modal: small discards go through in one click, large
- *     discards pop a `<ConfirmDiscardDialog />`. The toolbar
- *     itself no longer does a local inline confirm — a two-tier
- *     "chip then modal" UX was confusing and slowed small edits.
- *
- * The toolbar is dumb: it emits intents and lets the view deal
- * with threshold gating, agent calls, error recovery, and refresh.
- */
+/** Stage and discard operate on the worktree diff. Unstage requires the index diff. */
 export interface HunkToolbarProps {
   /** 1-based display hint ("Hunk 2 of 5"). Purely cosmetic. */
   hunkNumber?: number;
@@ -30,7 +11,7 @@ export interface HunkToolbarProps {
    *  — when undefined the toolbar renders a generic title. */
   header?: string;
   /** Show / enable the Unstage button. */
-  canUnstage?: boolean;
+  staged?: boolean;
   onStage: () => void;
   onUnstage?: () => void;
   onDiscard: () => void;
@@ -44,7 +25,7 @@ export function HunkToolbar({
   hunkNumber,
   hunkCount,
   header,
-  canUnstage = false,
+  staged = false,
   onStage,
   onUnstage,
   onDiscard,
@@ -83,6 +64,7 @@ export function HunkToolbar({
           icon={<Plus size={11} />}
           label="Stage hunk"
           onClick={onStage}
+          disabled={staged}
           tone="success"
           compact={compact}
         />
@@ -90,7 +72,7 @@ export function HunkToolbar({
           icon={<Minus size={11} />}
           label="Unstage hunk"
           onClick={() => onUnstage?.()}
-          disabled={!canUnstage || !onUnstage}
+          disabled={!staged || !onUnstage}
           tone="warn"
           compact={compact}
         />
@@ -98,6 +80,7 @@ export function HunkToolbar({
           icon={<Trash2 size={11} />}
           label="Discard hunk"
           onClick={onDiscard}
+          disabled={staged}
           tone="error"
           compact={compact}
         />

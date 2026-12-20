@@ -4,6 +4,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { X } from "lucide-react";
 import { useState } from "react";
+import { stageNameError } from "../../lib/workflow-graph";
 import { WorkflowStage } from "../../lib/workflow-types";
 
 interface Props {
@@ -23,20 +24,9 @@ export function NewStageDialog({ existingNames, onAdd, onClose }: Props) {
 
     // Validate name.
     const trimmedName = name.trim();
-    if (!trimmedName) {
-      setError("Stage name is required.");
-      return;
-    }
-    if (!/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(trimmedName)) {
-      setError("Name must start with a letter or underscore, and contain only letters, digits, _ or -.");
-      return;
-    }
-    if (trimmedName.length > 64) {
-      setError("Name must be 64 characters or fewer.");
-      return;
-    }
-    if (existingNames.includes(trimmedName)) {
-      setError(`Stage "${trimmedName}" already exists.`);
+    const nameError = stageNameError(trimmedName, existingNames);
+    if (nameError) {
+      setError(nameError);
       return;
     }
 
@@ -81,6 +71,7 @@ export function NewStageDialog({ existingNames, onAdd, onClose }: Props) {
             size="compact"
             type="button"
             className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+            aria-label="Close"
             onClick={onClose}
           >
             <X size={16} />
@@ -90,10 +81,11 @@ export function NewStageDialog({ existingNames, onAdd, onClose }: Props) {
         <form onSubmit={handleSubmit} className="p-4">
           <div className="space-y-3">
             <div>
-              <label className="mb-1 block text-xs text-muted-foreground">
+              <label htmlFor="new-stage-name" className="mb-1 block text-xs text-muted-foreground">
                 Stage Name
               </label>
               <Input
+                id="new-stage-name"
                 type="text"
                 className="w-full text-sm"
                 value={name}
@@ -104,10 +96,11 @@ export function NewStageDialog({ existingNames, onAdd, onClose }: Props) {
             </div>
 
             <div>
-              <label className="mb-1 block text-xs text-muted-foreground">
+              <label htmlFor="new-stage-command" className="mb-1 block text-xs text-muted-foreground">
                 Command
               </label>
               <Textarea
+                id="new-stage-command"
                 className="w-full resize-y font-mono text-xs"
                 rows={3}
                 value={cmd}
@@ -117,7 +110,7 @@ export function NewStageDialog({ existingNames, onAdd, onClose }: Props) {
             </div>
 
             {error && (
-              <div className="rounded border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              <div role="alert" className="rounded border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
                 {error}
               </div>
             )}

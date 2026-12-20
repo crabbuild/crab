@@ -1,0 +1,625 @@
+import { terminalCheck } from "./terminal-checks";
+import { rememberWorkflow, terminalViewCommand } from "./terminal-context";
+import { rpc } from "../ipc";
+import { requestConfirmation } from "./application-dialogs";
+import type { LeafTab } from "./terminal-split-tree";
+import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
+import type { AgentResult } from "../../services/terminal-agent-output";
+import { integrateRun, isCommit, modelName, rangeFor, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
+import type { ProgramState } from "./terminal-program-status";
+
+interface Activity {
+  lastActivityAt: number;
+  activity?: ProgramState;
+  detail?: string;
+  shownDetail?: string;
+  shown?: ProgramState | "quiet";
+}
+
+interface Helper extends AgentRun, Activity {
+  parent: string;
+  ownerPath: string;
+  draft?: string;
+  lastQueuedAt?: number;
+  lastReceivedAt?: number;
+  lastRepliedAt?: number;
+  received?: number;
+  replied?: number;
+  wake?: () => void;
+  output?: string;
+}
+
+interface Owner {
+  controller: AbortController;
+  repoId: string;
+  nativeSession?: string | null;
+  remove?: (id: string) => void;
+  root: string;
+  ownerPath: string;
+  foreground: () => boolean;
+  append: (tab: LeafTab) => void;
+  review?: (run: AgentRun) => void;
+  isolated?: { head: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
+}
+
+function record({ runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, exitCode }: AgentRun): AgentRun {
+  return { runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, exitCode };
+}
+
+// One instance per mounted checkout. Addresses are relative to the caller,
+// never arbitrary terminal IDs, and messages never enter the PTY input stream.
+export class TerminalHelpers {
+  private streams = new Map<string, TerminalEvents>();
+  private integrating = false;
+  private children = new Map<string, Helper>();
+  private inbox = new Map<string, { from: string; text: string; runId?: string; durableId?: string; ownerPath?: string }[]>();
+  private launching = new Map<string, AbortController>();
+
+  history: AgentRun[] = [];
+  private tracking = new Map<string, Activity>();
+  private continuing = new Set<string>();
+
+  constructor(
+    private readonly changed?: (id: string, state?: ProgramState | "quiet", detail?: string) => void,
+    private readonly reportsChanged?: (count: number) => void,
+    private readonly notify?: (name: string, full?: boolean) => void,
+    private readonly historyChanged?: () => void,
+  ) {}
+
+  private events(parent: string) {
+    let stream = this.streams.get(parent);
+    if (!stream) {
+      stream = new TerminalEvents();
+      this.streams.set(parent, stream);
+    }
+    return stream;
+  }
+
+  watchWorkflows(repoId: string) {
+    const progress = (e: Event) => {
+      const detail = (e as CustomEvent<{ repoId: string; event: WorkflowEvent }>).detail;
+      if (detail.repoId === repoId) for (const stream of this.streams.values()) stream.send(detail.event);
+    };
+    window.addEventListener("crab:workflow-progress", progress);
+    return () => window.removeEventListener("crab:workflow-progress", progress);
+  }
+
+  private report(job: Helper, text: string) {
+    const queue = this.inbox.get(job.parent) ?? [];
+    if (queue.length >= 32) throw new Error("Recipient inbox full");
+    queue.push({ from: job.name, text, runId: job.runId, durableId: job.durableId, ownerPath: job.ownerPath });
+    job.lastRepliedAt = Date.now();
+    this.inbox.set(job.parent, queue);
+    job.reported = true;
+    job.replied = (job.replied ?? 0) + 1;
+    this.events(job.parent).send({ type: "report", runId: job.runId, name: job.name, text });
+    this.countReports();
+    this.notify?.(job.name);
+    job.wake?.();
+  }
+
+  // A tab can close or be replaced by a continuation before the parent reads
+  // its report. Acknowledge the original daemon result, never the new task.
+  reports(parent: string) {
+    return (this.inbox.get(parent) ?? []).map(({ from, text, runId }) => ({ from, text, runId }));
+  }
+
+  receive(parent: string, runId?: string) {
+    const queue = this.inbox.get(parent) ?? [];
+    const index = runId ? queue.findIndex(item => item.runId === runId) : 0;
+    if (index < 0) return [];
+    const batch = queue.splice(index, runId ? 1 : queue.length);
+    const messages = batch.map(({ from, text, runId, durableId, ownerPath }) => {
+      if (durableId && ownerPath) {
+        void window.crab.termAgentAck(durableId, ownerPath).catch(console.error);
+        const live = this.children.get(durableId);
+        if (live) delete live.parentId;
+        const saved = this.history.find(item => item.durableId === durableId);
+        if (saved) delete saved.parentId;
+        this.historyChanged?.();
+      }
+      const names = [...this.children.values()].filter(job => job.parent === parent && job.name === from);
+      return names.length === 1 && names[0].runId === runId ? { from, text } : { from, text, runId };
+    });
+    this.countReports();
+    return messages;
+  }
+
+  private countReports() {
+    let count = 0;
+    for (const [id, messages] of this.inbox) {
+      if (!this.children.has(id)) count += messages.length;
+    }
+    this.reportsChanged?.(count);
+  }
+
+  reportOwner(id: string) { return this.children.get(id)?.parent ?? id; }
+
+  name(id: string) { return this.children.get(id)?.name; }
+
+  unreadTabs() {
+    const tabs = new Set<string>();
+    for (const [parent, messages] of this.inbox) {
+      if (this.children.has(parent)) continue;
+      for (const message of messages) {
+        const tab = [...this.children].find(([, job]) => job.runId === message.runId)?.[0];
+        tabs.add(tab ?? parent);
+      }
+    }
+    return [...tabs];
+  }
+
+  get trackingAgents() {
+    return this.tracking.size > 0;
+  }
+
+  track(id: string, entry: Activity = { lastActivityAt: Date.now() }) {
+    this.tracking.set(id, entry);
+    this.refresh(id, entry);
+  }
+
+  private state(entry: Activity) {
+    return entry.activity ?? (Date.now() - entry.lastActivityAt >= 30_000 ? "quiet" : "working");
+  }
+
+  private refresh(id: string, entry: Activity) {
+    const state = this.state(entry);
+    const detail = state === "quiet" ? Math.floor((Date.now() - entry.lastActivityAt) / 1000) + "s" : entry.detail;
+    if (entry.shown === state && entry.shownDetail === detail) return;
+    entry.shownDetail = detail;
+    entry.shown = state;
+    const job = this.children.get(id);
+    if (job) this.events(job.parent).send({ type: "activity", runId: job.runId, name: job.name, activity: state });
+    this.changed?.(id, state, detail);
+  }
+
+  checkActivity() {
+    for (const [id, entry] of this.tracking) this.refresh(id, entry);
+  }
+
+  finishPreset(id: string, code: number) {
+    if (!this.children.has(id) && this.tracking.delete(id)) this.changed?.(id, code ? "error" : "done", code ? "Exit " + code : undefined);
+  }
+
+  private remember(job: Helper) {
+    if (!job.branch) return;
+    const rest = this.history.filter(item => item.runId !== job.runId);
+    const active = rest.filter(item => item.durableId && this.owns(item.durableId) && item.exitCode === undefined);
+    this.history = [{ ...record(job), savedDraft: job.savedDraft }, ...active, ...rest.filter(item => !active.includes(item))].slice(0, runLimit);
+    this.historyChanged?.();
+  }
+
+  output(id: string) {
+    const entry = this.tracking.get(id);
+    if (!entry) return;
+    entry.lastActivityAt = Date.now();
+    if (entry.shown === "quiet") this.refresh(id, entry);
+  }
+
+  signal(id: string, state?: ProgramState, detail?: string) {
+    const entry = this.tracking.get(id);
+    if (!entry) {
+      if (!this.children.has(id)) this.changed?.(id, state, detail);
+      return;
+    }
+    entry.activity = state;
+    entry.detail = detail;
+    this.refresh(id, entry);
+  }
+
+  private describe(job: Helper) {
+    const unread = this.inbox.get(job.parent)?.filter(message => message.runId === job.runId).length ?? 0;
+    const running = job.exitCode === undefined;
+    return { ...record(job), state: running ? "running" : "exited", unread, draft: !!job.draft,
+      lastActivityAt: job.lastActivityAt, detail: running ? job.shownDetail : undefined, activity: running ? this.state(job) : undefined } as const;
+  }
+
+  // The user can review every run. CLI callers see only their own live
+  // children and, from a selected parent, previous isolated worktrees.
+  private retained() {
+    const open = new Set(Array.from(this.children.values(), job => job.runId));
+    return this.history.filter(run => !open.has(run.runId) && !this.continuing.has(run.runId))
+      .map(run => ({ ...record(run), draft: run.savedDraft ? true : undefined, state: run.exitCode === undefined ? "interrupted" : "exited" } as const));
+  }
+
+  runs() {
+    const live = Array.from(this.children.values(), job => this.describe(job)).reverse();
+    return [...live, ...this.retained()];
+  }
+
+  running(id: string) {
+    return this.tracking.has(id) && this.children.has(id);
+  }
+
+  draft(parent: string, runId: string) {
+    return [...this.children.values()].find(job => job.parent === parent && job.runId === runId)?.draft ?? this.history.find(run => run.runId === runId && (!run.parentId || run.parentId === parent))?.savedDraft;
+  }
+
+  owns(id: string) {
+    return this.children.has(id);
+  }
+
+  async handle(id: string, args: string[], owner: Owner) {
+    const [action, name, text] = args;
+    const self = this.children.get(id);
+    const jobs = [...this.children].filter(([, job]) => job.parent === id);
+    if (self?.exitCode !== undefined) throw new Error("Helper exited");
+    if (action === "context" && args.length === 1) return self?.cwd ?? owner.root;
+    if (action === "signal" && args.length === 2) {
+      if (name !== "working" && name !== "blocked" && name !== "idle" && name !== "clear") throw new Error("Invalid activity signal");
+      this.signal(id, name === "clear" ? undefined : name);
+      return { signal: name };
+    }
+    const selectedParent = !self && owner.foreground();
+    if (action === "capabilities" && name === "--json" && args.length === 2 && selectedParent) {
+      const [agents, caps, mode] = await Promise.all([window.crab.termAgentList(),
+        window.crab.getCapabilities(owner.repoId), window.crab.getPtyMode()]);
+      return { version: 1, agents: agents.filter(a => a.available && ["codex", "claude"].includes(a.binary)).map(a => a.binary),
+        worktrees: caps.canWorktree, durable: caps.canWorktree && mode.resolvedMode === "daemon",
+        messaging: ["send", "receive", "messages", "follow-up"], storage: ["inspect", "changes", "estimate", "compare"], checks: true, schema: true,
+        workflows: ["run", "list", "status", "validate", "graph", "explain", "runs", "logs"],
+        requiresConfirmation: ["run", "continue", "resume", "merge", "cherry-pick", "discard", "workflow logs", "workflow run", "follow-up --keep"] };
+    }
+    if (action === "events" && !self) return this.events(id).read(args.slice(1), owner.controller.signal);
+    if (action === "checks" || action === "workflow" && name === "run") {
+      if (!selectedParent) throw new Error("Select the local parent before requesting checks");
+      const target = action === "checks" ? name : args.at(-2) === "--agent" ? args.at(-1) : undefined;
+      const candidates = target ? jobs.map(([, job]) => job).filter(job => job.name === target || job.runId === target) : [];
+      const run = candidates[0] ?? this.retained().find(item => item.runId === target);
+      if (target !== undefined && (!run || candidates.length > 1)) throw new Error("Choose a unique run ID");
+      if (action === "checks" && !target) throw new Error("Choose an agent");
+      return terminalCheck(owner, run, action === "workflow" && target ? args.slice(0, -2) : args, rememberWorkflow);
+    }
+    if (["context", "storage", "conflicts", "workflow", "show"].includes(action)) {
+      if (!selectedParent) throw new Error("Select a local parent terminal");
+      return terminalViewCommand(args, owner, jobs.map(([, job]) => this.describe(job)));
+    }
+    if (action === "history" && args.length === 1 && selectedParent) {
+      return this.retained();
+    }
+    const matches = jobs.filter(([, job]) => job.name === name || job.runId === name);
+    if (matches.length > 1) throw new Error("Multiple helpers with this name. Use the run ID from list.");
+    const child = matches[0];
+    if (action === "messages" && args.length === 2 && child && !self) {
+      const [tab, job] = child;
+      return { name: job.name, queued: this.inbox.get(tab)?.length ?? 0, received: job.received ?? 0,
+        replied: job.replied ?? 0, draft: !!job.draft, saved: !!job.savedDraft,
+        lastQueuedAt: job.lastQueuedAt, lastReceivedAt: job.lastReceivedAt, lastRepliedAt: job.lastRepliedAt };
+    }
+    if (action === "follow-up" && selectedParent && !child && args.length === 3 && text === "--clear") {
+      const stale = this.history.find(run => run.runId === name && run.savedDraft && (!run.parentId || run.parentId === id));
+      if (!stale || !this.retained().some(run => run.runId === name)) throw new Error("Choose a saved draft");
+      delete stale.savedDraft;
+      this.historyChanged?.();
+      return { name: stale.name, draft: false, submitted: false, saved: false };
+    }
+    if (action === "follow-up" && (args.length === 3 || args.length === 4 && args[3] === "--keep") && selectedParent && child) {
+      const job = child[1];
+      if (!job.durableId || (job.exitCode !== undefined && text !== "--clear")) throw new Error("Choose a running durable helper");
+      if (!text.trim() || text.length > 600 || /[\p{Cc}\p{Bidi_Control}]/u.test(text)) throw new Error("Invalid draft");
+      const keep = args[3] === "--keep" && text !== "--clear";
+      if (keep && (!await requestConfirmation("Save this sensitive draft in the local Desktop profile until resumed or cleared?\n" + text, owner.controller.signal)
+        || !owner.foreground() || this.children.get(child[0]) !== job || job.exitCode !== undefined)) throw new Error("Draft not saved");
+      job.draft = text === "--clear" ? undefined : text;
+      job.savedDraft = keep ? text : undefined;
+      this.remember(job);
+      return { name: job.name, draft: !!job.draft, submitted: false, saved: keep };
+    }
+    const followUp = action === "resume" && child?.[1].branch && child[1].exitCode !== undefined ? child : undefined;
+    let retained: AgentRun | undefined;
+    if (selectedParent && followUp) retained = record(followUp[1]);
+    else if (selectedParent && name?.startsWith("@")) retained = this.retained().find(item => item.runId === name);
+    else if (selectedParent && action === "resume" && !child) {
+      const matches = this.retained().filter(item => item.name === name);
+      if (matches.length > 1) throw new Error("Multiple runs with this name. Choose a run ID from history.");
+      retained = matches[0];
+    }
+    if (action === "run" || action === "continue" || action === "resume") {
+      if (!selectedParent) throw new Error("Select the parent terminal to launch a helper");
+      if (this.launching.has(id) || (!followUp && jobs.length >= 8)) throw new Error("Finish the launch or close a helper tab first");
+      if (retained && this.continuing.has(retained.runId)) throw new Error("Run already in use");
+      this.launching.set(id, owner.controller);
+      try {
+        if (action !== "run") {
+          if (!retained || args.length !== 3) throw new Error("Choose a retained run ID from history and supply a new task");
+          if (action === "resume" && !retained.session) throw new Error("No CLI session was recorded. Use continue for a fresh task.");
+          this.continuing.add(retained.runId);
+          const next = await this.run(id, [action, "--bg", "--name", retained.name, retained.agent, text], owner, retained);
+          if (followUp) owner.remove?.(followUp[0]);
+          return next;
+        }
+        return await this.run(id, args, owner);
+      } finally {
+        if (retained) this.continuing.delete(retained.runId);
+        if (this.launching.get(id) === owner.controller) this.launching.delete(id);
+      }
+    }
+    if (action === "list" && args.length === 1) return jobs.map(([, job]) => this.describe(job));
+    if (action === "receive" && args.length === 1) {
+      if (!self) return this.receive(id);
+      const messages = this.inbox.get(id) ?? [];
+      this.inbox.delete(id);
+      self.received = (self.received ?? 0) + messages.length;
+      if (messages.length) self.lastReceivedAt = Date.now();
+      return messages;
+    }
+    if (action === "status" && args.length === 2 && child) return this.describe(child[1]);
+    if (action === "read" && child && (args.length === 2 || (args.length === 4 && text === "--lines"))) {
+      const limit = Number(args[3] ?? 60);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new Error("Choose 1 to 500 lines");
+      const [childId, job] = child;
+      const output = job.output ?? (await window.crab.termAgentResult(childId, owner.ownerPath))?.output;
+      if (output === undefined) throw new Error("Agent output is unavailable");
+      return { name, lines: output.trimEnd().split(/\r?\n/).slice(-limit).filter((line, i) => i || line.length) };
+    }
+    // One TerminalHelpers instance belongs to one repository. Only path
+    // comparisons cross parent boundaries. Inbox access stays scoped above.
+    const peers = () => [...this.children.values()].filter(job => job.cwd !== (child?.[1] ?? retained)?.cwd);
+    if ((action === "changes" && args.length === 3 && ["--latest", "--all", "--storage"].includes(text)) ||
+        (["review", "changes", "commits", "merge", "discard"].includes(action) && args.length === 2) ||
+        (action === "diff" && name) || (action === "cherry-pick" && args.length === 3)) {
+      const run = child?.[1] ?? retained;
+      if (!run || self) throw new Error("No matching helper or retained run");
+      if (action === "commits") return runCommits(owner.repoId, run);
+      if (action === "diff") return runDiff(owner.repoId, run, args.slice(2), owner.controller.signal, owner.nativeSession);
+      if (action === "merge" || action === "cherry-pick" || action === "discard") {
+        if (!selectedParent || run.exitCode === undefined || this.continuing.has(run.runId) || this.integrating) throw new Error("Select the parent and finish the run before integrating");
+        this.integrating = true;
+        this.continuing.add(run.runId);
+        try {
+          return await integrateRun(owner.repoId, owner.root, run, action, text, owner.controller.signal, owner.foreground, peers);
+        } finally {
+          this.continuing.delete(run.runId);
+          this.integrating = false;
+        }
+      }
+      if (action === "changes") {
+        const range = rangeFor(run, text === "--latest");
+        const result = await runChanges(owner.repoId, range, false, peers());
+        if (text === "--storage") return { ...result.changes.summary.storage, files: result.storageFiles,
+          truncated: result.storageFiles.length < result.changes.summary.files };
+        return result.changes;
+      }
+      if (!selectedParent || !owner.review) throw new Error("Select the parent terminal for review");
+      owner.review(record(run));
+      return { opened: run.runId };
+    }
+    if (action === "send" && args.length === 3 && text.trim() && text.length <= 4096) {
+      if (self && name === "parent") {
+        this.output(id);
+        this.report(self, text);
+      } else {
+        if (!child || child[1].exitCode !== undefined) throw new Error("No running recipient");
+        if (child[1].durableId) throw new Error("Durable tasks use final reports. Resume with a follow-up after exit.");
+        const messages = this.inbox.get(child[0]) ?? [];
+        if (messages.length >= 32) throw new Error("Recipient inbox full");
+        child[1].lastQueuedAt = Date.now();
+        messages.push({ from: "parent", text });
+        this.inbox.set(child[0], messages);
+      }
+      return { queued: true };
+    }
+    let seconds = 30;
+    if (action === "wait") {
+      if (args.length === 4 && text === "--timeout") seconds = Number(args[3]);
+      else if (args.length !== 2) throw new Error("Expected wait <name|--any|--all|--attention> [--timeout seconds]");
+      if (!Number.isInteger(seconds) || seconds < 1 || seconds > 600) throw new Error("Choose 1 to 600 seconds");
+      if (["--any", "--attention", "--all"].includes(name)) {
+        const deadline = Date.now() + seconds * 1000;
+        const stream = this.events(id);
+        for (;;) {
+          const group = jobs.filter(([key, job]) => this.children.get(key) === job).map(([, job]) => this.describe(job));
+          if (name === "--attention" && selectedParent) {
+            const interrupted = this.retained().filter(run => run.state === "interrupted" && !run.parentId);
+            if (interrupted.length) return { reason: "attention", jobs: [...group, ...interrupted] };
+          }
+          const finished = group.every(job => job.state === "exited");
+          const attention = group.some(job => job.activity === "blocked" || job.activity === "error" || job.exitCode || (job.exitCode === 0 && !job.reported));
+          const unread = !!this.inbox.get(id)?.length;
+          const reason = group.length !== jobs.length ? "closed" : !group.length ? (unread && name !== "--all" ? "report" : "empty")
+            : name === "--all" ? finished && "all"
+            : attention ? "attention" : unread ? "report" : finished ? "all"
+            : name === "--any" && group.some(job => job.state === "exited") && "exit";
+          const remaining = deadline - Date.now();
+          if (reason || remaining <= 0) return { reason: reason || "timeout", jobs: group };
+          await stream.changed(owner.controller.signal, remaining);
+        }
+      }
+    }
+    if (action === "wait" && !child && name?.startsWith("@") && this.inbox.get(id)?.some(message => message.runId === name)) {
+      return this.receive(id, name)[0];
+    }
+    if (!child || (args.length !== 2 && action !== "wait")) throw new Error("Check the helper name and crab terminal --help");
+    const [childId, job] = child;
+    if (action === "stop" && job.exitCode === undefined) {
+      await window.crab.termKill(childId);
+      return { stopping: name };
+    }
+    if (action !== "wait") throw new Error("Expected wait or stop for a running helper");
+    if (job.wake) throw new Error("Already waiting for this helper");
+    const messages = () => this.inbox.get(id);
+    const index = () => messages()?.findIndex(item => item.runId === job.runId) ?? -1;
+    if (index() < 0 && job.exitCode === undefined) {
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(() => job.wake?.(), seconds * 1000);
+        const wake = () => {
+          owner.controller.signal.removeEventListener("abort", wake);
+          clearTimeout(timer);
+          delete job.wake;
+          resolve();
+        };
+        job.wake = wake;
+        owner.controller.signal.addEventListener("abort", wake, { once: true });
+      });
+      owner.controller.signal.throwIfAborted();
+    }
+    if (index() >= 0) return this.receive(id, job.runId)[0];
+    if (!this.children.has(childId)) throw new Error("Terminal closed");
+    return job.exitCode === undefined ? { timeout: true } : this.describe(job);
+  }
+
+  private async run(parent: string, args: string[], owner: Owner, retained?: AgentRun) {
+    const [, bg, flag, name, ...rest] = args;
+    if (bg !== "--bg" || flag !== "--name" || !name || !/^[a-zA-Z0-9][\w-]{0,31}$/.test(name) || name === "parent") {
+      throw new Error("Expected run --bg --name <name> [--worktree <branch>|--shared] [--model <model>] <codex|claude> <task>");
+    }
+    for (const job of this.children.values()) {
+      if (job.parent === parent && job.name === name && job.runId !== retained?.runId) throw new Error("Helper name already in use");
+    }
+    const suffix = name + "-" + crypto.randomUUID().slice(0, 8);
+    const durable = retained ? !!retained.durableId : rest[0] === "--durable";
+    if (durable && !retained) rest.shift();
+    const keepReport = retained?.keepReport || (durable && rest[0] === "--keep-report") || undefined;
+    if (keepReport && !retained) rest.shift();
+    const session = args[0] === "resume" ? retained?.session : undefined;
+    const shared = rest[0] === "--shared";
+    if (durable && shared) throw new Error("Durable helpers require an isolated worktree");
+    if (durable && this.history.filter(run => run.durableId && run.exitCode === undefined && this.owns(run.durableId)).length >= runLimit) {
+      throw new Error("Finish another durable task first");
+    }
+    let branch: string | undefined;
+    if (retained) branch = retained.branch;
+    else if (shared) rest.shift();
+    else {
+      branch = rest[0] === "--worktree" ? rest.splice(0, 2)[1] : "codex/" + suffix;
+      if (!validBranch(branch)) {
+        throw new Error("Invalid worktree branch");
+      }
+    }
+    let model = retained?.model;
+    if (rest[0] === "--model") {
+      model = rest.splice(0, 2)[1];
+      if (!model || !modelName.test(model)) throw new Error("Invalid model name");
+    }
+    const [agent, task] = rest;
+    if (rest.length !== 2 || (agent !== "codex" && agent !== "claude") ||
+        !task.trim() || task.length > 600 || /[\p{Cc}\p{Bidi_Control}]/u.test(task)) {
+      throw new Error("Choose codex or claude and quote a task of up to 600 characters");
+    }
+    const check = () => {
+      if (owner.controller.signal.aborted || !owner.foreground()) throw new Error("Parent terminal no longer active");
+    };
+    const agents = await window.crab.termAgentList();
+    if (!agents.some(a => a.binary === agent && a.available)) throw new Error(agent + " CLI unavailable");
+    if (branch && !(await window.crab.getCapabilities(owner.repoId)).canWorktree) throw new Error("Worktrees unavailable");
+    let base = retained?.base;
+    let cwd = retained ? retained.cwd : shared ? owner.root : owner.root.replace(/[\\/]+$/, "") + "-crab-" + suffix;
+    const destination = session ? "the existing worktree on " + branch + " using CLI session " + session : retained ? "the existing worktree on " + branch + " with a new task and no prior conversation" : branch ? "a new pointer-only worktree at " + (owner.isolated?.head ?? "HEAD") + " on " + branch : "your current checkout including local changes";
+    check();
+    const label = model ? agent + " (" + model + ")" : agent;
+    const permissions = durable ? "This task keeps running after Desktop closes. Its final answer returns to Agent runs." : agent === "claude"
+      ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
+      : "Codex uses its configured permissions and provider.";
+    const retention = keepReport ? "\nSave the final report locally until read. It may contain sensitive data." : "";
+    const source = owner.isolated;
+    const preview = source ? "\nRevision " + source.head + (source.patch ? "\nCopy this patch into the new worktree only?\n" + source.patch.text : "") : "";
+    const approved = await requestConfirmation(
+      "Run " + label + " as " + name + " in " + destination + "?\n" + cwd + "\n" + permissions + retention + "\nTask: " + task + preview, owner.controller.signal,
+    );
+    if (!approved) throw new Error("Launch declined or expired");
+    check();
+    let taskBase: string | undefined;
+    if (retained) {
+      taskBase = await verifyRun(owner.repoId, retained);
+    } else if (branch) {
+      const result = await rpc.gitWorktreeAdd(owner.repoId, {
+        path: cwd, branch, create_branch: true, start_point: source?.head ?? "HEAD", hydration: "pointers_only",
+      });
+      if (!result.created || !result.path) throw new Error("Worktree was not created");
+      cwd = result.path;
+      if (isCommit(result.worktree?.head)) base = result.worktree.head;
+    }
+    try {
+      check();
+      if (source && base !== source.head) throw new Error("The new worktree does not match the approved revision.");
+      if (source?.patch && branch) {
+        await window.crab.termPatch(owner.repoId, source.patch.selection, { cwd, branch, patch: source.patch.text });
+        check();
+      }
+      const { id } = await window.crab.termSpawn({
+        cwd, ownerPath: owner.ownerPath, sessionType: durable ? "daemon" : "in-process",
+        helper: { agent, task, model, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
+      });
+      if (owner.controller.signal.aborted) {
+        await window.crab.termKill(id);
+        throw new Error("Parent terminal closed");
+      }
+      const startedAt = Date.now();
+      const job: Helper = { runId: retained?.runId ?? "@" + crypto.randomUUID(), agent, model, startedAt,
+        tasks: retained?.tasks, taskBase: taskBase ?? base, keepReport, ownerPath: owner.ownerPath,
+        lastActivityAt: startedAt, parent, name, cwd, branch, base, session, reported: false,
+        ...(durable ? { durableId: id, parentId: parent } : {}) };
+      this.remember(job);
+      this.children.set(id, job);
+      this.track(id, job);
+      owner.append(helperTab(id, job));
+      return this.describe(job);
+    } catch (error) {
+      if (!branch) throw error;
+      throw new Error(String(error) + ". Worktree retained at " + cwd);
+    }
+  }
+
+  restore(run: AgentRun, parent: string, result: AgentResult, ownerPath: string) {
+    const id = run.durableId!;
+    const job: Helper = { ...run, draft: run.savedDraft, ownerPath, reported: false, parent, parentId: parent, session: result.session ?? run.session, lastActivityAt: Date.now() };
+    this.remember(job);
+    this.children.set(id, job);
+    if (result.exitCode === undefined) this.track(id, job);
+    return helperTab(id, job);
+  }
+
+  exit(id: string, code: number, result?: AgentResult | null) {
+    const job = this.children.get(id);
+    if (!job) {
+      this.close(id);
+      return;
+    }
+    const snapshot = result?.snapshot;
+    if (job.branch && !job.tip && snapshot?.branch === job.branch && isCommit(snapshot.head) && job.taskBase) {
+      // Never substitute today's branch head for the process owner's exit snapshot.
+      job.tip = snapshot.head;
+      job.tasks = [...job.tasks ?? [], { start: job.taskBase, end: job.tip, time: job.startedAt,
+        files: snapshot.files, truncated: snapshot.truncated }].slice(-16);
+    }
+    this.tracking.delete(id);
+    job.exitCode = code;
+    job.output = result?.output;
+    job.session = result?.session ?? job.session;
+    if (!job.reported && result?.report && code === 0) {
+      try { this.report(job, result.report); }
+      catch { this.notify?.(job.name, true); }
+    }
+    this.events(job.parent).send({ type: "exit", name: job.name, runId: job.runId, exitCode: code });
+    this.remember(job);
+    job.wake?.();
+    this.inbox.delete(id);
+    // A CLI can exit successfully after denying its own tool request.
+    return job.reported;
+  }
+
+  close(id: string, detach = false) {
+    this.streams.get(id)?.close();
+    this.streams.delete(id);
+    this.tracking.delete(id);
+    this.launching.get(id)?.abort();
+    this.launching.delete(id);
+    if (this.inbox.delete(id)) this.countReports();
+    for (const [key, job] of this.children) {
+      if (key !== id && job.parent !== id) continue;
+      if (key !== id && job.exitCode === undefined && !(detach && job.durableId)) void window.crab.termKill(key);
+      job.wake?.();
+      this.tracking.delete(key);
+      this.children.delete(key);
+      this.streams.get(job.parent)?.send({ type: "closed", name: job.name, runId: job.runId });
+      this.inbox.delete(key);
+      this.countReports();
+    }
+  }
+}
+
+
+function helperTab(id: string, job: Helper): LeafTab {
+  return { id, title: job.name, shell: "", cwd: job.cwd, helper: true, presetName: job.name,
+    resolvedSessionType: job.durableId ? "daemon" : "in-process" };
+}

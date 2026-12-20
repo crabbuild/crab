@@ -852,6 +852,28 @@ describe("DaemonServer", () => {
       socket.destroy();
     });
 
+    it("keeps completed agents out of shell checkpoints and never restarts them on attach", async () => {
+      const paths = createServerPaths(tmpDir);
+      const history = vi.fn();
+      server = new DaemonServer({ ...paths, spawnSubprocess: spawner, idleTimeoutMs: 0,
+        hooks: { onSessionCreated: history, onSessionData: history, onCheckpointRequested: history, onSessionExit: history } });
+      await server.start();
+      const socket = await connectSocket(paths.socketPath);
+      const sessionId = "agent";
+      try {
+        await sendHello(socket, server.authToken);
+        await sendRequest(socket, { id: "1", type: "launchAgent",
+          payload: { sessionId, cols: 80, rows: 24, agent: "claude", command: "claude", args: ["-p", "task"] } });
+        spawned[0].emitData('{"type":"result","result":"ready"}\n');
+        await sendRequest(socket, { id: "2", type: "checkpoint", payload: { sessionId } });
+        spawned[0].emitExit(0);
+        const reply = await sendRequest(socket, { id: "3", type: "agentResult", payload: { sessionId, attach: true } });
+        expect(reply).toMatchObject({ ok: true, payload: { exitCode: 0, report: "ready" } });
+        expect(spawned).toHaveLength(1);
+        expect(history).not.toHaveBeenCalled();
+      } finally { socket.destroy(); }
+    });
+
     it("calls onSessionData with byte length (not the data) when output arrives", async () => {
       vi.useRealTimers();
 

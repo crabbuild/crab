@@ -713,12 +713,20 @@ declare global {
       getCapabilities: (repoId: string) => Promise<CapabilitySet>;
       // Dialogs (prompt/confirm replacements for sandboxed renderer)
       // Terminal — object-based API
+      termRunHistory: (key: string) => Promise<{ agentRuns?: unknown }>;
+      termWorktrees: (id: string) => ReturnType<typeof import("../services/terminal-worktrees").worktreeStates>;
+      termStorage: typeof import("../services/terminal-worktrees").compareStorage;
+      termPatch: typeof import("../services/terminal-worktrees").selectedPatch;
+      termReview: typeof import("../services/terminal-worktrees").reviewCheckout;
+      termAgentAck: (id: string, owner: string) => Promise<void>;
+      termAgentResult: (id: string, owner: string, attach?: boolean) => Promise<import("../services/terminal-agent-output").AgentResult | null>;
       termAgentList: () => Promise<import("../services/terminal-agent-command").DetectedAgent[]>;
       termAgentCommand: (type: string, args: string[]) => Promise<{ command: string; env?: Record<string, string> }>;
       termSpawn: {
         // New object-based overload
         (opts: {
           cwd: string;
+          helper?: import("../services/terminal-agent-command").TerminalHelperCommand;
           ownerPath?: string;
           sessionType?: "daemon" | "in-process";
           shell?: string;
@@ -734,7 +742,7 @@ declare global {
       termListShells: () => Promise<string[]>;
       termPoolHint: (cwd: string) => Promise<void>;
       termSaveState: (state: { persistenceKey: string; layout: unknown; scrollbackData: Record<string, string> }) => Promise<{ success: boolean; error?: string }>;
-      termRestoreState: (persistenceKey: string) => Promise<{ layout: unknown | null; scrollbackData: Record<string, string> }>;
+      termRestoreState: (persistenceKey: string) => Promise<{ agentRuns?: unknown; layout: unknown | null; scrollbackData: Record<string, string> }>;
       termNotify: (req: { title: string; body: string; terminalId: string }) => void;
       termLogPath: (sessionId: string) => Promise<{ path: string; exists: boolean; sizeBytes: number }>;
       termLogRead: (sessionId: string) => Promise<{ content: string | null; error: string | null }>;
@@ -791,6 +799,9 @@ declare global {
       // Subscribe to live PTY mode updates pushed from the main process.
       onPtyMode: (listener: (mode: { daemonReady: boolean; breakerOpen: boolean; configuredMode: "auto" | "daemon" | "in-process" }) => void) => () => void;
       onTermLogError: (listener: (evt: { sessionId: string; error: string }) => void) => () => void;
+      focusTerminal: (id: string | null) => Promise<void>;
+      onTermHelper: (listener: (id: string, args: string[], controller: AbortController) => Promise<unknown> | undefined) => () => void;
+      onTermShow: (listener: (id: string, view: string) => void) => () => void;
       onTermData: (listener: (evt: { id: string; data: string }) => void) => () => void;
       onTermExit: (listener: (evt: { id: string; exitCode: number }) => void) => () => void;
       onTermSaveRequest: (listener: () => Promise<void>) => () => void;
@@ -1349,8 +1360,11 @@ export const rpc = {
       { repo_id, ...opts },
     ),
 
-  gitWorktreeRemove: (repo_id: string, path: string, opts: { force?: boolean } = {}) =>
-    call<{ removed: string }>("git_worktree_remove", { repo_id, path, ...opts }),
+  gitWorktreeRemove: (repo_id: string, path: string, opts: { force?: boolean; merged?: import("../services/terminal-worktrees").RemovalTarget } = {}) =>
+    call<{ removed: string }>("git_worktree_remove", { repo_id, path, ...opts }).then(result => {
+      window.dispatchEvent(new CustomEvent("crab:worktree-removed", { detail: { repo_id, path } }));
+      return result;
+    }),
 
   gitWorktreeMove: (repo_id: string, old_path: string, new_path: string) =>
     call<{ old_path: string; new_path: string }>("git_worktree_move", {
@@ -2060,6 +2074,7 @@ export interface ForgeIssue {
 }
 
 export type PullRequestStatus =
+  | "closed"
   | "draft"
   | "open"
   | "approved"

@@ -43,6 +43,7 @@ export interface CreateOrAttachOptions {
   cwd?: string;
   env?: Record<string, string>;
   command?: string;
+  agent?: { args: string[]; transform: (data: string) => string };
   shell?: string;
   startupCommand?: string;
   shellReadySupported?: boolean;
@@ -478,7 +479,7 @@ export class TerminalHost {
     const args = !opts.command && process.platform !== "win32" && loginShell ? ["--login"] : [];
     const subprocess = this.spawnSubprocess({
       file,
-      args,
+      args: opts.agent?.args ?? args,
       cols,
       rows,
       cwd: opts.cwd,
@@ -493,6 +494,7 @@ export class TerminalHost {
       rows,
       cwd: opts.cwd ?? null,
       subprocess,
+      transform: opts.agent?.transform,
       shellReadySupported,
       onExit: (sessionId, exitCode) => {
         if (this.sessions.get(sessionId) === session) {

@@ -52,6 +52,7 @@ export function sessionBelongsToRepoPath(
   const repoPrefix = repoPath + "@@";
   const separator = session.sessionId.lastIndexOf("@@");
   const rendererId = session.sessionId.slice(separator + 2);
+  if (rendererId.startsWith("term-a-")) return false;
   // UUID sessions have explicit repository/task ownership. Cwd changes must
   // not make them appear in another repository's session list.
   if (separator >= 0 && /^term-d-[0-9a-f-]{36}$/.test(rendererId)) {
@@ -111,11 +112,12 @@ export function registerTerminalSessionIpc(
     if (!session) throw new Error("Terminal session is not available for this repository");
     const id = rendererIdFromDaemonSessionId(sessionId, repoPath);
     const result = await client.request<CreateOrAttachResult>("createOrAttach", {
+      ...(router.terminalChallenge ? { challenge: router.terminalChallenge } : {}),
       sessionId, cols: session.cols ?? 120, rows: session.rows ?? 30,
       cwd: session.cwd ?? session.initialCwd ?? undefined,
     });
     bridge.registerMapping(id, sessionId, repoPath);
-    router.registerSession(id, "daemon");
+    router.registerSession(id, "daemon", result.terminalProof);
     return {
       id, daemonSessionId: sessionId,
       snapshot: result.snapshot ? snapshotReplayData(result.snapshot) : null,

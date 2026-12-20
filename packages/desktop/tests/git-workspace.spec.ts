@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GitWorkspace } from "../services/git-workspace";
@@ -43,6 +43,33 @@ it("restores tracked edits across restart without changing the index, stash or u
   expect(git("show", ":test.txt")).toBe("staged");
   expect(git("stash", "list")).toBe("");
   expect(await reopened.compare(point.ref, (await reopened.checkpoints())[0].ref)).toHaveLength(1);
+});
+
+it("checkpoints the clean tip after an edit is reverted outside Git", async () => {
+  put("manual edit");
+  put("base");
+  utimesSync(join(root, "test.txt"), 1, 1);
+  await workspace.checkpoint("merge");
+  expect(await workspace.checkpoints()).toMatchObject([{ sha: git("rev-parse", "HEAD"), reason: "merge" }]);
+});
+
+it("saves conflict markers before agent launch without resolving the index or adding private files", async () => {
+  git("switch", "-qc", "topic");
+  put("incoming");
+  git("commit", "-qam", "incoming");
+  git("switch", "-q", "main");
+  put("ours");
+  git("commit", "-qam", "ours");
+  expect(() => git("merge", "topic")).toThrow();
+  const stages = git("ls-files", "--unmerged");
+  const markers = readFileSync(join(root, "test.txt"), "utf8");
+  writeFileSync(join(root, "private"), "untracked");
+  await workspace.checkpoint("agent");
+  const [point] = await workspace.checkpoints();
+  expect(git("ls-tree", "--name-only", point.sha)).toBe("test.txt");
+  expect(git("show", point.sha + ":test.txt")).toBe(markers.trim());
+  expect(git("ls-files", "--unmerged")).toBe(stages);
+  expect(readFileSync(join(root, "test.txt"), "utf8")).toBe(markers);
 });
 
 it("retains deleted branch tips in their owning worktree", async () => {

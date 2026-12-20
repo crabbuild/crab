@@ -30,6 +30,7 @@ export interface LeafTab {
   title: string;
   shell: string;
   cwd?: string;
+  helper?: boolean;
   presetName?: string;
   resolvedSessionType?: "daemon" | "in-process";
   sshRemote?: {

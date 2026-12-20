@@ -139,7 +139,7 @@ pub async fn forge_list_prs(work_dir: &Path) -> Result<Value> {
                 match pr.state {
                     PrState::Open => "open",
                     PrState::Merged => "merged",
-                    PrState::Closed => "open", // closed but not merged
+                    PrState::Closed => "closed",
                 }
             };
             json!({
@@ -206,7 +206,7 @@ pub async fn forge_pr_detail(work_dir: &Path, p: ForgePrDetailParams) -> Result<
         match detail.state {
             PrState::Open => "open",
             PrState::Merged => "merged",
-            PrState::Closed => "open",
+            PrState::Closed => "closed",
         }
     };
 
@@ -246,6 +246,7 @@ pub async fn forge_pr_detail(work_dir: &Path, p: ForgePrDetailParams) -> Result<
         "author": detail.author,
         "status": status,
         "source_branch": detail.head_branch,
+        "head_sha": detail.head_sha,
         "target_branch": detail.base_branch,
         "created_at": detail.created_at,
         "updated_at": detail.updated_at,

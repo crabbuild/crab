@@ -6,6 +6,7 @@
  * the app profile by repository or task identity via IPC to the main process.
  */
 
+import type { AgentRun } from "./terminal-runs";
 import { createLeaf, deserializeTree, findLeaf, getAllLeaves, serializeTree, type LeafTab, type SplitNode } from "./terminal-split-tree";
 
 // ── Types ───────────────────────────────────────────────────────────
@@ -24,6 +25,7 @@ export interface PersistedSession {
 }
 
 export interface PersistedLayout {
+  agentRuns?: AgentRun[];
   version: number;
   tabs: PersistedSession[];
   splits: SplitArrangement[];
@@ -313,7 +315,12 @@ function validateSplitArrangement(data: unknown): SplitArrangement | null {
 }
 
 export function captureLayout(tree: SplitNode, activePaneId: string, cwd: (tab: LeafTab) => string): PersistedLayout {
-  const leaves = getAllLeaves(tree);
+  // Restoring an ephemeral helper as a shell would silently replace the job.
+  const leaves = getAllLeaves(tree).map(leaf => {
+    const tabs = leaf.tabs.filter(tab => !tab.helper);
+    const activeTab = tabs.some(tab => tab.id === leaf.activeTab) ? leaf.activeTab : tabs[0]?.id ?? null;
+    return { ...leaf, tabs, activeTab };
+  });
   const tabs = leaves.flatMap(leaf => leaf.tabs);
   const active = findLeaf(tree, activePaneId) ?? leaves[0];
   const arrangement = serializeTree(tree);

@@ -1,3 +1,5 @@
+import { AskAgent } from "../components/PresetDropdown";
+import { rememberSelection } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { repositoryTreeTheme } from "@/lib/repository-tree-theme";
@@ -240,6 +242,9 @@ export function CommitDetailView({
             </div>
           </div>
           <div className="flex shrink-0 gap-1">
+            <AskAgent task="commit" prepare={() => rememberSelection(repo.repo_id, {
+              commit: selectedSha, diff: { comparison: "commit", base: changes.commit.parents[0] ?? null, head: selectedSha },
+            })} />
             <Button variant="outline"
               type="button"
               className="text-xs"

@@ -1,3 +1,5 @@
+import { requestPrompt, requestConfirmation } from "../lib/application-dialogs";
+import { useTerminalAttention } from "../lib/terminal-attention";
 import { Button } from "@/components/ui/button";
 import { Combobox } from "@/components/ui/combobox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -794,6 +796,7 @@ function RepoSidebarEntry({
   onOpenWorktreePath,
   dragHandleProps,
 }: RepoEntryProps) {
+  const attention = useTerminalAttention(repo.repo_id);
   const [expanded, setExpanded] = useState(() => !!(repo.path && expandedPaths.has(repo.path)));
   const [worktrees, setWorktrees] = useState<WorktreeEntry[] | null>(null);
   const [wtLoading, setWtLoading] = useState(false);
@@ -858,12 +861,13 @@ function RepoSidebarEntry({
     }
   }
 
-  async function handleRemove(wtPath: string, isLocked: boolean) {
+  async function handleRemove(wtPath: string) {
+    if (!await requestConfirmation("Remove this worktree and keep its branch?\n" + wtPath)) return;
     setBusy(true);
     setWtError(null);
     setWtErrorPath(null);
     try {
-      await rpc.gitWorktreeRemove(repo.repo_id, wtPath, { force: isLocked });
+      await rpc.gitWorktreeRemove(repo.repo_id, wtPath);
       fetchWorktrees();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -875,7 +879,8 @@ function RepoSidebarEntry({
   }
 
   async function handleForceRemove() {
-    if (!wtErrorPath) return;
+    if (!wtErrorPath || await requestPrompt("Force removal permanently deletes local files in " + wtErrorPath +
+      ". Type REMOVE to continue.") !== "REMOVE") return;
     setBusy(true);
     setWtError(null);
     setWtErrorPath(null);
@@ -977,6 +982,7 @@ function RepoSidebarEntry({
           <span className={clsx("min-w-0 flex-1 truncate font-medium", repo.deferred && "opacity-60")}>
             {repo.label}
           </span>
+          {attention && <span title={"Terminal · " + attention.label} className={"max-w-48 truncate " + (attention.urgent ? "text-warning" : "text-muted-foreground")}>{attention.label}</span>}
           {linkedWorktrees.length > 0 && (
             <span className="shrink-0 rounded bg-primary/15 px-1.5 py-0.5 text-[9px] font-medium text-primary">
               {linkedWorktrees.length + 1}
@@ -1146,7 +1152,7 @@ function RepoSidebarEntry({
                           size="compact"
                           type="button"
                           className="rounded p-0.5 text-muted-foreground hover:text-destructive hover:bg-accent"
-                          onClick={(e) => { e.stopPropagation(); handleRemove(wt.path, wt.is_locked); }}
+                          onClick={(e) => { e.stopPropagation(); handleRemove(wt.path); }}
                           disabled={busy}
                           title="Remove worktree"
                           aria-label="Remove worktree"

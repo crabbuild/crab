@@ -1,89 +1,39 @@
 import { Button } from "@/components/ui/button";
-import { useCallback, useEffect, useState } from "react";
-import clsx from "clsx";
+import { useState } from "react";
 import {
   CheckCircle2,
   AlertTriangle,
   Circle,
   Snowflake,
-  Ban,
   RefreshCw,
   Play,
 } from "lucide-react";
-import { rpc } from "../../ipc";
+import { StatusBadge } from "./StatusBadge";
 import type {
   WorkflowStatusReport,
   StageStatusEntry,
 } from "../../lib/workflow-types";
 
 interface Props {
-  repoId: string;
-  workflowPath: string | null;
+  report: WorkflowStatusReport | null;
+  loading: boolean;
+  error: string | null;
+  disabled: boolean;
+  onRefresh: () => void;
   onRunOutdated: (stages: string[]) => void;
-  onRunAll: () => void;
 }
 
-const statusConfig: Record<
-  string,
-  { icon: typeof Circle; color: string; label: string }
-> = {
-  // snake_case keys (TypeScript type convention)
-  up_to_date: { icon: CheckCircle2, color: "text-success", label: "Up to date" },
-  outdated: { icon: AlertTriangle, color: "text-warning", label: "Outdated" },
-  not_run: { icon: Circle, color: "text-muted-foreground", label: "Not run" },
-  frozen: { icon: Snowflake, color: "text-info", label: "Frozen" },
-  conditional_skip: { icon: Ban, color: "text-muted-foreground", label: "Skipped" },
-  // PascalCase keys (serde default serialization from Rust backend)
-  UpToDate: { icon: CheckCircle2, color: "text-success", label: "Up to date" },
-  Outdated: { icon: AlertTriangle, color: "text-warning", label: "Outdated" },
-  NotRun: { icon: Circle, color: "text-muted-foreground", label: "Not run" },
-  Frozen: { icon: Snowflake, color: "text-info", label: "Frozen" },
-  ConditionalSkip: { icon: Ban, color: "text-muted-foreground", label: "Skipped" },
-};
-
-const fallbackStatus = { icon: Circle, color: "text-muted-foreground", label: "Unknown" };
-
-export function StatusDashboard({ repoId, workflowPath, onRunOutdated, onRunAll }: Props) {
-  const [report, setReport] = useState<WorkflowStatusReport | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const fetchStatus = useCallback(async () => {
-    if (!workflowPath) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await rpc.workflowStatus(repoId, workflowPath);
-      setReport(result);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [repoId, workflowPath]);
-
-  useEffect(() => {
-    fetchStatus();
-  }, [fetchStatus]);
-
+export function StatusDashboard({ report, loading, error, disabled, onRefresh, onRunOutdated }: Props) {
   const outdatedStages = report?.stages.filter((s) => s.status === "outdated") ?? [];
   const upToDateCount = report?.stages.filter((s) => s.status === "up_to_date").length ?? 0;
   const notRunCount = report?.stages.filter((s) => s.status === "not_run").length ?? 0;
   const frozenCount = report?.stages.filter((s) => s.status === "frozen").length ?? 0;
 
-  if (!workflowPath) {
-    return (
-      <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-        No workflow file loaded.
-      </div>
-    );
-  }
-
   return (
     <div className="flex h-full flex-col">
       {/* Summary bar */}
-      <div className="flex items-center gap-4 border-b border-border px-4 py-3">
-        <div className="flex flex-1 items-center gap-3 text-xs">
+      <div className="flex flex-wrap items-center gap-4 border-b border-border px-4 py-3">
+        <div className="flex flex-1 flex-wrap items-center gap-3 text-xs">
           {upToDateCount > 0 && (
             <span className="flex items-center gap-1 text-success">
               <CheckCircle2 size={12} /> {upToDateCount} up-to-date
@@ -111,24 +61,14 @@ export function StatusDashboard({ repoId, workflowPath, onRunOutdated, onRunAll 
             <Button variant="default"
               type="button"
               className="flex items-center gap-1 text-xs"
+              disabled={disabled || loading}
               onClick={() => onRunOutdated(outdatedStages.map((s) => s.name))}
             >
               <Play size={12} /> Run Outdated
             </Button>
           )}
-          <Button variant="outline"
-            type="button"
-            className="flex items-center gap-1 text-xs"
-            onClick={onRunAll}
-          >
-            <Play size={12} /> Run All
-          </Button>
-          <Button variant="outline"
-            type="button"
-            className="flex items-center gap-1 text-xs"
-            onClick={fetchStatus}
-            disabled={loading}
-          >
+          <Button variant="outline" type="button" className="flex items-center gap-1 text-xs"
+            onClick={onRefresh} disabled={loading || disabled}>
             <RefreshCw size={12} className={loading ? "animate-spin" : ""} /> Refresh
           </Button>
         </div>
@@ -136,14 +76,14 @@ export function StatusDashboard({ repoId, workflowPath, onRunOutdated, onRunAll 
 
       {/* Error state */}
       {error && (
-        <div className="border-b border-border bg-destructive/10 px-4 py-2 text-xs text-destructive">
+        <div role="alert" className="break-words border-b border-border bg-destructive/10 px-4 py-2 text-xs text-destructive">
           {error}
         </div>
       )}
 
       {/* Stage table */}
       <div className="flex-1 overflow-y-auto">
-        {report && (
+        {report && report.stages.length > 0 && (
           <table className="w-full text-xs">
             <thead>
               <tr className="border-b border-border text-left text-muted-foreground">
@@ -161,9 +101,9 @@ export function StatusDashboard({ repoId, workflowPath, onRunOutdated, onRunAll 
           </table>
         )}
 
-        {!report && !loading && !error && (
-          <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-            Run the pipeline once to see status.
+        {!error && !report?.stages.length && (
+          <div role="status" className="flex h-full items-center justify-center text-sm text-muted-foreground">
+            {loading ? "Checking workflow status…" : disabled ? "Status updates after saving or running." : "No stages in this workflow."}
           </div>
         )}
       </div>
@@ -172,27 +112,21 @@ export function StatusDashboard({ repoId, workflowPath, onRunOutdated, onRunAll 
 }
 
 function StageRow({ stage }: { stage: StageStatusEntry }) {
-  const config = statusConfig[stage.status] ?? fallbackStatus;
-  const Icon = config.icon;
   const [expanded, setExpanded] = useState(false);
 
   const hasDetails = stage.changed_deps.length > 0 || stage.changed_params.length > 0;
 
   return (
     <>
-      <tr
-        className={clsx(
-          "border-b border-border/50 hover:bg-accent",
-          hasDetails && "cursor-pointer",
-        )}
-        onClick={() => hasDetails && setExpanded(!expanded)}
-      >
-        <td className="px-4 py-2 font-mono text-foreground">{stage.name}</td>
+      <tr className="border-b border-border/50 hover:bg-accent">
+        <td className="max-w-xs break-words px-4 py-2 font-mono text-foreground">
+          {hasDetails ? <Button variant="link" size="compact" aria-expanded={expanded}
+            className="h-auto max-w-full whitespace-normal break-all px-0" onClick={() => setExpanded(!expanded)}>
+            {stage.name}
+          </Button> : stage.name}
+        </td>
         <td className="px-4 py-2">
-          <span className={clsx("flex items-center gap-1.5", config.color)}>
-            <Icon size={12} />
-            {config.label}
-          </span>
+          <StatusBadge status={stage.status} showLabel />
         </td>
         <td className="px-4 py-2 text-muted-foreground">
           {stage.changed_deps.length > 0 && (

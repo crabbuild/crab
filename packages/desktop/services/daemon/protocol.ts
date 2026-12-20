@@ -52,6 +52,7 @@ export interface HelloResponse {
 
 /** Payload for createOrAttach requests. */
 export interface CreateOrAttachPayload {
+  challenge?: string;
   sessionId: string;
   cols: number;
   rows: number;
@@ -65,6 +66,7 @@ export interface CreateOrAttachPayload {
 
 /** Result of a createOrAttach operation. */
 export interface CreateOrAttachResult {
+  terminalProof?: string;
   isNew: boolean;
   snapshot: TerminalSnapshot | null;
   pid: number | null;
@@ -115,6 +117,8 @@ export interface ColdRestoreResumeResult {
 /** Union of all client → daemon requests on the control socket. */
 export type DaemonRequest =
   | { id: string; type: "createOrAttach"; payload: CreateOrAttachPayload }
+  | { id: string; type: "launchAgent"; payload: CreateOrAttachPayload & { agent: "codex" | "claude"; keepReport?: boolean; args: string[]; command: string } }
+  | { id: string; type: "agentResult"; payload: { sessionId: string; attach: boolean } }
   | { id: string; type: "write"; payload: { sessionId: string } }
   | { id: string; type: "resize"; payload: { sessionId: string; cols: number; rows: number } }
   | { id: string; type: "detach"; payload: { sessionId: string } }

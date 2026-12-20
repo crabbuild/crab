@@ -15,8 +15,11 @@ import { OpenRepo } from "../state";
 
 interface Props {
   repo: OpenRepo;
-  /** Paths of files that are fully or partially staged. Used to detect notebooks. */
-  stagedPaths: string[];
+  stagedCount: number;
+  wholeFiles: string[];
+  partialNotebook: boolean;
+  blocked: boolean;
+  onTracked: () => void;
   /** Called after a successful commit so the parent can refresh status + timeline. */
   onCommitSuccess: (sha: string) => void;
 }
@@ -103,7 +106,7 @@ function clearDraft(repoId: string): void {
 
 // --- Component ---
 
-export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
+export function CommitComposer({ repo, stagedCount, wholeFiles, partialNotebook, blocked, onTracked, onCommitSuccess }: Props) {
   const [draft, dispatch] = useReducer(draftReducer, repo.repo_id, loadDraft);
   const [committing, setCommitting] = useState(false);
   const [toast, setToast] = useState<{ kind: "info" | "error"; text: string } | null>(null);
@@ -117,8 +120,8 @@ export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
   const stripNotebookOutputs = settings.stripNotebookOutputs;
   // Detect staged notebooks.
   const stagedNotebooks = useMemo(
-    () => stagedPaths.filter((p) => p.endsWith(".ipynb")),
-    [stagedPaths],
+    () => wholeFiles.filter((p) => p.endsWith(".ipynb")),
+    [wholeFiles],
   );
 
   // --- Large-file pre-commit check ---
@@ -128,11 +131,12 @@ export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
   const [trackingInProgress, setTrackingInProgress] = useState(false);
 
   useEffect(() => {
-    if (stagedPaths.length === 0 || thresholdBytes <= 0) {
+    if (wholeFiles.length === 0 || thresholdBytes <= 0) {
       setLargeFiles([]);
       return;
     }
     let cancelled = false;
+    setLargeFiles([]);
     rpc
       .list(repo.repo_id)
       .then((result) => {
@@ -142,7 +146,7 @@ export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
           entryMap.set(entry.path, entry);
         }
         const large: Array<{ path: string; size: number }> = [];
-        for (const path of stagedPaths) {
+        for (const path of wholeFiles) {
           const entry = entryMap.get(path);
           if (!entry) continue;
           // Only warn for non-pointer files (kind === "file") that exceed the threshold.
@@ -158,7 +162,7 @@ export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [repo.repo_id, stagedPaths, thresholdBytes]);
+  }, [repo.repo_id, wholeFiles, thresholdBytes]);
 
   const handleTrackWithCrab = useCallback(async () => {
     if (largeFiles.length === 0) return;
@@ -168,6 +172,7 @@ export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
         repo.repo_id,
         largeFiles.map((f) => f.path),
       );
+      onTracked();
       const tracked = new Set(result.files_tracked.map(file => file.path));
       setLargeFiles(previous => previous.filter(file => !tracked.has(file.path)));
       if (result.errors.length > 0) {
@@ -186,7 +191,7 @@ export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
     } finally {
       setTrackingInProgress(false);
     }
-  }, [largeFiles, repo.repo_id]);
+  }, [largeFiles, repo.repo_id, onTracked]);
 
   // Probe git config for signing availability on mount / repo change.
   useEffect(() => {
@@ -231,9 +236,10 @@ export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
     return () => clearTimeout(h);
   }, [toast]);
 
-  const hasStaged = stagedPaths.length > 0;
+  const hasStaged = stagedCount > 0;
   const subjectEmpty = draft.subject.trim().length === 0;
-  const commitDisabled = subjectEmpty || !hasStaged || committing;
+  const cannotStrip = partialNotebook && stripNotebookOutputs;
+  const commitDisabled = blocked || cannotStrip || trackingInProgress || subjectEmpty || !hasStaged || committing;
 
   const commitTooltip = committing
     ? "Committing…"
@@ -250,9 +256,8 @@ export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
     try {
       // Strip notebook outputs before committing when the setting is enabled.
       if (stripNotebookOutputs && stagedNotebooks.length > 0) {
-        await Promise.all(
-          stagedNotebooks.map((path) => rpc.notebookStripOutputs(repo.repo_id, path)),
-        );
+        // The sidecar uses one temporary filename per process.
+        for (const path of stagedNotebooks) await rpc.notebookStripOutputs(repo.repo_id, path);
       }
 
       const message = draft.body.trim()
@@ -295,7 +300,7 @@ export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
 
   return (
     <div className="flex min-w-0 shrink-0 flex-col border-t border-border bg-card px-3 py-2">
-      <CommitReadiness stagedCount={stagedPaths.length} hasMessage={!subjectEmpty} ready={!commitDisabled} />
+      <CommitReadiness stagedCount={stagedCount} hasMessage={!subjectEmpty} ready={!commitDisabled} />
       {conventionalCommits ? (
         <ConventionalSubject
           value={draft.subject}
@@ -417,7 +422,12 @@ export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
         </div>
       </div>
       {/* Notebook output stripping indicator */}
-      {stagedNotebooks.length > 0 && stripNotebookOutputs && (
+      {cannotStrip && (
+        <p role="alert" className="mt-1.5 text-xs text-warning">
+          Stripping notebook outputs would include unstaged edits. Stage the full notebook or turn off output stripping in Settings.
+        </p>
+      )}
+      {!cannotStrip && stagedNotebooks.length > 0 && stripNotebookOutputs && (
         <div className="mt-1.5 flex items-center gap-1.5 rounded bg-primary/10 px-2 py-1 text-[11px] text-primary">
           <FileCode2 size={11} />
           Outputs will be stripped from {stagedNotebooks.length} notebook

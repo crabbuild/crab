@@ -5,6 +5,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Search } from "lucide-react";
 import { useMemo, useState } from "react";
 import { HydrationEntry } from "../../ipc";
+import { storageLabel } from "../../lib/hydrateScope";
 import { formatBytes } from "../../lib/format";
 
 interface Props {
@@ -23,17 +24,17 @@ interface Props {
  */
 export function CustomFilePicker({ entries, selected, onChange }: Props) {
   const [query, setQuery] = useState("");
-  const [stateFilter, setStateFilter] = useState<"all" | "pointer" | "hydrated">("all");
+  const [stateFilter, setStateFilter] = useState<string>("all");
+  const [storage, setStorage] = useState("all");
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return entries.filter((e) => {
       if (q && !e.path.toLowerCase().includes(q)) return false;
-      if (stateFilter === "pointer" && e.state === "hydrated") return false;
-      if (stateFilter === "hydrated" && e.state !== "hydrated") return false;
-      return true;
+      if (storage !== "all" && storageLabel(e.kind) !== storage) return false;
+      return stateFilter === "all" || e.state === stateFilter;
     });
-  }, [entries, query, stateFilter]);
+  }, [entries, query, stateFilter, storage]);
 
   const MAX_ROWS = 500;
   const truncated = filtered.length > MAX_ROWS;
@@ -41,7 +42,7 @@ export function CustomFilePicker({ entries, selected, onChange }: Props) {
 
   const selSet = useMemo(() => new Set(selected), [selected]);
 
-  const visiblePaths = useMemo(() => visible.map((e) => e.path), [visible]);
+  const visiblePaths = visible.map((e) => e.path);
   const allVisibleSelected =
     visiblePaths.length > 0 && visiblePaths.every((p) => selSet.has(p));
 
@@ -86,24 +87,33 @@ export function CustomFilePicker({ entries, selected, onChange }: Props) {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="Filter tracked files by path"
             placeholder="Filter by path…"
             className="w-full rounded border border-border bg-background py-1 pl-7 pr-2 text-xs focus-visible:outline-none focus:border-primary"
           />
         </div>
+        <ToggleGroup type="single" aria-label="Storage filter" value={storage}
+          onValueChange={value => { if (value) setStorage(value); }} className="flex-wrap gap-0.5">
+          {["all", "Crab / Xet", "Git LFS"].map(kind => (
+            <ToggleGroupItem key={kind} value={kind} className="h-7 px-2 text-xs">{kind === "all" ? "All storage" : kind}</ToggleGroupItem>
+          ))}
+        </ToggleGroup>
         <ToggleGroup
           type="single"
           value={stateFilter}
           onValueChange={(value) => {
-            if (value) setStateFilter(value as typeof stateFilter);
+            if (value) setStateFilter(value);
           }}
           aria-label="State filter"
-          className="inline-flex items-center gap-px rounded border border-border bg-card p-0.5 text-[11px]"
+          className="inline-flex flex-wrap items-center gap-px rounded border border-border bg-card p-0.5 text-[11px]"
         >
           {(
             [
               ["all", "All states"],
               ["pointer", "Pointer-only"],
               ["hydrated", "Hydrated"],
+              ["partial", "Partial"],
+              ["missing", "Missing"],
             ] as const
           ).map(([id, label]) => (
             <ToggleGroupItem
@@ -122,11 +132,12 @@ export function CustomFilePicker({ entries, selected, onChange }: Props) {
         </ToggleGroup>
       </div>
 
-      <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-        <span>
+      <div className="flex flex-wrap items-center justify-between text-[11px] text-muted-foreground">
+        <span role="status">
           {selection.count.toLocaleString()} selected ·{" "}
           {formatBytes(selection.bytes)} · {filtered.length.toLocaleString()}{" "}
           match{filtered.length === 1 ? "" : "es"}
+          {selection.count > visiblePaths.filter(path => selSet.has(path)).length && " · Includes hidden selections"}
         </span>
         <div className="flex items-center gap-2">
           <Button
@@ -177,9 +188,10 @@ export function CustomFilePicker({ entries, selected, onChange }: Props) {
                         togglePath(e.path, checked === true)
                       }
                     />
-                    <span className="flex-1 truncate font-mono text-foreground">
+                    <span title={e.path} className="min-w-0 flex-1 truncate font-mono text-foreground">
                       {e.path}
                     </span>
+                    <span className="shrink-0 text-muted-foreground">{storageLabel(e.kind)}</span>
                     <StateBadge state={e.state} />
                     <span className="shrink-0 text-muted-foreground">
                       {formatBytes(e.logical)}

@@ -1,3 +1,4 @@
+import { forgetContext, rememberSelection } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
 import { ResizableHandle } from "@/components/ui/resizable";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -102,7 +103,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
   }, []);
 
   const setActiveView = useCallback((view: SidebarView) => {
-    if (view !== "timeline") setConflictPath(null);
+    if (view !== "timeline" && view !== "terminal") setConflictPath(null);
     setActiveViewRaw(view);
   }, []);
 
@@ -205,6 +206,11 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
       window.removeEventListener("keydown", onKey, true);
     };
   }, [activeView, setActiveView]);
+
+  const [stageTarget, setStageTarget] = useState<string>();
+  const [storageTarget, setStorageTarget] = useState<string>();
+  const [workflowTarget, setWorkflowTarget] = useState<string>();
+  useEffect(() => { if (activeView !== "workflows") setWorkflowTarget(undefined); }, [activeView]);
 
   useEffect(() => {
     const showOverview = () => setActiveView("dashboard");
@@ -542,6 +548,47 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
     return () => window.clearTimeout(timer);
   }, [miniQuery, recent, entryByPath]);
 
+  useEffect(() => () => forgetContext(repo.repo_id), [repo.repo_id]);
+  useEffect(() => {
+    rememberSelection(repo.repo_id, { file: activeFilePath, branch: selectedBranch, commit: selectedCommit,
+      conflict: conflictPath, storage: storageTarget });
+  }, [repo.repo_id, activeFilePath, selectedBranch, selectedCommit, conflictPath, storageTarget]);
+
+  useEffect(() => {
+    if (activeView !== "terminal" || !repo.path || repo.is_remote) return;
+    const show = (event: Event) => {
+      const { path, view, target, file, stage } = (event as CustomEvent<{
+        path: string; view: string; target?: string; stage?: string; file?: { size: number; pointer_hash: string | null };
+      }>).detail;
+      if (path !== repo.path) return;
+      if (view === "pr" && target && repo.forge_provider) {
+        setSelectedPr(Number(target));
+        setActiveView("pull-requests");
+      } else if (view === "workflow") {
+        setStageTarget(stage);
+        setWorkflowTarget(target);
+        setActiveView("workflows");
+      } else if (view === "file" && target && file) {
+        setRev(null);
+        openFile(target, { path: target, kind: "file", size: file.size, pointer_hash: file.pointer_hash }, undefined, null);
+        setActiveView("explorer");
+      } else if (view === "history" || view === "commit") {
+        if (target) { setSelectedCommit(target); setConflictPath(null); }
+        setTimelineConflictsTabRaw("timeline");
+        setActiveView("timeline");
+      } else if (view === "conflicts") {
+        setSelectedCommit(null);
+        setTimelineConflictsTabRaw("conflicts");
+        setActiveView("timeline");
+      } else if (view === "large-files") {
+        setStorageTarget(target);
+        setActiveView("crab");
+      } else if (view === "changes" || view === "branches" || view === "worktrees") setActiveView(view);
+    };
+    window.addEventListener("crab:terminal-show", show);
+    return () => window.removeEventListener("crab:terminal-show", show);
+  }, [activeView, repo.path, repo.is_remote, repo.forge_provider, setActiveView, openFile]);
+
   // Pinned-at-rev variant used by the commit detail view. The
   // tab's rev is fixed to the supplied sha so future rev changes in
   // the live Explorer don't affect it.
@@ -848,19 +895,18 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
           badges={conflictCount > 0 ? { timeline: conflictCount } : undefined}
           main={
             <div className="relative flex h-full w-full min-w-0 flex-col">
-              {activeView === "terminal" ? null : activeView === "settings" ? (
+              <WorkflowEditorView key={repo.repo_id} stage={stageTarget} target={workflowTarget} active={activeView === "workflows"} repo={repo} onOpenSource={async path => {
+                const stat = await rpc.stat(repo.repo_id, path);
+                setRev(null);
+                openFile(path, { path, kind: "file", size: stat.size, pointer_hash: stat.pointer_hash }, undefined, null);
+                setActiveView("explorer");
+              }} />
+              {activeView === "terminal" || activeView === "workflows" ? null : activeView === "settings" ? (
                 <SettingsView />
               ) : activeView === "ssh" ? (
                 <SshView />
               ) : activeView === "crab" ? (
-                <CrabFlowView repo={repo} onSelectCommit={(sha) => { setSelectedCommit(sha); setActiveView("timeline"); }} onOpenFile={openFile} />
-              ) : activeView === "workflows" ? (
-                <WorkflowEditorView repo={repo} onOpenSource={async path => {
-                  const stat = await rpc.stat(repo.repo_id, path);
-                  setRev(null);
-                  openFile(path, { path, kind: "file", size: stat.size, pointer_hash: stat.pointer_hash }, undefined, null);
-                  setActiveView("explorer");
-                }} />
+                <CrabFlowView initialPath={storageTarget} repo={repo} onSelectCommit={(sha) => { setSelectedCommit(sha); setActiveView("timeline"); }} onOpenFile={openFile} />
               ) : activeView === "stashes" ? (
                 <StashBrowser repo={repo} />
               ) : activeView === "changes" ? (

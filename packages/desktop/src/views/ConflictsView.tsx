@@ -1,3 +1,4 @@
+import { AskAgent } from "../components/PresetDropdown";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import clsx from "clsx";
@@ -551,9 +552,12 @@ export function ConflictsView({ repo, selectedPath, onSelectFile, onConflictCoun
         onAction={handleToolbarAction}
         trailing={
           count > 0 ? (
-            <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive/20 px-1 text-[10px] font-medium text-destructive">
-              {count}
-            </span>
+            <div className="flex items-center gap-2">
+              <AskAgent task="conflicts" />
+              <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive/20 px-1 text-[10px] font-medium text-destructive">
+                {count}
+              </span>
+            </div>
           ) : undefined
         }
       />
