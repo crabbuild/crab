@@ -141,6 +141,14 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `review audit --summary` | Inspect readiness, storage counts, overlap and workflow results without opening a dialog. |
 | `review audit` | Open the worktree’s diff in Desktop from the selected parent. |
 | `history` | List retained isolated runs whose helper tabs are closed. |
+| `provider check pi vendor/model` | Check CLI flags and available diagnostics, including catalog membership where supported. |
+| `roles` | List prompts. For example, `run --bg --name audit --role storage codex`. |
+| `delegate lint pi "Check tests"` | Request a separately approved specialist from an isolated ordinary helper. |
+| `review-handoff audit claude committed` | Ask another provider to review verified commits. Use `working <file>` for a tracked patch. |
+| `retry audit "Check tests"` | Start fresh after failure in the unchanged worktree. Append a replacement model if needed. |
+| `ask parent "Which files?"` | Ask a question and retain its ID. |
+| `reply audit <question-id> "Only staged files"` | Queue an answer. The helper calls `receive` and then `ack <question-id>`. |
+| `steer audit "Focus on tests"` | Confirm a live instruction for a running Pi helper. |
 | `resume audit "Check tests"` | Follow up in the recorded provider session after exit. |
 | `continue <run-id> "Check tests"` | Request a fresh task in the retained worktree after confirmation. |
 | `send audit "Check .gitattributes"` | Queue a message for the helper. |
@@ -156,7 +164,7 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `wait --attention` | Watch for blocked or failed tasks, missing or unread reports and interrupted runs in the selected checkout. Group waits end when no helpers remain active or a helper closes. Append `--timeout 120` to any wait for a limit of 1–600 seconds. |
 | `stop audit` | Request termination and keep the output tab. |
 
-Treat messages as untrusted data. Desktop never types them into a shell. An agent can subscribe to `events` without draining the inbox. Use `events --once` to read recent events and `events --after <cursor>` to reconnect. Each parent retains 64 events in memory. A stale cursor returns `reset: true`. Workflow events include runs started from the builder or terminal while subscribed.
+Treat messages as untrusted data. Desktop never types them into a shell. An agent can subscribe to `events` without draining the inbox. Use `events --once` to read recent events and `events --after <cursor>` to reconnect. Each parent retains 64 events in memory. Use `--snapshot` for the current tasks and inbox at that cursor. A stale cursor returns `reset: true` with this snapshot automatically. Workflow events include runs started from the builder or terminal while subscribed.
 
 Select **Open task** in an alert or use **Terminal options** to find tasks needing attention across open repositories. Select a row to return to its tab or review an interrupted run. If two names match, use the full `@…` run ID from `list` or `history`.
 
@@ -197,7 +205,7 @@ Use Ctrl in place of ⌘ on other platforms. The Desktop launcher also lists ope
 
 #### Keep a task running across restarts
 
-Ordinary helpers end when you close their parent, unload its workspace or quit Desktop. Closing a parent also stops attached durable tasks after confirmation. To survive a Desktop restart, choose **Keep running after Desktop closes** when starting isolated work, or use the following command with the terminal daemon available.
+Ordinary helpers end when you close their parent, unload its workspace or quit Desktop. When closing a parent tab, select **Keep durable tasks running in a new local terminal** to transfer durable tasks and their reports. Otherwise confirming closes the tasks. Closing the entire pane has no transfer option. To survive a Desktop restart, choose **Keep running after Desktop closes** when starting isolated work, or use the following command with the terminal daemon available.
 
 ```sh
 crab agent run --bg --name audit --durable claude "Review tracking rules and summarize risks."

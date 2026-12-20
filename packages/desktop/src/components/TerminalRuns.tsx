@@ -32,7 +32,7 @@ interface Props {
   reports: ReturnType<TerminalHelpers["reports"]>;
   onRead: (id: string) => void;
   onCheck?: (path: string) => Promise<void>;
-  onContinue?: (run: AgentRun, resume?: boolean, clear?: boolean, prompt?: string) => void;
+  onContinue?: (run: AgentRun, resume?: boolean, clear?: boolean, prompt?: string, retry?: boolean) => void;
   onIntegrate?: (action: Integration, sha?: string) => void;
   onSelect: (run: AgentRun | null) => void;
   onClose: () => void;
@@ -126,6 +126,10 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
           {run.branch && run.state !== "running" && run.session && (
             <Button size="xs" variant="outline" disabled={!canContinue}
               aria-label={`Resume ${run.name}`} onClick={() => onContinue?.(run, true)}>{run.draft ? "Review draft" : "Resume"}</Button>
+          )}
+          {run.branch && run.tip && run.exitCode !== undefined && runOutcome(run) !== "done" && (
+            <Button size="xs" variant="outline" disabled={!canContinue}
+              title="Start fresh in this worktree after checking the provider" onClick={() => onContinue?.(run, false, false, undefined, true)}>Retry</Button>
           )}
           {!open && (
             <Button size="xs" variant="outline" disabled={!canContinue}
@@ -272,7 +276,7 @@ function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onContinue 
 
   const task = runs.find(item => item.runId === run.runId);
   const readiness = task?.state === "running" ? programLabels[task.activity ?? "working"] :
-    result && reviewReadiness(result.changes, checks);
+    result && reviewReadiness(result.changes, checks, review);
   const canResume = !!(integrate && onContinue && run.session && result && run.tip === result.changes.current);
   const target = result?.handle ? { ...result.handle, path: run.cwd, label: run.name, openedAt: run.startedAt } : repo;
   return (

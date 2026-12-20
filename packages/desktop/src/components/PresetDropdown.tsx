@@ -313,11 +313,16 @@ export function TerminalPresetMenu({
                           {preset.command}
                         </span>
                       </DropdownMenuItem>
-                      {providerFor(preset.agentType) && (
+                      {providerFor(preset.agentType) && <>
+                        <DropdownMenuItem onSelect={() => {
+                          void window.crab.termAgentCheck(providerFor(preset.agentType)).then(info => {
+                            publishToast({ kind: "info", title: [preset.name, info.version, info.auth].filter(Boolean).join(" · "), body: info.guidance, duration: 7000 });
+                          }).catch(error => publishToast({ kind: "error", title: "Provider check failed", body: String(error) }));
+                        }}>Check provider</DropdownMenuItem>
                         <DropdownMenuItem onSelect={() => launch(preset, reviewPrompt)}>
                           Review checkout in Crab
                         </DropdownMenuItem>
-                      )}
+                      </>}
                       <DropdownMenuSeparator />
                       <DropdownMenuGroup>
                         {preset.subOptions.map((option) =>

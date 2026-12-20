@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getExpandedEnv } from "../services/env/userShellEnv";
-import { helperLaunch, registerTerminalAgentCommand, type DetectedAgent } from "../services/terminal-agent-command";
+import { checkProvider, helperLaunch, registerTerminalAgentCommand, type DetectedAgent } from "../services/terminal-agent-command";
 
 vi.mock("../services/env/userShellEnv", () => ({ getExpandedEnv: vi.fn() }));
 
@@ -81,7 +81,7 @@ describe.skipIf(process.platform === "win32")("local terminal CLI presets", () =
   it.each([
     ["antigravity", "agy", "--conversation", ["--output-format", "stream-json", "-p"]],
     ["opencode", "opencode", "--session", ["run", "--format", "json"]],
-    ["pi", "pi", "--session", ["--mode", "json", "-p"]],
+    ["pi", "pi", "--session", ["--extension", expect.stringMatching(/pi-steer\.mjs$/), "--mode", "json", "-p"]],
   ] as const)("launches %s with its exact session and one literal prompt", async (agent, file, resume, mode) => {
     writeFileSync(path.join(root, file), readFileSync(binary), { mode: 0o755 });
     const session = agent === "opencode" ? "ses_0123456789abcdef" : crypto.randomUUID();
@@ -93,6 +93,20 @@ describe.skipIf(process.platform === "win32")("local terminal CLI presets", () =
       expect.stringContaining(command.task)]);
     const invalid = agent === "opencode" ? crypto.randomUUID() : "ses_0123456789abcdef";
     await expect(helperLaunch({ ...command, session: invalid }, true)).rejects.toThrow("Invalid CLI session");
+  });
+
+  it("distinguishes authentication from availability without returning probe output", async () => {
+    writeFileSync(binary, `#!/bin/sh
+case "$1" in
+  --version) echo 2.1.1 ;;
+  --help) echo "--output-format stream-json" >&2 ;;
+  auth) echo "private account details"; exit 1 ;;
+esac
+`);
+    const diagnostic = await checkProvider("claude");
+    expect(diagnostic).toMatchObject({ available: true, version: "2.1.1", auth: "signed-out", compatibility: "supported", model: "unknown" });
+    expect(JSON.stringify(diagnostic)).not.toContain("private");
+    expect(await checkProvider("pi")).toMatchObject({ available: false, compatibility: "unknown" });
   });
 
   it("rejects terminal control characters in a single argument", async () => {

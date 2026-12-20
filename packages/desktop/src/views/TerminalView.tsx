@@ -34,6 +34,7 @@ import { Toggle } from "@/components/ui/toggle";
 import { ControlTooltip } from "@/components/ui/tooltip";
 import { TaskBreadcrumb, TerminalRuns, type OpenRun } from "../components/TerminalRuns";
 import { isCommit, readRuns, verifyRun, type AgentRun } from "../lib/terminal-runs";
+import { reviewTask } from "@/lib/terminal-runs";
 import { TerminalHelpers } from "@/lib/terminal-helpers";
 import { requestConfirmation, requestPrompt } from "@/lib/application-dialogs";
 import { FitAddon, SearchAddon, Terminal as GhosttyTerminal } from "@aurigax-ai/ghostty-web";
@@ -1205,7 +1206,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const visitRef = useRef(onVisitTask);
   visitRef.current = onVisitTask;
   const handleHelper = useCallback((id: string, args: string[], controller: AbortController,
-    isolated?: Parameters<TerminalHelpers["handle"]>[2]["isolated"]) => {
+    isolated?: Parameters<TerminalHelpers["handle"]>[2]["isolated"],
+    review?: { run: AgentRun; agent: Provider; task: string; file?: string; committed: boolean; durable: boolean }) => {
     const root = repo.path;
     if (!root || repo.is_remote) return;
     const leaf = findLeafByTab(splitTreeRef.current, id);
@@ -1213,7 +1215,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     if (!leaf && !helpers.owns(id)) return;
     const tab = leaf?.tabs.find(tab => tab.id === id);
     if (tab?.sshRemote || (tab?.helper && !helpers.owns(id))) return;
-    return helpers.handle(id, args, {
+    const parentId = args[0] === "delegate" ? helpers.reportOwner(id) : id;
+    const owner: Parameters<TerminalHelpers["handle"]>[2] = {
       review: setRunReview, isolated, parentLabel: tab?.presetName || tab?.title,
       navigate: async (action, target) => {
         if (action === "focus") return focusOpenTab(target);
@@ -1233,16 +1236,18 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         if (pane) removeTabFromLayout(pane.id, child);
       },
       foreground: () => restoreMountedRef.current && prevVisibleRef.current &&
-        findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === id,
+        findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === parentId,
       append: tab => {
         setBroadcastMode(false);
         setSplitTree(tree => {
-          const parent = findLeafByTab(tree, id);
+          const parent = findLeafByTab(tree, parentId);
           if (!parent) return tree;
           return updateLeaf(tree, parent.id, pane => ({ ...pane, tabs: [...pane.tabs, tab] }));
         });
       },
-    });
+    };
+    return review ? helpers.handoff(id, review.run, review.agent, review.task, review.file, review.committed, review.durable, owner)
+      : helpers.handle(id, args, owner);
   }, [helpers, repo.path, repo.repo_id, repo.native_session_id, repo.is_remote, persistenceKey]);
 
   useEffect(() => {
@@ -1309,16 +1314,20 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     return () => window.removeEventListener("crab:worktree-removed", removed);
   }, [helpers, repo.repo_id]);
 
-  async function continueRun(run: AgentRun, resume = false, clear = false, prompt?: string) {
+  async function continueRun(run: AgentRun, resume = false, clear = false, prompt?: string, retry = false) {
     if (!foreground) return;
     setRunReview(undefined);
     const drafting = !!run.durableId && run.exitCode === undefined && helpers.running(run.durableId);
     let keep = false;
+    if (retry) {
+      const info = await window.crab.termAgentCheck(run.agent, run.model).catch(() => undefined);
+      if (info) publishToast({ kind: "info", title: info.agent + " · " + info.auth, body: info.guidance, duration: 7000 });
+    }
     const task = clear ? "--clear" : await requestPrompt(`${drafting ? "Draft a follow-up" : resume ? "Follow-up" : "New task"} for ${run.name} in ${run.branch} (up to 600 characters)`, prompt ?? (resume ? helpers.draft(foreground, run.runId) : ""),
       drafting ? { label: "Keep this draft in the local profile after closing Desktop", changed: value => { keep = value; } } : undefined);
     if (!task?.trim()) return;
     try {
-      const pending = handleHelper(foreground, [drafting || clear ? "follow-up" : resume ? "resume" : "continue", run.runId, task,
+      const pending = handleHelper(foreground, [retry ? "retry" : drafting || clear ? "follow-up" : resume ? "resume" : "continue", run.runId, task,
         ...(keep ? ["--keep"] : [])], new AbortController());
       if (!pending) throw new Error("Select a local terminal and try again.");
       await pending;
@@ -1536,32 +1545,15 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     if (!foreground || !run.tip || !run.base) return;
     setRunReview(undefined);
     let durable = false;
-    const change = committed ? "commits " + run.base + ".." + run.tip : "the working patch against HEAD";
-    const task = await requestPrompt("Review " + run.name + " with " + agent,
-      "Review " + change + (file ? " for path " + JSON.stringify(file) : "") + ". Report concrete findings without editing.",
+    const task = await requestPrompt("Review " + run.name + " with " + agent, reviewTask(run, file, committed),
       { label: "Keep running after Desktop closes", changed: value => { durable = value; } });
     if (!task?.trim()) return;
-    let sourceRepoId: string | undefined;
     try {
-      const head = await verifyRun(repo.repo_id, run);
-      if (head !== run.tip) throw new Error("Source branch moved. Refresh the review.");
-      // The review dialog releases its Git handle on close. Keep a separate
-      // source handle through approval so the patch is re-read before apply.
-      if (file && !committed) {
-        const binding = await rpc.storageConnections(repo.repo_id);
-        sourceRepoId = (await rpc.openLocal(run.cwd, binding.selected_id)).repo_id;
-      }
-      const selection = { head, staged: false, file };
-      const patch = sourceRepoId ? { selection, text: await window.crab.termPatch(sourceRepoId, selection) } : undefined;
-      const name = "review-" + crypto.randomUUID().slice(0, 6);
-      const launch = handleHelper(foreground, ["run", "--bg", "--name", name, ...(durable ? ["--durable"] : []), agent, task],
-        new AbortController(), { head, file, patch, sourceRepoId, source: run });
+      const launch = handleHelper(foreground, [], new AbortController(), undefined, { run, agent, task, file, committed, durable });
       if (!launch) throw new Error("Parent terminal unavailable");
       await launch;
     } catch (error) {
       publishToast({ kind: "error", title: "Cannot hand off review", body: String(error) });
-    } finally {
-      if (sourceRepoId) await rpc.close(sourceRepoId);
     }
   }
 
@@ -1718,15 +1710,28 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   }
 
   /** A parent owns its attached tasks even when they occupy another pane. */
-  async function killTabImmediate(paneId: string, tabId: string) {
+  async function killTabImmediate(paneId: string, tabId: string, mode: "close" | "hide" | "pane" = "close") {
     const tab = findLeafByTab(splitTreeRef.current, tabId)?.tabs.find(tab => tab.id === tabId);
     const children = childrenOf(tabId);
-    if (children.length && !await requestConfirmation("Closing this parent also closes " + children.length +
-      " task tabs and stops their running agents, including durable tasks. Keep the parent open to keep them running.")) return false;
+    let keep = false;
+    const durable = children.filter(child => child.durableId);
+    const option = durable.length && mode !== "pane" ? { label: "Keep durable tasks running in a new local terminal",
+      changed: (checked: boolean) => { keep = checked; } } : undefined;
+    const action = mode === "hide" ? "Hide this terminal" : "Close this terminal";
+    const exception = option ? " You can keep durable tasks running below." : "";
+    if (children.length && !await requestConfirmation(action + "? This closes " + children.length +
+      " attached task tabs and stops their running agents." + exception, undefined, option)) return false;
+    if (keep) {
+      const next = await spawnTab(paneId, undefined, undefined, "in-process");
+      if (!next) return false;
+      helpers.reparent(tabId, next);
+    }
     for (const child of children) {
+      if (keep && child.durableId) continue;
       const pane = findLeafByTab(splitTreeRef.current, child.tabId);
       if (pane && !await killTabImmediate(pane.id, child.tabId)) return false;
     }
+    if (mode === "hide") return hideTabImmediate(paneId, tabId);
     try {
       if (tab?.sshRemote) await sshTermIpc.closeTerminal(tabId);
       else await ptyIpc.kill(tabId);
@@ -1754,7 +1759,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     const leaf = findLeaf(splitTreeRef.current, paneId);
     const tab = leaf?.tabs.find(t => t.id === tabId);
     if (tab?.resolvedSessionType === "daemon" && !tab.helper) {
-      hideTabImmediate(paneId, tabId);
+      void killTabImmediate(paneId, tabId, "hide");
       return;
     }
     killTab(paneId, tabId);
@@ -1859,7 +1864,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       if (tab.helper && !helpers.owns(tab.id)) continue;
       if (!tab.helper && (tab as TermTab).resolvedSessionType === "daemon") {
         if (!hideTabImmediate(paneId, tab.id)) return;
-      } else if (!(await killTabImmediate(paneId, tab.id))) return;
+      } else if (!(await killTabImmediate(paneId, tab.id, "pane"))) return;
     }
     // Clean up MRU history for this pane.
     tabMruRef.current.delete(paneId);
@@ -2551,15 +2556,15 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         mailbox={reportOwner === preview.ownerTabId ? helpers : undefined}
         onResume={foreground === preview.ownerTabId && preview.state === "exited" && preview.session && preview.branch
           ? text => { setPeek(undefined); void continueRun(preview, true, false, text?.slice(0, 600)); } : undefined}
-        onMessage={foreground === preview.ownerTabId && preview.state === "running" ? async () => {
+        onMessage={foreground === preview.ownerTabId && preview.state === "running" ? async (action, questionId) => {
           setPeek(undefined);
-          const text = await requestPrompt("Message for " + preview.name + " · delivered when the agent checks its inbox", "");
+          const text = await requestPrompt(action === "steer" ? "Steer " + preview.name : action === "reply" ? "Answer " + preview.name : "Message for " + preview.name + " · delivered when the agent checks its inbox", "");
           if (!text?.trim()) return;
           try {
             if (findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab !== foreground || !helpers.owns(preview.tabId)) {
               throw new Error("Select the owning parent terminal");
             }
-            const pending = handleHelper(foreground, ["send", preview.runId, text], new AbortController());
+            const pending = handleHelper(foreground, [action, preview.runId, ...(questionId ? [questionId] : []), text], new AbortController());
             if (!pending) throw new Error("Task unavailable");
             await pending;
             setPeek(preview.tabId);

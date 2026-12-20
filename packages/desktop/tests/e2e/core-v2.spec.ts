@@ -879,11 +879,13 @@ set -eu
 if [ "$1" = "--allowedTools" ]; then
   test "$2" = "Bash(crab agent receive)"
   test "$3" = "Bash(crab agent send parent *)"
-  test "$4" = "--verbose"
-  test "$5" = "--output-format"
-  test "$6" = "stream-json"
-  test "$7" = "-p"
-  test "$#" = 8
+  test "$4" = "Bash(crab agent ask parent *)"
+  test "$5" = "Bash(crab agent ack *)"
+  test "$6" = "--verbose"
+  test "$7" = "--output-format"
+  test "$8" = "stream-json"
+  test "$9" = "-p"
+  test "$#" = 10
   test "$(cat file)" = dirty
   echo "$$" > pid
   exec sleep 60

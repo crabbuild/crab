@@ -19,12 +19,30 @@ method("capabilities", {}, {}, "agents, providers, worktrees, durable, requiresC
 method("context", {}, { section: choice("repo", "selection", "changes", "storage", "workflows", "pr", "diff") },
   "checkout root or selected section", p => p.section ? ["context", "--" + p.section] : ["context"], "caller (selected for section)");
 method("signal", { state: choice("working", "blocked", "idle", "clear") }, {}, "signal", p => ["signal", p.state], "caller");
-method("run", { name: string, agent: string, task: string },
-  { model: string, branch: string, shared: boolean, durable: boolean, keepReport: boolean }, "run", p => {
+method("roles", {}, {}, "role prompts", () => ["roles"], "caller");
+method("provider.check", { agent: string }, { model: string }, "provider diagnostic", p =>
+  ["provider", "check", p.agent, ...(p.model ? [p.model] : [])], "selected");
+method("ask", { text: string }, {}, "question", p => ["ask", "parent", p.text], "helper");
+method("reply", { ...target, questionId: string, text: string }, {}, "answer receipt", p =>
+  ["reply", p.target, p.questionId, p.text]);
+method("ack", { questionId: string }, {}, "acknowledgement", p => ["ack", p.questionId], "helper");
+method("steer", { ...target, text: string }, {}, "provider receipt", p => ["steer", p.target, p.text], "selected", true);
+method("retry", { ...target, task: string }, { model: string }, "run", p =>
+  ["retry", p.target, p.task, ...(p.model ? [p.model] : [])], "selected", true);
+method("delegate", { name: string, agent: string, task: string }, {}, "run", p =>
+  ["delegate", p.name, p.agent, p.task], "isolated helper with selected parent", true);
+method("review.handoff", { ...target, agent: string, scope: choice("committed", "working") }, { path: string }, "run", p => {
+  if (p.scope === "working" && !p.path) throw new Error("Select a working file");
+  return ["review-handoff", p.target, p.agent, p.scope, ...(p.path ? [p.path] : [])];
+}, "selected", true);
+method("run", { name: string, agent: string },
+  { task: string, role: choice("reviewer", "checks", "storage"), model: string, branch: string, shared: boolean, durable: boolean, keepReport: boolean }, "run", p => {
+    if (!p.task && !p.role) throw new Error("Supply a task or role");
+    if (p.agent.startsWith("--")) throw new Error("Invalid agent");
     if (p.shared && (p.branch || p.durable)) throw new Error("Shared tasks cannot specify a branch or run durably");
     if (p.keepReport && !p.durable) throw new Error("Report retention requires a durable task");
     return ["run", "--bg", "--name", p.name, ...flag("--durable", p.durable), ...flag("--keep-report", p.keepReport),
-      ...option("--worktree", p.branch), ...flag("--shared", p.shared), ...option("--model", p.model), p.agent, p.task];
+      ...option("--worktree", p.branch), ...flag("--shared", p.shared), ...option("--model", p.model), ...option("--role", p.role), p.agent, ...(p.task ? [p.task] : [])];
   }, "selected", true);
 for (const name of ["resume", "continue"]) {
   method(name, { ...target, task: string }, {}, "run", p => [name, p.target, p.task], "selected", true);
@@ -43,8 +61,8 @@ method("follow-up", { ...target, text: string }, { keep: boolean }, "draft, save
 method("follow-up.clear", target, {}, "draft", p => ["follow-up", p.target, "--clear"], "selected");
 method("wait", target, { timeout: integer(600) }, "message, run, timeout or group result", p =>
   ["wait", p.target, ...option("--timeout", p.timeout)]);
-method("events", {}, { after: string, once: boolean }, "cursor, reset, events", p =>
-  ["events", ...flag("--once", p.once), ...option("--after", p.after)]);
+method("events", {}, { after: string, once: boolean, snapshot: boolean }, "cursor, reset, events", p =>
+  ["events", ...flag("--snapshot", p.snapshot), ...flag("--once", p.once), ...option("--after", p.after)]);
 for (const name of ["focus", "peek", "worktree.open"]) {
   method(name, target, {}, "opened", p => [...name.split("."), p.target], "selected");
 }
@@ -84,13 +102,69 @@ method("workflow.logs", { runId: string }, { stage: string }, "run_id, lines, er
   ["workflow", "logs", p.runId, ...option("--stage", p.stage)], "selected", true);
 method("checks", target, { failed: boolean }, "checks, status", p => ["checks", p.target, ...flag("--failed", p.failed)], "selected");
 
+// Results are open to additive fields. Require the stable identifiers and
+// discriminants so clients can validate a reply before acting on it.
+const object = (properties, optional = {}) => ({ type: "object", properties: { ...properties, ...optional }, required: Object.keys(properties) });
+const list = items => ({ type: "array", items });
+const number = { type: "number" };
+const question = object({ id: string, text: string, askedAt: number }, { answeredAt: number, receivedAt: number, acknowledgedAt: number });
+const run = object({ runId: string, name: string, agent: string, cwd: string, state: choice("running", "exited", "interrupted") },
+  { branch: string, base: string, tip: string, exitCode: number, reported: boolean, activity: string, question, delegatedBy: string, role: string });
+const message = object({ from: string, text: string }, { questionId: string, runId: string });
+const checks = object({ status: string, checks: list(object({ path: string, status: string })) });
+const opened = object({ opened: string });
+const results = {
+  schema: object({ version: number, methods: list(object({ name: string })), maxBytes: number }),
+  capabilities: object({ agents: list(string), providers: list(object({ id: string, available: boolean })), durable: boolean, worktrees: boolean }),
+  context: { type: ["object", "string", "null"] }, signal: object({ signal: string }),
+  roles: { type: "object", additionalProperties: string },
+  "provider.check": object({ agent: string, available: boolean, auth: string, compatibility: string, model: string, guidance: string }),
+  ask: question, reply: object({ queued: boolean, questionId: string }), ack: object({ questionId: string, acknowledgedAt: number }),
+  steer: object({ accepted: boolean }), send: object({ queued: boolean }), receive: list(message),
+  messages: object({ queued: number, received: number, replied: number, deliveries: list(object({ id: string, queuedAt: number },
+    { questionId: string, receivedAt: number })) }, { question }),
+  "follow-up": object({ draft: boolean, saved: boolean }), "follow-up.clear": object({ draft: boolean }),
+  list: list(run), history: list(run), tree: object({ parent: string, children: list(run) }),
+  attention: list(object({ runId: string, reason: string })), read: object({ name: string, lines: list({ type: "string" }) }),
+  wait: { anyOf: [message, run, object({ timeout: boolean }), object({ reason: string, jobs: list({ type: "object" }) })] },
+  events: object({ cursor: string, reset: boolean, events: list(object({ type: string, runId: string })) },
+    { snapshot: object({ children: list(run), reports: list(message) }) }),
+  stop: object({ stopping: string }), focus: opened, peek: opened, "worktree.open": opened,
+  review: { anyOf: [opened, object({ runId: string, readiness: string, checks, files: number, storage: { type: "object" } })] },
+  changes: { anyOf: [object({ runId: string, working: list(object({ path: string })), committed: list(object({ path: string })) }),
+    object({ git: number, lfs: number, crab: number, unknown: number, truncated: boolean })] },
+  diff: { anyOf: [object({ paths: list(object({ path: string })) }), object({ path: string }, { patch: { type: "string" }, truncated: boolean, kind: string })] },
+  conflicts: { anyOf: [object({ files: list({}) }), object({ path: string, sides: { type: "object" } })] },
+  "storage.compare": object({ hydration: { type: ["string", "null"] }, logicalDelta: { type: ["number", "null"] } }),
+  "workflow.validate": object({ valid: boolean, errors: list(string) }),
+  "workflow.graph": object({ nodes: list(object({ name: string })), edges: list({ type: "object" }) }),
+  "workflow.status": object({ stages: list(object({ name: string, status: string })), overall: string }),
+  "workflow.explain": object({ path: string, stages: list(object({ name: string })), validation: { type: "object" } }),
+  "workflow.run": object({ run_id: string, status: string, path: string }),
+  commits: list(object({ sha: string })), checks, "workflow.list": object({ files: list(string) }),
+  "workflow.runs": list(object({ run_id: string })), "workflow.logs": object({ run_id: string, lines: list({ type: "string" }) }),
+  "storage.inspect": object({ path: string }), "storage.estimate": object({ files: number, logicalBytes: number }),
+  "storage.changes": object({ files: list({ type: "object" }) }), discard: object({ removed: string }),
+};
+function resultSchema(name, result) {
+  if (result === "run") return run;
+  if (name.startsWith("show.")) return object({ requested: string });
+  if (name === "merge" || name === "cherry-pick") return object({ action: string, head: string });
+  if (!results[name]) throw new Error("Missing result schema for " + name);
+  return results[name];
+}
+methods.get("run").params.anyOf = [{ required: ["task"] }, { required: ["role"] }];
 export const maxBytes = 8192;
-export const schema = { version: 1, maxBytes, methods: Array.from(methods.values(), ({ name, params, result, scope, confirmation }) =>
-  ({ name, params, result, scope, confirmation })) };
+export const schema = { version: 1, maxBytes, errorSchema: object({ code: string, message: string, retryable: boolean }),
+  requestId: { pattern: "^[A-Za-z0-9_-]{1,64}$", recent: 256 }, methods: Array.from(methods.values(), ({ name, params, result, scope, confirmation }) =>
+  ({ name, params, result, resultSchema: resultSchema(name, result), scope, confirmation })) };
 
 export function terminalArgs(request) {
-  if (!request || typeof request !== "object" || Object.keys(request).some(key => key !== "method" && key !== "params")) {
+  if (!request || typeof request !== "object" || Object.keys(request).some(key => key !== "method" && key !== "params" && key !== "requestId")) {
     throw new Error("Expected method and optional params");
+  }
+  if (request.requestId !== undefined && (typeof request.requestId !== "string" || !new RegExp(schema.requestId.pattern).test(request.requestId))) {
+    throw new Error("Invalid requestId");
   }
   const spec = methods.get(request.method);
   if (!spec) throw new Error("Unknown method. Request schema for available methods.");

@@ -124,9 +124,11 @@ const api = {
   termStorage: (id: string, file: string) => ipcRenderer.invoke("crab:term-storage", id, file),
   termPatch: (id: string, selection: unknown, apply?: unknown) => ipcRenderer.invoke("crab:term-patch", id, selection, apply),
   termReview: (id: string, base?: string, head?: string) => ipcRenderer.invoke("crab:term-review", id, base, head),
-  termAgentMessage: (id: string, owner: string, text?: string) => ipcRenderer.invoke("crab:term-agent-message", id, owner, text),
+  termAgentMessage: (id: string, owner: string, text?: string, questionId?: string) => ipcRenderer.invoke("crab:term-agent-message", id, owner, text, questionId),
   termAgentAck: (id: string, owner: string) => ipcRenderer.invoke("crab:term-agent-ack", id, owner),
   termAgentResult: (id: string, owner: string, attach = false) => ipcRenderer.invoke("crab:term-agent-result", id, owner, attach),
+  termAgentCheck: (agent: string, model?: string) => ipcRenderer.invoke("crab:term-agent-check", agent, model),
+  termAgentSteer: (id: string, owner: string, text: string) => ipcRenderer.invoke("crab:term-agent-steer", id, owner, text),
   termAgentList: () => ipcRenderer.invoke("crab:term-agent-list"),
   termAgentCommand: (type: string, args: string[]) => ipcRenderer.invoke("crab:term-agent-command", type, args),
   termSpawn: (

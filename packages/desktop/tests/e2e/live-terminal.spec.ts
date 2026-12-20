@@ -71,14 +71,16 @@ test("installed agent CLIs report from separate background worktrees", async () 
     expect(await run(cli + "--skill")).toContain("crab agent run --bg");
     const jobs: Array<{name: string; word: string; cwd: string}> = [];
     for (const client of clients) {
+      expect(JSON.parse(await run(cli + "provider check " + client))).toMatchObject({
+        available: true, compatibility: "supported", auth: "signed-in",
+      });
       const name = "check-" + client;
       const word = randomUUID().slice(0, 8);
       const selected = client === "codex" && model ? "--model " + model + " " : "";
       const job = JSON.parse(await run(cli + "run --bg --name " + name + " " + selected + client +
-        " 'This is a messaging test. Read marker.txt here and the word from parent via crab agent receive (retry if empty). Use crab agent send parent to send exactly MARKER-WORD, replacing both placeholders. On success, return only sent in your final answer. Do not edit anything. If a command fails, state the error and finish.'", true));
+        " 'This is a messaging test. Run crab agent ask parent \"Which word?\" once. Read marker.txt here and the answer from crab agent receive (retry if empty). Acknowledge it with crab agent ack followed by the exact questionId. Use crab agent send parent to send exactly MARKER-WORD, replacing both placeholders. On success, return only sent in your final answer. Do not edit anything. If a command fails, state the error and finish.'", true));
       expect(git(job.cwd, "branch", "--show-current")).toEqual(job.branch);
       expect(readFileSync(path.join(job.cwd, "marker.txt"), "utf8")).toBe(committed);
-      expect(JSON.parse(await run(cli + "send " + name + " " + word))).toEqual({ queued: true });
       jobs.push({ name, word, cwd: job.cwd });
     }
     expect(jobs[0].cwd).not.toBe(jobs[1].cwd);
@@ -86,6 +88,12 @@ test("installed agent CLIs report from separate background worktrees", async () 
     expect(states).toHaveLength(2);
     expect(states.some(job => job.state === "running")).toBe(true);
     console.log("Two worktrees launched", states.map(job => job.state));
+    for (const job of jobs) {
+      const { question } = JSON.parse(await run(cli + "wait " + job.name + " --timeout 35"));
+      expect(question?.id).toBeTruthy();
+      expect(JSON.parse(await run(cli + "reply " + job.name + " " + question.id + " " + job.word)))
+        .toEqual({ queued: true, questionId: question.id });
+    }
     await page.keyboard.press("Control+Backquote");
     await expect(terminal).toBeHidden();
     const finished = page.locator('[data-program-state="done"],[data-program-state="error"],[data-program-state="unreported"],[data-program-state="messagingFailed"]');
@@ -140,7 +148,7 @@ test("installed agent CLIs report from separate background worktrees", async () 
       });
       console.log(job.name, "exit", status.exitCode);
       expect.soft(JSON.parse(await run(cli + "messages " + job.name))).toMatchObject({
-        queued: 0, received: 1, replied: 1,
+        queued: 0, received: 1, replied: 1, question: { acknowledgedAt: expect.any(Number) },
         deliveries: [{ id: expect.any(String), receivedAt: expect.any(Number) }],
         lastQueuedAt: expect.any(Number), lastReceivedAt: expect.any(Number), lastRepliedAt: expect.any(Number),
       });

@@ -1,6 +1,6 @@
 import { installedProviders, isProvider, providers } from "../../services/terminal-providers";
 import { attentionReason, priority } from "./terminal-attention";
-import { DeliveryQueue } from "../../services/terminal-delivery";
+import { DeliveryQueue, type Question } from "../../services/terminal-delivery";
 import { checkResults, reviewReadiness, terminalCheck } from "./terminal-checks";
 import { rememberWorkflow, terminalViewCommand } from "./terminal-context";
 import { rpc } from "../ipc";
@@ -8,7 +8,7 @@ import { requestConfirmation } from "./application-dialogs";
 import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
 import type { AgentResult } from "../../services/terminal-agent-output";
-import { fingerprint, reviewEvidence, integrateRun, isCommit, modelName, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
+import { roles, reviewTask, fingerprint, reviewEvidence, integrateRun, isCommit, modelName, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
 
 interface Activity {
@@ -21,11 +21,15 @@ interface Activity {
 
 interface Helper extends AgentRun, Activity {
   parent: string;
+  delegatorTab?: string;
+  specialistReport?: string;
   ownerPath: string;
   draft?: string;
   sent?: Map<string, string>;
   queue?: DeliveryQueue;
   mail?: DeliveryQueue["status"];
+  polling?: boolean;
+  question?: Question;
   lastRepliedAt?: number;
   replied?: number;
   wake?: () => void;
@@ -44,11 +48,11 @@ interface Owner {
   parentLabel?: string;
   navigate?: (action: "focus" | "peek" | "worktree", id: string) => Promise<void>;
   review?: (run: AgentRun) => void;
-  isolated?: { head: string; file?: string; source?: AgentRun; sourceRepoId?: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
+  isolated?: { delegator?: string; head: string; file?: string; source?: AgentRun; sourceRepoId?: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
 }
 
-function record({ reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, exitCode }: AgentRun): AgentRun {
-  return { reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, exitCode };
+function record({ role, delegatedBy, reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, exitCode }: AgentRun): AgentRun {
+  return { role, delegatedBy, reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, exitCode };
 }
 
 // One instance per mounted checkout. Addresses are relative to the caller,
@@ -100,6 +104,7 @@ export class TerminalHelpers {
     job.lastRepliedAt = Date.now();
     this.inbox.set(job.parent, queue);
     job.reported = true;
+    if (job.delegatorTab) job.specialistReport = text;
     job.replied = (job.replied ?? 0) + 1;
     this.events(job.parent).send({ type: "report", runId: job.runId, name: job.name, text });
     this.countReports();
@@ -152,7 +157,7 @@ export class TerminalHelpers {
       state: receivedAt ? "Retrieved" : job.exitCode === undefined ? "Queued" : "Undelivered",
     })) ?? [];
     const reply = this.inbox.get(parent)?.slice().reverse().find(item => item.runId === job.runId)?.text;
-    return { deliveries, reply, repliedAt: job.lastRepliedAt };
+    return { deliveries, question: mail?.question, reply, repliedAt: job.lastRepliedAt };
   }
 
   reportOwner(id: string) { return this.children.get(id)?.parent ?? id; }
@@ -188,10 +193,11 @@ export class TerminalHelpers {
     const state = this.state(entry);
     const detail = state === "quiet" ? Math.floor((Date.now() - entry.lastActivityAt) / 1000) + "s" : entry.detail;
     if (entry.shown === state && entry.shownDetail === detail) return;
+    const transition = entry.shown !== state;
     entry.shownDetail = detail;
     entry.shown = state;
     const job = this.children.get(id);
-    if (job) {
+    if (job && transition) {
       this.events(job.parent).send({ type: "activity", runId: job.runId, name: job.name, activity: state });
       if (state === "blocked") this.events(job.parent).send({ type: "assistance", runId: job.runId, name: job.name, branch: job.branch, text: detail });
     }
@@ -199,7 +205,40 @@ export class TerminalHelpers {
   }
 
   checkActivity() {
-    for (const [id, entry] of this.tracking) this.refresh(id, entry);
+    for (const [id, entry] of this.tracking) {
+      this.refresh(id, entry);
+      const job = this.children.get(id);
+      if (!job?.durableId || job.polling) continue;
+      job.polling = true;
+      void window.crab.termAgentMessage(id, job.ownerPath).then(mail => {
+        if (this.children.get(id) !== job || job.exitCode !== undefined || job.mail && mail.received < job.mail.received) return;
+        this.syncQuestion(id, job, mail);
+      }).catch(() => { /* A reconnect or exit snapshot reconciles the daemon mailbox. */ })
+        .finally(() => { job.polling = false; });
+    }
+  }
+
+  private syncQuestion(id: string, job: Helper, mail: DeliveryQueue["status"]) {
+    const q = mail.question;
+    const previous = job.question;
+    if (q) {
+      const stream = this.events(job.parent);
+      const old = previous?.id === q.id ? previous : undefined;
+      const fields = { runId: job.runId, name: job.name, questionId: q.id };
+      if (!old) stream.send({ ...fields, type: "question", text: q.text });
+      if (!old?.answeredAt && q.answeredAt) stream.send({ ...fields, type: "answer" });
+      if (!old?.acknowledgedAt && q.acknowledgedAt) stream.send({ ...fields, type: "ack" });
+      job.question = { ...q };
+      if (!old || old.answeredAt !== q.answeredAt) {
+        this.signal(id, q.answeredAt ? undefined : "blocked", q.answeredAt ? undefined : q.text);
+        job.wake?.();
+      }
+    }
+    if (job.durableId) {
+      const delivered = mail.deliveries.filter(d => d.receivedAt && !job.mail?.deliveries.some(old => old.id === d.id && old.receivedAt));
+      if (delivered.length) this.events(job.parent).send({ type: "received", runId: job.runId, name: job.name, deliveries: delivered.map(d => d.id) });
+      job.mail = mail;
+    }
   }
 
   finishPreset(id: string, code: number) {
@@ -227,6 +266,8 @@ export class TerminalHelpers {
       if (!this.children.has(id)) this.changed?.(id, state, detail);
       return;
     }
+    const question = this.children.get(id)?.question;
+    if (question && !question.answeredAt) { state = "blocked"; detail = question.text; }
     entry.activity = state;
     entry.detail = detail;
     this.refresh(id, entry);
@@ -235,7 +276,7 @@ export class TerminalHelpers {
   private describe(job: Helper) {
     const unread = this.inbox.get(job.parent)?.filter(message => message.runId === job.runId).length ?? 0;
     const running = job.exitCode === undefined;
-    return { ...record(job), state: running ? "running" : "exited", unread, draft: !!job.draft,
+    return { ...record(job), question: job.question, state: running ? "running" : "exited", unread, draft: !!job.draft,
       lastActivityAt: job.lastActivityAt, detail: running ? job.shownDetail : undefined, activity: running ? this.state(job) : undefined } as const;
   }
 
@@ -295,10 +336,10 @@ export class TerminalHelpers {
     return this.children.has(id);
   }
 
-  async handle(id: string, args: string[], owner: Owner) {
+  async handle(id: string, args: string[], owner: Owner): Promise<unknown> {
     const [action, name, text] = args;
     const self = this.children.get(id);
-    const jobs = [...this.children].filter(([, job]) => job.parent === id);
+    const jobs = [...this.children].filter(([, job]) => self ? job.delegatorTab === id : job.parent === id);
     if (self?.exitCode !== undefined) throw new Error("Helper exited");
     if (action === "context" && args.length === 1) return self?.cwd ?? owner.root;
     if (action === "signal" && args.length === 2) {
@@ -307,6 +348,22 @@ export class TerminalHelpers {
       return { signal: name };
     }
     const selectedParent = !self && owner.foreground();
+    if (action === "roles" && args.length === 1) return roles;
+    if (action === "provider" && name === "check" && selectedParent && isProvider(text) && (args.length === 3 || args.length === 4 && modelName.test(args[3]))) {
+      return window.crab.termAgentCheck(text, args[3]);
+    }
+    if (action === "delegate") {
+      if (!self?.branch || self.durableId || self.delegatedBy || args.length !== 4 || !owner.foreground()) {
+        throw new Error("Select the parent of a running isolated helper. Delegation is limited to one level.");
+      }
+      const head = await verifyRun(owner.repoId, self);
+      // Only the selected shell owns the specialist. The requesting process
+      // can coordinate its child, never a sibling or the shell inbox.
+      const foreground = () => owner.foreground() && this.children.get(id) === self && self.exitCode === undefined;
+      return this.handle(self.parent, ["run", "--bg", "--name", name, text, args[3]], {
+        ...owner, foreground, parentLabel: self.parentLabel, isolated: { head, source: self, delegator: id },
+      });
+    }
     if (action === "capabilities" && name === "--json" && args.length === 2 && selectedParent) {
       const [agents, caps, mode] = await Promise.all([window.crab.termAgentList(),
         window.crab.getCapabilities(owner.repoId), window.crab.getPtyMode()]);
@@ -315,11 +372,14 @@ export class TerminalHelpers {
           available: agents.some(a => a.available && a.binary === binary) })),
         worktrees: caps.canWorktree, durable: caps.canWorktree && mode.resolvedMode === "daemon",
         navigation: ["tree", "focus", "peek", "worktree open", "review --summary", "attention --json"],
-        messaging: ["send", "receive", "messages", "follow-up"], storage: ["inspect", "changes", "estimate", "compare"], checks: true, schema: true,
+        messaging: ["send", "receive", "messages", "follow-up", "ask", "reply", "ack", "steer"], steering: ["pi"], roles: Object.keys(roles), delegationDepth: 1, storage: ["inspect", "changes", "estimate", "compare"], checks: true, schema: true,
         workflows: ["run", "list", "status", "validate", "graph", "explain", "runs", "logs"],
-        requiresConfirmation: ["run", "continue", "resume", "merge", "cherry-pick", "discard", "workflow logs", "workflow run", "follow-up --keep"] };
+        requiresConfirmation: ["delegate", "retry", "review-handoff", "steer", "run", "continue", "resume", "merge", "cherry-pick", "discard", "workflow logs", "workflow run", "follow-up --keep"] };
     }
-    if (action === "events" && !self) return this.events(id).read(args.slice(1), owner.controller.signal);
+    if (action === "events" && !self) return this.events(id).read(args.slice(1), owner.controller.signal, () => ({
+      children: [...this.children.values()].filter(job => job.parent === id).map(job => this.describe(job)),
+      reports: this.reports(id),
+    }));
     if (action === "checks" || action === "workflow" && name === "run") {
       if (!selectedParent) throw new Error("Select the local parent before requesting checks");
       const target = action === "checks" ? name : args.at(-2) === "--agent" ? args.at(-1) : undefined;
@@ -356,9 +416,9 @@ export class TerminalHelpers {
     }
     if (action === "messages" && args.length === 2 && child && !self) {
       const [tab, job] = child;
-      if (job.durableId && job.exitCode === undefined) job.mail = await window.crab.termAgentMessage(tab, job.ownerPath);
+      if (job.durableId && job.exitCode === undefined) this.syncQuestion(tab, job, await window.crab.termAgentMessage(tab, job.ownerPath));
       const { queued, received, deliveries } = job.mail ?? job.queue?.status ?? { queued: 0, received: 0, deliveries: [] };
-      return { name: job.name, messagingFailed: job.messagingFailed, queued, received, deliveries,
+      return { name: job.name, question: job.question, messagingFailed: job.messagingFailed, queued, received, deliveries,
         replied: job.replied ?? 0, draft: !!job.draft, saved: !!job.savedDraft,
         lastQueuedAt: deliveries.at(-1)?.queuedAt, lastReceivedAt: deliveries.filter(entry => entry.receivedAt).at(-1)?.receivedAt,
         lastRepliedAt: job.lastRepliedAt };
@@ -382,7 +442,7 @@ export class TerminalHelpers {
       this.remember(job);
       return { name: job.name, draft: !!job.draft, submitted: false, saved: keep };
     }
-    const followUp = action === "resume" && child?.[1].branch && child[1].exitCode !== undefined ? child : undefined;
+    const followUp = (action === "resume" || action === "retry") && child?.[1].branch && child[1].exitCode !== undefined ? child : undefined;
     let retained: AgentRun | undefined;
     if (selectedParent && followUp) retained = record(followUp[1]);
     else if (selectedParent && name?.startsWith("@")) retained = this.retained().find(item => item.runId === name);
@@ -391,17 +451,35 @@ export class TerminalHelpers {
       if (matches.length > 1) throw new Error("Multiple runs with this name. Choose a run ID from history.");
       retained = matches[0];
     }
-    if (action === "run" || action === "continue" || action === "resume") {
+    if (action === "review-handoff" && selectedParent) {
+      const run = child?.[1] ?? retained;
+      const [, , agent, scope, file] = args;
+      if (!run?.tip || !run.base || run.exitCode === undefined || !isProvider(agent) || agent === run.agent ||
+          (scope !== "committed" && scope !== "working") || args.length > 5 || (scope === "working" && !file)) {
+        throw new Error("Choose a finished worktree, a different reviewer and a commit range or working file");
+      }
+      if (scope === "committed") {
+        const { files } = await rpc.gitDiffNameOnly(owner.repoId, run.base, run.tip);
+        if (!files.some(entry => !file || entry.path === file)) throw new Error("No matching committed changes");
+      }
+      return this.handoff(id, run, agent, reviewTask(run, file, scope === "committed"), file, scope === "committed", false, owner);
+    }
+    if (action === "run" || action === "continue" || action === "resume" || action === "retry") {
       if (!selectedParent) throw new Error("Select the parent terminal to launch a helper");
       if (this.launching.has(id) || (!followUp && jobs.length >= 8)) throw new Error("Finish the launch or close a helper tab first");
       if (retained && this.continuing.has(retained.runId)) throw new Error("Run already in use");
       this.launching.set(id, owner.controller);
       try {
         if (action !== "run") {
-          if (!retained || args.length !== 3) throw new Error("Choose a retained run ID from history and supply a new task");
+          if (!retained || (args.length !== 3 && !(action === "retry" && args.length === 4))) throw new Error("Choose a retained run ID from history and supply a new task");
           if (action === "resume" && !retained.session) throw new Error("No CLI session was recorded. Use continue for a fresh task.");
           this.continuing.add(retained.runId);
-          const next = await this.run(id, [action, "--bg", "--name", retained.name, retained.agent, text], owner, retained);
+          if (action === "retry" && (retained.exitCode === undefined || runOutcome(retained) === "done" ||
+              !retained.tip || this.reports(id).some(report => report.runId === retained?.runId))) {
+            throw new Error("Retry requires a failed run with a verified tip. Read any pending report first.");
+          }
+          const model = args[3] ? ["--model", args[3]] : [];
+          const next = await this.run(id, [action, "--bg", "--name", retained.name, ...model, retained.agent, text], owner, retained);
           if (followUp) owner.remove?.(followUp[0]);
           return next;
         }
@@ -412,9 +490,16 @@ export class TerminalHelpers {
       }
     }
     if (action === "list" && args.length === 1) return jobs.map(([, job]) => this.describe(job));
+    if (self && (action === "ask" && name === "parent" && args.length === 3 || action === "ack" && args.length === 2)) {
+      const queue = self.queue ??= new DeliveryQueue();
+      const result = action === "ask" ? queue.ask(text) : queue.ack(name);
+      this.syncQuestion(id, self, queue.status);
+      return result;
+    }
     if (action === "receive" && args.length === 1) {
       if (!self) return this.receive(id);
       const messages = self.queue?.receive() ?? [];
+      if (self.queue) this.syncQuestion(id, self, self.queue.status);
       if (messages.length) this.events(self.parent).send({ type: "received", name: self.name, runId: self.runId,
         deliveries: self.queue?.status.deliveries.slice(-messages.length).map(item => item.id) });
       return messages;
@@ -438,7 +523,7 @@ export class TerminalHelpers {
         const checks = await checkResults(checkout, run.cwd);
         const reviewers = [...this.children.values()].filter(job => job.parent === id);
         const review = await reviewEvidence(checkout, run, changes.current, [...reviewers, ...this.retained()]);
-        return { runId: run.runId, review, readiness: reviewReadiness(changes, checks), checks, ...changes.summary,
+        return { runId: run.runId, review, readiness: reviewReadiness(changes, checks, review, child && this.describe(child[1])), checks, ...changes.summary,
           commits: changes.commits.length, local: changes.working.length, warnings: changes.warnings,
           overlaps: changes.overlaps, changedAfterExit: changes.changedAfterExit, incomplete: changes.incomplete };
       } finally {
@@ -494,30 +579,44 @@ export class TerminalHelpers {
       owner.review(record(run));
       return { opened: run.runId };
     }
-    if (action === "send" && args.length === 3 && text.trim() && text.length <= 4096) {
-      if (self && name === "parent") {
+    if (action === "steer" && args.length === 3 && selectedParent && child && child[1].agent === "pi" && child[1].exitCode === undefined) {
+      if (!text.trim() || text.length > 4096 || !await requestConfirmation("Steer Pi in " + child[1].name + "?\n" + text, owner.controller.signal) ||
+          !owner.foreground() || this.children.get(child[0]) !== child[1] || child[1].exitCode !== undefined) throw new Error("Steering cancelled");
+      return window.crab.termAgentSteer(child[0], owner.ownerPath, text);
+    }
+    if (action === "steer") throw new Error("Live steering requires a running Pi task. Use send for the cooperative inbox.");
+    const reply = action === "reply" && args.length === 4;
+    const body = reply ? args[3] : text;
+    if ((reply || action === "send" && args.length === 3) && body.trim() && body.length <= 4096) {
+      if (!reply && self && name === "parent") {
         this.output(id);
         this.report(self, text);
       } else {
         if (!child || child[1].exitCode !== undefined) throw new Error("No running recipient");
         const [tab, job] = child;
-        if (job.durableId) job.mail = await window.crab.termAgentMessage(tab, job.ownerPath, text);
-        else (job.queue ??= new DeliveryQueue()).send(text);
+        const questionId = reply ? text : undefined;
+        if (job.durableId) this.syncQuestion(tab, job, await window.crab.termAgentMessage(tab, job.ownerPath, body, questionId));
+        else {
+          const queue = job.queue ??= new DeliveryQueue();
+          queue.send(body, questionId);
+          this.syncQuestion(tab, job, queue.status);
+        }
         // Text stays in this tab only. Receipts restored from the daemon have no body.
         const receipts = (job.mail ?? job.queue?.status)?.deliveries;
         const sent = receipts?.at(-1);
         if (sent) {
           job.sent ??= new Map();
-          job.sent.set(sent.id, text);
+          job.sent.set(sent.id, body);
           for (const id of job.sent.keys()) if (!receipts?.some(item => item.id === id)) job.sent.delete(id);
         }
       }
-      return { queued: true };
+      return reply ? { queued: true, questionId: text } : { queued: true };
     }
     if (self && (action === "receive" || action === "send" && name === "parent")) {
       self.messagingFailed = true;
       throw new Error("Expected receive or send parent with a message of 1–4096 characters");
     }
+    if (self && (action !== "wait" || !child)) throw new Error("Choose a delegated helper to wait for");
     let seconds = 30;
     if (action === "wait") {
       if (args.length === 4 && text === "--timeout") seconds = Number(args[3]);
@@ -555,7 +654,7 @@ export class TerminalHelpers {
     if (job.wake) throw new Error("Already waiting for this helper");
     const messages = () => this.inbox.get(id);
     const index = () => messages()?.findIndex(item => item.runId === job.runId) ?? -1;
-    if (index() < 0 && job.exitCode === undefined) {
+    if (index() < 0 && !(self && job.specialistReport) && job.exitCode === undefined && (!job.question || job.question.answeredAt)) {
       await new Promise<void>(resolve => {
         const timer = setTimeout(() => job.wake?.(), seconds * 1000);
         const wake = () => {
@@ -571,7 +670,52 @@ export class TerminalHelpers {
     }
     if (index() >= 0) return this.receive(id, job.runId)[0];
     if (!this.children.has(childId)) throw new Error("Terminal closed");
+    if (job.exitCode === undefined && job.question && !job.question.answeredAt) return this.describe(job);
+    if (self && job.specialistReport) return { ...this.describe(job), report: job.specialistReport };
     return job.exitCode === undefined ? { timeout: true } : this.describe(job);
+  }
+
+  async handoff(id: string, run: AgentRun, agent: string, task: string, file: string | undefined, committed: boolean, durable: boolean, owner: Owner) {
+    let sourceRepoId: string | undefined;
+    try {
+      const head = await verifyRun(owner.repoId, run);
+      if (head !== run.tip) throw new Error("Source branch moved. Refresh the review.");
+      // The review dialog releases its Git handle on close. Keep a separate
+      // source handle through approval so the patch is re-read before apply.
+      if (file && !committed) {
+        const binding = await rpc.storageConnections(owner.repoId);
+        sourceRepoId = (await rpc.openLocal(run.cwd, binding.selected_id)).repo_id;
+      }
+      const selection = { head, staged: false, file };
+      const patch = sourceRepoId ? { selection, text: await window.crab.termPatch(sourceRepoId, selection) } : undefined;
+      const name = "review-" + crypto.randomUUID().slice(0, 6);
+      return await this.handle(id, ["run", "--bg", "--name", name, ...(durable ? ["--durable"] : []), agent, task],
+        { ...owner, isolated: { head, file, patch, sourceRepoId, source: run } });
+    } finally {
+      if (sourceRepoId) await rpc.close(sourceRepoId);
+    }
+  }
+
+  // Compare the failed attempt's recorded files on both sides of approval.
+  // A matching branch alone can hide edits made since the process exited.
+  private async verifyRetry(repoId: string, run: AgentRun) {
+    const previous = run.tasks?.at(-1);
+    const head = await verifyRun(repoId, run);
+    if (!previous || previous.end !== head || head !== run.tip || previous.truncated) throw new Error("Branch changed or incomplete exit snapshot. Review the worktree first.");
+    const binding = await rpc.storageConnections(repoId);
+    const handle = await rpc.openLocal(run.cwd, binding.selected_id);
+    try {
+      const { snapshot } = await window.crab.termReview(handle.repo_id);
+      const files = new Map(snapshot.files.map(entry => [entry.path, entry]));
+      if (snapshot.head !== head || snapshot.branch !== run.branch || snapshot.truncated || files.size !== previous.files.length ||
+          previous.files.some(file => {
+            const now = files.get(file.path);
+            return !now || file.partial || now.partial || file.code !== now.code || !file.fingerprint || file.fingerprint !== now.fingerprint;
+          })) throw new Error("Local changes differ from the failed run or cannot be verified. Review the worktree first.");
+      return head;
+    } finally {
+      await rpc.close(handle.repo_id);
+    }
   }
 
   private async run(parent: string, args: string[], owner: Owner, retained?: AgentRun) {
@@ -605,8 +749,11 @@ export class TerminalHelpers {
       model = rest.splice(0, 2)[1];
       if (!model || !modelName.test(model)) throw new Error("Invalid model name");
     }
-    const [agent, task] = rest;
-    if (rest.length !== 2 || !isProvider(agent) ||
+    const role = rest[0] === "--role" ? rest.splice(0, 2)[1] : undefined;
+    if (role !== undefined && !Object.hasOwn(roles, role)) throw new Error("Choose a role from roles");
+    const [agent, instruction] = rest;
+    const task = role ? [roles[role as keyof typeof roles], instruction].filter(Boolean).join(" ") : instruction;
+    if ((rest.length !== 2 && !(role && rest.length === 1)) || !isProvider(agent) ||
         !task.trim() || task.length > 600 || /[\p{Cc}\p{Bidi_Control}]/u.test(task)) {
       throw new Error("Choose a provider from capabilities --json and quote a task of up to 600 characters");
     }
@@ -627,9 +774,13 @@ export class TerminalHelpers {
       : providers[agent].name + " uses its configured permissions and provider.";
     const retention = keepReport ? "\nSave the final report locally until read. It may contain sensitive data." : "";
     const source = owner.isolated;
+    const retry = args[0] === "retry" ? retained : undefined;
+    if (retry) await this.verifyRetry(owner.repoId, retry);
+    check();
+    const requester = source?.delegator ? "Requested by " + source.source?.name + " · isolated specialist\n" : "";
     const preview = source ? "\nRevision " + source.head + (source.patch ? "\nCopy this patch into the new worktree only?\n" + source.patch.text : "") : "";
     const approved = await requestConfirmation(
-      "Run " + label + " as " + name + " in " + destination + "?\n" + cwd + "\n" + permissions + retention + "\nTask: " + task + preview, owner.controller.signal,
+      requester + "Run " + label + " as " + name + " in " + destination + "?\n" + cwd + "\n" + permissions + retention + "\nTask: " + task + preview, owner.controller.signal,
     );
     if (!approved) throw new Error("Launch declined or expired");
     check();
@@ -637,13 +788,13 @@ export class TerminalHelpers {
       throw new Error("Source task changed. Refresh the review.");
     }
     check();
-    const reviewOf = source?.source?.base ? {
+    const reviewOf = !source?.delegator && source?.source?.base ? {
       runId: source.source.runId, base: source.source.base, head: source.head, file: source.file,
       patch: source.patch ? await fingerprint(source.patch.text) : undefined,
     } : undefined;
     let taskBase: string | undefined;
     if (retained) {
-      taskBase = await verifyRun(owner.repoId, retained);
+      taskBase = retry ? await this.verifyRetry(owner.repoId, retry) : await verifyRun(owner.repoId, retained);
     } else if (branch) {
       const result = await rpc.gitWorktreeAdd(owner.repoId, {
         path: cwd, branch, create_branch: true, start_point: source?.head ?? "HEAD", hydration: "pointers_only",
@@ -663,12 +814,12 @@ export class TerminalHelpers {
         cwd, ownerPath: owner.ownerPath, sessionType: durable ? "daemon" : "in-process",
         helper: { agent, task, model, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
       });
-      if (owner.controller.signal.aborted) {
+      if (owner.controller.signal.aborted || (source?.delegator && !owner.foreground())) {
         await window.crab.termKill(id);
         throw new Error("Parent terminal closed");
       }
       const startedAt = Date.now();
-      const job: Helper = { reviewOf, runId: retained?.runId ?? "@" + crypto.randomUUID(), agent, model, startedAt,
+      const job: Helper = { reviewOf, role, delegatorTab: source?.delegator, delegatedBy: source?.delegator ? source.source?.runId : undefined, runId: retained?.runId ?? "@" + crypto.randomUUID(), agent, model, startedAt,
         tasks: retained?.tasks, taskBase: taskBase ?? base, keepReport, ownerPath: owner.ownerPath,
         lastActivityAt: startedAt, parent, originalParentId: durable ? retained?.originalParentId ?? parent : undefined, parentLabel: owner.parentLabel?.slice(0, 100), name, cwd, branch, base, session, reported: false,
         ...(durable ? { durableId: id, parentId: parent } : {}) };
@@ -688,13 +839,19 @@ export class TerminalHelpers {
     const job: Helper = { ...run, mail: result.mail, draft: run.savedDraft, ownerPath, reported: false, parent, parentId: parent, session: result.session ?? run.session, lastActivityAt: Date.now() };
     this.remember(job);
     this.children.set(id, job);
-    if (result.exitCode === undefined) this.track(id, job);
+    if (result.exitCode === undefined) {
+      this.track(id, job);
+      if (result.mail) this.syncQuestion(id, job, result.mail);
+    }
     return helperTab(id, job);
   }
 
   exit(id: string, code: number, result?: AgentResult | null) {
     const job = this.children.get(id);
     if (!job) {
+      // A shell can exit without closing its tab. Preserve the daemon
+      // bindings until the user can choose how to close the parent.
+      if ([...this.children.values()].some(child => child.parent === id && child.durableId)) return;
       this.close(id);
       return;
     }
@@ -705,6 +862,8 @@ export class TerminalHelpers {
       job.tasks = [...job.tasks ?? [], { start: job.taskBase, end: job.tip, time: job.startedAt,
         files: snapshot.files, truncated: snapshot.truncated }].slice(-16);
     }
+    if (result?.mail) this.syncQuestion(id, job, result.mail);
+    if (job.question && !job.question.acknowledgedAt) job.messagingFailed = true;
     this.tracking.delete(id);
     job.exitCode = code;
     job.output = result?.output;
@@ -722,6 +881,24 @@ export class TerminalHelpers {
     job.wake?.();
     this.inbox.delete(id);
     return runOutcome(job);
+  }
+
+  reparent(parent: string, next: string) {
+    const moved = new Set<string>();
+    for (const job of this.children.values()) {
+      if (job.parent !== parent || !job.durableId) continue;
+      job.parent = next;
+      job.parentId = next;
+      job.rebound = true;
+      job.parentLabel = undefined;
+      moved.add(job.runId);
+      this.remember(job);
+    }
+    const queue = this.inbox.get(parent) ?? [];
+    const transfer = queue.filter(item => item.runId && moved.has(item.runId));
+    this.inbox.set(next, transfer);
+    this.inbox.set(parent, queue.filter(item => !transfer.includes(item)));
+    this.countReports();
   }
 
   close(id: string, detach = false) {

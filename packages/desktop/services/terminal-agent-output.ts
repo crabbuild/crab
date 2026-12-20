@@ -26,7 +26,7 @@ function text(value: unknown) {
 
 // Tool failures can happen before a request reaches Desktop. Match only
 // direct commands in structured tool events, never report or output text.
-const messagingCommand = /^(?:(?:\S*\/)?(?:ba|z)?sh\s+-[a-z]*c\s+['"])?(?:\S*\/)?crab\s+agent\s+(?:receive|send\s+parent)(?:\s|['"]|$)/;
+const messagingCommand = /^(?:(?:\S*\/)?(?:ba|z)?sh\s+-[a-z]*c\s+['"])?(?:\S*\/)?crab\s+agent\s+(?:receive|ack|(?:send|ask)\s+parent)(?:\s|['"]|$)/;
 
 // Consume the CLI's machine-readable envelope, never infer a session ID
 // from a command, model response, or the user's most recent conversation.
@@ -43,7 +43,12 @@ export class AgentOutput {
     private readonly save?: (result: AgentResult) => void) {}
 
   private queue?: DeliveryQueue;
-  closeMailbox?: () => void;
+  closeMailbox?: ReturnType<typeof openMailbox>;
+
+  steer(text: string) {
+    if (this.agent !== "pi" || !this.closeMailbox) throw new Error("Pi steering unavailable");
+    return this.closeMailbox.steer(text);
+  }
 
   startMailbox(env: Record<string, string>) {
     // A daemon can outlive Desktop. This key authorizes only the private
@@ -53,6 +58,8 @@ export class AgentOutput {
     this.result.mail = queue.status;
     this.closeMailbox = openMailbox(env, () => { this.result.messagingFailed = true; }, args => {
       if (args[0] === "receive") return queue.receive();
+      if (args[0] === "ask") return queue.ask(args[2]);
+      if (args[0] === "ack") return queue.ack(args[1]);
       const text = args[2];
       if (!text.trim() || text.length > 4096 || this.result.report) throw new Error("Send one final report up to 4096 characters");
       this.result.report = text;
@@ -60,11 +67,11 @@ export class AgentOutput {
     });
   }
 
-  message(text?: string) {
+  message(text?: string, questionId?: string) {
     if (!this.queue) throw new Error("Agent mailbox unavailable");
     if (text !== undefined) {
       if (this.result.exitCode !== undefined) throw new Error("Agent exited");
-      this.queue.send(text);
+      this.queue.send(text, questionId);
     }
     return this.queue.status;
   }
@@ -93,7 +100,7 @@ export class AgentOutput {
   finish(code: number) {
     this.closeMailbox?.();
     this.closeMailbox = undefined;
-    if (this.queue?.status.queued) this.result.messagingFailed = true;
+    if (this.queue?.status.queued || (this.queue?.status.question && !this.queue.status.question.acknowledgedAt)) this.result.messagingFailed = true;
     this.queue = undefined;
     this.feed("\n");
     this.result.exitCode = code;

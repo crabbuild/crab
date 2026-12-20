@@ -571,3 +571,81 @@ it("restores review scope and invalidates stale commits and same-path patch rewr
   expect(await reviewEvidence("repo", source, head, restored)).toMatchObject({ status: "Outdated" });
   expect(JSON.stringify(restored)).not.toContain("first");
 });
+
+it("keeps meaningful events through quiet ticks and snapshots the live inbox on reset", async () => {
+  vi.useFakeTimers();
+  const { helpers, command, launch } = setup();
+  await launch();
+  const { cursor } = await command("one", "events", "--once") as { cursor: string };
+  await command("child", "send", "parent", "inspect this");
+  for (let i = 0; i < 90; i++) {
+    vi.advanceTimersByTime(3000);
+    helpers.checkActivity();
+  }
+  expect(await command("one", "events", "--once", "--after", cursor)).toMatchObject({
+    reset: false, events: [{ type: "report" }, { type: "activity", activity: "quiet" }],
+  });
+  expect(await command("one", "events", "--once", "--after", "expired")).toMatchObject({
+    reset: true, snapshot: { reports: [{ text: "inspect this" }], children: [{ activity: "quiet", unread: 1 }] },
+  });
+  expect(await command("one", "receive")).toEqual([{ from: "worker", text: "inspect this" }]);
+});
+
+it("keeps questions separate from reports, rejects stale replies and requires explicit acknowledgement", async () => {
+  const { launch, command } = setup();
+  await launch();
+  const { id } = await command("child", "ask", "parent", "Which path?") as { id: string };
+  await command("child", "signal", "clear");
+  expect(await command("one", "wait", "worker")).toMatchObject({ activity: "blocked", reported: false, question: { id } });
+  await expect(command("two", "reply", "worker", id, "a")).rejects.toThrow();
+  await expect(command("one", "reply", "worker", "old", "a")).rejects.toThrow();
+  await command("one", "reply", "worker", id, "a");
+  await expect(command("one", "reply", "worker", id, "b")).rejects.toThrow();
+  await expect(command("child", "ack", id)).rejects.toThrow();
+  expect(await command("child", "receive")).toEqual([{ from: "parent", text: "a", questionId: id }]);
+  await command("child", "ack", id);
+  expect(await command("one", "messages", "worker")).toMatchObject({ question: { id, acknowledgedAt: expect.any(Number) } });
+  expect(await command("one", "receive")).toEqual([]);
+});
+
+it("keeps a durable task and its mailbox under the new owner without relaunching", async () => {
+  const { helpers, launch, command, crab } = setup();
+  await launch("--durable");
+  helpers.reparent("one", "new");
+  helpers.close("one");
+  expect(crab.termKill).not.toHaveBeenCalled();
+  expect(crab.termSpawn).toHaveBeenCalledTimes(1);
+  expect(await command("one", "list")).toEqual([]);
+  expect(await command("new", "list")).toMatchObject([{ name: "worker", rebound: true, parentId: "new" }]);
+  expect(helpers.history[0]).toMatchObject({ parentId: "new", originalParentId: "one" });
+});
+
+it("restricts specialists to one approved level and keeps sibling tasks private", async () => {
+  const { launch, command, crab, helpers } = setup();
+  await launch("--worktree", "topic");
+  const head = "0".repeat(40);
+  const trees = { worktrees: [{ path: "/isolated", branch: "topic", head }] };
+  crab.rpc.mockResolvedValueOnce(trees).mockResolvedValueOnce(trees);
+  crab.termSpawn.mockResolvedValueOnce({ id: "specialist" });
+  await command("child", "delegate", "checks", "claude", "inspect");
+  expect(await command("child", "list")).toMatchObject([{ name: "checks" }]);
+  await expect(command("specialist", "delegate", "more", "claude", "inspect")).rejects.toThrow("one level");
+  await expect(command("specialist", "read", "worker")).rejects.toThrow();
+  await expect(command("child", "stop", "checks")).rejects.toThrow();
+  expect(crab.termKill).not.toHaveBeenCalled();
+  helpers.exit("specialist", 0, { report: "checked", output: "" });
+  expect(await command("child", "wait", "checks")).toMatchObject({ report: "checked" });
+  expect(await command("one", "receive")).toEqual([{ from: "checks", text: "checked" }]);
+});
+
+it("cancels a delegation if its requester exits during confirmation", async () => {
+  const { launch, command, crab, helpers } = setup();
+  await launch("--worktree", "topic");
+  crab.rpc.mockResolvedValueOnce({ worktrees: [{ path: "/isolated", branch: "topic", head: "0".repeat(40) }] });
+  vi.mocked(requestConfirmation).mockImplementationOnce(async () => {
+    helpers.exit("child", 0);
+    return true;
+  });
+  await expect(command("child", "delegate", "checks", "claude", "inspect")).rejects.toThrow("no longer active");
+  expect(crab.termSpawn).toHaveBeenCalledTimes(1);
+});

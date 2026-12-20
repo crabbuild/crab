@@ -53,6 +53,7 @@ export async function serve({ directory, profile, invoke, media, disconnected })
   const terminalToken = id => attached.get(id) ?? tokenForLaunch(id);
   let nextRequest = 0;
   const pending = new Map();
+  const recent = new Set();
   let foreground;
   let client;
   // A pane has its own one-use bootstrap, never the primary reload key.
@@ -124,6 +125,7 @@ export async function serve({ directory, profile, invoke, media, disconnected })
           for await (const chunk of request) chunks.push(chunk);
           args = JSON.parse(Buffer.concat(chunks).toString());
         } catch { return reject(400, "INVALID_REQUEST", "Invalid JSON"); }
+        const requestId = api && args?.requestId;
         if (api) {
           try { args = terminalArgs(args); }
           catch (error) { return reject(400, "INVALID_REQUEST", error.message); }
@@ -131,20 +133,27 @@ export async function serve({ directory, profile, invoke, media, disconnected })
           discovery = !args;
           if (discovery) args = ["context"];
         }
-        if (!Array.isArray(args) || !args.length || args.length > 12 ||
+        if (!Array.isArray(args) || !args.length || args.length > 16 ||
             args.some(arg => typeof arg !== "string" || /[\p{Cc}\p{Bidi_Control}]/u.test(arg))) {
           return reject(400, "INVALID_REQUEST", "Invalid terminal arguments");
         }
-        if (["focus", "peek", "worktree", "checks", "capabilities", "follow-up", "run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow", "storage", "conflicts"].includes(args[0]) && id !== foreground) {
+        if (["provider", "retry", "review-handoff", "steer", "focus", "peek", "worktree", "checks", "capabilities", "follow-up", "run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow", "storage", "conflicts"].includes(args[0]) && id !== foreground) {
           return reject(409, "NOT_SELECTED", "Select the local parent terminal");
         }
         if (pending.size >= 64) return reject(429, "BUSY", "Too many pending requests");
         if (client?.readyState !== WebSocket.OPEN) return refuse();
+        if (requestId) {
+          response.setHeader("X-Crab-Request-Id", requestId);
+          const identity = id + ":" + requestId;
+          if (recent.has(identity)) return reject(409, "DUPLICATE_REQUEST", "Already submitted. Check status before retrying.");
+          recent.add(identity);
+          if (recent.size > schema.requestId.recent) recent.delete(recent.values().next().value);
+        }
         const key = ++nextRequest;
         const timer = setTimeout(() => api ? reject(408, "TIMEOUT", "Check status before retrying") :
           response.writeHead(408).end("Terminal unavailable or timed out"),
-          ["follow-up", "run", "continue", "resume", "merge", "cherry-pick", "discard"].includes(args[0]) || (args[0] === "workflow" && args[1] === "run") ? 180000 :
-            args[0] === "wait" ? 605000 : ["checks", "context", "conflicts", "storage", "events", "changes", "review", "commits", "diff", "show", "workflow"].includes(args[0]) ? 35000 : 5000);
+          ["steer", "delegate", "retry", "review-handoff", "follow-up", "run", "continue", "resume", "merge", "cherry-pick", "discard"].includes(args[0]) || (args[0] === "workflow" && args[1] === "run") ? 180000 :
+            args[0] === "wait" ? 605000 : ["provider", "checks", "context", "conflicts", "storage", "events", "changes", "review", "commits", "diff", "show", "workflow"].includes(args[0]) ? 35000 : 5000);
         const renderer = client;
         response.on("close", () => {
           // A cancelled wait must not consume the next message. A launch

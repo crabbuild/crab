@@ -628,10 +628,12 @@ export class DaemonServer {
     payload: Buffer | null,
   ): unknown {
     switch (request.type) {
+      case "agentSteer":
       case "agentMessage": {
         const stream = this.agents.get(request.payload.sessionId);
         if (!stream) throw new Error("Agent unavailable");
-        return stream.message(request.payload.text);
+        if (request.type === "agentSteer") return stream.steer(request.payload.text);
+        return stream.message(request.payload.text, request.payload.questionId);
       }
       case "agentResult": {
         const { sessionId, attach } = request.payload;

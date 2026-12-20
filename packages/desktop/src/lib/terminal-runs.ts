@@ -12,7 +12,15 @@ export interface TaskRange {
   truncated: boolean;
 }
 
+export const roles = {
+  reviewer: "Review the committed changes for regressions. Cite paths and lines. Do not edit.",
+  checks: "Run relevant local tests. Report failures and reproduction steps. Do not modify tracked files.",
+  storage: "Inspect Git LFS and Crab/Xet pointers and tracking rules. Report integrity risks. Do not hydrate, upload or edit.",
+};
+
 export interface AgentRun {
+  delegatedBy?: string;
+  role?: string;
   reviewOf?: { runId: string; base: string; head: string; file?: string; patch?: string };
   taskBase?: string;
   tasks?: TaskRange[];
@@ -91,7 +99,10 @@ export function readRuns(value: unknown): AgentRun[] {
       (link.file === undefined || typeof link.file === "string" && !!link.file && link.file.length <= 4096) &&
       (link.patch === undefined || link.file && typeof link.patch === "string" && /^[a-f0-9]{64}$/.test(link.patch))
       ? { runId: link.runId, base: link.base, head: link.head, file: link.file, patch: link.patch } : undefined;
-    runs.push({ reviewOf, originalParentId: typeof item.originalParentId === "string" ? item.originalParentId.slice(0, 128) : undefined,
+    runs.push({ reviewOf,
+      delegatedBy: typeof item.delegatedBy === "string" && /^@[a-f0-9-]{36}$/.test(item.delegatedBy) ? item.delegatedBy : undefined,
+      role: typeof item.role === "string" && Object.hasOwn(roles, item.role) ? item.role : undefined,
+      originalParentId: typeof item.originalParentId === "string" ? item.originalParentId.slice(0, 128) : undefined,
       seen: item.seen === true || undefined, parentLabel: typeof item.parentLabel === "string" ? item.parentLabel.slice(0, 100) : undefined,
       rebound: item.rebound === true || undefined, messagingFailed: item.messagingFailed === true || undefined, savedDraft, tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
       keepReport: item.keepReport === true || undefined, runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
@@ -111,6 +122,11 @@ export async function verifyRun(repoId: string, run: AgentRun, trees?: Awaited<R
     throw new Error("The original worktree or branch is unavailable. Check Git → Worktrees.");
   }
   return entry.head;
+}
+
+export function reviewTask(run: AgentRun, file?: string, committed = true) {
+  const change = committed ? "commits " + run.base + ".." + run.tip : "the working patch against HEAD";
+  return "Review " + change + (file ? " for path " + JSON.stringify(file) : "") + ". Report concrete findings without editing.";
 }
 
 // A report belongs to the exact scope handed off, never to later edits or

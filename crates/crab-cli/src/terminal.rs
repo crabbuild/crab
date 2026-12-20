@@ -34,7 +34,7 @@ crab agent workflow runs
 crab agent workflow run <path> [--stage <name>] [--agent <name|run-id>]
 crab agent checks <name|run-id> [--failed]
 crab agent workflow logs <run-id> [--stage <name>]
-crab agent run --bg --name <name> [--durable [--keep-report]] [--worktree <branch>|--shared] [--model <model>] <codex|claude|antigravity|opencode|pi> "<task>"
+crab agent run --bg --name <name> [--durable [--keep-report]] [--worktree <branch>|--shared] [--model <model>] [--role <role>] <codex|claude|antigravity|opencode|pi> "<task>"
 crab agent list
 crab agent status <name>
 crab agent signal <working|blocked|idle|clear>
@@ -46,7 +46,7 @@ crab agent peek <name|run-id>
 crab agent worktree open <name|run-id>
 crab agent review <name|run-id> [--summary]
 crab agent read <name> [--lines <1-500>]
-crab agent events [--once] [--after <cursor>]
+crab agent events [--once] [--snapshot] [--after <cursor>]
 crab agent commits <name|run-id>
 crab agent diff <name|run-id> [path] [--committed|--latest|--all|--staged|--unstaged]
 crab agent merge <name|run-id>
@@ -60,6 +60,15 @@ crab agent messages <name>
 crab agent follow-up <name> "<draft>" [--keep]
 crab agent follow-up <name> --clear
 crab agent receive
+crab agent ask parent "<question>"
+crab agent reply <name> <question-id> "<answer>"
+crab agent ack <question-id>
+crab agent steer <pi-name> "<instruction>"
+crab agent roles
+crab agent delegate <name> <provider> "<task>"
+crab agent provider check <provider> [model]
+crab agent retry <run-id> "<new task>" [model]
+crab agent review-handoff <run-id> <provider> <committed|working> [file]
 crab agent wait <name|--any|--all|--attention> [--timeout <seconds>]
 crab agent stop <name>
 
@@ -77,7 +86,10 @@ Changes lists checkout edits and commits since launch. Shared edits can belong t
 Review opens the checkout in Desktop. History lists retained isolated runs for this repository.
 Use --durable for isolated work that should survive closing Desktop. Leave the final report in your answer.
 Resume uses the recorded CLI conversation ID. Read and events are scoped to your own helpers.
-Events streams JSON batches of activity, reports and exits. --once returns recent events without waiting.
+Events streams state changes. Use --once --snapshot to reconnect and keep the returned cursor.
+Ask one question at a time. Receive the answer, then ack its questionId. A question is not a report.
+Roles supplies reusable prompts. Delegate requests a specialist from an isolated, non-durable helper.
+Retry requires a new task and unchanged branch. Check provider readiness with provider check.
 Use --latest to compare the last task's commits and --all for the original range.
 Group waits observe reports and exits without clearing the inbox. Read reports with receive.
 Inspect storage before transferring data. Ask before reading selected logs or resolving conflicts.
@@ -206,7 +218,12 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
             ..,
         ]
         | ["conflicts", ..]
-        | ["events"]
+        | ["events" | "roles"]
+        | [
+            "ask" | "reply" | "ack" | "steer" | "provider" | "retry" | "review-handoff"
+            | "delegate",
+            ..,
+        ]
         | ["run" | "list" | "send" | "receive" | "wait" | "stop", ..] => "helper",
         _ => {
             eprintln!("Check the command with crab agent --help");
@@ -226,7 +243,10 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
     }
     if let Some(dir) = std::env::var_os("CRAB_DESKTOP_MAILBOX") {
         let dir = std::path::Path::new(&dir);
-        if matches!(args, ["receive"] | ["send", "parent", _]) {
+        if matches!(
+            args,
+            ["receive"] | ["send" | "ask", "parent", _] | ["ack", _]
+        ) {
             return mailbox(dir, &token, args).await;
         }
         // Durable helpers have a private mailbox even while Desktop is closed.
@@ -238,6 +258,16 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
                 || request == json!({"method":"receive","params":{}})
             {
                 return mailbox(dir, &token, &["receive"]).await;
+            }
+            if let Some(id) = request["params"]["questionId"].as_str()
+                && request == json!({"method":"ack","params":{"questionId":id}})
+            {
+                return mailbox(dir, &token, &["ack", id]).await;
+            }
+            if let Some(text) = request["params"]["text"].as_str()
+                && request == json!({"method":"ask","params":{"text":text}})
+            {
+                return mailbox(dir, &token, &["ask", "parent", text]).await;
             }
             if let Some(text) = request["params"]["text"].as_str()
                 && request == json!({"method":"send","params":{"target":"parent","text":text}})
@@ -267,13 +297,12 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
         .redirect(redirect::Policy::none())
         .timeout(Duration::from_secs(match args[0] {
             "workflow" if args.get(1) == Some(&"run") => 185,
-            "follow-up" | "run" | "continue" | "resume" | "merge" | "cherry-pick" | "discard" => {
-                185
-            }
+            "delegate" | "retry" | "review-handoff" | "follow-up" | "run" | "continue"
+            | "resume" | "merge" | "cherry-pick" | "discard" => 185,
             "context" | "storage" | "conflicts" | "changes" | "review" | "workflow" | "diff"
             | "commits" | "events" | "show" => 40,
             "wait" | "api" => 610,
-            "checks" => 40,
+            "checks" | "provider" => 40,
             _ => 10,
         }))
         .build()
@@ -369,11 +398,11 @@ fn command_schema(filter: Option<&str>) -> Vec<serde_json::Value> {
         let syntax = line.strip_prefix("crab agent ")?;
         let name = syntax.split_whitespace().next()?;
         if filter.is_some_and(|wanted| wanted != name) { return None; }
-        let confirmed = matches!(name, "run" | "continue" | "resume" | "merge" | "cherry-pick" | "discard")
+        let confirmed = matches!(name, "delegate" | "steer" | "retry" | "review-handoff" | "run" | "continue" | "resume" | "merge" | "cherry-pick" | "discard")
             || syntax.starts_with("workflow run ") || syntax.starts_with("workflow logs ") || syntax.contains("--keep]");
         let result = match name {
             "changes" => "object: summary, working, staged, unstaged, untracked, committed, commits, overlaps, changedAfterExit, uncertain",
-            "events" => "ndjson: cursor, reset, events",
+            "events" => "ndjson: cursor, reset, events, snapshot",
             "checks" => "object: checks, status",
             "diff" => "object: paths or path with patch, truncated or large file kind",
             "tree" => "object: parent, children",
@@ -387,8 +416,9 @@ fn command_schema(filter: Option<&str>) -> Vec<serde_json::Value> {
         let scope = match name {
             "context" if syntax.starts_with("context ") => "caller or selected parent for options",
             "api" => "method-specific",
-            "signal" | "receive" | "send" | "schema" | "help" => "caller",
-            "tree" | "attention" | "list" | "messages" | "wait" | "stop" | "events" | "read" | "status" | "changes" | "diff" | "commits" => "parent",
+            "delegate" => "isolated helper with selected parent",
+            "signal" | "receive" | "roles" | "ask" | "ack" | "send" | "schema" | "help" => "caller",
+            "reply" | "tree" | "attention" | "list" | "messages" | "wait" | "stop" | "events" | "read" | "status" | "changes" | "diff" | "commits" => "parent",
             _ => "selected parent",
         };
         Some(json!({"name":name,"syntax":syntax,"result":result,"scope":scope,"confirmation":confirmed}))

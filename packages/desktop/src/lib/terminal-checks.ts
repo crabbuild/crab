@@ -2,6 +2,7 @@ import { onAgentEvent, rpc } from "../ipc";
 import { requestConfirmation } from "./application-dialogs";
 import { workflowEvent } from "./terminal-events";
 import type { CheckEvidence as Evidence } from "../../services/terminal-persistence";
+import { programLabels } from "./terminal-program-status";
 import { fingerprint, verifyRun, type AgentRun } from "./terminal-runs";
 import type { StageRunStatus, WorkflowDefinition, WorkflowRunState } from "./workflow-types";
 
@@ -93,7 +94,10 @@ export async function runWithEvidence(id: string, cwd: string | undefined, defin
 }
 
 export function reviewReadiness(changes: Awaited<ReturnType<typeof import("./terminal-runs").runChanges>>["changes"],
-  checks?: Awaited<ReturnType<typeof checkResults>>) {
+  checks?: Awaited<ReturnType<typeof checkResults>>,
+  review?: Awaited<ReturnType<typeof import("./terminal-runs").reviewEvidence>>,
+  task?: { state: string; activity?: keyof typeof programLabels }) {
+  if (task?.state === "running") return programLabels[task.activity ?? "working"];
   if (changes.summary.exitCode === undefined) return "Exit unverified";
   if (changes.shared) return "Shared checkout";
   // A clean, verified tip can already be merged even when the user has
@@ -103,10 +107,15 @@ export function reviewReadiness(changes: Awaited<ReturnType<typeof import("./ter
   if (changes.summary.exitCode !== 0) return "Agent failed";
   if (changes.summary.messagingFailed || !changes.summary.reported) return "Check report";
   if (!changes.summary.files) return "No changes";
+  if (changes.warnings.length) return "Check large files";
+  if (changes.summary.storage.unknown) return "Verify file metadata";
   if (changes.overlaps.length) return "Overlapping changes";
   if (checks?.checks.some(check => check.status === "failed")) return "Checks failed";
   if (checks?.status === "running") return "Checks running";
   if (checks?.status === "stale") return "Recheck workflow";
+  if (review?.status === "Outdated" || review?.status === "Incomplete") return "Request re-review";
+  if (review?.status === "Pending") return "Review pending";
+  if (changes.working.length) return "Review local edits";
   return checks?.status === "passed" ? "Ready for review" : "Checks unverified";
 }
 

@@ -154,8 +154,11 @@ test("closing a preview releases owned handles including late replies", async t 
   await started.promise;
   child.close();
   await once(child, "close");
+  // Client close can precede the server's close handler. Resolve the late
+  // open only after the server has released its two existing handles.
+  await t.waitFor(() => assert.equal(closed.length, 2));
   complete({ ok: true, value: { media_id: "media" } });
-  await t.waitFor(() => closed.length === 3);
+  await t.waitFor(() => assert.equal(closed.length, 3));
   assert.deepEqual(closed, [
     ["file_close", { ...repo, file_id: "file" }],
     ["rpc/cancel", { ...repo, op_id: "read" }],
@@ -242,10 +245,16 @@ test("public API requires the owning local terminal and shares approval and canc
   assert.equal(schema.methods.find(m => m.name === "run").confirmation, true);
   const start = next();
   const controller = new AbortController();
-  const response = post(run, {}, controller.signal);
+  assert.equal(schema.methods.find(m => m.name === "run").resultSchema.properties.runId.type, "string");
+  const request = { ...run, requestId: "launch-1" };
+  const response = post(request, {}, controller.signal);
   const launch = await start;
   assert.deepEqual(launch.args.slice(1), ["parent", ["run", "--bg", "--name", "fix", "--durable", "--keep-report",
     "--worktree", "work/fix", "--model", "local/test", "pi", "Inspect $(echo test)"]]);
+  const duplicate = await post(request);
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.headers.get("x-crab-request-id"), request.requestId);
+  assert.equal((await duplicate.json()).code, "DUPLICATE_REQUEST");
   const cancellation = next();
   controller.abort();
   await assert.rejects(response, { name: "AbortError" });

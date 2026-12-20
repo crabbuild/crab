@@ -1,10 +1,10 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { randomUUID, createHmac, timingSafeEqual } from "node:crypto";
 import { closeSync, constants, fstatSync, mkdtempSync, openSync, readdir, readSync, renameSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Agent sandboxes can permit temporary files while denying loopback.
-// Only this helper's two mailbox operations reach the existing terminal API.
+// Only this helper's mailbox operations reach the existing terminal API.
 export function openMailbox(env: Record<string, string>, failed: () => void, local?: (args: string[]) => unknown) {
   const dir = mkdtempSync(join(tmpdir(), "crab-mail-"));
   const lifetime = new AbortController();
@@ -13,7 +13,8 @@ export function openMailbox(env: Record<string, string>, failed: () => void, loc
   async function deliver(body: string) {
     const args: unknown = JSON.parse(body);
     if (!Array.isArray(args) || !(args.length === 1 && args[0] === "receive" ||
-        args.length === 3 && args[0] === "send" && args[1] === "parent" && typeof args[2] === "string")) {
+        args.length === 2 && args[0] === "ack" && typeof args[1] === "string" ||
+        args.length === 3 && ["send", "ask"].includes(args[0]) && args[1] === "parent" && typeof args[2] === "string")) {
       throw new Error("Invalid mailbox operation");
     }
     if (local) return { value: local(args) };
@@ -57,8 +58,34 @@ export function openMailbox(env: Record<string, string>, failed: () => void, loc
     renameSync(file, file + ".reply");
   }
 
+  let pending: { id: string; accept: () => void } | undefined;
+  function steer(text: string) {
+    if (pending || lifetime.signal.aborted || typeof text !== "string" || !text.trim() || text.length > 4096) throw new Error("Steering unavailable");
+    const id = randomUUID();
+    const proof = createHmac("sha256", token).update(id).update(text).digest("base64url");
+    const file = join(dir, id + ".steer");
+    writeFileSync(file + ".tmp", JSON.stringify({ text, proof }), { mode: 0o600, flag: "wx" });
+    renameSync(file + ".tmp", file);
+    return new Promise<{ accepted: boolean }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending = undefined;
+        try { rmSync(file, { force: true }); } catch { failed(); }
+        reject(new Error("Pi did not confirm steering. Check task output before retrying."));
+      }, 4000);
+      pending = { id, accept() {
+        clearTimeout(timer);
+        pending = undefined;
+        resolve({ accepted: true });
+      } };
+    });
+  }
+
   try {
     function dispatch(name: string | null) {
+      if (pending && name === pending.id + ".accepted") {
+        pending.accept();
+        try { unlinkSync(join(dir, name)); } catch { failed(); }
+      }
       const match = name?.match(/^([a-f0-9]{32})\.request$/);
       if (match) void accept(match[1]).catch(failed);
     }
@@ -75,13 +102,13 @@ export function openMailbox(env: Record<string, string>, failed: () => void, loc
     }, 2000);
     reconcile.unref();
     env.CRAB_DESKTOP_MAILBOX = dir;
-    return () => {
+    return Object.assign(() => {
       lifetime.abort();
       clearInterval(reconcile);
       watcher.close();
       // Cleanup failure must not suppress the PTY exit event.
       try { cleanup(); } catch { console.warn("Cannot remove terminal mailbox"); }
-    };
+    }, { steer });
   } catch (error) {
     cleanup();
     throw error;
