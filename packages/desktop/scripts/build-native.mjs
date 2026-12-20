@@ -59,8 +59,12 @@ if (process.platform === "linux") {
     const architecture = `linux/${process.arch === "arm64" ? "arm64" : "amd64"}`;
     const cache = path.join(target, "cargo-home");
     await mkdir(cache, { recursive: true });
-    await run("docker", ["build", "--pull", "--platform", architecture, "--file", dockerfile, "--tag", image, path.dirname(dockerfile)]);
-    const command = ["run", "--rm", "--init", "--platform", architecture, "--user", `${process.getuid()}:${process.getgid()}`,
+    // Tests qualify the staged binaries in the producer image. Rebuilding here
+    // can change the toolchain or fail on a second registry lookup.
+    if (!testing) {
+      await run("docker", ["build", "--pull", "--platform", architecture, "--file", dockerfile, "--tag", image, path.dirname(dockerfile)]);
+    }
+    const command = ["run", "--pull=never", "--rm", "--init", "--platform", architecture, "--user", `${process.getuid()}:${process.getgid()}`,
       "--volume", `${root}:${root}`, "--volume", `${target}:${target}`, "--volume", `${cache}:/cargo-home`,
       "--env", `CARGO_TARGET_DIR=${target}`, "--env", "CARGO_HOME=/cargo-home",
       "--env", "CARGO_INCREMENTAL", "--env", "CARGO_BUILD_JOBS", "--env", "GIT_SHA",
