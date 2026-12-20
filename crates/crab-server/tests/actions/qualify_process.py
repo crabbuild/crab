@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -28,6 +29,7 @@ HERE = Path(__file__).resolve().parent
 VERIFY = HERE.parents[3] / "crab/scripts/release/verify_actions_catalog.py"
 ACTIONS = "/api/repos/team/project/actions"
 WORKFLOW = ACTIONS + "/workflows/check.yml"
+DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 
 
 def ports():
@@ -44,12 +46,34 @@ def wait_runtime(available):
     deadline = time.monotonic() + (30 if available else 90)
     while time.monotonic() < deadline:
         runtimes = json.loads(subprocess.check_output([
-            "docker", "--host", "unix:///var/run/docker.sock", "info", "--format", "{{json .Runtimes}}",
+            *DOCKER, "info", "--format", "{{json .Runtimes}}",
         ], timeout=5))
         if ("runsc" in runtimes) == available:
             return
         time.sleep(1)
     raise TimeoutError("Docker runtime registration")
+
+
+def running_job():
+    # Wait for a persistent exec, not just the container's idle entrypoint
+    # or a short-lived lease writer. Never request command arguments.
+    deadline = time.monotonic() + 60
+    previous = set()
+    while time.monotonic() < deadline:
+        children = subprocess.check_output([
+            *DOCKER, "ps", "--no-trunc", "-q", "--filter", "label=cellar.class=ActionSandbox",
+        ], text=True, timeout=5).splitlines()
+        if children:
+            child, = children
+            ids = json.loads(subprocess.check_output([
+                *DOCKER, "inspect", "--format", "{{json .ExecIDs}}", child,
+            ], timeout=5))
+            active = set(ids or [])
+            if active & previous:
+                return child
+            previous = active
+        time.sleep(1)
+    raise TimeoutError("running sandbox command")
 
 
 def qualify(args, root, log):
@@ -124,7 +148,7 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
             return response.read() if binary else json.load(response)
 
     @contextmanager
-    def serve():
+    def serve(*, crash=False):
         process = subprocess.Popen([*server, "serve"], cwd=root, env=storage, stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + 120
@@ -141,6 +165,9 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
             else:
                 raise TimeoutError("server startup")
             yield listing["repositories"][0]["id"]
+            if crash:
+                process.kill()
+                assert process.wait(timeout=10) == -signal.SIGKILL
         finally:
             process.terminate()
             try:
@@ -149,7 +176,7 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
                 process.kill()
                 process.wait()
                 raise
-            if code:
+            if code and not (crash and code == -signal.SIGKILL):
                 raise RuntimeError(f"server shutdown failed ({code})")
 
     execute(*server, "repository", "create", "--owner", "team", "--name", "project",
@@ -187,6 +214,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 """)
     report = json.loads(execute(*server, "cells", "capacity", "--json", env=storage))
     print("Resident Cell limit", report["admission"]["max_active_cells"], flush=True)
+
     def dispatch():
         body = {"expected_commit": commit, "submission_id": str(uuid.uuid4())}
         accepted = request(WORKFLOW + "/dispatch", repo, body)
@@ -202,8 +230,35 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             time.sleep(3)
         raise TimeoutError("workflow execution")
 
+    since = int(time.time())
+    if args.worker_loss:
+        with serve(crash=True) as current:
+            assert current == repo
+            lost_body, lost, previous = dispatch()
+            child = running_job()
+            assert request(previous)["executor_jobs"] == ["build[0]"]
+        # The standalone guard must stop this exact child before a
+        # replacement process can reconcile the durable reservation.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            running = subprocess.check_output([
+                *DOCKER, "ps", "--no-trunc", "-q", "--filter", "id=" + child,
+            ], text=True, timeout=5)
+            if not running.strip():
+                break
+            time.sleep(0.25)
+        else:
+            raise TimeoutError("worker-loss guard")
+        print("Guard stopped the sandbox before restart", flush=True)
+
     with serve() as current:
         assert current == repo
+        if args.worker_loss:
+            assert request(WORKFLOW + "/dispatch", repo, lost_body) == lost
+            stopped = terminal(previous, 120)
+            assert stopped["status"] == "cancelled" and not stopped["artifacts"]
+            assert not inventory()[0]
+            print("Recovered and released the previous claim", flush=True)
         if args.runtime_outage:
             wait_runtime(False)
         start = time.monotonic()
@@ -252,6 +307,14 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         assert request(detail)["status"] == "success"
         assert request(path, binary=True) == payload
     assert inventory() == (set(), retained)
+    # On this dedicated daemon, even a short-lived duplicate would have
+    # disappeared from inventory. Count provider starts across both restarts.
+    starts = subprocess.check_output([
+        *DOCKER, "events", "--since", str(since), "--until", str(int(time.time()) + 1),
+        "--filter", "type=container", "--filter", "label=cellar.class=ActionSandbox",
+        "--filter", "event=start", "--format", "{{.Actor.ID}}",
+    ], text=True, timeout=10).splitlines()
+    assert len(starts) == len(set(starts)) == 2 + int(args.worker_loss), starts
     print("Verified two jobs, artifact replay and bridge reuse", len(payload), "ZIP bytes")
 
 
@@ -261,8 +324,10 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--source", required=True)
     parser.add_argument("--bucket", required=True, help="dedicated local S3 bucket name")
-    parser.add_argument("--runtime-outage", choices=("recover", "cancel", "expire"),
-                        help="coordinate a live runsc registration outage on a disposable host")
+    fault = parser.add_mutually_exclusive_group()
+    fault.add_argument("--runtime-outage", choices=("recover", "cancel", "expire"),
+                       help="coordinate a live runsc registration outage on a disposable host")
+    fault.add_argument("--worker-loss", action="store_true", help="kill the serving process during the first job")
     args = parser.parse_args()
     if not __debug__ or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", args.bucket):
         parser.error("enable Python assertions and use a simple local bucket name")
