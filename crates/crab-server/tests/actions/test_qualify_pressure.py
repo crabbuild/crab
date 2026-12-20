@@ -86,6 +86,34 @@ class Pressure(unittest.TestCase):
             pressure.main()
         inventory.assert_not_called()
 
+    def test_push_filter_executes_only_the_opt_in_http_test(self):
+        args = ["qualify_pressure.py", str(self.binary), "--profile", "push-filter"]
+        self.enterContext(patch.object(sys, "argv", args))
+        self.enterContext(patch.object(pressure, "inventory", return_value=(set(), set())))
+        self.binary.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = --list ]; then echo "$3: test"; exit 0; fi\n'
+            'printf "%s\\n" "$@" > "$TMPDIR/args"\n'
+            'while [ ! -e "$TMPDIR/synced" ]; do sleep 0.01; done\n'
+        )
+        synced = self.binary.with_name("synced")
+        with patch.object(os, "fdatasync", lambda _: synced.touch(), create=True):
+            self.assertEqual(pressure.main(), 0)
+        self.assertEqual(self.binary.with_name("args").read_text().splitlines(), [
+            "--ignored", "--exact", pressure.PUSH_FILTER, "--test-threads=1", "--nocapture",
+        ])
+
+    def test_push_filter_rejects_an_unignored_test_before_docker_access(self):
+        args = ["qualify_pressure.py", "probe", "--profile", "push-filter"]
+        self.enterContext(patch.object(sys, "argv", args))
+        self.enterContext(patch.object(subprocess, "check_output", side_effect=[
+            f"{pressure.PUSH_FILTER}: test\n", "",
+        ]))
+        inventory = self.enterContext(patch.object(pressure, "inventory"))
+        with self.assertRaisesRegex(SystemExit, "ignored"):
+            pressure.main()
+        inventory.assert_not_called()
+
     def test_timeout_reports_stranded_resources_without_removing_them(self):
         self.enterContext(patch.object(sys, "argv", ["qualify_pressure.py", "probe", "--profile", "compute-2"]))
         case = "host::compute_runner_retires_at_capacity_with_server_deadlines"

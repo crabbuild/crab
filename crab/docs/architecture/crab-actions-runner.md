@@ -1797,8 +1797,8 @@ TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compu
 ```
 
 Use an idle, dedicated Docker socket at `/var/run/docker.sock`. The
-default is one trial. The harness rejects a missing or ignored test before
-accessing Docker. Repeated trials run serially and stop on the first
+default is one trial. The harness requires a non-ignored fleet test
+before accessing Docker. Repeated trials run serially and stop on the first
 failed test, missing I/O stall evidence, leftover container or changed
 network inventory. The probe never removes unfamiliar resources.
 
@@ -2476,6 +2476,36 @@ The standalone probe reads the same label from the observed container.
 Both check for late containers for ten seconds, validate both empty bridges
 and remove them by immutable ID. A missing bridge, wrong owner or attached
 container fails the test. Production nodes retain their bridges for restart.
+
+To exercise Git publication under disk pressure, stage the Linux
+`crab-server` library test executable as `server-test` beside
+[qualify_pressure.py](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+on the same dedicated host. Run from that directory with the offline
+images already loaded and a fresh scratch directory on the data disk.
+
+```sh
+mkdir pressure
+TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile push-filter
+```
+
+This profile requires the exact opt-in push-filter test. It runs both
+`paths` and `paths-ignore` in fresh server instances on one VM, allowing
+300 seconds total. The 10-second serving lease stays unchanged. Require a
+passing test, completed syncs, measured I/O stalls and the original Docker
+inventory. Preserve a failed trial before cleaning up or repeating it.
+
+An ARM64 run without the pressure writer returned HTTP 503 after 82.12
+seconds. Cellar 0.2.4 reported nine ambiguous renewals, fenced the node
+and deferred Git publication acknowledgement. Guest I/O pressure was
+elevated shortly after failure. That observation does not establish the
+cause. The operator verified ownership and removed two empty bridges.
+Two unchanged repeats passed in 151.66 and 151.09 seconds.
+
+The pressure profile passed on the same binary in 150.49 seconds with
+5,221 syncs (342,163,456 bytes) and 1.6% guest I/O stall time. All
+three passes logged twelve missing wake-source warnings each and left
+no containers or extra bridges. This trial did not reproduce the fence
+or qualify recovery under sustained high pressure.
 
 The HTTP fixture signs a test catalog and approval using disposable keys
 and the actual image IDs. Its synthetic archive descriptors exercise

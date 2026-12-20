@@ -1,4 +1,4 @@
-"""Run serial split-role probes with a bounded writer on its Linux scratch disk."""
+"""Run serial fleet or HTTP probes with a bounded writer on the Linux scratch disk."""
 
 import argparse
 import os
@@ -12,6 +12,7 @@ import time
 
 PROBE_SECONDS = 150
 STOP_SECONDS = 5
+PUSH_FILTER = "api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit"
 
 
 def stalls():
@@ -62,10 +63,14 @@ def trial(binary, case):
     writer = threading.Thread(target=write, daemon=True)
     before = stalls()
     start = time.monotonic()
-    probe = subprocess.Popen([binary, "--exact", case, "--test-threads=1", "--nocapture"])
+    # Only the HTTP case is opt-in. It opens and closes a complete host
+    # twice, once per filter, with the normal serving lease in both trials.
+    flags = ["--ignored"] if case == PUSH_FILTER else []
+    deadline = PROBE_SECONDS * (2 if case == PUSH_FILTER else 1)
+    probe = subprocess.Popen([binary, *flags, "--exact", case, "--test-threads=1", "--nocapture"])
     try:
         writer.start()
-        result = probe.wait(timeout=PROBE_SECONDS)
+        result = probe.wait(timeout=deadline)
     finally:
         stop.set()
         if probe.poll() is None:
@@ -82,7 +87,7 @@ def trial(binary, case):
     if failure:
         raise failure
     if result == 0 and (not count or pressure <= 0):
-        raise SystemExit("no measured disk pressure during the fleet probe")
+        raise SystemExit("no measured disk pressure during the probe")
     return result
 
 
@@ -90,7 +95,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--trials", type=int, default=1)
-    parser.add_argument("--profile", choices=["basic", "compute-2"], default="basic")
+    parser.add_argument("--profile", choices=["basic", "compute-2", "push-filter"], default="basic")
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive")
@@ -98,17 +103,18 @@ def main():
     case = {
         "basic": "host::api_routes_to_runner_and_retires_at_capacity",
         "compute-2": "host::compute_runner_retires_at_capacity_with_server_deadlines",
+        "push-filter": PUSH_FILTER,
     }[args.profile]
     listing = [args.binary, "--list", "--exact", case]
-    for flags, expected in [([], True), (["--ignored"], False)]:
+    for flags, expected in [([], True), (["--ignored"], case == PUSH_FILTER)]:
         tests = subprocess.check_output([*listing, *flags], text=True, timeout=15)
         if (f"{case}: test" in tests.splitlines()) != expected:
-            raise SystemExit("missing or ignored split-role fleet test")
+            raise SystemExit(f"missing test or incorrect ignored status for {case}")
     containers, networks = inventory()
     if containers:
         raise SystemExit("dedicated Docker daemon is not empty")
     for number in range(1, args.trials + 1):
-        print(f"fleet trial {number}/{args.trials}", flush=True)
+        print(f"{args.profile} trial {number}/{args.trials}", flush=True)
         # A failed open can strand a helper or an unstarted job. Preserve
         # the original failure and report immutable IDs even on timeout.
         try:
@@ -116,7 +122,7 @@ def main():
         finally:
             containers, after = inventory()
             if containers or after != networks:
-                print(f"fleet inventory changed: containers={sorted(containers)} "
+                print(f"probe inventory changed: containers={sorted(containers)} "
                       f"added networks={sorted(after - networks)} "
                       f"removed networks={sorted(networks - after)}", file=sys.stderr)
         if result or containers or after != networks:
