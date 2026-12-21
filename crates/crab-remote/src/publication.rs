@@ -97,6 +97,7 @@ pub struct PublicationLeases {
 pub struct GcWriters {
     leases: Vec<GcFenceLease>,
     upload: Option<Arc<Upload>>,
+    borrower: Weak<()>,
     rooted: Arc<AtomicBool>,
 }
 
@@ -175,6 +176,7 @@ impl PublicationLeases {
     pub fn gc_writers(&self) -> GcWriters {
         GcWriters {
             upload: None,
+            borrower: Weak::new(),
             leases: self.fences.iter().map(|(lease, _)| lease.clone()).collect(),
             rooted: Arc::default(),
         }
@@ -722,7 +724,11 @@ impl Upload {
     }
 
     async fn release(&self) {
-        self.closed.store(true, Ordering::Release);
+        // A sealed pair belongs to the Cell decision, including when its
+        // response is lost. The final borrower must leave it for recovery.
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         if let Err(error) = self
             .pin
             .retire_pair(
@@ -785,6 +791,42 @@ impl OwnerAdmission {
         Ok((borrower, upload))
     }
 
+    /// Transfer a whole live upload cohort to one decision without another
+    /// pair of writes. Use the returned pin as its first attempt, retiring
+    /// it only on definite rejection or after durable completion.
+    pub fn take_group_pin(
+        &self,
+        attempts: &[&GcWriters],
+        decision: PublicationPin,
+    ) -> Option<PublicationPin> {
+        // Exclude new borrowers through the count, liveness check and seal.
+        // A busy or superseded window can still use separate decision pins.
+        let mut window = self.active.try_lock().ok()?;
+        let active = window.as_ref()?;
+        let upload = &active.upload;
+        if attempts.is_empty()
+            || upload.pin.repository != decision.repository
+            || upload.pin.epoch != decision.epoch
+            || active.borrowers.strong_count() != attempts.len()
+        {
+            return None;
+        }
+        for (index, claim) in attempts.iter().enumerate() {
+            if !Arc::ptr_eq(claim.upload.as_ref()?, upload)
+                || claim.borrower.strong_count() == 0
+                || attempts[..index]
+                    .iter()
+                    .any(|other| claim.borrower.ptr_eq(&other.borrower))
+            {
+                return None;
+            }
+        }
+        if upload.closed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        window.take().map(|active| active.upload.pin)
+    }
+
     /// Run a Cell-fenced publication with a fresh upload ID distinct from its
     /// decision. Drain the operation even after cancellation. The Cell must
     /// reject a displaced owner before any ref CAS can start.
@@ -812,7 +854,11 @@ impl OwnerAdmission {
                 return Err(error.into());
             }
         };
+        // Clones of the claim neither prolong this operation nor count as
+        // separate borrowers when transferring the pair to a decision.
+        let live = Arc::new(());
         let writers = GcWriters {
+            borrower: Arc::downgrade(&live),
             leases: Vec::new(),
             upload: Some(Arc::clone(&upload)),
             rooted: Arc::default(),
@@ -822,8 +868,7 @@ impl OwnerAdmission {
         } else {
             operation(writers, scope).await
         };
-        // A rejected operation can release its upload pair too. An uncertain
-        // Cell decision retains a separate non-expiring recovery pair.
+        drop(live);
         let release = async move {
             if Arc::into_inner(borrower).is_some() {
                 upload.release().await;

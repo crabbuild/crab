@@ -208,6 +208,7 @@ impl Fence {
             billing_sequence: None,
             billing_activation: None,
         };
+        let grouped = group.is_some();
         let accepted = match group {
             Some((ticket, reference, prepared, hints)) => {
                 ticket
@@ -230,7 +231,7 @@ impl Fence {
                     .output
             }
         };
-        if !accepted {
+        if !accepted && !grouped {
             retire_fenced_pin(repo, pin).await;
         }
         Ok(accepted)
@@ -830,7 +831,7 @@ fn activation_observer(
     }))
 }
 
-async fn retire_fenced_pin(repo: &Repository, pin: PublicationPin) {
+pub(super) async fn retire_fenced_pin(repo: &Repository, pin: PublicationPin) {
     if let Err(error) = retire_pin(repo, pin).await {
         tracing::warn!(repository = %repo.id, %error, "Git publication pin release will retry after takeover");
     }

@@ -871,7 +871,19 @@ async fn prepare_with_maintenance(
             .filter_map(|(_, compacted)| compacted.clone()),
     );
     let started = Instant::now();
-    let uploaded = upload_immutable_runs(router, immutable_runs).await;
+    let uploaded = if matches!(maintenance, Maintenance::Background) && immutable_runs.len() == 1 {
+        // A single managed leaf can use the same provider receipt as a
+        // direct push. Compaction still drains all distinct runs together.
+        let path = router.capsule_path(run.hash());
+        router
+            .store()
+            .put_direct_capsule(&path, run.bytes().clone())
+            .await
+            .map(|_| ())
+            .map_err(WriteError::from)
+    } else {
+        upload_immutable_runs(router, immutable_runs).await
+    };
     tracing::info!(
         phase = "upload",
         %transaction_id,
@@ -2375,13 +2387,37 @@ async fn commit_multi_ref(
         activation_id.to_owned(),
         transaction_id.to_owned(),
     )?;
-    commit_record(router, record, prepared, check, observer).await
+    commit_record(router, record, prepared, &[], check, observer).await
+}
+
+async fn create_preparation(
+    router: &StoreLayout<Store>,
+    path: &Path,
+    preparing: &crab_metadata::capsule_protocol::CapsuleTransactionRecord,
+) -> Result<ETag> {
+    let preparing_body = preparing.encode()?;
+    match router
+        .store()
+        .create_strict_with_etag(path, preparing_body.clone())
+        .await
+    {
+        Ok(etag) => Ok(etag),
+        Err(source) => match router
+            .store()
+            .get_with_etag_bounded(path, preparing_body.len() as u64)
+            .await
+        {
+            Ok((actual, etag)) if actual == preparing_body => Ok(etag),
+            _ => Err(source.into()),
+        },
+    }
 }
 
 async fn commit_record(
     router: &StoreLayout<Store>,
     preparing: crab_metadata::capsule_protocol::CapsuleTransactionRecord,
     prepared: Vec<PreparedRefHead>,
+    plans: &[CapsuleTransaction],
     check: Option<&VisibilityCheck<'_>>,
     observer: Option<(&RootRecord, &ActivationObserver<'_>)>,
 ) -> Result<()> {
@@ -2392,22 +2428,17 @@ async fn commit_record(
         .map(|item| item.original.head.ref_name().to_owned())
         .ok_or_else(|| WriteError::Internal("multi-ref publication has no refs".to_owned()))?;
     let path = router.capsule_transaction_path(activation_id);
-    let preparing_body = preparing.encode()?;
-    let record_etag = match router
-        .store()
-        .create_strict_with_etag(&path, preparing_body.clone())
-        .await
-    {
-        Ok(etag) => etag,
-        Err(source) => match router
-            .store()
-            .get_with_etag_bounded(&path, preparing_body.len() as u64)
-            .await
-        {
-            Ok((actual, etag)) if actual == preparing_body => etag,
-            _ => return Err(source.into()),
-        },
-    };
+    // Neither write exposes a successor. Drain both before staging any
+    // head, so even a partial intent failure cannot publish a subset.
+    let (record, intents) = tokio::join!(
+        create_preparation(router, &path, &preparing),
+        group::intents(router, plans, activation_id),
+    );
+    let record_etag = record?;
+    if let Err(error) = intents {
+        abort_transaction(router, &path, &preparing, record_etag).await;
+        return Err(error);
+    }
     let (written, error) = ref_commit::write_heads(router, activation_id, prepared).await;
     let error = match (error, check) {
         (None, Some(check)) => check().await.err(),

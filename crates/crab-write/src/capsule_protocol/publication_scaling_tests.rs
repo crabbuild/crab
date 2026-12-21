@@ -556,3 +556,42 @@ async fn managed_updates_defer_rollup_but_never_exceed_the_frontier_limit() {
         Some(format!("{:040x}", limit + 2).as_str())
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decision_preparation_overlaps_intents_without_publishing_on_a_conflict() {
+    let observer = Arc::new(ConcurrentWrites::default());
+    let backend = ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_put_per_call: Duration::from_millis(5),
+            ..Default::default()
+        },
+    );
+    let store = Store::new(Arc::new(backend)).with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/intent-conflict".to_owned());
+    let moves = branch_moves(&router, 2).await;
+    let base = moves[0].base.clone();
+    let path = router.capsule_plan_intent_path(moves[0].transaction.plan_id().unwrap());
+    router
+        .store()
+        .put(&path, Bytes::from_static(b"conflict"))
+        .await
+        .unwrap();
+    observer.maximum.store(0, Ordering::Relaxed);
+    assert!(publish_authorized_group(&router, moves).await.is_err());
+    assert_eq!(observer.maximum.load(Ordering::Relaxed), 3);
+    assert_eq!(observer.active.load(Ordering::Relaxed), 0);
+    for index in 0..2 {
+        let snapshot = read_ref_head(
+            &router,
+            base.record().root(),
+            &format!("refs/heads/agent-{index:04}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            snapshot.visible.oid(),
+            Some(format!("{:040x}", index + 2).as_str())
+        );
+    }
+}

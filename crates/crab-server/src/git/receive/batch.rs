@@ -105,28 +105,10 @@ impl Ticket {
 async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>) -> Result<()> {
     let client = server.cells().ok_or(ReceiveError::Cancelled)?;
     let identity = crate::app::mutation_identity()?;
-    // Both pins block their entire GC domain. Bind the pair to the first
-    // surviving attempt, which recovery can identify from the ordered decision.
-    loop {
-        let Some(first) = proposals.first() else {
-            return Ok(());
-        };
-        let pin = PublicationPin {
-            repository: repo.id,
-            epoch: first.member.decision.epoch,
-            attempt: first.member.decision.attempt,
-        };
-        let claims = proposals.iter().map(|p| &p.writers).collect::<Vec<_>>();
-        if let Err(error) = GcWriters::pin_group(&claims, pin).await {
-            // No command has started. Explicit rejection retires partial pins.
-            for proposal in proposals {
-                let _ = proposal.reply.send(false);
-            }
-            return Err(error.into());
-        }
-        // A cancelled anchor retires its own pin. Repin the remaining
-        // members before dispatch, even if they share the same leases.
-        proposals = proposals
+    // A decision owns exactly one pair, named by its first attempt. A
+    // cancelled writer must never retire pins that surviving members need.
+    let reject_cancelled = |proposals: Vec<Proposal>| {
+        proposals
             .into_iter()
             .filter_map(|p| {
                 if p.cancel.is_cancelled() {
@@ -136,14 +118,39 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
                     Some(p)
                 }
             })
-            .collect();
+            .collect::<Vec<_>>()
+    };
+    proposals = reject_cancelled(proposals);
+    let pin = loop {
+        let Some(first) = proposals.first() else {
+            return Ok(());
+        };
+        let pin = PublicationPin {
+            repository: repo.id,
+            epoch: first.member.decision.epoch,
+            attempt: first.member.decision.attempt,
+        };
+        let claims = proposals.iter().map(|p| &p.writers).collect::<Vec<_>>();
+        if let Some(owned) = repo.git_admission.take_group_pin(&claims, pin) {
+            proposals[0].member.decision.attempt = owned.attempt;
+            break owned;
+        }
+        if let Err(error) = GcWriters::pin_group(&claims, pin).await {
+            super::fence::retire_fenced_pin(repo, pin).await;
+            for proposal in proposals {
+                let _ = proposal.reply.send(false);
+            }
+            return Err(error.into());
+        }
+        proposals = reject_cancelled(proposals);
         if proposals
             .first()
             .is_some_and(|p| p.member.decision.attempt == pin.attempt)
         {
-            break;
+            break pin;
         }
-    }
+        super::fence::retire_fenced_pin(repo, pin).await;
+    };
     let mut members = Vec::new();
     let mut publications = Vec::new();
     let mut replies = Vec::new();
@@ -176,6 +183,8 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
         if let Err(error) = super::fence::finish_published(server, repo, &decisions).await {
             tracing::warn!(repository = %repo.id, %error, "Git group acknowledgement will be recovered");
         }
+    } else {
+        super::fence::retire_fenced_pin(repo, pin).await;
     }
     for reply in replies {
         let _ = reply.send(accepted);

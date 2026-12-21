@@ -165,18 +165,43 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
     success(path, &["push", &url, "main"]).await;
 
     let paths = requests.take();
+    let cleanup = server
+        .cells()
+        .unwrap()
+        .query::<crate::cells::repository::git_publication::Admit>(repo.id, None, ())
+        .await
+        .unwrap()
+        .output
+        .cleanup
+        .unwrap();
+    let decision_key = format!("{}/{}", cleanup.epoch, cleanup.attempt);
+    // Creating a branch cannot use the group path. Keep proving that
+    // independent authorization pins outlive the normal upload admission.
+    success(path, &["push", &url, "HEAD:refs/heads/topic"]).await;
+    let creation = requests.take();
     for domain in [repo.layout.global_prefix(), repo.layout.repo_prefix()] {
         let root = crab_coordination::push_locks_prefix(domain).unwrap();
         let fence = format!("{root}/internal/gc-fence/");
         let pins = format!("{root}/internal/publication-pins/{}/", repo.id);
         // Managed admission reads the sweep gate once, without a writer ledger
-        // or clock probe. A separate decision pair outlives authorization.
+        // or clock probe. The pair becomes the exact durable cleanup token.
         let gates: Vec<_> = paths
             .iter()
             .filter_map(|(verb, path)| path.strip_prefix(&fence).map(|key| (*verb, key)))
             .collect();
         assert_eq!(gates, [("GET", "state")]);
         let attempts: Vec<_> = paths
+            .iter()
+            .filter_map(|(verb, path)| path.strip_prefix(&pins).map(|key| (*verb, key)))
+            .collect();
+        assert_eq!(
+            attempts,
+            [
+                ("PUT", decision_key.as_str()),
+                ("DELETE", decision_key.as_str())
+            ]
+        );
+        let attempts: Vec<_> = creation
             .iter()
             .filter_map(|(verb, path)| path.strip_prefix(&pins).map(|key| (*verb, key)))
             .collect();

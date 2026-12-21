@@ -762,7 +762,9 @@ impl Store {
     /// Request a signed SHA-256 receipt on a single direct capsule PUT.
     /// Missing proof, including multipart, retains full byte verification.
     pub async fn put_direct_capsule(&self, path: &Path, bytes: Bytes) -> Result<bool> {
-        self.verified_create(path, bytes, true).await
+        let created = self.verified_create(path, bytes.clone(), true).await?;
+        self.retain_uploaded_capsule(path, &bytes);
+        Ok(created)
     }
 
     async fn verified_create(&self, path: &Path, bytes: Bytes, checksum: bool) -> Result<bool> {

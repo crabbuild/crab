@@ -507,3 +507,85 @@ async fn renewable_cleanup_requires_a_confirmed_commit() {
     let rooted = run(true).await;
     assert_eq!(conservative, rooted + 8);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_complete_live_group_can_take_the_upload_pair_for_recovery() {
+    let requests = Arc::new(Requests::default());
+    let (store, layout) = fixture(&requests);
+    let owner = OwnerAdmission::default();
+    let cancel = CancellationToken::new();
+    let first = upload_pin(1);
+    let decision = upload_pin(1);
+    let (owner, layout, cancel, requests) = (&owner, &layout, &cancel, &requests);
+    let outcome = owner
+        .run(
+            layout,
+            first,
+            ["refs/heads/a".into()],
+            TTL,
+            cancel,
+            |a, _| async move {
+                owner
+                    .run(
+                        layout,
+                        upload_pin(1),
+                        ["refs/heads/b".into()],
+                        TTL,
+                        cancel,
+                        |b, _| async move {
+                            assert_eq!(owner.take_group_pin(&[&a], decision), None);
+                            assert_eq!(owner.take_group_pin(&[&a, &a.clone()], decision), None);
+                            assert_eq!(owner.take_group_pin(&[&a, &b], upload_pin(2)), None);
+                            let before = requests.started.load(Ordering::Relaxed);
+                            assert_eq!(owner.take_group_pin(&[&b, &a], decision), Some(first));
+                            assert_eq!(requests.started.load(Ordering::Relaxed), before);
+                            assert_eq!(owner.take_group_pin(&[&a, &b], decision), None);
+                            assert!(a.pin_publication(decision).await.is_err());
+                            owner
+                                .run(
+                                    layout,
+                                    upload_pin(1),
+                                    ["refs/heads/c".into()],
+                                    TTL,
+                                    cancel,
+                                    |c, _| async move {
+                                        assert_ne!(c.upload.as_ref().unwrap().pin, first);
+                                        Ok::<_, Error>(())
+                                    },
+                                )
+                                .await?;
+                            // No definitive reply. Draining every borrower must leave both pins.
+                            Err::<(), _>(Error::Cancelled)
+                        },
+                    )
+                    .await
+            },
+        )
+        .await;
+    assert!(matches!(outcome, Err(Error::Cancelled)));
+    for domain in [layout.repo_prefix(), layout.global_prefix()] {
+        assert_eq!(
+            PublicationPin::displaced(store.inner(), domain, first.repository, 2)
+                .await
+                .unwrap(),
+            vec![first]
+        );
+        assert!(
+            GcFenceLease::acquire_sweep(store.inner(), domain, TTL)
+                .await
+                .is_err()
+        );
+    }
+    first
+        .retire_pair(store.inner(), layout.global_prefix(), layout.repo_prefix())
+        .await
+        .unwrap();
+    for domain in [layout.repo_prefix(), layout.global_prefix()] {
+        GcFenceLease::acquire_sweep(store.inner(), domain, TTL)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+}

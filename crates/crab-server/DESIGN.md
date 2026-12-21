@@ -765,7 +765,7 @@ left by an interrupted leader. Deployment-wide HTTP capacity still covers all tr
 | Operation | Owner reuse | Required origin evidence |
 | --- | --- | --- |
 | Discover refs | Up to 64 recent activation IDs select terminal records for reuse | Fresh matching head inventories and a verified committed record for each hit, including ref membership |
-| Protect uploads | Overlapping writers on one placement and owner epoch share GC claims for up to ten seconds of admissions | Upload pins in both domains before checking either gate, separate ref leases and a distinct pin pair per decision |
+| Protect uploads | Overlapping writers on one placement and owner epoch share GC claims for up to ten seconds of admissions | Upload pins in both domains before checking either gate, separate ref leases and an exclusive pin pair per decision |
 | Authorize refs | The Cell checks archive state and both policy versions inside the decision | Retain policy leases for concurrent catalog, membership and default branch changes |
 
 [Ref capture](../crab-metadata/src/capsule_protocol/store.rs) always reads
@@ -777,7 +777,8 @@ change the visibility of a push.
 repository domains before checking either sweep gate and the storage binding.
 The first admission after a sweep records writer history in each domain.
 A sweep must see a pin or finish before the publisher captures state.
-The last borrower retires the upload pins even on rejection. Displaced
+The last borrower retires the upload pins unless the decision has taken
+exclusive ownership. Displaced
 owners cannot authorize new decisions. After recovery the owner sweep can
 reap orphaned pairs from older epochs. A failed upload cleanup can block
 GC and handoff until the owner epoch changes.
@@ -804,15 +805,25 @@ time before queuing, capped at two seconds. Enqueuing or abandoning the last
 candidate wakes the leader. Later arrivals cannot extend the deadline.
 A writer that misses this turn can lead the next one.
 
+Single-leaf uploads use the [direct capsule integrity checks](../crab-storage/docs/integrity.md).
+A successful write of up to 64 KiB can populate the existing bounded
+verified cache. Reusing a section requires a matching transport and path,
+current read authorization and a fresh section verification. Strict origin
+proofs bypass this cache.
+
 Imports, organization billing, branch creation or deletion, tags, HEAD
 changes, API writes and multi-ref requests keep individual publication turns.
 
 1. Writers retain their plan and ref leases and GC protection. They read
    LFS locks once and individually check authorization, paths and rulesets
-   and reserve events. The queue [pins the decision](../crab-coordination/src/gc_fence/publication_pin.rs)
-   under its first attempt, global before repository. It checks that all
-   upload claims still belong to this placement and epoch. If the first
-   attempt cancels, the survivors must pin again before dispatch.
+   and reserve events. When all borrowers of one upload pair are in the
+   decision, the queue seals admission and transfers the pair to the first
+   attempt. The new attempt ID is the pin's ID. No further upload can borrow
+   that pair. This saves two creates and two retirements per complete group.
+   If other borrowers remain or the window changed, the queue
+   [creates separate decision pins](../crab-coordination/src/gc_fence/publication_pin.rs)
+   after validating the claims. If the first attempt cancels during those
+   writes, the queue retires its pins and retries with the survivors.
 2. The [Repository Cell](src/cells/repository/git_publication.rs) checks the
    owner epoch, placement agreement and distinct refs, attempts and transactions.
    One durable decision records the prepared descriptors and applies recent
@@ -820,7 +831,8 @@ changes, API writes and multi-ref requests keep individual publication turns.
    still require the matching receipt or visible transaction. Writers that
    fail validation drop out before the decision.
 3. [Group publication](../crab-write/src/capsule_protocol/group.rs) writes one
-   intent per plan and stages each conditional ref head. A single conditional
+   intent per plan concurrently with the preparing record. All must succeed
+   before any conditional ref head is staged. A single conditional
    update of the transaction record from preparing to committed makes every
    successor visible. Each ref digest maps to its own capsule transaction ID.
    A reader of one branch checks that binding without loading sibling refs.

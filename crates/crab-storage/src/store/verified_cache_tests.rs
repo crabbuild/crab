@@ -343,3 +343,74 @@ async fn shared_ref_histories_reserve_and_fetch_one_body() {
     layout.retain_capsule(&"a".repeat(64), 1).await.unwrap();
     assert_eq!(reads.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn verified_capsule_upload_serves_sections_but_never_strict_origin_proofs() {
+    let (store, _, reads) = counted(true, true).await;
+    let layout = crate::StoreLayout::new(store, "repo".into());
+    let bytes = Bytes::from_static(b"payloadfooter");
+    let path = layout.capsule_path(&blake3::hash(&bytes).to_hex());
+    let store = layout.store();
+    store
+        .put_direct_capsule(&path, bytes.clone())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .put_direct_capsule(&path, Bytes::from_static(b"wrong"))
+            .await
+            .is_err()
+    );
+    let baseline = reads.load(Ordering::Relaxed);
+    assert_eq!(
+        store.read_retained(&path, 7..13, accept).await.unwrap(),
+        "footer"
+    );
+    assert_eq!(
+        store
+            .read_verified(&path, 13, Some(0..7), accept)
+            .await
+            .unwrap(),
+        "payload"
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), baseline);
+    store
+        .clone()
+        .without_cdn_route()
+        .read_retained(&path, 7..13, accept)
+        .await
+        .unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), baseline + 1);
+    let rejected = store
+        .reuse_verified(&path, 7..13, &|_| async {
+            Err::<(), _>(StorageError::Internal("rejected section".into()))
+        })
+        .await
+        .unwrap();
+    assert!(rejected.is_none());
+    assert_eq!(
+        store.read_retained(&path, 0..7, accept).await.unwrap(),
+        "payload"
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), baseline + 2);
+}
+
+#[tokio::test]
+async fn upload_reuse_requires_transport_and_content_identity_and_fits_one_unit() {
+    for (bound, named, size) in [
+        (false, true, 4),
+        (true, false, 4),
+        (true, true, MAX_UNIT_BYTES + 1),
+    ] {
+        let (store, _, reads) = counted(true, bound).await;
+        let layout = crate::StoreLayout::new(store, "repo".into());
+        let bytes = Bytes::from(vec![1; size as usize]);
+        let hash = blake3::hash(&bytes).to_hex();
+        let path = layout.capsule_path(if named { &hash } else { "other" });
+        let store = layout.store();
+        store.put_direct_capsule(&path, bytes).await.unwrap();
+        let baseline = reads.load(Ordering::Relaxed);
+        store.read_retained(&path, 0..4, accept).await.unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), baseline + 1);
+    }
+}
