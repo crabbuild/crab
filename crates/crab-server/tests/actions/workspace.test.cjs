@@ -188,7 +188,53 @@ test("a skipped step observes an empty workspace", () => {
     assert.deepEqual(JSON.parse(result.stdout).files, {});
 });
 
+test("shell path additions take effect in later steps, newest first, without entering observations", () => {
+    const result = collect({ env: { GITHUB_PATH: "/untrusted" }, run: [
+        'test ! -s "$GITHUB_PATH"',
+        'test "$GITHUB_PATH" != /untrusted',
+        'mkdir -p "$RUNNER_TEMP/one" "$HOME/.local/bin"',
+        'printf "#!/bin/sh\\necho approved\\n" > "$RUNNER_TEMP/one/probe"',
+        'chmod +x "$RUNNER_TEMP/one/probe"',
+        'printf "%s\\n\\n%s\\n" "$RUNNER_TEMP/one" "$HOME/.local/bin" >> "$GITHUB_PATH"',
+        '! command -v probe',
+    ].join("\n") }, 60000, [
+        { step: null },
+        { step: { run: [
+            'test ! -s "$GITHUB_PATH"',
+            'test "$PATH" = "$HOME/.local/bin:$RUNNER_TEMP/one:/usr/bin:/bin"',
+            'probe',
+            'echo "$RUNNER_TEMP/one" >> "$GITHUB_PATH"',
+        ].join("\n") } },
+        { step: { env: {PATH: "/bin"}, run: 'test "$PATH" = "$RUNNER_TEMP/one:$HOME/.local/bin:/bin"' } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const pages = result.stdout.trim().split("\n").map(JSON.parse);
+    assert.equal(pages.length, 4);
+    assert.deepEqual(pages[2].log.stdout.lines, [0]);
+    assert.equal(pages.at(-1).failed, false);
+    assert.ok(!result.stdout.includes(".local/bin"));
+});
+
+test("environment and output files accept delimiters, empty values and literal commands", () => {
+    const result = collect({ id: "set", run: [
+        'printf "note<<marker=1\\nfirst\\n\\nNAME=literal\\nmarker=1\\nempty<<x\\nx\\n" > "$GITHUB_OUTPUT"',
+        'printf "LIST<<end\\r\\none\\r\\ntwo\\r\\nend\\r\\nK=a<<b=c" > "$GITHUB_ENV"',
+    ].join("\n") });
+    assert.equal(result.status, 0, result.stderr);
+    const page = JSON.parse(result.stdout);
+    assert.deepEqual(page.steps.set.outputs, {note: "first\n\nNAME=literal", empty: ""});
+    assert.deepEqual(page.env, {LIST: "one\ntwo", K: "a<<b=c"});
+});
+
 for (const [reason, run, ttl] of [
+    ["unterminated delimiter", 'printf "key<<END\\nvalue\\nend\\n" > "$GITHUB_OUTPUT"'],
+    ["empty delimiter", 'echo "key<<" > "$GITHUB_ENV"'],
+    ["reserved multiline environment", 'printf "NODE_OPTIONS<<E\\na\\nE\\n" > "$GITHUB_ENV"'],
+    ["NUL in multiline output", 'printf "key<<E\\nA\\0B\\nE\\n" > "$GITHUB_OUTPUT"'],
+    ["path with an empty search directory", 'echo "/opt/tools:" > "$GITHUB_PATH"'],
+    ["relative search directory", 'echo "../tools" > "$GITHUB_PATH"'],
+    ["linked path file", 'rm "$GITHUB_PATH"; ln -s "$GITHUB_ENV" "$GITHUB_PATH"'],
+    ["oversized path file", 'printf "/%02048d" 0 > "$GITHUB_PATH"'],
     ["reserved environment variable", 'echo GITHUB_PATH=x > "$GITHUB_ENV"'],
     ["expired lease", "echo too-late", 0],
     ["symlink", "ln -s source link"],

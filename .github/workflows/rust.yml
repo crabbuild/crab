@@ -188,6 +188,7 @@ jobs:
           python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
           cd crates/crab-server/tests/actions
           python3 -B -m unittest test_qualify_process test_qualify_pressure test_verify_catalog
+          node --test workspace.test.cjs
 
       - name: Check HTTP server
         run: |

@@ -38,15 +38,41 @@ function read(path, limit) {
     }
 }
 
+function commandLines(path) {
+    const text = new TextDecoder("utf8", { fatal: true }).decode(read(path, 2048));
+    requireValid(!text.includes("\0"));
+    return text.split(/\r?\n/);
+}
+
 function entries(path) {
     const values = Object.create(null);
-    for (const line of new TextDecoder("utf8", { fatal: true }).decode(read(path, 2048)).split(/\r?\n/)) {
-        if (!line) continue;
-        const i = line.indexOf("=");
-        requireValid(i > 0 && /^[a-zA-Z_][a-zA-Z_0-9-]*$/.test(line.slice(0, i)) && !line.includes("\0"));
-        values[line.slice(0, i)] = line.slice(i + 1);
+    const lines = commandLines(path);
+    for (let i = 0; i < lines.length; i++) {
+        if (!lines[i]) continue;
+        const match = /^([a-zA-Z_][a-zA-Z_0-9-]*)(=|<<)(.*)$/s.exec(lines[i]);
+        requireValid(match);
+        const [, key, operator, value] = match;
+        if (operator === "=") {
+            values[key] = value;
+        } else {
+            // Consume the whole body as data. An embedded assignment must
+            // never introduce another environment variable or output.
+            const end = lines.indexOf(value, i + 1);
+            requireValid(value && end !== -1);
+            values[key] = lines.slice(i + 1, end).join("\n");
+            i = end;
+        }
     }
     return values;
+}
+
+// Search paths belong to this sandbox only. Keep them out of the host
+// observation and never change the collector's own command resolution.
+const prepended = new Set();
+function addPath(path) {
+    requireValid(path.startsWith("/") && !/[:\x00-\x1f\x7f-\x9f]/.test(path));
+    prepended.delete(path);
+    prepended.add(path);
 }
 
 // A wall clock rollback must not give a disconnected process extra time.
@@ -313,7 +339,6 @@ function restore(artifact, index) {
     return join(base, ...prefix);
 }
 
-let bin;
 async function execute(step, index, output, environment, artifact) {
     if (step.uses === "actions/upload-artifact@v4" || step.uses === "actions/download-artifact@v4") {
         requireValid(artifact);
@@ -354,13 +379,18 @@ async function execute(step, index, output, environment, artifact) {
         RUNNER_OS: runner.os, RUNNER_ARCH: runner.arch, RUNNER_ENVIRONMENT: runner.environment,
         RUNNER_TEMP: runnerTemp, RUNNER_TOOL_CACHE: "/probe/cache/tool_cache",
         GITHUB_OUTPUT: output, GITHUB_ENV: environment };
-    if (bin) env.PATH = bin + ":" + env.PATH;
+    if (prepended.size) {
+        const prefix = [...prepended].reverse();
+        if (env.PATH) prefix.push(env.PATH);
+        env.PATH = prefix.join(":");
+    }
+    const path = join(root, "path-" + index);
+    fs.writeFileSync(path, "", {flag: "wx"});
+    env.GITHUB_PATH = path;
     if (step.uses?.startsWith("actions/setup-node@")) {
         requireValid(String(step.with["node-version"]) === "22");
-        const path = join(root, "path-" + index);
-        fs.writeFileSync(path, "");
         const status = await run("/probe/runtime/bin/node", ["/probe/setup-node/dist/setup/index.js"], {
-            ...env, GITHUB_PATH: path,
+            ...env,
             "INPUT_NODE-VERSION": "22", INPUT_ARCHITECTURE: process.arch,
         });
         if (status === 0) {
@@ -369,7 +399,7 @@ async function execute(step, index, output, environment, artifact) {
             const value = read(output, 2048).toString();
             const version = /^node-version<<(ghadelimiter_[a-f0-9-]+)\n(v22\.24\.0)\n\1\n$/.exec(value);
             requireValid(version);
-            bin = tool;
+            addPath(tool);
             fs.writeFileSync(output, "node-version=" + version[2] + "\n");
         }
         return status;
@@ -378,7 +408,11 @@ async function execute(step, index, output, environment, artifact) {
     requireValid(typeof step.run === "string" && (shell === "bash" || shell === "sh"));
     const args = step.shell === "bash" ? ["--noprofile", "--norc", "-eo", "pipefail"] : ["-e"];
     const directory = parts(step["working-directory"] ?? ".");
-    return run("/bin/" + shell, [...args, "-c", step.run], env, directory);
+    const status = await run("/bin/" + shell, [...args, "-c", step.run], env, directory);
+    for (const entry of commandLines(path)) {
+        if (entry) addPath(entry);
+    }
+    return status;
 }
 
 async function collect() {
@@ -395,8 +429,8 @@ async function collect() {
         } else {
             const output = join(root, "output-" + index);
             const environment = join(root, "env-" + index);
-            fs.writeFileSync(output, "");
-            fs.writeFileSync(environment, "");
+            fs.writeFileSync(output, "", {flag: "wx"});
+            fs.writeFileSync(environment, "", {flag: "wx"});
             const minutes = step["timeout-minutes"] ?? 60;
             requireValid(Number.isInteger(minutes) && minutes >= 1 && minutes <= 60);
             stepDeadline = performance.now() + minutes * 60000;
@@ -406,7 +440,8 @@ async function collect() {
             const outcome = status === 0 ? "success" : "failure";
             const conclusion = status !== 0 && !step["continue-on-error"] ? "failure" : "success";
             failed ||= conclusion === "failure";
-            if (id) steps[id] = { outcome, conclusion, outputs: entries(output) };
+            const outputs = entries(output);
+            if (id) steps[id] = { outcome, conclusion, outputs };
             for (const [key, value] of Object.entries(entries(environment))) {
                 requireValid(!/^(GITHUB_|RUNNER_|NODE_OPTIONS$)/i.test(key));
                 env[key] = value;

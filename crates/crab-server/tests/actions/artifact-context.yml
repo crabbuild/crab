@@ -18,7 +18,12 @@ jobs:
           for i in {1..512}; do echo private; done
           echo 'build ready'
           mkdir -p "$RUNNER_TEMP/dist/sub"
-          printf artifact > "$RUNNER_TEMP/dist/sub/note"
+          mkdir -p "$HOME/.local/bin"
+          printf '#!/bin/sh\nprintf artifact\n' > "$HOME/.local/bin/build-note"
+          chmod +x "$HOME/.local/bin/build-note"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          printf 'LIST<<END\none\ntwo\nEND\n' >> "$GITHUB_ENV"
+          printf 'note<<END\none\ntwo\nEND\n' >> "$GITHUB_OUTPUT"
           printf excluded > "$RUNNER_TEMP/dist/sub/notebook"
           printf hidden > "$RUNNER_TEMP/dist/.data"
           printf ignored > "$RUNNER_TEMP/dist/unused"
@@ -31,7 +36,13 @@ jobs:
           name: refused
           path: ${{ runner.temp }}/${{ steps.produce.outputs.bad }}
           if-no-files-found: ignore
-      - run: test "${{ steps.refused.outcome }}" = failure
+      - env:
+          NOTE: ${{ steps.produce.outputs.note }}
+        run: |
+          test "${{ steps.refused.outcome }}" = failure
+          test "$LIST" = "$(printf 'one\ntwo')"
+          test "$NOTE" = "$LIST"
+          build-note > "$RUNNER_TEMP/dist/sub/note"
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ github.run_id }}-${{ github.run_attempt }}
@@ -52,6 +63,8 @@ jobs:
       - run: |
           test "$BUILD_ID" = "$GITHUB_RUN_ID"
           test ! -e "$RUNNER_TEMP/dist"
+          test -z "$LIST"
+          if command -v build-note; then exit 1; fi
           test ! -e "$GITHUB_WORKSPACE/restored"
           test "${{ steps.download.outputs.download-path }}" = "$RUNNER_TEMP/restored"
           cd "$RUNNER_TEMP/restored"
