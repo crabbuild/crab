@@ -4,10 +4,23 @@ import io
 import unittest
 from unittest.mock import patch
 
-from qualify_process import check_rerun, ingress_failures, running_jobs, verified_starts
+from qualify_process import check_rerun, ingress_failures, object_status, running_jobs, verified_starts
 
 
 class ProcessEvidence(unittest.TestCase):
+    def test_artifact_probe_distinguishes_missing_objects_from_unavailable_storage(self):
+        storage = {"AWS_ACCESS_KEY_ID": "probe", "AWS_SECRET_ACCESS_KEY": "test-only"}
+        with patch("qualify_process.subprocess.check_output") as curl:
+            for code in (200, 404, 403, 503):
+                with self.subTest(code=code):
+                    curl.return_value = str(code)
+                    if code in (200, 404):
+                        self.assertEqual(object_status("http://127.0.0.1/object", storage), code)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, str(code)):
+                            object_status("http://127.0.0.1/object", storage)
+                    self.assertNotIn("test-only", " ".join(curl.call_args.args[0]))
+
     def test_rerun_rejects_replaced_authority_source_or_plan(self):
         fields = ("event", "workflow", "commit", "source_transaction", "source_expires_ms",
                   "plan_digest", "enrollment", "owner_epoch")

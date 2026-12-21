@@ -175,6 +175,19 @@ def verified_starts(since):
     return started
 
 
+def object_status(url, storage):
+    # Pass test credentials through stdin so the process list contains no keys.
+    user = storage["AWS_ACCESS_KEY_ID"] + ":" + storage["AWS_SECRET_ACCESS_KEY"]
+    code = subprocess.check_output([
+        "curl", "-q", "--config", "-", "--aws-sigv4", "aws:amz:us-east-1:s3",
+        "--noproxy", "*", "--globoff", "--silent", "--head", "--output", os.devnull,
+        "--write-out", "%{http_code}", url,
+    ], input="user = " + json.dumps(user) + "\n", text=True, timeout=10)
+    if code not in ("200", "404"):
+        raise RuntimeError(f"artifact storage returned HTTP {code}")
+    return int(code)
+
+
 def check_rerun(original, rerun):
     assert original["key"]["attempt"] == 1
     # Only the attempt number and scheduling window advance. In particular,
@@ -338,23 +351,27 @@ def qualify(args, root, log):
         lost_body, lost, previous = state["submission"]
         commit = lost_body["expected_commit"]
     else:
+        # Only peer TLS must outlive the two-day trial. Executor approval
+        # retains the normal short lifetime and is absent during collection.
+        peer_days = "4" if args.wait_for_expiry else "1"
         issuer = identity("authority.pem")
         executor = identity("executor.pem")
         execute("openssl", "pkcs8", "-topk8", "-nocrypt", "-in", "executor.pem", "-outform", "DER", "-out", "executor.der")
         execute("openssl", "req", "-x509", "-nodes", "-newkey", "ed25519", "-keyout", "ca.key",
                 "-out", "ca.crt", "-subj", "/CN=Local", "-addext", "basicConstraints=critical,CA:TRUE",
-                "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-days", "1")
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-days", peer_days)
         execute("openssl", "req", "-new", "-newkey", "ed25519", "-nodes", "-keyout", "peer.key",
                 "-out", "peer.csr", "-subj", "/CN=localhost")
         (root / "peer.ext").write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n"
                                        "keyUsage=critical,digitalSignature\nauthorityKeyIdentifier=keyid,issuer\n")
         execute("openssl", "x509", "-req", "-in", "peer.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
-                "-CAcreateserial", "-out", "peer.crt", "-days", "1", "-extfile", "peer.ext")
+                "-CAcreateserial", "-out", "peer.crt", "-days", peer_days, "-extfile", "peer.ext")
         (root / "cells").mkdir()
+        prefix = f"actions-{uuid.uuid4().hex}"
         config.write_text(f"""listen = "127.0.0.1:{public}"
 management_listen = "127.0.0.1:{private}"
 [storage]
-url = "s3://{args.bucket}/actions-{uuid.uuid4().hex}"
+url = "s3://{args.bucket}/{prefix}"
 [cells]
 durability = "object"
 data_dir = {json.dumps(str(root / 'cells'))}
@@ -398,6 +415,8 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
         (root / "policy.json").write_text(json.dumps(approval))
         execute("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "authority.pem",
                 "-in", "policy.json", "-out", "policy.sig")
+        if args.wait_for_expiry:
+            controller = config.read_text()
         with config.open("a") as file:
             file.write(f"""[cells.actions_executor]
 issuer = "{issuer}"
@@ -418,6 +437,8 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         runner_cells.mkdir()
         runner = config.read_text().replace(f"127.0.0.1:{private}", f"127.0.0.1:{runner_port}")
         (root / "runner.toml").write_text(runner.replace(json.dumps(str(root / "cells")), json.dumps(str(runner_cells))))
+        if args.wait_for_expiry:
+            controller = config.read_text()
         with config.open("a") as file:
             file.write('placement = "remote"\n')
     report = json.loads(execute(*server, "cells", "capacity", "--json", env=storage))
@@ -509,6 +530,8 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         path = detail + "/artifacts/" + str(artifact["id"])
         if args.rerun:
             assert artifact["name"] == "bundle"
+            created = artifact["expires_ms"] - attempt * 86_400_000
+            assert since * 1000 <= created <= time.time_ns() // 1_000_000
             path += f"?attempt={attempt}"
         payload = request(path, binary=True)
         assert hashlib.sha256(payload).hexdigest() == artifact["sha256"]
@@ -667,7 +690,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             # Only after clean shutdown. Keep the configured path because
             # it participates in the Docker host identity.
             cells = root / "cells"
-            cells.rename(root / f"retired-cells-{len(results)}")
+            cells.rename(Path(tempfile.mkdtemp(dir=root)) / "cells")
             cells.mkdir()
         with serve() as current:
             assert current == repo and request(WORKFLOW + "/dispatch", repo, body) == accepted
@@ -713,6 +736,44 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             assert replay["jobs"] == view["jobs"] and replay["artifacts"] == view["artifacts"]
             assert logs(detail, replay["jobs"], attempt) == pages
             print("Restored completed jobs and", len(pages), "log pages after restart", flush=True)
+
+    if args.wait_for_expiry:
+        # The issuer approval and catalog will expire during the outage.
+        # Collection must recover from the ledger without executor credentials.
+        config.write_text(controller)
+        base = f"{endpoint}/{args.bucket}/{prefix}/team/project/actions/artifacts/v1"
+        objects = []
+        for view, _, _, _ in results:
+            key = view["run"]["key"]
+            record, = view["artifacts"]
+            url = f"{base}/{repo}/{key['run']}/{key['attempt']}/{record['id']}"
+            assert object_status(url, storage) == 200
+            objects.append((record["expires_ms"], url))
+
+        for expired, (until, url) in enumerate(objects, 1):
+            print("Awaiting artifact expiry", expired, until, flush=True)
+            while time.time_ns() // 1_000_000 <= until:
+                time.sleep(5)
+            with restarted_server():
+                for attempt, (view, path, payload, pages) in enumerate(results, 1):
+                    replay = request(f"{detail}?attempt={attempt}")
+                    assert replay["status"] == "success" and replay["jobs"] == view["jobs"]
+                    if attempt <= expired:
+                        assert not replay["artifacts"]
+                        rejected(404, path)
+                    else:
+                        assert replay["artifacts"] == view["artifacts"]
+                        assert request(path, binary=True) == payload
+                    assert logs(detail, replay["jobs"], attempt) == pages
+                deadline = time.monotonic() + 120
+                while object_status(url, storage) == 200:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("expired artifact still in storage")
+                    time.sleep(2)
+                for attempt, (_, target) in enumerate(objects, 1):
+                    assert object_status(target, storage) == (404 if attempt <= expired else 200)
+                print("Verified artifact collection through attempt", expired, flush=True)
+
     starts = verified_starts(since)
     if resuming:
         assert state["child"] not in starts
@@ -761,6 +822,8 @@ def main():
                        help="serve without the Docker socket and run a private runner (requires mount namespaces)")
     parser.add_argument("--rerun", action="store_true",
                         help="move the branch, rerun the retained commit and replay both attempts on restart")
+    parser.add_argument("--wait-for-expiry", action="store_true",
+                        help="wait for both artifact deadlines with --rerun --cold-replay (two days)")
     parser.add_argument("--parallel", action="store_true",
                         help="prove two signed slots overlap through lease renewal and a downstream job")
     parser.add_argument("--startup-pressure", action="store_true",
@@ -775,6 +838,8 @@ def main():
     fault.add_argument("--replace-host", metavar="TRIAL",
                        help="resume on a clean replacement after externally fencing the lost host")
     args = parser.parse_args()
+    if args.wait_for_expiry and not (args.rerun and args.cold_replay):
+        parser.error("--wait-for-expiry requires --rerun --cold-replay")
     if args.rerun and (args.split not in (None, "late") or any((
             args.parallel, args.runtime_outage, args.worker_loss, args.storage_partition,
             args.host_loss, args.resume_host, args.replace_host))):

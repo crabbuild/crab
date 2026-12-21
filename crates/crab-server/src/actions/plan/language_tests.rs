@@ -67,11 +67,20 @@ fn artifact_retention_follows_the_admitted_attempt_and_rejects_invalid_expansion
         run: uuid::Uuid::now_v7(),
         attempt: 1,
     };
+    let mut observed = Observation::default();
+    observed.steps.insert(
+        "source".into(),
+        runtime::Step {
+            outcome: "success".into(),
+            conclusion: "success".into(),
+            outputs: BTreeMap::new(),
+        },
+    );
     for attempt in [1, 2, 30, 31] {
         key.attempt = attempt;
         plan.bind_identity(key);
         let upload = plan
-            .prepare_step(&BTreeMap::new(), 0, 2, &Observation::default())
+            .prepare_step(&BTreeMap::new(), 0, 2, &observed)
             .unwrap()
             .step
             .unwrap();

@@ -2968,6 +2968,28 @@ The original drop counter advanced from one packet to two and from 312
 bytes to 624. This reproduces the packet size. The first packet's sender
 remains unknown. Cross-host recovery and production distribution remain open.
 
+#### Artifact expiry after restart
+
+Use the [signed process trial](#signed-media-through-process-restart)
+on a disposable Linux VM with a dedicated loopback RustFS instance and
+curl with `--aws-sigv4`. Add `--rerun --cold-replay --wait-for-expiry`.
+This takes two days on a normal clock. The script never sets the clock.
+
+1. Verify both ZIPs with exact storage HEAD requests. Stop the server,
+   remove the test executor configuration and wait for the first deadline.
+2. Recover into an empty local Cellar directory. The old attempt must
+   omit its artifact and reject its download with 404. The other ZIP and
+   all log pages must match. Allow 120 seconds for physical deletion.
+3. Repeat at the second deadline. Require both objects to be gone, both
+   job histories and logs intact, and no new sandbox starts.
+
+Keep the original bucket and peer address throughout. For accelerated
+trials, use an isolated clock shared by the disposable VM and its store.
+Advance only after the script prints `Awaiting artifact expiry` with the
+attempt and deadline in Unix milliseconds. Never adjust a shared host.
+The peer certificate covers four days. The short job approval expires
+before either restart.
+
 #### Runtime outage and worker loss
 
 Use the same process test on a dedicated disposable VM. The runtime
@@ -3783,11 +3805,12 @@ a duplicate upload and served a digest-verified ZIP only to the authorized
 client. The initial 128 KiB read request was refused before guest execution.
 Keep upload reads within Cellar's 64 KiB output limit.
 
+The [alarm tests](../../../crates/crab-server/src/cells/application/action_output_tests.rs)
+advance the transaction clock to check retries and independent deadlines.
 The [storage tests](../../../crates/crab-server/src/cells/application/artifact_transfer_tests.rs)
-advance the transaction clock to exercise cleanup scheduling. Cellar
-reported missing wake sources during shutdown. Exercise lost replies,
-expiry through a restart, billing and ownership transfer before widening
-the limits or enabling this for untrusted jobs.
+verify exact-key deletion and owner fencing. Cellar reported missing
+wake sources during shutdown. Exercise lost replies, billing and ownership
+transfer before widening the limits or enabling this for untrusted jobs.
 
 The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
 checks out the original commit after branch movement. Each attempt produces
@@ -3795,6 +3818,11 @@ a ZIP named `bundle` with an attempt-specific note. The second job checks
 the restored note. The upload step returns a link pinned to the producing
 attempt. After both runs complete, download both ZIPs and check that
 swapping their attempt numbers returns 404 before reading either object.
+
+Set `retention-days` from the attempt number. Check the one-day and
+two-day upload deadlines against the actual trial window. See
+[artifact expiry after restart](#artifact-expiry-after-restart) for
+the installed process test.
 
 The HTTP harness starts the serving node's output worker. Before either
 download, the test requires a log purge receipt for every job on both

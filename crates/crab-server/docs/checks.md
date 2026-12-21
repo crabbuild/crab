@@ -871,7 +871,15 @@ Downloads take one destination directory.
 Uploads skip hidden files unless `include-hidden-files` is true. An empty
 selection defaults to `if-no-files-found: warn`. Use `error` to fail or
 `ignore` to skip the warning. Set `retention-days` to 1–30. Omitting it
-or setting it to 0 selects 30 days.
+or setting it to 0 selects 30 days. A step expression may supply the number
+as an integer or decimal digits. Crab rejects invalid literals during planning
+and fails an invalid expanded value before reading files.
+
+The [rerun example](../tests/actions/artifact-rerun.yml) sets
+`retention-days` to `${{ github.run_attempt }}`. The first upload expires
+after one day and the second after two. Each deadline starts at upload.
+An expired ZIP returns 404 even while deletion is pending. Job logs and
+other attempts keep their own deadlines.
 
 Names are immutable within an attempt and limited to 128 bytes. Each
 upload accepts up to 128 regular files and 16 MiB of content. Each attempt
