@@ -3004,11 +3004,10 @@ seconds before runner startup and recorded no Cell ingress failures.
 
 The [Cellar v0.3.0 tag](https://github.com/crabbuild/cellar/blob/v0.3.0/.github/releases/v0.3.0.md)
 includes placement recovery, slow fleet refresh, lost sandbox and peer key
-create replies, and SQLite shutdown fixes. Qualify the published SDK and
-adapter together. Repeat the independent VM restart test, including
-a delayed fleet refresh. Require terminal cancellation, proof of deletion,
-zero held claims and a successful subsequent dispatch. The tag alone
-does not qualify runner loss or recovery after a network partition.
+create replies, and SQLite shutdown fixes. The [published pair trial](#private-peer-interruption-and-recovery)
+repeats the independent VM test. Also inject a delayed fleet refresh
+and require terminal cancellation, proof of deletion, zero held claims
+and a successful subsequent dispatch.
 
 | Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -3049,11 +3048,36 @@ job cgroups. The combined log recorded two Cell ingress failures. The meter saw
 five 502 and nine 503 responses during concurrent builds. An earlier
 bucket creation failed before any workflow ran.
 
+With both published Cellar 0.3.0 crates at Crab `b0e92cfa946`,
+killing the runner stopped the job within 0.3 seconds of observing
+its command. The replacement became ready at 108.3 seconds. The
+controller returned terminal cancellation without an artifact or claim
+30.9 seconds later. The next two jobs passed and restart returned the
+300,206-byte ZIP and nine log pages. All three containers used runsc
+and the required resource limits. No job cgroup or container remained.
+The combined log recorded no Cell ingress failures. The API firewall
+dropped one unidentified 317-byte outbound packet. Exclude this run
+from zero-attempt network evidence.
+
+In the 0.3.0 partition trial, the API accepted cancellation within
+0.2 seconds of the cut. Both jobs stopped after 38.3 seconds. The
+claims cleared 16.9 seconds after reconnection. All three fresh jobs
+passed, both initial steps overlapped for more than a minute and restart
+restored the 300,206-byte ZIP and eight log pages. Five starts left no
+containers or observed job cgroups. The combined log reported three
+Cell ingress failures. The runner firewall dropped one unidentified
+317-byte outbound packet. Neither trial recorded DNS or forwarded
+traffic outside the separate clock counters.
+
 | Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0.2.4 partition | 520.0 | 5,923 (60) | 34 | 606 | 1,903 | 215 | 11 | 3,017,474 | 4,142,928 |
+| 0.3.0 runner loss | 258.4 | 3,650 (66) | 33 | 413 | 1,226 | 142 | 9 | 2,117,009 | 4,047,919 |
+| 0.3.0 partition | 465.0 | 4,796 (62) | 33 | 548 | 1,581 | 195 | 11 | 2,587,534 | 4,748,424 |
 
-Counts use the same meter as the independent VM tests. This cut
+The partition trials cost 8,692 requests on 0.2.4 and 7,164 on 0.3.0.
+Counts use the same meter as the independent VM tests. Wall time and
+storage errors differed, so this is not a throughput comparison. The cut
 isolates peer traffic while both hosts and storage remain available.
 Test a separate storage outage and independent physical hosts before
 production rollout.
@@ -4909,8 +4933,9 @@ The following gates remain open after the Phase 0 probes.
 
 The [retained checkout trial](#retained-checkout-across-process-restart)
 passed with test keys on one host and on [independent VMs](#independent-api-and-runner-vms).
-The [private runner loss trial](#private-runner-qualification) still
-blocks split deployment on Cellar 0.2.4.
+The [private runner loss trial](#private-peer-interruption-and-recovery)
+recovered on Cellar 0.3.0. Hold split deployment until the adapter
+tests pass under load and independent host failures are qualified.
 
 Update this gate ledger with exact released dependencies and retained evidence as
 implementation lands. Phase acceptance remains incomplete until its stated

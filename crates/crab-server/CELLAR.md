@@ -191,12 +191,11 @@ dispatch, including while revocation is in transit to ActionRun.
 
 ### Private Actions runners
 
-**Qualification only.** On Cellar 0.2.4, losing a running peer can
-leave the API holding a sandbox in `deleting` indefinitely. Keep the
-claim until the original deletion is proven. Require a passing
-[runner restart trial](../../crab/docs/architecture/crab-actions-runner.md#private-runner-qualification)
-before deploying separate roles. Exercise cancellation, cold replay and
-runner loss on [independent API and runner VMs](../../crab/docs/architecture/crab-actions-runner.md#independent-api-and-runner-vms)
+**Qualification only.** On Cellar 0.2.4, losing a running peer left
+the API holding a sandbox in `deleting`. The [0.3.0 runner restart trial](../../crab/docs/architecture/crab-actions-runner.md#private-peer-interruption-and-recovery)
+recovered on two VMs sharing one physical host. Keep the claim until
+the original deletion is proven. Before deploying separate roles,
+qualify cancellation, cold replay, peer interruption and runner loss on [independent API and runner VMs](../../crab/docs/architecture/crab-actions-runner.md#independent-api-and-runner-vms)
 with `--api-host` and a pinned private SSH alias.
 
 Use only trusted fleet members. The runner is a privileged Cellar peer
