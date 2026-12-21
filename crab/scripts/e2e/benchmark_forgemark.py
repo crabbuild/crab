@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from urllib.parse import urlsplit
 
 from benchmark_hosted_git import counted_storage, percentiles
@@ -223,6 +224,18 @@ def hosted(root, env, binary, *, scenario, run_client, args):
         crab("auth", "login", "--hostname", browser.host, "--with-token", data=token)
         crab("auth", "setup-git")
         url = json.loads(crab("repo", "create", "perf", "--private", "--json"))["data"]["cloneUrl"]
+        # ForgeMark resets each agent to an orphan history every 128 commits.
+        # Only its disposable branches need rewrites. A policy rejection is
+        # otherwise reported as a CAS loss even with one writer per branch.
+        identity = next(r["id"] for r in browser.request("/api/repos")["repositories"]
+                        if r["owner"] == "alice" and r["name"] == "perf")
+        rule = dict(id=str(uuid.uuid4()), name="ForgeMark agent resets", target="branch",
+                    enforcement="active", include=[f"load{n}/**" for n in args.writers],
+                    exclude=[], force_pushes="allow", restrict_creations=False,
+                    restrict_deletions=False, require_pull_request=False, required_approvals=0,
+                    required_code_owner_reviews=False, required_checks=[], required_integrations=[])
+        browser.request("/api/repos/alice/perf/rulesets", dict(expected_version=0, rulesets=[rule]),
+                        "PUT", repository=identity)
         benchmark(args, "crab", home, client, url, token, traffic, lambda: restart(binary), log)
 
     # Discard everything except accepted group sizes. Raw server logs never
