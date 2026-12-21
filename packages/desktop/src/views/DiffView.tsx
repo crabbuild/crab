@@ -1,6 +1,5 @@
-import { ContextActions } from "@/components/AgentComposer";
+import { ContextActions } from "../components/AgentComposer";
 import { diffSnapshot } from "../lib/agent-diff";
-import { AskAgent } from "../components/PresetDropdown";
 import { rememberSelection } from "../lib/terminal-context";
 import type { SelectedLineRange } from "@pierre/diffs";
 import { Button } from "@/components/ui/button";
@@ -203,10 +202,10 @@ export function DiffView({ repo, diffStyle, agentTarget, onCompose, contextRepoI
     <div className="flex h-full min-h-0 flex-col bg-background">
       <DiffHeader
         action={result && <>
-          {patch && <ContextActions onCompose={onCompose} target={agentTarget} label={agentTarget ? "Follow up" : "Ask Agent"}
-            source={() => ({ ...diffSnapshot(path, patch, base || head ? (base ?? "Empty") + "…" + (head ?? "Working") : comparison,
-              range.current), repository: repo.label })} />}
-          <AskAgent compact task={largeFileDiff ? "largeFile" : "diff"} prepare={() => {
+          <ContextActions onCompose={onCompose} target={agentTarget} label={agentTarget ? "Follow up" : "Ask Agent"}
+            source={() => patch ? { ...diffSnapshot(path, patch, base || head ? (base ?? "Empty") + "…" + (head ?? "Working") : comparison,
+              range.current), repository: repo.label } : { label: path, path, text: JSON.stringify({ base, head, kind: result.kind, largeFileDiff }) }}
+            task={largeFileDiff ? "largeFile" : "diff"} prepare={() => {
           const lines = range.current;
           rememberSelection(contextRepoId ?? repo.repo_id, { diff: { path, base, head, worktree: repo.path,
             comparison: largeFileDiff ? "large-file" : head ? "revisions" : comparison,

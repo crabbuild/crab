@@ -626,7 +626,6 @@ function Shell() {
         <EditorTerminal.Provider value={active?.path && !active.is_remote && !fullPage ? dock : null}>
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
           {active ? (
-            <AgentLaunch.Provider value={active.path && !active.is_remote ? launchAgent : null}>
               <RepoDetail
                 key={active.repo_id}
                 repo={active}
@@ -635,7 +634,6 @@ function Shell() {
                 restoreEntry={nav.restoreEntry}
                 onNavigate={handleViewChanged}
               />
-            </AgentLaunch.Provider>
           ) : nav.current?.view === "settings" ? (
             <SettingsView />
           ) : nav.current?.view === "ssh" ? (
@@ -672,8 +670,8 @@ function Shell() {
               />
             )}
           </section>
-          {composer && <AgentComposer key={composer.repo.repo_id} store={composer}
-            activate={() => { if (!terminalActive) dock.open(); }} />}
+          {composer && <AgentLaunch.Provider value={launchAgent}><AgentComposer key={composer.repo.repo_id} store={composer}
+            activate={() => { if (!terminalActive) dock.open(); }} /></AgentLaunch.Provider>}
         </main>
         </EditorTerminal.Provider>
         </AgentWorkspace.Provider>

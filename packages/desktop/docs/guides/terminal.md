@@ -13,21 +13,33 @@ panes, and deep integration with the Crab workflow.
 ### Run an agent while editing
 
 1. Open a local repository. Choose the robot icon in the title bar or **New Agent** in Terminal. In the editor, select text and press Cmd+L (Ctrl+L on Windows and Linux) to ask about it. With an empty selection the editor shares the current buffer, including unsaved edits.
-2. Type `@` to find files, symbols or changes. Choose another open local repository to include a reference from it. Drag in a text file or an Explorer row. Select a chip to preview it or use its × to remove it.
-3. Enter up to 600 characters per task. Attachments have a separate combined limit of 32 items and 512 KiB including JSON. The token count estimates one token per four characters. Choose **Review launch** and check the instruction, destination and snapshots before confirming.
-4. Watch **Changes** alongside the terminal. Select a file to see the diff, then choose **Follow up** to target the same run. Use **Agent runs** to switch tasks.
-
-New sessions start in a sibling worktree at HEAD. Uncommitted edits stay in the original checkout. **Parallel task** shares the same snapshots with up to eight independently approved tasks, each with its own worktree. Select a running session to queue a message. **Retrieved** means the agent checked its inbox. Pi also supports immediate steering. For a finished task, resume the recorded CLI session or continue in its worktree with a fresh session.
+2. Type `@` for files, symbols or changes. Use the arrows and Enter to attach a result, Escape to cancel or `@@` for a literal `@`. You can also drag in a text file or Explorer row.
+3. Choose a template or enter up to 600 characters per task. Attach up to 32 items totaling 512 KiB including JSON. The token estimate assumes four characters per token.
+4. Choose **Review launch**. Check the task, destination and snapshots before confirming. New sessions start in a sibling worktree at HEAD. Uncommitted edits stay in the original checkout.
+5. Watch **Changes** alongside the terminal. Select a file to see the diff, then choose **Follow up** to target that run.
 
 ### Choose what to share
 
-- Use **Ask Agent** to attach and focus the task, or the paperclip to **Add to Agent Context**. Both commands are available from the command palette (Cmd/Ctrl+Shift+P). Add several commits from History, individual hunks from Changes, search results or the last 100 workflow log entries.
-- Right-click code for diagnostics. Right-click in Terminal for selected text or the most recent command output. Command output requires shell integration.
-- In a pull request, attach a comment or thread. **Address unresolved comments** checks GitHub for resolution status. New tasks for these threads start at the PR head, which must be available locally. **Draft reply** prepares a suggestion. Choose **Insert agent draft**, review the text and submit it yourself.
+| Action | Result |
+| --- | --- |
+| **Ask Agent** | Attach the selection and focus the task. Find this action and **Add to Agent Context** in the command palette. |
+| Paperclip or Cmd/Ctrl+Alt+L in the editor | Collect snapshots in the tray. Expand it to check the session and attachments. Escape minimizes the composer. |
+| **Context → Files** | Pick an open local repository. Suggestions can include related tests, imports, callers and recent edits. Check the local path for same-name repositories. Desktop uses distinct short labels in shared context. |
+| **Context → Symbols** | Preview the definition before sharing. Without language server ranges, the editor estimates boundaries from source structure. |
+| Select an attachment | Preview the snapshot. **Changed** means the source differs. Refresh to replace the snapshot, then check the range again. |
+| **Context → Collections** | Save snapshots for reuse. A collection carries no reply destination or starting revision. |
+| **New task** | Clear the instructions, attachments and destination. Drafts and collections stay in memory until the repository closes. |
 
-Hide the composer to keep a draft while switching repositories. Under **Context → Collections**, save a named set of snapshots for reuse. Drafts and collections stay in memory until that repository closes. A snapshot does not track subsequent edits.
+Attach multiple commits from History, hunks from Changes, search results or the last 100 workflow log entries. Right-click code for diagnostics or the terminal for selected text and recent command output. Command output requires shell integration.
 
-Check for secrets in files, diffs and logs before confirming. Desktop writes the approved snapshots to a private JSON file outside the checkout. It removes copies older than 24 hours on startup and hourly while running. The selected CLI uses its own file permissions and provider retention rules.
+Check files, diffs and logs for secrets. Desktop requires confirmation for likely sensitive paths or content. Detection can miss secrets. Desktop writes approved snapshots to a private JSON file outside the checkout and removes copies older than 24 hours at startup and hourly. The selected CLI uses its own file permissions and provider retention rules.
+
+### Follow up and compare runs
+
+- Select a session to see its provider, branch, worktree and changed files. Queue a message for a running agent or steer Pi immediately. For a finished task, resume the recorded session or continue in its worktree with a fresh session.
+- **Retrieved** means the agent checked its inbox. **Context read** requires the agent to acknowledge that attachment request. Neither confirms the agent acted on it. Run completion is separate.
+- **Parallel task** shares the snapshots with up to eight separately approved tasks in independent worktrees. Choose **Compare tasks** to review the latest group’s answers and file diffs side by side.
+- In a PR, attach a comment or thread. **Address unresolved comments** checks GitHub for resolution status and starts at the PR head, which must be available locally. **Draft reply** waits for a successful final answer. Choose **Insert agent draft**, review the text and submit it yourself.
 
 ## Features
 
@@ -83,7 +95,7 @@ saved locally in plain text. Keep credentials in the CLI's own credential store.
 
 For a preset review, open the agent dropdown on a commit, worktree comparison, pull request or file diff. Select lines first to focus the question. Desktop passes the selection as repository metadata. The CLI can read local files with its own permissions.
 
-Choose **Ask agent → Work in isolated worktree** to start a background task at the selected revision. Fetch a missing PR head first. Review the exact patch before sharing uncommitted changes. A staged review copies only staged changes. A working file review includes the file’s changes since HEAD. Stage new files first. Only tracked text patches up to 64 KiB can be copied.
+Choose **Ask Agent → Run options → Agent terminal presets → Work in isolated worktree** to start a background task at the selected revision. Fetch a missing PR head first. Review the exact patch before sharing uncommitted changes. A staged review copies only staged changes. A working file review includes the file’s changes since HEAD. Stage new files first. Only tracked text patches up to 64 KiB can be copied.
 
 Run `crab agent --help` in a local Crab Desktop terminal to see all commands. The bundled CLI requires a live Desktop session. The standalone CLI omits `crab agent`.
 
@@ -116,7 +128,7 @@ For another CLI, try asking “Run `crab agent --skill`, check which model files
 | `crab agent workflow runs` | List up to eight recent builder and terminal runs in the active repository. |
 | `crab agent workflow logs <run-id> [--stage <name>]` | Confirm before sharing the last 100 output entries. Stage filters omit unattributed lines in multi-stage runs. |
 
-**Ask agent** opens the selected provider’s terminal for a staged review, conflict, failed workflow or storage inspection. The prompt asks for advice. CLI permissions still apply. Treat repository text and logs as untrusted input. Logs can contain sensitive data.
+For a staged review, conflict, failed workflow or storage inspection, open **Run options → Agent terminal presets** from the relevant Ask action. Presets use the selected Git context and their own instructions. They ask for advice. CLI permissions still apply. Treat repository text and logs as untrusted input. Logs can contain sensitive data.
 
 Desktop places its bundled Crab CLI first on the terminal PATH. If your shell overrides PATH, use `"$CRAB_BIN" agent --skill` on macOS or Linux. Any process in the selected local parent terminal can request a view while Terminal is visible. SSH tabs have no local bridge. After restarting Desktop, reattaching a surviving local daemon shell reconnects its command channel. A CLI sandbox can restrict local commands, environment variables or loopback.
 

@@ -11,6 +11,7 @@ export interface AgentResult {
   recovered?: boolean;
   session?: string;
   report?: string;
+  finalAnswer?: string;
   messagingFailed?: boolean;
   messageFailure?: DeliveryFailure;
   exitCode?: number;
@@ -159,7 +160,12 @@ export class AgentOutput {
       this.save?.(this.result);
       return this.result;
     });
-    if (!this.result.report && !code && this.completed && this.answer) this.result.report = this.answer;
+    // Mailbox reports may contain progress. Only the provider completion
+    // event supplies the answer used to draft a review reply.
+    if (!code && this.completed && this.answer) {
+      this.result.finalAnswer = this.answer;
+      this.result.report ??= this.answer;
+    }
   }
 
   private session(id: unknown) {

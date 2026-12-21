@@ -1,7 +1,6 @@
 import { ContextActions } from "../components/AgentComposer";
 import { diffSnapshot } from "../lib/agent-diff";
 import { ReplyActions } from "../components/review/ReplyActions";
-import { AskAgent } from "../components/PresetDropdown";
 import { rememberSelection, rememberPr } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
 import { tabVariants } from "@/components/ui/tabs";
@@ -130,22 +129,22 @@ function threadsFromInlineComments(
   for (const [path, lineMap] of Object.entries(inlineComments)) {
     for (const [lineStr, comments] of Object.entries(lineMap)) {
       const line = Number(lineStr);
-      if (!comments.length) continue;
-      threads.push({
-        threadId: comments[0].id,
-        path,
-        line,
-        resolved: false,
-        outdated: false,
-        comments: comments.map((c) => ({
-          id: c.id,
-          author: c.author,
-          body: c.body,
-          createdAt: c.created_at,
-          edited: false,
-          isMine: false,
-        })),
-      });
+      const groups = new Map<string, PrInlineComment[]>();
+      for (const comment of comments) {
+        const id = comment.thread_id ?? comment.id;
+        const group = groups.get(id) ?? [];
+        group.push(comment);
+        groups.set(id, group);
+      }
+      for (const [threadId, group] of groups) {
+        threads.push({
+          threadId, path, line, statusNode: group[0].node_id ?? null,
+          resolved: false, outdated: false,
+          comments: group.map(c => ({
+            id: c.id, author: c.author, body: c.body, createdAt: c.created_at, edited: false, isMine: false,
+          })),
+        });
+      }
     }
   }
   return threads;
@@ -289,7 +288,11 @@ function PullRequestViewInner({ repo, prNumber, detail, onClose, onRefresh }: {
                   return { label: "PR #" + detail.number + " · " + review.threads.length + " unresolved", reviewHead: review.head,
                     text: JSON.stringify(review.threads, null, 2) };
                 }} />}
-              <AskAgent task="pr" prepare={() => rememberPr(repo.repo_id, detail)} />
+              <ContextActions task="pr" label="Ask about PR" source={() => ({
+                label: "PR #" + detail.number, revision: detail.head_sha, text: JSON.stringify({
+                  title: detail.title, base: detail.target_branch, head: detail.source_branch,
+                  paths: detail.changed_files?.slice(0, 100).map(file => file.path),
+                }) })} prepare={() => rememberPr(repo.repo_id, detail)} />
               <span>
                 <span className="font-medium text-foreground">
                   {detail.author}
@@ -1237,8 +1240,7 @@ function FilesTabInner({ files, repo, inlineComments, prNumber, onRefresh, baseB
           const range = composerState && { start: composerState.line, end: composerState.endLine ?? composerState.line,
             side: composerState.side === "LEFT" ? "deletions" as const : "additions" as const };
           return diffSnapshot(path, normalizePrPatch(file.patch, path, file.status), "PR #" + prNumber, range);
-        }} />}
-        {activeFile && <AskAgent compact task="diff" prepare={() => rememberSelection(repo.repo_id, { diff: {
+        }} task="diff" prepare={() => rememberSelection(repo.repo_id, { diff: {
           comparison: "pull-request", pr: prNumber, base: baseBranch, head: headBranch,
           path: composerState?.path ?? activeFile, start: composerState?.line, end: composerState?.endLine ?? composerState?.line,
           side: composerState?.side,

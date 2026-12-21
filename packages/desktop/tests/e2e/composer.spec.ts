@@ -21,7 +21,7 @@ async function exercise(surfaces: boolean) {
     mkdirSync(cwd);
     const git = (...args: string[]) => execFileSync("git", args, { cwd });
     git("init", "-q", "--initial-branch=main");
-    writeFileSync(path.join(cwd, name + ".ts"), "export const " + name + (surfaces ? ": string = 42;\n" : " = 42;\n"));
+    writeFileSync(path.join(cwd, name + ".ts"), "export const " + name + (surfaces ? ": string = 42;\nexport function calculate() {\n  return 42;\n}\n" : " = 42;\n"));
     writeFileSync(path.join(cwd, name + ".test.ts"), "// test " + name + "\n");
     git("add", ".");
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base");
@@ -46,6 +46,9 @@ echo '{"type":"thread.started","thread_id":"${randomUUID()}"}'
 printf '%s' "$*" > ../"$job"-arguments
 file=$(printf '%s' "$*" | sed -n 's/.*attached JSON at "\\([^"]*\\)".*/\\1/p')
 cat "$file" > ../"$job"-received
+token=$(printf '%s' "$*" | sed -n 's/.*ack \\(context-[a-f0-9-]*\\)\\..*/\\1/p')
+crab agent ack "$token"
+echo "$job" > result.txt
 pwd > ../"$job"-cwd
 if [ "$job" != again ]; then
   while ! test -f ../read-mail; do sleep 0.1; done
@@ -96,10 +99,41 @@ echo '{"type":"turn.completed"}'
       const palette = page.getByRole("dialog", { name: "Command palette" });
       await palette.getByRole("combobox").fill("Add to Agent Context");
       await palette.getByText("Add to Agent Context", { exact: true }).click();
+      await expect(composer).toBeHidden();
+      await expect(page.getByRole("region", { name: "Agent context tray" })).toContainText("1");
+      await button("Expand agent composer").click();
       await expect(composer).toContainText("primary.ts · L");
       await row("primary.test.ts").dragTo(composer);
       await expect(composer).toContainText("primary.test.ts");
+      writeFileSync(path.join(primary, "primary.test.ts"), "// refreshed\n");
+      await button("Refresh primary.test.ts").click();
+      await expect(composer.locator("pre")).toContainText("refreshed");
       await button("Remove primary.test.ts").click();
+      writeFileSync(path.join(primary, "primary.test.ts"), "// new primary\n");
+      await task.press("@");
+      const searchContext = composer.getByLabel("Find context");
+      await searchContext.press("@");
+      await expect(task).toHaveValue("@");
+      await task.fill("API_KEY=example-only");
+      await expect(button("Review launch")).toBeDisabled();
+      await composer.getByRole("checkbox", { name: /reviewed the potentially sensitive/ }).click();
+      await expect(button("Review launch")).toBeEnabled();
+      await task.fill("");
+      await task.press("@");
+      await expect(composer.locator("#context-option-1")).toBeVisible();
+      await searchContext.press("ArrowDown");
+      await expect(searchContext).toHaveAttribute("aria-activedescendant", "context-option-1");
+      await searchContext.press("Escape");
+      await expect(searchContext).toBeHidden();
+      await task.press("@");
+      await button("Symbols").click();
+      await searchContext.fill("calculate");
+      await expect(composer.locator("#context-option-0")).toContainText("calculate");
+      await searchContext.press("Enter");
+      await composer.getByRole("button", { name: /^calculate ·/ }).click();
+      await expect(composer.locator("pre")).toContainText("return 42;");
+      await expect(composer.locator("pre")).toContainText("}");
+      await button("New task").click();
       await hide();
       await row("primary.ts").click();
       await expect(page.locator(".monaco-editor .squiggly-error").first()).toBeVisible({ timeout: 15000 });
@@ -127,10 +161,11 @@ echo '{"type":"turn.completed"}'
       await button("History").click();
       await page.getByText("second commit", { exact: true }).first().click();
       await button("Add to Agent Context").first().click();
-      await hide();
+      await expect(composer).toBeHidden();
       await page.getByText("base", { exact: true }).first().click();
       await expect(page.getByText("base", { exact: true })).toHaveCount(2);
       await button("Add to Agent Context").first().click();
+      await button("Expand agent composer").click();
       await expect(composer.getByRole("button", { name: /^Commit / })).toHaveCount(2);
       await hide();
       await navigation.getByRole("button", { name: "Terminal", exact: true }).click();
@@ -150,6 +185,7 @@ echo '{"type":"turn.completed"}'
       await hide();
       await menu("Select All");
       await menu("Add to Agent Context");
+      await button("Expand agent composer").click();
       await button("Terminal selection").click();
       await expect(composer.locator("pre")).toContainText("failed-check");
       return;
@@ -157,6 +193,19 @@ echo '{"type":"turn.completed"}'
     await page.keyboard.press(modifier + "+l");
     await expect(task).toHaveValue("");
     await expect(composer).toContainText("primary.ts · L");
+    await task.press("@");
+    await button("Insert literal @").click();
+    await expect(task).toHaveValue("@");
+    await task.fill("");
+    await composer.getByLabel("Task template 1").selectOption({ label: "Refactor" });
+    await expect(task).toHaveValue(/Simplify/);
+    await button("New task").click();
+    await expect(task).toHaveValue("");
+    await expect(composer).not.toContainText("primary.ts · L");
+    await button("Hide agent composer").click();
+    await editor.click();
+    await page.keyboard.press(modifier + "+a");
+    await page.keyboard.press(modifier + "+l");
     await task.press("@");
     await expect(composer).toContainText("Suggested · primary.test.ts");
     await button("Symbols").click();
@@ -195,10 +244,18 @@ echo '{"type":"turn.completed"}'
     }
     expect(result("first-received")).toBe(result("second-received"));
     expect(result("first-cwd")).not.toBe(result("second-cwd"));
+    await button("Compare tasks").click();
+    const comparison = page.getByRole("dialog", { name: "Compare parallel tasks" });
+    await expect(comparison).toContainText("audit-1");
+    await expect(comparison).toContainText("audit-2");
+    await expect(comparison.getByText("Working · result.txt")).toHaveCount(2, { timeout: 15000 });
+    await page.keyboard.press("Escape");
     await button("Open agent composer").click();
+    await expect(composer).toContainText("Context read", { timeout: 10000 });
     const target = composer.getByLabel("Agent session");
     const first = await target.locator("option").filter({ hasText: "audit-1" }).getAttribute("value");
     await target.selectOption(first!);
+    await expect(composer).toContainText("result.txt", { timeout: 15000 });
     await task.fill("hello first");
     await button("Review message").click();
     await confirm();
@@ -210,6 +267,10 @@ echo '{"type":"turn.completed"}'
     await expect(composer).toContainText("Last message · Retrieved", { timeout: 12000 });
     writeFileSync(path.join(root, "finish"), "");
     await expect(button("Review follow-up")).toBeVisible({ timeout: 15000 });
+    await expect(composer).toContainText("Run completed", { timeout: 12000 });
+    await button("Compare tasks").click();
+    await expect(comparison.getByText("complete", { exact: true })).toHaveCount(2);
+    await page.keyboard.press("Escape");
     await button("Context").click();
     await button("Collections").click();
     await button("sample · 4").click();
@@ -218,7 +279,7 @@ echo '{"type":"turn.completed"}'
     await confirm();
     await expect.poll(() => result("again-received"), { timeout: 15000 }).toBe(result("first-received"));
     expect(result("again-arguments")).toContain("resume");
-    expect(result("again-cwd")).toBe(result("first-cwd"));
+    await expect.poll(() => result("again-cwd")).toBe(result("first-cwd"));
     await page.getByText("secondary", { exact: true }).first().click();
     await expect(task).toHaveValue("secondary only");
   } finally {

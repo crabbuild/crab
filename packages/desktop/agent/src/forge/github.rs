@@ -427,7 +427,7 @@ impl Forge for GitHubForge {
               pageInfo { hasNextPage endCursor }
               nodes { id isResolved isOutdated path line originalLine diffSide
                 comments(first:50) { pageInfo { hasNextPage }
-                  nodes { author { login } body createdAt }
+                  nodes { id author { login } body createdAt }
                 }
               }
             }
@@ -443,6 +443,7 @@ impl Forge for GitHubForge {
         let mut cursor = Value::Null;
         let mut head = None;
         let mut threads = Vec::new();
+        let mut statuses = serde_json::Map::new();
         for _ in 0..20 {
             let response = self
                 .client
@@ -464,7 +465,20 @@ impl Forge for GitHubForge {
             }
             let page = &pr["reviewThreads"];
             for thread in page["nodes"].as_array().ok_or_else(incomplete)? {
-                if thread["isResolved"].as_bool().ok_or_else(incomplete)? {
+                let resolved = thread["isResolved"].as_bool().ok_or_else(incomplete)?;
+                // REST groups replies by parent comment. Join by node ID so
+                // separate threads on the same line retain their own status.
+                if let Some(nodes) = thread["comments"]["nodes"].as_array() {
+                    for node in nodes {
+                        if let Some(id) = node["id"].as_str() {
+                            statuses.insert(
+                                id.to_owned(),
+                                json!({ "resolved": resolved, "outdated": thread["isOutdated"] }),
+                            );
+                        }
+                    }
+                }
+                if resolved {
                     continue;
                 }
                 if thread["comments"]["pageInfo"]["hasNextPage"] != false
@@ -478,7 +492,7 @@ impl Forge for GitHubForge {
                 .as_bool()
                 .ok_or_else(incomplete)?
             {
-                return Ok(json!({ "head": head, "threads": threads }));
+                return Ok(json!({ "head": head, "threads": threads, "statuses": statuses }));
             }
             cursor = page["pageInfo"]["endCursor"].clone();
             if !cursor.is_string() {
@@ -725,6 +739,8 @@ struct GhReview {
 #[derive(Debug, Deserialize)]
 struct GhPrReviewComment {
     id: u64,
+    node_id: Option<String>,
+    in_reply_to_id: Option<u64>,
     path: String,
     /// The line in the diff this comment applies to.
     #[serde(default)]
@@ -744,6 +760,8 @@ impl From<GhPrReviewComment> for PrInlineComment {
         Self {
             id: gh.id.to_string(),
             path: gh.path,
+            node_id: gh.node_id,
+            thread_id: gh.in_reply_to_id.unwrap_or(gh.id).to_string(),
             line,
             author: gh.user.map(|u| u.login).unwrap_or_default(),
             body: gh.body,

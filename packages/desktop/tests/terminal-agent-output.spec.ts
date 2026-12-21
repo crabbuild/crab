@@ -105,7 +105,7 @@ it("keeps Pi reasoning and tool results out of reports", () => {
   stream.feed(JSON.stringify({ type: "agent_end", messages: [{ role: "toolResult", content: [{ type: "text", text: "tool" }] },
     { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "private" }, { type: "text", text: "done" }] }] }));
   stream.finish(0);
-  expect(stream.result).toEqual({ output: "done\r\n", exitCode: 0, report: "done" });
+  expect(stream.result).toEqual({ output: "done\r\n", exitCode: 0, report: "done", finalAnswer: "done" });
 });
 
 it.each([

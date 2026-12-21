@@ -2,7 +2,7 @@ import type { DetectedAgent } from "../../services/terminal-agent-command";
 import { providerFor, type Provider } from "../../services/terminal-providers";
 import { detach, dragOut } from "../lib/detach";
 import { EditorTerminal, DockControls } from "../components/EditorTerminal";
-import { useAgent, type Submission } from "../lib/agent-composer";
+import { useAgent, type Receipt, type Submission } from "../lib/agent-composer";
 import { AgentChanges } from "../components/AgentChanges";
 import { Bot, FileDiff, ExternalLink } from "lucide-react";
 import { rpc } from "../ipc";
@@ -1229,7 +1229,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   visitRef.current = onVisitTask;
   const handleHelper = useCallback((id: string, args: string[], controller: AbortController,
     isolated?: Parameters<TerminalHelpers["handle"]>[2]["isolated"],
-    review?: { run: AgentRun; agent: Provider; task: string; file?: string; committed: boolean; durable: boolean }, attachments?: string) => {
+    review?: { run: AgentRun; agent: Provider; task: string; file?: string; committed: boolean; durable: boolean }, attachments?: string, receipt?: Pick<Receipt, "contextId" | "delivery">) => {
     const root = repo.path;
     if (!root || repo.is_remote) return;
     const leaf = findLeafByTab(splitTreeRef.current, id);
@@ -1239,7 +1239,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     if (tab?.sshRemote || (tab?.helper && !helpers.owns(id))) return;
     const parentId = args[0] === "delegate" ? helpers.reportOwner(id) : id;
     const owner: Parameters<TerminalHelpers["handle"]>[2] = {
-      review: setRunReview, isolated, attachments, parentLabel: tab?.presetName || tab?.title,
+      review: setRunReview, isolated, attachments, contextId: receipt?.contextId,
+      onQueued: receipt ? id => { receipt.delivery = id; } : undefined, parentLabel: tab?.presetName || tab?.title,
       navigate: async (action, target) => {
         if (action === "focus") return focusOpenTab(target);
         const run = helpers.runs().find((item): item is OpenRun => "tabId" in item && item.tabId === target);
@@ -1286,9 +1287,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     if (!composer) return;
     composer.receipt = target => "tabId" in target ? helpers.delivery(target.tabId, target.ownerTabId) : Promise.resolve(undefined);
     for (const run of helpers.runs()) {
-      if (!("ownerTabId" in run)) continue;
-      const reply = helpers.reports(run.ownerTabId).reverse().find(item => item.runId === run.runId);
-      if (reply) composer.acceptReply(run.runId, reply.text);
+      if ("finalAnswer" in run && run.state === "exited") composer.finishReply(run.runId, run.finalAnswer);
     }
     composer.set({ targets: helpers.runs().filter(run => run.state === "running" || run.branch && !run.interactiveTab && run.state === "exited") });
     return () => { composer.receipt = undefined; };
@@ -1314,15 +1313,28 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     // Approve one task at a time. Keep the parent selected until all launches
     // have started so each child can run concurrently in its own worktree.
     let started = 0;
+    const batch: Receipt[] = [];
+    const parallel = instructions.length > 1;
     void (async () => {
       const controller = new AbortController();
-      const send = async (args: string[], isolated?: { head: string; focus: boolean }) => {
-        const pending = handleHelper(foreground, args, controller, isolated, undefined, contents);
+      const attempt = () => ({ contextId: contents ? "context-" + crypto.randomUUID() : undefined });
+      const send = async (args: string[], isolated?: { head: string; focus: boolean }, token = attempt()) => {
+        const pending = handleHelper(foreground, args, controller, isolated, undefined, contents, token);
         if (!pending) throw new Error("Parent terminal unavailable");
         const result = await pending;
-        if (submission.replyTo && result && typeof result === "object" && "runId" in result && typeof result.runId === "string") {
-          composer.trackReply(result.runId, submission.replyTo);
+        const run = target?.state === "running" ? target :
+          result && typeof result === "object" && "runId" in result && typeof result.runId === "string"
+            ? helpers.runs().find(row => row.runId === result.runId) : undefined;
+        if (!run) throw new Error("Cannot identify the launched session");
+        const { runId, startedAt, name, agent } = run;
+        const receipt: Receipt = { runId, startedAt, name, agent, steer, ...token };
+        if (submission.replyTo) {
+          composer.trackReply(runId, submission.replyTo);
+          if ("finalAnswer" in run && run.state === "exited") composer.finishReply(runId, run.finalAnswer);
         }
+        if (parallel) batch.push(receipt);
+        composer.set({ receipts: [receipt, ...composer.snapshot().receipts].slice(0, 32),
+          ...(parallel && { batch: [...batch] }) });
       };
       if (target) {
         const current = helpers.runs().find(run => run.runId === target.runId);
@@ -1337,11 +1349,12 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
             if (!await requestConfirmation("Share with " + target.name + " in " + target.cwd + "?\n" + task + (contents ? "\n" + contents : ""))) {
               throw new Error("Sharing cancelled");
             }
-            const suffix = contents ? await attachmentInstruction(repo.repo_id, contents) : "";
+            const token = attempt();
+            const suffix = contents ? await attachmentInstruction(repo.repo_id, contents, token.contextId) : "";
             if (!prevVisibleRef.current || findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab !== foreground) {
               throw new Error("Parent terminal changed");
             }
-            await send(["send", target.runId, task + suffix]);
+            await send(["send", target.runId, task + suffix], undefined, token);
           }
         } else await send([target.session ? "resume" : "continue", target.runId, instructions[0]]);
       } else {
@@ -1357,7 +1370,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         setShowChanges(true);
       }
       const running = target?.state === "running";
-      composer.set({ pending: undefined, open: running, status: running ? steer ? "Pi accepted steering" : "Queued for retrieval" : undefined,
+      composer.set({ pending: undefined, open: running, tray: !running, reply: undefined, steer: false, durable: false, status: running ? steer ? "Pi accepted steering" : "Queued for retrieval" : undefined,
         instructions: [""], items: [], name: "", target: running ? target.runId : "" });
     })().catch(error => composer.set({ pending: undefined, open: true, ...(started && { name: "", instructions: instructions.slice(started) }),
       error: (started ? started + " started. Remaining tasks kept. " : "") + String(error) }))
@@ -2394,7 +2407,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           if (!text) throw new Error(output ? "No command output available. Check shell integration." : "Select terminal text first.");
           return { label: output ? "Last command · exit " + (si?.state.lastCommandExitCode ?? "unknown") : "Terminal selection",
             text: stripAnsiCodes(text) };
-        }, action !== "attachSelection", output ? "Explain this command output and suggest a fix." : undefined);
+        }, action !== "attachSelection", output ? { instruction: "Explain this command output and suggest a fix." } : undefined);
         break;
       }
       case "copy": if (contextMenu.selection) void navigator.clipboard.writeText(contextMenu.selection); break;
@@ -2908,7 +2921,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           )}
           {local && (
             <div role="group" aria-label="Agent tools" className="flex items-center gap-1 border-x border-border px-1.5">
-              <Button size="xs" variant="outline" disabled={!initialRestoreComplete} onClick={() => void composer?.open(undefined, true, undefined, "")}>
+              <Button size="xs" variant="outline" disabled={!initialRestoreComplete} onClick={() => composer?.newTask()}>
                 <Bot />New Agent
               </Button>
               {tasks.length > 0 && <Button size="icon-xs" variant="ghost" aria-pressed={navigatorOpen}

@@ -1877,7 +1877,7 @@ export const rpc = {
     call<{ prs: PullRequestEntry[] }>("forge_list_prs", { repo_id }),
 
   forgeUnresolvedThreads: (repo_id: string, pr_number: number) =>
-    call<{ head: string; threads: unknown[] }>("forge_unresolved_threads", { repo_id, pr_number }),
+    call<{ head: string; threads: unknown[]; statuses: Record<string, { resolved: boolean; outdated: boolean | null }> }>("forge_unresolved_threads", { repo_id, pr_number }),
 
   forgePrDetail: (repo_id: string, pr_number: number) =>
     call<PullRequestDetail>("forge_pr_detail", { repo_id, pr_number }),
@@ -2173,6 +2173,8 @@ export interface PullRequestDetail {
 }
 
 export interface PrInlineComment {
+  node_id?: string;
+  thread_id?: string;
   id: string;
   author: string;
   body: string;

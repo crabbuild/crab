@@ -216,7 +216,7 @@ export async function runChanges(repoId: string, run: AgentRun, retain = false, 
   }
 }
 
-async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, summarize = true) {
+export async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, summarize = true) {
   let handle: RepoHandle | undefined;
   const current = run.branch ? await verifyRun(repoId, run) : undefined;
   const head = run.tip ?? current;

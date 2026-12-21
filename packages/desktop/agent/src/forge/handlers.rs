@@ -240,6 +240,8 @@ pub async fn forge_pr_detail(work_dir: &Path, p: ForgePrDetailParams) -> Result<
             .or_default()
             .push(json!({
                 "id": comment.id,
+                "node_id": comment.node_id,
+                "thread_id": comment.thread_id,
                 "author": comment.author,
                 "body": comment.body,
                 "created_at": comment.created_at,

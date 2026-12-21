@@ -40,10 +40,11 @@ export interface WorkspaceSymbolResult {
 export async function searchWorkspaceSymbols(
   query: string,
   maxResults = 100,
+  root?: string,
 ): Promise<WorkspaceSymbolResult[]> {
   if (!query.trim()) return [];
 
-  const clients = lspRegistry.getAllClients();
+  const clients = lspRegistry.getAllClients(root);
   if (clients.length === 0) return [];
 
   const promises = clients

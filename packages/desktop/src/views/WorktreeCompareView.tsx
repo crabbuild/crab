@@ -1,4 +1,4 @@
-import { AskAgent } from "../components/PresetDropdown";
+import { ContextActions } from "../components/AgentComposer";
 import { rememberSelection } from "../lib/terminal-context";
 import { ResizableHandle } from "@/components/ui/resizable";
 import { Button } from "@/components/ui/button";
@@ -111,7 +111,8 @@ export function WorktreeCompareView({
             {files.length} file{files.length !== 1 ? "s" : ""} changed
           </span>
         )}
-        <AskAgent task="worktree" prepare={() => rememberSelection(repo.repo_id, {
+        <ContextActions task="worktree" source={() => ({ label: "Compare branches",
+          text: JSON.stringify({ baseBranch, headBranch, files }) })} prepare={() => rememberSelection(repo.repo_id, {
           diff: { comparison: "worktree", base: baseBranch, head: headBranch },
         })} />
         {onClose && (

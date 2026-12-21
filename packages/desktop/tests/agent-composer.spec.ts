@@ -4,7 +4,9 @@ import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { attachmentStore } from "../services/agent-attachments";
 import { fileBufferKey } from "../src/hooks/useFileBuffer";
-import { AgentComposerStore, combineSnapshots, fileSnapshot, maxContext } from "../src/lib/agent-composer";
+import { declarationEnd, sensitive, sources, suggested } from "../src/lib/agent-context";
+import { DeliveryQueue } from "../services/terminal-delivery";
+import { origin, reusable, AgentComposerStore, combineSnapshots, fileSnapshot, maxContext } from "../src/lib/agent-composer";
 import { diffSnapshot } from "../src/lib/agent-diff";
 import { fileBuffers } from "../src/lib/file-buffer-store";
 
@@ -18,7 +20,7 @@ it("previews the unsaved buffer and keeps the approved snapshot stable during fu
     fileBuffers.edit(key, "draft");
     await store.open(() => fileSnapshot(repo, "current.ts"));
     fileBuffers.edit(key, "changed");
-    expect(store.snapshot().items).toEqual([{ repository: "repo", label: "current.ts · unsaved", path: "current.ts", text: "draft" }]);
+    expect(store.snapshot().items).toEqual([{ [origin]: { id: "r", root: "/repo", file: true }, repository: "repo", label: "current.ts · unsaved", path: "current.ts", text: "draft" }]);
   } finally {
     fileBuffers.reload(key, "");
     release();
@@ -60,4 +62,80 @@ it("restricts attachment permissions and expires shared copies", async () => {
     vi.useRealTimers();
     await rm(profile, { recursive: true, force: true });
   }
+});
+
+it("keeps unrelated hunks out when a selection crosses gutters after an insertion", () => {
+  const patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,0 +1,20 @@\n" + "+extra\n".repeat(20) +
+    "@@ -50 +70 @@\n-old\n+intended\n@@ -60 +80 @@\n-old\n+unrelated\n";
+  for (const side of ["deletions", "additions"] as const) {
+    const forward = side === "deletions";
+    const snapshot = diffSnapshot("a", patch, "working", { side, endSide: forward ? "additions" : "deletions",
+      start: forward ? 50 : 70, end: forward ? 70 : 50 });
+    expect(snapshot.text).toBe("@@ -50,1 +70,1 @@\n-old\n+intended\n");
+  }
+});
+
+it("never retargets the previous draft on a failed or incompatible follow-up", async () => {
+  const store = new AgentComposerStore(repo);
+  await store.open(() => ({ label: "a", text: "draft" }), true, { instruction: "first", target: "A" });
+  const { items, instructions, target } = store.snapshot();
+  for (const text of ["x".repeat(maxContext), "other task"]) {
+    await store.open(() => ({ label: "b", text }), true, { instruction: "second", target: "B" });
+    expect(store.snapshot()).toMatchObject({ items, instructions, target, error: expect.any(String) });
+  }
+});
+
+it("keeps a parallel draft intact when a follow-up would switch its destination", async () => {
+  const store = new AgentComposerStore(repo);
+  store.set({ instructions: ["", ""] });
+  await store.open(() => ({ label: "edit", text: "patch" }), true, { target: "A" });
+  expect(store.snapshot()).toMatchObject({ instructions: ["", ""], items: [], target: "", error: expect.any(String) });
+});
+
+it("reuses reference material without routing a task to a reply or starting at a stale PR head", async () => {
+  const store = new AgentComposerStore(repo);
+  await store.open(() => ({ label: "a", text: "comment", reviewHead: "abc" }), true, { instruction: "reply", target: "", replyKey: "thread" });
+  const saved = reusable(store.snapshot().items);
+  store.newTask();
+  await store.open(() => saved, false);
+  expect(store.snapshot()).toMatchObject({ items: [{ revision: "abc" }], reply: undefined, instructions: [""], target: "" });
+  expect(store.snapshot().items[0].reviewHead).toBeUndefined();
+});
+
+it("preserves distinct origins for same-name checkouts without sharing their absolute paths", () => {
+  const item = { repository: "repo", path: "a", label: "a", text: "identical" };
+  const items = combineSnapshots([{ ...item, [origin]: { id: "a", root: "/first/repo" } }],
+    [{ ...item, [origin]: { id: "b", root: "/second/repo" } }]);
+  const shared = sources(items, "/first/repo", "repo");
+  expect(JSON.parse(JSON.stringify(shared))).toEqual([item, { ...item, repository: "repo (2)" }]);
+});
+
+it("separates message retrieval from the agent's acknowledgement of one context", () => {
+  const queue = new DeliveryQueue();
+  const first = queue.send("one");
+  const second = queue.send("two");
+  queue.receive();
+  const token = "context-" + crypto.randomUUID();
+  queue.ack(token);
+  expect(queue.status).toMatchObject({ contextReads: [token], deliveries: [
+    { id: first.id, receivedAt: expect.any(Number) }, { id: second.id, receivedAt: expect.any(Number) },
+  ] });
+});
+
+it("offers related tests, imports, callers and local edits", () => {
+  const paths = ["x.ts", "x.test.ts", "util.ts", "caller.js", "edited.md"];
+  expect(suggested(paths, { path: paths[0], label: "x", text: "import { foo } from './util'" },
+    ["caller.js"], ["edited.md"])).toEqual(paths.slice(1));
+});
+
+it("captures complete nested definitions up to their closing brace or dedent", () => {
+  expect(declarationEnd(["class C {", "  method() {", "  }", "}", "other()"], 0, false)).toBe(3);
+  expect(declarationEnd(["def x():", "  if True:", "    return 42", "other()"], 0, true)).toBe(2);
+});
+
+it("warns on sensitive paths, configuration entries and key material without flagging ordinary code", () => {
+  expect(sensitive({ label: ".env.local", text: "" })).toBe(true);
+  expect(sensitive({ label: "settings", text: "API_KEY=example-only" })).toBe(true);
+  expect(sensitive({ label: "log", text: "-----BEGIN PRIVATE KEY-----" })).toBe(true);
+  expect(sensitive({ label: "a.ts", text: "export const x = 42" })).toBe(false);
 });

@@ -36,7 +36,7 @@ export interface Question {
 // the inbox. A receipt proves retrieval, never that an agent acted.
 export class DeliveryQueue {
   private pending: { text: string; receipt: Delivery }[] = [];
-  readonly status: { deliveries: Delivery[]; queued: number; received: number; question?: Question } =
+  readonly status: { deliveries: Delivery[]; queued: number; received: number; contextReads?: string[]; question?: Question } =
     { deliveries: [], queued: 0, received: 0 };
 
   ask(text: string) {
@@ -47,6 +47,12 @@ export class DeliveryQueue {
   }
 
   ack(id: string) {
+    // Acknowledgement is an agent assertion, separate from retrieval.
+    // The composer matches only random tokens issued to this particular run.
+    if (/^context-[0-9a-f-]{36}$/.test(id)) {
+      this.status.contextReads = [...new Set([...(this.status.contextReads ?? []), id])].slice(-32);
+      return { contextId: id };
+    }
     const q = this.status.question;
     if (!q || q.id !== id || !q.receivedAt) throw new Error("Retrieve this answer before acknowledging it");
     q.acknowledgedAt ??= Date.now();

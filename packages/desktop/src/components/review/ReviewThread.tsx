@@ -1,3 +1,4 @@
+import { useAgent } from "../../lib/agent-composer";
 import { ContextActions } from "../AgentComposer";
 import { ReplyActions, threadSnapshot } from "./ReplyActions";
 import { Button } from "@/components/ui/button";
@@ -105,6 +106,7 @@ export function ReviewThreadComponent({
   onDismissFailedReply,
   onDismissResolveError,
 }: ReviewThreadProps) {
+  const agent = useAgent();
   const [expanded, setExpanded] = useState(!thread.resolved);
   const [replyBody, setReplyBody] = useState("");
   const [replyLoading, setReplyLoading] = useState(false);
@@ -297,8 +299,8 @@ export function ReviewThreadComponent({
             <div key={comment.id}>
               <CommentItem comment={comment} currentUser={currentUser}
                 onEdit={onEditComment} onDelete={onDeleteComment} />
-              {prNumber && <ContextActions label="Ask about comment"
-                source={() => threadSnapshot(prNumber, { ...thread, comments: [comment] })} />}
+              {prNumber && agent && <ContextActions label="Ask about comment"
+                source={() => threadSnapshot(agent.repo.repo_id, prNumber, { ...thread, comments: [comment] })} />}
             </div>
           );
         })}
@@ -306,7 +308,7 @@ export function ReviewThreadComponent({
 
       {/* Reply input */}
       <div className="border-t border-border/50 px-3 py-2">
-        {prNumber && <ReplyActions context={threadSnapshot(prNumber, thread)}
+        {prNumber && agent && <ReplyActions context={() => threadSnapshot(agent.repo.repo_id, prNumber, thread)}
           replyKey={"thread-" + prNumber + "-" + thread.threadId}
           insert={text => { setReplyBody(prev => [prev, text].filter(Boolean).join("\n")); replyRef.current?.focus(); }} />}
         <Textarea

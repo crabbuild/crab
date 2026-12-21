@@ -1,4 +1,6 @@
-import { useAgent, type Snapshot } from "../lib/agent-composer";
+import { declarationEnd } from "../lib/agent-context";
+import { fetchLspDocumentSymbols } from "../lib/lsp-document-symbols";
+import { origin, snapshotOrigin, useAgent, type Snapshot } from "../lib/agent-composer";
 import { ContextActions } from "./AgentComposer";
 import { useState, useEffect, useId, useRef } from "react";
 import * as monaco from "monaco-editor";
@@ -82,16 +84,18 @@ function forceTokenizeVisible(editor: monaco.editor.IStandaloneCodeEditor) {
  */
 export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onChange, onSave, onBlur, repoRoot }: Props) {
   const agent = useAgent();
+  const lspClient = useLspClient(languageForPath(path), repoRoot ?? null);
   const [selected, setSelected] = useState(false);
   function capture(): Snapshot {
     const editor = editorRef.current;
     const model = editor?.getModel();
     const range = editor?.getSelection();
-    if (!model) throw new Error("No active editor");
-    if (!range || range.isEmpty()) return { path, label: path + " · editor", text: model.getValue() };
+    if (!model || !agent) throw new Error("No active editor");
+    const source = { ...snapshotOrigin(agent.repo), file: true };
+    if (!range || range.isEmpty()) return { [origin]: source, path, label: path + " · editor", text: model.getValue() };
     const start = range.startLineNumber;
     const end = range.endLineNumber;
-    return { path, start, end, label: path + " · L" + start + "–" + end, text: model.getValueInRange(range) };
+    return { [origin]: { ...source, columns: [range.startColumn, range.endColumn] }, path, start, end, label: path + " · L" + start + "–" + end, text: model.getValueInRange(range) };
   }
   const { settings } = useSettings();
   const effective = useEffectiveTheme();
@@ -206,12 +210,33 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
         [m.startLineNumber, m.startColumn, m.source, monaco.MarkerSeverity[m.severity], m.message].join(" "));
       return messages.length ? [{ path, label: "Diagnostics · " + path, text: messages.join("\n") }] : [];
     };
-    const symbols = () => {
-      const lines = editor.getModel()?.getLinesContent() ?? [];
-      return lines.flatMap((text, i) => {
-        const name = text.match(/(?:^|\s)(?:function|class|interface|type|const|def|fn|struct|enum|trait|func)\s+(\w+)/)?.[1];
-        return name ? [{ path, label: name + " · " + path + ":" + (i + 1), start: i + 1, end: i + 1, text }] : [];
+    const symbols = async () => {
+      const model = editor.getModel();
+      if (!model) return [];
+      const lines = model.getLinesContent();
+      const found = lspClient?.getCapabilities().documentSymbolProvider
+        ? await fetchLspDocumentSymbols(lspClient.getConnection(), model.uri.toString()) : null;
+      const result: Snapshot[] = [];
+      const add = (name: string, start: number, end: number) => result.push({
+        [origin]: { ...snapshotOrigin(agent.repo), file: true }, path, label: name + " · " + path + ":" + (start + 1),
+        start: start + 1, end: end + 1, text: lines.slice(start, end + 1).join(model.getEOL()),
       });
+      if (found?.length) {
+        const walk = (nodes: typeof found) => nodes.forEach(node => {
+          add(node.name, node.range.startLine, node.range.endLine);
+          walk(node.children);
+        });
+        walk(found);
+        return result;
+      }
+      const tokens = monaco.editor.tokenize(model.getValue(), model.getLanguageId());
+      const code = lines.map((line, i) => tokens[i]?.map((token, j, row) =>
+        /comment|string|regexp/.test(token.type) ? " " : line.slice(token.offset, row[j + 1]?.offset)).join("") ?? line);
+      code.forEach((line, i) => {
+        const name = line.match(/(?:^|\s)(?:function|class|interface|type|const|def|fn|struct|enum|trait|func)\s+(\w+)/)?.[1];
+        if (name) add(name, i, declarationEnd(code, i, model.getLanguageId() === "python"));
+      });
+      return result;
     };
     const activate = () => {
       agent.editor = capture;
@@ -220,13 +245,17 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
     activate();
     const bindings = [
       editor.onDidFocusEditorText(activate),
+      editor.onDidChangeModelContent(() => {
+        if (suppressChangeRef.current || !onChangeRef.current || agent.recentEdits[0] === path) return;
+        agent.recentEdits = [path, ...agent.recentEdits.filter(file => file !== path)].slice(0, 8);
+      }),
       editor.onDidChangeCursorSelection(e => setSelected(!e.selection.isEmpty())),
       editor.addAction({ id: "crab.askAgent", label: "Ask Agent", contextMenuGroupId: "navigation",
         contextMenuOrder: 1, run: () => agent.open(capture) }),
       editor.addAction({ id: "crab.addContext", label: "Add to Agent Context", contextMenuGroupId: "navigation",
         contextMenuOrder: 2, run: () => agent.open(capture, false) }),
       editor.addAction({ id: "crab.diagnostics", label: "Ask Agent about Diagnostics", contextMenuGroupId: "navigation",
-        contextMenuOrder: 3, run: () => agent.open(diagnostics, true, "Explain these diagnostics and suggest fixes.") }),
+        contextMenuOrder: 3, run: () => agent.open(diagnostics, true, { instruction: "Explain these diagnostics and suggest fixes." }) }),
     ];
     return () => {
       bindings.forEach(binding => binding.dispose());
@@ -235,7 +264,7 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
         agent.symbols = undefined;
       }
     };
-  }, [agent, repoRoot, path]);
+  }, [agent, repoRoot, path, lspClient]);
 
   // Swap model when path/value changes (the fast path — no remount).
   useEffect(() => {
@@ -325,7 +354,6 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
   // ── LSP Document Synchronization ───────────────────────────────────
 
   const lspLanguage = languageForPath(path);
-  const lspClient = useLspClient(lspLanguage, repoRoot ?? null);
   const lspVersionRef = useRef(1);
   const lspChangeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
