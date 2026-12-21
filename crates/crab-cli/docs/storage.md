@@ -147,15 +147,19 @@ reaches a multiple of 128 pending updates, a successful CLI session can
 start one worker as it exits. A `--stdin` stream hands off on completion.
 Push acknowledgment never waits for a checkpoint.
 
-The worker waits for five quiet seconds in the local audit log, for up
-to two minutes. It coalesces overlapping workers in the same checkout without
-polling storage. It reopens the configured remote and checks the storage
-target, prefix and root digest against the push before applying the normal
-maintenance policy with two expected readers. A different target, changed
-root, busy owner or over-budget pass can defer the work. The worker uses
-the checkout and its credentials, so keep them available after the push.
+The worker waits for 12 quiet seconds in the local audit log, for up to
+two minutes. Overlapping pushes share a worker in the same checkout.
+It reopens the configured remote and checks the storage target, prefix
+and root digest before applying the maintenance policy with two expected
+readers. Keep the checkout and its credentials available after the push.
 
-Readers arriving before publication may still traverse pending history.
+Before taking ownership of a due repack, the worker checks up to 16 reader
+leases. If it finds an active reader, it waits eight seconds and checks
+once more. A second busy result defers the pass. These checks cost up to
+32 background GETs before retries. Explicit maintenance skips this delay.
+Lease checks are advisory. Readers that arrive later can still overlap the
+repack, and reads before publication still traverse pending history.
+
 Automatic repack does not run GC. To disable it for this checkout, run
 `git config --local crab.autoMaintenance false`. Use
 `git config --local --unset crab.autoMaintenance` to restore the default.

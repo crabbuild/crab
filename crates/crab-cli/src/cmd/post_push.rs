@@ -60,6 +60,15 @@ pub async fn schedule<T>(writer: impl Future<Output = Result<T>>) -> Result<T> {
 
 fn launch(target: blake3::Hash) -> Result<()> {
     let context = WorktreeContext::resolve()?;
+    // A running worker already observes this push via the audit append.
+    // This probe only avoids a spawn. The child still arbitrates launch races.
+    if let Ok(file) = File::options()
+        .write(true)
+        .open(context.common_git_dir.join("crab-repack.lock"))
+        && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    {
+        return Ok(());
+    }
     let local = gix_config::File::from_path_no_includes(
         context.common_git_dir.join("config"),
         gix_config::Source::Local,
@@ -122,7 +131,7 @@ pub(super) async fn quiet_checkout(cancel: &CancellationToken) -> Result<Option<
         }
         let next = std::fs::metadata(&audit)?.len();
         quiet_seconds = if size == next { quiet_seconds + 1 } else { 0 };
-        if quiet_seconds == 5 {
+        if quiet_seconds == 12 {
             return Ok(Some(guard));
         }
         size = next;

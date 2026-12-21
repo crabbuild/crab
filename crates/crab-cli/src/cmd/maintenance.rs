@@ -190,6 +190,26 @@ async fn decide(
     if !due(hint, packs, readers) {
         return Ok(decision);
     }
+    // Do not hold maintenance ownership while a slow reader drains. At most
+    // two bounded scans per eligible worker, with no extra work for readers.
+    if args.after_push.is_some() {
+        let busy = || {
+            crab_coordination::ReadAdmissionTicket::readers_active(
+                router.store().as_storage().inner(),
+                router.repo_prefix(),
+            )
+        };
+        if busy().await? {
+            tokio::select! {
+                () = cancel.cancelled() => return Err(CrabError::Cancelled),
+                () = tokio::time::sleep(Duration::from_secs(8)) => {}
+            }
+            if busy().await? {
+                decision.reason = "readers_busy";
+                return Ok(decision);
+            }
+        }
+    }
     decision.reason = "owner_busy";
     let operation = Box::pin(async {
         check_cancelled(cancel)?;
