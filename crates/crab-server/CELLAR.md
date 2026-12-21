@@ -533,10 +533,19 @@ which also releases storage charges. See the
 [request budget](../../crab/docs/architecture/crab-actions-runner.md#execution-logs)
 for storage operations and limits.
 
-Use only non-secret single-line
-`NAME=value` entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector
-counts all workspace entries and regular file bytes, including generated
-files. After checkout the limits are 8,448 entries and 52 MiB. Without
+Use [step command files](docs/checks.md#step-command-files) only for
+non-secret data. Each file accepts at most 2 KiB of UTF-8. The collector
+rejects malformed entries, symbolic links and attempts to update
+`GITHUB_*`, `RUNNER_*` or `NODE_OPTIONS` through `GITHUB_ENV`. Search
+paths stay in the sandbox and expire with the job.
+
+The [native artifact pin](src/actions/plan/catalog.rs) includes the
+collector source. Before changing it, drain affected jobs and retain
+the original deployment for reruns that still need that pin. A new
+deployment rejects reruns if the saved implementation digest differs.
+
+The collector counts all workspace entries and regular file bytes,
+including generated files. After checkout the limits are 8,448 entries and 52 MiB. Without
 checkout the limits are 2,304 entries and 20 MiB. Both allow 16 directory
 levels. Each observation hashes up to 160 files and sends at most
 32 KiB. Static `hashFiles` patterns narrow hashing to possible filename

@@ -829,6 +829,31 @@ quota. Replaying the same submission keeps its original pins. Execution also req
 an independent release signature binding that inventory to the server
 source, platform, runner and fence images, plus a deployment approval.
 
+#### Step command files
+
+A shell step can update later steps in its job. Append one absolute
+Linux directory per line to `GITHUB_PATH`. The last entry takes
+precedence. Repeating a directory moves it to the front. Empty lines
+are ignored. Relative paths, colons and control characters are rejected.
+
+Write `NAME=value` to `GITHUB_ENV` for a later environment variable
+or to `GITHUB_OUTPUT` for a named step output. For multiline values,
+choose a delimiter that does not occur on a line by itself in the data.
+Use only non-secret values. Each file is limited to 2 KiB of UTF-8.
+The [observation budget](../CELLAR.md#step-execution) also
+limits the combined environment, step results, outputs and runner data.
+
+```yaml
+steps:
+  - id: prepare
+    run: |
+      echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      printf 'targets<<END\nlinux\narm64\nEND\n' >> "$GITHUB_OUTPUT"
+  - env:
+      TARGETS: ${{ steps.prepare.outputs.targets }}
+    run: printf '%s\n' "$TARGETS"
+```
+
 #### Rerun or cancel a manual workflow
 
 1. In **Actions**, open a completed manual run and choose **Re-run jobs**.

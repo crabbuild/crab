@@ -89,6 +89,7 @@ def inventory(data):
         raise ValueError("invalid on or jobs")
     uses, calls, labels, signals = set(), set(), set(), set()
     artifacts = {}
+    commands = {}
     for job_id, job in workflow["jobs"].items():
         if not isinstance(job, dict):
             raise ValueError("invalid job")
@@ -135,7 +136,15 @@ def inventory(data):
                         "step": index, "action": action, "review": review,
                     })
                     signals.update(review)
-            if re.search(r"\b(?:github\.com|githubusercontent\.com|ghcr\.io)\b", step.get("run", ""), re.I):
+            script = step.get("run", "")
+            # Report mentions only. Shell syntax, comments and generated file
+            # contents are not execution evidence and can include credentials.
+            files = set(re.findall(r"\bGITHUB_(?:ENV|OUTPUT|PATH|STATE|STEP_SUMMARY)\b", script))
+            if files:
+                commands.setdefault(job_id, []).append({"step": index, "mentions": sorted(files)})
+                for name in files & {"GITHUB_STATE", "GITHUB_STEP_SUMMARY"}:
+                    signals.add(f"run mentions unsupported {name}")
+            if re.search(r"\b(?:github\.com|githubusercontent\.com|ghcr\.io)\b", script, re.I):
                 signals.add("GitHub host in run")
     if not all(isinstance(name, str) for name in calls):
         raise ValueError("invalid uses")
@@ -143,6 +152,7 @@ def inventory(data):
         "events": sorted(events),
         "uses": sorted(uses),
         "artifact_steps": artifacts,
+        "command_files": commands,
         "calls": sorted(calls),
         "runner_labels": sorted(labels),
         "outside_linux_profile": sorted(labels - LINUX_LABELS),

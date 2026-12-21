@@ -558,7 +558,8 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                     break
             else:
                 raise AssertionError("missing final job log page")
-        assert len(pages) == 8
+        # The default artifact fixture also executes the offline setup-node action.
+        assert len(pages) == (8 if args.parallel or args.rerun else 9)
         return pages
 
     def completed(detail, run):

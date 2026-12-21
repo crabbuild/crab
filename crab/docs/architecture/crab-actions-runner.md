@@ -1181,6 +1181,17 @@ a literal text search found 26 uses of `github.workspace`, 12 of
 still require actions or revisions outside the catalog. Three files
 failed inventory.
 
+Use `command_files` to locate shell steps that mention a command file.
+The report lists one-based step numbers and known names. Callers inherit
+warnings for `GITHUB_STATE` and `GITHUB_STEP_SUMMARY`. Comments can
+match. Generated names can be missed. The report omits shell text.
+
+At `6ce1cccbbf8`, 13 of 17 inventoried workflows mentioned command files
+in 30 shell steps. Of these, 15 mentioned `GITHUB_ENV`, 14 mentioned
+`GITHUB_PATH`, six mentioned `GITHUB_OUTPUT` and two mentioned
+`GITHUB_STEP_SUMMARY`. A step can mention several files. Three workflows
+failed inventory and are excluded from those counts.
+
 The scan never evaluates expressions, executes steps or downloads dependencies.
 Production admission must still check call depth, permissions and inputs,
 evaluate actual matrix assignments and verify the signed catalog.
@@ -2659,11 +2670,12 @@ The [process test](../../../crates/crab-server/tests/actions/qualify_process.py)
 verifies the media again, pushes the [two-job fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
 over Git HTTP, signs the returned plan with a disposable issuer and
 restarts with execution enabled. Expect two successful jobs, an exact
-ZIP digest and contents, the same dispatch response, download and eight
+ZIP digest and contents, the same dispatch response, download and nine
 log pages after another restart, no containers and the same two host
 bridges. Check two pages of 256 redactions followed by the approved
-`build ready` line. Only the
-trusted local operator path is exercised. Dispose of the VM and bucket
+`build ready` line. The extra page records setup-node. The parallel and
+rerun fixtures each retain their eight-page check. Only the trusted local
+operator path is exercised. Dispose of the VM and bucket
 after inspection. Failed runs retain private keys and logs under `TMPDIR`.
 
 For retained checkout, stage [artifact-rerun.yml](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
@@ -3170,6 +3182,56 @@ including the probes and another minute of background work.
 No unexpected DNS, forwarding or other drops were recorded. No job
 containers or observed cgroups remained. Clean shutdown leaves
 [recovery after runner loss](#private-runner-qualification) open.
+
+#### Shell command files and setup-node
+
+The [artifact fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
+installs a tool under `$HOME/.local/bin`, adds that directory through
+`GITHUB_PATH` and writes multiline environment and output values. After a
+tolerated upload failure and `actions/setup-node@v4`, a later shell step
+checks both values, verifies the selected Node version and runs the tool
+to create the uploaded note. The downstream job verifies the note and
+checks that the environment and search paths were isolated.
+
+On 2026-12-21 a Linux ARM64 VM used server `6ce1cccbbf8`, Cellar 0.2.4,
+test-signed media, two CPUs, 8 GiB of RAM and a 6,400 MiB service limit.
+The [collector tests](../../../crates/crab-server/tests/actions/workspace.test.cjs)
+passed all 40 cases on Linux and macOS with Node 22.24.0. The offline
+gVisor trial resolved Node before the shell-added path. Each successful
+dispatch replayed nine sealed log pages and the same 300,206-byte ZIP.
+
+Use `--cold-replay` to restore from an empty local Cellar directory.
+In a fresh bucket repeat with `--split cancel` instead. The API held the
+claim while the runner was offline. Cancellation released it at 49.1
+seconds. A fresh dispatch completed both jobs. The observer verified
+three sandbox starts including the cancelled job, two serving leases
+and cleanup of the containers and job cgroups. Both processes ran on
+one VM. These checks do not cover unexpected loss of the runner.
+
+The meter counts the full RustFS trial including retries and polling.
+GET includes ranges. Bytes exclude headers, bucket creation and media
+installation. The command files are sandbox-local. The added step
+publishes one more log page and uses the existing step delivery path.
+
+| Test | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Combined, cold restart | 106.2 | 1,618 (43) | 22 | 266 | 780 | 84 | 6 | 1,568,150 | 2,850,874 |
+| Split cancellation | 116.3 | 2,622 (60) | 30 | 312 | 1,052 | 121 | 9 | 2,117,230 | 2,690,742 |
+| Previous fixture, cold restart | 76.9 | 1,530 (43) | 22 | 255 | 736 | 81 | 6 | 1,537,088 | 2,806,383 |
+
+For comparison, the same server and VM ran the previous workflow and
+probe at `0b4bac76319` against a fresh bucket. That trial restored
+eight pages. The expanded cold trial used 2,776 requests versus 2,630.
+It sent 31,062 more bytes and received 44,491 more. The first resident
+capacity report took 39.3 versus 22.7 seconds, before any step ran.
+The difference includes timing variation. The earlier single-VM
+split cancellation trial used 3,814 requests versus 4,146 here.
+
+Across installation, collector tests and all three trials, the
+[offline firewall](#measure-offline-installation-and-execution)
+recorded zero DNS, other outbound and forwarded packets outside the
+separate clock and network control counters. No Cell ingress failures
+were reported. These measurements use test keys and local RustFS.
 
 #### Commit and workspace across attempts
 
