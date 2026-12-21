@@ -2958,10 +2958,15 @@ outside the clock service. Other packet counters increased as follows.
 The first split rerun with branch replacement passed workflow replay
 but failed the [offline traffic check](#measure-offline-installation-and-execution).
 The firewall blocked a 312-byte outbound packet near the VM's first DHCP
-renewal deadline. An idle renewal request did not reproduce the drop.
-Its source remains unknown. The repeat kept the same firewall rules
-and recorded zero unexpected drops. Cross-host recovery and production
-distribution remain open.
+renewal deadline. The repeat kept the same firewall rules and recorded
+zero unexpected drops.
+
+An immediate renewal request on the idle VM produced no packet. At the
+next retry, after the server and jobs had stopped, a separate counter
+observed one 312-byte UDP packet from port 68 to port 67 on `eth0`.
+The original drop counter advanced from one packet to two and from 312
+bytes to 624. This reproduces the packet size. The first packet's sender
+remains unknown. Cross-host recovery and production distribution remain open.
 
 #### Runtime outage and worker loss
 
