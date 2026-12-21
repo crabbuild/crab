@@ -1,3 +1,4 @@
+import { InputFields, enteredInputs, type DispatchForm } from "./inputs";
 import { Logs } from "./logs";
 import {
   confirmedRun,
@@ -34,6 +35,7 @@ interface WorkflowFile {
   diagnostic: string | null;
 }
 interface Discovery {
+  dispatch_forms: Record<string, DispatchForm>;
   workflows: WorkflowFile[];
   diagnostic: string | null;
   commit: string | null;
@@ -157,18 +159,21 @@ function WorkflowForm({
   csrf,
   path,
   commit,
+  form,
   submission,
   change,
 }: Props & {
   path: string;
   commit: string;
+  form?: DispatchForm;
   submission?: Submission;
   change: ReturnType<typeof dispatchJournal>["change"];
 }) {
-  const [inputs, setInputs] = useState(() =>
-    submission ? JSON.stringify(submission.body.inputs) : "{}",
+  const specs = form && "inputs" in form ? form.inputs : undefined;
+  const [edits, setEdits] = useState(new Map<string, string>());
+  const [event, setEvent] = useState(
+    submission || specs ? "workflow_dispatch" : "push",
   );
-  const [event, setEvent] = useState("workflow_dispatch");
   const [branch, setBranch] = useState("");
   const [activity, setActivity] = useState("opened");
   const [paths, setPaths] = useState("");
@@ -201,18 +206,14 @@ function WorkflowForm({
       request = submission;
       body = submission.body;
     } else if (manual) {
-      let values: unknown;
-      try {
-        values = JSON.parse(inputs);
-      } catch {
-        values = null;
-      }
-      if (!values || typeof values !== "object" || Array.isArray(values)) {
-        setError("Enter workflow inputs as a JSON object.");
+      if (!specs) return;
+      const values = enteredInputs(specs, edits);
+      if ("error" in values) {
+        setError(values.error);
         return;
       }
       if (action === "plan") {
-        body = { event, inputs: values };
+        body = { event, inputs: values.inputs };
       } else {
         if (!crypto.randomUUID) {
           setError("Use HTTPS or localhost to submit a workflow.");
@@ -221,7 +222,7 @@ function WorkflowForm({
         body = {
           submission_id: crypto.randomUUID(),
           expected_commit: commit,
-          inputs: values,
+          inputs: values.inputs,
         };
         if (!fitsDispatchLimit(body)) {
           setError(
@@ -348,7 +349,9 @@ function WorkflowForm({
             value={event}
             onChange={(e) => setEvent(e.target.value)}
           >
-            <option value="workflow_dispatch">Manual dispatch</option>
+            {(submission || specs) && (
+              <option value="workflow_dispatch">Manual dispatch</option>
+            )}
             <option value="push">Push preview</option>
             <option value="pull_request">Pull request preview</option>
             <option value="merge_group">Merge queue preview</option>
@@ -363,18 +366,25 @@ function WorkflowForm({
             ? "Execution requires an approved runner. This tab saves submitted inputs until confirmation. Keep secrets out of inputs."
             : "Preview only. This event cannot start a run here."}
         </p>
-        {manual ? (
+        {submission ? (
           <label className="grid gap-1">
             Workflow inputs (JSON)
             <Textarea
               className="font-mono"
-              spellCheck={false}
-              value={inputs}
-              onChange={(e) => setInputs(e.target.value)}
+              readOnly
+              value={JSON.stringify(submission.body.inputs)}
             />
           </label>
+        ) : manual && specs ? (
+          <InputFields specs={specs} edits={edits} change={setEdits} />
         ) : (
           <>
+            {form && "invalid" in form && (
+              <p role="alert" className="text-destructive">
+                Manual dispatch unavailable. {form.invalid}. Check the workflow
+                definition.
+              </p>
+            )}
             <label className="grid gap-1">
               {event === "push" ? "Pushed branch" : "Base branch"}
               <Input
@@ -592,6 +602,7 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                       csrf={csrf}
                       path={path}
                       commit={commit}
+                      form={discovery?.dispatch_forms[path]}
                       submission={submission}
                       change={change}
                     />

@@ -409,6 +409,14 @@ or `not_git_text` for individual files. A non-UTF-8 workflow path, more than
 and an empty list. Check that diagnostic before interpreting an empty list.
 No links are followed and no large-file pointers are hydrated.
 
+For writers, `dispatch_forms` maps each manual workflow path to its
+`inputs` declarations at that commit. Numeric defaults appear as decimal
+strings for exact display. Submit edited numbers as JSON numbers and omit
+unchanged defaults. An empty input map means the workflow needs no
+arguments. Invalid declarations or YAML return an `invalid` reason
+for that path. Workflows without a manual
+trigger have no form. Read-only callers receive an empty map.
+
 This preview reports `execution_enabled: false`. A null source diagnostic
 does not certify workflow syntax or compatibility. Discovery starts no jobs,
 contacts no external workflow service and creates no required checks.
@@ -633,16 +641,18 @@ Neither push nor PR runs satisfy a required check.
 
 ### Browse native runs
 
-Open **Actions** in a signed-in repository. Expand a workflow to see
-discovery errors or submit JSON inputs for the displayed default-branch
-commit. Writers can choose **Manual dispatch**, **Push preview** or
-**Pull request preview** under **Workflow event**. For a push enter the
-branch name. For a pull request enter the base branch and select the
-activity. For path filters list all changed paths, one per line, relative
-to the repository root. **Preview jobs** evaluates the displayed
-default-branch definition and shows either a mismatch or the jobs,
-dependencies and plan digest. Changing the event or fields clears the
-preview. Neither preview event can create a run.
+Open **Actions** and expand a workflow. Writers can select **Manual
+dispatch** when the workflow declares `workflow_dispatch`. Fill the
+required fields and review defaults for the displayed default-branch
+commit. Crab supports strings, numbers, booleans and choices. A manual
+input without a type is a string. Select **Preview jobs** to check the
+dependencies and plan digest, then **Run workflow** to submit.
+
+Use **Workflow event** to preview a push, pull request or merge queue
+candidate without submitting a run. Enter the pushed branch or the base
+branch. For pull requests select the activity. For path filters list
+changed paths relative to the repository root, one per line. Changing
+any field clears the previous preview.
 
 Only writers can dispatch. Keep secrets out of workflow inputs. This tab
 saves the submitted JSON, commit, workflow path and submission ID in
@@ -650,10 +660,10 @@ session storage before sending the request. If storage fails, the browser
 does not send the request.
 
 After a lost reply, return to **Actions** in the same tab and account.
-Check run history, then use **Retry submission** to send the original
-request. Reloading never starts a run. Even if the file disappeared,
-Crab can return a run it already accepted. A confirmed run opens its
-detail page and clears the saved request.
+Check run history and review the saved JSON. Use **Retry submission**
+to send the original request. Reloading never starts a run. Even if the
+file disappeared, Crab can return a run it already accepted. A confirmed
+run opens its detail page and clears the saved request.
 
 **Forget submission** removes the saved request without cancelling a run.
 Closing the tab can also lose this record. Check history before submitting

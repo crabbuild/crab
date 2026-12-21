@@ -134,6 +134,7 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let result = h.json(ROUTE, &alice).await;
     assert_eq!(result["commit"], commit);
     assert_eq!(result["execution_enabled"], false);
+    assert_eq!(result["dispatch_forms"], json!({}));
     let preview = h
         .write(
             Method::POST,
@@ -223,6 +224,102 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires agent-browser and built embedded UI; isolated OIDC and native Cells"]
+async fn embedded_browser_dispatches_typed_inputs_at_the_previewed_commit() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let workflows = path.join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("build.yaml"),
+        r#"on:
+  workflow_dispatch:
+    inputs:
+      label: {type: string, required: true}
+      copies: {type: number, default: 1}
+      lint: {type: boolean, default: true}
+      runner: {type: choice, options: [ubuntu-latest, ubuntu-24.04], required: true}
+jobs:
+  build:
+    if: inputs.label == 'Test' && inputs.copies == 3 && !inputs.lint
+    runs-on: ${{ inputs.runner }}
+    steps: [{run: echo build}]
+"#,
+    )
+    .unwrap();
+    git::success(path, &["add", "."]).await;
+    git::success(path, &["commit", "-m", "typed workflow"]).await;
+    let commit = git::success(path, &["rev-parse", "HEAD"]).await;
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+
+    let browser = crate::tests::http::browser::Browser::new("typed-inputs");
+    browser
+        .run(&["open", &format!("{}/team/private/actions", h.origin)])
+        .await;
+    browser.sign_in().await;
+    browser.run(&["wait", "--text", "build.yaml"]).await;
+    browser
+        .run(&["find", "text", "build.yaml", "click", "--exact"])
+        .await;
+    browser.run(&["fill", "textarea[name=label]", "Test"]).await;
+    browser.run(&["fill", "input[name=copies]", "3"]).await;
+    browser.run(&["select", "select[name=lint]", "false"]).await;
+    browser
+        .run(&["select", "select[name=runner]", "ubuntu-24.04"])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Preview jobs",
+            "--exact",
+        ])
+        .await;
+    browser
+        .run(&["wait", "--text", "Preview only. No run was submitted."])
+        .await;
+    browser.run(&["wait", "--text", "ubuntu-24.04"]).await;
+    assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]));
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Run workflow",
+            "--exact",
+        ])
+        .await;
+    browser.run(&["wait", "--text", "All workflow runs"]).await;
+    browser.run(&["wait", "--text", "ubuntu-24.04"]).await;
+    browser.run(&["reload"]).await;
+    browser.run(&["wait", "--text", "ubuntu-24.04"]).await;
+    let history = h.json(RUNS, &alice).await;
+    let runs = history["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["commit"], commit);
+    let id = runs[0]["id"].as_str().unwrap();
+    let detail = h.json(&format!("{RUNS}/{id}"), &alice).await;
+    assert_eq!(detail["jobs"][0]["runner"], "ubuntu-24.04");
+    assert_eq!(detail["jobs"][0]["state"], "queued");
+    drop(browser);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
     use crate::tests::auth_state::{DelayedAuth, PausedPut};
     let origin = std::sync::Arc::new(DelayedAuth::default());
@@ -252,7 +349,8 @@ async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
         r#"on:
   workflow_dispatch:
     inputs:
-      lane: {type: string, default: Blue}
+      lane: {type: string, default: Blue, description: Build lane}
+      build_id: {type: number, default: 9007199254740993}
       linux:
         type: choice
         options: [ubuntu-24.04]
@@ -280,6 +378,18 @@ jobs:
     .unwrap();
     std::fs::write(workflows.join("report.yaml"),"on: workflow_call\njobs:\n  report:\n    runs-on: ubuntu-latest\n    steps: [{run: echo report}]\n").unwrap();
     let commit = push().await;
+    let listing = h.json(ROUTE, &alice).await;
+    assert_eq!(listing["commit"], commit);
+    assert_eq!(
+        listing["dispatch_forms"],
+        json!({
+            ".github/workflows/ci.yml":{"inputs":{
+                "lane":{"type":"string","default":"Blue","description":"Build lane"},
+                "build_id":{"type":"number","default":"9007199254740993"},
+                "linux":{"type":"choice","options":["ubuntu-24.04"],"required":true}
+            }}
+        })
+    );
     let dispatch = async |body: Value| {
         h.write(
             Method::POST,

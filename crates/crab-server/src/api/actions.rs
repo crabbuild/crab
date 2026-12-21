@@ -30,6 +30,7 @@ use crate::{
 
 #[derive(Serialize)]
 struct Listing {
+    dispatch_forms: std::collections::BTreeMap<String, actions::plan::DispatchForm>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pull_request_workflow: Option<queue::gate::Available>,
     commit: Option<String>,
@@ -141,7 +142,20 @@ async fn inspect(
         } else {
             None
         };
+        // Only the writer's listing needs forms. Parse the exact blobs already
+        // charged to discovery, off the async worker and outside publication.
+        let (discovery, dispatch_forms) = if principal.can_write(repo.id) {
+            tokio::task::spawn_blocking(move || {
+                let forms = actions::plan::dispatch_forms(&discovery);
+                (discovery, forms)
+            })
+            .await
+            .map_err(crate::Error::from)?
+        } else {
+            (discovery, Default::default())
+        };
         Json(Listing {
+            dispatch_forms,
             pull_request_workflow,
             commit,
             discovery,

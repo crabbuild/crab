@@ -4,6 +4,8 @@ mod catalog;
 pub(crate) use catalog::digest as inventory_digest;
 mod condition;
 mod event;
+mod inputs;
+pub(crate) use inputs::{DispatchForm, dispatch_forms};
 #[cfg(test)]
 mod language_tests;
 mod matrix;
@@ -185,81 +187,6 @@ fn names(v: Option<&Value>) -> Check<Vec<&str>> {
             .collect(),
         _ => Err("expected a name or list"),
     }
-}
-
-fn inputs(on: &Value, event: &str, mut supplied: Fields) -> Check<Fields> {
-    let mut result = Fields::new();
-    let options = match on {
-        Value::Object(map) => map
-            .get(event)
-            .ok_or("workflow does not declare this trigger")?,
-        other if names(Some(other))?.contains(&event) => &Value::Null,
-        _ => return Err("workflow does not declare this trigger"),
-    };
-    if !options.is_null() {
-        fields(
-            options,
-            if event == "workflow_call" {
-                &["inputs", "outputs"]
-            } else {
-                &["inputs"]
-            },
-        )?;
-    }
-    for (key, spec) in values(options.get("inputs"))? {
-        let spec = fields(
-            &spec,
-            &["type", "description", "required", "default", "options"],
-        )?;
-        let kind = spec
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or("input type required")?;
-        if !identifier(&key)
-            || result.keys().any(|id| id.eq_ignore_ascii_case(&key))
-            || spec.get("required").is_some_and(|v| !v.is_boolean())
-        {
-            return Err("invalid input declaration");
-        }
-        let value = match supplied
-            .remove(&key)
-            .or_else(|| spec.get("default").cloned())
-        {
-            Some(v) => v,
-            None if spec.get("required") == Some(&Value::Bool(true)) => {
-                return Err("missing required input");
-            }
-            None => match kind {
-                "boolean" => Value::Bool(false),
-                "number" => Value::from(0),
-                _ => Value::String(String::new()),
-            },
-        };
-        if !scalar(&value)
-            || !match kind {
-                "string" => value.is_string(),
-                "number" => value.is_number(),
-                "boolean" => value.is_boolean(),
-                "choice" if event == "workflow_dispatch" => {
-                    value.is_string()
-                        && spec
-                            .get("options")
-                            .and_then(Value::as_array)
-                            .is_some_and(|opts| {
-                                opts.iter().all(Value::is_string) && opts.contains(&value)
-                            })
-                }
-                _ => false,
-            }
-        {
-            return Err("invalid workflow input");
-        }
-        result.insert(key, value);
-    }
-    if !supplied.is_empty() {
-        return Err("undeclared workflow input");
-    }
-    Ok(result)
 }
 
 // A called workflow exposes only the declared output of an inner job.
@@ -776,7 +703,7 @@ impl Builder<'_> {
         self.line = Some(loc.at("on").line);
         let on = doc.get("on").ok_or("missing on")?;
         let args = if !prefix.is_empty() {
-            inputs(on, "workflow_call", args)?
+            inputs::resolve(on, "workflow_call", args)?
         } else if let Some(event) = self.preview {
             if !event.matches(on)? {
                 self.stack.pop();
@@ -784,7 +711,7 @@ impl Builder<'_> {
             }
             Fields::new()
         } else {
-            inputs(on, "workflow_dispatch", args)?
+            inputs::resolve(on, "workflow_dispatch", args)?
         };
         if prefix.is_empty() {
             let name = doc

@@ -8,9 +8,11 @@ import { Lexer, Parser, Evaluator, data } from '@actions/expressions';
 const { workflows, action, expressions, context } = JSON.parse(readFileSync(0, 'utf8'));
 const trace = new NoOperationTraceWriter();
 const plans = [];
+const dispatchInputs = [];
 for (const content of workflows) {
   const parsed = parseWorkflow({name: 'ci.yml', content}, trace);
   const model = parsed.value && await convertWorkflowTemplate(parsed.context, parsed.value);
+  dispatchInputs.push(model?.events?.workflow_dispatch?.inputs);
   if (parsed.context.errors.getErrors().length) {
     plans.push(null);
     continue;
@@ -35,5 +37,5 @@ const values = expressions.map(source => {
   return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate();
 });
 process.stdout.write(JSON.stringify({
-  plans, values, actionErrors: manifest.context.errors.getErrors()
+  plans, dispatchInputs, values, actionErrors: manifest.context.errors.getErrors()
 }, data.replacer));

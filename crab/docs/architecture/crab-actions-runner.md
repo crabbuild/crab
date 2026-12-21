@@ -3734,9 +3734,32 @@ API/UI, settings and schema preparation.
 The [Actions tab](../../../packages/ui/src/features/actions/index.tsx)
 supports default-branch submissions, trigger history, dependency lists,
 writer log pages and cancellation. Writers can preview a manual dispatch,
-push or pull request against the displayed default-branch definition.
+push, pull request or merge group against the displayed default-branch definition.
 Changing the event or its inputs invalidates the preview. Only manual
 dispatch creates a submission from the browser.
+
+The [input controls](../../../packages/ui/src/features/actions/inputs.tsx)
+use the [planner's declarations](../../../crates/crab-server/src/actions/plan/inputs.rs)
+for strings, numbers, booleans and choices. Discovery parses the writer's
+existing snapshot off the async worker. It reads at most 32 files and
+1 MiB of source with no extra object-store requests. Unedited defaults
+resolve on the server. A manual input with no type defaults to a string.
+Reusable workflows still require explicit types.
+
+The [embedded server](../../../crates/crab-server/src/assets.rs) serves
+both the Actions overview and individual run links on reload. To verify,
+build the UI, install `agent-browser` with Chromium and run this from
+the repository root.
+
+```sh
+cargo nextest run -p crab-server --lib --locked --run-ignored only \
+  -E 'test(embedded_browser_dispatches_typed_inputs_at_the_previewed_commit)'
+```
+
+The [browser test](../../../crates/crab-server/src/api/actions_tests.rs)
+pushes a private workflow, signs in and previews all four input types.
+Preview must leave history empty. Dispatch and reload must show one
+queued job at the pushed commit. Execution remains disabled in this test.
 
 The [dispatch journal](../../../packages/ui/src/features/actions/dispatch.ts)
 keeps one unresolved request per account, repository ID and workflow path
@@ -4009,7 +4032,7 @@ output readers on this profile still need qualification.
 - Exercise native workflow revocation, policy sweeps and ambiguous
   publication across host loss. Preserve the separate candidate proof
   through final Git publication and qualify concurrent required workflows.
-- Extend the browser with typed inputs, reruns, graph navigation and
+- Extend the browser with reruns, graph navigation and
   submission recovery after losing the browser session. Qualify downloads
   from the live browser through expiration and access revocation.
 - Update generated UI contracts from their Rust owners and operational/docs

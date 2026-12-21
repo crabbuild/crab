@@ -5,6 +5,18 @@ const MATRIX: &str = include_str!("../../../tests/actions/language/matrix.yml");
 const NODE: &str = include_str!("../../../tests/actions/node.yml");
 const PINNED: &str = include_str!("../../../tests/actions/node-pinned.yml");
 const ACTION: &str = include_str!("../../../tests/actions/action.yml");
+const DISPATCH: &str = r#"on:
+  push:
+  workflow_dispatch:
+    inputs:
+      label: {description: Build lane, default: Blue}
+      lint: {type: boolean, default: true}
+      runner: {type: choice, required: true, options: [ubuntu-latest, ubuntu-24.04]}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps: [{run: echo build}]
+"#;
 
 #[test]
 fn run_identity_is_bound_after_admission_for_steps_and_dependent_outputs() {
@@ -237,6 +249,7 @@ fn compare_with_github_actions_language_services() {
         "on: push\njobs: {broken: {runs-on: ubuntu-latest, unknown: true}}",
         include_str!("../../../tests/actions/artifacts.yml"),
         include_str!("../../../tests/actions/artifact-context.yml"),
+        DISPATCH,
     ];
     let mut child = Command::new("node")
         .current_dir("tests/actions/language")
@@ -299,6 +312,13 @@ fn compare_with_github_actions_language_services() {
             continue;
         }
         let plan = plan.unwrap();
+        if *source == DISPATCH {
+            let forms = dispatch_forms(&discovery);
+            let DispatchForm::Inputs(specs) = &forms[path] else {
+                panic!("manual inputs rejected")
+            };
+            assert_eq!(json!(specs), result["dispatchInputs"][i]);
+        }
         let model: Workflow = serde_yaml::from_str(source).unwrap();
         assert_eq!(model.jobs.len(), reference.as_array().unwrap().len());
         let mut uses = BTreeSet::new();

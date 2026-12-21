@@ -905,6 +905,105 @@ test("repository tabs keep data selections separate and skip creation forms", as
   );
 });
 
+test("native Actions previews typed inputs, preserves defaults and rejects missing or invalid values", async ({
+  page,
+}) => {
+  const base = "**/api/repos/team/project/actions";
+  const path = ".github/workflows/build.yaml";
+  const broken = ".github/workflows/broken.yml";
+  await page.route(base + "/runs?*", (route) =>
+    route.fulfill({ json: { runs: [], next: null } }),
+  );
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        workflows: [path, broken, ".github/workflows/push.yml"].map((path) => ({
+          path,
+          diagnostic: null,
+        })),
+        dispatch_forms: {
+          [path]: {
+            inputs: {
+              runner: {
+                type: "choice",
+                required: true,
+                options: ["ubuntu-latest", "ubuntu-24.04"],
+              },
+              lint: { type: "boolean", default: true },
+              copies: { type: "number", default: "1" },
+              label: {
+                type: "string",
+                description: "Name for this build",
+                default: "Draft",
+              },
+              use_default: { type: "number", default: "9007199254740993" },
+            },
+          },
+          [broken]: { invalid: "invalid workflow input default" },
+        },
+      },
+    }),
+  );
+  const bodies: unknown[] = [];
+  await page.route(base + "/workflows/build.yaml/*", (route) => {
+    bodies.push(route.request().postDataJSON());
+    return route.fulfill({
+      json: { matched: true, commit: oid, jobs: [], plan_digest: null },
+    });
+  });
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto("/team/project/actions");
+  await page.locator("summary").filter({ hasText: "build.yaml" }).click();
+  const preview = page.getByRole("button", { name: "Preview jobs" });
+  await expect(page.getByLabel("label", { exact: true })).toHaveValue("Draft");
+  await expect(page.getByText("Name for this build")).toBeVisible();
+  await expect(page.getByLabel("lint", { exact: true })).toHaveValue("true");
+  await expect(page.getByLabel("copies", { exact: true })).toHaveValue("1");
+  await expect(page.getByLabel("use_default")).toHaveValue("9007199254740993");
+  await page.getByRole("button", { name: "Run workflow" }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Enter a value for runner",
+  );
+  await page.getByLabel(/^runner/).selectOption("ubuntu-24.04");
+  for (const invalid of ["9007199254740993", "1e-400"]) {
+    await page.getByLabel("copies", { exact: true }).fill(invalid);
+    await preview.click();
+    await expect(page.getByRole("alert")).toContainText(
+      "valid number for copies",
+    );
+  }
+  expect(bodies).toEqual([]);
+  await page.getByLabel("copies", { exact: true }).fill("-1.5");
+  await page.getByLabel("lint", { exact: true }).selectOption("false");
+  await page.getByLabel("label", { exact: true }).fill("  release  ");
+  await preview.click();
+  await expect(page.getByRole("region", { name: "Job preview" })).toBeVisible();
+  expect(bodies).toEqual([
+    {
+      event: "workflow_dispatch",
+      inputs: {
+        runner: "ubuntu-24.04",
+        copies: -1.5,
+        lint: false,
+        label: "  release  ",
+      },
+    },
+  ]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  await page.locator("summary").filter({ hasText: "build.yaml" }).click();
+  await page.locator("summary").filter({ hasText: "broken.yml" }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "invalid workflow input default",
+  );
+  await page.locator("summary").filter({ hasText: "push.yml" }).click();
+  await expect(page.getByRole("button", { name: "Run workflow" })).toHaveCount(
+    0,
+  );
+});
+
 test("native Actions retries the same submission and shows job logs and cancellation", async ({
   page,
 }) => {
@@ -923,8 +1022,14 @@ test("native Actions retries the same submission and shows job logs and cancella
   await page.route(base + "/workflows?*", (route) =>
     route.fulfill({
       json: submissions.length
-        ? { commit: pathOid, workflows: [] }
-        : { commit: oid, workflows: [{ path, diagnostic: null }] },
+        ? { commit: pathOid, workflows: [], dispatch_forms: {} }
+        : {
+            commit: oid,
+            workflows: [{ path, diagnostic: null }],
+            dispatch_forms: {
+              [path]: { inputs: { lint: { type: "boolean" } } },
+            },
+          },
     }),
   );
   await page.route(base + "/runs?*", (route) =>
@@ -1065,7 +1170,7 @@ test("native Actions retries the same submission and shows job logs and cancella
   await page.getByRole("link", { name: "Actions", exact: true }).click();
   await expect(page.getByRole("link", { name: /build.yml/ })).toBeVisible();
   await page.locator("summary").filter({ hasText: "build.yml" }).click();
-  await page.getByLabel("Workflow inputs (JSON)").fill('{"lint":true}');
+  await page.getByLabel("lint", { exact: true }).selectOption("true");
   await expect(page.getByText("Push", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Preview jobs" }).click();
   const preview = page.getByRole("region", { name: "Job preview" });
@@ -1075,7 +1180,7 @@ test("native Actions retries the same submission and shows job logs and cancella
   await expect(preview.getByText("Needs build[0]")).toBeVisible();
   await preview.getByText("Plan digest").click();
   await expect(preview.getByText("a".repeat(64))).toBeVisible();
-  await page.getByLabel("Workflow inputs (JSON)").fill("{}");
+  await page.getByLabel("lint", { exact: true }).selectOption("false");
   await expect(preview).toHaveCount(0);
   const event = page.getByLabel("Workflow event");
   await page.setViewportSize({ width: 320, height: 800 });
@@ -1113,7 +1218,7 @@ test("native Actions retries the same submission and shows job logs and cancella
   await event.selectOption("workflow_dispatch");
   await expect(preview).toHaveCount(0);
   expect(submissions).toHaveLength(0);
-  await page.getByLabel("Workflow inputs (JSON)").fill('{"lint":true}');
+  await page.getByLabel("lint", { exact: true }).selectOption("true");
   await page.getByRole("button", { name: "Run workflow" }).click();
   await expect(event).toBeDisabled();
   await expect(
@@ -1206,7 +1311,11 @@ test("native Actions requires a saved request and explicit confirmation to forge
   const path = ".github/workflows/build.yml";
   await page.route(base + "/workflows?*", (route) =>
     route.fulfill({
-      json: { commit: oid, workflows: [{ path, diagnostic: null }] },
+      json: {
+        commit: oid,
+        workflows: [{ path, diagnostic: null }],
+        dispatch_forms: { [path]: { inputs: {} } },
+      },
     }),
   );
   await page.route(base + "/runs?*", (route) =>
