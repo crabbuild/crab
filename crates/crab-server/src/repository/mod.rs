@@ -322,6 +322,15 @@ impl Repository {
         self.maintenance.lock().await.completed = None;
     }
 
+    pub(crate) async fn maintenance_running(&self) -> bool {
+        self.maintenance
+            .lock()
+            .await
+            .worker
+            .as_ref()
+            .is_some_and(|job| !job.is_finished())
+    }
+
     pub(crate) async fn schedule_maintenance(
         &self,
         server: &Server,
@@ -371,7 +380,9 @@ impl Repository {
         // A burst gets one immediate build and at most one queued rebuild.
         // Its deadline never slides on new pushes. Waiting uses no permit.
         let now = Instant::now();
-        let delayed = state.next_move.filter(|at| branch_move && *at > now);
+        // A poll can reap a finished job between pushes. It must respect the
+        // same deadline as the next push or it can restart the whole build.
+        let delayed = state.next_move.filter(|at| *at > now);
         let (permit, wake, wait) = if delayed.is_some() {
             let (tx, rx) = tokio::sync::oneshot::channel();
             (None, Some(tx), Some(rx))
@@ -403,7 +414,8 @@ impl Repository {
         *state = MaintenanceState {
             completed: None,
             wake,
-            next_move: branch_move.then(|| delayed.unwrap_or(now) + Duration::from_secs(30)),
+            next_move: (branch_move || delayed.is_some())
+                .then(|| delayed.unwrap_or(now) + Duration::from_secs(30)),
             worker: Some(tokio::spawn(async move {
                 if let (Some(at), Some(wait)) = (delayed, wait) {
                     tokio::select! {

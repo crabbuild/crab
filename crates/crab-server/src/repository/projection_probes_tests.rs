@@ -254,6 +254,28 @@ async fn branch_burst_queues_one_rebuild_without_reserving_capacity_and_repair_w
     fixtures::close(&server).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn background_poll_respects_the_branch_rebuild_deadline() {
+    let (server, repository) = indexed_fixture().await;
+    let source = current_source(&repository, &server, &server.cancellation)
+        .await
+        .unwrap();
+    repository
+        .schedule_maintenance(&server, MaintenanceTrigger::BranchMove)
+        .await
+        .unwrap();
+    repository.finish_maintenance().await.unwrap();
+    let permits = server.maintenance_admission.available_permits();
+    repository
+        .schedule_maintenance(&server, MaintenanceTrigger::Poll(&source))
+        .await
+        .unwrap();
+    assert!(repository.maintenance_running().await);
+    assert!(repository.maintenance.lock().await.wake.is_some());
+    assert_eq!(server.maintenance_admission.available_permits(), permits);
+    fixtures::close(&server).await;
+}
+
 #[tokio::test]
 async fn completed_maintenance_reuses_exact_source_until_repair() {
     let (server, repository) = indexed_fixture().await;

@@ -735,6 +735,7 @@ pub(in crate::cells) fn dispatch_read(
         deploy_tokens::List::ID => invoke_read::<deploy_tokens::List>(context, input),
         deploy_tokens::Verify::ID => invoke_read::<deploy_tokens::Verify>(context, input),
         webhooks::View::ID => invoke_read::<webhooks::View>(context, input),
+        webhooks::HasSubscribers::ID => invoke_read::<webhooks::HasSubscribers>(context, input),
         webhooks::HasWork::ID => invoke_read::<webhooks::HasWork>(context, input),
         webhooks::Current::ID => invoke_read::<webhooks::Current>(context, input),
         webhooks::QueueStats::ID => invoke_read::<webhooks::QueueStats>(context, input),
