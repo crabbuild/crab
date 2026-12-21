@@ -142,3 +142,54 @@ async fn artifact_storage_is_immutable_scoped_verified_and_collected_by_exact_ke
     assert!(upload.read(&repo, key).await.is_err());
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_artifact_delete_waits_for_alarm_redelivery_and_preserves_the_next_attempt() {
+    let origin = Arc::new(DelayedAuth::default());
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(origin.clone())).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let key = Key {
+        repository: repo.id,
+        run: Uuid::now_v7(),
+        attempt: 1,
+    };
+    let next = Key { attempt: 2, ..key };
+    let body = Bytes::from_static(b"bundle");
+    let mut upload = Artifact::new(0, 0, "bundle".into(), 1, &body).unwrap();
+    for attempt in [key, next] {
+        upload
+            .store(&h.server, &repo, attempt, body.clone())
+            .await
+            .unwrap();
+    }
+    upload.sealed = true;
+    let delete = async || {
+        let (done, ack) = tokio::sync::oneshot::channel();
+        let result = Delete {
+            key,
+            epoch: repo.ownership_epoch,
+            target: Target::Artifact(upload.id),
+            done,
+        }
+        .collect(&h.server)
+        .await;
+        (result, ack.await)
+    };
+    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    *origin.fail_delete_reply.lock().unwrap() = Some(action_artifacts::path(&repo, key, upload.id));
+    calls();
+    let (result, ack) = delete().await;
+    assert!(result.is_err() && ack.is_err());
+    assert_eq!(calls().deletes, 1);
+    assert!(upload.read(&repo, key).await.is_err());
+    let (result, ack) = delete().await;
+    result.unwrap();
+    ack.unwrap();
+    assert_eq!(calls().deletes, 1);
+    assert_eq!(upload.read(&repo, next).await.unwrap(), body);
+    h.close().await;
+}

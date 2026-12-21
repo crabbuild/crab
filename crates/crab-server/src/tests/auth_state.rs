@@ -34,6 +34,8 @@ pub(crate) struct DelayedAuth {
     pub(crate) fail_update_reply: std::sync::Mutex<Option<object_store::path::Path>>,
     pub(crate) fail_create_reply: std::sync::Mutex<Option<object_store::path::Path>>,
     pub(crate) fail_create_reply_prefix: std::sync::Mutex<Option<object_store::path::Path>>,
+    pub(crate) fail_delete_reply:
+        std::sync::Arc<std::sync::Mutex<Option<object_store::path::Path>>>,
     pub(crate) next_get: std::sync::Mutex<Option<PausedGet>>,
 }
 
@@ -188,11 +190,26 @@ impl object_store::ObjectStore for DelayedAuth {
     {
         use futures_util::StreamExt;
         let calls = self.requests.clone();
-        self.inner.delete_stream(
-            paths
-                .inspect(move |_| calls.lock().unwrap().deletes += 1)
-                .boxed(),
-        )
+        let lost = self.fail_delete_reply.clone();
+        self.inner
+            .delete_stream(
+                paths
+                    .inspect(move |_| calls.lock().unwrap().deletes += 1)
+                    .boxed(),
+            )
+            .map(move |result| {
+                let path = result?;
+                let mut pending = lost.lock().unwrap();
+                if pending.as_ref() == Some(&path) {
+                    pending.take();
+                    return Err(object_store::Error::Generic {
+                        store: "auth fixture",
+                        source: Box::new(std::io::Error::other("committed DELETE reply was lost")),
+                    });
+                }
+                Ok(path)
+            })
+            .boxed()
     }
 
     fn list(
