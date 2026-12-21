@@ -8,7 +8,7 @@ import { requestConfirmation } from "./application-dialogs";
 import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
 import type { AgentResult } from "../../services/terminal-agent-output";
-import { roles, reviewTask, fingerprint, reviewEvidence, integrateRun, isCommit, modelName, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
+import { roles, reviewTask, parseFindings, type Finding, fingerprint, currentFindings, reviewEvidence, integrateRun, isCommit, modelName, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
 
 interface Activity {
@@ -51,13 +51,23 @@ interface Owner {
   isolated?: { delegator?: string; head: string; file?: string; source?: AgentRun; sourceRepoId?: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
 }
 
-function record({ role, delegatedBy, reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, exitCode }: AgentRun): AgentRun {
-  return { role, delegatedBy, reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, exitCode };
+function record({ role, delegatedBy, reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
+  return { role, delegatedBy, reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode };
 }
 
 // One instance per mounted checkout. Addresses are relative to the caller,
 // never arbitrary terminal IDs, and messages never enter the PTY input stream.
 export class TerminalHelpers {
+  // Do not persist review text or expose it through the retained task ledger.
+  private findings = new Map<string, Finding[]>();
+
+  setDisposition(id: string, finding: Finding, state: Finding["state"]) {
+    const items = this.findings.get(id);
+    if (!items?.includes(finding)) return;
+    this.findings.set(id, items.map(item => item === finding ? { ...item, state } : item));
+    this.historyChanged?.();
+  }
+
   private streams = new Map<string, TerminalEvents>();
   private integrating = false;
   private children = new Map<string, Helper>();
@@ -97,10 +107,12 @@ export class TerminalHelpers {
     const queue = this.inbox.get(job.parent) ?? [];
     if (queue.length >= 32) {
       job.messagingFailed = true;
+      job.messageFailure = "full";
       this.inboxFull?.(job.name);
       throw new Error("Recipient inbox full");
     }
     queue.push({ from: job.name, text, runId: job.runId, durableId: job.durableId, ownerPath: job.ownerPath });
+    if (job.reviewOf) this.findings.set(job.runId, parseFindings(text, job.reviewOf.file));
     job.lastRepliedAt = Date.now();
     this.inbox.set(job.parent, queue);
     job.reported = true;
@@ -152,9 +164,9 @@ export class TerminalHelpers {
     const mail = job.durableId && job.exitCode === undefined
       ? await window.crab.termAgentMessage(tab, job.ownerPath) : job.mail ?? job.queue?.status;
     if (this.children.get(tab) !== job) return;
-    const deliveries = mail?.deliveries.map(({ id, queuedAt, receivedAt }) => ({
-      id, text: job.sent?.get(id), at: receivedAt ?? queuedAt,
-      state: receivedAt ? "Retrieved" : job.exitCode === undefined ? "Queued" : "Undelivered",
+    const deliveries = mail?.deliveries.map(({ id, queuedAt, receivedAt, acknowledgedAt }) => ({
+      id, text: job.sent?.get(id), at: acknowledgedAt ?? receivedAt ?? queuedAt,
+      state: acknowledgedAt ? "Acknowledged" : receivedAt ? "Retrieved" : job.exitCode === undefined ? "Queued" : "Undelivered",
     })) ?? [];
     const reply = this.inbox.get(parent)?.slice().reverse().find(item => item.runId === job.runId)?.text;
     return { deliveries, question: mail?.question, reply, repliedAt: job.lastRepliedAt };
@@ -250,6 +262,7 @@ export class TerminalHelpers {
     const rest = this.history.filter(item => item.runId !== job.runId);
     const active = rest.filter(item => item.durableId && this.owns(item.durableId) && item.exitCode === undefined);
     this.history = [{ ...record(job), seen: job.seen, originalParentId: job.originalParentId, savedDraft: job.savedDraft }, ...active, ...rest.filter(item => !active.includes(item))].slice(0, runLimit);
+    for (const id of this.findings.keys()) if (!this.history.some(item => item.runId === id)) this.findings.delete(id);
     this.historyChanged?.();
   }
 
@@ -293,7 +306,7 @@ export class TerminalHelpers {
     const live = Array.from(this.children, ([tabId, job]) => ({
       ...this.describe(job), tabId, ownerTabId: job.parent, seen: job.seen,
     })).reverse();
-    return [...live, ...this.retained()];
+    return [...live, ...this.retained()].map(run => ({ ...run, findings: this.findings.get(run.runId) }));
   }
 
   // A closed tab can leave a report behind, even after the name is reused.
@@ -418,7 +431,9 @@ export class TerminalHelpers {
       const [tab, job] = child;
       if (job.durableId && job.exitCode === undefined) this.syncQuestion(tab, job, await window.crab.termAgentMessage(tab, job.ownerPath));
       const { queued, received, deliveries } = job.mail ?? job.queue?.status ?? { queued: 0, received: 0, deliveries: [] };
-      return { name: job.name, question: job.question, messagingFailed: job.messagingFailed, queued, received, deliveries,
+      return { name: job.name, question: job.question, messagingFailed: job.messagingFailed, messageFailure: job.messageFailure, queued, received,
+        deliveries: deliveries.map(entry => ({ ...entry, state: entry.acknowledgedAt ? "acknowledged" : entry.receivedAt ? "received" :
+          job.exitCode === undefined ? "queued" : "interrupted" })),
         replied: job.replied ?? 0, draft: !!job.draft, saved: !!job.savedDraft,
         lastQueuedAt: deliveries.at(-1)?.queuedAt, lastReceivedAt: deliveries.filter(entry => entry.receivedAt).at(-1)?.receivedAt,
         lastRepliedAt: job.lastRepliedAt };
@@ -523,7 +538,8 @@ export class TerminalHelpers {
         const checks = await checkResults(checkout, run.cwd);
         const reviewers = [...this.children.values()].filter(job => job.parent === id);
         const review = await reviewEvidence(checkout, run, changes.current, [...reviewers, ...this.retained()]);
-        return { runId: run.runId, review, readiness: reviewReadiness(changes, checks, review, child && this.describe(child[1])), checks, ...changes.summary,
+        const { open: openFindings } = currentFindings(review, changes, id => this.findings.get(id));
+        return { runId: run.runId, review, openFindings, readiness: reviewReadiness(changes, checks, review, child && this.describe(child[1]), openFindings), checks, ...changes.summary,
           commits: changes.commits.length, local: changes.working.length, warnings: changes.warnings,
           overlaps: changes.overlaps, changedAfterExit: changes.changedAfterExit, incomplete: changes.incomplete };
       } finally {
@@ -552,11 +568,12 @@ export class TerminalHelpers {
             const { checks, review, storage, warnings, overlaps } = summary;
             const lines = [
               "Task " + run.name + " · " + runOutcome(run) + " · " + summary.readiness,
-              "Task range · " + summary.commits + (summary.commits === 100 ? "+" : "") + " commits · " + summary.files +
-                " paths · +" + summary.added + " −" + summary.deleted + " · " + summary.local + " local",
+              "Whole task · " + summary.commits + (summary.commits === 100 ? "+" : "") +
+                (summary.commits === 1 ? " commit · " : " commits · ") + summary.files + (summary.files === 1 ? " path · +" : " paths · +") + summary.added + " −" + summary.deleted + " · " + summary.local + " local",
               "Checks " + checks.status + (summary.local ? " on the working checkout" : ""),
               review ? "Reviewer " + review.agent + " · " + review.status + " · " + review.scope + " " +
                 (review.file ?? "") + " at " + review.head.slice(0, 8) : "No linked review",
+              ...(summary.openFindings ? [summary.openFindings + (summary.openFindings === 1 ? " open review finding" : " open review findings")] : []),
               "LFS " + storage.lfs + " · Crab/Xet " + storage.crab + " · " + storage.unknown + " unknown",
               ...warnings.slice(0, 4).map(item => item.message + " · " + item.path),
               ...overlaps.map(item => "Overlaps " + item.name + " (" + item.branch + ") on " + item.paths.slice(0, 5).join(", ")),
@@ -614,6 +631,7 @@ export class TerminalHelpers {
     }
     if (self && (action === "receive" || action === "send" && name === "parent")) {
       self.messagingFailed = true;
+      self.messageFailure = action;
       throw new Error("Expected receive or send parent with a message of 1–4096 characters");
     }
     if (self && (action !== "wait" || !child)) throw new Error("Choose a delegated helper to wait for");
@@ -823,6 +841,7 @@ export class TerminalHelpers {
         tasks: retained?.tasks, taskBase: taskBase ?? base, keepReport, ownerPath: owner.ownerPath,
         lastActivityAt: startedAt, parent, originalParentId: durable ? retained?.originalParentId ?? parent : undefined, parentLabel: owner.parentLabel?.slice(0, 100), name, cwd, branch, base, session, reported: false,
         ...(durable ? { durableId: id, parentId: parent } : {}) };
+      this.findings.delete(job.runId);
       this.remember(job);
       this.children.set(id, job);
       this.track(id, job);
@@ -863,7 +882,6 @@ export class TerminalHelpers {
         files: snapshot.files, truncated: snapshot.truncated }].slice(-16);
     }
     if (result?.mail) this.syncQuestion(id, job, result.mail);
-    if (job.question && !job.question.acknowledgedAt) job.messagingFailed = true;
     this.tracking.delete(id);
     job.exitCode = code;
     job.output = result?.output;
@@ -871,12 +889,15 @@ export class TerminalHelpers {
     // A successful final answer cannot acknowledge an unread parent message
     // or undo a failed tool call. Keep the report available for review.
     job.mail = result?.mail ?? job.mail;
-    if (result?.messagingFailed || job.queue?.status.queued || job.mail?.queued) job.messagingFailed = true;
+    job.messageFailure ??= result?.messageFailure;
+    if (job.queue?.status.queued || job.mail?.queued) job.messageFailure ??= "interrupted";
+    if (job.question && !job.question.acknowledgedAt) job.messageFailure ??= job.question.answeredAt ? "unacknowledged" : "unanswered";
+    if (result?.messagingFailed || job.messageFailure) job.messagingFailed = true;
     if (!job.reported && result?.report && code === 0) {
       try { this.report(job, result.report); }
       catch { /* report has already flagged the full inbox. */ }
     }
-    this.events(job.parent).send({ type: "exit", name: job.name, runId: job.runId, branch: job.branch, reported: job.reported, exitCode: code, messagingFailed: job.messagingFailed });
+    this.events(job.parent).send({ type: "exit", name: job.name, runId: job.runId, branch: job.branch, reported: job.reported, exitCode: code, messagingFailed: job.messagingFailed, messageFailure: job.messageFailure });
     this.remember(job);
     job.wake?.();
     this.inbox.delete(id);

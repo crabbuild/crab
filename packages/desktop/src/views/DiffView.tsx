@@ -39,6 +39,7 @@ type Comparison = "working" | "unstaged" | "staged";
 
 interface Props {
   contextRepoId?: string;
+  annotations?: Map<number, React.ReactNode>;
   repo: OpenRepo;
   path: string;
   /** Optional A/B ref pair; `null` means working tree vs HEAD. */
@@ -124,7 +125,7 @@ function DiffHeader({
 }
 
 /** Compare selected versions through one cancellable capture operation. */
-export function DiffView({ repo, contextRepoId, path, base, head, commentsByLine, onAddComment }: Props) {
+export function DiffView({ repo, contextRepoId, annotations, path, base, head, commentsByLine, onAddComment }: Props) {
   const [result, setResult] = useState<FileComparison | null>(null);
   const patch = result?.kind === "git" ? result.patch : null;
   const largeFileDiff = result?.kind === "large_file" ? result : null;
@@ -253,6 +254,10 @@ export function DiffView({ repo, contextRepoId, path, base, head, commentsByLine
             <SafePatchDiff
               patch={patch}
               className="gx-patch-diff"
+              lineAnnotations={comparison === "working" && annotations ? Array.from(annotations.keys(), lineNumber => ({
+                side: "additions" as const, lineNumber, metadata: null,
+              })) : undefined}
+              renderAnnotation={annotations ? item => annotations.get(item.lineNumber) : undefined}
               options={{ ...diffOptions(effective), enableLineSelection: true, onLineSelected: lines => { range.current = lines; } }}
             />
           )}

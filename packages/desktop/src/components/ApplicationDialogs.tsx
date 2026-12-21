@@ -42,7 +42,7 @@ export function ApplicationDialogs() {
   }, [request]);
   useEffect(() => () => applicationDialogs.cancel(), []);
   if (!request) return null;
-  const preview = request.preview;
+  const { preview, integration } = request;
   if (request.kind === "confirm")
     return (
       <AlertDialog
@@ -53,12 +53,18 @@ export function ApplicationDialogs() {
         }}
       >
         <AlertDialogContent
+          className={integration ? "max-h-[90vh] overflow-auto sm:max-w-2xl" : undefined}
           onCloseAutoFocus={restoreOwner}
           aria-describedby={undefined}
         >
           <AlertDialogTitle className="max-h-[55vh] overflow-auto whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">
             {request.message}
           </AlertDialogTitle>
+          {integration && <details className="min-w-0 text-xs">
+            <summary className="cursor-pointer">Resulting changes · {integration.files} {integration.files === 1 ? "file" : "files"} · +{integration.added} −{integration.deleted}</summary>
+            {integration.truncated && <p className="text-warning">Large diff. Partial preview of {integration.files} files.</p>}
+            <pre className="mt-2 max-h-[38vh] overflow-auto rounded bg-muted p-2">{integration.patch || integration.paths.join("\n") || "No file changes"}</pre>
+          </details>}
           {preview && (
             <div className="max-h-[60vh] space-y-3 overflow-y-auto break-words text-sm">
               <p className="text-muted-foreground">{preview.base.slice(0, 10) || "New"} → {preview.tip.slice(0, 10)} · Local refs only</p>

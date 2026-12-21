@@ -1,3 +1,4 @@
+import { deliveryFailures } from "../../services/terminal-delivery";
 import { providers } from "../../services/terminal-providers";
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Eye, FileDiff, GitBranch, GitCommitHorizontal, MessageSquare, PanelLeftClose, SendToBack, SplitSquareHorizontal, Terminal } from "lucide-react";
@@ -154,12 +155,13 @@ export function AgentPeek({ run, owner, onClose, onFocus, onPin, onVisit, onRevi
       {mail?.question && <p className="break-words rounded-md bg-muted px-3 py-2 text-sm">
         <strong>{mail.question.acknowledgedAt ? "Acknowledged" : mail.question.answeredAt ? "Answered" : "Needs input"}</strong> · {mail.question.text}
       </p>}
+      {run.messageFailure && <p role="status" className="text-xs text-warning">{deliveryFailures[run.messageFailure]}</p>}
       {mailbox && lost && <p role="status" className="text-xs text-warning">Interrupted · cannot verify delivery</p>}
       {mailbox && mail && !lost && (mail.deliveries.length > 0 || mail.repliedAt) &&
         <div className="max-h-36 space-y-1 overflow-auto text-xs" aria-label="Message delivery">
           {mail.deliveries.slice().reverse().map(item => <div key={item.id} className="flex gap-2">
             <span className={cn("shrink-0", item.state === "Undelivered" ? "text-warning" : "text-muted-foreground")}>
-              {item.state} · {new Date(item.at).toLocaleTimeString()}
+              {item.state === "Acknowledged" ? "Retrieved · Acknowledged" : item.state === "Undelivered" ? "Interrupted" : item.state} · {new Date(item.at).toLocaleTimeString()}
             </span>
             <span className="truncate" title={item.text}>{item.text}</span>
           </div>)}
@@ -170,7 +172,8 @@ export function AgentPeek({ run, owner, onClose, onFocus, onPin, onVisit, onRevi
         {run.branch && onVisit && <Button size="xs" variant="ghost" onClick={onVisit}><GitBranch />Open worktree</Button>}
         <Button size="icon-xs" variant="ghost" title="Pin in split" onClick={onPin}><SplitSquareHorizontal /><span className="sr-only">Pin in split</span></Button>
         <div className="ml-auto flex flex-wrap gap-2">
-          {onResume && <Button size="xs" aria-label="Resume with message" onClick={() => onResume(retry)}><MessageSquare />Resume</Button>}
+          {onResume && <Button size="xs" aria-label="Resume with message" onClick={() => onResume(retry ?? (run.messageFailure ?
+            "Confirm what you received and report any unfinished work. Do not repeat completed actions." : undefined))}><MessageSquare />{retry ? "Review and resend" : run.messageFailure ? "Recover" : "Resume"}</Button>}
           {onMessage && run.agent === "pi" && <Button size="xs" variant="ghost" onClick={() => onMessage("steer")}>Steer</Button>}
           {onMessage && (mail?.question && !mail.question.answeredAt ?
             <Button size="xs" onClick={() => onMessage("reply", mail.question?.id)}><MessageSquare />Answer</Button> :

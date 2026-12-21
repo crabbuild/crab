@@ -48,8 +48,8 @@ it("recovers OpenCode checkpoints without interpreting a session as a path", () 
 });
 
 it("retains a messaging failure independently of the saved answer", () => {
-  saveResult(root, "owner", { exitCode: 0, messagingFailed: true, report: "fallback", output: "" }, true);
-  expect(readResult(root, "owner")).toMatchObject({ exitCode: 0, messagingFailed: true, report: "fallback" });
+  saveResult(root, "owner", { exitCode: 0, messagingFailed: true, messageFailure: "ack", report: "fallback", output: "" }, true);
+  expect(readResult(root, "owner")).toMatchObject({ exitCode: 0, messagingFailed: true, messageFailure: "ack", report: "fallback" });
 });
 
 it("evicts old checkpoints, scopes retained reports to their owner and clears them on acknowledgement", () => {

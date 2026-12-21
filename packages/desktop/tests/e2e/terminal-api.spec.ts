@@ -141,7 +141,10 @@ esac
     expect(await api("reply", { target, questionId: question.id, text: "duplicate" })).toMatchObject({ code: "REQUEST_FAILED" });
     writeFileSync(path.join(root, "answer-ready"), "");
     expect(await api("wait", { target })).toMatchObject({ text: "answered" });
-    expect(await api("messages", { target })).toMatchObject({ question: { acknowledgedAt: expect.any(Number) } });
+    expect(await api("messages", { target })).toMatchObject({
+      question: { acknowledgedAt: expect.any(Number) },
+      deliveries: [{ state: "acknowledged", questionId: question.id, acknowledgedAt: expect.any(Number) }],
+    });
     const failed = await api("run", { name: "repair", agent: "pi", task: "fail once" }, true);
     expect(await api("wait", { target: failed.runId })).toMatchObject({ exitCode: 3 });
     const saved = path.join(failed.cwd, "saved");
@@ -179,7 +182,9 @@ esac
     const handoff = await api("review.handoff", request, true);
     expect(handoff).toMatchObject({ reviewOf: { file: "change", patch: expect.any(String) } });
     expect(await api("wait", { target: handoff.runId })).toMatchObject({ text: "reviewed" });
-    expect(await api("review", { target: "pi", summary: true })).toMatchObject({ review: { status: "Reported" } });
+    expect(await api("review", { target: "pi", summary: true })).toMatchObject({
+      openFindings: 0, review: { status: "Reported", reports: [{ reviewerId: handoff.runId, status: "Reported" }] },
+    });
     expect(await api("review", { target: "pi" })).toMatchObject({ opened: expect.stringMatching(/^@/) });
     const review = page.getByRole("dialog", { name: /pi/ });
     await review.getByText("change", { exact: true }).first().click();

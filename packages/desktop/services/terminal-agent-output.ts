@@ -1,5 +1,5 @@
 import { validSession, type Provider } from "./terminal-providers";
-import { DeliveryQueue } from "./terminal-delivery";
+import { DeliveryQueue, deliveryFailure, type DeliveryFailure } from "./terminal-delivery";
 import { openMailbox } from "./terminal-mailbox";
 import { stripVTControlCharacters } from "node:util";
 
@@ -12,6 +12,7 @@ export interface AgentResult {
   session?: string;
   report?: string;
   messagingFailed?: boolean;
+  messageFailure?: DeliveryFailure;
   exitCode?: number;
   output: string;
 }
@@ -26,7 +27,7 @@ function text(value: unknown) {
 
 // Tool failures can happen before a request reaches Desktop. Match only
 // direct commands in structured tool events, never report or output text.
-const messagingCommand = /^(?:(?:\S*\/)?(?:ba|z)?sh\s+-[a-z]*c\s+['"])?(?:\S*\/)?crab\s+agent\s+(?:receive|ack|(?:send|ask)\s+parent)(?:\s|['"]|$)/;
+const messagingCommand = /^(?:(?:\S*\/)?(?:ba|z)?sh\s+-[a-z]*c\s+['"])?(?:\S*\/)?crab\s+agent\s+(receive|ack|send(?=\s+parent\b)|ask(?=\s+parent\b))(?:\s|['"]|$)/;
 
 // Consume the CLI's machine-readable envelope, never infer a session ID
 // from a command, model response, or the user's most recent conversation.
@@ -36,7 +37,28 @@ export class AgentOutput {
   private oversized = false;
   private answer = "";
   private completed = false;
-  private messagingTools = new Set<string>();
+  private messagingTools = new Map<string, DeliveryFailure>();
+
+  failedMessage(reason: DeliveryFailure) {
+    this.result.messagingFailed = true;
+    this.result.messageFailure = reason;
+  }
+
+  private trackTool(id: string, command: string) {
+    const reason = deliveryFailure(messagingCommand.exec(command)?.[1]);
+    if (reason) this.messagingTools.set(id, reason);
+  }
+
+  private finishTool(id: string, failed: boolean) {
+    const reason = this.messagingTools.get(id);
+    this.messagingTools.delete(id);
+    if (failed && reason) this.failedMessage(reason);
+  }
+
+  private failedCommand(command: string) {
+    const reason = deliveryFailure(messagingCommand.exec(command)?.[1]);
+    if (reason) this.failedMessage(reason);
+  }
 
   private finalizing?: Promise<AgentResult>;
   constructor(private readonly agent: Provider, private readonly cwd?: string,
@@ -56,7 +78,7 @@ export class AgentOutput {
     env.CRAB_DESKTOP_TOKEN = crypto.randomUUID();
     const queue = this.queue = new DeliveryQueue();
     this.result.mail = queue.status;
-    this.closeMailbox = openMailbox(env, () => { this.result.messagingFailed = true; }, args => {
+    this.closeMailbox = openMailbox(env, () => this.failedMessage("mailbox"), args => {
       if (args[0] === "receive") return queue.receive();
       if (args[0] === "ask") return queue.ask(args[2]);
       if (args[0] === "ack") return queue.ack(args[1]);
@@ -100,7 +122,11 @@ export class AgentOutput {
   finish(code: number) {
     this.closeMailbox?.();
     this.closeMailbox = undefined;
-    if (this.queue?.status.queued || (this.queue?.status.question && !this.queue.status.question.acknowledgedAt)) this.result.messagingFailed = true;
+    const question = this.queue?.status.question;
+    if (!this.result.messageFailure) {
+      if (this.queue?.status.queued) this.failedMessage("interrupted");
+      else if (question && !question.acknowledgedAt) this.failedMessage(question.answeredAt ? "unacknowledged" : "unanswered");
+    }
     this.queue = undefined;
     this.feed("\n");
     this.result.exitCode = code;
@@ -125,12 +151,10 @@ export class AgentOutput {
     if (event.type === "session") return this.session(event.id);
     if (event.type === "tool_execution_start") {
       const command = text(object(event.args).command);
-      if (event.toolName === "bash" && messagingCommand.test(command)) this.messagingTools.add(text(event.toolCallId));
+      if (event.toolName === "bash") this.trackTool(text(event.toolCallId), command);
       return command || text(event.toolName);
     }
-    if (event.type === "tool_execution_end" && this.messagingTools.delete(text(event.toolCallId)) && event.isError) {
-      this.result.messagingFailed = true;
-    }
+    if (event.type === "tool_execution_end") this.finishTool(text(event.toolCallId), !!event.isError);
     if (event.type === "agent_start") this.completed = false;
     if (event.type !== "agent_end" || !Array.isArray(event.messages)) return "";
     const last = object(event.messages.at(-1));
@@ -151,7 +175,7 @@ export class AgentOutput {
     if (event.type === "tool_use") {
       const state = object(part.state);
       const command = text(object(state.input).command);
-      if (part.tool === "bash" && state.status === "error" && messagingCommand.test(command)) this.result.messagingFailed = true;
+      if (part.tool === "bash" && state.status === "error") this.failedCommand(command);
       return command || text(part.tool);
     }
     if (event.type === "text") {
@@ -172,7 +196,7 @@ export class AgentOutput {
       const step = object(event.step_update);
       const tool = object(step.tool_info);
       const command = text(object(tool.parameters).CommandLine);
-      if (tool.name === "run_command" && tool.error && messagingCommand.test(command)) this.result.messagingFailed = true;
+      if (tool.name === "run_command" && tool.error) this.failedCommand(command);
       return step.state === "DONE" ? command || text(step.tool_name) : "";
     }
     if (event.event !== "result") return "";
@@ -211,17 +235,18 @@ export class AgentOutput {
       return answer;
     }
     if (codex && item.type === "command_execution") {
-      if (event.type === "item.completed" && (item.status === "failed" || typeof item.exit_code === "number" && item.exit_code !== 0)
-          && messagingCommand.test(text(item.command))) this.result.messagingFailed = true;
+      if (event.type === "item.completed" && (item.status === "failed" || typeof item.exit_code === "number" && item.exit_code !== 0)) {
+        this.failedCommand(text(item.command));
+      }
       return event.type === "item.started" ? text(item.command) : text(item.aggregated_output).slice(-8192);
     }
     const content = object(event.message).content;
     if (!codex && Array.isArray(content)) {
       for (const part of content.map(object)) {
-        if (event.type === "assistant" && part.type === "tool_use" && part.name === "Bash" && text(part.id)
-            && messagingCommand.test(text(object(part.input).command))) this.messagingTools.add(text(part.id));
-        if (event.type === "user" && part.type === "tool_result" && this.messagingTools.delete(text(part.tool_use_id))
-            && part.is_error === true) this.result.messagingFailed = true;
+        if (event.type === "assistant" && part.type === "tool_use" && part.name === "Bash" && text(part.id)) {
+          this.trackTool(text(part.id), text(object(part.input).command));
+        }
+        if (event.type === "user" && part.type === "tool_result") this.finishTool(text(part.tool_use_id), part.is_error === true);
       }
       if (event.type !== "assistant") return "";
       return content.map(part => text(object(part).name) || text(object(part).text)).filter(Boolean).join("\n");

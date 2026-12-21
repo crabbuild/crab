@@ -2576,7 +2576,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         onVisit={onVisitTask && (() => { setPeek(undefined); void visitTask(preview); })}
         onReview={() => { setPeek(undefined); setRunReview(preview); }} />}
       {visible && runReview !== undefined && (
-        <TerminalRuns onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
+        <TerminalRuns onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
           onFocus={focusOpenTab} onVisit={onVisitTask && visitTask}
           reports={reportOwner ? helpers.reports(reportOwner) : []}
           onRead={id => { if (reportOwner) helpers.receive(reportOwner, id); }}

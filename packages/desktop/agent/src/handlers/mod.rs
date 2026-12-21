@@ -200,6 +200,7 @@ async fn handle_request(state: &State, req: Request, out: SharedStdout) -> Resul
         "files_dehydrate" => materialize::many(state, decode(&method, params)?, out, materialize::Direction::Dehydrate).await,
         "files_restore" => materialize::many(state, decode(&method, params)?, out, materialize::Direction::Restore).await,
         "read_text" => read_text(state, decode(&method, params)?).await,
+        "verify_pointer" => verify_pointer(state, decode(&method, params)?).await,
         "read_bytes" => read_bytes(state, decode(&method, params)?).await,
         "read_range" => read_range(state, decode(&method, params)?).await,
         "preview_parquet" => preview_parquet(state, decode(&method, params)?).await,
@@ -1616,6 +1617,23 @@ async fn write_bytes(state: &State, p: WriteBytesParams) -> Result<Value> {
     let work_dir = state.get_work_dir(&p.repo_id).await?;
     let size = file_write::write(work_dir, p.path, bytes).await?;
     Ok(json!({ "written": true, "size": size }))
+}
+
+#[derive(Deserialize)]
+struct VerifyPointerParams {
+    #[serde(flatten)]
+    file: PreviewParams,
+    kind: String,
+    hash: String,
+    size: u64,
+}
+
+async fn verify_pointer(state: &State, p: VerifyPointerParams) -> Result<Value> {
+    read_source(state, p.file, |source| async move {
+        source.verify_pointer(&p.kind, &p.hash, p.size).await?;
+        Ok(json!({ "verified": true }))
+    })
+    .await
 }
 
 async fn read_bytes(state: &State, p: ReadTextParams) -> Result<Value> {

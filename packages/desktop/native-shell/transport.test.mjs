@@ -246,6 +246,11 @@ test("public API requires the owning local terminal and shares approval and canc
   const start = next();
   const controller = new AbortController();
   assert.equal(schema.methods.find(m => m.name === "run").resultSchema.properties.runId.type, "string");
+  const delivery = schema.methods.find(m => m.name === "messages").resultSchema.properties.deliveries.items.properties;
+  assert.deepEqual(delivery.state.enum, ["queued", "received", "acknowledged", "interrupted"]);
+  const summary = schema.methods.find(m => m.name === "review").resultSchema.anyOf[1].properties;
+  assert.equal(summary.openFindings.type, "number");
+  assert.ok(summary.review.properties.reports.items.properties.status.enum.includes("Outdated"));
   const request = { ...run, requestId: "launch-1" };
   const response = post(request, {}, controller.signal);
   const launch = await start;

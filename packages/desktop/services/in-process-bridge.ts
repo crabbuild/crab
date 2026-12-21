@@ -189,7 +189,7 @@ export class InProcessBridge {
     const stream = helper && new AgentOutput(helper.agent, requestedCwd);
     delete termEnv.CRAB_DESKTOP_MAILBOX;
     if (stream && termEnv.CRAB_DESKTOP_TOKEN) {
-      stream.closeMailbox = openMailbox(termEnv, () => { stream.result.messagingFailed = true; });
+      stream.closeMailbox = openMailbox(termEnv, () => stream.failedMessage("mailbox"));
       this.mailboxes.set(id, stream.closeMailbox);
     }
     let term: IPty;

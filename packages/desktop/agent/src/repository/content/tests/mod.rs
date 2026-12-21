@@ -536,6 +536,19 @@ async fn native_crab_and_lfs_pointer_previews_use_staging_without_hydrating() {
             .unwrap();
         let source = Arc::new(source);
         let reader = crate::preview::PreviewReader::new(source.clone());
+        let metadata = source.describe();
+        let kind = metadata["kind"].as_str().unwrap();
+        let hash = metadata["content_hash"].as_str().unwrap();
+        source
+            .verify_pointer(kind, hash, source.size)
+            .await
+            .unwrap();
+        assert!(
+            source
+                .verify_pointer(kind, hash, source.size + 1)
+                .await
+                .is_err()
+        );
         let parser = reader.clone();
         let preview = tokio::task::spawn_blocking(move || crate::preview::safetensors(parser))
             .await

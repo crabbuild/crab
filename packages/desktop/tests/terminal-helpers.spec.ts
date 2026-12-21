@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { requestConfirmation } from "../src/lib/application-dialogs";
-import { fingerprint, readRuns, reviewEvidence } from "../src/lib/terminal-runs";
+import { fingerprint, parseFindings, readRuns, reviewEvidence } from "../src/lib/terminal-runs";
 import { TerminalHelpers } from "../src/lib/terminal-helpers";
 
 vi.mock("../src/lib/application-dialogs", () => ({ requestConfirmation: vi.fn(), requestPrompt: vi.fn() }));
@@ -301,7 +301,7 @@ it("rejects a merge when the helper branch moves after collection", async () => 
   expect(requestConfirmation).toHaveBeenCalledTimes(1);
 });
 
-it.each(["destination", "storage warnings"])("checks %s again after integration approval", async change => {
+it.each(["destination", "storage warnings", "predicted tree"])("checks %s again after integration approval", async change => {
   const { helpers, launch, command, crab } = setup();
   await launch("--worktree", "test");
   helpers.exit("child", 0, { output: "", snapshot: { head: "a".repeat(40), branch: "test", files: [], truncated: false } });
@@ -309,12 +309,14 @@ it.each(["destination", "storage warnings"])("checks %s again after integration 
   const parent = { path: "/repo", branch: "main", head: "b".repeat(40) };
   const snapshot = { head: source.head, branch: "test", files: [], truncated: false };
   const warnings: { path: string; message: string; committed: boolean }[] = [];
-  Object.assign(crab, { termReview: async () => ({ snapshot, warnings }), termChecks: async () => [], termWorktrees: async () => [] });
+  let tree = source.head;
+  Object.assign(crab, { termIntegration: async () => ({ tree }), termReview: async () => ({ snapshot, warnings }), termChecks: async () => [], termWorktrees: async () => [] });
   crab.rpc.mockImplementation(async () => ({
     worktrees: [source, parent], entries: [], commits: [], files: [], repo_id: "temp",
   }));
   vi.mocked(requestConfirmation).mockImplementation(async () => {
     if (change === "destination") parent.branch = "other";
+    else if (change === "predicted tree") tree = "c".repeat(40);
     else warnings.push({ path: "asset", message: "Malformed LFS pointer", committed: false });
     return true;
   });
@@ -543,7 +545,18 @@ it("shows an undelivered message only to its parent and never saves its text", a
   expect(await helpers.delivery("child", "one")).toMatchObject({ deliveries: [{ state: "Queued", text: "private note" }] });
   helpers.exit("child", 0);
   expect(await helpers.delivery("child", "one")).toMatchObject({ deliveries: [{ state: "Undelivered" }] });
+  await expect(command("one", "messages", "worker")).resolves.toMatchObject({
+    messageFailure: "interrupted", deliveries: [{ state: "interrupted" }],
+  });
   expect(JSON.stringify(helpers.history)).not.toContain("private note");
+});
+
+it("accepts only explicit scoped findings without trusting a reviewer disposition", () => {
+  const issue = { path: "src/main.ts", severity: "issue", line: 4, message: "Missing error check", state: "dismissed" };
+  const reply = JSON.stringify({ findings: [issue, { ...issue, path: "../secret" }, { ...issue, path: "other" },
+    { ...issue, line: 0 }, { ...issue, severity: "approve" }, { ...issue, message: "\u202e" }] });
+  expect(parseFindings(reply, issue.path)).toEqual([{ ...issue, state: "open" }]);
+  expect(parseFindings("Approved! " + reply)).toEqual([]);
 });
 
 it("restores review scope and invalidates stale commits and same-path patch rewrites", async () => {
@@ -560,6 +573,9 @@ it("restores review scope and invalidates stale commits and same-path patch rewr
   });
   const interrupted = { ...reviewer, exitCode: undefined, state: "interrupted" };
   expect(await reviewEvidence("repo", source, head, [interrupted])).toMatchObject({ status: "Incomplete" });
+  const additional = { ...reviewer, agent: "pi" as const, runId: "@" + crypto.randomUUID(), startedAt: reviewer.startedAt + 1 };
+  expect((await reviewEvidence("repo", source, head, [...runs, additional]))?.reports.map(item => item.reviewerId))
+    .toEqual([additional.runId, reviewer.runId]);
   const newer = "b".repeat(40);
   expect(await reviewEvidence("repo", { ...source, tip: newer }, newer, runs)).toMatchObject({ status: "Outdated" });
   const reviewOf = { ...link, file: "notes.txt", patch: await fingerprint("first") };
