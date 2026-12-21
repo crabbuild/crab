@@ -380,6 +380,9 @@ export class RpcRouter extends EventEmitter {
   private send(owner: ChannelOwner, method: string, params: unknown, timeoutMs: number | undefined): Promise<unknown> {
     const failure = owner.failure ?? owner.draining;
     if (failure) return Promise.reject(failure);
+    // Disconnect sends EOF before joining repository replay. A late cleanup
+    // write would destroy ssh2's channel before its replies and exit status arrive.
+    if (owner.channel.writableEnded) return Promise.reject(new Error("SSH agent channel is closing"));
     this.admit?.(method, params);
     const fields = params !== null && typeof params === "object" && !Array.isArray(params) ? params as Record<string, unknown> : null;
     const operation = method !== "rpc/cancel" && typeof fields?.op_id === "string"
