@@ -1,14 +1,32 @@
-import { CircleAlert, ChevronRight, Download, Clock } from "lucide-react";
+import {
+  CircleAlert,
+  ChevronRight,
+  ChevronLeft,
+  Download,
+  Clock,
+  Link2,
+  WrapText,
+  Search,
+  Pause,
+  Radio,
+} from "lucide-react";
 import { Link } from "@/components/navigation/link";
 import { repoHref } from "@/lib/repository-route";
 import { Disclosure } from "@/components/ui/collapsible";
 import { sourceError } from "./annotation";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import { Result } from "@/components/request/result";
-import { Input } from "@/components/ui/input";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import { useCopy } from "./run-menu";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
   encodePath,
+  navigate,
   endpoint,
   request,
   RequestFailure,
@@ -64,6 +82,11 @@ async function firstPage(...args: Parameters<typeof request<LogPage>>) {
 export function Logs({
   repo,
   commit,
+  initialCursor,
+  selectedLine,
+  pinned,
+  pageLink,
+  expanded,
   id,
   job,
   attempt,
@@ -71,6 +94,11 @@ export function Logs({
 }: {
   repo: Repository;
   commit: string;
+  expanded: boolean;
+  initialCursor: number;
+  selectedLine?: number;
+  pinned: string;
+  pageLink: (cursor: number, pin?: boolean) => string;
   id: string;
   job: string;
   attempt: number;
@@ -79,7 +107,11 @@ export function Logs({
   const [{ cursor, previous }, seek] = useState<{
     cursor: number;
     previous?: LogPage;
-  }>({ cursor: 0 });
+  }>({ cursor: initialCursor });
+  function jump(next: number) {
+    if (next === initialCursor) seek({ cursor: next });
+    else navigate(pageLink(next));
+  }
   const log = useRequest<LogPage | null>(
     endpoint(repo, `actions/runs/${id}/jobs/${encodeURIComponent(job)}/logs`, {
       cursor: String(cursor),
@@ -155,7 +187,7 @@ export function Logs({
                         className="ml-auto"
                         size="xs"
                         variant="link"
-                        onClick={() => seek({ cursor: offset })}
+                        onClick={() => jump(offset)}
                       >
                         Show log page
                       </Button>
@@ -172,7 +204,13 @@ export function Logs({
                 key={page.step.index}
                 page={page}
                 step={page.step}
-                jump={(cursor) => seek({ cursor })}
+                jump={jump}
+                pinned={pinned}
+                pageHref={pageLink(page.cursor, true)}
+                selectedLine={
+                  page.cursor === initialCursor ? selectedLine : undefined
+                }
+                expanded={expanded}
               />
             ) : (
               <p role="status">
@@ -189,8 +227,9 @@ export function Logs({
                 size="sm"
                 variant="outline"
                 disabled={!page.cursor}
-                onClick={() => seek({ cursor: page.cursor - 1 })}
+                onClick={() => jump(page.cursor - 1)}
               >
+                <ChevronLeft data-icon="inline-start" />
                 Previous
               </Button>
               Page {page.cursor + 1}
@@ -198,9 +237,10 @@ export function Logs({
                 size="sm"
                 variant="outline"
                 disabled={!!previous || page.eof || !page.step}
-                onClick={() => seek({ cursor: page.next })}
+                onClick={() => jump(page.next)}
               >
                 Next
+                <ChevronRight data-icon="inline-end" />
               </Button>
               {live && !page.eof && page.step && (
                 <Button
@@ -214,6 +254,7 @@ export function Logs({
                     )
                   }
                 >
+                  {previous ? <Pause /> : <Radio />}
                   {previous ? "Pause" : "Follow output"}
                 </Button>
               )}
@@ -230,12 +271,29 @@ export function Logs({
 function StepLog({
   page,
   step,
+  selectedLine,
+  pinned,
+  pageHref,
+  expanded,
   jump,
 }: {
   page: LogPage;
   step: NonNullable<LogPage["step"]>;
   jump: (cursor: number) => void;
+  selectedLine?: number;
+  pinned: string;
+  pageHref: string;
+  expanded: boolean;
 }) {
+  const [wrap, setWrap] = useState(true);
+  const { copy, feedback } = useCopy();
+  const highlighted = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (selectedLine) {
+      highlighted.current?.querySelector("a")?.focus({ preventScroll: true });
+      highlighted.current?.scrollIntoView({ block: "center" });
+    }
+  }, [selectedLine]);
   const [search, setSearch] = useState("");
   const [timestamps, setTimestamps] = useState(true);
   const lines = [step.stdout, step.stderr].flatMap((stream, err) =>
@@ -327,14 +385,40 @@ function StepLog({
                   Jump to failure
                 </Button>
               )}
-              <Input
-                aria-label="Search this log page"
-                placeholder="Search this page"
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="min-w-32 flex-1 border-[#484f58] bg-[#151b23] text-[#f0f6fc] placeholder:text-[#a4afbc] placeholder:opacity-100"
-              />
+              <InputGroup className="min-w-32 flex-1 border-[#484f58] bg-[#151b23] text-[#f0f6fc]">
+                <InputGroupInput
+                  aria-label="Search this log page"
+                  placeholder="Search this page"
+                  type="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  className="text-[#f0f6fc] placeholder:text-[#a4afbc]! placeholder:opacity-100!"
+                />
+                <InputGroupAddon className="text-[#a4afbc]">
+                  <Search />
+                </InputGroupAddon>
+                {search && (
+                  <InputGroupAddon
+                    align="inline-end"
+                    className="text-[#a4afbc]"
+                  >
+                    <span role="status">
+                      {matches.length}/{lines.length}
+                    </span>
+                  </InputGroupAddon>
+                )}
+              </InputGroup>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Wrap lines"
+                title="Wrap lines"
+                aria-pressed={wrap}
+                className="text-[#a4afbc] aria-pressed:bg-[#212830] aria-pressed:text-[#f0f6fc] hover:bg-[#30363d] hover:text-white"
+                onClick={() => setWrap((v) => !v)}
+              >
+                <WrapText />
+              </Button>
               <Button
                 size="sm"
                 variant="ghost"
@@ -344,24 +428,47 @@ function StepLog({
                 <Download data-icon="inline-start" /> Download page
               </Button>
             </div>
-            <div className="max-h-96 min-w-0 overflow-auto py-3 font-mono text-xs leading-6">
+            {selectedLine && selectedLine > lines.length && (
+              <p role="status" className="px-4 text-xs">
+                This line is unavailable on this page.
+              </p>
+            )}
+            {feedback && (
+              <p role="status" className="px-4 text-xs">
+                {feedback}
+              </p>
+            )}
+            <div
+              className={cn(
+                "min-w-0 overflow-auto py-2 font-mono text-xs leading-6",
+                expanded ? "max-h-[68vh]" : "max-h-96",
+              )}
+            >
               {matches.length
                 ? matches.map(({ line, i, error, at }) => (
                     <div
                       key={i}
-                      className={
-                        "flex flex-wrap items-start gap-x-2 px-2 sm:gap-x-3 sm:px-3 " +
-                        (error
+                      ref={selectedLine === i + 1 ? highlighted : undefined}
+                      className={cn(
+                        "group/line flex items-start gap-x-2 px-2 sm:gap-x-3 sm:px-3",
+                        wrap ? "flex-wrap" : "w-max min-w-full",
+                        error
                           ? "bg-[#3a2027] text-[#ffb4ae]"
-                          : "hover:bg-[#151b23]")
-                      }
+                          : "hover:bg-[#151b23]",
+                        selectedLine === i + 1 &&
+                          "bg-[#453817] text-[#ffe7a2] ring-1 ring-inset ring-[#c69026]",
+                      )}
                     >
-                      <span
-                        aria-hidden
-                        className="w-7 shrink-0 text-right text-[#9198a1] select-none"
+                      <Link
+                        aria-label={"Link to line " + (i + 1)}
+                        aria-current={
+                          selectedLine === i + 1 ? "location" : undefined
+                        }
+                        href={pageHref + "#L" + (i + 1)}
+                        className="w-6 shrink-0 text-right !text-[#a4afbc] select-none hover:underline"
                       >
                         {i + 1}
-                      </span>
+                      </Link>
                       {timestamps && at != null && (
                         <time
                           className="shrink-0 tabular-nums text-[#a4afbc]"
@@ -371,9 +478,40 @@ function StepLog({
                           {new Date(at).toISOString().slice(11, 23)}
                         </time>
                       )}
-                      <pre className="min-w-0 flex-1 basis-24 whitespace-pre-wrap wrap-anywhere bg-transparent text-inherit">
+                      <pre
+                        className={cn(
+                          "min-w-0 flex-1 bg-transparent text-inherit",
+                          wrap
+                            ? "basis-20 whitespace-pre-wrap wrap-anywhere"
+                            : "whitespace-pre",
+                        )}
+                      >
                         {line}
                       </pre>
+                      {selectedLine === i + 1 && (
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label="Copy line link"
+                          title="Copy line link"
+                          className="text-[#ffe7a2] hover:bg-[#453817] hover:text-white"
+                          onClick={() =>
+                            copy(
+                              new URL(
+                                pinned +
+                                  "&cursor=" +
+                                  page.cursor +
+                                  "#L" +
+                                  (i + 1),
+                                window.location.origin,
+                              ).href,
+                              "Line link copied",
+                            )
+                          }
+                        >
+                          <Link2 />
+                        </Button>
+                      )}
                     </div>
                   ))
                 : search

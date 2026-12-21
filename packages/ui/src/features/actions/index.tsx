@@ -1,3 +1,13 @@
+import { Badge } from "@/components/ui/badge";
+import {
+  Empty,
+  EmptyMedia,
+  EmptyHeader,
+  EmptyTitle,
+  EmptyDescription,
+} from "@/components/ui/empty";
+import { cn } from "@/lib/utils";
+import { RunMenu, useCopy } from "./run-menu";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Field, FieldLabel, FieldSet } from "@/components/ui/field";
 import { Disclosure } from "@/components/ui/collapsible";
@@ -12,7 +22,13 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { JobGraph, StatusIcon, type Job, type Timings } from "./graph";
+import {
+  duration,
+  JobGraph,
+  StatusIcon,
+  type Job,
+  type Timings,
+} from "./graph";
 import { RunFilters, useFilters } from "./filters";
 import { InputFields, enteredInputs, type DispatchForm } from "./inputs";
 import { Logs } from "./logs";
@@ -26,7 +42,22 @@ import {
 } from "./dispatch";
 import { useContext, useEffect, useRef, useState } from "react";
 import {
+  ArrowLeft,
+  ArrowRight,
   ChevronDown,
+  GitPullRequest,
+  GitMerge,
+  MousePointer2,
+  LayoutDashboard,
+  RotateCw,
+  RotateCcw,
+  Ban,
+  History as HistoryIcon,
+  CalendarDays,
+  Expand,
+  Shrink,
+  Link2,
+  FileArchive,
   RefreshCw,
   List,
   Clock,
@@ -34,7 +65,6 @@ import {
   FileCode2,
   Play,
   Package,
-  Download,
   GitBranch,
   GitCommitHorizontal,
   Workflow,
@@ -47,6 +77,7 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   endpoint,
   navigate,
+  useLocation,
   useRequest,
   type Refs,
   type Repository,
@@ -190,14 +221,13 @@ function Author({ author, actor }: { author?: string; actor?: Actor }) {
 
 function Elapsed({ start, end }: { start: number; end?: number }) {
   if (!end || end < start) return null;
-  const seconds = Math.floor((end - start) / 1000);
+  const elapsed = duration({ started_ms: start, finished_ms: end });
   return (
     <span
-      className="inline-flex items-center gap-1 text-xs text-muted-foreground"
+      className="inline-flex items-center gap-1 text-xs tabular-nums text-muted-foreground"
       title="Time from queue to completion"
     >
-      <Clock size={13} aria-hidden /> {Math.floor(seconds / 60)}m {seconds % 60}
-      s
+      <Clock size={13} aria-hidden /> {elapsed}
     </span>
   );
 }
@@ -206,7 +236,9 @@ function Revision({
   source,
   author,
   actor,
+  compact,
 }: {
+  compact?: boolean;
   source: Source;
   author?: string;
   actor?: Actor;
@@ -215,7 +247,10 @@ function Revision({
     <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
       <Author author={author} actor={actor} />
       {actor && author && (
-        <span className="max-w-full truncate" title={"Git author: " + author}>
+        <span
+          className="max-w-full overflow-hidden text-ellipsis whitespace-nowrap"
+          title={"Git author: " + author}
+        >
           Commit by <bdi>{author}</bdi>
         </span>
       )}
@@ -232,7 +267,7 @@ function Revision({
         <GitCommitHorizontal size={14} aria-hidden="true" />
         {source.commit.slice(0, 8)}
       </span>
-      <RelativeTime value={source.queued_ms} />
+      {!compact && <RelativeTime value={source.queued_ms} />}
     </div>
   );
 }
@@ -813,6 +848,7 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
     repo.id,
   );
   const filters = useFilters(repo);
+  const [find, setFind] = useState("");
   const history = useRequest<History>(
     endpoint(repo, "actions/runs", { before, ...filters.values }),
     repo.id,
@@ -867,6 +903,14 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
   // Recovery uses the captured revision even if discovery fails or the file disappears.
   for (const path of saved.keys()) workflows.set(path, null);
   const selectedPath = filters.values.workflow;
+  const visiblePaths = [...workflows.keys()].filter(
+    (path) =>
+      path
+        .split("/")
+        .at(-1)
+        ?.toLowerCase()
+        .includes(find.trim().toLowerCase()) || saved.has(path),
+  );
   const selected =
     selectedPath && workflows.has(selectedPath) ? selectedPath : undefined;
   const submission = selected ? saved.get(selected) : undefined;
@@ -874,16 +918,21 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
   const commit = submission?.body.expected_commit ?? discovery?.commit;
   const manual = !!(form && "inputs" in form);
   return (
-    <div className="grid items-start gap-6 md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
-      <section className="grid min-w-0 gap-3">
-        <h2 className="font-semibold">Workflows</h2>
-        <Link
-          href={filters.href({ workflow: undefined })}
-          aria-current={selectedPath ? undefined : "page"}
-          className="flex items-center gap-2 rounded-md border-l-3 border-transparent px-2.5 py-2 text-sm font-medium hover:bg-muted aria-[current=page]:border-info aria-[current=page]:bg-secondary aria-[current=page]:text-foreground"
-        >
-          <List className="size-4" aria-hidden /> All workflows
-        </Link>
+    <div className="grid min-w-0 grid-cols-1 items-start gap-4 max-sm:px-2 md:grid-cols-[13rem_minmax(0,1fr)] lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-8">
+      <section className="grid min-w-0 gap-1">
+        <div className="flex items-center justify-between gap-2 md:mb-1 md:grid md:justify-stretch">
+          <h1 className="flex h-8 items-center gap-2 text-lg font-semibold tracking-tight">
+            <Workflow className="size-5" aria-hidden />
+            Actions
+          </h1>
+          <Link
+            href={filters.href({ workflow: undefined })}
+            aria-current={selectedPath ? undefined : "page"}
+            className="flex items-center gap-2 rounded-md border-l-3 border-transparent px-2.5 py-2 text-sm font-medium hover:bg-muted aria-[current=page]:border-info aria-[current=page]:bg-secondary aria-[current=page]:text-foreground"
+          >
+            <List className="size-4" aria-hidden /> All workflows
+          </Link>
+        </div>
         {writer &&
           receipts?.map((id) =>
             records?.some((entry) => entry.body.submission_id === id) ? null : (
@@ -918,8 +967,36 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
             ) : null
           }
         </Result>
-        <nav aria-label="Workflow files" className="grid min-w-0 gap-1">
-          {Array.from(workflows.keys(), (path) => (
+        <h2 className="flex items-center justify-between border-t px-2.5 pt-2 pb-1 md:mt-2 md:pt-3 text-xs font-medium text-muted-foreground">
+          Workflows
+          {!!workflows.size && (
+            <Badge variant="secondary">{workflows.size}</Badge>
+          )}
+        </h2>
+        {(workflows.size > 6 || find) && (
+          <Input
+            type="search"
+            aria-label="Find a workflow file"
+            placeholder="Find a workflow…"
+            value={find}
+            onChange={(e) => setFind(e.target.value)}
+          />
+        )}
+        <nav
+          aria-label="Workflow files"
+          className={cn(
+            "grid max-h-32 min-w-0 auto-rows-max gap-0.5 overflow-y-auto md:max-h-[60vh]",
+            !saved.size &&
+              workflows.size > 1 &&
+              "min-[360px]:max-md:grid-cols-2",
+          )}
+        >
+          {find && !visiblePaths.length && (
+            <p className="p-2 text-xs text-muted-foreground">
+              No matching workflow files.
+            </p>
+          )}
+          {visiblePaths.map((path) => (
             <Button
               variant="ghost"
               key={path}
@@ -939,7 +1016,9 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                 className="shrink-0 text-muted-foreground"
                 aria-hidden
               />
-              <span className="truncate">{path.split("/").at(-1)}</span>
+              <span className="truncate" title={path}>
+                {path.split("/").at(-1)}
+              </span>
               {saved.has(path) && (
                 <span className="text-xs text-info">Unconfirmed</span>
               )}
@@ -948,8 +1027,8 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
         </nav>
       </section>
       <section className="grid min-w-0 gap-3">
-        <div className="flex items-center justify-between">
-          <h2 className="font-semibold wrap-anywhere">
+        <div className="flex min-h-8 items-center justify-between gap-2">
+          <h2 className="text-lg font-semibold tracking-tight wrap-anywhere">
             {selectedPath
               ? "Runs for " + selectedPath.split("/").at(-1)
               : "Workflow runs"}
@@ -1026,114 +1105,218 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
               Dispatch requires write access to an active repository.
             </p>
           ))}
-        <RunFilters filters={filters} />
-        <Result state={history}>
-          {(data) => (
-            <>
-              {data.runs.length ? (
-                <ol className="divide-y rounded-lg border">
-                  {data.runs.map((r) => (
-                    <li key={r.id}>
-                      <Link
-                        className="group flex min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-3 hover:bg-muted"
-                        href={repoHref(repo, { view: "actions", run: r.id })}
-                      >
-                        <div className="flex min-w-0 flex-1 items-start gap-3 text-foreground">
-                          <StatusIcon state={r.status} size={20} />
-                          <div className="grid min-w-0 gap-1.5">
-                            <strong
-                              className="truncate text-sm group-hover:text-info"
-                              title={r.revision?.title}
-                            >
-                              {r.revision?.title || r.path.split("/").at(-1)}
-                            </strong>
-                            <div className="flex flex-wrap gap-1.5 text-xs text-muted-foreground">
-                              {r.revision?.title && (
-                                <span>{r.path.split("/").at(-1)} ·</span>
-                              )}
-                              <span>
-                                {
-                                  {
-                                    push: "Push",
-                                    pull_request: "Pull request",
-                                    merge_group: "Merge queue",
-                                    workflow_dispatch: "Manual dispatch",
-                                  }[r.trigger]
-                                }
-                              </span>
+        <div className="min-w-0">
+          <RunFilters filters={filters} />
+          <Result state={history}>
+            {(data) => (
+              <>
+                {data.runs.length ? (
+                  <ol className="divide-y rounded-b-lg border">
+                    {data.runs.map((r) => {
+                      const event = {
+                        push: ["Push", GitBranch],
+                        pull_request: ["Pull request", GitPullRequest],
+                        merge_group: ["Merge queue", GitMerge],
+                        workflow_dispatch: ["Manual dispatch", MousePointer2],
+                      } as const;
+                      const [trigger, Icon] = event[r.trigger];
+                      return (
+                        <li
+                          key={r.id}
+                          className="group flex min-w-0 items-center gap-1 pr-2 hover:bg-muted/50"
+                        >
+                          <Link
+                            className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3.5"
+                            href={filters.run(r.id)}
+                          >
+                            <div className="flex min-w-0 flex-1 basis-72 items-start gap-3 text-foreground">
+                              <StatusIcon state={r.status} size={19} />
+                              <div className="grid min-w-0 gap-1.5">
+                                <strong
+                                  className="line-clamp-2 text-sm wrap-anywhere group-hover:text-info sm:line-clamp-1"
+                                  title={r.revision?.title}
+                                >
+                                  {r.revision?.title ||
+                                    r.path.split("/").at(-1)}
+                                </strong>
+                                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                                  {r.revision?.title && (
+                                    <>
+                                      <span className="max-w-52 overflow-hidden text-ellipsis whitespace-nowrap">
+                                        {r.path.split("/").at(-1)}
+                                      </span>
+                                      <span aria-hidden>·</span>
+                                    </>
+                                  )}
+                                  <span className="inline-flex items-center gap-1">
+                                    <Icon className="size-3.5" aria-hidden />
+                                    {trigger}
+                                  </span>
+                                  {r.attempt && r.attempt > 1 && (
+                                    <Badge variant="outline">
+                                      <HistoryIcon />
+                                      Attempt {r.attempt}
+                                    </Badge>
+                                  )}
+                                </div>
+                                <Revision
+                                  actor={r.actor}
+                                  source={r}
+                                  author={r.revision?.author}
+                                  compact
+                                />
+                              </div>
                             </div>
-                            <Revision
-                              actor={r.actor}
-                              source={r}
-                              author={r.revision?.author}
-                            />
-                          </div>
-                        </div>
-                        <div className="grid justify-items-end gap-1 text-foreground">
-                          <span className="text-xs font-medium capitalize">
-                            {r.status === "executing"
-                              ? "In progress"
-                              : r.status.replaceAll("_", " ")}
-                          </span>
-                          <Elapsed start={r.queued_ms} end={r.finished_ms} />
-                          {r.attempt && r.attempt > 1 && (
-                            <span className="text-xs text-muted-foreground">
-                              Attempt {r.attempt}
-                            </span>
-                          )}
-                          {!r.execution_enabled && active(r.status) && (
-                            <span className="text-xs text-muted-foreground">
-                              No approved executor
-                            </span>
-                          )}
-                        </div>
-                      </Link>
-                    </li>
-                  ))}
-                </ol>
-              ) : (
-                <p className="rounded-lg border p-6 text-center text-sm text-muted-foreground">
-                  {filters.active
-                    ? "No matching runs on this page."
-                    : "No workflow runs on this page."}
-                </p>
-              )}
-              <nav className="flex gap-4 text-sm" aria-label="Run history">
-                {before && <Link href={filters.href()}>Latest runs</Link>}
-                {data.next && (
-                  <Link href={filters.href({ before: data.next })}>
-                    Older runs →
-                  </Link>
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pl-8 text-xs text-muted-foreground sm:grid sm:justify-items-end sm:pl-0">
+                              <span className="inline-flex items-center gap-1.5">
+                                <CalendarDays
+                                  className="size-3.5"
+                                  aria-hidden
+                                />
+                                <RelativeTime value={r.queued_ms} />
+                              </span>
+                              <Elapsed
+                                start={r.queued_ms}
+                                end={r.finished_ms}
+                              />
+                              <span
+                                className={
+                                  r.finished_ms
+                                    ? "sr-only"
+                                    : "font-medium text-foreground"
+                                }
+                              >
+                                {r.status === "executing"
+                                  ? "In progress"
+                                  : r.status.replaceAll("_", " ")}
+                              </span>
+                              {!r.execution_enabled && active(r.status) && (
+                                <span>No approved executor</span>
+                              )}
+                            </div>
+                          </Link>
+                          <RunMenu repo={repo} run={r.id} source={r} />
+                        </li>
+                      );
+                    })}
+                  </ol>
+                ) : (
+                  <Empty className="rounded-t-none border border-solid py-12">
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <Workflow />
+                      </EmptyMedia>
+                      <EmptyTitle>
+                        {filters.active
+                          ? "No matching runs on this page."
+                          : "No workflow runs on this page."}
+                      </EmptyTitle>
+                      <EmptyDescription>
+                        {data.next
+                          ? "Older runs may match these filters."
+                          : filters.active
+                            ? "Try a different branch, event or status."
+                            : "Runs will appear here when a workflow starts."}
+                      </EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
                 )}
-              </nav>
-            </>
-          )}
-        </Result>
+                {(before || data.next) && (
+                  <nav
+                    className="mt-4 flex justify-center gap-2"
+                    aria-label="Run history"
+                  >
+                    {before && (
+                      <Button asChild variant="outline" size="sm">
+                        <Link href={filters.href()}>
+                          <ArrowLeft data-icon="inline-start" />
+                          Latest runs
+                        </Link>
+                      </Button>
+                    )}
+                    {data.next && (
+                      <Button asChild variant="outline" size="sm">
+                        <Link href={filters.href({ before: data.next })}>
+                          Older runs <ArrowRight data-icon="inline-end" />
+                        </Link>
+                      </Button>
+                    )}
+                  </nav>
+                )}
+              </>
+            )}
+          </Result>
+        </div>
       </section>
     </div>
   );
 }
 
 function Run({ repo, csrf, id }: Props & { id: string }) {
-  const [job, setJob] = useState<string>();
+  const filters = useFilters(repo);
+  const location = new URL(useLocation(), window.location.origin);
+  const job = location.searchParams.get("job");
+  const requested = Number(location.searchParams.get("attempt"));
+  const historical =
+    Number.isInteger(requested) && requested > 0 && requested <= 4294967295
+      ? requested
+      : undefined;
+  const cursor = Number(location.searchParams.get("cursor"));
+  const match = location.hash.match(/^#L([1-9]\d*)$/);
+  const line = match ? Number(match[1]) : undefined;
+  const invalid =
+    (location.searchParams.has("attempt") && !historical) ||
+    !Number.isSafeInteger(cursor) ||
+    cursor < 0 ||
+    (line !== undefined &&
+      (!job || !historical || !Number.isSafeInteger(line)));
   const title = useRef<HTMLHeadingElement>(null);
-  function selectJob(id: string) {
-    setJob(id);
+  const summary = useRef<HTMLElement>(null);
+  const [expanded, expand] = useState(false);
+  const { copy, feedback } = useCopy();
+  function selectJob(name: string) {
+    navigate(filters.run(id, historical, name));
     requestAnimationFrame(() => title.current?.focus());
   }
-  const [historical, selectAttempt] = useState<number>();
+  function showSummary() {
+    expand(false);
+    requestAnimationFrame(() => summary.current?.focus());
+  }
   const account = useContext(RequestIdentity);
   const [downloading, setDownloading] = useState<string>();
   const [downloadError, setDownloadError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const capture = useRequestLifetime({ scope: repo.id, route: true });
+  const capture = useRequestLifetime({
+    scope: JSON.stringify([repo.id, id, historical]),
+    reset: () => {
+      setDownloading(undefined);
+      setBusy(false);
+      setError(undefined);
+      setDownloadError(undefined);
+      expand(false);
+    },
+  });
   const detail = useRequest<Detail>(
-    endpoint(repo, `actions/runs/${id}`, { attempt: historical?.toString() }),
+    invalid
+      ? null
+      : endpoint(repo, `actions/runs/${id}`, {
+          attempt: historical?.toString(),
+        }),
     repo.id,
     undefined,
     { interval: (d) => (active(d.status) ? 3000 : null) },
   );
+  useEffect(() => {
+    if (job && !line) title.current?.focus();
+  }, [job, line, detail.data?.run.key.attempt]);
+  if (invalid)
+    return (
+      <p role="alert">
+        Invalid run link.{" "}
+        <Link href={filters.run(id)}>View the latest attempt</Link>
+      </p>
+    );
   async function download(artifact: Artifact, attempt: number) {
     const lifetime = capture();
     setDownloading(artifact.id);
@@ -1168,8 +1351,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
     }
   }
   function showAttempt(attempt?: number) {
-    selectAttempt(attempt);
-    setJob(undefined);
+    navigate(filters.run(id, attempt));
     setError(undefined);
     setDownloadError(undefined);
   }
@@ -1210,7 +1392,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
       } else {
         request.confirm(await response.json());
         if (!lifetime.current()) return;
-        setJob(undefined);
+        if (job) navigate(filters.run(id));
         setDownloadError(undefined);
       }
       // Always reload the authoritative attempt. A competing writer can win
@@ -1252,16 +1434,31 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
   return (
     <>
       <Link
-        className="text-sm underline"
-        href={repoHref(repo, { view: "actions" })}
+        className="inline-flex w-fit items-center gap-1.5 text-sm font-medium"
+        href={filters.back}
       >
+        <ArrowLeft className="size-4" aria-hidden />
         All workflow runs
       </Link>
       <Result state={detail}>
         {(data) => {
           const attempt = data.run.key.attempt;
-          const selected =
-            data.jobs?.find((j) => j.id === job) ?? data.jobs?.[0];
+          const selected = job
+            ? data.jobs?.find((j) => j.id === job)
+            : data.jobs?.[0];
+          const focused = expanded && !!selected;
+          const status =
+            data.executor_jobs?.length && data.status === "queued"
+              ? "executing"
+              : data.status;
+          const pinned = selected
+            ? repoHref(repo, {
+                view: "actions",
+                run: id,
+                attempt: String(attempt),
+                job: selected.id,
+              })
+            : "";
           const failedJobs =
             data.jobs?.filter((j) =>
               ["failure", "timed_out", "invalid_workflow"].includes(j.state),
@@ -1270,138 +1467,155 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
           const origin = selected ? data.reused_jobs?.[selected.id] : undefined;
           return (
             <div className="grid min-w-0 grid-cols-1 gap-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="grid min-w-0 gap-2">
-                  <h2 className="wrap-anywhere text-xl font-semibold">
-                    {data.revision?.title || data.run.path}
-                  </h2>
-                  <span className="text-xs text-muted-foreground">
-                    {data.run.pull ? (
-                      <>
-                        <Link
-                          className="underline"
-                          href={repoHref(repo, {
-                            view: "pulls",
-                            pull: String(data.run.pull.number),
-                          })}
-                        >
-                          Pull request #{data.run.pull.number}
-                        </Link>
-                        {typeof data.run.pull.activity === "object" ? (
-                          <>
-                            {" · Queue candidate on "}
-                            <code
-                              title={
-                                data.run.pull.activity.merge_group.publication
-                                  .prefix
-                              }
-                            >
-                              {data.run.pull.activity.merge_group.publication.prefix.slice(
-                                0,
-                                8,
-                              )}
-                            </code>
-                          </>
-                        ) : (
-                          <>
-                            {" · Merge of base "}
-                            <code title={data.run.pull.base_oid}>
-                              {data.run.pull.base_oid.slice(0, 8)}
-                            </code>
-                          </>
-                        )}
-                        {" and head "}
-                        <code title={data.run.pull.head_oid}>
-                          {data.run.pull.head_oid.slice(0, 8)}
-                        </code>
-                      </>
-                    ) : data.run.push ? (
-                      "Push"
-                    ) : (
-                      "Manual dispatch"
-                    )}
-                  </span>
-                  <Revision
-                    actor={data.actor}
-                    source={data.run}
-                    author={data.revision?.author}
-                  />
-                  <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-                    Attempt {attempt}
-                    <Elapsed
-                      start={data.run.queued_ms}
-                      end={data.finished_ms}
+              <header className="flex min-w-0 flex-wrap items-start justify-between gap-4 border-b pb-5">
+                <div className="grid min-w-0 flex-1 basis-96 gap-2.5">
+                  <h1 className="flex min-w-0 items-start gap-2.5 text-xl font-semibold tracking-tight sm:text-2xl">
+                    <span className="mt-1 inline-flex">
+                      <StatusIcon state={status} size={23} />
+                    </span>
+                    <span className="min-w-0 wrap-anywhere">
+                      {data.revision?.title || data.run.path}
+                    </span>
+                  </h1>
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+                    <span className="text-xs text-muted-foreground">
+                      {data.run.pull ? (
+                        <>
+                          <Link
+                            className="underline"
+                            href={repoHref(repo, {
+                              view: "pulls",
+                              pull: String(data.run.pull.number),
+                            })}
+                          >
+                            Pull request #{data.run.pull.number}
+                          </Link>
+                          {typeof data.run.pull.activity === "object" ? (
+                            <>
+                              {" · Queue candidate on "}
+                              <code
+                                title={
+                                  data.run.pull.activity.merge_group.publication
+                                    .prefix
+                                }
+                              >
+                                {data.run.pull.activity.merge_group.publication.prefix.slice(
+                                  0,
+                                  8,
+                                )}
+                              </code>
+                            </>
+                          ) : (
+                            <>
+                              {" · Merge of base "}
+                              <code title={data.run.pull.base_oid}>
+                                {data.run.pull.base_oid.slice(0, 8)}
+                              </code>
+                            </>
+                          )}
+                          {" and head "}
+                          <code title={data.run.pull.head_oid}>
+                            {data.run.pull.head_oid.slice(0, 8)}
+                          </code>
+                        </>
+                      ) : data.run.push ? (
+                        "Push"
+                      ) : (
+                        "Manual dispatch"
+                      )}
+                    </span>
+                    <Revision
+                      actor={data.actor}
+                      source={data.run}
+                      author={data.revision?.author}
                     />
-                    {attempt > 1 && (
-                      <Button
-                        variant="link"
-                        size="xs"
-                        className="px-0"
-                        disabled={busy || !!downloading}
-                        onClick={() => showAttempt(attempt - 1)}
-                      >
-                        Previous attempt
-                      </Button>
-                    )}
-                    {historical !== undefined && (
-                      <Button
-                        variant="link"
-                        size="xs"
-                        className="px-0"
-                        disabled={busy || !!downloading}
-                        onClick={() => showAttempt()}
-                      >
-                        Latest attempt
-                      </Button>
-                    )}
                   </div>
                 </div>
-
-                {write &&
-                  !repo.archived &&
-                  historical === undefined &&
-                  !active(data.status) &&
-                  !data.run.pull &&
-                  !data.run.push &&
-                  (data.source === "retained" &&
-                  data.run.source_expires_ms > Date.now() ? (
-                    <div className="flex flex-wrap gap-2">
-                      {data.status === "failure" &&
-                        data.jobs?.some((j) => j.state === "failure") && (
-                          <Button
-                            disabled={busy || !!downloading}
-                            onClick={() => rerun(attempt, true)}
-                          >
-                            Re-run failed jobs
-                          </Button>
-                        )}
-                      <Button
-                        disabled={busy || !!downloading}
-                        variant="outline"
-                        onClick={() => rerun(attempt)}
-                      >
-                        Re-run jobs
-                      </Button>
-                    </div>
-                  ) : (
-                    <span className="text-sm text-muted-foreground">
-                      Source expired
-                    </span>
-                  ))}
-                {write &&
-                  !repo.archived &&
-                  historical === undefined &&
-                  active(data.status) &&
-                  data.status !== "cancelling" && (
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <Badge variant="secondary">
+                    <HistoryIcon aria-hidden />
+                    Attempt {attempt}
+                  </Badge>
+                  {attempt > 1 && (
                     <Button
-                      disabled={busy}
-                      variant="outline"
-                      onClick={() => cancel(attempt)}
+                      variant="link"
+                      size="xs"
+                      className="px-0"
+                      disabled={busy || !!downloading}
+                      onClick={() => showAttempt(attempt - 1)}
                     >
-                      Cancel run
+                      <ArrowLeft data-icon="inline-start" />
+                      Previous attempt
                     </Button>
                   )}
-              </div>
+                  {historical !== undefined && (
+                    <Button
+                      variant="link"
+                      size="xs"
+                      className="px-0"
+                      disabled={busy || !!downloading}
+                      onClick={() => showAttempt()}
+                    >
+                      Latest attempt
+                      <ArrowRight data-icon="inline-end" />
+                    </Button>
+                  )}
+
+                  {write &&
+                    !repo.archived &&
+                    historical === undefined &&
+                    !active(data.status) &&
+                    !data.run.pull &&
+                    !data.run.push &&
+                    (data.source === "retained" &&
+                    data.run.source_expires_ms > Date.now() ? (
+                      <div className="flex flex-wrap gap-2">
+                        {data.status === "failure" &&
+                          data.jobs?.some((j) => j.state === "failure") && (
+                            <Button
+                              disabled={busy || !!downloading}
+                              onClick={() => rerun(attempt, true)}
+                            >
+                              <RotateCcw data-icon="inline-start" />
+                              Re-run failed jobs
+                            </Button>
+                          )}
+                        <Button
+                          disabled={busy || !!downloading}
+                          variant="outline"
+                          onClick={() => rerun(attempt)}
+                        >
+                          <RotateCw data-icon="inline-start" />
+                          Re-run jobs
+                        </Button>
+                      </div>
+                    ) : (
+                      <span className="text-sm text-muted-foreground">
+                        Source expired
+                      </span>
+                    ))}
+                  {write &&
+                    !repo.archived &&
+                    historical === undefined &&
+                    active(data.status) &&
+                    data.status !== "cancelling" && (
+                      <Button
+                        disabled={busy}
+                        variant="outline"
+                        onClick={() => cancel(attempt)}
+                      >
+                        <Ban data-icon="inline-start" />
+                        Cancel run
+                      </Button>
+                    )}
+                  <RunMenu
+                    repo={repo}
+                    run={id}
+                    source={data.run}
+                    attempt={historical}
+                  />
+                </div>
+              </header>
               {error && <p role="alert">{error}</p>}
               {data.status === "check_limit" && (
                 <p role="alert" className="rounded-md bg-muted p-3 text-sm">
@@ -1415,233 +1629,433 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   cannot start.
                 </p>
               )}
-              <section aria-label="Run summary" className="grid min-w-0 gap-2">
-                <h2 className="font-semibold">Summary</h2>
-                <dl className="grid grid-cols-2 gap-4 rounded-lg border p-4 text-sm sm:grid-cols-[1fr_2fr_1fr_1fr]">
-                  <div className="grid gap-1">
-                    <dt className="text-xs text-muted-foreground">Status</dt>
-                    <dd>
-                      <Status
-                        status={
-                          data.executor_jobs?.length && data.status === "queued"
-                            ? "executing"
-                            : data.status
-                        }
-                      />
-                    </dd>
-                  </div>
-                  <div className="grid min-w-0 gap-1">
-                    <dt className="text-xs text-muted-foreground">Workflow</dt>
-                    <dd className="truncate">
-                      <Link
-                        href={repoHref(repo, {
-                          view: "actions",
-                          workflow: data.run.path,
-                        })}
+              <div
+                className={cn(
+                  "grid min-w-0 items-start gap-6",
+                  !focused &&
+                    "md:grid-cols-[12rem_minmax(0,1fr)] lg:grid-cols-[14rem_minmax(0,1fr)] lg:gap-8",
+                )}
+              >
+                {!focused && (
+                  <nav
+                    aria-label="Run navigation"
+                    className="grid min-w-0 gap-2 md:sticky md:top-20"
+                  >
+                    <Button
+                      variant="ghost"
+                      className="w-full justify-start"
+                      onClick={showSummary}
+                    >
+                      <LayoutDashboard data-icon="inline-start" />
+                      Summary
+                    </Button>
+                    {!!data.jobs?.length && (
+                      <>
+                        <h2 className="flex items-center justify-between border-t px-2.5 pt-3 text-xs font-medium text-muted-foreground">
+                          Jobs
+                          <Badge variant="secondary">{data.jobs.length}</Badge>
+                        </h2>
+                        <div className="grid min-w-0 max-h-40 auto-rows-max gap-1 overflow-y-auto md:max-h-[52vh]">
+                          {data.jobs.map((j, i) => {
+                            const state = data.executor_jobs?.includes(j.id)
+                              ? "executing"
+                              : j.state;
+                            return (
+                              <Button
+                                key={j.id}
+                                variant="ghost"
+                                className="h-auto min-h-9 w-full min-w-0 justify-start gap-2 border-l-3 px-2 py-2 text-left aria-pressed:border-l-info aria-pressed:bg-secondary"
+                                aria-pressed={selected?.id === j.id}
+                                aria-label={"View job " + j.id}
+                                aria-description={state.replaceAll("_", " ")}
+                                title={
+                                  j.id + " · " + state.replaceAll("_", " ")
+                                }
+                                onClick={() => selectJob(j.id)}
+                              >
+                                <StatusIcon state={state} />
+                                <span className="grid min-w-0 flex-1 gap-0.5">
+                                  <span className="truncate">{j.id}</span>
+                                  {!!j.needs.length && (
+                                    <span className="truncate text-xs font-normal text-muted-foreground">
+                                      Needs {j.needs.join(", ")}
+                                    </span>
+                                  )}
+                                </span>
+                                {data.timings?.[i]?.finished_ms != null && (
+                                  <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">
+                                    {duration(data.timings[i])}
+                                  </span>
+                                )}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
+                    <div className="grid min-w-0 border-t pt-2">
+                      <Button
+                        asChild
+                        variant="ghost"
+                        className="w-full min-w-0 justify-start"
                       >
-                        {data.run.path}
-                      </Link>
-                    </dd>
-                  </div>
-                  <div className="grid gap-1">
-                    <dt className="text-xs text-muted-foreground">
-                      Jobs passed
-                    </dt>
-                    <dd>
-                      {data.jobs
-                        ? data.jobs.filter((j) => j.state === "success")
-                            .length +
-                          " / " +
-                          data.jobs.length
-                        : "—"}
-                    </dd>
-                  </div>
-                  <div className="grid gap-1">
-                    <dt className="text-xs text-muted-foreground">Artifacts</dt>
-                    <dd>{data.artifacts?.length ?? 0}</dd>
-                  </div>
-                </dl>
-              </section>
-              {data.jobs && selected && (
-                <JobGraph
-                  jobs={data.jobs}
-                  timings={data.timings}
-                  selected={selected}
-                  executing={data.executor_jobs}
-                  select={selectJob}
-                />
-              )}
-              {!!failedJobs.length && (
-                <section
-                  aria-label="Annotations"
-                  className="grid min-w-0 gap-2"
-                >
-                  <h2 className="font-semibold">
-                    Annotations{" "}
-                    <span className="text-sm font-normal text-muted-foreground">
-                      · {failedJobs.length}{" "}
-                      {failedJobs.length === 1 ? "error" : "errors"}
-                    </span>
-                  </h2>
-                  <ul className="divide-y overflow-hidden rounded-lg border">
-                    {failedJobs.map((j) => {
-                      const workflow = j.workflow ?? data.run.path;
-                      const line =
-                        data.revision?.job_lines?.[data.jobs?.indexOf(j) ?? -1];
-                      return (
-                        <li
-                          key={j.id}
-                          className="flex min-w-0 flex-wrap items-center gap-2 border-l-3 border-l-destructive px-4 py-3 text-sm"
+                        <Link
+                          href={repoHref(repo, {
+                            rev: data.run.commit,
+                            path: encodePath(data.run.path),
+                            kind: "Blob",
+                          })}
                         >
-                          <CircleAlert
-                            aria-hidden
-                            size={17}
-                            className="text-destructive"
+                          <FileCode2 data-icon="inline-start" />
+                          Workflow file
+                        </Link>
+                      </Button>
+                      <Button
+                        asChild
+                        variant="ghost"
+                        className="w-full min-w-0 justify-start"
+                      >
+                        <Link
+                          href={repoHref(repo, {
+                            view: "commit",
+                            rev: data.run.commit,
+                          })}
+                        >
+                          <GitCommitHorizontal data-icon="inline-start" />
+                          View commit
+                        </Link>
+                      </Button>
+                    </div>
+                  </nav>
+                )}
+                <div className="grid min-w-0 grid-cols-1 gap-5">
+                  {!focused && (
+                    <>
+                      <section
+                        aria-label="Run summary"
+                        ref={summary}
+                        tabIndex={-1}
+                        className="grid min-w-0 scroll-mt-24 gap-2"
+                      >
+                        <h2 className="sr-only">Summary</h2>
+                        <dl className="grid grid-cols-2 gap-4 rounded-lg border px-4 py-3.5 text-sm lg:grid-cols-[1fr_1.7fr_1fr_1fr_1fr]">
+                          <div className="grid gap-1">
+                            <dt className="text-xs text-muted-foreground">
+                              Status
+                            </dt>
+                            <dd>
+                              <Status status={status} />
+                            </dd>
+                          </div>
+                          <div className="grid min-w-0 gap-1">
+                            <dt className="text-xs text-muted-foreground">
+                              Workflow
+                            </dt>
+                            <dd className="truncate">
+                              <Link
+                                href={repoHref(repo, {
+                                  view: "actions",
+                                  workflow: data.run.path,
+                                })}
+                              >
+                                {data.run.path}
+                              </Link>
+                            </dd>
+                          </div>
+                          <div className="grid gap-1">
+                            <dt className="text-xs text-muted-foreground">
+                              Duration
+                            </dt>
+                            <dd>
+                              {data.finished_ms ? (
+                                <Elapsed
+                                  start={data.run.queued_ms}
+                                  end={data.finished_ms}
+                                />
+                              ) : active(status) ? (
+                                "In progress"
+                              ) : (
+                                "—"
+                              )}
+                            </dd>
+                          </div>
+                          <div className="grid gap-1">
+                            <dt className="text-xs text-muted-foreground">
+                              Jobs passed
+                            </dt>
+                            <dd>
+                              {data.jobs
+                                ? data.jobs.filter((j) => j.state === "success")
+                                    .length +
+                                  " / " +
+                                  data.jobs.length
+                                : "—"}
+                            </dd>
+                          </div>
+                          <div className="grid gap-1">
+                            <dt className="text-xs text-muted-foreground">
+                              Artifacts
+                            </dt>
+                            <dd>{data.artifacts?.length ?? 0}</dd>
+                          </div>
+                        </dl>
+                      </section>
+                      {data.jobs && selected && (
+                        <JobGraph
+                          jobs={data.jobs}
+                          timings={data.timings}
+                          selected={selected}
+                          executing={data.executor_jobs}
+                          select={selectJob}
+                        />
+                      )}
+                      {!!failedJobs.length && (
+                        <section
+                          aria-label="Annotations"
+                          className="grid min-w-0 gap-2"
+                        >
+                          <h2 className="flex items-center gap-2 font-semibold">
+                            <CircleAlert className="size-4" aria-hidden />
+                            Annotations
+                            <Badge variant="destructive">
+                              {failedJobs.length}{" "}
+                              {failedJobs.length === 1 ? "error" : "errors"}
+                            </Badge>
+                          </h2>
+                          <ul className="divide-y overflow-hidden rounded-lg border">
+                            {failedJobs.map((j) => {
+                              const workflow = j.workflow ?? data.run.path;
+                              const line =
+                                data.revision?.job_lines?.[
+                                  data.jobs?.indexOf(j) ?? -1
+                                ];
+                              return (
+                                <li
+                                  key={j.id}
+                                  className="flex min-w-0 flex-wrap items-center gap-2 border-l-3 border-l-destructive px-4 py-3 text-sm"
+                                >
+                                  <CircleAlert
+                                    aria-hidden
+                                    size={17}
+                                    className="text-destructive"
+                                  />
+                                  <strong className="wrap-anywhere">
+                                    {j.id}
+                                  </strong>
+                                  <span>
+                                    {j.state === "timed_out"
+                                      ? "Job timed out"
+                                      : j.state === "invalid_workflow"
+                                        ? "Invalid workflow"
+                                        : "Job failed"}
+                                  </span>
+                                  {!!line && (
+                                    <Link
+                                      className="min-w-0 truncate font-mono text-xs"
+                                      href={
+                                        repoHref(repo, {
+                                          rev: data.run.commit,
+                                          path: encodePath(workflow),
+                                          kind: "Blob",
+                                        }) +
+                                        "#L" +
+                                        line
+                                      }
+                                    >
+                                      {workflow}:{line}
+                                    </Link>
+                                  )}
+                                  <Button
+                                    size="sm"
+                                    variant="link"
+                                    className="ml-auto"
+                                    onClick={() => selectJob(j.id)}
+                                  >
+                                    {write && data.execution_enabled
+                                      ? "View logs"
+                                      : "View job"}
+                                    <ArrowRight data-icon="inline-end" />
+                                  </Button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </section>
+                      )}
+                      {!!data.artifacts?.length && (
+                        <section
+                          className="grid min-w-0 gap-2"
+                          aria-label="Artifacts"
+                        >
+                          <h2 className="flex items-center gap-2 font-semibold">
+                            <Package size={17} aria-hidden />
+                            Artifacts
+                          </h2>
+                          {downloadError && (
+                            <p role="alert" className="wrap-anywhere text-sm">
+                              {downloadError}
+                            </p>
+                          )}
+                          <ul className="divide-y rounded-md border">
+                            {data.artifacts.map((artifact) => (
+                              <li
+                                key={artifact.id}
+                                className="grid min-w-0 grid-cols-1 gap-1 px-4 py-3 text-sm"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <Button
+                                    variant="link"
+                                    disabled={!!downloading}
+                                    className="h-auto min-w-0 justify-start gap-2 p-0 text-left whitespace-normal"
+                                    onClick={() => download(artifact, attempt)}
+                                  >
+                                    <FileArchive
+                                      className="size-4 shrink-0"
+                                      aria-hidden
+                                    />
+                                    <span className="wrap-anywhere">
+                                      {downloading === artifact.id
+                                        ? "Downloading "
+                                        : "Download "}
+                                      {artifact.name}.zip
+                                    </span>
+                                  </Button>
+                                  <span className="text-xs text-muted-foreground">
+                                    {formatBytes(artifact.bytes)} · Expires{" "}
+                                    {date(artifact.expires_ms / 1000)}
+                                  </span>
+                                </div>
+                                <code className="wrap-anywhere text-xs text-muted-foreground">
+                                  sha256:{artifact.sha256}
+                                </code>
+                              </li>
+                            ))}
+                          </ul>
+                        </section>
+                      )}
+                    </>
+                  )}
+                  {job && !selected && (
+                    <p role="alert">
+                      This job is unavailable on this attempt.{" "}
+                      <Button
+                        variant="link"
+                        size="sm"
+                        onClick={() => navigate(filters.run(id, historical))}
+                      >
+                        Show all jobs
+                      </Button>
+                    </p>
+                  )}
+                  {selected && (
+                    <section
+                      aria-label="Job output"
+                      className="grid min-w-0 grid-cols-1 gap-3"
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                        <h2
+                          tabIndex={-1}
+                          ref={title}
+                          className="flex min-w-0 scroll-mt-24 items-center gap-2 font-semibold"
+                        >
+                          <StatusIcon
+                            state={
+                              data.executor_jobs?.includes(selected.id)
+                                ? "executing"
+                                : selected.state
+                            }
                           />
-                          <strong className="wrap-anywhere">{j.id}</strong>
-                          <span>
-                            {j.state === "timed_out"
-                              ? "Job timed out"
-                              : j.state === "invalid_workflow"
-                                ? "Invalid workflow"
-                                : "Job failed"}
+                          <span className="min-w-0 wrap-anywhere">
+                            {selected.id} · {selected.runner}
                           </span>
-                          {!!line && (
-                            <Link
-                              className="min-w-0 truncate font-mono text-xs"
-                              href={
-                                repoHref(repo, {
-                                  rev: data.run.commit,
-                                  path: encodePath(workflow),
-                                  kind: "Blob",
-                                }) +
-                                "#L" +
-                                line
-                              }
+                        </h2>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {feedback && (
+                            <span
+                              role="status"
+                              className="text-xs text-muted-foreground"
                             >
-                              {workflow}:{line}
-                            </Link>
+                              {feedback}
+                            </span>
                           )}
                           <Button
                             size="sm"
-                            variant="link"
-                            className="ml-auto"
-                            onClick={() => selectJob(j.id)}
+                            variant="ghost"
+                            onClick={() =>
+                              copy(
+                                new URL(pinned, window.location.origin).href,
+                                "Job link copied",
+                              )
+                            }
                           >
-                            {write && data.execution_enabled
-                              ? "View logs"
-                              : "View job"}
+                            <Link2 data-icon="inline-start" />
+                            Copy job link
                           </Button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </section>
-              )}
-              {!!data.artifacts?.length && (
-                <section className="grid min-w-0 gap-2" aria-label="Artifacts">
-                  <h2 className="flex items-center gap-2 font-semibold">
-                    <Package size={17} aria-hidden />
-                    Artifacts
-                  </h2>
-                  {downloadError && (
-                    <p role="alert" className="wrap-anywhere text-sm">
-                      {downloadError}
-                    </p>
-                  )}
-                  <ul className="divide-y rounded-md border">
-                    {data.artifacts.map((artifact) => (
-                      <li key={artifact.id} className="grid gap-1 p-3 text-sm">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <Button
-                            variant="link"
-                            disabled={!!downloading}
-                            className="h-auto min-w-0 justify-start gap-2 p-0 text-left whitespace-normal"
-                            onClick={() => download(artifact, attempt)}
+                            size="sm"
+                            variant="outline"
+                            aria-pressed={focused}
+                            onClick={() => {
+                              if (focused) return showSummary();
+                              expand(true);
+                              requestAnimationFrame(() =>
+                                title.current?.focus(),
+                              );
+                            }}
                           >
-                            <Download className="size-4 shrink-0" aria-hidden />
-                            <span className="wrap-anywhere">
-                              {downloading === artifact.id
-                                ? "Downloading "
-                                : "Download "}
-                              {artifact.name}.zip
-                            </span>
+                            {focused ? (
+                              <Shrink data-icon="inline-start" />
+                            ) : (
+                              <Expand data-icon="inline-start" />
+                            )}
+                            {focused ? "Show summary" : "Focus job"}
                           </Button>
-                          <span className="text-xs text-muted-foreground">
-                            {formatBytes(artifact.bytes)} · Expires{" "}
-                            {date(artifact.expires_ms / 1000)}
-                          </span>
                         </div>
-                        <code className="wrap-anywhere text-xs text-muted-foreground">
-                          sha256:{artifact.sha256}
-                        </code>
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              )}
-              {selected && (
-                <div className="grid items-start gap-5 md:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
-                  <section className="grid min-w-0 gap-2">
-                    <h2 className="font-semibold">Jobs</h2>
-                    {data.jobs?.map((j) => (
-                      <Button
-                        variant="ghost"
-                        key={j.id}
-                        className="grid h-auto w-full min-w-0 justify-start gap-1 border-border p-3 text-left whitespace-normal hover:bg-muted aria-pressed:border-info aria-pressed:bg-info/5"
-                        aria-pressed={selected.id === j.id}
-                        onClick={() => selectJob(j.id)}
-                      >
-                        <strong className="wrap-anywhere">{j.id}</strong>
-                        <Status
-                          status={
-                            data.executor_jobs?.includes(j.id)
-                              ? "executing"
-                              : j.state
+                      </div>
+                      {origin && (
+                        <p className="text-sm text-muted-foreground">
+                          Reused from attempt {origin}
+                        </p>
+                      )}
+                      {!write ? (
+                        <p>Viewing job logs requires write access.</p>
+                      ) : !data.execution_enabled ? (
+                        <p>Execution was disabled for this run.</p>
+                      ) : (
+                        <Logs
+                          commit={data.run.commit}
+                          key={JSON.stringify([
+                            attempt,
+                            selected.id,
+                            cursor,
+                            line,
+                          ])}
+                          pinned={pinned}
+                          expanded={focused}
+                          initialCursor={job ? cursor : 0}
+                          selectedLine={job && historical ? line : undefined}
+                          pageLink={(n, pin) =>
+                            filters.run(
+                              id,
+                              pin ? attempt : historical,
+                              selected.id,
+                              n,
+                            )
+                          }
+                          attempt={origin ?? attempt}
+                          repo={repo}
+                          id={id}
+                          job={selected.id}
+                          live={
+                            active(data.status) &&
+                            data.executor_jobs?.includes(selected.id) === true
                           }
                         />
-                        {j.needs.length > 0 && (
-                          <span className="wrap-anywhere text-xs text-muted-foreground">
-                            Needs {j.needs.join(", ")}
-                          </span>
-                        )}
-                      </Button>
-                    ))}
-                  </section>
-                  <section className="grid min-w-0 gap-3">
-                    <h2
-                      tabIndex={-1}
-                      ref={title}
-                      className="scroll-mt-24 wrap-anywhere font-semibold"
-                    >
-                      {selected.id} · {selected.runner}
-                    </h2>
-                    {origin && (
-                      <p className="text-sm text-muted-foreground">
-                        Reused from attempt {origin}
-                      </p>
-                    )}
-                    {!write ? (
-                      <p>Viewing job logs requires write access.</p>
-                    ) : !data.execution_enabled ? (
-                      <p>Execution was disabled for this run.</p>
-                    ) : (
-                      <Logs
-                        commit={data.run.commit}
-                        key={`${attempt}:${selected.id}`}
-                        attempt={origin ?? attempt}
-                        repo={repo}
-                        id={id}
-                        job={selected.id}
-                        live={
-                          active(data.status) &&
-                          data.executor_jobs?.includes(selected.id) === true
-                        }
-                      />
-                    )}
-                  </section>
+                      )}
+                    </section>
+                  )}
                 </div>
-              )}
+              </div>
             </div>
           );
         }}
@@ -1657,11 +2071,7 @@ export default function Actions({
   before,
 }: Props & { run?: string; before?: string }) {
   return (
-    <section className="mx-auto grid max-w-6xl grid-cols-1 gap-5">
-      <h1 className="flex items-center gap-2 text-xl font-semibold">
-        <Workflow aria-hidden="true" size={20} />
-        Actions
-      </h1>
+    <section className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-4">
       {run ? (
         <Run key={run} repo={repo} csrf={csrf} id={run} />
       ) : (

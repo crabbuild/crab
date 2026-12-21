@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useRef } from "react";
 import {
   CheckCircle2,
   Ban,
@@ -7,9 +7,12 @@ import {
   Clock3,
   LoaderCircle,
   Minus,
+  Network,
+  Scan,
   Plus,
   SkipForward,
 } from "lucide-react";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Button } from "@/components/ui/button";
 
 export type Timings = Record<
@@ -54,14 +57,13 @@ export function StatusIcon({
   return <Icon aria-hidden size={size} className={"shrink-0 " + color} />;
 }
 
-function duration(timing: Timings[string] | undefined) {
+export function duration(timing: Timings[string] | undefined) {
   if (!timing) return "";
   const seconds = Math.max(
     0,
     Math.floor(((timing.finished_ms ?? Date.now()) - timing.started_ms) / 1000),
   );
   return (
-    " · " +
     (seconds >= 60 ? Math.floor(seconds / 60) + "m " : "") +
     (seconds % 60) +
     "s"
@@ -95,6 +97,7 @@ export function JobGraph({
   select: (id: string) => void;
 }) {
   const [zoom, setZoom] = useState(100);
+  const viewport = useRef<HTMLElement>(null);
   // The frozen plan is topologically ordered, including expanded matrix legs.
   const nodes = new Map<string, { x: number; y: number }>();
   const counts: number[] = [];
@@ -126,57 +129,90 @@ export function JobGraph({
       ] as const,
   );
   const layout = new Map(positions);
+  const graphWidth = (counts.length - 1) * stride + width;
+  const graphHeight = gutter + (rows - 1) * row + height;
+  function fit() {
+    const node = viewport.current;
+    if (!node) return;
+    const scale = Math.min(
+      (node.clientWidth - 48) / graphWidth,
+      336 / graphHeight,
+      1,
+    );
+    setZoom(Math.max(25, Math.floor(scale * 100)));
+    node.scrollTo(0, 0);
+  }
   return (
     <section
       aria-label="Job graph"
       className="min-w-0 overflow-hidden rounded-lg border"
     >
       <div className="flex flex-wrap items-center justify-between gap-1 border-b px-3 py-1.5">
-        <h3 className="text-sm font-semibold">Job graph</h3>
-        <div className="flex items-center">
+        <h2 className="flex items-center gap-2 text-sm font-semibold">
+          <Network className="size-4" aria-hidden />
+          Job graph
+        </h2>
+        <div className="flex items-center gap-1">
           <Button
-            type="button"
             variant="ghost"
-            size="sm"
-            aria-label="Zoom out"
-            disabled={zoom <= 50}
-            onClick={() => setZoom(zoom - 25)}
+            size="icon-sm"
+            aria-label="Fit graph"
+            title="Fit graph"
+            onClick={fit}
           >
-            <Minus size={14} />
+            <Scan />
           </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-label="Reset zoom"
-            onClick={() => setZoom(100)}
-          >
-            <span aria-live="polite" className="text-xs tabular-nums">
-              {zoom}%
-            </span>
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-label="Zoom in"
-            disabled={zoom >= 175}
-            onClick={() => setZoom(zoom + 25)}
-          >
-            <Plus size={14} />
-          </Button>
+          <ButtonGroup aria-label="Graph zoom">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label="Zoom out"
+              disabled={zoom <= 25}
+              onClick={() => setZoom(Math.max(25, zoom - 25))}
+            >
+              <Minus size={14} />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label="Reset zoom"
+              onClick={() => setZoom(100)}
+            >
+              <span aria-live="polite" className="text-xs tabular-nums">
+                {zoom}%
+              </span>
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label="Zoom in"
+              disabled={zoom >= 175}
+              onClick={() => setZoom(Math.min(175, zoom + 25))}
+            >
+              <Plus size={14} />
+            </Button>
+          </ButtonGroup>
         </div>
       </div>
       <nav
         aria-label="Job dependencies"
-        className="min-w-0 max-h-96 overflow-auto bg-muted/35 p-6"
+        ref={viewport}
+        className="min-w-0 max-h-96 overflow-auto bg-muted/25 p-6"
+        style={{
+          backgroundImage:
+            "radial-gradient(var(--border) 0.8px, transparent 0.8px)",
+          backgroundSize: "14px 14px",
+        }}
       >
         <div
           className="relative mx-auto"
           style={{
             zoom: zoom / 100,
-            width: (counts.length - 1) * stride + width,
-            height: gutter + (rows - 1) * row + height,
+            width: graphWidth,
+            height: graphHeight,
           }}
         >
           <svg
@@ -214,7 +250,8 @@ export function JobGraph({
           {jobs.map((job, i) => {
             const point = layout.get(job.id)!;
             const state = executing?.includes(job.id) ? "running" : job.state;
-            const time = duration(timings?.[i]);
+            const elapsed = duration(timings?.[i]);
+            const time = elapsed && " · " + elapsed;
             const label =
               state.replaceAll("_", " ") +
               time +

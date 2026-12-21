@@ -5,7 +5,7 @@ import {
   InputGroupAddon,
 } from "@/components/ui/input-group";
 import { useState } from "react";
-import { Search, GitBranch, ChevronDown, ListFilter } from "lucide-react";
+import { Search, GitBranch, ChevronDown, ListFilter, X } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -27,8 +27,21 @@ export function useFilters(repo: Parameters<typeof repoHref>[0]) {
   };
   const href = (patch: Partial<typeof values> & { before?: string } = {}) =>
     repoHref(repo, { view: "actions", ...values, ...patch });
+  const before = query.get("before") || undefined;
   return {
     values,
+    // Only propagate known filters. Shared run links omit the viewer's search.
+    run: (id: string, attempt?: number, job?: string, cursor?: number) =>
+      repoHref(repo, {
+        view: "actions",
+        run: id,
+        ...values,
+        before,
+        attempt: attempt?.toString(),
+        job,
+        cursor: cursor?.toString(),
+      }),
+    back: href({ before }),
     href,
     active: Object.values(values).some(Boolean),
     clear: repoHref(repo, { view: "actions" }),
@@ -47,7 +60,7 @@ function FilterMenu({
   change: (v: string) => void;
 }) {
   return (
-    <DropdownMenu>
+    <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>
         <Button variant={value ? "secondary" : "outline"} aria-label={label}>
           {options[value] ?? options[""]}
@@ -82,7 +95,7 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
   return (
     <form
       aria-label="Filter workflow runs"
-      className="flex min-w-0 flex-wrap items-center gap-2"
+      className="flex min-w-0 flex-wrap items-center gap-2 rounded-t-lg border border-b-0 bg-muted/40 px-3 py-2.5"
       onSubmit={(e) => {
         e.preventDefault();
         const data = new FormData(e.currentTarget);
@@ -98,20 +111,20 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
         );
       }}
     >
-      <InputGroup className="min-w-40 flex-1">
+      <InputGroup className="min-w-40 flex-1 basis-52 bg-background">
         <InputGroupInput
           type="search"
           aria-label="Search workflow runs"
           name="q"
           defaultValue={values.q}
           maxLength={120}
-          placeholder="Find a workflow, title or commit"
+          placeholder="Search runs"
         />
         <InputGroupAddon>
           <Search />
         </InputGroupAddon>
       </InputGroup>
-      <InputGroup className="w-36 max-w-full">
+      <InputGroup className="max-w-full flex-1 basis-32 bg-background lg:w-36 lg:flex-none">
         <InputGroupInput
           name="branch"
           aria-label="Filter by branch"
@@ -163,6 +176,7 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
           type="button"
           onClick={() => navigate(clear)}
         >
+          <X data-icon="inline-start" />
           Clear filters
         </Button>
       )}

@@ -11698,7 +11698,43 @@ test("native Actions keeps filters when paging through sparse workflow history",
   await expect(page.getByText("1m 5s")).toBeVisible();
   await page.reload();
   await expect(page.getByLabel("Filter by branch")).toHaveValue("feat/ui");
-  await expect(page.getByText("abc123aa")).toBeVisible();
+  const filtered = page.url();
+  const commit = "abc123" + oid.slice(6);
+  const run = "01941d40-a8b2-74ee-b639-8d0671d97035";
+  await page.route(base + "/runs/" + run + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          key: { run, attempt: 1 },
+          path,
+          commit,
+          reference: "refs/heads/feat/ui",
+          queued_ms: 1000,
+        },
+        status: "failure",
+        jobs: [],
+        execution_enabled: true,
+      },
+    }),
+  );
+  const options = page.getByRole("button", { name: "Run options" });
+  await options.click();
+  await expect(options).toHaveAttribute("aria-expanded", "true");
+  await expect(
+    page.getByRole("heading", { name: "Actions", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("menuitem", { name: "View workflow file" }),
+  ).toHaveAttribute("href", "/team/project/blob/" + commit + "/" + path);
+  await expect(
+    page.getByRole("menuitem", { name: "View commit" }),
+  ).toHaveAttribute("href", "/team/project/commit/" + commit);
+  await page.keyboard.press("Escape");
+  await expect(options).toBeFocused();
+  await page.getByText("abc123aa").click();
+  await expect(page.getByText("Attempt 1", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "All workflow runs" }).click();
+  await expect(page).toHaveURL(filtered);
   await page.getByRole("button", { name: "Clear filters" }).click();
   await expect(page).toHaveURL("/team/project/actions");
 });
@@ -11882,13 +11918,106 @@ test("native Actions re-runs failures and navigates original logs through the jo
   await expect(page.getByText("test attempt 2 step 2")).toBeVisible();
   await page.getByLabel("Search this log page").fill("attempt");
   await expect(page.getByText("[redacted]")).toBeHidden();
+  await page.getByRole("button", { name: "Focus job" }).click();
+  await expect(graph).toBeHidden();
+  await page.getByRole("button", { name: "Show summary" }).click();
+  await expect(page.getByLabel("Search this log page")).toHaveValue("attempt");
   await graph.getByRole("button", { name: "build", exact: true }).click();
   await expect(page.getByText("build attempt 1 step 1")).toBeVisible();
   expect(calls).not.toContain("build attempt 2 step 1");
   await page.setViewportSize({ width: 320, height: 760 });
+  await page.getByRole("button", { name: "Fit graph" }).click();
+  await expect(page.getByRole("button", { name: "Reset zoom" })).not.toHaveText(
+    "100%",
+  );
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     320,
   );
+});
+
+test("native Actions shares a log line pinned to the viewed attempt and reads its original output after a rerun", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  const base = "**/api/repos/team/project/actions/runs/" + id;
+  const job = "test suite[0]";
+  let latest = 2;
+  await page.route(base + "?*", (route) => {
+    const attempt = Number(
+      new URL(route.request().url()).searchParams.get("attempt") ?? latest,
+    );
+    return route.fulfill({
+      json: {
+        run: {
+          key: { run: id, attempt },
+          commit: oid,
+          reference: "refs/heads/main",
+          path: ".github/workflows/build.yaml",
+          queued_ms: 1000,
+        },
+        status: "success",
+        execution_enabled: true,
+        jobs: [
+          { id: job, runner: "ubuntu-latest", state: "success", needs: [] },
+        ],
+        reused_jobs: { [job]: 1 },
+      },
+    });
+  });
+  await page.route(base + "/jobs/*/logs?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const cursor = Number(params.get("cursor"));
+    return route.fulfill({
+      json: {
+        cursor,
+        next: cursor + 1,
+        complete: true,
+        eof: cursor === 1,
+        step: {
+          index: 0,
+          part: cursor,
+          stdout: {
+            lines: [
+              "first",
+              "attempt " + params.get("attempt") + " page " + (cursor + 1),
+            ],
+          },
+          stderr: { lines: [] },
+          exit: 0,
+        },
+      },
+    });
+  });
+  await page.goto("/team/project/actions/runs/" + id + "?q=private");
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(page.getByText("attempt 1 page 2")).toBeVisible();
+  const line = page.getByRole("link", { name: "Link to line 2", exact: true });
+  await line.click();
+  await expect(line).toHaveAttribute("aria-current", "location");
+  await expect(
+    page.getByRole("link", { name: "All workflow runs" }),
+  ).toHaveAttribute("href", "/team/project/actions?q=private");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.getByRole("button", { name: "Copy line link" }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Line link copied" }),
+  ).toBeVisible();
+  const link = await page.evaluate(() => navigator.clipboard.readText());
+  const url = new URL(link);
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    attempt: "2",
+    job,
+    cursor: "1",
+  });
+  expect(url.hash).toBe("#L2");
+  latest = 3;
+  await page.goto(link);
+  await page.reload();
+  await expect(page.getByText("Attempt 2", { exact: true })).toBeVisible();
+  await expect(page.getByText("attempt 1 page 2")).toBeVisible();
+  await expect(line).toBeFocused();
+  await page.getByRole("button", { name: "Latest attempt" }).click();
+  await expect(page.getByText("Attempt 3", { exact: true })).toBeVisible();
 });
 
 test("native Actions dispatch uses the selected branch definition and pins its revision on retry", async ({
