@@ -9,15 +9,35 @@ jobs:
         with:
           path: ~/.npm
           key: build-${{ runner.os }}-v1
+      - uses: actions/cache/restore@v4
+        id: tool
+        with: {path: bin, key: "tool-${{ runner.os }}"}
+      - uses: actions/cache/restore@v4
+        id: read_only
+        with: {path: bin, key: never-save}
       - run: |
+          test "${{ steps.tool.outputs.cache-primary-key }}" = tool-Linux
+          test -z "${{ steps.read_only.outputs.cache-hit }}"
           if [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
             test -z "${{ steps.deps.outputs.cache-hit }}"
+            test -z "${{ steps.tool.outputs.cache-matched-key }}"
             test ! -e "$HOME/.npm"
           else
             test "${{ steps.deps.outputs.cache-hit }}" = true
+            test "${{ steps.tool.outputs.cache-hit }}" = true
+            test "$(bin/tool)" = captured
             test "$(cat "$HOME"/.npm/.marker)" = first
           fi
-          mkdir -p "$HOME/.npm" dist/sub
+          mkdir -p "$HOME/.npm" dist/sub bin
+          printf '#!/bin/sh\necho captured\n' > bin/tool
+          chmod 751 bin/tool
+      - uses: actions/cache/save@v4
+        if: steps.tool.outputs.cache-hit != 'true'
+        with:
+          path: bin
+          key: ${{ steps.tool.outputs.cache-primary-key }}
+      - run: |
+          printf changed > bin/tool
           printf artifact > dist/sub/note
           head -c 300000 /dev/zero > dist/data
       - uses: actions/upload-artifact@v4
@@ -45,6 +65,13 @@ jobs:
         id: missing
         continue-on-error: true
         with: {path: different, key: build-Linux-v1, fail-on-cache-miss: true}
+      - uses: actions/cache/restore@v4
+        id: snapshot
+        with:
+          path: bin
+          key: newer
+          restore-keys: tool-
+          fail-on-cache-miss: true
       - uses: actions/cache@v4
         id: restored
         with:
@@ -54,6 +81,11 @@ jobs:
             absent-
             build-Linux-
       - run: |
+          test "${{ steps.snapshot.outputs.cache-hit }}" = false
+          test "${{ steps.snapshot.outputs.cache-primary-key }}" = newer
+          test "${{ steps.snapshot.outputs.cache-matched-key }}" = tool-Linux
+          test "$(stat -c %a bin/tool)" = 751
+          test "$(bin/tool)" = captured
           test "${{ steps.missing.outcome }}" = failure
           test "${{ steps.restored.outputs.cache-hit }}" = false
           test "$(cat "$HOME"/.npm/.marker)" = first

@@ -418,7 +418,8 @@ fn steps(
                     *line = Some(inputs.line);
                 }
                 let args = values(step.get("with"))?;
-                if name == "cache" && !(args.contains_key("path") && args.contains_key("key")) {
+                let cache = cache::Action::step(action);
+                if cache.is_some() && !(args.contains_key("path") && args.contains_key("key")) {
                     return Err("missing cache path or key");
                 }
                 if name == "upload-artifact" && !args.contains_key("path") {
@@ -434,22 +435,11 @@ fn steps(
                     *line = Some(inputs.at(&key).line);
                     // These inputs can depend on the admitted attempt or
                     // previous steps. The transfer revalidates expanded values.
+                    if let Some(cache) = cache {
+                        cache.validate(&key, scope.template(&raw)?.as_ref())?;
+                        continue;
+                    }
                     match (name, key.as_str()) {
-                        ("cache", input) => {
-                            if let Some(value) = scope.template(&raw)? {
-                                cache::validate(input, &value)?;
-                            } else if !matches!(
-                                input,
-                                "path"
-                                    | "key"
-                                    | "restore-keys"
-                                    | "lookup-only"
-                                    | "fail-on-cache-miss"
-                            ) {
-                                return Err("unsupported cache input");
-                            }
-                            continue;
-                        }
                         ("upload-artifact", "retention-days") => {
                             if let Some(value) = scope.template(&raw)? {
                                 artifact::retention_days(&value)?;
@@ -670,7 +660,7 @@ fn build(
                     "Use a nonempty key and up to nine restore prefixes, one per line. Each allows 512 bytes without commas or control characters."
                 }
                 "unsupported cache input" => {
-                    "Use path, key, restore-keys and boolean lookup-only or fail-on-cache-miss."
+                    "Set path and key. Only restores accept restore-keys and boolean lookup-only or fail-on-cache-miss."
                 }
                 "missing artifact name" | "invalid artifact name" => {
                     "Use one artifact name of up to 128 bytes. Downloads require a name from this run."
@@ -1126,6 +1116,10 @@ mod tests {
         assert!(plan.supports_executor());
         assert!(plan.matches_catalog());
         for (from, to) in [
+            ("cache/restore@v4", "cache/restore@v3"),
+            ("cache/save@v4", "cache/save@v5"),
+            ("cache/restore@v4", "cache/save@v4"),
+            ("key: never-save", "lookup-only: true"),
             ("path: ~/.npm", "path: ../outside"),
             ("path: ~/.npm", "path: .git/refs"),
             ("path: ~/.npm", "path: ~/../lease"),

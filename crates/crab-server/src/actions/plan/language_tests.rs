@@ -347,6 +347,7 @@ fn compare_with_github_actions_language_services() {
     let context =
         json!({"inputs":{"version":22},"matrix":{"os":"latest"},"github":{"ref_name":"main"}});
     let rerun = include_str!("../../../tests/actions/artifact-rerun.yml");
+    let cache = include_str!("../../../tests/actions/cache.yml");
     let workflows = [
         NODE,
         PINNED,
@@ -356,6 +357,7 @@ fn compare_with_github_actions_language_services() {
         include_str!("../../../tests/actions/artifact-context.yml"),
         DISPATCH,
         rerun,
+        cache,
     ];
     let mut child = Command::new("node")
         .current_dir("tests/actions/language")
@@ -401,7 +403,7 @@ fn compare_with_github_actions_language_services() {
                 source: Some((*source).into()),
             }],
         };
-        let event = if *source == rerun {
+        let event = if *source == rerun || *source == cache {
             Event::WorkflowDispatch {
                 inputs: Fields::new(),
             }

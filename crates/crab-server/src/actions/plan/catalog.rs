@@ -26,10 +26,12 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
     let (name, reference) = action.split_once('@').ok_or("expected a pinned action")?;
     // A native service can implement a tag contract. An explicit commit
     // always requires the original verified tree.
-    if matches!(
-        name,
-        "actions/cache" | "actions/upload-artifact" | "actions/download-artifact"
-    ) {
+    if super::cache::Action::named(name).is_some()
+        || matches!(
+            name,
+            "actions/upload-artifact" | "actions/download-artifact"
+        )
+    {
         if reference != "v4" {
             return Err("action revision absent from catalog");
         }

@@ -7,6 +7,7 @@ jobs:
       - run: |
           mkdir -p dist/sub
           printf artifact > dist/sub/note
+          chmod 755 dist/sub/note
           printf excluded > dist/.ignore
           head -c 300000 /dev/zero > dist/data
       - uses: actions/upload-artifact@v4
@@ -28,6 +29,7 @@ jobs:
       - run: |
           test ! -e dist
           test ! -e out/.ignore
+          test ! -x out/sub/note
           test "$(cat out/sub/note)" = artifact
           test "${{ steps.download.outputs.download-path }}" = "$GITHUB_WORKSPACE/out"
           head -c 300000 /dev/zero | cmp - out/data

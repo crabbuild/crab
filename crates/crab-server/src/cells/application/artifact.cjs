@@ -48,7 +48,7 @@ if (args.ranges) {
         const stat = inspect(path);
         valid(stat?.isFile());
         const data = file(path, stat.size, 0, stat.size);
-        return {path, size: stat.size, sha256: createHash("sha256").update(data).digest("hex")};
+        return {path, size: stat.size, mode: stat.mode & 0o777, sha256: createHash("sha256").update(data).digest("hex")};
     });
     process.stdout.write(JSON.stringify(entries));
 } else {

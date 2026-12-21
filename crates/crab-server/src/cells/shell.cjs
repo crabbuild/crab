@@ -324,7 +324,8 @@ function restore(artifact, index) {
     // symlink or overwrite an existing file through a hard link.
     let last = 0;
     const targets = new Set();
-    for (const [name, start, length] of files) {
+    for (const [name, start, length, mode] of files) {
+        requireValid(Number.isInteger(mode) && mode >= 0 && mode <= 0o777);
         remaining();
         requireValid(Number.isSafeInteger(start) && Number.isSafeInteger(length) &&
             length >= 0 && start >= last && start + length <= archive.length);
@@ -345,21 +346,36 @@ function restore(artifact, index) {
         const stat = fs.lstatSync(target, { throwIfNoEntry: false });
         requireValid(!stat || stat.isFile());
         const tmp = join(root, "download-" + index + "-" + targets.size);
-        fs.writeFileSync(tmp, archive.subarray(start, last), { flag: "wx", mode: 0o644 });
+        // Set permissions on the new inode before publishing it. Applying a
+        // cache mode by path after rename could follow a replacement link.
+        const fd = fs.openSync(tmp, "wx", 0o600);
+        try {
+            fs.writeFileSync(fd, archive.subarray(start, last));
+            fs.fchmodSync(fd, mode);
+        } finally {
+            fs.closeSync(fd);
+        }
         fs.renameSync(tmp, target);
     }
     return join(base, ...prefix);
 }
 
 async function execute(step, index, output, environment, artifact) {
-    if (step.uses === "actions/cache@v4") {
+    if (step.uses === "actions/cache/save@v4") {
         requireValid(artifact);
-        if (artifact.error) return 1;
-        if (artifact.files) restore(artifact, index);
-        if (typeof artifact.hit === "boolean") {
-            fs.writeFileSync(output, "cache-hit=" + artifact.hit + "\n");
+        return artifact.error ? 1 : 0;
+    }
+    if (step.uses === "actions/cache@v4" || step.uses === "actions/cache/restore@v4") {
+        requireValid(artifact);
+        const lines = [];
+        if (step.uses === "actions/cache/restore@v4" && artifact.primary) {
+            lines.push("cache-primary-key=" + artifact.primary);
+            if (artifact.matched) lines.push("cache-matched-key=" + artifact.matched);
         }
-        return 0;
+        if (artifact.files) restore(artifact, index);
+        if (typeof artifact.hit === "boolean") lines.push("cache-hit=" + artifact.hit);
+        if (lines.length) fs.writeFileSync(output, lines.join("\n") + "\n");
+        return artifact.error ? 1 : 0;
     }
     if (step.uses === "actions/upload-artifact@v4" || step.uses === "actions/download-artifact@v4") {
         requireValid(artifact);

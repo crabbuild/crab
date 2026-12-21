@@ -53,6 +53,7 @@ struct File {
     path: String,
     size: usize,
     sha256: String,
+    mode: u32,
 }
 
 // Derive the archive paths here. The guest can supply arbitrary bytes but
@@ -77,6 +78,7 @@ fn selection(files: &[File], base: &str, hidden: bool) -> Result<usize> {
             || (path == base && files.len() != 1)
             || !seen.insert(path.to_lowercase())
             || names > MAX_NAMES
+            || file.mode > 0o777
             || file.size > MAX_CONTENT - total
         {
             return Err(INVALID);
@@ -90,8 +92,7 @@ fn archive(files: Vec<File>, base: &str, data: Vec<u8>) -> Result<Bytes> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
-        .last_modified_time(zip::DateTime::default())
-        .unix_permissions(0o644);
+        .last_modified_time(zip::DateTime::default());
     let mut content = &data[..];
     for file in files {
         let (bytes, remaining) = content.split_at_checked(file.size).ok_or(INVALID)?;
@@ -109,7 +110,8 @@ fn archive(files: Vec<File>, base: &str, data: Vec<u8>) -> Result<Bytes> {
                 .and_then(|s| s.strip_prefix('/'))
                 .ok_or(INVALID)?
         };
-        zip.start_file(name, options).map_err(Error::sdk)?;
+        zip.start_file(name, options.unix_permissions(file.mode))
+            .map_err(Error::sdk)?;
         zip.write_all(bytes).map_err(Error::sdk)?;
     }
     if !content.is_empty() {
@@ -134,7 +136,11 @@ fn offsets(bytes: Bytes) -> Result<Value> {
         {
             return Err(INVALID);
         }
-        items.push(json!([f.name(), f.data_start(), f.size()]));
+        let mode = f.unix_mode().ok_or(INVALID)?;
+        if mode & !0o777 != 0o100000 {
+            return Err(INVALID);
+        }
+        items.push(json!([f.name(), f.data_start(), f.size(), mode & 0o777]));
     }
     Ok(Value::Array(items))
 }
@@ -263,7 +269,12 @@ impl Transfer<'_> {
             if part.iter().map(|f| &f.path).ne(batch) {
                 return Err(INVALID);
             }
-            for file in part {
+            for mut file in part {
+                // Public artifacts always restore as data. Only private caches
+                // may carry executable permissions between sandboxes.
+                if !cache {
+                    file.mode = 0o644;
+                }
                 left = left.checked_sub(file.size).ok_or(INVALID)?;
                 files.push(file);
             }
@@ -436,10 +447,14 @@ pub(super) async fn stage(
     instruction: &mut Value,
 ) -> Result<()> {
     let step = &instruction["step"];
-    if !matches!(
-        step["uses"].as_str(),
-        Some("actions/cache@v4" | "actions/upload-artifact@v4" | "actions/download-artifact@v4")
-    ) {
+    let action = step["uses"].as_str();
+    let cache = action.and_then(inputs::Action::step);
+    if cache.is_none()
+        && !matches!(
+            action,
+            Some("actions/upload-artifact@v4" | "actions/download-artifact@v4")
+        )
+    {
         return Ok(());
     }
     let Evidence::Catalog(child) = &permit.evidence else {
@@ -469,8 +484,8 @@ pub(super) async fn stage(
     let admission = server.acquire_transfer(&cancel).await.map_err(Error::sdk)?;
     let result = async {
         transfer.check(false).await?;
-        let value = if step["uses"] == "actions/cache@v4" {
-            transfer.restore_cache(&repo, &step["with"]).await
+        let value = if let Some(cache) = cache {
+            transfer.cache(&server, &repo, cache, &step["with"]).await
         } else {
             transfer.transfer(&server, &repo, step).await
         };
@@ -493,7 +508,7 @@ struct Selection {
     query: cache::Query,
     path: String,
     matched: Option<cache::Entry>,
-    required: bool,
+    save: bool,
 }
 
 fn cache_prefix(job: usize) -> String {
@@ -501,22 +516,36 @@ fn cache_prefix(job: usize) -> String {
 }
 
 impl Transfer<'_> {
-    async fn restore_cache(&mut self, repo: &Repository, args: &Value) -> Result<Value> {
+    async fn cache(
+        &mut self,
+        server: &Server,
+        repo: &Repository,
+        action: inputs::Action,
+        args: &Value,
+    ) -> Result<Value> {
         for (key, value) in args.as_object().ok_or(INVALID)? {
-            inputs::validate(key, value).map_err(|_| INVALID)?;
+            action.validate(key, Some(value)).map_err(|_| INVALID)?;
         }
         let enabled = |name: &str| args[name] == true || args[name] == "true";
         let path = args["path"].as_str().ok_or(INVALID)?;
         let upload = artifact::Upload::cache(path).map_err(|_| INVALID)?;
         let key = args["key"].as_str().ok_or(INVALID)?.trim();
         let restore = args["restore-keys"].as_str().unwrap_or_default();
-        let version = format!("zip-v1/{}/{path}", std::env::consts::ARCH);
+        let version = format!("zip-mode-v1/{}/{path}", std::env::consts::ARCH);
         let query = cache::Query {
             key: key.to_owned(),
             restore: restore.to_owned(),
             version: blake3::hash(version.as_bytes()).to_string(),
         };
         let assignment = &self.permit.assignment;
+        if action == inputs::Action::Save {
+            // Capture at the explicit save step, before any later changes.
+            // No guest files exist before launch. PR jobs never publish.
+            if self.index != 0 && assignment.run.pull.is_none() {
+                self.save_cache(server, repo, path, query).await?;
+            }
+            return Ok(json!({}));
+        }
         let storage = self.context.storage().map_err(Error::sdk)?;
         let slot = format!("{}{}", cache_prefix(assignment.job), self.index);
         let selection: Selection =
@@ -533,8 +562,11 @@ impl Transfer<'_> {
                 let saved = Selection {
                     query: query.clone(),
                     path: path.to_owned(),
+                    save: action == inputs::Action::Combined
+                        && matched
+                            .as_ref()
+                            .map_or(!enabled("fail-on-cache-miss"), |m| m.key != key),
                     matched,
-                    required: enabled("fail-on-cache-miss"),
                 };
                 storage
                     .transaction_sync(|s| {
@@ -547,20 +579,23 @@ impl Transfer<'_> {
         if selection.query != query || selection.path != path {
             return Err(Error::RequestConflict);
         }
-        let Some(found) = selection.matched else {
-            return Ok(if enabled("fail-on-cache-miss") {
-                json!({"error":"cache miss"})
-            } else {
-                json!({})
-            });
-        };
-        let mut value = if enabled("lookup-only") {
-            json!({})
-        } else {
-            self.download(repo, found.source, &found.archive, upload.root, ".")
-                .await?
-        };
-        value["hit"] = json!(found.key == key);
+        let mut value = json!({});
+        if let Some(found) = selection.matched {
+            if !enabled("lookup-only") {
+                value = self
+                    .download(repo, found.source, &found.archive, upload.root, ".")
+                    .await?;
+            }
+            value["hit"] = json!(found.key == key);
+            if action == inputs::Action::Restore {
+                value["matched"] = json!(found.key);
+            }
+        } else if enabled("fail-on-cache-miss") {
+            value["error"] = json!("cache miss");
+        }
+        if action == inputs::Action::Restore {
+            value["primary"] = json!(key);
+        }
         Ok(value)
     }
 
@@ -568,8 +603,9 @@ impl Transfer<'_> {
         &mut self,
         server: &Server,
         repo: &Repository,
-        selection: Selection,
-    ) -> Result<Option<Uuid>> {
+        path: &str,
+        query: cache::Query,
+    ) -> Result<()> {
         let assignment = &self.permit.assignment;
         let job = assignment.job;
         let step = self.index;
@@ -582,26 +618,31 @@ impl Transfer<'_> {
                 ))?)
             })
             .map_err(Error::sdk)?;
-        if let Some(saved) = ledger
+        if ledger
             .iter()
-            .find(|a| a.cache && a.job == job && a.step == step && a.sealed)
+            .any(|a| a.cache && a.job == job && a.step == step && a.sealed)
         {
-            return Ok(Some(saved.id));
+            return Ok(());
         }
         self.check(false).await?;
-        let upload = artifact::Upload::cache(&selection.path).map_err(|_| INVALID)?;
+        let upload = artifact::Upload::cache(path).map_err(|_| INVALID)?;
         let Some(body) = self.capture(upload, true, true).await? else {
-            return Ok(None);
+            tracing::warn!(job, step, "Actions cache selection was empty");
+            return Ok(());
         };
         let data = body.clone();
         let request =
             tokio::task::spawn_blocking(move || Artifact::new(job, step, String::new(), 7, &data))
                 .await
                 .map_err(Error::sdk)??;
-        let saved = self
-            .store(server, repo, request, body, Some(selection.query))
-            .await?;
-        Ok(Some(saved.id))
+        match self.store(server, repo, request, body, Some(query)).await {
+            Ok(_) => Ok(()),
+            Err(Error::Invalid(_)) => {
+                tracing::warn!(job, step, "Actions cache was not saved");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     // The attempt ledger must survive a lost PUT reply. Cache publication
@@ -660,10 +701,6 @@ pub(super) async fn save_caches(
             Ok(Transaction::alarm(s, unix_now_ms()?).documents::<Selection>(&prefix, None, 8)?)
         })
         .map_err(Error::sdk)?;
-    let mut ids = Vec::new();
-    if selections.is_empty() {
-        return Ok(ids);
-    }
     let Evidence::Catalog(child) = &permit.evidence else {
         return Err(Error::RequestConflict);
     };
@@ -679,11 +716,7 @@ pub(super) async fn save_caches(
         .filter(|r| r.ownership_epoch == run.owner_epoch)
         .ok_or(Error::AccessDenied)?;
     for (slot, selection) in selections {
-        if selection
-            .matched
-            .as_ref()
-            .map_or(selection.required, |m| m.key == selection.query.key)
-        {
+        if !selection.save {
             continue;
         }
         let index = slot
@@ -701,11 +734,13 @@ pub(super) async fn save_caches(
         let cancel = server.cancellation.child_token();
         let _guard = cancel.clone().drop_guard();
         let admission = server.acquire_transfer(&cancel).await.map_err(Error::sdk)?;
-        let saved = transfer.save_cache(&server, &repo, selection).await;
+        let saved = transfer
+            .save_cache(&server, &repo, &selection.path, selection.query)
+            .await;
         admission.release().await;
         match saved {
-            Ok(Some(id)) => ids.push(id),
-            Ok(None) | Err(Error::Invalid(_)) => tracing::warn!(
+            Ok(()) => {}
+            Err(Error::Invalid(_)) => tracing::warn!(
                 job = assignment.job,
                 step = index,
                 "Actions cache was not saved"
@@ -713,5 +748,19 @@ pub(super) async fn save_caches(
             Err(error) => return Err(error),
         }
     }
-    Ok(ids)
+    // Explicit saves and successful post steps publish together. Re-read
+    // sealed IDs on replay so an interrupted report cannot omit a snapshot.
+    let ledger = storage
+        .transaction_sync(|s| {
+            Ok(action_artifacts::ledger(&Transaction::alarm(
+                s,
+                unix_now_ms()?,
+            ))?)
+        })
+        .map_err(Error::sdk)?;
+    Ok(ledger
+        .into_iter()
+        .filter(|a| a.cache && a.job == assignment.job && a.sealed)
+        .map(|a| a.id)
+        .collect())
 }

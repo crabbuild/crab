@@ -4378,6 +4378,13 @@ and release after the last reference remain open.
 The [cache workflow](../../../crates/crab-server/tests/actions/cache.yml)
 uses the [v4 restore contract](https://raw.githubusercontent.com/actions/cache/v4/src/restoreImpl.ts)
 and [success-only post step](https://raw.githubusercontent.com/actions/cache/v4/action.yml).
+The [standalone restore](https://raw.githubusercontent.com/actions/cache/v4/restore/action.yml)
+also returns the requested key and, on a hit, the actual matched key.
+It never schedules a post step. The [standalone save](https://raw.githubusercontent.com/actions/cache/v4/save/action.yml)
+captures bytes at the selected step. Crab waits for signed job success
+before publishing even an explicit save. A failed job cannot populate
+a subsequent job's cache.
+
 The parent freezes the hit or miss in ActionRun storage before delivery.
 The [repository index](../../../crates/crab-server/src/cells/repository/actions/cache.rs)
 charges concurrent reservations before PUT. Only the signed successful
@@ -4402,6 +4409,12 @@ resume frame bounded and lets the runner verify paths before extraction.
 The private home for `~/` cache paths is a sibling of the workspace and
 temporary directory, separate from the lease and step files.
 
+The private cache format includes the low nine permission bits in the ZIP
+and verified offset table. The collector applies these bits to the open
+file before renaming it into place. Artifact uploads always use `0644`.
+The cache version changes with this format, so old entries miss and expire
+under their original collection schedule.
+
 Cache payload budget per step, excluding Cellar metadata and retries:
 a miss or lookup needs no object requests. A restore reads one verified
 ZIP with one GET. A save uses one conditional PUT plus up to two GET or
@@ -4411,7 +4424,7 @@ reservation. No object LIST or idle polling. See the
 The shared storage test measured one PUT and one GET for a 105-byte ZIP
 and one GET to restore it. Both paths issued zero LIST and HEAD requests.
 
-The ignored Linux test
+Before standalone saves and mode preservation, the ignored Linux test
 `api::actions::tests::cache_saves_after_success_and_restores_across_jobs_and_attempts`
 passed in 154.29 seconds on ARM64 with Cellar 0.3.0 and gVisor
 `release-20261207.4`. A signed HTTP dispatch and retained rerun each ran
@@ -4429,12 +4442,34 @@ after every run.
 | 162.99 | 3,229 | 25.9% |
 | 172.03 | 3,618 | 27.3% |
 
+The expanded fixture saves a tool with mode `0751`, overwrites the
+original and executes the saved version in a second job. A restore-only
+miss must still miss on rerun. The companion artifact test gave an
+executable input to the public upload and verified a non-executable
+download in 68.62 seconds.
+
+The first expanded trial returned HTTP 503 at 39.51 seconds. Cellar
+0.3.0 fenced its test node after eight ambiguous lease renewals. Guest
+I/O stalls covered 32.32 seconds. The failed harness left a stopped
+sandbox and two empty bridges. The operator checked the immutable IDs
+against the trial inventory and removed those three resources. This
+does not establish automatic cleanup after fencing.
+
+The unchanged ARM64 binary passed in 203.34 seconds. Three more runs
+with the pressure writer passed with unchanged Docker inventories.
+
+| Test seconds | Completed syncs | I/O PSI some |
+| --- | --- | --- |
+| 202.10 | 7,028 | 5.2% |
+| 215.07 | 5,690 | 19.0% |
+| 240.44 | 5,444 | 23.1% |
+
 The [repository tests](../../../crates/crab-server/src/cells/repository/actions/cache_tests.rs)
 fill both quota limits using metadata. The lost-reply test issues two
 DELETEs and zero LISTs, preserves the same ID in a different attempt and
 keeps the reservation charged until the second response. Its retry delay
-is five seconds. Executable metadata, larger payloads and sustained
-production-scale eviction remain open.
+is five seconds. Larger payloads and sustained production-scale eviction
+remain open.
 
 The [native artifact fixture](../../../crates/crab-server/tests/actions/artifacts.yml)
 uses v4 upload and download tags across two isolated jobs. The

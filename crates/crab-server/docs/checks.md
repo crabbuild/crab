@@ -981,12 +981,21 @@ artifact actions and cross-run downloads are outside this profile.
 
 #### Dependency caches
 
-The [two-job workflow](../tests/actions/cache.yml) uses `actions/cache@v4`
-without contacting GitHub. Choose paths under one root, either the
+The [two-job workflow](../tests/actions/cache.yml) uses three local cache
+actions without contacting GitHub.
+
+| Action | When it reads or saves |
+| --- | --- |
+| `actions/cache@v4` | Restore now and save on job success after a miss or prefix match |
+| `actions/cache/restore@v4` | Restore or look up a key without scheduling a save |
+| `actions/cache/save@v4` | Snapshot the files at this step, before later steps can change them |
+
+All three require `path` and `key`. Choose paths under one root, either the
 workspace, `runner.temp` or the private job home. Use `~/` for paths
 such as `~/.npm`. This root stays fixed even if a step changes `HOME`.
 Use a nonempty key of up to 512 bytes. Keys cannot contain commas or control
-characters. List up to nine prefixes under `restore-keys`, one per line.
+characters. For restores, list up to nine prefixes under `restore-keys`,
+one per line. The last column applies only to the combined action.
 
 | Match | `cache-hit` | After a successful job |
 | --- | --- | --- |
@@ -996,6 +1005,13 @@ characters. List up to nine prefixes under `restore-keys`, one per line.
 
 Set `lookup-only: true` to skip the download. Set `fail-on-cache-miss: true`
 to fail the step on a miss. A required miss never schedules a save.
+The standalone restore exposes the requested `cache-primary-key` even
+on a miss. On a hit it also exposes `cache-matched-key`. Pass the primary
+key to the save step and skip saving on an exact hit.
+
+Crab publishes both kinds of save only after the executor signs a successful
+job result. An explicit save followed by a failed or cancelled job cannot
+populate a future cache. Saves accept only `key` and `path`.
 Plan for a cold cache on every run. Concurrent saves keep the first
 published entry. Empty selections and exhausted quotas skip the save.
 
@@ -1006,9 +1022,10 @@ jobs cannot save entries. There is no default-branch fallback.
 
 Cache only disposable regular files. Hidden files are included. Never
 cache credentials. The artifact path patterns, file limits and attempt
-quota above apply. Crab restores the original relative paths with mode
-`0644`. Links, executable modes and cross-OS archives are
-unsupported. Caches stay out of artifact lists and downloads.
+quota above apply. Caches preserve regular files' read, write and execute
+permissions, including executable tools. Special mode bits, links and
+cross-OS archives are unsupported. Public artifact transfers always use
+`0644`. Caches stay out of artifact lists and downloads.
 
 Entries expire seven days after reservation. A hit updates recency without
 extending expiry. Each repository can reserve 512 entries or 5 GiB of ZIPs,
