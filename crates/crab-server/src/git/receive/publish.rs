@@ -474,7 +474,7 @@ pub(super) async fn publish_pack(
 // The Cell has one pending decision. Allow time for the previous ref update
 // to reach storage before competing for LFS and policy leases. Storage leases
 // and the Cell epoch still fence other processes and replaced catalog entries.
-async fn publication_turn<'a>(
+pub(super) async fn publication_turn<'a>(
     entry: &'a Repository,
     cancel: &CancellationToken,
 ) -> Result<tokio::sync::MutexGuard<'a, ()>> {
@@ -533,9 +533,6 @@ async fn run_request(
         // lease. Its Repository Cell is prepared after Git snapshot verification.
         None
     } else {
-        // Recovery must not contend with a live local publisher for its plan.
-        // Release the turn before acquiring refs and preparing the pack.
-        let _turn = publication_turn(&entry, cancel).await?;
         Fence::start(server, Some(principal), &entry, cancel).await?
     };
     let stack = if let (Publication::PullBranch(edit), [update]) =
@@ -2341,6 +2338,10 @@ impl ActionSource {
             crate::storage_root::POLICY_LEASE_TTL,
             &scoped,
             |writers, scoped| async move {
+                // Hidden Actions refs share the Repository's pending decision.
+                // Match Git's ref → publication → policy order so a concurrent
+                // push cannot try to recover this still-live source plan.
+                let _turn = publication_turn(repo, &scoped).await?;
                 settings::with_ruleset_lease(
                     server,
                     settings::RulesetScope::Repository(repo),
