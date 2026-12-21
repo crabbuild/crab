@@ -117,7 +117,8 @@ fi
         await button("New task").click();
         await button("Hide agent composer").click();
         await button("Draft reply").first().click();
-        await button("Codex").click();
+        await button("Agent provider").click();
+        await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
         await button("Review launch").click();
         await expect(page.getByRole("alertdialog")).toContainText(comment.body);
         await button("Confirm").click();
@@ -134,7 +135,7 @@ fi
         return;
       }
       await button("Ask about PR").click();
-      await page.locator("[data-agent-composer]").getByText("Run options").click();
+      await page.locator("[data-agent-composer]").getByRole("button", { name: "Run options" }).click();
       await button("Agent terminal presets").click();
       await page.getByRole("menuitem", { name: /Codex/ }).click();
       await expect.poll(() => result("review-context"), { timeout: 15000 }).toContain("model.bin");
@@ -145,7 +146,7 @@ fi
       await page.keyboard.type("crab agent show pr 7");
       await page.keyboard.press("Enter");
       await button("Ask about PR").click();
-      await page.locator("[data-agent-composer]").getByText("Run options").click();
+      await page.locator("[data-agent-composer]").getByRole("button", { name: "Run options" }).click();
       await button("Agent terminal presets").click();
       await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();
       await page.getByRole("menuitem", { name: /Start .*Codex/ }).click();
@@ -162,7 +163,7 @@ fi
       await page.keyboard.type("crab agent show changes");
       await page.keyboard.press("Enter");
       await button("Ask about staged changes").click({ timeout: 10000 });
-      await page.locator("[data-agent-composer]").getByText("Run options").click();
+      await page.locator("[data-agent-composer]").getByRole("button", { name: "Run options" }).click();
       await button("Agent terminal presets").click();
       await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();
       await page.getByRole("menuitem", { name: /Start .*Codex/ }).click();

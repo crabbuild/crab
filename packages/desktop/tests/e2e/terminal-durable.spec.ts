@@ -520,7 +520,7 @@ echo '${report("ready-" + words[index])}'
     const ask = page.getByRole("button", { name: "Ask Agent", exact: true });
     const openPresets = async () => {
       await ask.first().click();
-      await page.locator("[data-agent-composer]").getByText("Run options").click();
+      await page.locator("[data-agent-composer]").getByRole("button", { name: "Run options" }).click();
       await page.getByRole("button", { name: "Agent terminal presets", exact: true }).click();
     };
     await openPresets();

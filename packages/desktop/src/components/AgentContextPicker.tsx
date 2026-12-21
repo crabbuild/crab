@@ -26,7 +26,7 @@ export function AgentContextPicker({ store, repos, close, literal }: {
   const [error, setError] = useState("");
   const [listing, setListing] = useState<{ id: string; paths: string[] }>();
   const [collection, setCollection] = useState("");
-  const { collections, items } = store.snapshot();
+  const { collections, items, loading } = store.snapshot();
   const first = items.find(item => item[origin]?.id === repo?.repo_id && item.path);
   const [index, setIndex] = useState(0);
   const results = useRef<HTMLDivElement>(null);
@@ -122,7 +122,7 @@ export function AgentContextPicker({ store, repos, close, literal }: {
           onKeyDown={event => {
             if (event.key === "Enter") { event.preventDefault(); event.currentTarget.parentElement?.querySelector("button")?.click(); }
           }} />
-        <Button type="button" size="xs" disabled={!items.length || !collection.trim() || Object.hasOwn(collections, collection.trim())}
+        <Button type="button" size="xs" disabled={!!loading || !items.length || !collection.trim() || Object.hasOwn(collections, collection.trim())}
           onClick={() => { store.set({ collections: { ...collections, [collection.trim()]: reusable(items) } }); setCollection(""); }}>Save context</Button>
       </div>
       <span className="text-muted-foreground">Saved in memory until this repository closes.</span>

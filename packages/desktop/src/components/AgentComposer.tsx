@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Bot, ChevronDown, Paperclip, Plus, X } from "lucide-react";
+import { ArrowUpRight, Bot, ChevronDown, GitBranch, LayoutTemplate, Paperclip, Plus, SlidersHorizontal, SquarePlus, X } from "lucide-react";
+import { AgentMenu } from "./AgentMenu";
+import { DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem } from "./ui/dropdown-menu";
 import { efforts, installedProviders, isProvider, modelName, providers, type Provider } from "../../services/terminal-providers";
 import { currentSelection } from "../lib/terminal-context";
 import { AgentTerminalPresets, type TerminalPresetContext } from "./PresetDropdown";
 import { AgentModelPicker } from "./AgentModelPicker";
 import { AgentAttachment } from "./AgentAttachment";
 import { AgentReceipt, CompareTasks, SessionInfo } from "./AgentSessions";
-import { sensitive, sources, templates } from "../lib/agent-context";
+import { applyTemplate, sensitive, sources, templates } from "../lib/agent-context";
 import { origin, bytes, contextDrag, fileSnapshot, maxContext, useAgent, type AgentComposerStore, type ContextSource } from "../lib/agent-composer";
 import { useStore } from "../state";
 import { AgentContextPicker } from "./AgentContextPicker";
@@ -53,6 +55,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
   const invalidEffort = effort !== undefined && !levels.includes(effort);
   const [approved, approve] = useState<string>();
   const [literal, setLiteral] = useState<{ index: number; start: number; end: number }>();
+  const [options, setOptions] = useState(false);
   const [picker, setPicker] = useState(false);
   const [preview, setPreview] = useState<number>();
   const [dragging, setDragging] = useState(false);
@@ -112,6 +115,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
     if (!open) return;
     let active = true;
     setPreview(undefined);
+    setOptions(false);
     setPicker(false);
     setLiteral(undefined);
     approve(undefined);
@@ -137,6 +141,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
     !(target && (tasks.length > 1 || replyTo || reviewHead)) && !(replyTo && tasks.length > 1) && tasks.every(text => text && text.length <= 600 && !/[\p{Cc}\p{Bidi_Control}]/u.test(text));
   const title = items.length ? "Ask Agent" : "New Agent";
   const parallel = tasks.length > 1;
+  const destination = target ? selected?.name ?? "Unavailable" : reviewHead ? "PR " + reviewHead.slice(0, 10) : "Isolated · HEAD";
   const submit = () => {
     const provider = selected?.agent ?? agent;
     if (!provider || (!target && !available?.includes(provider)) || !valid || loading || pending || (target && !selected) || (parallel && target)) return;
@@ -181,21 +186,33 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
       <CompareTasks batch={draft.batch} targets={targets} repoId={store.repo.repo_id} />
       <Button variant="ghost" size="icon-xs" aria-label="Dismiss context tray" onClick={() => store.set({ tray: false })}><X /></Button>
     </> : <>
-    <header className="flex items-center gap-2 border-b px-3 py-1">
-      <Bot size={15} /><strong>{title}</strong><span className="truncate text-muted-foreground">{store.repo.label}</span>
-      <Button type="button" className="ml-auto" variant="ghost" size="xs" disabled={!!loading || !!pending}
-        onClick={() => store.newTask()}><Plus />New task</Button>
-      <Button variant="ghost" size="icon-xs" aria-label="Hide agent composer"
-        onClick={minimize}><ChevronDown /></Button>
+    <header className="flex items-center gap-1 px-2 py-1.5 text-muted-foreground">
+      <strong className="ml-1 shrink-0 text-foreground">{title}</strong>
+      <span className="ml-1 truncate">{store.repo.label}</span>
+      <label className="relative ml-auto flex min-w-0 max-w-[45%] items-center gap-1 rounded-md px-1.5 py-1 focus-within:ring-1 focus-within:ring-ring hover:bg-accent"
+        title={target ? "Agent session" : "New session in an isolated worktree"}>
+        <GitBranch size={13} className="shrink-0" /><span className="truncate">{destination}</span>
+        {!parallel && !replyTo && !reviewHead && <ChevronDown size={12} />}
+        <select className="absolute inset-0 h-full w-full cursor-pointer opacity-0" aria-label="Agent session"
+          disabled={!!pending || parallel || !!replyTo || !!reviewHead} value={target}
+          onChange={e => { store.set({ steer: false, target: e.target.value, status: undefined }); }}>
+          <option value="">New session · isolated at {reviewHead ? "PR " + reviewHead.slice(0, 10) : "HEAD"}</option>
+          {target && !selected && <option value={target}>Session unavailable</option>}
+          {targets.map(run => <option key={run.runId} value={run.runId}>{providers[run.agent].name} · {run.name} · {run.state === "running" ? "Running" : run.session ? "Resume" : "Continue in worktree"}</option>)}
+        </select>
+      </label>
+      <Button type="button" title="New task" variant="ghost" size="icon-xs" disabled={!!loading || !!pending}
+        onClick={() => store.newTask()}><Plus /></Button>
+      <Button variant="ghost" size="icon-xs" title="Hide agent composer" onClick={minimize}><ChevronDown /></Button>
     </header>
-    <form className="grid min-w-0 gap-2 p-3" onSubmit={e => { e.preventDefault(); submit(); }}
+    <form className="grid min-w-0 gap-2 px-2 pb-2" onSubmit={e => { e.preventDefault(); submit(); }}
       onKeyDown={e => {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault(); e.stopPropagation(); e.currentTarget.requestSubmit();
         }
       }}>
       <fieldset disabled={!!pending} className="grid min-w-0 gap-2">
-        <div className="flex flex-wrap items-center gap-1">
+        {!!items.length && <div className="flex flex-wrap items-center gap-1 px-1">
           {items.map((item, i) => {
             const root = item[origin]?.root;
             const name = shared[i].repository;
@@ -204,54 +221,46 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
               repo={repos.find(repo => repo.path === root && repo.repo_id === item[origin]?.id)}
               preview={show => setPreview(show ? i : undefined)} />;
           })}
-          <Button type="button" size="xs" variant="ghost" aria-expanded={picker} onClick={() => setPicker(!picker)}><Paperclip />Context</Button>
-          {!!size && <span className="ml-auto text-muted-foreground">{size.toLocaleString()} B · ~{Math.ceil(contents!.length / 4).toLocaleString()} tokens</span>}
-        </div>
+        </div>}
         {preview !== undefined && items[preview] && <>
           <span className="break-all font-mono text-muted-foreground">{items[preview][origin]?.root}</span>
           <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2">{items[preview].text}</pre></>}
         {picker && literal && <Button type="button" size="xs" variant="ghost" onClick={insertLiteral}>Insert literal @</Button>}
         {picker && <AgentContextPicker store={store} repos={repos} close={closePicker} literal={literal ? insertLiteral : undefined} />}
-        {instructions.map((instruction, i) => <div key={i} className="grid gap-1">
+        {instructions.map((instruction, i) => <div key={i} className="grid min-w-0 rounded-lg border bg-background focus-within:border-ring/70">
           <Textarea ref={i ? undefined : input} required aria-label={i ? "Parallel task " + (i + 1) : "Agent task"}
-            placeholder="Ask a question or describe a task. Type @ for context." rows={3} value={instruction}
+            className="w-full resize-y border-0 bg-transparent p-3 text-[13px] leading-5 focus-visible:ring-0"
+            placeholder="Describe the task or type @ for context…" rows={parallel ? 3 : 4} value={instruction}
             onKeyDown={e => { if (e.key === "@" && !e.nativeEvent.isComposing && !/\S$/.test(instruction.slice(0, e.currentTarget.selectionStart))) {
               e.preventDefault();
               setLiteral({ index: i, start: e.currentTarget.selectionStart, end: e.currentTarget.selectionEnd });
               setPicker(true);
             } }}
             onChange={e => store.set({ instructions: instructions.map((t,j) => j === i ? e.target.value : t) })} />
-          <div className="flex items-center justify-between text-muted-foreground">
-            {i ? <Button variant="ghost" type="button" size="xs" onClick={() => store.set({ instructions: instructions.filter((_,j) => j !== i) })}>Remove task</Button>
-              : !target && !replyTo && instructions.length < 8 ? <Button variant="ghost" type="button" size="xs"
-                  onClick={() => store.set({ instructions: [...instructions, ""] })}><Plus />Parallel task</Button> : <span />}
-            <select aria-label={"Task template " + (i + 1)} value="" className="max-w-40 bg-card" onChange={e => {
-              const text = templates[e.target.value as keyof typeof templates];
-              if (text) store.set({ instructions: instructions.map((task, j) => i === j ? [text, task].filter(Boolean).join(" ") : task) });
+          <div className="flex flex-wrap items-center gap-0.5 px-1.5 pb-1 text-muted-foreground">
+            {!i && <Button type="button" size="icon-xs" variant="ghost" title="Context" aria-expanded={picker}
+              onClick={() => setPicker(!picker)}><Paperclip /></Button>}
+            <AgentMenu label={i ? "Task template " + (i + 1) : "Task template"} icon={LayoutTemplate} onCloseAutoFocus={e => {
+              e.preventDefault();
+              input.current?.form?.querySelectorAll("textarea")[i]?.focus();
             }}>
-              <option value="">Templates</option>
-              {Object.keys(templates).map(name => <option key={name}>{name}</option>)}
-            </select>
-            <span className={tasks[i].length > 600 ? "text-destructive" : ""}>{tasks[i].length}/600</span>
+              <DropdownMenuLabel>Task templates</DropdownMenuLabel>
+              {Object.entries(templates).map(([label, text]) => <DropdownMenuItem key={label} title={text}
+                onSelect={() => store.set({ instructions: instructions.map((task, j) => i === j ? applyTemplate(task, text) : task) })}>
+                {label}
+              </DropdownMenuItem>)}
+            </AgentMenu>
+            {i ? <Button variant="ghost" type="button" title="Remove task" size="icon-xs"
+              onClick={() => store.set({ instructions: instructions.filter((_,j) => j !== i) })}><X /></Button>
+              : !target && !replyTo && instructions.length < 8 && <Button variant="ghost" type="button" title="Parallel task" size="icon-xs"
+                  onClick={() => store.set({ instructions: [...instructions, ""] })}><SquarePlus /></Button>}
+            <div className="ml-auto flex flex-wrap items-center gap-3 pr-1.5 text-[11px] tabular-nums">
+              {!i && !!size && <span title="Attachments">{size.toLocaleString()} B · ~{Math.ceil(contents!.length / 4).toLocaleString()} tokens</span>}
+              <span className={tasks[i].length > 600 ? "text-destructive" : ""}>{tasks[i].length}/600</span>
+            </div>
           </div>
         </div>)}
-        <select className="h-8 w-full min-w-0 rounded-md border bg-background px-2" aria-label="Agent session"
-          disabled={parallel || !!replyTo || !!reviewHead} value={target} onChange={e => { store.set({ steer: false, target: e.target.value, status: undefined }); }}>
-          <option value="">New session · isolated at {reviewHead ? "PR " + reviewHead.slice(0, 10) : "HEAD"}</option>
-          {target && !selected && <option value={target}>Session unavailable</option>}
-          {targets.map(run => <option key={run.runId} value={run.runId}>{providers[run.agent].name} · {run.name} · {run.state === "running" ? "Running" : run.session ? "Resume" : "Continue in worktree"}</option>)}
-        </select>
-        {!target && <>
-          <div role="group" aria-label="Agent provider" className="flex flex-wrap gap-1">
-            {!available ? "Checking installed agents…" : !available.length ? "Install an agent CLI or configure it in Settings." :
-              available.map(id => <Button key={id} type="button" size="xs" variant={id === agent ? "default" : "outline"}
-                aria-pressed={id === agent} onClick={() => { store.set({ provider: id }); localStorage.setItem("crab.agent.provider", id); }}>{providers[id].name}</Button>)}
-          </div>
-          {agent && available?.includes(agent) && <AgentModelPicker key={agent} store={store} agent={agent} levels={levels} />}
-          {invalidModel && <p role="alert" className="text-destructive">Enter a model ID starting with a letter or number. Use letters, numbers, dots, underscores, slashes, colons or hyphens.</p>}
-          {invalidEffort && <p role="alert" className="text-destructive">Choose an effort supported by this model.</p>}
-          <details className="space-y-2">
-            <summary className="cursor-pointer text-muted-foreground">Run options{draft.name && " · " + draft.name}{durable && " · Keep running"}</summary>
+        {!target && options && <div className="grid gap-2 rounded-md border p-2">
             <Input aria-label="Run name" placeholder="Run name (optional)" maxLength={parallel ? 29 : 32}
             pattern="(?!parent$)[A-Za-z0-9][A-Za-z0-9_\-]*" value={draft.name} onChange={e => store.set({ name: e.target.value })} />
             <label className="flex items-center gap-2"><Checkbox checked={durable} onCheckedChange={v => store.set({ durable: v === true })} />Keep running after Desktop closes</label>
@@ -259,8 +268,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
               <p className="text-muted-foreground">Presets use the selected Git context and their own model, effort and instructions.</p>
               <AgentTerminalPresets {...draft.preset} />
             </>}
-          </details>
-        </>}
+        </div>}
         {running && selected.agent === "pi" && <label className="flex items-center gap-2"><Checkbox checked={steer}
           onCheckedChange={v => store.set({ steer: v === true })} />Steer Pi immediately</label>}
         {selected && <SessionInfo key={selected.runId} run={selected} repoId={store.repo.repo_id} />}
@@ -273,16 +281,38 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
           I reviewed the potentially sensitive content and want to share it.
         </label>}
         {size > maxContext && <p role="alert" className="text-destructive">Context exceeds 512 KiB including repository labels. Remove an attachment.</p>}
-        {size > 0 && <p className="text-muted-foreground">Review these snapshots before sharing. Desktop clears local copies after 24 hours.</p>}
+        {size > 0 && <p className="px-1 text-[11px] text-muted-foreground">Review attachments before sharing. Local copies expire after 24 hours.</p>}
+        {replyTo && parallel && <p role="alert">Remove parallel tasks to draft a review reply.</p>}
+        {draft.error && <p role="alert" className="break-words text-destructive">{draft.error}</p>}
+        {invalidModel && <p role="alert" className="text-destructive">Enter a model ID starting with a letter or number. Use letters, numbers, dots, underscores, slashes, colons or hyphens.</p>}
+        {invalidEffort && <p role="alert" className="text-destructive">Choose an effort supported by this model.</p>}
+        {(loading || pending || (!receipt && draft.status)) ? <span role="status">{loading ? "Reading context…" : pending ? "Preparing…" : draft.status}</span> : null}
+        <footer className="flex min-w-0 flex-wrap items-center gap-1">
+          {!target && <>
+            {!available ? "Checking installed agents…" : !available.length ? "Install an agent CLI or configure it in Settings." : <>
+              <AgentMenu label="Agent provider" icon={Bot} value={agent && providers[agent].name}>
+                <DropdownMenuLabel>Agent provider</DropdownMenuLabel>
+                <DropdownMenuRadioGroup value={agent} onValueChange={id => {
+                  if (!isProvider(id)) return;
+                  store.set({ provider: id });
+                  localStorage.setItem("crab.agent.provider", id);
+                }}>
+                  {available.map(id => <DropdownMenuRadioItem key={id} value={id}>{providers[id].name}</DropdownMenuRadioItem>)}
+                </DropdownMenuRadioGroup>
+              </AgentMenu>
+              <span className="h-4 w-px bg-border" />
+              {agent && <AgentModelPicker key={agent} store={store} agent={agent} levels={levels} />}
+            </>}
+            <Button type="button" size="icon-xs" variant="ghost" title="Run options" aria-expanded={options}
+              className={options || durable || draft.name ? "bg-accent" : ""} onClick={() => setOptions(!options)}><SlidersHorizontal /></Button>
+          </>}
+          <Button className="ml-auto" variant="default" size="xs" type="submit"
+            disabled={!!pending || !!loading || !valid || (target ? !selected : !agent || !available?.includes(agent))}>
+            {running ? "Review message" : target ? "Review follow-up" : parallel ? "Review launches" : "Review launch"}
+            <ArrowUpRight />
+          </Button>
+        </footer>
       </fieldset>
-      {replyTo && parallel && <p role="alert">Remove parallel tasks to draft a review reply.</p>}
-      {draft.error && <p role="alert" className="break-words text-destructive">{draft.error}</p>}
-      <footer className="flex items-center justify-between gap-1">
-        <span role="status">{loading ? "Reading context…" : pending ? "Preparing…" : receipt ? "" : draft.status}</span>
-        <Button size="xs" type="submit" disabled={!!pending || !!loading || !valid || (target ? !selected : !agent || !available?.includes(agent))}>
-          {running ? "Review message" : target ? "Review follow-up" : parallel ? "Review launches" : "Review launch"}
-        </Button>
-      </footer>
     </form>
     </>}
   </aside>;

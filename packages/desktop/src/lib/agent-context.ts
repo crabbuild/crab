@@ -9,6 +9,12 @@ export const templates = {
   "Address feedback": "Address the attached feedback and verify the changes. Do not post replies or resolve threads.",
 };
 
+export function applyTemplate(task: string, template: string) {
+  const previous = Object.values(templates).find(text => task === text || task.startsWith(text + " "));
+  const rest = previous ? task.slice(previous.length).trimStart() : task;
+  return rest ? template + " " + rest : template;
+}
+
 export function sensitive(item: Snapshot) {
   if (/(?:^|[/\\])(?:\.env(?:\..*)?|\.npmrc|\.netrc|credentials(?:\.json)?|id_(?:rsa|ed25519)|[^/]+\.(?:pem|key|p12))$/i.test(item.path ?? item.label)) return true;
   return /-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:AKIA[A-Z\d]{16}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[\w-]{20,})|(?:password|passwd|secret|api[_-]?key|access[_-]?token|authorization)["']?\s*[:=]\s*["']?[^\s"']{4}/i.test(item.text);

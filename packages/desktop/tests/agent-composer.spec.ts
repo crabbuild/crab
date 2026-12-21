@@ -4,7 +4,7 @@ import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { attachmentStore } from "../services/agent-attachments";
 import { fileBufferKey } from "../src/hooks/useFileBuffer";
-import { declarationEnd, sensitive, sources, suggested } from "../src/lib/agent-context";
+import { applyTemplate, templates, declarationEnd, sensitive, sources, suggested } from "../src/lib/agent-context";
 import { DeliveryQueue } from "../services/terminal-delivery";
 import { origin, reusable, AgentComposerStore, combineSnapshots, fileSnapshot, maxContext } from "../src/lib/agent-composer";
 import { diffSnapshot } from "../src/lib/agent-diff";
@@ -120,6 +120,14 @@ it("separates message retrieval from the agent's acknowledgement of one context"
   expect(queue.status).toMatchObject({ contextReads: [token], deliveries: [
     { id: first.id, receivedAt: expect.any(Number) }, { id: second.id, receivedAt: expect.any(Number) },
   ] });
+});
+
+it("switches templates without accumulating instructions or replacing edited text", () => {
+  const task = applyTemplate("Use the current branch.", templates.Review);
+  expect(applyTemplate(task, templates.Fix)).toBe(templates.Fix + " Use the current branch.");
+  expect(applyTemplate(task, templates.Review)).toBe(task);
+  const edited = task.replace("bugs", "security issues");
+  expect(applyTemplate(edited, templates.Explain)).toBe(templates.Explain + " " + edited);
 });
 
 it("offers related tests, imports, callers and local edits", () => {

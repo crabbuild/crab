@@ -140,14 +140,17 @@ echo '{"type":"turn.completed"}'
       el.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer }));
     }, extra);
     await expect(dialog).toContainText("reference.txt");
-    await button("Codex").click();
+    await button("Agent provider").click();
+    await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
     const model = live && process.env.CRAB_TEST_CODEX_MODEL;
     if (model) {
-      await dialog.getByLabel("Model", { exact: true }).selectOption("@custom");
+      await button("Model").click();
+      await page.getByRole("menuitemradio", { name: "Custom…" }).click();
       await dialog.getByLabel("Custom model").fill(model);
-      await dialog.getByLabel("Effort").selectOption("low");
+      await button("Effort").click();
+      await page.getByRole("menuitemradio", { name: "Low", exact: true }).click();
     }
-    await dialog.getByText("Run options").click();
+    await dialog.getByRole("button", { name: "Run options" }).click();
     await dialog.getByLabel("Run name").fill("demo");
     await dialog.getByLabel("Agent task").fill("Read the attached reference.txt snapshot. Replace the contents of src/note.txt and create new.txt in the repo root, both containing just the eight characters following proof= in that snapshot." +
       " Include one trailing newline. Then run sleep 10 to allow live review before reporting success. Do not commit.");

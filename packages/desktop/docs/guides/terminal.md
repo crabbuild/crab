@@ -20,15 +20,17 @@ panes, and deep integration with the Crab workflow.
 
 ### Choose a model and effort
 
-For a new session, select the agent, then **Model** and **Effort**. **CLI default** leaves that setting to the provider. **Custom** accepts a model ID. Changing the model resets effort. Check both selections in the launch confirmation.
+Use the robot button below the task to choose an agent. The processor button opens **Model** and the gauge opens **Effort**. The sliders open **Run options**. **CLI default** leaves that setting to the provider. **Custom** accepts a model ID. Changing the model resets effort. Check both selections in the launch confirmation.
 
 | Agent | Model choices | Effort |
 | --- | --- | --- |
 | Codex | Visible models in the local Codex cache | Reasoning levels listed for the model, when available |
-| Claude Code | Sonnet, Opus and Haiku aliases | Claude effort |
+| Claude Code | Versioned models, provider aliases or a custom ID | Claude effort |
 | OpenCode | **Load models** or enter `provider/model` | Model variant for background tasks |
 | Pi | **Load models** or enter `provider/model` | Thinking level, disabled for models listed without thinking |
 | Antigravity | Custom model ID | Unavailable |
+
+For Claude Code, a versioned choice such as **Opus 5.5** sends `--model claude-opus-5-5`. Choose **opus** under **Provider aliases** to let your [Claude Code configuration](https://code.claude.com/docs/en/model-config) resolve the version. **CLI default** omits the model override.
 
 **Load models** calls the selected CLI, which may contact its providers. Access and effort support depend on your CLI version and account.
 
@@ -39,6 +41,7 @@ Desktop remembers selections separately for each agent while the repository is o
 | Action | Result |
 | --- | --- |
 | **Ask Agent** | Attach the selection and focus the task. Find this action and **Add to Agent Context** in the command palette. |
+| Template icon below the task | Insert a template. Switching templates replaces the previous unedited template and keeps your added text. |
 | Paperclip or Cmd/Ctrl+Alt+L in the editor | Collect snapshots in the tray. Expand it to check the session and attachments. Escape minimizes the composer. |
 | **Context → Files** | Pick an open local repository. Suggestions can include related tests, imports, callers and recent edits. Check the local path for same-name repositories. Desktop uses distinct short labels in shared context. |
 | **Context → Symbols** | Preview the definition before sharing. Without language server ranges, the editor estimates boundaries from source structure. |
