@@ -15,6 +15,10 @@ const extension = platform === "win" ? ".exe" : "";
 const runtime = path.resolve(process.argv[2] ?? "resources/native/" + target);
 await verification.verifyRuntime(runtime, process.platform, process.arch, version);
 
+// CI builds outside the checkout. Ask the same Cargo that built the shell.
+const { target_directory } = JSON.parse(execFileSync("cargo", [
+  "metadata", "--format-version=1", "--no-deps", "--locked", "--manifest-path", "native-shell/Cargo.toml",
+], { encoding: "utf8" }));
 const output = path.resolve("release/native-shell", target);
 const mac = platform === "mac";
 const contents = mac ? path.join(output, "Crab.app/Contents") : output;
@@ -26,7 +30,7 @@ if (runtime === output || runtime.startsWith(output + path.sep)) throw new Error
 rmSync(output, { force: true, recursive: true });
 mkdirSync(path.dirname(executable), { recursive: true });
 mkdirSync(services, { recursive: true });
-copyFileSync(path.join(native, "target/release/crab-native-shell" + extension), executable);
+copyFileSync(path.join(target_directory, "release/crab-native-shell" + extension), executable);
 if (mac) {
   execFileSync("strip", ["-x", executable]);
   copyFileSync("build/icon.icns", path.join(resources, "Crab.icns"));
