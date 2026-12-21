@@ -167,16 +167,19 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
             "{}/internal/gc-fence/",
             crab_coordination::push_locks_prefix(domain).unwrap()
         );
-        paths.iter().filter(|path| path.starts_with(&fence)).count()
+        let requests = paths.iter().filter(|path| path.starts_with(&fence));
+        let clocks = requests.clone().filter(|path| path.ends_with("/clock"));
+        (requests.count(), clocks.count())
     };
-    // Both domains admit and renew the writers for the decision pin. The global
-    // domain also accounts for displaced-pin recovery.
+    // Count (all requests, clock requests). Both writers share the global
+    // clock twice at admission and once at pinning. Each probe costs a PUT
+    // and a HEAD. Committed release needs no further clock check.
     assert_eq!(
         (
             fence_requests(repo.layout.global_prefix()),
             fence_requests(repo.layout.repo_prefix())
         ),
-        (22, 18)
+        ((14, 6), (8, 0))
     );
     drop(maintenance);
     host.stop(ShutdownMode::Preserve).await;
