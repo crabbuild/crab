@@ -1736,6 +1736,16 @@ impl RemoteGitReader {
         let entries = self
             .read_packed_ranges_at_origin(&plan, concurrency, budget, cancellation)
             .await?;
+        // Pack generation already requests physical order. Keep a contiguous
+        // verified range intact, but restore caller order after concurrent reads.
+        if entries.len() == locators.len()
+            && entries.iter().zip(locators).all(|(entry, locator)| {
+                entry.pack_id == locator.pack_id
+                    && entry.pack_offset == locator.location.pack_offset
+            })
+        {
+            return Ok(entries);
+        }
         let mut completed = HashMap::with_capacity(requested.len());
         for entry in entries {
             completed.insert((entry.pack_id, entry.pack_offset), entry);
@@ -1822,7 +1832,9 @@ impl RemoteGitReader {
             .buffer_unordered(concurrency)
             .collect::<Vec<_>>()
             .await;
-        let mut entries = Vec::with_capacity(plan.selected.len());
+        let mut results = results.into_iter();
+        let mut entries = results.next().transpose()?.unwrap_or_default();
+        entries.reserve(plan.selected.len().saturating_sub(entries.len()));
         for result in results {
             entries.extend(result?);
         }
