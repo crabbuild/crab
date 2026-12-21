@@ -15,6 +15,8 @@ npm run package:dir
 The platform directory identifies the target operating system and CPU.
 The packager reads the shell's target directory from `cargo metadata`.
 [build-native.mjs](../scripts/build-native.mjs) stages the Rust binaries.
+On macOS it strips local symbols from the staged copies before computing
+the desktop and SSH checksums. Exported symbols and Cargo outputs stay intact.
 The [build tests](../scripts/native-build.test.mjs) cover staging checks.
 
 The build verifies the pinned source archives before
@@ -34,7 +36,10 @@ the Node service or its child processes at runtime. Packages omit source maps, S
 build sources and native prebuilds for other targets.
 
 Git invokes `git-remote-crab` by name. macOS and Linux use a relative link to
-`crab`. On Windows, the UCRT64 compiler builds a small launcher that forwards
+`crab`. On these platforms packaging also replaces identical copies of Git's
+upload, receive and HTTPS helpers with relative links. Verification hashes
+each command's contents and checks the link targets.
+On Windows, the UCRT64 compiler builds a small launcher that forwards
 the original command line and Git protocol streams to the adjacent `crab.exe`.
 
 Run `npm run build:agent -- --test` after building the runtime. It sets

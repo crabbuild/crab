@@ -1,5 +1,5 @@
 import { spawn, execFileSync } from "node:child_process";
-import { access, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageGit } from "./git.mjs";
 import { stageGitLfs } from "./git-lfs.mjs";
-import { stageRemoteRuntime, verifyLinuxAbi } from "./remote-runtime.mjs";
+import { stageRemoteRuntime, stageRustBinary } from "./remote-runtime.mjs";
 
 const desktop = fileURLToPath(new URL("../", import.meta.url));
 const root = path.resolve(desktop, "../..");
@@ -121,9 +121,7 @@ hashes.git = await stageGit(destination);
 for (const name of binaries) {
   const filename = `${name}${extension}`;
   const source = path.join(target, "release", filename);
-  if (process.platform === "linux") verifyLinuxAbi(source);
-  await copyFile(source, path.join(destination, filename));
-  hashes[filename] = createHash("sha256").update(await readFile(source)).digest("hex");
+  hashes[filename] = await stageRustBinary(source, path.join(destination, filename));
 }
 // Git dispatches by executable name. Windows installers cannot assume symlink privileges.
 if (process.platform === "win32") {

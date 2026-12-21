@@ -2,7 +2,7 @@ import { EditorTerminal } from "./EditorTerminal";
 import { forgetContext, rememberSelection } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
 import { ResizableHandle } from "@/components/ui/resizable";
-import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, type ComponentProps, useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { repositoryWorktree } from "../lib/repository-worktree";
 import { OpenRepo, repositoryKey } from "../state";
 import { CommitRow, DirEntry, HydratedWorktreeEntry, WorktreeStatus, rpc } from "../ipc";
@@ -27,7 +27,7 @@ import { SshView } from "../views/SshView";
 import { CrabFlowView } from "../views/FlowView";
 import { PullRequestsView } from "../views/PullRequestsView";
 import { PullRequestView } from "../views/PullRequestView";
-import { WorkflowEditorView } from "../views/WorkflowEditorView";
+import { useWorkflowEditor } from "../hooks/useWorkflowEditor";
 import { TimeMachineView } from "../views/TimeMachineView";
 import { WorktreeCompareView } from "../views/WorktreeCompareView";
 import { CrossRepoBranchCompareView, CrossRepoCompareTarget } from "../views/CrossRepoBranchCompareView";
@@ -49,6 +49,20 @@ import { useSessionFile } from "../hooks/useSessionFile";
 import { useSessionSubView } from "../hooks/useSessionSubView";
 
 import { NavEntry } from "../hooks/useNavHistory";
+
+const WorkflowEditorView = lazy(() => import("../views/WorkflowEditorView").then(m => ({ default: m.WorkflowEditorView })));
+
+function RepositoryWorkflowEditor({ active, ...props }: Omit<ComponentProps<typeof WorkflowEditorView>, "editor"> & { active: boolean }) {
+  // Save queues and run subscriptions must survive navigation. Only load
+  // React Flow and mount its keyboard shortcuts while the canvas is visible.
+  const editor = useWorkflowEditor(props.repo.repo_id, props.repo.path, active, props.target);
+  if (!active) return null;
+  return (
+    <Suspense fallback={<div role="status" className="p-3 text-sm">Loading workflows…</div>}>
+      <WorkflowEditorView {...props} editor={editor} />
+    </Suspense>
+  );
+}
 
 export interface RepoStatus {
   repoId: string;
@@ -877,7 +891,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
           badges={conflictCount > 0 ? { timeline: conflictCount } : undefined}
           main={
             <div className="relative flex h-full w-full min-w-0 flex-col">
-              <WorkflowEditorView key={repo.repo_id} stage={stageTarget} target={workflowTarget} active={activeView === "workflows"} repo={repo} onOpenSource={async path => {
+              <RepositoryWorkflowEditor key={repo.repo_id} stage={stageTarget} target={workflowTarget} active={activeView === "workflows"} repo={repo} onOpenSource={async path => {
                 const stat = await rpc.stat(repo.repo_id, path);
                 setRev(null);
                 openFile(path, { path, kind: "file", size: stat.size, pointer_hash: stat.pointer_hash }, undefined, null);

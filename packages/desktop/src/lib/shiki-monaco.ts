@@ -64,8 +64,9 @@ const ALL_THEME_IMPORTS = [
   import("@shikijs/themes/min-light"),
 ];
 
-// ─── Hot languages (loaded eagerly) ─────────────────────────────────
-const HOT_LANG_IMPORTS = [
+// shikiToMonaco installs providers only for grammars loaded when it runs.
+// Loading more afterwards wastes work. Monaco keeps its other tokenizers.
+const LANG_IMPORTS = [
   import("@shikijs/langs/javascript"),
   import("@shikijs/langs/typescript"),
   import("@shikijs/langs/tsx"),
@@ -78,60 +79,6 @@ const HOT_LANG_IMPORTS = [
   import("@shikijs/langs/toml"),
   import("@shikijs/langs/css"),
   import("@shikijs/langs/html"),
-];
-
-// ─── Cold languages (loaded in background after init) ───────────────
-const LAZY_LANG_LOADERS: Array<() => Promise<unknown>> = [
-  () => import("@shikijs/langs/jsx"),
-  () => import("@shikijs/langs/scss"),
-  () => import("@shikijs/langs/less"),
-  () => import("@shikijs/langs/vue"),
-  () => import("@shikijs/langs/svelte"),
-  () => import("@shikijs/langs/astro"),
-  () => import("@shikijs/langs/jsonc"),
-  () => import("@shikijs/langs/xml"),
-  () => import("@shikijs/langs/graphql"),
-  () => import("@shikijs/langs/c"),
-  () => import("@shikijs/langs/cpp"),
-  () => import("@shikijs/langs/go"),
-  () => import("@shikijs/langs/zig"),
-  () => import("@shikijs/langs/java"),
-  () => import("@shikijs/langs/kotlin"),
-  () => import("@shikijs/langs/scala"),
-  () => import("@shikijs/langs/groovy"),
-  () => import("@shikijs/langs/csharp"),
-  () => import("@shikijs/langs/fsharp"),
-  () => import("@shikijs/langs/ruby"),
-  () => import("@shikijs/langs/lua"),
-  () => import("@shikijs/langs/php"),
-  () => import("@shikijs/langs/perl"),
-  () => import("@shikijs/langs/r"),
-  () => import("@shikijs/langs/julia"),
-  () => import("@shikijs/langs/elixir"),
-  () => import("@shikijs/langs/erlang"),
-  () => import("@shikijs/langs/clojure"),
-  () => import("@shikijs/langs/dart"),
-  () => import("@shikijs/langs/swift"),
-  () => import("@shikijs/langs/objective-c"),
-  () => import("@shikijs/langs/powershell"),
-  () => import("@shikijs/langs/bat"),
-  () => import("@shikijs/langs/fish"),
-  () => import("@shikijs/langs/latex"),
-  () => import("@shikijs/langs/bibtex"),
-  () => import("@shikijs/langs/dockerfile"),
-  () => import("@shikijs/langs/hcl"),
-  () => import("@shikijs/langs/nginx"),
-  () => import("@shikijs/langs/prisma"),
-  () => import("@shikijs/langs/protobuf"),
-  () => import("@shikijs/langs/ini"),
-  () => import("@shikijs/langs/dotenv"),
-  () => import("@shikijs/langs/sql"),
-  () => import("@shikijs/langs/diff"),
-  () => import("@shikijs/langs/makefile"),
-  () => import("@shikijs/langs/cmake"),
-  () => import("@shikijs/langs/csv"),
-  () => import("@shikijs/langs/mermaid"),
-  () => import("@shikijs/langs/regexp"),
 ];
 
 // All language IDs we support.
@@ -168,7 +115,7 @@ export function initShikiMonaco(): Promise<HighlighterCore> {
   highlighterPromise = (async () => {
     const highlighter = await createHighlighterCore({
       themes: ALL_THEME_IMPORTS,
-      langs: HOT_LANG_IMPORTS,
+      langs: LANG_IMPORTS,
       engine: createJavaScriptRegexEngine(),
     });
 
@@ -181,28 +128,8 @@ export function initShikiMonaco(): Promise<HighlighterCore> {
     shikiToMonaco(highlighter, monaco);
     shikiWired = true;
 
-    // Load remaining languages in the background.
-    setTimeout(() => void loadLazyLanguages(highlighter), 200);
-
     return highlighter;
   })();
 
   return highlighterPromise;
-}
-
-async function loadLazyLanguages(highlighter: HighlighterCore) {
-  const BATCH = 4;
-  for (let i = 0; i < LAZY_LANG_LOADERS.length; i += BATCH) {
-    const batch = LAZY_LANG_LOADERS.slice(i, i + BATCH);
-    const modules = await Promise.all(batch.map(fn => fn()));
-    for (const mod of modules) {
-      try {
-        const lang = (mod as { default?: unknown }).default ?? mod;
-        await highlighter.loadLanguage(lang as Parameters<typeof highlighter.loadLanguage>[0]);
-      } catch {
-        // Skip languages that fail.
-      }
-    }
-    await new Promise(r => setTimeout(r, 16));
-  }
 }

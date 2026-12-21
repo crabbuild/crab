@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from "node:fs/promis
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { gitDigest, stageGit } from "./git.mjs";
+import { gitDigest, linkGitHelpers, stageGit } from "./git.mjs";
 import { stageGitLfs } from "./git-lfs.mjs";
 import verifyNative from "./verify-native.cjs";
 import { includeModuleFile } from "../native-shell/files.mjs";
@@ -39,7 +39,7 @@ for (const [platform, os, arch, index] of [["darwin", "mac", "arm64", 3], ["linu
     hashes["git-lfs-LICENSE.md"] = createHash("sha256").update(license).digest("hex");
     const git = path.join(directory, "git");
     const archive = "source/git-2.56.1.tar.xz";
-    const tools = ["bin/git", "bin/git-upload-pack", "bin/git-receive-pack", "libexec/git-core/git-remote-http", "libexec/git-core/git-remote-https"];
+    const tools = ["bin/git", "bin/git-upload-pack", "bin/git-receive-pack", "bin/git-upload-archive", "libexec/git-core/git-remote-http", "libexec/git-core/git-remote-https"];
     const files = [
       ...tools.map(name => name + extension), "libexec/git-core/git-submodule", "share/git-core/templates/info/exclude",
       archive, "COPYING", "README.md", "source/Apache-2.0.txt", "source/build-git.sh",
@@ -52,6 +52,13 @@ for (const [platform, os, arch, index] of [["darwin", "mac", "arm64", 3], ["linu
     for (const file of files) {
       await mkdir(path.dirname(path.join(git, file)), { recursive: true });
       await writeFile(path.join(git, file), file, { mode: 0o755 });
+    }
+    if (platform !== "win32" && process.platform !== "win32") {
+      assert.throws(() => linkGitHelpers(git), /Distinct Git helper/);
+      for (const name of ["git-upload-pack", "git-receive-pack", "git-upload-archive"]) {
+        await writeFile(path.join(git, "bin", name), "bin/git");
+      }
+      await writeFile(path.join(git, "libexec/git-core/git-remote-https"), "libexec/git-core/git-remote-http");
     }
     hashes.git = gitDigest(git, platform);
     await writeFile(path.join(directory, "runtime.json"), JSON.stringify({ version: "2.0.0", platform, arch, hashes }));
@@ -74,6 +81,14 @@ for (const [platform, os, arch, index] of [["darwin", "mac", "arm64", 3], ["linu
       await writeFile(path.join(directory, "git-remote-crab.exe"), "stale launcher");
       await assert.rejects(verify(), /checksum mismatch: git-remote-crab/);
     } else if (process.platform !== "win32") {
+      linkGitHelpers(git);
+      await verify();
+      const upload = path.join(git, "bin/git-upload-pack");
+      await rm(upload);
+      await symlink("../bin/git", upload);
+      assert.throws(() => gitDigest(git, platform), /Invalid Git runtime entry/);
+      await rm(upload);
+      await symlink("git", upload);
       const helper = path.join(directory, "git-remote-crab");
       await rm(helper);
       await symlink("crab-desktop-agent", helper);
@@ -106,6 +121,13 @@ test("packaging keeps native prebuilds only for the target and omits build input
     assert.equal(includes("classic-level/prebuilds/linux-x64/classic-level.node"), target === "linux-x64");
     assert.ok(!includes("classic-level/deps/leveldb/db/db_impl.cc"));
     assert.ok(includes("node-pty/build/Release/pty.node"));
+    assert.ok(!includes("node-pty/third_party"));
+    assert.ok(!includes("node-pty/prebuilds/win32-x64/conpty.pdb"));
+    assert.equal(includes("node-pty/prebuilds/win32-x64/conpty/conpty.dll"), target === "win32-x64");
+    assert.ok(!includes("node-addon-api/napi.h"));
+    assert.ok(!includes("cpu-features/deps/cpu_features/src"));
+    assert.ok(includes("cpu-features/deps/cpu_features/LICENSE"));
+    assert.ok(includes("cpu-features/build/Release/cpufeatures.node"));
     assert.ok(includes("better-sqlite3/lib/binding.js"));
     assert.ok(!includes("better-sqlite3/deps/sqlite3/sqlite3.c"));
     assert.ok(!includes("better-sqlite3/src/better_sqlite3.cpp"));

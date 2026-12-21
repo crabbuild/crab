@@ -32,6 +32,7 @@ import {
   useReactFlow,
   useStore,
 } from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
 import clsx from "clsx";
 import {
   AlertTriangle,
@@ -52,11 +53,10 @@ import {
   Trash2,
   Undo2,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ImperativePanelHandle } from "react-resizable-panels";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "../components/ui/resizable";
 import { repositoryKey } from "../state";
-import { ResultsWorkspace } from "../components/results/ResultsWorkspace";
 import { ExperimentPanel } from "../components/workflow/ExperimentPanel";
 import { MigrateWizard } from "../components/workflow/MigrateWizard";
 import { NewStageDialog } from "../components/workflow/NewStageDialog";
@@ -66,14 +66,19 @@ import { StatusDashboard } from "../components/workflow/StatusDashboard";
 import { WorkflowOutputPane } from "../components/workflow/WorkflowOutputPane";
 import { WorkflowSidebar } from "../components/workflow/WorkflowSidebar";
 import { WorkflowTabs, type WorkflowTab } from "../components/workflow/WorkflowTabs";
-import { useWorkflowEditor } from "../hooks/useWorkflowEditor";
+import type { useWorkflowEditor } from "../hooks/useWorkflowEditor";
 import { artifactPath, availableWorkflowOutputs, cycleStages, layoutStages, stageEdges, stageRunStatus, workflowLinks } from "../lib/workflow-graph";
 import { StageDep, WorkflowStage } from "../lib/workflow-types";
 import { OpenRepo } from "../state";
 
+const ResultsWorkspace = lazy(() => import("../components/results/ResultsWorkspace").then(m => ({ default: m.ResultsWorkspace })));
+
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 interface Props {
+  stage?: string;
+  target?: string;
+  editor: ReturnType<typeof useWorkflowEditor>;
   repo: OpenRepo;
   onOpenSource: (path: string) => Promise<void>;
 }
@@ -157,7 +162,7 @@ function stageOutputs(stage: WorkflowStage) {
   return stage.outs.map(out => `${stage.name}:${artifactPath("crab.yaml", stage.wdir, out.path)}`);
 }
 
-function WorkflowEditorInner({ repo, onOpenSource, editor, stage, target }: Props & { stage?: string; target?: string; editor: ReturnType<typeof useWorkflowEditor> }) {
+function WorkflowEditorInner({ repo, onOpenSource, editor, stage, target }: Props) {
   const { state, catalog, fileErrors, operationError, busy, cancelling, layout, saveLayout, actions, statusReport, activeTab } =
     editor;
   const locked = busy || state.phase === "running";
@@ -633,7 +638,9 @@ function WorkflowEditorInner({ repo, onOpenSource, editor, stage, target }: Prop
 
             {activeTab === "results" ? (
               <TabsContent value="results" className="mt-0 min-h-0 flex-1 overflow-hidden">
-                <ResultsWorkspace key={repositoryKey(repo)} repo={repo} />
+                <Suspense fallback={<div role="status" className="p-3 text-sm">Loading results…</div>}>
+                  <ResultsWorkspace key={repositoryKey(repo)} repo={repo} />
+                </Suspense>
               </TabsContent>
             ) : state.phase === "loading" ? (
               <div role="status" className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
@@ -1122,14 +1129,10 @@ function RunStatusBadge({ runState }: { runState: import("../lib/workflow-types"
 
 // ─── Export ──────────────────────────────────────────────────────────────────
 
-export function WorkflowEditorView({ repo, onOpenSource, active, target, stage }: Props & { active: boolean; stage?: string; target?: string }) {
-  // Keep the save queue and run subscription alive during Git review. The
-  // canvas and its keyboard shortcuts belong only to the visible editor.
-  const editor = useWorkflowEditor(repo.repo_id, repo.path, active, target);
-  if (!active) return null;
+export function WorkflowEditorView(props: Props) {
   return (
     <ReactFlowProvider>
-      <WorkflowEditorInner stage={stage} target={target} editor={editor} repo={repo} onOpenSource={onOpenSource} />
+      <WorkflowEditorInner {...props} />
     </ReactFlowProvider>
   );
 }

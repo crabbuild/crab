@@ -1,9 +1,9 @@
 const fs = require("node:fs");
-const { createHash } = require("node:crypto");
 const path = require("node:path");
 
 async function runtimeHashes(directory, platform) {
   const { gitDigest } = await import("./git.mjs");
+  const { fileDigest } = await import("./remote-runtime.mjs");
   const hashes = { git: gitDigest(path.join(directory, "git"), platform) };
   const extension = platform === "win32" ? ".exe" : "";
   const binaries = ["crab", "crab-nfs-mount", "crab-desktop-agent", "git-lfs"].map(name => name + extension);
@@ -16,7 +16,7 @@ async function runtimeHashes(directory, platform) {
     }
   }
   for (const file of [...binaries, "git-lfs-LICENSE.md"]) {
-    hashes[file] = createHash("sha256").update(fs.readFileSync(path.join(directory, file))).digest("hex");
+    hashes[file] = await fileDigest(path.join(directory, file));
   }
   return hashes;
 }

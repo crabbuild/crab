@@ -2,7 +2,6 @@ import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } fro
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ClassicLevel } from "classic-level";
 
 const preferences = [
   "crab.settings.v1", "crab.repoSidebarOpen", "crab.termScheme", "crab.termFont",
@@ -20,6 +19,7 @@ function save(file, data) {
 }
 
 async function readPreferences(directory) {
+  const { ClassicLevel } = await import("classic-level");
   // Opening LevelDB may replay its journal. Only open a private copy and
   // read the packaged file origin, never another WebView's storage.
   const copy = await mkdtemp(path.join(os.tmpdir(), "crab-import-"));

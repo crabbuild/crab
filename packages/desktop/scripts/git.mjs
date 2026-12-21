@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, constants, readFileSync, readdirSync } from "node:fs";
+import { accessSync, constants, readFileSync, readdirSync, readlinkSync, symlinkSync, unlinkSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { download } from "./download.mjs";
 import { verifyLinuxAbi } from "./remote-runtime.mjs";
@@ -16,6 +17,25 @@ const windowsSources = [
 ];
 const sources = platform => platform === "win32" ? [gitSource, ...windowsSources] : [gitSource];
 const core = "libexec/git-core";
+const aliases = new Map([
+  ["bin/git-upload-pack", "git"],
+  ["bin/git-receive-pack", "git"],
+  ["bin/git-upload-archive", "git"],
+  [`${core}/git-remote-https`, "git-remote-http"],
+]);
+
+// CI transfers regular files. Restore Git's argv[0] aliases only in the
+// package, where relative links survive signing and installation.
+export function linkGitHelpers(directory) {
+  for (const [name, target] of aliases) {
+    const file = path.join(directory, name);
+    if (!readFileSync(file).equals(readFileSync(path.join(path.dirname(file), target)))) {
+      throw new Error(`Distinct Git helper: ${name}`);
+    }
+    unlinkSync(file);
+    symlinkSync(target, file);
+  }
+}
 
 // Require the source and licenses even when generating a fresh manifest.
 // Include the rest of the tree so dropped helpers and extra files fail packaging.
@@ -26,7 +46,7 @@ export function gitDigest(directory, platform) {
     "COPYING", "README.md", "source/build-git.sh", "source/Apache-2.0.txt",
     ...sources(platform).map(([url, , file = path.basename(url)]) => `source/${file}`),
     "share/git-core/templates/info/exclude", "libexec/git-core/git-submodule",
-    ...["bin/git", "bin/git-upload-pack", "bin/git-receive-pack", `${core}/git-remote-http`, `${core}/git-remote-https`].map(name => name + ext),
+    ...["bin/git", `${core}/git-remote-http`, ...aliases.keys()].map(name => name + ext),
   ];
   if (windows) required.push("zlib-LICENSE", "curl-COPYING", "busybox-LICENSE", "bin/sh.exe", `${core}/git-credential-wincred.exe`);
   if (platform === "darwin") required.push(`${core}/git-credential-osxkeychain`);
@@ -36,7 +56,10 @@ export function gitDigest(directory, platform) {
     if (entry.isDirectory()) continue;
     const file = path.join(entry.parentPath, entry.name);
     const name = path.relative(directory, file).split(path.sep).join("/");
-    if (!entry.isFile()) throw new Error(`Invalid Git runtime entry: ${name}`);
+    // Both targets must themselves be regular files. Hash the same bytes
+    // under every command name before and after linking.
+    const alias = !windows && entry.isSymbolicLink() && aliases.get(name) === readlinkSync(file);
+    if (!entry.isFile() && !alias) throw new Error(`Invalid Git runtime entry: ${name}`);
     files.add(name);
   }
   for (const name of required) {
@@ -50,12 +73,12 @@ export function gitDigest(directory, platform) {
   return hash.digest("hex");
 }
 
-async function smokeTest(directory) {
+export async function smokeTestGit(directory) {
   const bin = path.join(directory, "bin");
   const env = { ...process.env, PATH: bin, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(directory, "no-config") };
   delete env.GIT_EXEC_PATH;
   delete env.GIT_TEMPLATE_DIR;
-  const cwd = await mkdtemp(path.join(directory, "test-"));
+  const cwd = await mkdtemp(path.join(tmpdir(), "crab-git-"));
   try {
     const run = (...args) => execFileSync("git", args, { cwd, env, input: "capabilities\n\n", encoding: "utf8" }).trim();
     if (run("--version") !== `git version ${version}`) throw new Error("Unexpected bundled Git version");
@@ -66,6 +89,8 @@ async function smokeTest(directory) {
     run("-C", "repo", "-c", "user.name=Build", "-c", "user.email=build@example.invalid", "commit", "--allow-empty", "-qm", "smoke");
     run("clone", "-q", "--no-local", "repo", "clone");
     if (run("-C", "clone", "log", "-1", "--format=%s") !== "smoke") throw new Error("Bundled Git clone failed");
+    run("-C", "clone", "push", "-q", "origin", "HEAD:refs/heads/crab-smoke");
+    run("archive", "--remote=repo", "--output=smoke.tar", "refs/heads/crab-smoke");
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -95,6 +120,6 @@ export async function stageGit(destination) {
     verifyLinuxAbi(path.join(directory, "bin/git"));
     verifyLinuxAbi(path.join(directory, core, "git-remote-https"));
   }
-  await smokeTest(directory);
+  await smokeTestGit(directory);
   return gitDigest(directory, process.platform);
 }

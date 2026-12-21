@@ -62,7 +62,6 @@ import { DeltaSyncEngine } from "./ssh-delta-sync";
 import { TransferHistoryStore } from "./ssh-transfer-history";
 import { TransferScheduler } from "./ssh-transfer-scheduler";
 import { BandwidthThrottler } from "./ssh-bandwidth-throttler";
-import { TransferCompressor } from "./ssh-transfer-compressor";
 import { RemoteProcessManager } from "./ssh-process-manager";
 import { RemoteEnvironmentManager } from "./ssh-environment-manager";
 import { RemoteToolManager } from "./ssh-tool-manager";
@@ -1645,7 +1644,6 @@ startServices(async () => {
     app.once("before-quit", () => transferScheduler.dispose());
     const latencyMonitor = new SshLatencyMonitor(rpcRouter, sshSessionManager);
     const bandwidthThrottler = new BandwidthThrottler(latencyMonitor);
-    const transferCompressor = new TransferCompressor();
     const processManager = new RemoteProcessManager(rpcRouter, sshSessionManager);
     const environmentManager = new RemoteEnvironmentManager(rpcRouter, sshSessionManager);
     const toolManager = new RemoteToolManager(rpcRouter, sshSessionManager);
@@ -1659,7 +1657,6 @@ startServices(async () => {
       bandwidthThrottler,
       transferScheduler,
       transferHistoryStore,
-      transferCompressor,
       workspaceSyncEngine,
       processManager,
       environmentManager,
