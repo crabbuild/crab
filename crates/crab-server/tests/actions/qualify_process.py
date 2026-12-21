@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -199,6 +200,24 @@ def object_status(url, storage):
     return int(code)
 
 
+def terminal(request, detail, timeout):
+    deadline = time.monotonic() + timeout
+    summary = "no observation"
+    while time.monotonic() < deadline:
+        view = request(detail)
+        # Repository-only pending and cancelling replies omit executor_jobs.
+        # Only the full ActionRun view can prove all claims were released.
+        if view["status"] in ("pending", "cancelling"):
+            summary = view["status"]
+        else:
+            claims = len(view["executor_jobs"])
+            if view["status"] != "queued" and not claims:
+                return view
+            summary = f"executor claims {claims}"
+        time.sleep(3)
+    raise TimeoutError(f"workflow execution, last observation: {summary}")
+
+
 def check_rerun(original, rerun):
     assert original["key"]["attempt"] == 1
     # Only the attempt number and scheduling window advance. In particular,
@@ -284,7 +303,7 @@ def qualify(args, root, log):
         public, private, runner_port = ports()
     origin = f"http://127.0.0.1:{public}"
     server = [binary, "--config", config]
-    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def request(path, repository=None, data=None, *, binary=False, method=None):
         req = urllib.request.Request(origin + path, method=method)
@@ -292,7 +311,7 @@ def qualify(args, root, log):
             req.add_header("Content-Type", "application/json")
             req.add_header("X-Crab-Repository-Id", repository)
             req.data = json.dumps(data).encode()
-        with http.open(req, timeout=45) as response:
+        with opener.open(req, timeout=45) as response:
             if response.status == 202 and path.endswith("/cancel"):
                 return response.status
             return response.read() if binary else json.load(response)
@@ -321,17 +340,26 @@ def qualify(args, root, log):
             raise RuntimeError(f"expected server exit {expected}, got {code}")
 
     @contextmanager
-    def serve(*, crash=False, partition=False):
+    def serve(*, initial=False, crash=False, partition=False, cold=False):
         command = [*server, "serve"]
-        if args.split:
-            # Mask only this process's socket. Private propagation keeps the
-            # host daemon accessible to the independent runner and observer.
-            command = [
-                "unshare", "--mount", "--propagation", "private", "--", "sh", "-ec",
-                'mount --bind /dev/null /var/run/docker.sock; test ! -S /var/run/docker.sock; exec "$@"',
-                "sh", *command,
-            ]
-        with service(command, crash=crash, partition=partition) as process:
+        if args.api_host:
+            import qualify_api
+            tunnel = qualify_api.connection(args.api_host, public, private, runner_port,
+                                            int(endpoint.rsplit(":", 1)[1]))
+            service_context = qualify_api.controller(
+                tunnel, binary, root, storage, log, initial=initial, cold=cold,
+            )
+        else:
+            if args.split:
+                # Mask only this process's socket. Private propagation keeps the
+                # host daemon accessible to the independent runner and observer.
+                command = [
+                    "unshare", "--mount", "--propagation", "private", "--", "sh", "-ec",
+                    'mount --bind /dev/null /var/run/docker.sock; test ! -S /var/run/docker.sock; exec "$@"',
+                    "sh", *command,
+                ]
+            service_context = service(command, crash=crash, partition=partition)
+        with service_context as process:
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
                 if process.poll() is not None:
@@ -341,6 +369,12 @@ def qualify(args, root, log):
                     break
                 except urllib.error.HTTPError:
                     raise
+                except (http.client.RemoteDisconnected, ConnectionResetError):
+                    # SSH accepts the local connection before the remote HTTP
+                    # listener binds. A dropped direct connection still fails.
+                    if not args.api_host:
+                        raise
+                    time.sleep(0.4)
                 except urllib.error.URLError:
                     time.sleep(0.4)
             else:
@@ -406,7 +440,7 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
             raise RuntimeError("crab-server build revision does not match the signed Actions catalog")
         execute(*server, "repository", "create", "--owner", "team", "--name", "project",
                 "--prefix", "team/project", env=storage)
-        with serve() as repo:
+        with serve(initial=True) as repo:
             execute("git", "init", "--initial-branch=main", "--object-format=sha1", "src")
             workflow = root / "src/.github/workflows/check.yml"
             workflow.parent.mkdir(parents=True)
@@ -486,15 +520,6 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         assert set(request(detail)["executor_jobs"]) == expected
         return children
 
-    def terminal(detail, timeout):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            view = request(detail)
-            if view["status"] not in ("pending", "queued", "cancelling") and not view["executor_jobs"]:
-                return view
-            time.sleep(3)
-        raise TimeoutError("workflow execution")
-
     def logs(detail, jobs, attempt):
         pages = {}
         assert {job["id"] for job in jobs} == expected_jobs
@@ -538,7 +563,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 
     def completed(detail, run):
         attempt = run["key"]["attempt"]
-        view = terminal(detail, 360)
+        view = terminal(request, detail, 360)
         assert view["status"] == "success", view["status"]
         assert view["run"] == run and run["commit"] == commit
         assert [job["state"] for job in view["jobs"]] == ["success"] * len(expected_jobs)
@@ -615,7 +640,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             # reads, replacement run and completed-run replay.
             recovery_offset = os.fstat(log.fileno()).st_size
             assert request(WORKFLOW + "/dispatch", repo, lost_body) == lost
-            stopped = terminal(previous, 120)
+            stopped = terminal(request, previous, 120)
             assert stopped["status"] == "cancelled" and not stopped["artifacts"]
             assert not inventory()[0]
             print("Recovered and released the previous claim", flush=True)
@@ -652,7 +677,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                     wait_stopped(lost_children)
                     time.sleep(12)  # Let the lost node's ten-second serving lease expire.
                     start_runner(peers)
-                stopped = terminal(detail, 120)
+                stopped = terminal(request, detail, 120)
                 assert stopped["status"] == "cancelled" and not stopped["artifacts"]
                 assert not inventory()[0]
                 print("Split claim released", args.split, flush=True)
@@ -660,7 +685,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             if args.runtime_outage != "recover":
                 if args.runtime_outage == "cancel":
                     assert request(detail + "/cancel", repo, {}) == 202
-                stopped = terminal(detail, 120)
+                stopped = terminal(request, detail, 120)
                 assert stopped["status"] == "cancelled" and not stopped["artifacts"]
                 assert not inventory()[0]
                 if args.runtime_outage == "expire":
@@ -711,7 +736,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 (root / name).rename(previous / name)
                 (root / name).mkdir()
             print("Empty Cellar directories", *directories, flush=True)
-        with serve() as current:
+        with serve(cold=args.cold_replay) as current:
             assert current == repo and request(WORKFLOW + "/dispatch", repo, body) == accepted
             yield
         assert inventory() == (set(), retained)
@@ -840,7 +865,8 @@ def options(argv):
     fault.add_argument("--runtime-outage", choices=("recover", "cancel", "expire"),
                        help="coordinate a live runsc registration outage on a disposable host")
     fault.add_argument("--split", choices=("late", "cancel", "restart"),
-                       help="serve without the Docker socket and run a private runner (requires mount namespaces)")
+                       help="serve without the Docker socket and run a private runner (local API requires mount namespaces)")
+    parser.add_argument("--api-host", help="run the split HTTP service on a separate disposable host via pinned SSH")
     parser.add_argument("--rerun", action="store_true",
                         help="move the branch, rerun the retained commit and replay both attempts on restart")
     parser.add_argument("--wait-for-expiry", action="store_true",
@@ -861,6 +887,8 @@ def options(argv):
     parser.add_argument("--new-peer", action="store_true",
                         help="give the fenced host's replacement a different Cellar address")
     args = parser.parse_args(argv)
+    if args.api_host is not None and (not args.split or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", args.api_host)):
+        parser.error("--api-host requires --split and a private SSH host alias")
     if args.new_peer and not args.replace_host:
         parser.error("--new-peer requires --replace-host")
     for trial in (args.resume_host, args.replace_host):

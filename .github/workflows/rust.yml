@@ -183,8 +183,11 @@ jobs:
           npm test --prefix packages/ui
           npm run build --prefix packages/ui
 
-      - name: Verify offline Actions catalog checks
-        run: python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
+      - name: Verify offline Actions catalog and runner probes
+        run: |
+          python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
+          cd crates/crab-server/tests/actions
+          python3 -B -m unittest test_qualify_process test_qualify_pressure test_verify_catalog
 
       - name: Check HTTP server
         run: |

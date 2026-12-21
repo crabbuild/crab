@@ -1,5 +1,6 @@
 """Check the public summary of private process evidence."""
 
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -7,14 +8,89 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import qualify_api
 from qualify_process import (
-    check_rerun, ingress_failures, main, object_status, options, peer_config, running_jobs, verified_starts,
+    check_rerun, ingress_failures, main, object_status, options, peer_config, running_jobs, terminal, verified_starts,
 )
 
 
 class ProcessEvidence(unittest.TestCase):
     base = ["--binary", "server", "--media", "media", "--key", "key",
             "--source", "source", "--bucket", "trial"]
+
+    def test_cancellation_waits_for_full_view_and_released_claims(self):
+        released = {"status": "cancelled", "executor_jobs": []}
+        views = iter([{"status": "pending"}, {"status": "queued", "executor_jobs": []},
+                      {"status": "cancelling"}, {"status": "cancelled", "executor_jobs": ["build"]}, released])
+        with patch("qualify_process.time.sleep"):
+            self.assertEqual(terminal(lambda _: next(views), "run", 120), released)
+        with self.assertRaises(KeyError):
+            terminal(lambda _: {"status": "cancelled"}, "run", 120)
+
+    def test_timeout_reports_only_the_outstanding_claim_count(self):
+        view = {"status": "queued", "executor_jobs": ["private"]}
+        with patch("qualify_process.time.monotonic", side_effect=[0, 1, 121]), patch("qualify_process.time.sleep"), \
+                self.assertRaises(TimeoutError) as error:
+            terminal(lambda _: view, "run", 120)
+        self.assertEqual(str(error.exception), "workflow execution, last observation: executor claims 1")
+
+    def test_remote_api_requires_split_and_a_single_ssh_alias(self):
+        split = ["--split", "late"]
+        self.assertEqual(options(self.base + split + ["--api-host", "api-1"]).api_host, "api-1")
+        invalid = ["", "-v", "a b", "a;b", "a@b", "host:22"]
+        for flags in [["--api-host", "api"]] + [split + ["--api-host", name] for name in invalid]:
+            with self.subTest(flags=flags), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                options(self.base + flags)
+
+    def test_remote_api_forwards_only_loopback_with_pinned_host_keys(self):
+        command = qualify_api.connection("api", 1, 2, 3, 4)
+        self.assertIn("StrictHostKeyChecking=yes", command)
+        self.assertIn("ExitOnForwardFailure=yes", command)
+        self.assertIn("ForwardAgent=no", command)
+        self.assertEqual([(arg, command[i + 1]) for i, arg in enumerate(command) if arg in ("-L", "-R")], [
+            ("-L", "127.0.0.1:1:127.0.0.1:1"), ("-L", "127.0.0.1:2:127.0.0.1:2"),
+            ("-R", "127.0.0.1:3:127.0.0.1:3"), ("-R", "127.0.0.1:4:127.0.0.1:4"),
+        ])
+
+    def test_remote_api_receives_executor_only_after_signed_enrollment(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            initial = {"server.toml", "ca.crt", "peer.crt", "peer.key"}
+            for name in initial | {"executor.der", "authority.pem", "ca.key", "events.log"}:
+                (root / name).touch()
+            (root / "server.toml").write_text("[cells]\n")
+            self.assertEqual(set(qualify_api.deployment(root)), initial)
+            (root / "server.toml").write_text("[cells.actions_executor]\n")
+            with self.assertRaisesRegex(ValueError, "remote placement"):
+                qualify_api.deployment(root)
+            (root / "server.toml").write_text('[cells.actions_executor]\nplacement = "remote"\n')
+            (root / "policy.json").touch()
+            with self.assertRaises(FileNotFoundError):
+                qualify_api.deployment(root)
+            (root / "policy.sig").touch()
+            self.assertEqual(set(qualify_api.deployment(root)), initial | {"executor.der", "policy.json", "policy.sig"})
+
+    def test_remote_api_rejects_same_boot_or_engine_socket_before_staging(self):
+        with patch.object(qualify_api, "BOOT") as boot:
+            boot.read_text.return_value = "controller\n"
+            for runner, socket in (("controller", False), ("other", True)):
+                with self.subTest(runner=runner), patch("os.path.lexists", return_value=socket), \
+                        self.assertRaisesRegex(RuntimeError, "another boot"):
+                    qualify_api.serve({"boot": runner})
+
+    def test_remote_api_requires_matching_binary_and_fresh_storage(self):
+        with tempfile.TemporaryDirectory() as scratch, patch("os.path.lexists", return_value=False):
+            binary = Path(scratch, "server")
+            binary.write_bytes(b"server")
+            request = dict(binary=binary, boot="other", digest="different", root=scratch, initial=True)
+            with patch.object(qualify_api, "BOOT") as boot:
+                boot.read_text.return_value = "controller"
+                with self.assertRaisesRegex(RuntimeError, "binary mismatch"):
+                    qualify_api.serve(request)
+                request["digest"] = hashlib.sha256(b"server").hexdigest()
+                with self.assertRaises(FileExistsError):
+                    qualify_api.serve(request)
+            self.assertFalse(Path(scratch, "cells").exists())
 
     def test_new_peer_keeps_ingress_and_enrollment(self):
         config = ('listen = "127.0.0.1:12001"\nmanagement_listen = "127.0.0.1:1200"\n'

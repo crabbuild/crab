@@ -2915,6 +2915,79 @@ without an Engine. A missing container cannot prove retirement. Keep
 split deployment closed until a qualified Cellar release routes recovery
 to eligible peers and the restart trial passes without replaying a start.
 
+#### Independent API and runner VMs
+
+Run the [signed process trial](#signed-media-through-process-restart)
+from the runner with `--api-host qual-api` and one of the split modes.
+Use two trusted, disposable Linux hosts with Python 3.11 or newer.
+
+1. Stage the same server binary, [controller helper](../../../crates/crab-server/tests/actions/qualify_api.py),
+   `catalog.json` and `catalog.sig` at matching absolute paths. Create
+   private scratch parents at the same path on separate disks. Keep the
+   engine, images and action archives on the runner only.
+2. Configure the runner's `qual-api` SSH alias with a pinned host key and
+   a dedicated test identity. Use a private route with loopback-only
+   forwarding in both directions and no agent forwarding. For the
+   [offline rules](#measure-offline-installation-and-execution), tunnel
+   the API's SSH port to runner loopback before starting the probe.
+3. Use a fresh bucket per test. Run `--split cancel`, then
+   `--split late --rerun --cold-replay`, then `--split restart`.
+   Inspect both hosts before destroying them and their test buckets.
+
+The runner host creates the repository and signs the plan. The API
+handles Git HTTP, dispatch, cancellation and replay. The helper checks
+the boot IDs differ, the binary hashes match and the API lacks a Docker
+socket. It receives disposable storage credentials and the peer identity
+over SSH. Only enrolled launches receive the executor key and approval.
+The CA and issuer private keys stay on the runner. Cold replay rotates
+both peers' local Cellar directories after clean shutdown.
+
+On 2026-12-21 two Linux ARM64 VMs on one Mac ran the same binary
+at `1d39c32172c` with Cellar 0.2.4, test-signed media, separate
+6,400 MiB service cgroups and local RustFS. Only the runner had gVisor
+and the images. The API had no Docker socket. Both peers published
+serving leases. The successful runs held the initial claim for eight
+seconds before runner startup and recorded no Cell ingress failures.
+
+- HTTP cancellation stopped the first job without publishing an artifact.
+  The next dispatch completed both jobs. After restart the API returned
+  the same 300,206-byte ZIP and eight log pages.
+- The cold rerun checked out the admitted commit after a force-push to
+  an unrelated root. Two cold restarts preserved both 300,208-byte ZIPs
+  and 16 log pages across four starts.
+- **Runner loss failed.** The harness killed the runner during the
+  first job. The sandbox stopped within one second. The replacement
+  runner passed readiness at 52.9 seconds, but the API still reported
+  one claim at the 120-second terminal deadline. Read-only snapshots of
+  the API's epoch 2 sandbox database showed `ready`, then `deleting`.
+  The record remained in `deleting` after shutdown. No container
+  or observed job cgroup remained. [Cellar #442](https://github.com/crabbuild/cellar/pull/442)
+  landed after v0.2.6. Require a passing repeat on a release containing
+  that fix.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cancel | 99.6 | 2,379 (60) | 33 | 297 | 994 | 114 | 9 | 2,024,914 | 2,591,171 |
+| Cold rerun | 147.4 | 3,910 (97) | 37 | 452 | 1,360 | 162 | 10 | 3,053,540 | 6,159,874 |
+| Cancel repeat | 100.7 | 2,400 (60) | 33 | 300 | 993 | 114 | 9 | 2,020,962 | 2,589,646 |
+| Runner loss, failed | 175.3 | 2,121 (43) | 22 | 277 | 673 | 65 | 4 | 974,179 | 1,217,167 |
+The metered RustFS tunnel includes app requests, retries and background
+work from repository creation. GET includes ranges. Byte counts exclude
+headers, bucket setup and media staging. The earlier single-VM split
+trials used 3,814 requests for cancellation and 6,027 for cold replay.
+Here the corresponding totals were 3,826 and 3,849 for cancellation
+and 5,931 for cold replay. Three harness failures before these checks
+completed cost another 2,292 requests in total. Two stopped at setup.
+One assumed that an intermediate `cancelling` response had job details.
+
+Each observed job used runsc with two CPUs, 4 GiB of memory, no swap,
+1,024 PIDs, UID/GID 65534, no capabilities and an internal network.
+The successful runs left no job containers or observed job cgroups.
+DNS, other output and forwarding counters stayed at zero on both VMs.
+The firewall counted blocked clock traffic separately. The trials
+share hardware and storage. They cannot qualify physical host failure
+or production signing.
+
 #### Retained checkout across process restart
 
 Linux ARM64 debug build `e54148d9e26` used Cellar 0.2.4 and offline
@@ -4692,9 +4765,10 @@ The following gates remain open after the Phase 0 probes.
 | Product bounds | Crab: enforce the specified parser/plan/output/control budgets, settings wire types and layout through existing owners | No unbounded or silently weakened first release |
 | Recovery and rollout | Crab/Cellar deployment: explicit preparation and a coordinated, drained upgrade; retain original executors/images for pending cleanup; qualify rollback with actual written formats | Mixed incompatible peers and rollback against new state remain unsupported |
 
-[Retained checkout across process restart](#retained-checkout-across-process-restart)
-passed with test keys on one host. The [private runner loss trial](#private-runner-qualification)
-still blocks split deployment on Cellar 0.2.4.
+The [retained checkout trial](#retained-checkout-across-process-restart)
+passed with test keys on one host and on [independent VMs](#independent-api-and-runner-vms).
+The [private runner loss trial](#private-runner-qualification) still
+blocks split deployment on Cellar 0.2.4.
 
 Update this gate ledger with exact released dependencies and retained evidence as
 implementation lands. Phase acceptance remains incomplete until its stated

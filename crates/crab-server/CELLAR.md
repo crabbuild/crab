@@ -191,7 +191,9 @@ dispatch, including while revocation is in transit to ActionRun.
 leave the API holding a sandbox in `deleting` indefinitely. Keep the
 claim until the original deletion is proven. Require a passing
 [runner restart trial](../../crab/docs/architecture/crab-actions-runner.md#private-runner-qualification)
-before deploying separate roles.
+before deploying separate roles. Exercise cancellation, cold replay and
+runner loss on [independent API and runner VMs](../../crab/docs/architecture/crab-actions-runner.md#independent-api-and-runner-vms)
+with `--api-host` and a pinned private SSH alias.
 
 Use only trusted fleet members. The runner is a privileged Cellar peer
 with access to repository data and the executor signing key. Jobs run
