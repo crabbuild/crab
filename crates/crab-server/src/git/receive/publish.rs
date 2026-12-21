@@ -1204,6 +1204,18 @@ async fn publish_attempt(
         linear_history: None,
         rewritten_refs: Default::default(),
     };
+    // Branch moves already hold exclusive ref leases. Namespace changes,
+    // imports and billing reservations require their own ordering.
+    let batch = (input.wire
+        && attempt.plan_id.is_some()
+        && matches!(input.publication, Publication::NativePush)
+        && mutation.fence.is_some()
+        && mutation.initial_head.is_none()
+        && principal.import_grant().is_none()
+        && entry.owning_organization().is_none()
+        && matches!(mutation.updates, [update] if update.name.starts_with("refs/heads/")
+            && update.old.is_some() && update.new.is_some()))
+    .then(|| entry.git_batches.prepare());
     let policy = if defer_readiness {
         settings::import_ref_policy(server, entry).await?
     } else if let Some(fence) = &mut mutation.fence
@@ -1425,34 +1437,18 @@ async fn publish_attempt(
     }
     .map_err(validate::map_error)?;
     let plan = attempt.plan_id.as_deref();
-    // Branch moves already hold exclusive ref leases. Namespace changes,
-    // imports and billing reservations require their own ordering.
-    let can_batch = input.wire
-        && plan.is_some()
-        && matches!(input.publication, Publication::NativePush)
-        && mutation.fence.is_some()
-        && mutation.initial_head.is_none()
-        && principal.import_grant().is_none()
-        && entry.owning_organization().is_none()
-        && !changed_path_hashes.is_empty()
-        && matches!(mutation.updates, [update] if update.name.starts_with("refs/heads/")
-            && update.old.is_some() && update.new.is_some());
-    let outcome = if can_batch {
+    let outcome = if let Some(candidate) = batch.filter(|_| !changed_path_hashes.is_empty()) {
         Box::pin(
-            entry
-                .git_batches
-                .run(server, entry, cancel, move |ticket, locks, scoped| {
-                    Box::pin(async move {
-                        check_locks(principal, &changed_path_hashes, &locks)?;
-                        if let Some(fence) = &mut mutation.fence {
-                            fence.ticket = Some(ticket);
-                        }
-                        commit_authorized(
-                            server, principal, entry, artifacts, mutation, plan, &scoped,
-                        )
+            candidate.run(server, entry, cancel, move |ticket, locks, scoped| {
+                Box::pin(async move {
+                    check_locks(principal, &changed_path_hashes, &locks)?;
+                    if let Some(fence) = &mut mutation.fence {
+                        fence.ticket = Some(ticket);
+                    }
+                    commit_authorized(server, principal, entry, artifacts, mutation, plan, &scoped)
                         .await
-                    })
-                }),
+                })
+            }),
         )
         .await
     } else {

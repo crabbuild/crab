@@ -793,10 +793,19 @@ delivery state and current subscriptions. An empty queue needs no write.
 After immutable upload, [the receive queue](src/git/receive/batch.rs) can group
 up to 16 ready pushes to different existing branches of one personal repository.
 Each push must change paths. The first writer collects waiters while acquiring
-the LFS and ruleset leases. It checks the queue once more after the first
-writers prepare their capsules. There is no timer. Imports, organization billing,
-branch creation or deletion, tags, HEAD changes, API writes and multi-ref
-requests keep their individual publication turns.
+the LFS and ruleset leases. It checks the queue again after the first
+writers prepare their capsules. A lone writer proceeds immediately.
+
+A prospective member registers after taking its ref leases, before policy
+validation and upload. If peers are still preparing when the first wave
+finishes, the leader can wait once before the final queue check. The limit
+is the elapsed time to acquire both shared leases and load the LFS locks,
+capped at 750 ms. Enqueuing or abandoning the last candidate wakes the
+leader. Later arrivals cannot extend the deadline. A writer that misses
+this turn can lead the next one.
+
+Imports, organization billing, branch creation or deletion, tags, HEAD
+changes, API writes and multi-ref requests keep individual publication turns.
 
 1. Writers retain their plan and ref leases and GC protection. They read
    LFS locks once and individually check authorization, paths and rulesets

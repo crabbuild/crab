@@ -1,11 +1,14 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crab_coordination::{LFS_LOCKS_RESOURCE, PublicationPin};
 use crab_lfs::LockRecord;
 use crab_remote::publication::GcWriters;
 use crab_write::capsule_protocol::{self, PreparedCapsulePublication};
 use futures_util::future::join_all;
-use tokio::sync::{Mutex, oneshot};
+use tokio::{
+    sync::{Mutex, oneshot, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -19,7 +22,39 @@ use crate::{
 };
 
 #[derive(Default)]
-pub(crate) struct Queue(Mutex<Vec<oneshot::Sender<Grant>>>);
+pub(crate) struct Queue {
+    ready: Mutex<Vec<oneshot::Sender<Grant>>>,
+    preparing: watch::Sender<()>,
+}
+
+pub(super) struct Candidate<'a> {
+    queue: &'a Queue,
+    preparing: watch::Receiver<()>,
+}
+
+impl Queue {
+    // Track only contenders already holding distinct ref leases. Dropping
+    // a rejected validation releases its interest without an async cleanup.
+    pub(super) fn prepare(&self) -> Candidate<'_> {
+        Candidate {
+            queue: self,
+            preparing: self.preparing.subscribe(),
+        }
+    }
+
+    async fn wait_for_preparation(&self, budget: Duration, scope: &CancellationToken) {
+        if self.preparing.is_closed() {
+            return;
+        }
+        // Pay at most the observed cost of acquiring the shared leases.
+        // A slow pack or another wave cannot extend this one deadline.
+        tokio::select! {
+            () = self.preparing.closed() => {},
+            () = scope.cancelled() => {},
+            () = tokio::time::sleep(budget.min(Duration::from_millis(750))) => {},
+        }
+    }
+}
 
 struct Grant {
     ticket: oneshot::Sender<Proposal>,
@@ -147,9 +182,9 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
     Ok(())
 }
 
-impl Queue {
+impl Candidate<'_> {
     pub(super) async fn run<T, F, Fut>(
-        &self,
+        self,
         server: &Server,
         repo: &Repository,
         cancel: &CancellationToken,
@@ -180,13 +215,16 @@ impl Queue {
             }
         };
         let (sender, mut receiver) = oneshot::channel();
+        let batches = self.queue;
         {
-            let mut queue = self.0.lock().await;
+            let mut queue = batches.ready.lock().await;
             queue.retain(|sender| !sender.is_closed());
             queue.push(sender);
+            // A leader awakened by the final departure must see this grant.
+            drop(self.preparing);
         }
         // Every waiter can lead. Losing a leader before dispatch leaves the
-        // remaining requests queued for the next turn, without a batch timer.
+        // remaining requests queued for the next turn.
         let _turn = tokio::select! {
             biased;
             grant = &mut receiver => {
@@ -198,6 +236,7 @@ impl Queue {
             turn = publication_turn(repo, cancel) => turn?,
         };
         receiver.close();
+        let started = Instant::now();
         // The group owns these leases. Each member still owns its plan, ref
         // and GC leases, and must finish before the shared leases are released.
         crab_remote::publication::with_internal_lease(
@@ -214,11 +253,12 @@ impl Queue {
                             let mut pending = vec![proposal];
                             let mut proposals = Vec::new();
                             let mut drains = Vec::new();
-                            // Take one more snapshot after the first wave prepares
-                            // its capsules. Never sleep for peers or extend a turn
-                            // indefinitely when writers keep arriving.
-                            for _ in 0..2 {
-                                let mut queue = self.0.lock().await;
+                            let budget = started.elapsed();
+                            for wave in 0..2 {
+                                if wave == 1 {
+                                    batches.wait_for_preparation(budget, &scope).await;
+                                }
+                                let mut queue = batches.ready.lock().await;
                                 queue.retain(|sender| !sender.is_closed());
                                 let n = queue.len().min(MAX_BATCH - pending.len() - proposals.len());
                                 for sender in queue.drain(..n) {
@@ -252,5 +292,48 @@ impl Queue {
                 ).await
             },
         ).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_in_flight_peers_can_delay_the_second_snapshot() {
+        let queue = Queue::default();
+        let scope = CancellationToken::new();
+        let budget = Duration::from_millis(50);
+        let start = Instant::now();
+        queue.wait_for_preparation(budget, &scope).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let pending = queue.prepare();
+        let wait = queue.wait_for_preparation(budget, &scope);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        drop(pending);
+        wait.await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_validation_cannot_keep_the_shared_leases_indefinitely() {
+        let queue = Queue::default();
+        let _pending = queue.prepare();
+        let scope = CancellationToken::new();
+        for (lease_ms, expected_ms) in [(50, 50), (2000, 750)] {
+            let start = Instant::now();
+            queue
+                .wait_for_preparation(Duration::from_millis(lease_ms), &scope)
+                .await;
+            assert_eq!(start.elapsed(), Duration::from_millis(expected_ms));
+        }
+        scope.cancel();
+        let start = Instant::now();
+        queue
+            .wait_for_preparation(Duration::from_secs(1), &scope)
+            .await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }

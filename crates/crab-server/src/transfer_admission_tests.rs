@@ -318,3 +318,42 @@ async fn concurrent_transfers_claim_each_local_slot_with_one_conditional_put() {
     admission.close();
     admission.wait().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn successive_receives_share_one_claim_then_return_it_to_the_deployment() {
+    use crab_storage::test_support::CountingObjectStore;
+
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
+    let admission = TransferAdmission::new(Store::new(counter.clone()), "shared".into(), 1);
+    let cancel = CancellationToken::new();
+    let first = admission.wait_for_capacity(&cancel).await.unwrap();
+    tokio::time::advance(HANDOFF_WINDOW + Duration::from_secs(1)).await;
+    let ready = admission.handoff.ready.notified();
+    first.finish_receive();
+    ready.await;
+    assert_eq!(admission.local.available_permits(), 0);
+    let next = admission.wait_for_capacity(&cancel).await.unwrap();
+    assert_eq!(counter.request_count(), 1);
+    let finished = Instant::now();
+    next.finish_receive();
+    admission.workers.close();
+    admission.wait().await;
+    assert_eq!(finished.elapsed(), Duration::ZERO);
+    assert_eq!(counter.request_count(), 2);
+    assert_eq!(admission.local.available_permits(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn receive_handoff_expires_without_a_waiter_before_the_first_renewal() {
+    let admission = fixture(1);
+    let cancel = CancellationToken::new();
+    let permit = admission.wait_for_capacity(&cancel).await.unwrap();
+    let ready = admission.handoff.ready.notified();
+    permit.finish_receive();
+    ready.await;
+    let start = Instant::now();
+    admission.workers.close();
+    admission.wait().await;
+    assert_eq!(start.elapsed(), INTERACTIVE_WAIT / 4);
+    assert_eq!(admission.local.available_permits(), 1);
+}

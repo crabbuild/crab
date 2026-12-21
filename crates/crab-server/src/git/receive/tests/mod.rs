@@ -1503,7 +1503,7 @@ async fn exercise_group(recover: bool) {
             crab_write::capsule_protocol::PreparedCapsulePublication,
         )>,
                       lose_lease: bool| {
-            repo.git_batches.run(
+            repo.git_batches.prepare().run(
                 &server,
                 &repo,
                 &cancel,
