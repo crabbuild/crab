@@ -98,9 +98,28 @@ echo '{"type":"turn.completed"}'
     await page.mouse.up();
     await expect.poll(async () => (await canvas.boundingBox())!.height).toBe(initialCanvasHeight);
     expect((await panel.boundingBox())!.height).toBe(initialPanelHeight);
+    const id = await viewport.getAttribute("data-terminal");
     await page.keyboard.press("Control+Backquote");
     await expect(panel).toBeHidden();
+    // A hidden dock must keep processing output, including the last log
+    // burst. Reopening it must expose that scrollback without a new shell.
+    await page.evaluate(id => window.crab.termWrite(id!, "n=0; while [ $n -lt 150 ]; do n=$((n+1)); echo line-$n; done\r"), id);
+    await expect.poll(() => page.evaluate(async id => (await window.crab.termLogRead(id!)).content, id)).toContain("line-150");
     await page.keyboard.press("Control+Backquote");
+    const lock = button("Scroll lock");
+    await lock.click();
+    await expect(lock).toHaveAttribute("aria-pressed", "true");
+    await canvas.hover();
+    await page.mouse.wheel(0, -600);
+    const latest = button("Jump to latest");
+    await expect(latest).toBeVisible();
+    await terminal.press("Space");
+    await terminal.press("Backspace");
+    await expect(latest).toBeVisible();
+    await latest.click();
+    await expect(terminal).toBeFocused();
+    await expect(latest).toBeHidden();
+    await lock.click();
     await shell();
     await expect.poll(() => readFileSync(proof, "utf8").trim().split("\n")).toHaveLength(2);
     expect(new Set(readFileSync(proof, "utf8").trim().split("\n")).size).toBe(1);
@@ -110,7 +129,16 @@ echo '{"type":"turn.completed"}'
     await expect(terminal).toBeVisible();
     await row("src/note.txt").click({ button: "right" });
     await button("Ask Agent").click();
-    await expect(page.getByRole("dialog")).toContainText("src/note.txt");
+    const draft = page.getByRole("dialog", { name: "Ask Agent" });
+    await expect(draft).toHaveAttribute("aria-modal", "false");
+    await expect(draft).toContainText("src/note.txt");
+    await draft.getByRole("button", { name: "src/note.txt", exact: true }).click();
+    await expect(draft).toContainText("original");
+    await page.keyboard.press("Escape");
+    await button("Open agent composer").click();
+    await expect(draft).toContainText("src/note.txt");
+    await draft.getByRole("button", { name: /^Remove / }).first().click();
+    await expect(draft).toBeHidden();
     await page.keyboard.press("Escape");
     await button("New Agent").click();
     await expect(page.getByRole("dialog", { name: "New Agent" })).toBeVisible();
@@ -119,16 +147,37 @@ echo '{"type":"turn.completed"}'
     await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
     await editor.click({ button: "right", position: { x: 10, y: 8 } });
     // Monaco delays activating the mouseup handler to avoid accidental clicks.
-    await page.getByRole("menuitem", { name: "Ask Agent" }).click({ delay: 400 });
+    await page.getByRole("menuitem", { name: "Ask Agent", exact: true }).click({ delay: 400 });
     const dialog = page.getByRole("dialog", { name: "Ask Agent" });
+    await dialog.getByRole("button", { name: /^src\/note.txt · L/ }).click();
     await expect(dialog).toContainText("original");
-    await button("Codex").click();
+    // The proof only exists in a dropped snapshot, beyond the task limit.
+    const extra = "reference ".repeat(85) + "proof=" + word;
+    await dialog.evaluate((el, text) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File([text], "reference.txt", { type: "text/plain" }));
+      el.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer }));
+    }, extra);
+    await expect(dialog).toContainText("reference.txt");
+    await button("Agent provider").click();
+    await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+    const model = live && process.env.CRAB_TEST_CODEX_MODEL;
+    if (model) {
+      await button("Model").click();
+      await page.getByRole("menuitemradio", { name: "Custom…" }).click();
+      await dialog.getByLabel("Custom model").fill(model);
+      await button("Effort").click();
+      await page.getByRole("menuitemradio", { name: "Low", exact: true }).click();
+    }
+    await dialog.getByRole("button", { name: "Run options" }).click();
     await dialog.getByLabel("Run name").fill("demo");
-    await dialog.getByLabel("Agent task").fill("Replace the contents of src/note.txt and create new.txt in the repo root, both containing just " + word +
-      " followed by a newline. Then run sleep 10 to allow live review before reporting success. Do not commit.");
+    await dialog.getByLabel("Agent task").fill("Read the attached reference.txt snapshot. Replace the contents of src/note.txt and create new.txt in the repo root, both containing just the eight characters following proof= in that snapshot." +
+      " Include one trailing newline. Then run sleep 10 to allow live review before reporting success. Do not commit.");
     await button("Review launch").click();
     const approval = page.getByRole("alertdialog");
     await expect(approval).toContainText("original");
+    await expect(approval).toContainText(extra);
+    if (model) await expect(approval).toContainText(model + " · low effort");
     await approval.getByRole("button", { name: "Confirm" }).click();
     const aside = page.getByRole("complementary", { name: "Agent changes" });
     await expect(aside).toBeVisible({ timeout: 30000 });
@@ -146,6 +195,10 @@ echo '{"type":"turn.completed"}'
     await expect(diff.locator("diffs-container")).toContainText("new.txt");
     await expect(diff.locator("diffs-container")).toContainText(word);
     await page.screenshot({ path: test.info().outputPath("full.png") });
+    await diff.getByRole("button", { name: "Follow up" }).click();
+    await expect(dialog.getByLabel("Agent session").locator("option:checked")).toContainText("demo");
+    await dialog.getByRole("button", { name: /^Remove .*new.txt/ }).click();
+    await button("Hide agent composer").click();
     await button("Close agent diff").click();
     await button("Hide agent changes").click();
     await expect(aside).toBeHidden();

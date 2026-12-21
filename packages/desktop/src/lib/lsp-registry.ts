@@ -10,6 +10,7 @@ import { LspClient } from "./lsp-client";
 import type { LspServerCapabilities } from "./lsp-types";
 
 class LspRegistry {
+  private roots = new WeakMap<LspClient, string>();
   private clients = new Map<string, LspClient>();
   private starting = new Map<string, Promise<LspClient | null>>();
 
@@ -63,8 +64,8 @@ class LspRegistry {
    * Useful for features that query multiple servers (workspace symbols,
    * health view, diagnostics bundles).
    */
-  getAllClients(): Array<{ language: string; client: LspClient }> {
-    return Array.from(this.clients.entries()).map(([language, client]) => ({ language, client }));
+  getAllClients(root?: string): Array<{ language: string; client: LspClient }> {
+    return Array.from(this.clients.entries()).filter(([, client]) => !root || this.roots.get(client) === root).map(([language, client]) => ({ language, client }));
   }
 
   /**
@@ -107,7 +108,9 @@ class LspRegistry {
   private async startClient(language: string, rootPath: string): Promise<LspClient | null> {
     try {
       const capabilities = await window.crab.lsp.start(language, rootPath) as LspServerCapabilities;
-      return new LspClient(language, capabilities);
+      const client = new LspClient(language, capabilities);
+      this.roots.set(client, rootPath);
+      return client;
     } catch {
       // Server not available or failed to start
       return null;

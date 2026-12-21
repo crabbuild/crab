@@ -8,6 +8,31 @@ export const providers = {
 } as const;
 
 export type Provider = keyof typeof providers;
+export const modelName = /^[a-zA-Z0-9][\w./:-]{0,127}$/;
+export const efforts: Record<Provider, string[]> = {
+  codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+  claude: ["low", "medium", "high", "xhigh", "max"],
+  opencode: ["minimal", "low", "medium", "high", "xhigh", "max"],
+  pi: ["off", "minimal", "low", "medium", "high", "xhigh"],
+  antigravity: [],
+};
+
+export interface ModelChoice {
+  model?: string;
+  effort?: string;
+}
+
+export function modelArgs(agent: Provider, { model, effort }: ModelChoice) {
+  if (model !== undefined && (typeof model !== "string" || !modelName.test(model))) throw new Error("Invalid model name");
+  const args = model ? ["--model", model] : [];
+  if (effort !== undefined) {
+    if (!efforts[agent].includes(effort)) throw new Error("Unsupported effort for " + providers[agent].name);
+    if (agent === "codex") args.push("-c", "model_reasoning_effort=" + effort);
+    else args.push(agent === "pi" ? "--thinking" : agent === "opencode" ? "--variant" : "--effort", effort);
+  }
+  return args;
+}
+
 // Exact session selectors for interactive CLIs. Never use a provider's
 // most-recent-session shortcut in a workspace with parallel tasks.
 export const resumeFlag: Record<Provider, string> = {

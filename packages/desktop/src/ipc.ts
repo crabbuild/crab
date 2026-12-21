@@ -717,6 +717,7 @@ declare global {
       termRunHistory: (key: string) => Promise<{ agentRuns?: unknown }>;
       termWorktrees: (id: string) => ReturnType<typeof import("../services/terminal-worktrees").worktreeStates>;
       termStorage: typeof import("../services/terminal-worktrees").compareStorage;
+      termAttachments: (id: string, contents: string) => Promise<string>;
       termPatch: typeof import("../services/terminal-worktrees").selectedPatch;
       termIntegration: typeof import("../services/terminal-worktrees").previewIntegration;
       termLiveChanges: typeof import("../services/terminal-worktrees").liveChanges;
@@ -724,6 +725,7 @@ declare global {
       termAgentMessage: (id: string, owner: string, text?: string, questionId?: string) => Promise<import("../services/terminal-delivery").DeliveryQueue["status"]>;
       termAgentAck: (id: string, owner: string) => Promise<void>;
       termAgentResult: (id: string, owner: string, attach?: boolean) => Promise<import("../services/terminal-agent-output").AgentResult | null>;
+      termAgentModels: typeof import("../services/terminal-agent-command").agentModels;
       termAgentCheck: typeof import("../services/terminal-agent-command").checkProvider;
       termAgentSteer: (id: string, owner: string, text: string) => Promise<{ accepted: boolean }>;
       termAgentList: () => Promise<import("../services/terminal-agent-command").DetectedAgent[]>;
@@ -1875,6 +1877,9 @@ export const rpc = {
   forgeListPrs: (repo_id: string) =>
     call<{ prs: PullRequestEntry[] }>("forge_list_prs", { repo_id }),
 
+  forgeUnresolvedThreads: (repo_id: string, pr_number: number) =>
+    call<{ head: string; threads: unknown[]; statuses: Record<string, { resolved: boolean; outdated: boolean | null }> }>("forge_unresolved_threads", { repo_id, pr_number }),
+
   forgePrDetail: (repo_id: string, pr_number: number) =>
     call<PullRequestDetail>("forge_pr_detail", { repo_id, pr_number }),
 
@@ -2169,6 +2174,8 @@ export interface PullRequestDetail {
 }
 
 export interface PrInlineComment {
+  node_id?: string;
+  thread_id?: string;
   id: string;
   author: string;
   body: string;

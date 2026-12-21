@@ -33,7 +33,7 @@ import { PreviewKind, previewKindFor } from "../lib/preview-kind";
 import { useSetting } from "../settings";
 import { OpenRepo, repositoryKey } from "../state";
 import { CardEditorView } from "../views/CardEditorView";
-import { CodeEditor } from "./CodeEditor";
+import { CodeEditor } from "./LazyEditors";
 import { ExternalChangePrompt } from "./ExternalChangePrompt";
 import { FileIcon } from "./FileIcon";
 import { FileInspector } from "./FileInspector";

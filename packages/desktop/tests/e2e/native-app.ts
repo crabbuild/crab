@@ -59,8 +59,17 @@ async function launch({ executablePath, args = [], env = process.env, fixtureRoo
     await browser.close();
     throw error;
   }
+  // Native quit asks the renderer to flush the session and report unsaved
+  // edits before the host tears down the service.
+  const requestClose = () => page.evaluate(() => new Promise<string>(resolve => {
+    // A repository refresh can publish the command catalog during shutdown.
+    const postMessage = (message: string) => { if (!message.startsWith("catalog:")) resolve(message); };
+    Object.defineProperty(window, "nsh", { value: { postMessage }, configurable: true });
+    window.dispatchEvent(new Event("crab:close-request"));
+  }));
   let sequence = 0;
   return {
+    requestClose,
     process: () => child,
     firstWindow: async () => page,
     windows: () => page.isClosed() ? [] : [page],
@@ -84,13 +93,7 @@ async function launch({ executablePath, args = [], env = process.env, fixtureRoo
       try {
         if (page.isClosed()) return;
         if (persist) {
-          // Match the native host's close handshake so settings reach disk before shutdown.
-          const action = await page.evaluate(() => new Promise<string>(resolve => {
-            // A repository refresh can publish the command catalog during shutdown.
-            const postMessage = (message: string) => { if (!message.startsWith("catalog:")) resolve(message); };
-            Object.defineProperty(window, "nsh", { value: { postMessage }, configurable: true });
-            window.dispatchEvent(new Event("crab:close-request"));
-          }));
+          const action = await requestClose();
           if (action !== "close") throw new Error(`Unexpected native close response: ${action}`);
         }
         await page.close({ runBeforeUnload: !persist });

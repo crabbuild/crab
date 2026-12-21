@@ -1,8 +1,10 @@
+import "../lib/monaco-env";
 import { Button } from "@/components/ui/button";
 import { Editor, Monaco, OnMount } from "@monaco-editor/react";
 import { ChevronLeft, ChevronRight, Loader2, Save, X } from "lucide-react";
 import type { editor } from "monaco-editor";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { initShikiMonaco } from "../lib/shiki-monaco";
 import { useEffectiveTheme } from "../hooks/useEffectiveTheme";
 import { rpc } from "../ipc";
 import { languageForPath } from "../lib/language";
@@ -266,9 +268,11 @@ export function MergeEditor({ repoId, path, onResolved, onCancel, onNextFile, on
 
   // Keep theme in sync when it changes
   useEffect(() => {
-    if (monacoRef.current) {
-      monacoRef.current.editor.setTheme(themeName);
-    }
+    let active = true;
+    void initShikiMonaco().then(() => {
+      if (active) monacoRef.current?.editor.setTheme(themeName);
+    });
+    return () => { active = false; };
   }, [themeName]);
 
   const editorOptions: editor.IStandaloneEditorConstructionOptions = {

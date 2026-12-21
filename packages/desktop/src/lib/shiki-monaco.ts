@@ -159,15 +159,6 @@ export function isShikiWired(): boolean {
 }
 
 /**
- * Load a theme by ID. Since all themes are bundled eagerly, this just
- * checks if it's already loaded in the highlighter (it always will be).
- */
-export async function loadTheme(themeId: string): Promise<string> {
-  await initShikiMonaco();
-  return themeId;
-}
-
-/**
  * Initialize the Shiki highlighter and wire it into Monaco.
  * All themes are loaded eagerly (bundled). Safe to call multiple times.
  */

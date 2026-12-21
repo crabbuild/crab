@@ -56,6 +56,10 @@ async function fingerprint(): Promise<string> {
       if (info.isDirectory()) await walk(full, relative);
     }
   }
+  // A refresh can see a short-lived file between two identical inventories.
+  // Include the root's timestamps too, just as walk does for subdirectories.
+  const directory = await lstat(root, { bigint: true });
+  add(`\0${directory.mtimeNs}:${directory.ctimeNs}`);
   await walk(root, "");
   return total.toString("hex");
 }

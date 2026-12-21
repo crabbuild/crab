@@ -1,4 +1,4 @@
-import { AskAgent } from "../components/PresetDropdown";
+import { ContextActions } from "../components/AgentComposer";
 import { Button } from "@/components/ui/button";
 import { tabVariants } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -607,7 +607,8 @@ function PointerMapPanel({ repo, onSelectCommit, initialPath }: { initialPath?: 
       {/* Main list/tree area */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border bg-card px-3 py-2 text-[11px] text-muted-foreground">
-          <AskAgent task="storage" />
+          <ContextActions task="storage" instruction="Review tracking and storage costs. Do not hydrate data."
+            source={() => ({ label: focused ?? "Storage map", text: JSON.stringify({ focused, files: data }) })} />
           {focused && <Button size="compact" variant="outline" onClick={() => setFocused(undefined)}>Show all files</Button>}
           <div className="flex overflow-hidden rounded border border-border">
             <Button

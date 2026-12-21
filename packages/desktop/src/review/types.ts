@@ -26,6 +26,8 @@ export interface PendingComment {
 
 /** A conversation anchored to a specific file and line within a PR diff. */
 export interface ReviewThread {
+  /** REST comments require an explicit status lookup before sharing. */
+  statusNode?: string | null;
   /** Thread ID from the forge (GitHub discussion/thread ID) */
   threadId: string;
   /** File path the thread is anchored to */

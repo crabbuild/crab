@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { isProvider, providers, resumeFlag, validSession, type Provider } from "./terminal-providers";
+import { efforts, isProvider, modelArgs, modelName, providers, resumeFlag, validSession, type ModelChoice, type Provider } from "./terminal-providers";
 import { getExpandedEnv } from "./env/userShellEnv";
 
 const agents = [
@@ -23,12 +23,11 @@ export interface DetectedAgent {
   configured?: boolean;
 }
 
-export interface TerminalHelperCommand {
+export interface TerminalHelperCommand extends ModelChoice {
   agent: Provider;
   task: string;
   session?: string;
   keepReport?: boolean;
-  model?: string;
 }
 
 interface Config {
@@ -77,8 +76,61 @@ export async function resolveTerminalAgent(type: unknown) {
   return { file, config };
 }
 
+export interface AgentModel {
+  id: string;
+  levels?: string[];
+}
+
+function probeCli(file: string, env: Record<string, string>, ...args: string[]) {
+  return new Promise<{ code: unknown; output: string }>(resolve => {
+    const child = execFile(file, args, { cwd: os.homedir(), env, timeout: 5000, maxBuffer: 512 * 1024, windowsHide: true },
+      (error, stdout, stderr) => resolve({ code: error ? error.code : 0, output: stdout || stderr }));
+    child.stdin?.end();
+  });
+}
+
+// List commands can contact providers. Only run them on explicit request,
+// outside the checkout, and expose just parsed model identifiers and levels.
+async function listModels(agent: "pi" | "opencode", file: string, env: Record<string, string>) {
+  const { code, output } = await probeCli(file, env, agent === "pi" ? "--list-models" : "models");
+  if (code !== 0) return [];
+  const models: AgentModel[] = [];
+  for (const line of output.trim().split("\n")) {
+    const [vendor, name, , , thinking] = line.trim().split(/\s+/);
+    if (agent === "pi" && thinking !== "yes" && thinking !== "no") continue;
+    const id = agent === "pi" ? vendor + "/" + name : vendor;
+    if (agent === "opencode" && name) continue;
+    if (id.includes("/") && modelName.test(id)) models.push({ id, levels: thinking === "no" ? [] : undefined });
+  }
+  return models;
+}
+
+export async function agentModels(agent: unknown): Promise<AgentModel[]> {
+  if (agent !== "codex" && agent !== "opencode" && agent !== "pi") throw new Error("Unsupported model catalog");
+  const { file, config } = await resolveTerminalAgent(providers[agent].type);
+  const env = await getExpandedEnv(config?.env);
+  if (agent !== "codex") return listModels(agent, file, env);
+
+  const home = env.CODEX_HOME || path.join(env.HOME || os.homedir(), ".codex");
+  if (!path.isAbsolute(home)) return [];
+  const cache = path.join(home, "models_cache.json");
+  const info = await stat(cache).catch(() => undefined);
+  if (!info?.isFile() || info.size > 4 * 1024 * 1024) return [];
+  const { models } = JSON.parse(await readFile(cache, "utf8"));
+  if (!Array.isArray(models)) return [];
+  const result: AgentModel[] = [];
+  for (const row of models) {
+    if (row?.visibility !== "list" || typeof row.slug !== "string" || !modelName.test(row.slug)) continue;
+    const levels = Array.isArray(row.supported_reasoning_levels)
+      ? efforts.codex.filter(level => row.supported_reasoning_levels.some((entry: { effort?: string }) => entry?.effort === level))
+      : undefined;
+    result.push({ id: row.slug, levels });
+  }
+  return result;
+}
+
 export async function checkProvider(agent: unknown, model?: unknown) {
-  if (!isProvider(agent) || (model !== undefined && (typeof model !== "string" || !/^[a-zA-Z0-9][\w./:-]{0,127}$/.test(model)))) {
+  if (!isProvider(agent) || (model !== undefined && (typeof model !== "string" || !modelName.test(model)))) {
     throw new Error("Choose a supported provider and model");
   }
   const info = { agent, available: false, version: "", auth: "unknown", compatibility: "unknown", model: "unknown",
@@ -88,11 +140,7 @@ export async function checkProvider(agent: unknown, model?: unknown) {
   info.available = true;
   const env = await getExpandedEnv(cli.config?.env);
   // Fixed read-only probes only. Never return stdout, account names or paths.
-  const probe = (...args: string[]) => new Promise<{ code: unknown; output: string }>(resolve => {
-    const child = execFile(cli.file, args, { cwd: os.homedir(), env, timeout: 5000, maxBuffer: 512 * 1024, windowsHide: true },
-      (error, stdout, stderr) => resolve({ code: error ? error.code : 0, output: stdout || stderr }));
-    child.stdin?.end();
-  });
+  const probe = (...args: string[]) => probeCli(cli.file, env, ...args);
   const [version, help] = await Promise.all([probe("--version"),
     probe(...(agent === "codex" ? ["exec"] : agent === "opencode" ? ["run"] : []), "--help")]);
   info.version = version.output.match(/\b\d+\.\d+\.\d+\b/)?.[0] ?? "";
@@ -108,12 +156,9 @@ export async function checkProvider(agent: unknown, model?: unknown) {
     info.auth = code === 0 ? "signed-in" : code === 1 ? "signed-out" : "unknown";
   }
   if (model && (agent === "pi" || agent === "opencode")) {
-    const { code, output } = await probe(agent === "pi" ? "--list-models" : "models");
-    const models = output.trim().split("\n").map(line => {
-      const [vendor, name] = line.trim().split(/\s+/);
-      return agent === "pi" ? [name, vendor + "/" + name] : [vendor];
-    });
-    if (code === 0 && output.trim()) info.model = models.some(row => row.includes(model)) ? "listed" : "not-listed";
+    const models = await listModels(agent, cli.file, env);
+    if (models.length) info.model = models.some(({ id }) => id === model || agent === "pi" && id.slice(id.indexOf("/") + 1) === model)
+      ? "listed" : "not-listed";
   }
   info.guidance = info.auth === "signed-out" ? "Run " + (agent === "codex" ? "codex login" : "claude auth login") :
     info.model === "not-listed" ? "Choose a listed model and retry in the same worktree." :
@@ -130,7 +175,7 @@ export async function helperLaunch(helper: TerminalHelperCommand, durable: boole
   }
   const args = [...(cli.config?.extraArgs ?? [])];
   if (helper.agent === "opencode") args.push("run", "--format", "json");
-  if (helper.model) args.push("--model", helper.model);
+  args.push(...modelArgs(helper.agent, helper));
   if (helper.agent === "codex") args.push("exec", "--json");
   if (helper.agent === "claude") {
     args.push("--allowedTools", "Bash(crab agent receive)", "Bash(crab agent send parent *)", "Bash(crab agent ask parent *)", "Bash(crab agent ack *)");
@@ -152,6 +197,7 @@ export function registerTerminalAgentCommand(
   ipcMain: { handle(channel: string, handler: (...args: unknown[]) => unknown): void },
   defaultShell: () => string,
 ): void {
+  ipcMain.handle("crab:term-agent-models", (_event, agent) => agentModels(agent));
   ipcMain.handle("crab:term-agent-check", (_event, agent, model) => checkProvider(agent, model));
   ipcMain.handle("crab:term-agent-list", async () => {
     const [configs, env] = await Promise.all([settings(), getExpandedEnv()]);

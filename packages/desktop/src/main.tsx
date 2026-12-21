@@ -4,7 +4,6 @@ import React, { Component, type ReactNode } from "react";
 import ReactDOM from "react-dom/client";
 import "./index.css";
 import { preloadDiffThemes } from "./lib/diffTheme";
-import "./lib/monaco-env";
 
 const App = React.lazy(() => import("./App"));
 const DetachedPane = React.lazy(async () => {

@@ -1,8 +1,8 @@
 import type { DetectedAgent } from "../../services/terminal-agent-command";
 import { providerFor, type Provider } from "../../services/terminal-providers";
 import { detach, dragOut } from "../lib/detach";
-import { EditorTerminal, DockControls, type AgentSource } from "../components/EditorTerminal";
-import { NewAgentDialog } from "../components/NewAgentDialog";
+import { EditorTerminal, DockControls } from "../components/EditorTerminal";
+import { useAgent, type Receipt, type Submission } from "../lib/agent-composer";
 import { AgentChanges } from "../components/AgentChanges";
 import { Bot, FileDiff, ExternalLink } from "lucide-react";
 import { rpc } from "../ipc";
@@ -39,7 +39,7 @@ import { ControlTooltip } from "@/components/ui/tooltip";
 import { TaskBreadcrumb, TerminalRuns, type OpenRun } from "../components/TerminalRuns";
 import { isCommit, readRuns, verifyRun, type AgentRun } from "../lib/terminal-runs";
 import { reviewTask } from "@/lib/terminal-runs";
-import { TerminalHelpers } from "@/lib/terminal-helpers";
+import { attachmentInstruction, TerminalHelpers } from "@/lib/terminal-helpers";
 import { requestConfirmation, requestPrompt } from "@/lib/application-dialogs";
 import { FitAddon, SearchAddon, Terminal as GhosttyTerminal } from "@aurigax-ai/ghostty-web";
 import clsx from "clsx";
@@ -84,7 +84,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { useContext, useCallback, useEffect, useRef, useState } from "react";
+import { useSyncExternalStore, useContext, useCallback, useEffect, useRef, useState } from "react";
 import type { StartupCommand } from "../lib/terminal-presets";
 import { PresetDropdown } from "../components/PresetDropdown";
 import { PasteConfirmDialog } from "../components/PasteConfirmDialog";
@@ -198,8 +198,7 @@ interface Props {
   /**
    * Whether this terminal view is currently visible. When false, the
    * container is hidden via `display: none` by the parent (e.g.
-   * TerminalKeepAlive). On transition from false → true, all vt
-   * instances are re-fitted to account for container resize while hidden.
+   * TerminalKeepAlive). Each visible pane refits its selected tab on reveal.
    * Defaults to `true` for backward compatibility.
    */
   visible?: boolean;
@@ -594,6 +593,9 @@ function savePasteGuardConfig(config: PasteGuardConfig) {
  * - Export output (text / HTML)
  * - Copy all output, rename tabs, search, context menu
  */
+const noSubscription = () => () => {};
+const noSubmission = () => undefined;
+
 export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, visible = true, defaultSessionType, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }: Props) {
   const initialLeaf = createLeaf();
   const [splitTree, setSplitTree] = useState<SplitNode>(initialLeaf);
@@ -607,20 +609,23 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const [availableShells, setAvailableShells] = useState<string[]>([]);
   const [shellMenuOpen, setShellMenuOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
-    x: number; y: number; termId: string; paneId: string;
+    x: number; y: number; termId: string; paneId: string; selection?: string;
   } | null>(null);
   const [renamingTab, setRenamingTab] = useState<string | null>(null);
   const dock = useContext(EditorTerminal);
   const request = visible ? dock?.active?.request : undefined;
   const local = !!repo.path && !repo.is_remote;
-  const [composer, setComposer] = useState<{ source?: AgentSource }>();
+  const workspace = useAgent();
+  const composer = local && workspace?.repo.repo_id === repo.repo_id ? workspace : null;
+  const submission = useSyncExternalStore(composer?.subscribe ?? noSubscription, composer?.pending ?? noSubmission);
+  const submitting = useRef<Submission>();
   const [showChanges, setShowChanges] = useState(true);
   const [runReview, setRunReview] = useState<AgentRun | null>();
   const visiting = useRef(false);
   const [peek, setPeek] = useState<string>();
   const attention = useAllAttention();
   const [runVersion, setRunVersion] = useState(0);
-  useEffect(() => { if (!visible) { setRunReview(undefined); setComposer(undefined); } }, [visible]);
+  useEffect(() => { if (!visible) { setRunReview(undefined); } }, [visible]);
   const hasHelpers = getAllLeaves(splitTree).some(leaf => leaf.tabs.some(tab => tab.helper));
   const [broadcastMode, setBroadcastMode] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -801,35 +806,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const theme = useEffectiveTheme();
   const tabCounter = useRef(0);
 
-  // Track previous visibility state to detect false → true transitions.
   const prevVisibleRef = useRef(visible);
-  useEffect(() => {
-    const wasHidden = !prevVisibleRef.current;
-    prevVisibleRef.current = visible;
-
-    if (wasHidden && visible) {
-      // Container may have resized while hidden — refit all vt instances.
-      requestAnimationFrame(() => {
-        for (const [id, inst] of terminalsRef.current.entries()) {
-          const wrapper = inst.vt.element;
-          if (!wrapper || wrapper.offsetWidth <= 0 || wrapper.offsetHeight <= 0) continue;
-          fitTerminal(inst);
-          replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, inst.vt);
-          const pending = pendingDataRef.current.get(id);
-          if (pending && pending.length > 0) {
-            inst.vt.write(pending.join(""));
-            pendingDataRef.current.delete(id);
-          }
-        }
-      });
-    }
-
-    // Pause/resume cursor blink based on visibility to save CPU.
-    // A blinking cursor in a hidden terminal is pure waste.
-    for (const inst of terminalsRef.current.values()) {
-      inst.vt.options.cursorBlink = visible;
-    }
-  }, [visible]);
+  useEffect(() => { prevVisibleRef.current = visible; }, [visible]);
 
   useEffect(() => {
     for (const term of terminalsRef.current.values()) term.setScrollbar(scrollbarMode);
@@ -1143,7 +1121,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   // must leave the pane empty rather than immediately replacing its process.
   const spawningRef = useRef(false);
   useEffect(() => {
-    if (!initialRestoreComplete || !visible || request || startupRequest || sshRequest) return;
+    if (!initialRestoreComplete || !visible || request || submission || startupRequest || sshRequest) return;
     const activeLeaf = findLeaf(splitTree, activePaneId);
     if (activeLeaf && activeLeaf.tabs.length === 0 && pendingSpawnPaneIdsRef.current.has(activeLeaf.id) && !spawningRef.current) {
       pendingSpawnPaneIdsRef.current.delete(activeLeaf.id);
@@ -1155,7 +1133,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [splitTree, activePaneId, initialRestoreComplete, visible, startupRequest, sshRequest, request]);
+  }, [splitTree, activePaneId, initialRestoreComplete, visible, startupRequest, sshRequest, request, submission]);
 
   // A top-bar launch owns the initial tab. Wait for layout recovery so a late
   // restore cannot discard the requested session or open a second shell.
@@ -1223,7 +1201,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   visitRef.current = onVisitTask;
   const handleHelper = useCallback((id: string, args: string[], controller: AbortController,
     isolated?: Parameters<TerminalHelpers["handle"]>[2]["isolated"],
-    review?: { run: AgentRun; agent: Provider; task: string; file?: string; committed: boolean; durable: boolean }) => {
+    review?: { run: AgentRun; agent: Provider; task: string; file?: string; committed: boolean; durable: boolean }, attachments?: string, receipt?: Pick<Receipt, "contextId" | "delivery">) => {
     const root = repo.path;
     if (!root || repo.is_remote) return;
     const leaf = findLeafByTab(splitTreeRef.current, id);
@@ -1233,7 +1211,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     if (tab?.sshRemote || (tab?.helper && !helpers.owns(id))) return;
     const parentId = args[0] === "delegate" ? helpers.reportOwner(id) : id;
     const owner: Parameters<TerminalHelpers["handle"]>[2] = {
-      review: setRunReview, isolated, parentLabel: tab?.presetName || tab?.title,
+      review: setRunReview, isolated, attachments, contextId: receipt?.contextId,
+      onQueued: receipt ? id => { receipt.delivery = id; } : undefined, parentLabel: tab?.presetName || tab?.title,
       navigate: async (action, target) => {
         if (action === "focus") return focusOpenTab(target);
         const run = helpers.runs().find((item): item is OpenRun => "tabId" in item && item.tabId === target);
@@ -1267,46 +1246,110 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       : helpers.handle(id, args, owner);
   }, [helpers, repo.path, repo.repo_id, repo.native_session_id, repo.is_remote, persistenceKey]);
 
-  function newAgent(source?: AgentSource) {
-    if (!foreground) {
-      if (reportOwner && reportOwner !== pane?.activeTab) selectTab(reportOwner);
-      else if (!spawningRef.current) {
-        spawningRef.current = true;
-        void spawnTab(activePaneId, undefined, { name: repo.label, shell: "", cwd: repo.path }, "in-process")
-          .finally(() => { spawningRef.current = false; });
-      }
-    }
-    setComposer({ source });
-  }
-
   useEffect(() => {
     if (!request || !initialRestoreComplete || !local) return;
     dock?.consume();
-    if ("source" in request) newAgent(request.source);
-    else {
-      // Claim the empty pane before consuming the request triggers auto-spawn.
-      spawningRef.current = true;
-      void spawnTab(activePaneId, undefined, { name: request.cwd.split("/").at(-1) || repo.label, shell: "", cwd: request.cwd })
-        .finally(() => { spawningRef.current = false; });
-    }
-    // Consume each editor request once, after the saved split tree is ready.
+    spawningRef.current = true;
+    void spawnTab(activePaneId, undefined, { name: request.cwd.split("/").at(-1) || repo.label, shell: "", cwd: request.cwd })
+      .finally(() => { spawningRef.current = false; });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request, initialRestoreComplete, local]);
 
-  async function startAgent(agent: Provider, name: string, task: string, durable: boolean) {
-    if (!foreground) return;
-    setComposer(undefined);
-    try {
-      const { sha: head } = await rpc.resolveRef(repo.repo_id, "HEAD");
-      if (!isCommit(head)) throw new Error("A starting commit is required.");
-      const args = ["run", "--bg", "--name", name, ...(durable ? ["--durable"] : []), agent, task];
-      const pending = handleHelper(foreground, args, new AbortController(), { head, focus: true });
-      if (!pending) throw new Error("Parent terminal unavailable");
-      await pending;
-      setShowChanges(true);
-    } catch (err) {
-      publishToast({ kind: "error", title: "Cannot start agent", body: String(err) });
+  useEffect(() => {
+    if (!composer) return;
+    composer.receipt = target => "tabId" in target ? helpers.delivery(target.tabId, target.ownerTabId) : Promise.resolve(undefined);
+    for (const run of helpers.runs()) {
+      if ("finalAnswer" in run && run.state === "exited") composer.finishReply(run.runId, run.finalAnswer);
     }
-  }
+    composer.set({ targets: helpers.runs().filter(run => run.state === "running" || run.branch && !run.interactiveTab && run.state === "exited") });
+    return () => { composer.receipt = undefined; };
+  }, [composer, helpers, runVersion, programStates, splitTree, unreadReports]);
+
+  useEffect(() => {
+    if (!submission || !composer || !visible || !initialRestoreComplete || submitting.current) return;
+    const { target, agent, name, instructions, contents, durable, steer, model, effort } = submission;
+    const parent = target && "ownerTabId" in target ? target.ownerTabId : reportOwner;
+    if (parent && parent !== foreground && findLeafByTab(splitTreeRef.current, parent) && parent !== pane?.activeTab) {
+      selectTab(parent);
+      return;
+    }
+    if (!foreground) {
+      if (spawningRef.current) return;
+      spawningRef.current = true;
+      void spawnTab(activePaneId, undefined, { name: repo.label, shell: "", cwd: repo.path }, "in-process")
+        .then(id => { if (!id) composer.set({ pending: undefined, error: "Cannot start a parent terminal" }); })
+        .finally(() => { spawningRef.current = false; });
+      return;
+    }
+    submitting.current = submission;
+    // Approve one task at a time. Keep the parent selected until all launches
+    // have started so each child can run concurrently in its own worktree.
+    let started = 0;
+    const batch: Receipt[] = [];
+    const parallel = instructions.length > 1;
+    void (async () => {
+      const controller = new AbortController();
+      const attempt = () => ({ contextId: contents ? "context-" + crypto.randomUUID() : undefined });
+      const send = async (args: string[], isolated?: { head: string; focus: boolean }, token = attempt()) => {
+        const pending = handleHelper(foreground, args, controller, isolated, undefined, contents, token);
+        if (!pending) throw new Error("Parent terminal unavailable");
+        const result = await pending;
+        const run = target?.state === "running" ? target :
+          result && typeof result === "object" && "runId" in result && typeof result.runId === "string"
+            ? helpers.runs().find(row => row.runId === result.runId) : undefined;
+        if (!run) throw new Error("Cannot identify the launched session");
+        const { runId, startedAt, name, agent } = run;
+        const receipt: Receipt = { runId, startedAt, name, agent, steer, ...token };
+        if (submission.replyTo) {
+          composer.trackReply(runId, submission.replyTo);
+          if ("finalAnswer" in run && run.state === "exited") composer.finishReply(runId, run.finalAnswer);
+        }
+        if (parallel) batch.push(receipt);
+        composer.set({ receipts: [receipt, ...composer.snapshot().receipts].slice(0, 32),
+          ...(parallel && { batch: [...batch] }) });
+      };
+      if (target) {
+        const current = helpers.runs().find(run => run.runId === target.runId);
+        if (!current || current.startedAt !== target.startedAt || current.state !== target.state ||
+            "ownerTabId" in current && current.ownerTabId !== foreground) throw new Error("Session changed. Review the destination again.");
+        if (target.state === "running") {
+          const task = instructions[0];
+          if (steer) {
+            // Pi requires its own live-session approval and acknowledges the steer.
+            await send(["steer", target.runId, task]);
+          } else {
+            if (!await requestConfirmation("Share with " + target.name + " in " + target.cwd + "?\n" + task + (contents ? "\n" + contents : ""))) {
+              throw new Error("Sharing cancelled");
+            }
+            const token = attempt();
+            const suffix = contents ? await attachmentInstruction(repo.repo_id, contents, token.contextId) : "";
+            if (!prevVisibleRef.current || findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab !== foreground) {
+              throw new Error("Parent terminal changed");
+            }
+            await send(["send", target.runId, task + suffix], undefined, token);
+          }
+        } else await send([target.session ? "resume" : "continue", target.runId, instructions[0]]);
+      } else {
+        const ref = submission.reviewHead ?? "HEAD";
+        const { sha: head } = await rpc.resolveRef(repo.repo_id, ref);
+        if (!isCommit(head) || (submission.reviewHead && head !== ref)) throw new Error("Fetch the starting commit before launching.");
+        const options = [...(durable ? ["--durable"] : []), ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
+        for (const instruction of instructions) {
+          const child = instructions.length === 1 ? name : name + "-" + (started + 1);
+          await send(["run", "--bg", "--name", child, ...options, agent, instruction],
+            { head, focus: started === instructions.length - 1 });
+          started++;
+        }
+        setShowChanges(true);
+      }
+      const running = target?.state === "running";
+      composer.set({ pending: undefined, open: running, tray: !running, reply: undefined, steer: false, durable: false, status: running ? steer ? "Pi accepted steering" : "Queued for retrieval" : undefined,
+        instructions: [""], items: [], name: "", target: running ? target.runId : "" });
+    })().catch(error => composer.set({ pending: undefined, open: true, ...(started && { name: "", instructions: instructions.slice(started) }),
+      error: (started ? started + " started. Remaining tasks kept. " : "") + String(error) }))
+      .finally(() => { submitting.current = undefined; });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [submission, composer, visible, initialRestoreComplete, foreground, reportOwner]);
 
   useEffect(() => {
     const source = startupRequest?.isolated;
@@ -2044,7 +2087,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     const t = terminalsRef.current.get(termId);
     if (t) {
       t.vt.scrollToBottom();
-      setShowScrollBtn((prev) => { const m = new Map(prev); m.set(termId, false); return m; });
+      t.vt.textarea?.focus();
     }
   }
 
@@ -2246,7 +2289,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
 
   function handleContextMenu(e: React.MouseEvent, termId: string, paneId: string) {
     e.preventDefault();
-    setContextMenu({ x: e.clientX, y: e.clientY, termId, paneId });
+    // Ghostty clears selection on document clicks, including menu items.
+    const selection = terminalsRef.current.get(termId)?.vt.getSelection();
+    setContextMenu({ x: e.clientX, y: e.clientY, termId, paneId, selection });
   }
 
   /** Handle paste through the paste guard. */
@@ -2324,7 +2369,21 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     if (!contextMenu) return;
     const term = terminalsRef.current.get(contextMenu.termId);
     switch (action) {
-      case "copy": { if (term) { const sel = term.vt.getSelection(); if (sel) navigator.clipboard.writeText(sel); } break; }
+      case "askSelection":
+      case "attachSelection":
+      case "askOutput": {
+        const si = shellIntegrationRef.current.get(contextMenu.termId);
+        const output = action === "askOutput";
+        const index = si?.state.marks.map(mark => mark.type).lastIndexOf("command-executed") ?? -1;
+        const text = output ? index >= 0 && si?.selectCommandOutput(index) : contextMenu.selection;
+        void composer?.open(() => {
+          if (!text) throw new Error(output ? "No command output available. Check shell integration." : "Select terminal text first.");
+          return { label: output ? "Last command · exit " + (si?.state.lastCommandExitCode ?? "unknown") : "Terminal selection",
+            text: stripAnsiCodes(text) };
+        }, action !== "attachSelection", output ? { instruction: "Explain this command output and suggest a fix." } : undefined);
+        break;
+      }
+      case "copy": if (contextMenu.selection) void navigator.clipboard.writeText(contextMenu.selection); break;
       case "copyAll": copyAllOutput(contextMenu.termId); break;
       case "copyOutput": {
         const si = shellIntegrationRef.current.get(contextMenu.termId);
@@ -2342,7 +2401,10 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         break;
       }
       case "paste": navigator.clipboard.readText().then((text) => { handlePasteWithGuard(contextMenu.termId, text); }); break;
-      case "selectAll": if (term) term.vt.selectAll(); break;
+      case "selectAll":
+        // Wait until the menu click has finished clearing the old selection.
+        if (term) requestAnimationFrame(() => terminalsRef.current.get(contextMenu.termId)?.vt.selectAll());
+        break;
       case "clear": if (term) { term.vt.clear(); void (window.crab as any).termClearSession(contextMenu.termId, persistenceKey); } break;
       case "splitRight": splitPane("horizontal", contextMenu.paneId); break;
       case "splitDown": splitPane("vertical", contextMenu.paneId); break;
@@ -2631,8 +2693,6 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
 
   return (
     <div data-terminal-host className="flex h-full w-full min-w-0 flex-col bg-background">
-      {visible && composer && <NewAgentDialog source={composer.source} ready={!!foreground}
-        onStart={startAgent} onClose={() => setComposer(undefined)} />}
       {visible && preview && runReview === undefined && <AgentPeek key={preview.tabId} run={preview} owner={persistenceKey}
         mailbox={reportOwner === preview.ownerTabId ? helpers : undefined}
         onResume={!preview.interactiveTab && foreground === preview.ownerTabId && preview.state === "exited" && preview.session && preview.branch
@@ -2834,7 +2894,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           )}
           {local && (
             <div role="group" aria-label="Agent tools" className="flex items-center gap-1 border-x border-border px-1.5">
-              <Button size="xs" variant="outline" disabled={!initialRestoreComplete} onClick={() => newAgent()}>
+              <Button size="xs" variant="outline" disabled={!initialRestoreComplete} onClick={() => composer?.newTask()}>
                 <Bot />New Agent
               </Button>
               {tasks.length > 0 && <Button size="icon-xs" variant="ghost" aria-pressed={navigatorOpen}
@@ -3176,7 +3236,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 scrollbarMode={scrollbarMode}
                 onScrollLockToggle={(locked) => { const id = leaf.activeTab; if (id) setScrollLocked((prev) => { const m = new Map(prev); m.set(id, locked); return m; }); }}
                 onScrollToBottom={() => { if (leaf.activeTab) scrollToBottom(leaf.activeTab); }}
-                onSetShowScrollBtn={(show) => { const id = leaf.activeTab; if (id) setShowScrollBtn((prev) => { const m = new Map(prev); m.set(id, show); return m; }); }}
+                onSetShowScrollBtn={(id, show) => setShowScrollBtn(prev =>
+                  (prev.get(id) ?? false) === show ? prev : new Map(prev).set(id, show))}
                 onActivate={() => setActivePaneId(leaf.id)}
                 onSpawnTab={(shell, profile) => spawnTab(leaf.id, shell, profile)}
                 onKillTab={(tabId) => closeTabFromTabStrip(leaf.id, tabId)}
@@ -3375,7 +3436,7 @@ interface TerminalPaneProps {
   scrollbarMode: ScrollbarMode;
   onScrollLockToggle: (locked: boolean) => void;
   onScrollToBottom: () => void;
-  onSetShowScrollBtn: (show: boolean) => void;
+  onSetShowScrollBtn: (id: string, show: boolean) => void;
   onActivate: () => void; onSpawnTab: (shell?: string, profile?: TermProfile) => void;
   onKillTab: (tabId: string) => void; onSplitRight: () => void; onSplitDown: () => void;
   onClose?: () => void; onSetActiveTab: (tabId: string) => void;
@@ -3443,11 +3504,9 @@ function TerminalPane({
   const broadcastRef = useRef(broadcastMode);
   const allTermIdsRef = useRef(allTermIds);
   const onPasteRef = useRef(onPaste);
-  const visibleRef = useRef(visible);
   useEffect(() => { broadcastRef.current = broadcastMode; }, [broadcastMode]);
   useEffect(() => { allTermIdsRef.current = allTermIds; }, [allTermIds]);
   useEffect(() => { onPasteRef.current = onPaste; }, [onPaste]);
-  useEffect(() => { visibleRef.current = visible; }, [visible]);
 
   useEffect(() => { if (containerRef.current) containerRefs.current.set(pane.id, containerRef.current); return () => { containerRefs.current.delete(pane.id); }; }, [pane.id, containerRefs]);
   useEffect(() => { if (renamingTab && pane.tabs.some((t) => t.id === renamingTab)) setTimeout(() => renameInputRef.current?.focus(), 50); }, [renamingTab, pane.tabs]);
@@ -3465,38 +3524,16 @@ function TerminalPane({
       }
     };
 
-    // Hide ALL vt instances in this pane's container, then show only
-    // the active one. This ensures the old terminal is hidden even when
-    // switching to a tab that hasn't been mounted yet.
-    let reattached = false;
+    // A split can remount a pane without recreating its terminals. Keep every
+    // visible split live, including unfocused ones. Paused tabs still parse
+    // output and send terminal replies, but skip drawing until shown again.
     for (const tab of pane.tabs) {
-      const t = terminalsRef.current.get(tab.id);
-      if (t) {
-        const el = t.vt.element;
-        if (el) {
-          // Re-attach orphaned wrappers: if the wrapper isn't inside the
-          // current container (e.g., after a split restructured the tree
-          // and React remounted this pane), move it back.
-          if (!container.contains(el)) {
-            container.appendChild(el);
-            reattached = true;
-          }
-          el.style.display = tab.id === pane.activeTab ? "block" : "none";
-        }
-      }
-    }
-
-    // After re-attaching orphaned terminals, refit to match new container size.
-    if (reattached) {
-      const inst = terminalsRef.current.get(pane.activeTab);
-      if (inst) {
-        requestAnimationFrame(() => {
-          if (container.offsetWidth > 0 && container.offsetHeight > 0) {
-            fitTerminal(inst);
-            replayRestoreThenBufferedData(pane.activeTab!, inst.vt);
-          }
-        });
-      }
+      const vt = terminalsRef.current.get(tab.id)?.vt;
+      const el = vt?.element;
+      if (!vt || !el) continue;
+      if (!container.contains(el)) container.appendChild(el);
+      el.style.display = tab.id === pane.activeTab ? "block" : "none";
+      vt.setPaused(!visible || tab.id !== pane.activeTab);
     }
 
     // Parse background output even before the first selection so the
@@ -3538,6 +3575,7 @@ function TerminalPane({
       wrapper.style.left = "0";
       container.appendChild(wrapper);
       vt.open(wrapper);
+      vt.setPaused(!visible || id !== pane.activeTab);
       vt.registerLinkProvider({
         provideLinks: (bufferLineNumber, callback) => {
           const line = vt.buffer.active.getLine(bufferLineNumber)?.translateToString() ?? "";
@@ -3662,7 +3700,7 @@ function TerminalPane({
       // Scroll tracking for scroll-lock and scroll-to-bottom button.
       vt.onScroll(() => {
         const atBottom = vt.buffer.active.viewportY >= vt.buffer.active.baseY;
-        onSetShowScrollBtn(!atBottom);
+        onSetShowScrollBtn(id, !atBottom);
       });
 
       const setScrollbar = attachScrollbar(vt, wrapper);
@@ -3738,40 +3776,42 @@ function TerminalPane({
     // Without this, the previously focused vt's hidden textarea still
     // captures input even when its wrapper is display:none.
     const activeInst = terminalsRef.current.get(pane.activeTab);
+    if (!visible || !activeInst) return;
     let focusTimer: ReturnType<typeof setTimeout> | undefined;
-    if (activeInst) {
-      // Blur all other terminals first to ensure clean focus transfer.
-      if (isActive && visible) {
-        for (const [tid, t] of terminalsRef.current.entries()) {
-          if (tid !== pane.activeTab) t.vt.textarea?.blur();
-        }
-        focusTimer = setTimeout(() => activeInst.vt.textarea?.focus(), 0);
+    if (isActive) {
+      for (const [tid, t] of terminalsRef.current.entries()) {
+        if (tid !== pane.activeTab) t.vt.textarea?.blur();
       }
-      requestAnimationFrame(() => {
-        if (!visibleRef.current) return;
-        if (container.offsetWidth <= 0 || container.offsetHeight <= 0) return;
-        fitTerminal(activeInst);
-        replayRestoreThenBufferedData(pane.activeTab!, activeInst.vt);
-      });
+      focusTimer = setTimeout(() => activeInst.vt.textarea?.focus(), 0);
     }
 
-    const obs = new ResizeObserver(() => {
-      if (!visibleRef.current || !pane.activeTab) return;
-      const terminal = terminalsRef.current.get(pane.activeTab);
-      if (terminal) fitTerminal(terminal);
+    // The first observation also covers tab switches, reattachment and
+    // reopening a hidden dock. Restore only once the grid has a real size.
+    const obs = new ResizeObserver(([entry]) => {
+      if (!entry.contentRect.width || !entry.contentRect.height) return;
+      fitTerminal(activeInst);
+      replayRestoreThenBufferedData(pane.activeTab!, activeInst.vt);
     });
     obs.observe(container);
     return () => { obs.disconnect(); clearTimeout(focusTimer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pane.activeTab, pane.tabs.length, theme, isActive, visible]);
 
+  // Ghostty anchors scrollback during output but normally jumps to the
+  // prompt on input. Keep that behavior independent for each tab.
+  useEffect(() => {
+    const active = pane.activeTab && terminalsRef.current.get(pane.activeTab);
+    if (active) active.vt.options.scrollOnUserInput = !scrollLocked;
+  }, [scrollLocked, pane.activeTab, terminalsRef]);
+
   // Reapply the chosen scheme whenever the user switches it or the app's
   // light/dark mode flips. vt merges whatever keys we pass, so we hand
   // over the full ITheme to avoid stale colours leaking through.
   useEffect(() => {
     const palette = resolveTheme(schemeId, theme);
-    for (const inst of terminalsRef.current.values()) {
-      inst.vt.options.theme = palette;
+    for (const tab of pane.tabs) {
+      const inst = terminalsRef.current.get(tab.id);
+      if (inst) inst.vt.options.theme = palette;
     }
   }, [schemeId, theme]);
 
@@ -3892,7 +3932,9 @@ function TerminalPane({
             size="icon-xs"
             pressed={scrollLocked}
             onPressedChange={onScrollLockToggle}
-            title={scrollLocked ? "Unlock scrolling" : "Lock scrolling"}
+            disabled={!pane.activeTab}
+            aria-label="Scroll lock"
+            title={scrollLocked ? "Jump to the prompt when typing" : "Keep scroll position when typing"}
           >
             {scrollLocked ? <Lock /> : <Unlock />}
           </Toggle>
@@ -4189,7 +4231,6 @@ function TerminalPane({
             </div>
           </div>
         )}
-        {/* Scroll to bottom button */}
         {dragOver && (
           <div className="absolute inset-0 z-30 flex items-center justify-center bg-primary/5 pointer-events-none">
             <span className="rounded-lg border-2 border-dashed border-primary/40 px-4 py-2 text-[12px] text-primary">
@@ -4199,7 +4240,6 @@ function TerminalPane({
         )}
       </div>
 
-      {/* Scroll to bottom button */}
       <TerminalStatusBar
         presetName={pane.tabs.find(tab => tab.id === pane.activeTab)?.presetName}
         shellName={pane.tabs.find((t) => t.id === pane.activeTab)?.shell?.split("/").pop() ?? "zsh"}
@@ -4229,9 +4269,9 @@ function TerminalPane({
           type="button"
           onClick={onScrollToBottom}
           className="absolute bottom-8 right-4 z-20 flex items-center gap-1 rounded-full bg-card border border-border px-2 py-1 text-[10px] text-muted-foreground shadow-lg hover:text-foreground hover:bg-accent transition"
-          title="Scroll to bottom"
+          title="Scroll to bottom and focus terminal"
         >
-          <ArrowDownToLine size={12} /> Bottom
+          <ArrowDownToLine size={12} /> Jump to latest
         </Button>
       )}
     </div>
@@ -5154,6 +5194,11 @@ function ContextMenu({
     : undefined;
 
   const items: Array<{ label: string; action: string; shortcut?: string; disabled?: boolean; tooltip?: string }> = [
+    ...(useAgent() ? [
+      { label: "Ask Agent", action: "askSelection" },
+      { label: "Add to Agent Context", action: "attachSelection" },
+      { label: "Ask about last command", action: "askOutput" },
+    ] : []),
     { label: "Copy Selection", action: "copy", shortcut: "⌘C" },
     { label: "Copy All Output", action: "copyAll", shortcut: "⌘⇧C" },
     { label: "Copy Command Output", action: "copyOutput", shortcut: "" },

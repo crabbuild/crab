@@ -69,6 +69,10 @@ export function ApplicationDialogs() {
               {launch.revision && <><dt>Revision</dt><dd className="font-mono select-text">{launch.revision}</dd></>}
               <dt>Folder</dt><dd className="select-text">{launch.cwd}</dd>
             </dl>
+            {launch.attachments && <div className="space-y-2 text-foreground">
+              <p>Share these snapshots with the agent?</p>
+              <pre className="max-h-[32vh] overflow-auto whitespace-pre-wrap rounded-md bg-muted p-2 select-text">{launch.attachments}</pre>
+            </div>}
             {launch.patch && <div className="space-y-2 text-foreground">
               <p>Copy this patch into the new worktree only?</p>
               <pre className="max-h-[32vh] overflow-auto rounded-md bg-muted p-2 select-text">{launch.patch}</pre>

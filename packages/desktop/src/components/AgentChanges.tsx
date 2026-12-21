@@ -107,7 +107,7 @@ export function AgentChanges({ repo, tab, run, onReview, onClose }: {
       </div>
       <div className="min-h-0 flex-1">
         <DiffView key={JSON.stringify([selection, changes.head, selected.fingerprint])} repo={target}
-          path={selected.path} base={selected.committed ? base : undefined} head={selected.committed ? changes.head : undefined} />
+          agentTarget={run?.runId} path={selected.path} base={selected.committed ? base : undefined} head={selected.committed ? changes.head : undefined} />
       </div>
     </section>}
     <aside aria-label="Agent changes" className="flex w-64 max-w-[32%] shrink-0 flex-col border-l border-border bg-card text-xs">

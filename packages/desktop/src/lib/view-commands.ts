@@ -5,6 +5,8 @@ import { requestConfirmation } from "./application-dialogs";
 // file-open actions, and commit-context actions.
 
 import {
+  Bot,
+  Paperclip,
   Plus,
   Trash2,
   ExternalLink,
@@ -540,6 +542,16 @@ const commitCheckoutCommands: Command[] = [
 
 
 const ALL_VIEW_COMMANDS: Command[] = [
+  ...(["ask-agent", "add-context"] as const).map((event): Command => ({
+    id: "agent." + event, label: event === "ask-agent" ? "Ask Agent" : "Add to Agent Context",
+    category: "Browser", icon: event === "ask-agent" ? Bot : Paperclip,
+    shortcut: event === "ask-agent" ? "⌘L" : "⌘⌥L",
+    isEnabled: ctx => !!ctx.repoPath,
+    execute: async () => {
+      window.dispatchEvent(new Event("crab:" + event));
+      return { success: true, message: "Agent composer opened" };
+    },
+  })),
   ...worktreeCommands,
   ...conflictCommands,
   ...largeFileCommands,

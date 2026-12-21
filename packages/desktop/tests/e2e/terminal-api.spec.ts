@@ -193,6 +193,14 @@ esac
       await page.screenshot({ path: test.info().outputPath("summary.png") });
       await review.getByRole("button", { name: "Back to terminal" }).click();
       await expect(review).toHaveCount(0);
+      await page.getByRole("navigation", { name: "Agent task" }).getByRole("button", { name: "Changes" }).click();
+      await expect(patch).toContainText("modelExtensions");
+      await review.getByRole("button", { name: "Follow up" }).click();
+      await expect(review).toHaveCount(0);
+      const composer = page.locator("[data-agent-composer]");
+      await expect(composer.getByLabel("Agent session").locator("option:checked")).toContainText("models");
+      await composer.getByRole("button", { name: /tracking\.ts/ }).first().click();
+      await expect(composer.locator("pre")).toContainText("modelExtensions");
       return;
     }
     expect(await api("schema")).toMatchObject({ version: 1, methods: expect.arrayContaining([expect.objectContaining({ name: "run" })]) });

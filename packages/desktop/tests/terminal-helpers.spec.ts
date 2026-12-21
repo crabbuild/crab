@@ -13,6 +13,8 @@ afterEach(() => {
 
 function setup() {
   const crab = {
+    termAgentSteer: vi.fn(async () => ({ accepted: true })),
+    termAttachments: vi.fn(async () => "/profile/context.json"),
     termReview: vi.fn(async () => ({ snapshot: { head: "0".repeat(40), branch: "main",
       files: [{ path: "user.txt", code: " M" }], truncated: false } })),
     termAgentList: async () => [{ binary: "claude", available: true }],
@@ -39,7 +41,7 @@ it.each([
   await launch("--worktree", "work");
   const session = agent === "opencode" ? "ses_0123456789abcdef" : crypto.randomUUID();
   helpers.exit("child", 0, { session, output: "" });
-  const run = { ...helpers.runs()[0], agent, model: "model-a" };
+  const run = { ...helpers.runs()[0], agent, model: "model-a", effort: agent === "codex" || agent === "opencode" ? "high" : undefined };
   const termAgentCommand = vi.fn().mockResolvedValue({ command: "interactive" });
   Object.assign(crab, { termAgentCommand });
   crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "work", head: "a".repeat(40) }] });
@@ -49,7 +51,8 @@ it.each([
   await expect(open()).resolves.toBe("native");
   expect(spawn).toHaveBeenCalledTimes(1);
   expect(spawn).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/isolated", startupCommand: "interactive", agentType: type }));
-  expect(termAgentCommand).toHaveBeenCalledWith(type, ["--model", "model-a", flag, session]);
+  const effort = agent === "codex" ? ["-c", "model_reasoning_effort=high"] : [];
+  expect(termAgentCommand).toHaveBeenCalledWith(type, ["--model", "model-a", ...effort, flag, session]);
   await expect(command("one", "resume", "worker", "again")).rejects.toThrow("in use");
   helpers.close("native");
   crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "other", head: "a".repeat(40) }] });
@@ -78,6 +81,30 @@ it("declining a launch creates neither a worktree nor a process", async () => {
   vi.mocked(requestConfirmation).mockResolvedValue(false);
   await expect(launch()).rejects.toThrow("declined");
   expect([crab.rpc, crab.termSpawn].map(fn => fn.mock.calls.length)).toEqual([0, 0]);
+});
+
+it("shows snapshots before launch and keeps declined context out of storage", async () => {
+  const { helpers, owner, crab } = setup();
+  vi.mocked(requestConfirmation).mockResolvedValue(false);
+  const attachments = JSON.stringify([{ label: "local", text: "private material" }]);
+  await expect(helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "inspect"],
+    { ...owner, controller: new AbortController(), attachments })).rejects.toThrow("declined");
+  expect(vi.mocked(requestConfirmation).mock.calls[0][0]).toMatchObject({ attachments });
+  expect(crab.termAttachments).not.toHaveBeenCalled();
+});
+
+it("waits for Pi acceptance and shares approved context separately when steering", async () => {
+  const { helpers, owner, crab, command } = setup();
+  crab.termAgentList = async () => [{ binary: "pi", available: true }];
+  await command("one", "run", "--bg", "--name", "worker", "pi", "inspect");
+  vi.mocked(requestConfirmation).mockClear();
+  const attachments = JSON.stringify([{ label: "notes", text: "private material" }]);
+  const steer = helpers.handle("one", ["steer", "worker", "check"], { ...owner, controller: new AbortController(), attachments });
+  await expect(steer).resolves.toEqual({ accepted: true });
+  expect(requestConfirmation).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(requestConfirmation).mock.calls[0][0]).toContain("private material");
+  expect(crab.termAgentSteer).toHaveBeenCalledWith("child", "/repo", expect.stringContaining("/profile/context.json"));
+  expect(JSON.stringify(crab.termAgentSteer.mock.calls)).not.toContain("private material");
 });
 
 it("cancels pending approval when a parent disappears", async () => {
@@ -258,11 +285,11 @@ it("keeps live worktree review and unread counts scoped to the parent", async ()
 
 it("retains only verified checkout metadata and requires a new task after interruption", async () => {
   const { launch, command, helpers, crab } = setup();
-  await launch("--model", "model-1");
+  await launch("--model", "model-1", "--effort", "high");
   const [run] = helpers.history;
   helpers.close("child");
   helpers.history = readRuns([
-    { ...run, branch: undefined }, { ...run, base: "HEAD" }, { ...run, model: "--bad" },
+    { ...run, branch: undefined }, { ...run, base: "HEAD" }, { ...run, model: "--bad" }, { ...run, effort: "unsupported" },
     { ...run, task: "discard this", inbox: ["private"] }, run,
   ]);
   await expect(command("one", "history")).resolves.toEqual([{ ...run, state: "interrupted" }]);
@@ -277,7 +304,7 @@ it("retains only verified checkout metadata and requires a new task after interr
   ]);
   expect(crab.termSpawn).toHaveBeenCalledTimes(2);
   expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
-    cwd: run.cwd, helper: { agent: "claude", model: "model-1", task: "new task" },
+    cwd: run.cwd, helper: { agent: "claude", model: "model-1", effort: "high", task: "new task" },
   }));
 });
 

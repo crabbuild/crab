@@ -1,6 +1,7 @@
+import { ContextActions } from "../components/AgentComposer";
+import { diffSnapshot } from "../lib/agent-diff";
 import type { SelectedLineRange } from "@pierre/diffs";
 import { rememberSelection } from "../lib/terminal-context";
-import { AskAgent } from "../components/PresetDropdown";
 import { ResizableHandle } from "@/components/ui/resizable";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -764,7 +765,11 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
         onAction={handleToolbarAction}
         trailing={
           <div className="flex items-center gap-2">
-            {hasStaged && <AskAgent task="staged" />}
+            {hasStaged && <ContextActions task="staged" label="Ask about staged changes" source={async () => {
+              const { patch } = await rpc.gitDiffCachedPatch(repo.repo_id, { native_session_id: repo.native_session_id ?? undefined });
+              if (!patch) throw new Error("No staged patch available");
+              return { label: "Staged changes", text: patch };
+            }} />}
             <ToggleGroup
               type="single"
               value={mode}
@@ -1431,7 +1436,9 @@ function PatchPane({
         <span className="min-w-0 flex-1 truncate font-mono text-foreground" title={selectedPath ?? undefined}>
           {selectedPath ?? "No file selected"}
         </span>
-        {selectedPath && <AskAgent task="diff" prepare={() => rememberSelection(repoId, {
+        {selectedPath && patch && !loading && !error && <ContextActions task="diff"
+          source={() => diffSnapshot(selectedPath, patch, stagedOnly ? "Staged" : "Unstaged", range.current)}
+          prepare={() => rememberSelection(repoId, {
           diff: { path: selectedPath, comparison: stagedOnly ? "staged" : "unstaged",
             start: range.current?.start, end: range.current?.end, side: range.current?.side, endSide: range.current?.endSide },
         })} />}

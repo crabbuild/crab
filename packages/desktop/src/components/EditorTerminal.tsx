@@ -3,12 +3,7 @@ import { createContext, useCallback, useContext, useLayoutEffect, useRef, useSta
 import { Maximize2, Minimize2, Terminal, X } from "lucide-react";
 import { Button } from "./ui/button";
 
-export interface AgentSource {
-  path: string;
-  selection?: { start: number; end: number; text: string };
-}
-
-type Request = { cwd: string } | { source: AgentSource };
+type Request = { cwd: string };
 
 export function useTerminalDock(repoKey: string | null) {
   const sessions = useSession();

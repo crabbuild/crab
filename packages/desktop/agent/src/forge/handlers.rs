@@ -174,6 +174,12 @@ pub async fn forge_create_pr(work_dir: &Path, p: ForgeCreatePrParams) -> Result<
     Ok(json!({ "pr": pr }))
 }
 
+/// Fetch review threads only when requested for the selected pull request.
+pub async fn forge_unresolved_threads(work_dir: &Path, p: ForgePrDetailParams) -> Result<Value> {
+    let (forge, _) = resolve_forge(work_dir).await?;
+    forge.unresolved_threads(p.pr_number).await
+}
+
 /// Get full PR detail including timeline (comments, reviews, checks).
 ///
 /// Returns richer data than `forge_list_prs`: the full body, labels,
@@ -234,6 +240,8 @@ pub async fn forge_pr_detail(work_dir: &Path, p: ForgePrDetailParams) -> Result<
             .or_default()
             .push(json!({
                 "id": comment.id,
+                "node_id": comment.node_id,
+                "thread_id": comment.thread_id,
                 "author": comment.author,
                 "body": comment.body,
                 "created_at": comment.created_at,
