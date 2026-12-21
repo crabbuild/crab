@@ -321,6 +321,14 @@ impl PinnedGitRoot {
         Some((receipt.head, receipt.etag))
     }
 
+    /// Return a scheduling hint without consuming the exact successor receipt.
+    #[must_use]
+    pub fn linked_backlog(&self) -> u64 {
+        self.receipt.get().map_or(0, |receipt| {
+            receipt.head.visible(&Default::default()).linked_leaf_hint()
+        })
+    }
+
     /// Confirm a freshly read stream head when no successor CAS will prove authority.
     pub async fn confirm_observation(&self, name: &str, version: Option<&ETag>) -> Result<()> {
         // A restore can leave the old head readable. Only a live physical pin
@@ -592,6 +600,24 @@ pub struct PreparedCapsulePublication {
 }
 
 impl PreparedCapsulePublication {
+    /// Largest linked suffix in this batch. Use only after publication succeeds.
+    #[must_use]
+    pub fn linked_backlog(&self) -> u64 {
+        if !self.base.record().root().linked_refs() {
+            return 0;
+        }
+        self.refs
+            .iter()
+            .map(|entry| {
+                entry
+                    .candidate
+                    .visible(&Default::default())
+                    .linked_leaf_hint()
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Return the physical frontier bytes retained by one prepared ref successor.
     pub fn ref_frontier_bytes(&self, ref_name: &str) -> Result<u64> {
         let state = self

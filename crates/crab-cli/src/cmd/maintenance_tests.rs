@@ -34,6 +34,7 @@ async fn empty_linked_repository_never_takes_a_maintenance_fence() {
             expected_readers: NonZeroU32::MAX,
             max_repack_bytes: NonZeroU64::MAX,
             gc_min_bytes: minimum,
+            after_push: None,
             json: false,
         };
         let decision = Box::pin(decide(
@@ -99,6 +100,7 @@ async fn preview_never_deletes_and_applied_gc_preserves_fresh_objects_and_checkp
         expected_readers: NonZeroU32::MIN,
         max_repack_bytes: NonZeroU64::MAX,
         gc_min_bytes: Some(NonZeroU64::MIN),
+        after_push: None,
         json: false,
     };
     let preview = Box::pin(decide(&args, &config, &router, root.clone(), &cancel))

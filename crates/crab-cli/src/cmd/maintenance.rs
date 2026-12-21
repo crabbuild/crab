@@ -36,6 +36,8 @@ pub struct Args {
     /// Instead consider repo GC only when a fresh preview finds this many eligible bytes.
     #[arg(long, conflicts_with_all = ["expected_readers", "max_repack_bytes"])]
     gc_min_bytes: Option<NonZeroU64>,
+    #[arg(long, hide = true, conflicts_with = "gc_min_bytes")]
+    after_push: Option<blake3::Hash>,
     /// Emit a structured decision and actual publication result.
     #[arg(long)]
     pub json: bool,
@@ -68,7 +70,20 @@ fn due(leaves: u64, packs: u32, readers: u32) -> bool {
 
 /// Execute one explicit maintenance decision against the authenticated primary.
 pub async fn run(args: &Args, cancel: &CancellationToken) -> Result<()> {
+    let _worker = if args.after_push.is_some() {
+        let Some(guard) = super::post_push::quiet_checkout(cancel).await? else {
+            return Ok(());
+        };
+        Some(guard)
+    } else {
+        None
+    };
     let config = Config::resolve_local()?;
+    if args.after_push.is_some()
+        && config.auth.provider == crate::core::config::AuthProvider::CrabAuth
+    {
+        return Ok(());
+    }
     if config.replication.is_some() {
         return Err(CrabError::Protocol(
             "adaptive maintenance requires a standalone repository".into(),
@@ -92,6 +107,15 @@ pub async fn run(args: &Args, cancel: &CancellationToken) -> Result<()> {
         crate::auth::build_repository_url_store_with_root(&config, parsed, operation, cancel)
             .await?;
     let router = StoreLayout::new(store, prefix);
+    if let Some(expected) = args.after_push
+        && super::post_push::binding(
+            router.store().as_storage(),
+            router.repo_prefix(),
+            root.record().digest(),
+        ) != Some(expected)
+    {
+        return Ok(());
+    }
     let decision = Box::pin(decide(args, &config, &router, root, cancel)).await?;
     if args.json {
         emit_json("maintenance", "1.0", &decision)?;

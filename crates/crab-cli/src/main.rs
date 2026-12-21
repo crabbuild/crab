@@ -3074,7 +3074,7 @@ async fn run_remote_helper_dispatch(cancel: CancellationToken) -> Result<ExitCod
     tracing::debug!("starting remote helper");
 
     let io = RealStdIo;
-    run_remote_helper(remote, &url, io, cancel).await?;
+    crab::cmd::post_push::schedule(Box::pin(run_remote_helper(remote, &url, io, cancel))).await?;
 
     Ok(ExitCode::SUCCESS)
 }
@@ -4615,11 +4615,12 @@ async fn run_cli_stub(
         Some(Cmd::Push(ref args)) => {
             let _span = tracing::info_span!("push").entered();
             if let Some(target) = direct {
-                target.run(args, &cancel).await?;
+                crab::cmd::post_push::schedule(Box::pin(target.run(args, &cancel))).await?;
             } else if let Some(target) = server_push {
                 target.run(args, &cancel).await?;
             } else {
-                crab::cmd::push::run_push(args, &cancel).await?;
+                crab::cmd::post_push::schedule(Box::pin(crab::cmd::push::run_push(args, &cancel)))
+                    .await?;
             }
             Ok(ExitCode::SUCCESS)
         }

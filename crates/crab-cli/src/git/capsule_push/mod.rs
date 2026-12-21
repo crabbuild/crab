@@ -1382,6 +1382,8 @@ async fn publish_capsule(
         )
     });
     let Some(replication) = config.active_active_replication.as_ref() else {
+        let linked = base.record().root().linked_refs();
+        let digest = linked.then(|| base.record().digest().to_owned());
         let publish = async {
             let finish_upload = || {
                 drop(upload);
@@ -1390,10 +1392,11 @@ async fn publish_capsule(
                     progress.finish_git_pack_body();
                 }
             };
-            if let Some(pin) = pin {
+            let backlog = if let Some(pin) = pin {
                 pin.publish(transaction, capsule, push_ref_head_bases, cancel)
                     .await?;
                 finish_upload();
+                pin.linked_backlog()
             } else {
                 let prepared =
                     crab_write::capsule_protocol::prepare_publication_with_ref_head_bases(
@@ -1408,7 +1411,15 @@ async fn publish_capsule(
                 if cancel.is_cancelled() {
                     return Err(crab_write::WriteError::Cancelled);
                 }
+                let backlog = prepared.linked_backlog();
                 crab_write::capsule_protocol::publish_prepared(layout, prepared).await?;
+                backlog
+            };
+            if let Some(digest) = digest
+                && config.mirror_plan_id.is_none()
+                && layout.store().staging_write_prefix().is_none()
+            {
+                crate::cmd::post_push::committed(layout, &digest, backlog);
             }
             Ok(())
         }
