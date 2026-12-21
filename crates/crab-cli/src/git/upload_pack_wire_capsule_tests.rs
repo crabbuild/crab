@@ -942,3 +942,72 @@ async fn linked_discovery_defers_ranges_and_fetch_reuses_verified_pages() {
     assert_eq!(transitions[name].len(), 7);
     assert_eq!(ranges.load(Ordering::Relaxed), fetched);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopened_fetch_reads_only_the_new_linked_transition() {
+    use crab_read::capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store =
+        Store::new(Arc::new(object_store::memory::InMemory::new())).with_target_identity([7; 32]);
+    let name = "refs/heads/main";
+    let prefix = "repositories/reopen";
+    let layout = StoreLayout::new(store.clone(), prefix.to_owned());
+    crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), name)
+        .await
+        .unwrap();
+    let root = Box::pin(crab_remote::checkpoint::upgrade_linked_refs(
+        &layout,
+        LIMIT,
+        &CancellationToken::new(),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut tip = None;
+    for i in 1..=8 {
+        tip = Some(Box::pin(publish_commit(&layout, name, tip, false, &i.to_string())).await);
+        if i < 7 {
+            continue;
+        }
+        let (reader, history) = crab_cache_store::CachingStore::new_with_local_cache(
+            store.clone(),
+            crab_cache_store::CacheConfig::default(),
+            Arc::new(crab_cache::LocalCache::new(dir.path().join("cache"))),
+        )
+        .unwrap()
+        .fetch_session(prefix);
+        let ranges = Arc::new(AtomicUsize::new(0));
+        let observed = ranges.clone();
+        let reader = reader
+            .with_read_request_observer(Arc::new(move |kind| {
+                if matches!(kind, crab_storage::StorageReadKind::Range) {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+            }))
+            .with_verified_read_cache(
+                crab_storage::VerifiedReadCache::new(1 << 20).with_local_capsules(prefix),
+            );
+        let capture = CapsuleRepositoryCapture::from_root(
+            StoreLayout::new(reader, prefix.to_owned()),
+            root.clone(),
+        )
+        .await
+        .unwrap();
+        let view = capture
+            .tip_bound_control_view(CapsuleReadLimits {
+                max_capsule_bytes: LIMIT,
+                max_frontier_bytes: LIMIT,
+            })
+            .await
+            .unwrap();
+        let transitions = view
+            .tip_bound_transitions(&[name.to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(transitions[name].len(), i);
+        assert_eq!(view.refs()[name], tip.unwrap().to_string());
+        assert_eq!(ranges.load(Ordering::Relaxed), if i == 7 { 14 } else { 2 });
+        history.unwrap().finish().await;
+    }
+}

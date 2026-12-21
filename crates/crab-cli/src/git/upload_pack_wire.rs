@@ -660,11 +660,11 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    // A linked page and its Git control often cover the same range. Keep
-    // verified bytes for this session only. Each consumer rechecks its proof.
-    let session_store = store
-        .clone()
-        .with_verified_read_cache(crab_storage::VerifiedReadCache::new(8 << 20));
+    // Reuse immutable history across fetches. Mutable heads and admission
+    // stay live, and each consumer verifies its own proof on every hit.
+    let session_store = store.clone().with_verified_read_cache(
+        crab_storage::VerifiedReadCache::new(8 << 20).with_local_capsules(prefix),
+    );
     let (view, pending) = crab_read::capsule_protocol::CapsuleRepositoryCapture::advertise(
         crab_storage::StoreLayout::new(session_store, prefix.to_owned()),
         capsule_root,

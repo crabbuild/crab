@@ -887,11 +887,12 @@ where
                     // Bind the cache facade to the selected primary or replica.
                     // Reusing the primary facade after replica routing would read
                     // a different repository view than the pinned layout.
-                    let stateless_store = cache_aware_storage_for_selected_read(
+                    let (stateless_store, history) = cache_aware_storage_for_selected_read(
                         &selected.store,
                         &cache.config().cache,
+                        selected.router.repo_prefix(),
                     );
-                    crate::git::upload_pack_wire::serve(
+                    let result = crate::git::upload_pack_wire::serve(
                         &mut reader,
                         &mut writer,
                         &stateless_store,
@@ -903,7 +904,13 @@ where
                         &cache.git_runtime,
                         &cancel,
                     )
-                    .await
+                    .await;
+                    if result.is_ok()
+                        && let Some(history) = history
+                    {
+                        history.finish().await;
+                    }
+                    result
                 } else {
                     // The helper protocol defines `fallback` as the only
                     // non-error response that lets Git select another fetch or
@@ -2136,15 +2143,19 @@ where
 fn cache_aware_storage_for_selected_read(
     read_store: &crate::storage::store::Store,
     config: &crate::core::config::CacheConfig,
-) -> crab_storage::Store {
+    prefix: &str,
+) -> (
+    crab_storage::Store,
+    Option<Arc<crab_cache_store::CapsuleHistory>>,
+) {
     match crab_cache_store::CachingStore::new(read_store.clone(), config) {
-        Ok(cache) => cache.cache_aware_storage(),
+        Ok(cache) => cache.fetch_session(prefix),
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 "failed to build selected-read cache facade, using selected store directly"
             );
-            read_store.as_storage().clone()
+            (read_store.as_storage().clone(), None)
         }
     }
 }

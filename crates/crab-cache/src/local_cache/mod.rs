@@ -35,6 +35,7 @@ use crab_xet::xorb::format::{ChunkMeta, MAX_XORB_SIZE, MerkleHash};
 use crab_xet::xorb::parser::XorbParser;
 
 mod capsule_control;
+pub use capsule_control::CAPSULE_HISTORY_BYTES;
 mod git_pack_file;
 mod lfs_file;
 mod maintenance;
