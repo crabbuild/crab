@@ -4,10 +4,24 @@ import io
 import unittest
 from unittest.mock import patch
 
-from qualify_process import check_rerun, ingress_failures, object_status, running_jobs, verified_starts
+from qualify_process import check_rerun, ingress_failures, object_status, options, running_jobs, verified_starts
 
 
 class ProcessEvidence(unittest.TestCase):
+    def test_cold_replay_requires_clean_shutdown_of_both_roles(self):
+        base = ["--binary", "server", "--media", "media", "--key", "key",
+                "--source", "source", "--bucket", "trial", "--cold-replay"]
+        args = options(base + ["--split", "late", "--rerun", "--wait-for-expiry"])
+        self.assertEqual(args.split, "late")
+        self.assertTrue(options(base + ["--parallel"]).parallel)
+        for conflict in (["--split", "restart"], ["--split", "cancel"], ["--worker-loss"],
+                         ["--runtime-outage", "recover"], ["--storage-partition"],
+                         ["--host-loss"], ["--resume-host", "trial"], ["--replace-host", "trial"],
+                         ["--rerun", "--parallel"], ["--wait-for-expiry"]):
+            with self.subTest(flags=conflict), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
+                options(base + conflict)
+            self.assertEqual(error.exception.code, 2)
+
     def test_artifact_probe_distinguishes_missing_objects_from_unavailable_storage(self):
         storage = {"AWS_ACCESS_KEY_ID": "probe", "AWS_SECRET_ACCESS_KEY": "test-only"}
         with patch("qualify_process.subprocess.check_output") as curl:

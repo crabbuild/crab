@@ -542,6 +542,42 @@ Runtime outputs remain unknown until their producer settles.
   surrounding whitespace. One invalid matrix value rejects the workflow.
   Source, ref and token overrides remain unsupported.
 
+### Run directories
+
+The enrolled Linux runner can check out a repository under a subdirectory.
+Set `defaults.run.working-directory` at workflow or job level. Job settings
+override workflow settings. A step can override either, including with
+`.` to run at the workspace root.
+
+```yaml
+on: workflow_dispatch
+permissions: {contents: read}
+defaults:
+  run:
+    working-directory: project
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: project, persist-credentials: false}
+      - run: git rev-parse HEAD
+      - run: test -d project
+        working-directory: .
+```
+
+The checkout must come first. Only checkout creates its destination.
+Shell steps require an existing directory. Paths are relative to
+`GITHUB_WORKSPACE` and allow up to 16 components of at most 255 bytes
+each, with 512 bytes total. Avoid symlinks and the reserved components
+listed above. A step can use an earlier step output for its directory.
+Crab validates the expanded value before launching the command.
+
+The default shell runs Bash with `-e`. Explicit `shell: bash` also
+enables `pipefail` and skips startup profiles. Explicit `shell: sh` uses
+`sh -e`. Changing directories leaves `GITHUB_WORKSPACE` unchanged.
+Artifact paths and `hashFiles` patterns still start at that root.
+
 ### Trusted branch pushes
 
 A [signed executor approval](../CELLAR.md#actions-executor-enrollment)

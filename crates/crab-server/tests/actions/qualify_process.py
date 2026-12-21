@@ -437,8 +437,6 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         runner_cells.mkdir()
         runner = config.read_text().replace(f"127.0.0.1:{private}", f"127.0.0.1:{runner_port}")
         (root / "runner.toml").write_text(runner.replace(json.dumps(str(root / "cells")), json.dumps(str(runner_cells))))
-        if args.wait_for_expiry:
-            controller = config.read_text()
         with config.open("a") as file:
             file.write('placement = "remote"\n')
     report = json.loads(execute(*server, "cells", "capacity", "--json", env=storage))
@@ -689,9 +687,12 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         if args.cold_replay:
             # Only after clean shutdown. Keep the configured path because
             # it participates in the Docker host identity.
-            cells = root / "cells"
-            cells.rename(Path(tempfile.mkdtemp(dir=root)) / "cells")
-            cells.mkdir()
+            previous = Path(tempfile.mkdtemp(dir=root))
+            directories = ["cells", "runner-cells"] if args.split else ["cells"]
+            for name in directories:
+                (root / name).rename(previous / name)
+                (root / name).mkdir()
+            print("Empty Cellar directories", *directories, flush=True)
         with serve() as current:
             assert current == repo and request(WORKFLOW + "/dispatch", repo, body) == accepted
             yield
@@ -741,6 +742,8 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         # The issuer approval and catalog will expire during the outage.
         # Collection must recover from the ledger without executor credentials.
         config.write_text(controller)
+        for key in ("executor.der", "executor.pem", "authority.pem"):
+            (root / key).unlink()
         base = f"{endpoint}/{args.bucket}/{prefix}/team/project/actions/artifacts/v1"
         objects = []
         for view, _, _, _ in results:
@@ -808,7 +811,7 @@ def ingress_failures(events):
     return dict(counts)
 
 
-def main():
+def options(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "media", "key"):
         parser.add_argument("--" + name, type=Path, required=True)
@@ -828,8 +831,8 @@ def main():
                         help="prove two signed slots overlap through lease renewal and a downstream job")
     parser.add_argument("--startup-pressure", action="store_true",
                         help="run a bounded scratch writer during parallel dispatch until both commands start")
-    fault.add_argument("--cold-replay", action="store_true",
-                       help="restart a completed workflow with an empty local Cellar directory")
+    parser.add_argument("--cold-replay", action="store_true",
+                        help="restart completed jobs with empty local Cellar directories on both roles")
     fault.add_argument("--worker-loss", action="store_true", help="kill the serving process during the first job")
     fault.add_argument("--storage-partition", action="store_true",
                        help="coordinate withdrawal of a dedicated loopback storage tunnel")
@@ -837,19 +840,26 @@ def main():
     fault.add_argument("--resume-host", metavar="TRIAL", help="resume the printed trial after reboot")
     fault.add_argument("--replace-host", metavar="TRIAL",
                        help="resume on a clean replacement after externally fencing the lost host")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.wait_for_expiry and not (args.rerun and args.cold_replay):
         parser.error("--wait-for-expiry requires --rerun --cold-replay")
-    if args.rerun and (args.split not in (None, "late") or any((
-            args.parallel, args.runtime_outage, args.worker_loss, args.storage_partition,
+    if args.rerun and args.parallel:
+        parser.error("--rerun and --parallel select different workflows")
+    if (args.rerun or args.cold_replay) and (args.split not in (None, "late") or any((
+            args.runtime_outage, args.worker_loss, args.storage_partition,
             args.host_loss, args.resume_host, args.replace_host))):
-        parser.error("--rerun supports combined execution, cold replay or --split late")
+        parser.error("--rerun and --cold-replay require clean shutdown with combined execution or --split late")
     if args.startup_pressure and not args.parallel:
         parser.error("--startup-pressure requires --parallel")
     if args.parallel and any((args.runtime_outage, args.split, args.host_loss, args.resume_host, args.replace_host)):
         parser.error("--parallel supports combined execution, worker loss, storage partition and cold replay")
     if not __debug__ or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", args.bucket):
         parser.error("enable Python assertions and use a simple local bucket name")
+    return args
+
+
+def main():
+    args = options(sys.argv[1:])
     os.umask(0o077)
     # Keep failed host state private for diagnosis and recovery.
     scratch = Path(os.environ["TMPDIR"]).resolve()

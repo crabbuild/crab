@@ -425,9 +425,13 @@ against an adversarial workflow.
   use the parent for repository storage. The sandbox receives only bounded
   chunks and step outputs. Sign the updated plan digest before enabling
   these actions. Only upload files suitable for all repository readers.
-- Checkout path overrides, later checkouts and working directory overrides
-  are outside this profile. Other catalog revisions are subject to the
-  same planner checks as manual admission.
+- Use `with.path` to put the leading checkout under the workspace.
+  Later checkouts remain unsupported. Nested directories count toward
+  the workspace depth and entry limits.
+- Each shell starts in the workspace or its resolved `working-directory`.
+  The collector checks the directory before launch and the child inherits
+  it. A missing directory fails the step. Paths, precedence and shell
+  options are in the [workflow guide](docs/checks.md#run-directories).
 
 Cellar 0.2.4 limits `container.exec_output` to 64 KiB. Uploads use
 64 KiB reads. Restores send up to 128 KiB per command through bounded

@@ -2330,7 +2330,7 @@ only after deletion and billing release. Expired reads return receipt
 metadata even while cleanup retries. Source expiry is independent.
 
 Remaining gates include automatic failover, cross-host partitions, arbitrary
-actions and checkout paths, object-backed logs at the full output
+actions and multiple checkouts, object-backed logs at the full output
 budget and end-to-end failover. The operator still needs certified
 release media, independent production keys, provenance and upgrade
 evidence. Phase 4 covers opt-in PR updates and required check selection.
@@ -2662,8 +2662,9 @@ after inspection. Failed runs retain private keys and logs under `TMPDIR`.
 For retained checkout, stage [artifact-rerun.yml](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
 beside the script. Use a disposable repository. The test grants permission
 to replace its only branch and pushes an unrelated root with a lease
-on the original tip. Append `--rerun` alone, with `--split late` or with
-`--cold-replay`.
+on the original tip. Append `--rerun`. Add `--split late` for separate
+API and runner processes, `--cold-replay` for empty local Cellar directories
+after shutdown, or both for a cold restart of both roles.
 
 1. After the first success, confirm that no branch or tag advertises
    the original tip. Restart and preview the new tip.
@@ -2976,7 +2977,8 @@ curl with `--aws-sigv4`. Add `--rerun --cold-replay --wait-for-expiry`.
 This takes two days on a normal clock. The script never sets the clock.
 
 1. Verify both ZIPs with exact storage HEAD requests. Stop the server,
-   remove the test executor configuration and wait for the first deadline.
+   remove the test executor configuration and signing keys, then wait
+   for the first deadline.
 2. Recover into an empty local Cellar directory. The old attempt must
    omit its artifact and reject its download with 404. The other ZIP and
    all log pages must match. Allow 120 seconds for physical deletion.
@@ -3050,6 +3052,44 @@ drops. The first repository creation on **each** fresh VM still timed
 out on the initial conditional PUT after a GET miss. Neither failure
 started a job. The rows above use new buckets after those failures.
 Cold fleet bootstrap remains a separate release gate.
+
+#### Nested checkout and cold restart
+
+The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+at `ed3274d7a96` used the same Linux ARM64 profile, Cellar 0.2.4,
+RustFS 1.0.3 and test-signed media. Both attempts checked out the
+original commit in `project/src`. The shell started there, a later
+step resolved `hashFiles` from the workspace root and a dependent job
+opened the restored files in `out`.
+
+For split trials add `--split late` to the expiry command. The API
+held the first claim without access to Docker. After branch replacement
+both roles restarted from empty local Cellar directories on the same
+VM. Only the API started for completed-run replay and expiry. Removing
+the executor configuration and keys before the first deadline left
+collection to the server. Each trial restored both 300,208-byte ZIPs
+and 16 log pages with exactly four gVisor starts.
+
+These measurements use the [same accounting and accelerated guest clock](#artifact-expiry-after-restart).
+Seconds end at the last job and replay check, before observer shutdown.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Split | 160.0 | 4,409 (131) | 45 | 558 | 1,537 | 192 | 12 | 3,456,298 | 7,522,309 |
+| Split, 18-second outage | 218.4 | 4,672 (136) | 81 | 626 | 1,647 | 200 | 23 | 3,609,792 | 7,813,401 |
+| Combined, lost reply | 136.2 | 3,076 (116) | 42 | 513 | 1,402 | 180 | 23 | 3,275,172 | 6,772,534 |
+
+Each fault produced 11 HTTP 503 responses. In the combined trial
+the first ZIP was already absent before the second restart. The server
+retried that key and collected the second ZIP independently. During
+the split trial the API hid the expired ZIP while 30 direct HEAD probes
+still found it. The next alarm removed it 60 seconds after the first
+failure. The outage trial used 496 more requests than the split control,
+including the probes and another minute of background work.
+
+No unexpected DNS, forwarding or other drops were recorded. No job
+containers or observed cgroups remained. Clean shutdown leaves
+[recovery after runner loss](#private-runner-qualification) open.
 
 #### Runtime outage and worker loss
 
@@ -3779,12 +3819,14 @@ The [offline checkout probe](#unchanged-node-workflow) exercises the
 pinned v4 action's workspace path and credential persistence options.
 The planner checks the path after input and matrix expansion and rejects
 source and token overrides. The [enrolled profile](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
-supports a root checkout before any workflow command. The Repository
-authorizes an exact commit in the current ownership epoch. The server
-holds transfer admission while producing one shallow pack, then rechecks
-authority before launch. Only the approved tree reaches the sandbox.
-No repository credential crosses that boundary. Larger trees, nested
-checkouts, machine grants and their revocation remain open.
+supports a leading checkout at the workspace root or a validated
+[relative path](../../../crates/crab-server/docs/checks.md#run-directories).
+The Repository authorizes an exact commit in the current ownership
+epoch. The server holds transfer admission while producing one shallow
+pack, then rechecks authority before launch. Only the approved tree
+reaches the sandbox. No repository credential crosses that boundary.
+Larger trees, multiple checkouts, machine grants and their revocation
+remain open.
 
 The v6 profile caps the selection at 8,192 entries, 1,024 directories,
 16 directory levels and 48 MiB of blobs counted by path. Read directories
@@ -3874,10 +3916,12 @@ wake sources during shutdown. Exercise billing and ownership transfer
 before widening the limits or enabling this for untrusted jobs.
 
 The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
-checks out the original commit after branch movement. Each attempt produces
-a ZIP named `bundle` with an attempt-specific note. The second job checks
-the restored note. The upload step returns a link pinned to the producing
-attempt. After both runs complete, download both ZIPs and check that
+checks out the original commit under `project/src` after branch movement.
+The build inherits that directory, then a step returns to the workspace
+root and checks `hashFiles`. Each attempt produces a ZIP named `bundle`
+with an attempt-specific note. The second job uses its own default
+directory to check the restored note. The upload step returns a link
+pinned to the producing attempt. Download both ZIPs and check that
 swapping their attempt numbers returns 404 before reading either object.
 
 Set `retention-days` from the attempt number. Check the one-day and
