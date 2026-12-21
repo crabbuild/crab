@@ -221,7 +221,7 @@ pub(super) async fn drive(
     )?;
     let count = first.count;
     let output_files = first.output_files;
-    let mut step = serde_json::to_value(first)?;
+    let mut step = serde_json::to_value(&first)?;
     step["log_lines"] = serde_json::to_value(host.log_lines())?;
     // The lease is assigned after reservation. Bind all static command
     // bytes first, then obtain the deadline only from Repository authority.
@@ -400,6 +400,7 @@ pub(super) async fn drive(
         run,
         job,
         index: progress.index,
+        label: first.labels.get(progress.index).map(String::as_str),
         approved: host.log_lines(),
         partial,
         seal: !partial && next == count && progress.terminated,

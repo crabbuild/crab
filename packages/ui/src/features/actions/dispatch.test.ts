@@ -38,6 +38,38 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+it("pins a recovered dispatch to the selected branch and commit", () => {
+  const selected = {
+    ...request,
+    body: { ...request.body, ref: "refs/heads/release/next" },
+  };
+  journal.change(selected, "save");
+  expect(journal.read()).toEqual([selected]);
+  const key = { repository: "project", run: crypto.randomUUID(), attempt: 1 };
+  const run = {
+    key,
+    path: selected.path,
+    commit: selected.body.expected_commit,
+    event: selected.body.submission_id,
+    reference: "refs/heads/main",
+  };
+  expect(confirmedRun({ run }, "project", selected)).toBeUndefined();
+  expect(
+    confirmedRun(
+      { run: { ...run, reference: selected.body.ref } },
+      "project",
+      selected,
+    ),
+  ).toBe(key.run);
+  journal.change(selected, "remove");
+  expect(() =>
+    journal.change(
+      { ...request, body: { ...request.body, ref: "refs/tags/v1" } },
+      "save",
+    ),
+  ).toThrow();
+});
+
 it("recovers only the exact workflow request for this account and repository", () => {
   const other = {
     path: ".github/workflows/check.yaml",

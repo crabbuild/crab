@@ -189,6 +189,7 @@ fn check_logs(
             run: &run,
             job: 0,
             index,
+            label: Some("Build project"),
             approved: &approved,
             partial,
             seal: false,
@@ -216,7 +217,7 @@ fn check_logs(
                 vec![Some(0), None]
             };
             let value = json!({
-                "part":cursor%8, "exit":null,
+                "part":cursor%8, "exit":if cursor == 7 { Some(2) } else { None },
                 "stdout":{"bytes":512, "lines":lines},
                 "stderr":{"bytes":0, "lines":[]}
             });
@@ -258,6 +259,9 @@ fn check_logs(
         calls();
         let response = page(7, now)?.unwrap().read(&repo, key).await?;
         assert_eq!(response["steps"], json!([[0, 0]]));
+        assert_eq!(response["labels"], json!(["Build project"]));
+        assert_eq!(response["failures"], json!({"0":[7,2]}));
+        assert_eq!(response["step"]["recorded_ms"], now);
         assert_eq!(
             response["step"]["stdout"]["lines"],
             json!(["build ready", "[redacted]"])

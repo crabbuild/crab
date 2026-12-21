@@ -40,27 +40,43 @@ struct Listing {
     discovery: actions::Discovery,
 }
 
+#[derive(Deserialize)]
+pub(super) struct WorkflowQuery {
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+}
+
 pub(super) async fn workflows(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(key): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<WorkflowQuery>,
 ) -> Result<Response> {
-    inspect(&server, &principal, &key, None).await
+    inspect(&server, &principal, &key, query.reference, None).await
 }
 
 pub(super) async fn preview(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, filename)): Path<(String, String, String)>,
+    axum::extract::Query(query): axum::extract::Query<WorkflowQuery>,
     Json(event): Json<actions::plan::Event>,
 ) -> Result<Response> {
-    inspect(&server, &principal, &(owner, name), Some((filename, event))).await
+    inspect(
+        &server,
+        &principal,
+        &(owner, name),
+        query.reference,
+        Some((filename, event)),
+    )
+    .await
 }
 
 async fn inspect(
     server: &Server,
     principal: &Principal,
     key: &(String, String),
+    selected: Option<String>,
     preview: Option<(String, actions::plan::Event)>,
 ) -> Result<Response> {
     let repo = app::repository(server, principal, key)?;
@@ -72,8 +88,18 @@ async fn inspect(
     let git = repo
         .open_current(server, RepositoryOptions::default(), &cancel)
         .await?;
-    let (commit, discovery) = if let Some(head) = git.refs().head.as_ref() {
-        let revision = Revision::Reference(head.name.clone());
+    // Branch previews must read the same named branch as dispatch. Do not
+    // allow arbitrary object IDs or private event references here.
+    if let Some(reference) = &selected
+        && (!reference.starts_with("refs/heads/") || git.refs().find(reference).is_none())
+    {
+        return Err(Error::NotFound);
+    }
+    let branch = selected
+        .as_ref()
+        .or_else(|| git.refs().head.as_ref().map(|h| &h.name));
+    let (commit, discovery) = if let Some(name) = branch {
+        let revision = Revision::Reference(name.clone());
         let operation = git
             .operation(OperationKind::Tree, &cancel)
             .await
@@ -96,13 +122,7 @@ async fn inspect(
         if !discovery.contains(&path) {
             return Err(Error::NotFound);
         }
-        let reference = git
-            .refs()
-            .head
-            .as_ref()
-            .ok_or(Error::NotFound)?
-            .name
-            .clone();
+        let reference = branch.ok_or(Error::NotFound)?.clone();
         let plan = tokio::task::spawn_blocking(move || {
             actions::plan::preview(&discovery, &path, event, &reference)
         })
@@ -125,7 +145,8 @@ async fn inspect(
             Err(problem) => (StatusCode::UNPROCESSABLE_ENTITY, Json(problem)).into_response(),
         }
     } else {
-        let pull_request_workflow = if principal.can_admin(repo.id)
+        let pull_request_workflow = if selected.is_none()
+            && principal.can_admin(repo.id)
             && server
                 .actions_policy
                 .as_ref()
@@ -341,7 +362,7 @@ pub(super) async fn dispatch(
         }
         let paths = default.paths();
         if selected == head.name {
-            return Ok(Some((paths, default)));
+            return Ok(Some((paths, default, snapshot.commit(&operation).await?)));
         }
         let selected = git
             .snapshot(&Revision::Reference(selected.into()), &operation)
@@ -349,10 +370,11 @@ pub(super) async fn dispatch(
         Ok(Some((
             paths,
             actions::discover(&selected, &operation).await?,
+            selected.commit(&operation).await?,
         )))
     }
     .await;
-    let (paths, discovery) = operation
+    let (paths, discovery, revision) = operation
         .finish(outcome)
         .await
         .map_err(crate::Error::from)?
@@ -383,6 +405,7 @@ pub(super) async fn dispatch(
         reference: selected.to_owned(),
         path,
         commit: request.expected_commit,
+        revision: Some(actions::RevisionInfo::from_commit(&revision)),
         plan,
     };
     let head = head.clone();
@@ -911,7 +934,7 @@ pub(super) async fn run(
     let pending = view.status == "queued" && !entry.permitted.is_subset(&view.permits);
     Ok(Json(json!({
         "run":view.run, "status":view.status, "superseded_by":superseded_by,
-        "jobs":view.jobs, "reused_jobs":view.reused_jobs,"finished_ms":entry.finished_ms,"artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
+        "jobs":view.jobs, "timings":entry.timings, "revision":entry.revision, "reused_jobs":view.reused_jobs,"finished_ms":entry.finished_ms,"artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
         "executor_jobs":executor_jobs, "source":entry.source,
         "execution_enabled":view.run.enrollment.is_some()
     })))

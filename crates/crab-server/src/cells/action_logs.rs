@@ -70,6 +70,12 @@ impl Step {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Chunk {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recorded_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_exit: Option<u8>,
     bytes: u64,
     index: usize,
     part: usize,
@@ -155,6 +161,7 @@ pub(super) struct Record<'a> {
     pub run: &'a Run,
     pub job: usize,
     pub index: usize,
+    pub label: Option<&'a str>,
     pub approved: &'a [String],
     pub partial: bool,
     pub seal: bool,
@@ -223,7 +230,10 @@ impl Record<'_> {
             stderr += p.stderr;
         }
         log.check_bytes(stdout, stderr)?;
-        let chunk = Chunk {
+        let mut chunk = Chunk {
+            failed_exit: step.exit.filter(|code| *code != 0),
+            recorded_ms: Some(ctx.now_ms()),
+            label: self.label.filter(|_| step.part == 0).map(str::to_owned),
             bytes,
             index: self.index,
             part: step.part,
@@ -233,6 +243,11 @@ impl Record<'_> {
             stderr,
         };
         if let Some(prior) = &log.pending {
+            // On a lost write, preserve the first reservation's display data.
+            // The digest comparison below still verifies the full step body.
+            chunk.recorded_ms = prior.recorded_ms;
+            chunk.label.clone_from(&prior.label);
+            chunk.failed_exit = prior.failed_exit;
             if *prior != chunk {
                 return Err(Error::RequestConflict);
             }
@@ -355,6 +370,7 @@ impl Receipt {
         let mut value = step.render(&approved)?;
         value["index"] = json!(chunk.index);
         value["partial"] = json!(chunk.partial);
+        value["recorded_ms"] = json!(chunk.recorded_ms);
         self.value["step"] = value;
         Ok(self.value)
     }
@@ -409,12 +425,18 @@ impl Read for Page {
         // Step navigation comes from the checked manifest. Do not read log
         // objects until the caller selects a page.
         let mut steps = Vec::new();
+        let mut labels = Vec::new();
+        let mut failures = std::collections::BTreeMap::new();
         for (cursor, chunk) in log.pages.iter().enumerate() {
+            if let Some(exit) = chunk.failed_exit {
+                failures.insert(chunk.index, (cursor, exit));
+            }
             if steps.last().map(|&(index, _)| index) != Some(chunk.index) {
                 steps.push((chunk.index, cursor));
+                labels.push(chunk.label.as_deref());
             }
         }
-        let value = json!({"job":page.job,"steps":steps,"cursor":page.cursor,"step":null,"next":next,
+        let value = json!({"job":page.job,"steps":steps,"labels":labels,"failures":failures,"cursor":page.cursor,"step":null,"next":next,
             "complete":log.sealed,"eof":log.sealed && next==log.pages.len(),"sha256":log.digest,
             "expires_ms":expires});
         Ok(Some(Receipt { value, object }))
@@ -509,6 +531,9 @@ mod tests {
     #[test]
     fn output_budget_counts_completed_steps_and_each_partial_byte_once() {
         let page = |index, part, partial| Chunk {
+            label: None,
+            failed_exit: None,
+            recorded_ms: None,
             bytes: 1,
             index,
             part,

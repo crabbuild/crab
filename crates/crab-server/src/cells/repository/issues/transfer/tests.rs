@@ -768,6 +768,7 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
         reference: "refs/heads/main".into(),
         path: ".github/workflows/ci.yml".into(),
         commit: "a".repeat(40),
+        revision: None,
         plan: crate::actions::plan::fixture(source).unwrap(),
     };
     let proof = queue::Admit {

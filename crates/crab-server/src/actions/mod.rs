@@ -5,7 +5,42 @@ use crab_remote_git::{
     ContentClassification, EntryKind, Error, GitPath, OperationContext, PageRequest,
     RemoteGitSnapshot, Result,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+// Capture display data while the verified commit is in the reader's operation
+// cache. History must never reopen a pack or expose an author's email.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RevisionInfo {
+    pub title: String,
+    author: String,
+}
+
+impl RevisionInfo {
+    pub(crate) fn from_commit(commit: &crab_remote_git::Commit) -> Self {
+        let first_line = |bytes: &[u8], limit| {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(limit)
+                .collect()
+        };
+        Self {
+            title: first_line(&commit.message, 160),
+            author: first_line(&commit.author.name, 80),
+        }
+    }
+}
+
+// Keep presentation data outside the signed execution plan.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Planned {
+    pub plan: plan::Plan,
+    pub revision: Option<RevisionInfo>,
+}
 
 pub(crate) const MAX_FILES: usize = 32;
 const MAX_FILE_BYTES: u64 = 64 * 1024;

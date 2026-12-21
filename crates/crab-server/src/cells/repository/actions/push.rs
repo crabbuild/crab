@@ -162,7 +162,7 @@ pub(crate) struct Resolve {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Outcome {
-    Planned(Option<Box<crate::actions::plan::Plan>>),
+    Planned(Option<Box<crate::actions::Planned>>),
     Removed(String),
 }
 
@@ -193,7 +193,7 @@ impl Mutation for Resolve {
                     && host
                         .automatic_policy()
                         .is_some_and(|p| p.matches(push, ctx.now_ms()))
-                    && !plan.jobs.is_empty()
+                    && !plan.plan.jobs.is_empty()
                 {
                     let proof = Admit {
                         binding: push.binding.clone(),

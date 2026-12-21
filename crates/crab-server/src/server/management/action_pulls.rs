@@ -224,7 +224,7 @@ async fn plan_merge(
     pending: &Pending,
     commit: &str,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Option<Box<plan::Plan>>> {
+) -> Result<Option<Box<actions::Planned>>> {
     let origin = &pending.origin;
     let parse = |s: &str| gix_hash::ObjectId::from_hex(s.as_bytes()).map_err(|_| Error::Conflict);
     let merge = parse(commit)?;
@@ -242,10 +242,11 @@ async fn plan_merge(
         let target = git.snapshot_retained(base, &op).await?;
         let discovery = actions::discover(&merged, &op).await?;
         let trusted = actions::discover(&target, &op).await?;
-        Ok((discovery, trusted))
+        let revision = actions::RevisionInfo::from_commit(&merged.commit(&op).await?);
+        Ok((discovery, trusted, revision))
     }
     .await;
-    let (discovery, trusted) = op.finish(result).await.map_err(crate::Error::from)?;
+    let (discovery, trusted, revision) = op.finish(result).await.map_err(crate::Error::from)?;
     let discovery = std::sync::Arc::new(discovery);
     let preview = async |changed_paths| {
         let discovery = discovery.clone();
@@ -294,5 +295,10 @@ async fn plan_merge(
     Ok(result
         .ok()
         .filter(|p| !p.jobs.is_empty() && p.matches_definitions(&trusted))
-        .map(Box::new))
+        .map(|plan| {
+            Box::new(actions::Planned {
+                plan,
+                revision: Some(revision),
+            })
+        }))
 }

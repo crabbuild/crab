@@ -1,4 +1,72 @@
-import { CheckCircle2, CircleDashed, CircleX } from "lucide-react";
+import { useState } from "react";
+import {
+  CheckCircle2,
+  Ban,
+  CircleDashed,
+  CircleX,
+  Clock3,
+  LoaderCircle,
+  Minus,
+  Plus,
+  SkipForward,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+
+export type Timings = Record<
+  string,
+  { started_ms: number; finished_ms?: number | null }
+>;
+
+export function StatusIcon({
+  state,
+  size = 16,
+}: {
+  state: string;
+  size?: number;
+}) {
+  const failed = [
+    "failure",
+    "timed_out",
+    "invalid_workflow",
+    "check_limit",
+  ].includes(state);
+  const running = ["running", "executing"].includes(state);
+  const Icon = failed
+    ? CircleX
+    : state === "success"
+      ? CheckCircle2
+      : running
+        ? LoaderCircle
+        : state === "skipped"
+          ? SkipForward
+          : state === "cancelled"
+            ? Ban
+            : state === "queued"
+              ? Clock3
+              : CircleDashed;
+  const color = failed
+    ? "text-destructive"
+    : running
+      ? "text-amber-600 motion-safe:animate-spin"
+      : state === "success"
+        ? "text-success"
+        : "text-muted-foreground";
+  return <Icon aria-hidden size={size} className={"shrink-0 " + color} />;
+}
+
+function duration(timing: Timings[string] | undefined) {
+  if (!timing) return "";
+  const seconds = Math.max(
+    0,
+    Math.floor(((timing.finished_ms ?? Date.now()) - timing.started_ms) / 1000),
+  );
+  return (
+    " · " +
+    (seconds >= 60 ? Math.floor(seconds / 60) + "m " : "") +
+    (seconds % 60) +
+    "s"
+  );
+}
 
 export interface Job {
   id: string;
@@ -15,14 +83,17 @@ const row = 80;
 export function JobGraph({
   jobs,
   executing,
+  timings,
   selected,
   select,
 }: {
   jobs: Job[];
   executing?: string[];
+  timings?: Timings;
   selected: Job;
   select: (id: string) => void;
 }) {
+  const [zoom, setZoom] = useState(100);
   // The frozen plan is topologically ordered, including expanded matrix legs.
   const nodes = new Map<string, { x: number; y: number }>();
   const counts: number[] = [];
@@ -55,95 +126,123 @@ export function JobGraph({
   );
   const layout = new Map(positions);
   return (
-    <nav
-      aria-label="Job dependencies"
-      className="min-w-0 overflow-auto rounded-lg border bg-muted/40 p-4"
+    <section
+      aria-label="Job graph"
+      className="min-w-0 overflow-hidden rounded-lg border"
     >
-      <div
-        className="relative mx-auto"
-        style={{
-          width: (counts.length - 1) * stride + width,
-          height: gutter + (rows - 1) * row + height,
-        }}
-      >
-        <svg
-          aria-hidden="true"
-          className="absolute inset-0 size-full"
-          fill="none"
-        >
-          {jobs.map((job) => {
-            const end = layout.get(job.id)!;
-            return job.needs.map((id) => {
-              const start = layout.get(id);
-              if (!start) return null;
-              const x = start.x + width,
-                y = start.y + height / 2,
-                bottom = end.y + height / 2;
-              const highlight = job.id === selected.id || id === selected.id;
-              return (
-                <path
-                  key={JSON.stringify([id, job.id])}
-                  d={
-                    end.x - start.x > stride
-                      ? `M${x} ${y} h16 V4 H${end.x - 16} V${bottom} h16`
-                      : `M${x} ${y} C${x + 28} ${y} ${end.x - 28} ${bottom} ${end.x} ${bottom}`
-                  }
-                  strokeLinejoin="round"
-                  className={
-                    highlight ? "stroke-info" : "stroke-muted-foreground/50"
-                  }
-                  strokeWidth={highlight ? 2 : 1.5}
-                />
-              );
-            });
-          })}
-        </svg>
-        {jobs.map((job) => {
-          const point = layout.get(job.id)!;
-          const state = executing?.includes(job.id) ? "running" : job.state;
-          const failed = state === "failure" || state === "timed_out";
-          const Icon =
-            state === "success"
-              ? CheckCircle2
-              : failed
-                ? CircleX
-                : CircleDashed;
-          const label =
-            state.replaceAll("_", " ") +
-            (job.needs.length ? " · Needs " + job.needs.join(", ") : "");
-          return (
-            <button
-              type="button"
-              key={job.id}
-              aria-label={job.id}
-              aria-description={label}
-              aria-pressed={selected.id === job.id}
-              title={job.id + " · " + label}
-              className="absolute flex cursor-pointer items-center gap-2 rounded-lg border bg-background px-3 text-left text-sm shadow-xs hover:border-info focus-visible:outline-2 aria-pressed:border-info aria-pressed:ring-1 aria-pressed:ring-info"
-              style={{ left: point.x, top: point.y, width, height }}
-              onClick={() => select(job.id)}
-            >
-              <Icon
-                aria-hidden
-                size={16}
-                className={
-                  failed
-                    ? "shrink-0 text-destructive"
-                    : state === "success"
-                      ? "shrink-0 text-success"
-                      : "shrink-0 text-muted-foreground"
-                }
-              />
-              <span className="grid min-w-0">
-                <strong className="truncate">{job.id}</strong>
-                <span className="text-xs text-muted-foreground">
-                  {state.replaceAll("_", " ")}
-                </span>
-              </span>
-            </button>
-          );
-        })}
+      <div className="flex flex-wrap items-center justify-between gap-1 border-b px-3 py-1.5">
+        <h3 className="text-sm font-semibold">Job graph</h3>
+        <div className="flex items-center">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Zoom out"
+            disabled={zoom <= 50}
+            onClick={() => setZoom(zoom - 25)}
+          >
+            <Minus size={14} />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Reset zoom"
+            onClick={() => setZoom(100)}
+          >
+            <span aria-live="polite" className="text-xs tabular-nums">
+              {zoom}%
+            </span>
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Zoom in"
+            disabled={zoom >= 175}
+            onClick={() => setZoom(zoom + 25)}
+          >
+            <Plus size={14} />
+          </Button>
+        </div>
       </div>
-    </nav>
+      <nav
+        aria-label="Job dependencies"
+        className="min-w-0 max-h-96 overflow-auto bg-muted/35 p-6"
+      >
+        <div
+          className="relative mx-auto"
+          style={{
+            zoom: zoom / 100,
+            width: (counts.length - 1) * stride + width,
+            height: gutter + (rows - 1) * row + height,
+          }}
+        >
+          <svg
+            aria-hidden="true"
+            className="absolute inset-0 size-full"
+            fill="none"
+          >
+            {jobs.map((job) => {
+              const end = layout.get(job.id)!;
+              return job.needs.map((id) => {
+                const start = layout.get(id);
+                if (!start) return null;
+                const x = start.x + width,
+                  y = start.y + height / 2,
+                  bottom = end.y + height / 2;
+                const highlight = job.id === selected.id || id === selected.id;
+                return (
+                  <path
+                    key={JSON.stringify([id, job.id])}
+                    d={
+                      end.x - start.x > stride
+                        ? `M${x} ${y} h16 V4 H${end.x - 16} V${bottom} h16`
+                        : `M${x} ${y} C${x + 28} ${y} ${end.x - 28} ${bottom} ${end.x} ${bottom}`
+                    }
+                    strokeLinejoin="round"
+                    className={
+                      highlight ? "stroke-info" : "stroke-muted-foreground/50"
+                    }
+                    strokeWidth={highlight ? 2 : 1.5}
+                  />
+                );
+              });
+            })}
+          </svg>
+          {jobs.map((job, i) => {
+            const point = layout.get(job.id)!;
+            const state = executing?.includes(job.id) ? "running" : job.state;
+            const time = duration(timings?.[i]);
+            const label =
+              state.replaceAll("_", " ") +
+              time +
+              (job.needs.length ? " · Needs " + job.needs.join(", ") : "");
+            return (
+              <button
+                type="button"
+                key={job.id}
+                aria-label={job.id}
+                aria-description={label}
+                aria-pressed={selected.id === job.id}
+                title={job.id + " · " + label}
+                className="absolute flex cursor-pointer items-center gap-2 rounded-lg border bg-background px-3 text-left text-sm shadow-xs hover:border-info focus-visible:outline-2 aria-pressed:border-info aria-pressed:ring-1 aria-pressed:ring-info"
+                style={{ left: point.x, top: point.y, width, height }}
+                onClick={() => select(job.id)}
+              >
+                <StatusIcon state={state} size={18} />
+                <span className="grid min-w-0">
+                  <strong className="truncate">{job.id}</strong>
+                  <span className="text-xs text-muted-foreground">
+                    {state.replaceAll("_", " ")}
+                    {time}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+    </section>
   );
 }

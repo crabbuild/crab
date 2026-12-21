@@ -230,7 +230,7 @@ async fn plan_push(
     server: &Server,
     repo: &Repository,
     push: &crate::cells::repository::actions::push::Push,
-) -> Result<Option<Box<crate::actions::plan::Plan>>> {
+) -> Result<Option<Box<crate::actions::Planned>>> {
     use crate::actions::{changes, discover, plan};
     use crate::cells::repository::actions::push::Comparison;
     use crab_remote_git::{OperationKind, RepositoryOptions};
@@ -255,10 +255,12 @@ async fn plan_push(
     let outcome = async {
         let snapshot = git.snapshot_retained(commit, &operation).await?;
         let discovery = discover(&snapshot, &operation).await?;
-        Ok((snapshot, discovery))
+        let revision =
+            crate::actions::RevisionInfo::from_commit(&snapshot.commit(&operation).await?);
+        Ok((snapshot, discovery, revision))
     }
     .await;
-    let (snapshot, discovery) = operation
+    let (snapshot, discovery, revision) = operation
         .finish(outcome)
         .await
         .map_err(crate::Error::from)?;
@@ -310,7 +312,10 @@ async fn plan_push(
         }
     }
     match result {
-        Ok(plan) if !plan.jobs.is_empty() => Ok(Some(Box::new(plan))),
+        Ok(plan) if !plan.jobs.is_empty() => Ok(Some(Box::new(crate::actions::Planned {
+            plan,
+            revision: Some(revision),
+        }))),
         Ok(_) => Ok(None),
         Err(_) => {
             tracing::warn!(event=%push.binding.submission,"Captured Actions workflow could not be planned");

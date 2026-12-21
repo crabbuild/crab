@@ -137,6 +137,9 @@ pub(crate) struct Instruction {
     file_suffixes: Option<BTreeSet<String>>,
     #[serde(skip)]
     pub output_files: bool,
+    // Static labels stay on the host and never enter the command manifest.
+    #[serde(skip)]
+    pub labels: Vec<String>,
 }
 
 impl Plan {
@@ -233,6 +236,23 @@ impl Plan {
                                 .filter_map(Value::as_str)
                                 .any(|s| s.to_ascii_lowercase().contains("hashfiles"))
                         }),
+                        labels: steps
+                            .iter()
+                            .map(|step| {
+                                ["name", "uses", "id"]
+                                    .iter()
+                                    .find_map(|&key| {
+                                        step[key].as_str().map(str::trim).filter(|value| {
+                                            !value.is_empty() && !value.contains("${{")
+                                        })
+                                    })
+                                    .unwrap_or("Run shell command")
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(100)
+                                    .collect()
+                            })
+                            .collect(),
                         count: steps.len(),
                     });
                 }

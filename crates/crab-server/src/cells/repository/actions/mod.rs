@@ -207,8 +207,17 @@ struct Saved {
 }
 
 #[derive(Deserialize, Serialize)]
+pub(crate) struct JobTiming {
+    started_ms: i64,
+    finished_ms: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
 pub(crate) struct Entry {
     pub run: Run,
+    pub revision: Option<crate::actions::RevisionInfo>,
+    #[serde(default)]
+    pub timings: BTreeMap<usize, JobTiming>,
     pub pending: bool,
     pub finished_ms: Option<i64>,
     check: Option<u64>,
@@ -522,13 +531,17 @@ impl Read for History {
                 })
                 || (!search.is_empty()
                     && !run.path.to_ascii_lowercase().contains(&search)
-                    && !run.commit.starts_with(&search))
+                    && !run.commit.starts_with(&search)
+                    && !entry
+                        .revision
+                        .as_ref()
+                        .is_some_and(|r| r.title.to_ascii_lowercase().contains(&search)))
             {
                 continue;
             }
             runs.push(serde_json::json!({
                 "id":run.key.run, "attempt":run.key.attempt, "path":run.path,
-                "trigger":run.trigger(),
+                "trigger":run.trigger(), "revision":entry.revision,
                 "commit":run.commit, "reference":run.reference, "queued_ms":run.queued_ms,
                 "finished_ms":entry.finished_ms, "status":entry.phase(), "execution_enabled":run.enrollment.is_some()
             }));
@@ -551,6 +564,7 @@ pub(crate) struct Intent {
     pub path: String,
     pub commit: String,
     pub plan: crate::actions::plan::Plan,
+    pub revision: Option<crate::actions::RevisionInfo>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -650,6 +664,7 @@ impl Mutation for Admit {
             short_source: intent.short_source,
         };
         let Intent {
+            revision,
             reference,
             path,
             plan,
@@ -661,7 +676,14 @@ impl Mutation for Admit {
             commit,
             transaction,
         }
-        .enqueue(ctx, workflow, reference, path, plan, trigger)
+        .enqueue(
+            ctx,
+            workflow,
+            reference,
+            path,
+            crate::actions::Planned { plan, revision },
+            trigger,
+        )
     }
 }
 
@@ -683,9 +705,10 @@ impl Admit {
         workflow: Uuid,
         reference: String,
         path: String,
-        plan: crate::actions::plan::Plan,
+        planned: crate::actions::Planned,
         trigger: Trigger,
     ) -> Result<MutationResult<Decision>> {
+        let crate::actions::Planned { plan, revision } = planned;
         let Self {
             binding,
             commit,
@@ -750,7 +773,7 @@ impl Admit {
         if run.automatic() && run.enrollment.is_none() {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         }
-        Self::queue(ctx, binding, run, plan, Replay::default())
+        Self::queue(ctx, binding, run, plan, revision, Replay::default())
     }
 
     fn queue(
@@ -758,6 +781,7 @@ impl Admit {
         binding: Binding,
         mut run: Run,
         plan: crate::actions::plan::Plan,
+        revision: Option<crate::actions::RevisionInfo>,
         replay: Replay,
     ) -> Result<MutationResult<Decision>> {
         let states = replay.states(&plan)?;
@@ -771,6 +795,8 @@ impl Admit {
             }
         }
         let mut entry = Entry {
+            revision,
+            timings: BTreeMap::new(),
             run: run.clone(),
             check,
             pending: true,

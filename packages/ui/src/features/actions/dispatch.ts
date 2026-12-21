@@ -6,6 +6,7 @@ export interface Submission {
   body: {
     submission_id: string;
     expected_commit: string;
+    ref?: string;
     inputs: object;
   };
 }
@@ -34,7 +35,10 @@ function valid(value: unknown): value is Submission {
     typeof path === "string" &&
     /^\.github\/workflows\/[^/\\\0]*\.ya?ml$/.test(path) &&
     bytes.encode(path.slice(".github/workflows/".length)).length <= 255 &&
-    Object.keys(body).length === 3 &&
+    Object.keys(body).length === (body.ref === undefined ? 3 : 4) &&
+    (body.ref === undefined ||
+      (typeof body.ref === "string" &&
+        /^refs\/heads\/[^\s\0]+$/.test(body.ref))) &&
     uuid(body.submission_id) &&
     typeof body.expected_commit === "string" &&
     /^[0-9a-f]{40}$/.test(body.expected_commit) &&
@@ -144,7 +148,8 @@ export function confirmedRun(
     uuid(key.run) &&
     event === submission.body.submission_id &&
     path === submission.path &&
-    commit === submission.body.expected_commit
+    commit === submission.body.expected_commit &&
+    (!submission.body.ref || result.run.reference === submission.body.ref)
   )
     return key.run;
 }

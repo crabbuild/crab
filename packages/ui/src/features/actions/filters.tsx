@@ -54,7 +54,7 @@ export function RunFilters({
         name="q"
         defaultValue={values.q}
         maxLength={120}
-        placeholder="Workflow or commit"
+        placeholder="Workflow, title or commit"
         className="min-w-36 flex-1"
       />
       <Input

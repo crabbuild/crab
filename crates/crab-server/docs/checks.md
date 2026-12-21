@@ -684,12 +684,20 @@ Neither push nor PR runs satisfy a required check.
 
 ### Browse native runs
 
-Open **Actions** and expand a workflow. Writers can select **Manual
-dispatch** when the workflow declares `workflow_dispatch`. Fill the
-required fields and review defaults for the displayed default-branch
-commit. Crab supports strings, numbers, booleans and choices. A manual
+Open **Actions**, select a workflow and open **Run workflow**. Writers
+can use **Manual dispatch** when the workflow declares `workflow_dispatch`.
+Choose a branch under **Use workflow from**. Changing branches reloads
+the input definitions and clears edits. Review the displayed commit and
+defaults before submitting. Crab supports strings, numbers, booleans and
+choices. A manual
 input without a type is a string. Select **Preview jobs** to check the
 dependencies and plan digest, then **Run workflow** to submit.
+
+API clients can select the branch with `?ref=refs%2Fheads%2Frelease`
+on both `GET /api/repos/{owner}/{name}/actions/workflows` and
+`POST /api/repos/{owner}/{name}/actions/workflows/{filename}/plan`.
+Omitting the query uses the default branch. Dispatch still verifies the
+selected branch tip and requires the path on the default branch.
 
 Use **Workflow event** to preview a push, pull request or merge queue
 candidate without submitting a run. Enter the pushed branch or the base
@@ -710,7 +718,8 @@ account and repository in local storage. The workflow path, commit and
 inputs stay in the tab. Both saves must succeed before dispatch.
 
 After a lost reply, return to **Actions** in the same tab and account.
-Check run history and review the saved JSON. Use **Retry submission**
+Choose the **Unconfirmed** workflow and review the saved branch and JSON.
+Use **Retry submission**
 to send the original request. Reloading never starts a run. Even if the
 file disappeared, Crab can return a run it already accepted. A confirmed
 run opens its detail page and clears the saved request.
@@ -743,7 +752,7 @@ automatic push or pull request execution or publish a required check.
 run UUID order and `next`. Pass the last page's non-null `next` as
 `before` to continue. The optional `limit` accepts 1–20 and defaults to 20.
 Select a workflow or **All workflows**. Filter by event, status or branch
-and search for a workflow path or commit prefix. The URL keeps the filters
+and search for a title, workflow path or commit prefix. The URL keeps the filters
 when you choose **Older runs**. The API accepts `workflow` (full path),
 `event`, `status`, `branch` (short name or full ref) and `q` (search).
 Filters apply to a single index page. Follow `next` even on an empty page.
@@ -751,8 +760,9 @@ Filters apply to a single index page. Follow `next` even on an empty page.
 The response excludes prior ownership epochs. Each summary includes
 the trigger (`push`, `pull_request`, `merge_group` or `workflow_dispatch`),
 workflow path, ref, exact commit, admission time, finish time when available,
-attempt, status
-and execution eligibility. `executing` means the executor holds a claim.
+attempt, status and execution eligibility. New runs include the commit
+title and Git author name. The initials represent the Git author and
+do not establish who triggered the run. `executing` means the executor holds a claim.
 A terminal outcome appears in history after the Repository accepts the
 retirement receipt, which can follow the job detail update.
 
@@ -996,8 +1006,14 @@ artifact actions and cross-run downloads are outside this profile.
 
 #### Execution logs
 
-In **Actions**, open a run and select a job in the dependency graph.
-Expand a step to inspect its output. Search and **Download page** cover
+Open a run in **Actions** to see its summary, job graph and artifacts.
+Use the plus and minus buttons to zoom and the percentage to reset.
+Job durations measure the time from executor claim through release.
+**Annotations** lists job failures. Choose **View logs** to select a job.
+
+Expand a step to inspect its output. **Jump to failure** opens a page
+with a nonzero exit code. The UTC timestamp is when Crab recorded the
+page. Search and **Download page** cover
 the displayed page of redacted output. Select another step to jump to
 its first page. Writers can choose **Follow
 output** once the first page arrives. The viewer keeps the last page
@@ -1012,6 +1028,9 @@ For example, `build[0]` becomes `build%5B0%5D`. Continue with the returned
 `next` cursor. A page contains `job`, `cursor`, `next`, `step`, `complete`,
 `eof`, `expires_ms` and the job log's current `sha256`. The `steps` list
 contains pairs of zero-based step index and first page cursor.
+`labels` provides static step names, action references or step IDs when
+available. `failures` maps a step index to the page cursor and exit code.
+`step.recorded_ms` can be absent or null on earlier runs.
 
 A step can span multiple pages. Group them by the zero-based `step.index`
 and append each stream in `step.part` order. A full group of 256 lines

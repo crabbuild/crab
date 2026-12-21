@@ -125,6 +125,6 @@ impl Mutation for Rerun {
         ctx.put_document(&archive(previous), &prior)?;
         ledger.queued += 1;
         ctx.put_document(STATE, &ledger)?;
-        Admit::queue(ctx, binding, run, plan, replay)
+        Admit::queue(ctx, binding, run, plan, prior.revision, replay)
     }
 }

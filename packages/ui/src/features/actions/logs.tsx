@@ -17,12 +17,15 @@ interface Stream {
 interface LogPage {
   expired?: boolean;
   steps?: [number, number][];
+  labels?: (string | null)[];
+  failures?: Record<number, [number, number]>;
   cursor: number;
   complete: boolean;
   eof: boolean;
   next: number;
   step: {
     index: number;
+    recorded_ms?: number | null;
     part: number;
     stdout: Stream;
     stderr: Stream;
@@ -182,6 +185,9 @@ function StepLog({
     ...step.stdout.lines,
     ...step.stderr.lines.map((line) => "stderr  " + line),
   ];
+  const failure = Object.values(page.failures ?? {}).find(
+    ([cursor]) => cursor !== page.cursor,
+  );
   const matches = lines
     .map((line, i) => ({ line, i }))
     .filter(({ line }) => line.toLowerCase().includes(search.toLowerCase()));
@@ -196,41 +202,82 @@ function StepLog({
     window.setTimeout(() => URL.revokeObjectURL(href), 0);
   }
   return (
-    <div className="min-w-0 divide-y rounded-lg border text-sm">
+    <div className="min-w-0 divide-y divide-[#30363d] overflow-hidden rounded-lg border border-[#30363d] bg-[#0d1117] text-sm text-[#f0f6fc] [color-scheme:dark]">
       {(page.steps ?? [[step.index, page.cursor]]).map(([index, cursor]) =>
         index === step.index ? (
           <details open key={index}>
             <summary
               aria-live="polite"
-              className="cursor-pointer bg-muted/60 p-3 font-medium"
+              className={
+                "cursor-pointer px-4 py-3 font-medium " +
+                (step.exit ? "bg-[#402028] text-[#ffb4ae]" : "bg-[#212830]")
+              }
             >
-              Step {step.index + 1} · Part {step.part + 1}
-              {step.exit != null && ` · Exit ${step.exit}`}
+              {page.labels?.[index] && (
+                <span className="mr-2">{page.labels[index]}</span>
+              )}
+              <span className="text-xs">
+                Step {step.index + 1} · Part {step.part + 1}
+                {step.exit != null && ` · Exit ${step.exit}`}
+              </span>
             </summary>
             <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+              {step.recorded_ms != null && (
+                <time
+                  className="font-mono text-xs text-[#a4afbc]"
+                  title="Log page recorded at"
+                  dateTime={new Date(step.recorded_ms).toISOString()}
+                >
+                  Recorded{" "}
+                  {new Date(step.recorded_ms).toISOString().slice(11, 19)} UTC
+                </time>
+              )}
+              {failure && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="text-[#ffb4ae] hover:bg-[#402028] hover:text-white"
+                  onClick={() => jump(failure[0])}
+                >
+                  Jump to failure
+                </Button>
+              )}
               <Input
                 aria-label="Search this log page"
                 placeholder="Search this page"
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                className="min-w-32 flex-1"
+                className="min-w-32 flex-1 border-[#484f58] bg-[#151b23] text-[#f0f6fc] placeholder:text-[#a4afbc]"
               />
-              <Button size="sm" variant="ghost" onClick={download}>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-[#f0f6fc] hover:bg-[#30363d] hover:text-white"
+                onClick={download}
+              >
                 Download page
               </Button>
             </div>
-            <div className="max-h-96 min-w-0 overflow-auto bg-muted/40 p-3 font-mono text-xs leading-5">
+            <div className="max-h-96 min-w-0 overflow-auto py-3 font-mono text-xs leading-6">
               {matches.length
                 ? matches.map(({ line, i }) => (
-                    <div key={i} className="flex gap-3">
+                    <div
+                      key={i}
+                      className={
+                        "flex gap-3 px-3 " +
+                        (i >= step.stdout.lines.length
+                          ? "bg-[#3a2027] text-[#ffb4ae]"
+                          : "hover:bg-[#151b23]")
+                      }
+                    >
                       <span
                         aria-hidden
-                        className="w-7 shrink-0 text-right text-muted-foreground select-none"
+                        className="w-7 shrink-0 text-right text-[#9198a1] select-none"
                       >
                         {i + 1}
                       </span>
-                      <pre className="min-w-0 whitespace-pre-wrap wrap-anywhere">
+                      <pre className="min-w-0 whitespace-pre-wrap wrap-anywhere bg-transparent text-inherit">
                         {line}
                       </pre>
                     </div>
@@ -239,15 +286,26 @@ function StepLog({
                   ? "No matching lines on this page."
                   : "No output"}
             </div>
+            {!!step.exit && (
+              <p className="border-l-3 border-[#f85149] bg-[#3a2027] px-4 py-2 font-mono text-xs text-[#ffb4ae]">
+                Process exited with code {step.exit}.
+              </p>
+            )}
           </details>
         ) : (
           <button
             key={index}
             aria-expanded={false}
-            className="block w-full cursor-pointer p-3 text-left hover:bg-muted"
+            className="block w-full cursor-pointer px-4 py-3 text-left hover:bg-[#212830]"
             onClick={() => jump(cursor)}
           >
-            ▸ Step {index + 1}
+            ▸ {page.labels?.[index]}{" "}
+            <span className="text-xs text-[#a4afbc]">Step {index + 1}</span>
+            {page.failures?.[index] && (
+              <span className="ml-2 text-xs text-[#ffb4ae]">
+                Exit {page.failures[index][1]}
+              </span>
+            )}
           </button>
         ),
       )}

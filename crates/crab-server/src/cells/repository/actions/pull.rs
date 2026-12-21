@@ -237,7 +237,7 @@ pub(crate) enum Step {
         commit: String,
         transaction: String,
         parents: Option<gate::Parents>,
-        plan: Option<Box<crate::actions::plan::Plan>>,
+        plan: Option<Box<crate::actions::Planned>>,
     },
     Removed {
         transaction: String,
@@ -325,8 +325,8 @@ impl Mutation for Resolve {
                 pending.origin.parents = parents;
                 let origin = &pending.origin;
                 if let Some(plan) = plan
-                    && !plan.jobs.is_empty()
-                    && plan.matches_catalog()
+                    && !plan.plan.jobs.is_empty()
+                    && plan.plan.matches_catalog()
                     && pending.current(ctx)?
                     && let Some(workflow) = state(ctx)?
                         .and_then(|s| s.registry)

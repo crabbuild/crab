@@ -954,14 +954,15 @@ test("native Actions previews typed inputs, preserves defaults and rejects missi
   });
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto("/team/project/actions");
-  await page.locator("summary").filter({ hasText: "build.yaml" }).click();
+  await page.getByRole("button", { name: "build.yaml", exact: true }).click();
+  await page.getByRole("button", { name: "Run workflow options" }).click();
   const preview = page.getByRole("button", { name: "Preview jobs" });
   await expect(page.getByLabel("label", { exact: true })).toHaveValue("Draft");
   await expect(page.getByText("Name for this build")).toBeVisible();
   await expect(page.getByLabel("lint", { exact: true })).toHaveValue("true");
   await expect(page.getByLabel("copies", { exact: true })).toHaveValue("1");
   await expect(page.getByLabel("use_default")).toHaveValue("9007199254740993");
-  await page.getByRole("button", { name: "Run workflow" }).click();
+  await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText(
     "Enter a value for runner",
   );
@@ -993,15 +994,16 @@ test("native Actions previews typed inputs, preserves defaults and rejects missi
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     320,
   );
-  await page.locator("summary").filter({ hasText: "build.yaml" }).click();
-  await page.locator("summary").filter({ hasText: "broken.yml" }).click();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "build.yaml", exact: true }).click();
+  await page.getByRole("button", { name: "broken.yml", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText(
     "invalid workflow input default",
   );
-  await page.locator("summary").filter({ hasText: "push.yml" }).click();
-  await expect(page.getByRole("button", { name: "Run workflow" })).toHaveCount(
-    0,
-  );
+  await page.getByRole("button", { name: "push.yml", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Run workflow", exact: true }),
+  ).toHaveCount(0);
 });
 
 test("native Actions retries the same submission and shows job logs and cancellation", async ({
@@ -1172,7 +1174,8 @@ test("native Actions retries the same submission and shows job logs and cancella
   await page.goto("/team/project");
   await page.getByRole("link", { name: "Actions", exact: true }).click();
   await expect(page.getByRole("link", { name: /build.yml/ })).toBeVisible();
-  await page.locator("summary").filter({ hasText: "build.yml" }).click();
+  await page.getByRole("button", { name: "build.yml", exact: true }).click();
+  await page.getByRole("button", { name: "Run workflow options" }).click();
   await page.getByLabel("lint", { exact: true }).selectOption("true");
   await expect(page.getByText("Push", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Preview jobs" }).click();
@@ -1188,9 +1191,9 @@ test("native Actions retries the same submission and shows job logs and cancella
   const event = page.getByLabel("Workflow event");
   await page.setViewportSize({ width: 320, height: 800 });
   await event.selectOption("push");
-  await expect(page.getByRole("button", { name: "Run workflow" })).toHaveCount(
-    0,
-  );
+  await expect(
+    page.getByRole("button", { name: "Run workflow", exact: true }),
+  ).toHaveCount(0);
   await page.getByRole("button", { name: "Preview jobs" }).click();
   await expect(page.getByText("Enter a branch name.")).toBeVisible();
   await page.getByLabel("Pushed branch").fill("release/v2");
@@ -1222,7 +1225,7 @@ test("native Actions retries the same submission and shows job logs and cancella
   await expect(preview).toHaveCount(0);
   expect(submissions).toHaveLength(0);
   await page.getByLabel("lint", { exact: true }).selectOption("true");
-  await page.getByRole("button", { name: "Run workflow" }).click();
+  await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await expect(event).toBeDisabled();
   await expect(
     page.getByRole("button", { name: "Retry submission" }),
@@ -1347,8 +1350,9 @@ test("native Actions checks a lost submission without sending the workflow again
     return route.abort();
   });
   await page.goto("/team/project/actions");
-  await page.locator("summary").filter({ hasText: "build.yml" }).click();
-  await page.getByRole("button", { name: "Run workflow" }).click();
+  await page.getByRole("button", { name: "build.yml", exact: true }).click();
+  await page.getByRole("button", { name: "Run workflow options" }).click();
+  await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("Submission unconfirmed");
   const check = page.getByRole("button", { name: "Check submission" });
   await expect(check).toHaveCount(0);
@@ -1432,7 +1436,8 @@ test("native Actions requires a saved request and explicit confirmation to forge
     });
   });
   await page.goto("/team/project/actions");
-  await page.locator("summary").filter({ hasText: "build.yml" }).click();
+  await page.getByRole("button", { name: "build.yml", exact: true }).click();
+  await page.getByRole("button", { name: "Run workflow options" }).click();
   await page.evaluate(() => {
     const original = Storage.prototype.setItem;
     Storage.prototype.setItem = function (key, value) {
@@ -1443,7 +1448,7 @@ test("native Actions requires a saved request and explicit confirmation to forge
       return original.call(this, key, value);
     };
   });
-  const start = page.getByRole("button", { name: "Run workflow" });
+  const start = page.getByRole("button", { name: "Run workflow", exact: true });
   await start.click();
   await expect(page.getByRole("alert")).toContainText("No request sent");
   expect(submissions).toHaveLength(0);
@@ -11676,7 +11681,7 @@ test("native Actions keeps filters when paging through sparse workflow history",
     });
   });
   await page.goto("/team/project/actions");
-  await page.locator("summary").filter({ hasText: "build.yaml" }).click();
+  await page.getByRole("button", { name: "build.yaml", exact: true }).click();
   await page.getByLabel("Filter by event").selectOption("push");
   await page.getByLabel("Filter by status").selectOption("failure");
   await page.getByLabel("Filter by branch").fill("feat/ui");
@@ -11710,6 +11715,9 @@ test("native Actions re-runs failures and navigates original logs through the jo
           source_expires_ms: Date.now() + 60000,
         },
         status: attempt === 1 ? "failure" : "queued",
+        revision: { title: "Fix branch selection", author: "Jo Example" },
+        timings:
+          attempt === 1 ? { 0: { started_ms: 1000, finished_ms: 19000 } } : {},
         execution_enabled: true,
         source: "retained",
         reused_jobs: attempt === 2 ? { build: 1 } : {},
@@ -11768,23 +11776,52 @@ test("native Actions re-runs failures and navigates original logs through the jo
         next: cursor + 1,
         complete: true,
         eof: cursor === 1,
+        labels: ["Install dependencies", "Run tests"],
+        failures: job === "test" && attempt === 1 ? { 1: [1, 1] } : {},
         steps: [
           [0, 0],
           [1, 1],
         ],
         step: {
           index: cursor,
+          recorded_ms: 1000,
           part: 0,
           partial: false,
           stdout: { lines: [text, "[redacted]"] },
           stderr: { lines: [] },
-          exit: 0,
+          exit: job === "test" && attempt === 1 && cursor === 1 ? 1 : 0,
         },
       },
     });
   });
   await page.goto("/team/project/actions/runs/" + id);
   await expect(page.getByText("build attempt 1 step 1")).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Fix branch selection" }),
+  ).toBeVisible();
+  await expect(page.getByText("Jo Example")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Run summary" })).toContainText(
+    "1 / 3",
+  );
+  await expect(
+    page.getByRole("navigation", { name: "Job dependencies" }),
+  ).toContainText("18s");
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await expect(page.getByRole("button", { name: "Reset zoom" })).toHaveText(
+    "125%",
+  );
+  await page.getByRole("button", { name: "Reset zoom" }).click();
+  await expect(page.getByRole("button", { name: "Reset zoom" })).toHaveText(
+    "100%",
+  );
+  await page
+    .getByRole("region", { name: "Annotations" })
+    .getByRole("button", { name: "View logs" })
+    .click();
+  await page.getByRole("button", { name: "Jump to failure" }).click();
+  await expect(page.getByText("Process exited with code 1.")).toBeVisible();
+  await expect(page.getByText("Recorded 00:00:01 UTC")).toBeVisible();
+  await expect(page.getByText("Run tests", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Re-run failed jobs" }).click();
   await expect(page.getByText("Reused from attempt 1")).toBeVisible();
   const graph = page.getByRole("navigation", { name: "Job dependencies" });
@@ -11808,4 +11845,101 @@ test("native Actions re-runs failures and navigates original logs through the jo
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     320,
   );
+});
+
+test("native Actions dispatch uses the selected branch definition and pins its revision on retry", async ({
+  page,
+}) => {
+  const base = "**/api/repos/team/project/actions";
+  const path = ".github/workflows/build.yml";
+  const ref = "refs/heads/release/candidate";
+  const tip = "b".repeat(40);
+  const head = { name: "refs/heads/main", oid };
+  await page.route("**/api/repos/team/project/refs?*", (route) =>
+    route.fulfill({
+      json: {
+        head,
+        refs: [
+          head,
+          { name: ref, oid: tip },
+          { name: "refs/tags/v1", oid: tip },
+        ],
+      },
+    }),
+  );
+  await page.route(base + "/workflows?*", (route) => {
+    const selected =
+      new URL(route.request().url()).searchParams.get("ref") === ref;
+    return route.fulfill({
+      json: {
+        commit: selected ? tip : oid,
+        workflows: [{ path, diagnostic: null }],
+        dispatch_forms: {
+          [path]: {
+            inputs: {
+              label: {
+                type: "string",
+                default: selected ? "candidate" : "stable",
+              },
+            },
+          },
+        },
+      },
+    });
+  });
+  await page.route(base + "/runs?*", (route) =>
+    route.fulfill({
+      json: {
+        runs: [
+          {
+            id: "01941d40-a8b2-74ee-b639-8d0671d97036",
+            path,
+            commit: tip,
+            revision: { author: "Alex Smith", title: "Prepare release" },
+            reference: ref,
+            status: "success",
+            queued_ms: Date.now() - 60000,
+            trigger: "push",
+          },
+        ],
+        next: null,
+      },
+    }),
+  );
+  await page.route(base + "/workflows/build.yml/plan?*", (route) => {
+    expect(new URL(route.request().url()).searchParams.get("ref")).toBe(ref);
+    return route.fulfill({ json: { commit: tip, matched: true, jobs: [] } });
+  });
+  const requests: unknown[] = [];
+  await page.route(base + "/workflows/build.yml/dispatch?*", (route) => {
+    requests.push(route.request().postDataJSON());
+    return route.abort();
+  });
+  await page.goto("/team/project/actions");
+  await expect(page.getByText("Prepare release")).toBeVisible();
+  await expect(page.getByText("AS", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "build.yml" }).click();
+  await page.getByRole("button", { name: "Run workflow options" }).click();
+  await expect(page.getByLabel("label", { exact: true })).toHaveValue("stable");
+  const branch = page.getByLabel("Use workflow from branch");
+  await expect(branch.locator("option")).toHaveCount(2);
+  await branch.selectOption(ref);
+  await expect(page.getByLabel("label", { exact: true })).toHaveValue(
+    "candidate",
+  );
+  await page.getByLabel("label", { exact: true }).fill("candidate-2");
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(page.getByRole("region", { name: "Job preview" })).toBeVisible();
+  await page.getByRole("button", { name: "Run workflow", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("Submission unconfirmed");
+  expect(requests[0]).toEqual({
+    ref,
+    submission_id: expect.any(String),
+    expected_commit: tip,
+    inputs: { label: "candidate-2" },
+  });
+  await page.reload();
+  await page.getByRole("button", { name: "Retry submission" }).click();
+  await expect(page.getByRole("alert")).toContainText("Submission unconfirmed");
+  expect(requests).toEqual([requests[0], requests[0]]);
 });

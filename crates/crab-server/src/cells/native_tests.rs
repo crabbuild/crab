@@ -315,6 +315,7 @@ async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_a
         reference: "refs/heads/main".into(),
         path: ".github/workflows/ci.yml".into(),
         commit: "a".repeat(40),
+        revision: None,
         plan: crate::actions::plan::fixture(source).unwrap(),
     };
     let proof = || Admit {
@@ -486,6 +487,7 @@ async fn submit(
         reference: "refs/heads/main".into(),
         path: ".github/workflows/ci.yml".into(),
         commit: "a".repeat(40),
+        revision: None,
         plan: crate::actions::plan::fixture(source).unwrap(),
     };
     let proof = Admit {
@@ -1137,6 +1139,9 @@ jobs:
     }
     assert!(matches!(prepare().await, Err(Error::RequestConflict)));
     assert_eq!(lookup().await.executing, [0].into());
+    let before = serde_json::to_value(lookup().await.timings).unwrap();
+    assert!(before["0"]["started_ms"].is_i64());
+    assert!(before["0"]["finished_ms"].is_null());
     allocation.revision += 1;
     allocation.state = SandboxAllocationState::Deleted;
     assert_eq!(
@@ -1144,6 +1149,11 @@ jobs:
         Receipt::Recorded
     );
     assert!(lookup().await.executing.is_empty());
+    let after = serde_json::to_value(lookup().await.timings).unwrap();
+    assert_eq!(after["0"]["started_ms"], before["0"]["started_ms"]);
+    assert!(
+        after["0"]["finished_ms"].as_i64().unwrap() >= before["0"]["started_ms"].as_i64().unwrap()
+    );
     stop(node.node).await;
 }
 

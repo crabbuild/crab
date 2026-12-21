@@ -131,6 +131,14 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let blob = git::success(path, &["rev-parse", "HEAD:.github/workflows/node.yml"]).await;
     let push = async || git::with_http_token(path, &token, &["push", &remote, "main"]).await;
     assert!(push().await);
+    assert!(
+        git::with_http_token(
+            path,
+            &token,
+            &["push", &remote, "HEAD:refs/heads/release/test"]
+        )
+        .await
+    );
     let result = h.json(ROUTE, &alice).await;
     assert_eq!(result["commit"], commit);
     assert_eq!(result["execution_enabled"], false);
@@ -169,6 +177,29 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let changed = h.json(ROUTE, &alice).await;
     assert_ne!(changed["commit"], commit);
     assert_eq!(changed["workflows"].as_array().unwrap().len(), 1);
+    let query = "ref=refs%2Fheads%2Frelease%2Ftest";
+    assert_eq!(
+        h.json(&format!("{ROUTE}?{query}"), &alice).await["commit"],
+        commit
+    );
+    let preview = h
+        .write(
+            Method::POST,
+            &format!("{ROUTE}/node.yml/plan?{query}"),
+            &alice,
+            json!({"event":"push","branch":"main"}),
+        )
+        .await;
+    assert_eq!(preview.json::<Value>().await.unwrap()["commit"], commit);
+    let private = h
+        .write(
+            Method::POST,
+            &format!("{ROUTE}/node.yml/plan?ref=refs%2Ftags%2Fprivate"),
+            &alice,
+            json!({"event":"push","branch":"main"}),
+        )
+        .await;
+    assert_eq!(private.status(), StatusCode::NOT_FOUND);
     let matrix = include_str!("../../tests/actions/language/matrix.yml");
     for (source, problem) in [
         (matrix.to_owned(), None),
@@ -299,6 +330,17 @@ jobs:
     browser.run(&["wait", "--text", "build.yaml"]).await;
     browser
         .run(&["find", "text", "build.yaml", "click", "--exact"])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Run workflow options",
+            "--exact",
+        ])
         .await;
     browser.run(&["fill", "textarea[name=label]", "Test"]).await;
     browser.run(&["fill", "input[name=copies]", "3"]).await;
@@ -686,6 +728,12 @@ jobs:
     assert_eq!(page["runs"][0]["id"], *id);
     assert_eq!(page["runs"][0]["status"], "invalid_workflow");
     assert_eq!(page["runs"][0]["commit"], skipped_commit);
+    assert_eq!(page["runs"][0]["revision"]["title"], "capture");
+    assert!(
+        page["runs"][0]["revision"]["author"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    );
     assert_eq!(page["runs"][1]["id"], third);
     assert_eq!(page["next"], third);
     let filtered = h
