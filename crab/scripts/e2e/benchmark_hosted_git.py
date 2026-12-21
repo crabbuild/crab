@@ -110,6 +110,8 @@ http://{address} {{
                 ("internal/lfs-locks", "lfs_lock"),
                 ("internal/publication-plan-", "plan_lock"),
                 ("/locks/", "other_lock"),
+                ("/manifests/", "manifests"),
+                ("/metadata/", "metadata"),
                 ("v2/refs/heads", "refs"),
                 ("v2/transactions/", "transactions"),
                 ("v2/plans/", "plans"),
@@ -139,6 +141,16 @@ http://{address} {{
             if "/v2/" in unquote(request["uri"]):
                 counts[f"v2_{method}"] += 1
             if method == "PUT":
+                # Distinguish application transactions from SDK maintenance.
+                # Only fixed labels leave the proxy, including in idle samples.
+                if category == "cellar":
+                    kind = next((label for part, label in (
+                        ("/ltx/", "ltx"),
+                        ("/nodes/", "node"),
+                        ("/fleet/capacity-v1.json", "capacity"),
+                        ("/wake/", "wake"),
+                    ) if part in key), "other")
+                    counts[f"cellar_put_{kind}"] += 1
                 counts[f"puts_{category}"] += 1
                 if "If-None-Match" in request["headers"]:
                     counts[f"creates_{category}"] += 1
