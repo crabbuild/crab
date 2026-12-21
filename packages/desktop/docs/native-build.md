@@ -8,11 +8,12 @@ npm run package:dir
   1. build:agent     → resources/native/<os>-<arch>/
   2. build:renderer  → dist/
   3. build:services  → dist-services/
-  4. build:shell     → native-shell/target/release/
+  4. build:shell     → <Cargo target directory>/release/
   5. package.mjs     → release/native-shell/<os>-<arch>/
 ```
 
 The platform directory identifies the target operating system and CPU.
+The packager reads the shell's target directory from `cargo metadata`.
 [build-native.mjs](../scripts/build-native.mjs) stages the Rust binaries.
 The [build tests](../scripts/native-build.test.mjs) cover staging checks.
 

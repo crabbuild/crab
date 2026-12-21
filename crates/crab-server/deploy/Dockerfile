@@ -33,8 +33,8 @@ RUN --mount=type=cache,id=crab-server-registry,target=/usr/local/cargo/registry,
 
 FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS proxy
 
-# Caddy's upstream security update includes patched x/net and compress.
-RUN xcaddy build 31f9f0cb99491fdd1a27f82793b78d216c5b2a76
+# Pin both the Go standard library and Caddy's upstream x/net security update.
+RUN GOTOOLCHAIN=go1.27.5 xcaddy build fd83c543f05e457c00a92f38a7cddf6e72470dee
 
 FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
 
@@ -43,7 +43,7 @@ LABEL org.opencontainers.image.revision="$GIT_SHA"
 
 RUN apt-get update \
     && apt-get install --yes --only-upgrade \
-        libc-bin libc6 \
+        libc-bin libc6 login passwd \
         bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
     && apt-get install --yes --no-install-recommends \
         apt=2.6.2 \

@@ -1,3 +1,4 @@
+import { maxFiles, maxInlineBytes, maxInlineTotal } from "./upload";
 import { parseFileDraft, type FileDraftCheckpoint } from "./draft";
 import type { Repository } from "@/lib/api";
 import { submissionJournal } from "@/lib/submission-journal";
@@ -29,6 +30,7 @@ export interface UploadManifest {
   path_hex: string;
   size: number;
   sha256: string;
+  lfs?: true;
 }
 interface OwnedIntent {
   account: string;
@@ -202,7 +204,7 @@ export const fileJournal = submissionJournal<FileIntent>(
         !sha(value.wire_sha256) ||
         !Array.isArray(value.files) ||
         !value.files.length ||
-        value.files.length > 100 ||
+        value.files.length > maxFiles ||
         !keys(value, [
           "account",
           "repo",
@@ -219,7 +221,7 @@ export const fileJournal = submissionJournal<FileIntent>(
       for (const f of value.files) {
         if (
           !object(f) ||
-          !keys(f, ["name", "path_hex", "size", "sha256"]) ||
+          !keys(f, ["name", "path_hex", "size", "sha256", "lfs"]) ||
           typeof f.name !== "string" ||
           !f.name ||
           names.has(f.name) ||
@@ -229,14 +231,16 @@ export const fileJournal = submissionJournal<FileIntent>(
           typeof f.size !== "number" ||
           !Number.isSafeInteger(f.size) ||
           f.size < 0 ||
-          f.size > 900 * 1024
+          (f.lfs === undefined
+            ? f.size > maxInlineBytes
+            : f.lfs !== true || f.size === 0)
         )
           throw invalid();
         names.add(f.name);
         paths.add(f.path_hex.toLowerCase());
-        total += f.size;
+        if (!f.lfs) total += f.size;
       }
-      if (total > 4 * 1024 * 1024) throw invalid();
+      if (total > maxInlineTotal) throw invalid();
     } else if (value.kind === "project") {
       if (
         !keys(value, ["account", "repo", "kind", "body"]) ||

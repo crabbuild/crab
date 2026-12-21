@@ -1,5 +1,7 @@
 use super::*;
+use crate::git::objects::{track, tracked_attributes};
 use crab_remote::objects::TreeEdits;
+use crab_remote_git::{ContentClassification, EntryKind, EntryMode, GitPath};
 use gix_object::tree;
 
 pub(super) struct BuiltCommit {
@@ -9,6 +11,7 @@ pub(super) struct BuiltCommit {
 
 pub(super) enum BuildOutcome {
     Committed(BuiltCommit),
+    Attributes,
     Exists,
     Missing,
     FileChanged,
@@ -72,11 +75,17 @@ pub(super) async fn build_commit(
     seconds: u64,
     message: &str,
 ) -> Result<BuildOutcome, BuildError> {
-    use crab_remote_git::{EntryKind, EntryMode};
-
     let snapshot = repository
         .snapshot(&crab_remote_git::Revision::Commit(parent), operation)
         .await?;
+    let mut tracking = BTreeMap::new();
+    for file in files.iter().filter(|file| file.track_lfs) {
+        track(
+            &mut tracking,
+            &file.path,
+            crab_s3_gateway::protocol::lfs_attributes_line,
+        );
+    }
     let mut objects = Vec::new();
     let mut edits = TreeEdits::default();
     for file in files {
@@ -98,8 +107,22 @@ pub(super) async fn build_commit(
             }
             _ => {}
         }
+        // A folder upload can supply its own rules. Check the same path and
+        // expected blob as an ordinary edit before appending literal LFS rules.
+        let lines = tracking.remove(file.path.as_bytes());
         let replacement = if let Some(content) = &file.content {
-            let oid = object_id(Kind::Blob, content)?;
+            let content = if let Some(lines) = lines {
+                if !matches!(
+                    crab_git::classify(content),
+                    crab_git::PointerKind::NotAPointer
+                ) {
+                    return Ok(BuildOutcome::Attributes);
+                }
+                tracked_attributes(content.clone(), &lines)
+            } else {
+                content.clone()
+            };
+            let oid = object_id(Kind::Blob, &content)?;
             if existing.as_ref().is_some_and(|entry| entry.oid == oid) {
                 return Ok(BuildOutcome::Unchanged);
             }
@@ -111,12 +134,43 @@ pub(super) async fn build_commit(
             } else {
                 tree::EntryKind::Blob
             };
-            objects.push((Kind::Blob, content.clone()));
+            objects.push((Kind::Blob, content));
             Some((mode.into(), oid))
+        } else if lines.is_some() {
+            return Ok(BuildOutcome::Attributes);
         } else {
             None
         };
         edits.insert(&file.path, replacement)?;
+    }
+    // Read only the affected directories, once each, at the pinned parent.
+    let mut remaining = MAX_UPLOAD_BYTES;
+    for (path, lines) in tracking {
+        let path = GitPath::new(path)?;
+        let (current, mode) = match snapshot.entry(&path, operation).await? {
+            None => (Vec::new(), tree::EntryKind::Blob),
+            Some(entry) if entry.kind == EntryKind::Blob => {
+                let metadata = snapshot.blob_metadata(&path, operation).await?;
+                if metadata.classification != ContentClassification::OrdinaryGit
+                    || metadata.git_size > remaining.min(MAX_CONTENT_BYTES) as u64
+                {
+                    return Ok(BuildOutcome::Attributes);
+                }
+                let current = snapshot.read_blob(&path, operation).await?.bytes;
+                remaining -= current.len();
+                let mode = if entry.mode == EntryMode::Executable {
+                    tree::EntryKind::BlobExecutable
+                } else {
+                    tree::EntryKind::Blob
+                };
+                (current.to_vec(), mode)
+            }
+            Some(_) => return Ok(BuildOutcome::Attributes),
+        };
+        let content = tracked_attributes(current, &lines);
+        let oid = object_id(Kind::Blob, &content)?;
+        objects.push((Kind::Blob, content));
+        edits.insert(&path, Some((mode.into(), oid)))?;
     }
     // Every precondition is checked against the same parent before publishing.
     let tree_oid = edits

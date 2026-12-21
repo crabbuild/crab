@@ -221,6 +221,7 @@ COORDINATION_RUNTIME_PACKAGES = {
 }
 COORDINATION_OBJECT_STORE_LOCK_PACKAGES = {
     "bytes",
+    "crab-metadata",
     "futures-util",
     "object_store",
     "tokio-util",
@@ -1957,7 +1958,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
         "normal": {"crab-cache", "crab-lfs", "crab-storage", "crab-xet"},
         "dev": {"crab-cache-server", "crab-storage"},
     },
-    "crab-coordination": {},
+    "crab-coordination": {"normal": {"crab-metadata"}},
     "crab-diff": {"normal": {"crab-types", "crab-xet"}},
     "crab-git": {"normal": {"crab-types"}},
     "crab-lfs": {"normal": {"crab-git", "crab-storage"}},
@@ -3237,6 +3238,7 @@ def check_coordination_feature_budget(root: Path, cargo: str, metadata: dict) ->
             "default": [],
             "object-store-lock": [
                 "dep:bytes",
+                "dep:crab-metadata",
                 "dep:futures-util",
                 "dep:object_store",
                 "dep:tokio-util",
@@ -3293,6 +3295,14 @@ def check_coordination_module_scope(root: Path, metadata: dict) -> bool:
     package = package_by_name(metadata, "crab-coordination")
     violations: list[str] = []
 
+    # Revocation must decode the canonical ref head, without pulling in persistence.
+    for name, enabled in package.get("features", {}).items():
+        for item in enabled:
+            if item.startswith(("crab-metadata/", "crab-metadata?/")) or (
+                item in {"dep:crab-metadata", "crab-metadata"} and name != "object-store-lock"
+            ):
+                violations.append(f"crab-coordination/{name}: cannot enable {item}")
+
     for name in COORDINATION_MODULE_REQUIRED_NORMAL_PACKAGES:
         dependency = normal_dependency(package, name)
         if dependency is None:
@@ -3310,6 +3320,10 @@ def check_coordination_module_scope(root: Path, metadata: dict) -> bool:
         if dependency["kind"] is not None:
             continue
         name = dependency["name"]
+        if name == "crab-metadata" and (
+            dependency["features"] or dependency["uses_default_features"] or dependency["rename"]
+        ):
+            violations.append("crab-coordination: require the featureless crab-metadata codec without aliases")
         if dependency["optional"]:
             if name not in COORDINATION_MODULE_ALLOWED_OPTIONAL_PACKAGES:
                 violations.append(f"crab-coordination: optional dependency {name} is not admitted")
@@ -3334,8 +3348,18 @@ def check_coordination_module_scope(root: Path, metadata: dict) -> bool:
                 text = candidate.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
+            source = candidate.relative_to(root / scan_path)
             for index, line in enumerate(text.splitlines(), start=1):
-                if any(pattern in line for pattern in COORDINATION_MODULE_FORBIDDEN_PATTERNS):
+                # Keep checking the rest of the line for unrelated imports.
+                checked = line
+                if source == Path("error.rs"):
+                    checked = checked.replace("crab_metadata::error::MetadataError", "")
+                elif source.parent == Path("gc_fence"):
+                    checked = re.sub(
+                        r"\bcrab_metadata::capsule_protocol::(?:capsule_ref_name_(?:from_)?key\b"
+                        r"|\{CapsuleRefHead, capsule_ref_name_key\})", "", line,
+                    )
+                if any(pattern in checked for pattern in COORDINATION_MODULE_FORBIDDEN_PATTERNS):
                     violations.append(f"{rel(root, candidate)}:{index}: {line.strip()}")
 
     if not violations:

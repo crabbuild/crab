@@ -40,10 +40,14 @@ import {
 import type { FilePreview } from "@/lib/contracts";
 import { Result } from "@/components/request/result";
 
-function fileSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
-}
+import { formatBytes } from "@/lib/format";
+import { UploadPicker } from "./upload-picker";
+import {
+  droppedFiles,
+  selectUploads,
+  lfsPaths,
+  type SelectedFile,
+} from "./upload";
 
 type BaseProps = {
   repo: Repository;
@@ -63,10 +67,6 @@ type ResponseBody = {
   paths_hex?: string[];
   error?: { message?: string };
 };
-
-const MAX_UPLOAD_FILES = 100;
-const MAX_UPLOAD_FILE_BYTES = 900 * 1024;
-const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
 
 function commitDestination(
   repo: Repository,
@@ -298,7 +298,9 @@ export function UploadFiles({
   expectedHead,
   directoryHex,
 }: BaseProps & { directoryHex: string }) {
-  const [files, setFiles] = useState<File[]>([]);
+  const [files, setFiles] = useState<SelectedFile[]>([]);
+  const [reading, setReading] = useState(false);
+  const large = lfsPaths(files);
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -310,34 +312,51 @@ export function UploadFiles({
     route: true,
     reset: () => {
       setSaving(false);
+      setReading(false);
       setError(undefined);
     },
   });
 
-  function selectFiles(selected: File[]) {
-    const next = new Map(files.map((file) => [file.name, file]));
-    for (const file of selected) next.set(file.name, file);
-    const values = [...next.values()];
-    const total = values.reduce((sum, file) => sum + file.size, 0);
-    if (values.length > MAX_UPLOAD_FILES) {
-      setError("Select no more than 100 files");
-      return;
+  const disabled = saving || commands.locked || reading;
+  function selectFiles(selected: SelectedFile[]) {
+    try {
+      if (!selected.length)
+        throw new Error(
+          "No files to add. Git metadata and empty folders are skipped.",
+        );
+      const next = selectUploads(files, selected, directoryHex);
+      setError(undefined);
+      setFiles(next);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Cannot add files.");
     }
-    if (values.some((file) => file.size > MAX_UPLOAD_FILE_BYTES)) {
-      setError("Each file must be 900 KiB or smaller");
-      return;
+  }
+
+  async function drop(event: React.DragEvent) {
+    event.preventDefault();
+    setDragging(false);
+    if (disabled) return;
+    const lifetime = capture();
+    setReading(true);
+    try {
+      const selected = await droppedFiles(event.dataTransfer);
+      if (lifetime.current()) selectFiles(selected);
+    } catch (error) {
+      if (lifetime.current())
+        setError(
+          error instanceof Error
+            ? error.message
+            : "Cannot read the selected folder.",
+        );
+    } finally {
+      if (lifetime.current()) setReading(false);
     }
-    if (total > MAX_UPLOAD_BYTES) {
-      setError("Selected files must total 4 MiB or smaller");
-      return;
-    }
-    setError(undefined);
-    setFiles(values);
   }
 
   async function submit(event: React.FormEvent) {
     const lifetime = capture();
     event.preventDefault();
+    if (disabled) return;
     if (!files.length) {
       setError("Choose at least one file");
       return;
@@ -353,9 +372,10 @@ export function UploadFiles({
           new_branch: proposedBranch(target),
           message: message.trim(),
         },
-        files.map((file) => ({
+        files.map(({ file, name }) => ({
           file,
-          path_hex: joinPath(directoryHex, file.name),
+          name,
+          path_hex: joinPath(directoryHex, name),
         })),
         lifetime.current,
       );
@@ -389,58 +409,80 @@ export function UploadFiles({
         title="Upload files"
         branch={branch}
       />
-      <label
+      <div
         className={`upload-dropzone${dragging ? " dragging" : ""}`}
-        onDragEnter={() => setDragging(true)}
+        onDragEnter={() => !disabled && setDragging(true)}
         onDragOver={(event) => event.preventDefault()}
         onDragLeave={() => setDragging(false)}
-        onDrop={(event) => {
-          event.preventDefault();
-          setDragging(false);
-          selectFiles([...event.dataTransfer.files]);
-        }}
+        onDrop={drop}
       >
         <UploadIcon size={32} />
-        <strong>Drag files here to add them to your repository</strong>
-        <span>or choose your files</span>
-        <span className="sr-only">
-          <Input
-            type="file"
-            multiple
-            aria-label="Choose files to upload"
-            onChange={(event) => selectFiles([...(event.target.files ?? [])])}
-          />
-        </span>
-        <small>Up to 100 files, 900 KiB each and 4 MiB total</small>
-      </label>
+        <strong>Drag files or folders here</strong>
+        <div className="wrap-anywhere max-w-full">
+          Add to {repo.name}/{directoryHex && `${displayHex(directoryHex)}/`}
+        </div>
+        <UploadPicker disabled={disabled} select={selectFiles} />
+        <small>
+          Up to 1,000 files per commit. Git LFS handles files over 900 KiB and
+          batches over 4 MiB.
+          <br />
+          Review hidden files before committing. Git metadata and empty folders
+          are skipped.
+        </small>
+      </div>
+      {saving && commands.progress && (
+        <p role="status" className="mt-3 text-sm wrap-anywhere">
+          {commands.progress}
+        </p>
+      )}
+      {reading && <p role="status">Reading folder…</p>}
       {files.length > 0 && (
-        <ul className="upload-file-list" aria-label="Files to upload">
-          {files.map((file) => (
-            <li key={file.name}>
-              <FileAddedIcon />
-              <span>{file.name}</span>
-              <small>{fileSize(file.size)}</small>
-              <Button
-                aria-label={`Remove ${file.name}`}
-                size="icon-sm"
-                variant="ghost"
-                onClick={() =>
-                  setFiles((current) =>
-                    current.filter((candidate) => candidate !== file),
-                  )
-                }
-              >
-                <XIcon data-icon="inline-start" />
-              </Button>
-            </li>
-          ))}
-        </ul>
+        <>
+          <p className="mt-3 text-sm">
+            {files.length} {files.length === 1 ? "file" : "files"} selected
+          </p>
+          {large.size > 0 && (
+            <p className="mt-3 text-sm text-muted-foreground" role="status">
+              Git LFS will store {large.size}{" "}
+              {large.size === 1 ? "file" : "files"} and add tracking rules to
+              .gitattributes in each affected folder.
+            </p>
+          )}
+          <ul className="upload-file-list" aria-label="Files to upload">
+            {files.map(({ name, file }) => (
+              <li key={name}>
+                <FileAddedIcon />
+                <span dir="auto">{name}</span>
+                <small>
+                  {large.has(name) && (
+                    <Badge variant="secondary">Git LFS</Badge>
+                  )}{" "}
+                  {formatBytes(file.size)}
+                </small>
+                <Button
+                  aria-label={`Remove ${name}`}
+                  size="icon-sm"
+                  variant="ghost"
+                  disabled={disabled}
+                  onClick={() => {
+                    setError(undefined);
+                    setFiles((current) =>
+                      current.filter((candidate) => candidate.name !== name),
+                    );
+                  }}
+                >
+                  <XIcon data-icon="inline-start" />
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </>
       )}
       <CommitPanel
         message={message}
         setMessage={setMessage}
         placeholder="Upload files"
-        saving={saving}
+        saving={saving || reading}
         locked={commands.locked}
         error={error ?? commands.error}
         branch={branch}

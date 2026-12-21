@@ -180,8 +180,8 @@ work, managed resident capacity and cache-map occupancy separately.
 
 Repository pages use GitHub-style paths. **Code**, **Issues**, **Pull requests**,
 **Activity**, and **Settings** appear in that order; commit history lives under Code.
-**Go to file** (keyboard `T`) opens file search, and **Add file** offers the
-existing create and upload actions.
+**Go to file** (keyboard `T`) opens file search, and **Add file** offers
+**Create new file** and **Upload files**.
 
 Captured workflow Results, comparisons and report authoring live in Crab V2
 Desktop. Exported immutable HTML reports remain viewable offline. The Git web UI
@@ -193,6 +193,33 @@ edits keep the original closure time; reopening clears it. Prepare existing
 native repositories with `cells prepare-pull-state --owner OWNER --name REPO`
 before reopening traffic. Historical times come only from matching activity;
 missing evidence stays unknown. No discussion-index rebuild is needed.
+
+### Upload files and folders
+
+1. Open **Code → Add file → Upload files** in the destination directory.
+2. Choose files or a folder, or drag them onto the page. Review the paths
+   and **Git LFS** badges. Remove unwanted files, including hidden files.
+   The browser skips `.git` and empty directories. It does not apply `.gitignore`.
+3. Enter a message and commit. The selected folder keeps its name and
+   hierarchy under the current directory. All new files appear in one
+   commit. Existing paths cannot be overwritten.
+
+| Limit | Behavior |
+| --- | --- |
+| 1,000 files | Larger selections are rejected as a whole. |
+| 900 KiB per inline file | Larger files use Git LFS. |
+| 4 MiB total inline content | The largest eligible files move to LFS until the rest fit. |
+
+The commit adds literal tracking rules to each affected directory's
+`.gitattributes`. The browser streams large files twice, first to compute
+SHA-256 and then to upload each distinct object. The server needs temporary
+disk space for each file. The [Git LFS limits](git.md#apply-lfs-limits)
+for storage and transfer time apply. A proxy may impose a smaller limit.
+
+If a transfer fails or the reply is lost, open **Saved file command** in the
+same tab. Reselect the original files or folders and retry the original command.
+Each distinct LFS file uploads again from the beginning.
+See [file command recovery](repository-apis.md#browser-file-command-recovery).
 
 ### Drafts and reviews
 

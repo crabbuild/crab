@@ -38,13 +38,54 @@ fn multibyte_upload_paths_return_bad_request() {
     let files = [UploadFileInput {
         path_hex: "€0".to_owned(),
         content_base64: Some("YQ==".to_owned()),
+        lfs: None,
         content: None,
         expected_blob: None,
     }];
-    let Err(error) = validate_upload(&files) else {
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let Err(error) = validate_upload(&files, &store) else {
         panic!("non-ASCII upload path was accepted");
     };
     assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn one_thousand_files_fit_a_single_upload_and_one_more_is_rejected() {
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let mut files: Vec<_> = (0..=1_000)
+        .map(|index| UploadFileInput {
+            path_hex: format!("a/{index}")
+                .bytes()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            content_base64: None,
+            lfs: None,
+            content: Some(index.to_string()),
+            expected_blob: None,
+        })
+        .collect();
+    assert!(validate_upload(&files, &store).is_err());
+    files.pop();
+    assert_eq!(validate_upload(&files, &store).unwrap().edits.len(), 1_000);
+}
+
+#[test]
+fn browser_lfs_declarations_follow_the_repository_object_limit() {
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let limit =
+        crab_storage::multipart::upload_limits(store.bucket_identity().cloud).max_object_size;
+    for (size, accepted) in [
+        (0, false),
+        (5 * 1024_u64.pow(3), true),
+        (limit, true),
+        (limit + 1, false),
+    ] {
+        let input = LfsInput {
+            sha256: "a".repeat(64),
+            size,
+        };
+        assert_eq!(input.pointer(&store).is_ok(), accepted, "size {size}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -433,5 +474,303 @@ async fn attempted_file_plan_without_commit_stays_uncertain_after_storage_recove
         Some(head.as_str())
     );
     assert_eq!(plan_locations(repo).await, plans);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_lfs_upload_and_nested_files_publish_once_with_tracking() {
+    use crate::tests::http::Harness;
+    use reqwest::{Method, header};
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+
+    let h = Harness::new(false).await;
+    let (cookie, head, _directory) = seed_files(&h).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let root = "/api/repos/team/private";
+    let upload = format!("{root}/uploads");
+    let bytes = vec![0x9d; MAX_UPLOAD_BYTES + 1];
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let session = h.json("/api/session", &cookie).await;
+    let put = |oid: &str| {
+        h.http
+            .put(format!(
+                "{}{upload}/lfs?sha256={oid}&size={}",
+                h.origin,
+                bytes.len()
+            ))
+            .header(header::ORIGIN, &h.origin)
+            .header(header::COOKIE, &cookie)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header("x-crab-repository-id", repo.id.to_string())
+            .body(bytes.clone())
+    };
+    assert!(
+        !put(&"0".repeat(64))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    put(&sha).send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(
+        repo.ref_oid(EDIT_REF).await.unwrap().as_deref(),
+        Some(head.as_str())
+    );
+    let hex = |path: &str| path.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let large = hex("data/raw/model [1].bin");
+    let small = hex("data/notes/model [1].bin");
+    let attributes = hex("data/raw/.gitattributes");
+    let lfs = json!({"sha256":sha,"size":bytes.len()});
+    let body = json!({
+        "request_id": uuid::Uuid::new_v4(), "branch": EDIT_REF, "expected_head": head,
+        "message": "Upload a folder", "files": [
+            {"path_hex":large,"lfs":lfs},
+            {"path_hex":small,"content":"notes"},
+            {"path_hex":hex("data/raw/second.bin"),"lfs":lfs},
+            {"path_hex":attributes,"content":"*.txt text"},
+            {"path_hex":hex("top.bin"),"lfs":lfs}
+        ]
+    });
+    let response = h.write(Method::POST, &upload, &cookie, body.clone()).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        response.text().await.unwrap()
+    );
+    let saved: Value = response.json().await.unwrap();
+    let commit = saved["commit"].as_str().unwrap();
+    let get = |action: &str, path: &str| {
+        h.http
+            .get(format!(
+                "{}{root}/{action}?rev={commit}&path_hex={path}",
+                h.origin
+            ))
+            .header(header::COOKIE, &cookie)
+    };
+    let downloaded = get("lfs-content", &large)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(downloaded.bytes().await.unwrap().as_ref() == bytes);
+    for (path, text) in [
+        (small, "notes".to_owned()),
+        (
+            attributes,
+            format!(
+                "*.txt text\n{}\n{}\n",
+                crab_s3_gateway::protocol::lfs_attributes_line(b"model [1].bin"),
+                crab_s3_gateway::protocol::lfs_attributes_line(b"second.bin")
+            ),
+        ),
+        (
+            hex(".gitattributes"),
+            "*.native filter=crab\n\"/top.bin\" filter=lfs diff=lfs merge=lfs -text\n".to_owned(),
+        ),
+    ] {
+        let preview: Value = get("file-preview", &path)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(preview["preview"]["text"], text);
+    }
+    let replay: Value = h
+        .write(Method::POST, &upload, &cookie, body.clone())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay, saved);
+    let mut changed = body;
+    changed["files"][0]["lfs"]["size"] = json!(bytes.len() + 1);
+    assert_eq!(
+        h.write(Method::POST, &upload, &cookie, changed)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires agent-browser and the built embedded UI"]
+async fn browser_commits_a_folder_and_downloads_its_large_file() {
+    use crate::tests::http::{Harness, browser::Browser};
+    let h = Harness::new(false).await;
+    use std::{
+        io::{Seek, SeekFrom, Write},
+        time::Duration,
+    };
+    const SIZE: u64 = 512 * 1024 * 1024 + 17;
+    const BUDGET: Duration = Duration::from_secs(600);
+    let (cookie, head, workspace) = seed_files(&h).await;
+    let folder = workspace.path().join("dataset");
+    let downloads = workspace.path().join("downloads");
+    std::fs::create_dir(&downloads).unwrap();
+    std::fs::create_dir_all(folder.join("raw")).unwrap();
+    let original = folder.join("raw/sample.bin");
+    let mut large = std::fs::File::create(&original).unwrap();
+    large.write_all(b"start").unwrap();
+    large.seek(SeekFrom::Start(SIZE - 3)).unwrap();
+    large.write_all(b"end").unwrap();
+    drop(large);
+    std::fs::write(folder.join("sample.bin"), b"small").unwrap();
+    for index in 0..998 {
+        std::fs::write(folder.join(format!("note-{index}.txt")), index.to_string()).unwrap();
+    }
+    let browser = Browser::new("uploads");
+    browser
+        .run(&[
+            "--download-path",
+            downloads.to_str().unwrap(),
+            "open",
+            &format!("{}/team/private/upload/file-recovery", h.origin),
+        ])
+        .await;
+    browser.sign_in().await;
+    browser.run(&["wait", "--text", "Choose folder"]).await;
+    browser
+        .run(&["upload", "input[webkitdirectory]", folder.to_str().unwrap()])
+        .await;
+    browser
+        .run(&["wait", "--text", "dataset/raw/sample.bin"])
+        .await;
+    browser.run(&["wait", "--text", "dataset/sample.bin"]).await;
+    assert_eq!(
+        browser
+            .run(&["get", "count", ".upload-file-list li"])
+            .await
+            .trim(),
+        "1000"
+    );
+    browser
+        .run(&["fill", "#commit-message", "Import dataset folder"])
+        .await;
+    browser
+        .run(&["click", ".upload-files button[type=submit]"])
+        .await;
+    // Upload and origin verification can exceed a single browser command's timeout.
+    tokio::time::timeout(BUDGET, async {
+        while !browser
+            .run(&["get", "url"])
+            .await
+            .trim()
+            .ends_with("/tree/file-recovery")
+        {
+            let error = browser
+                .run(&["get", "count", ".upload-files [role=alert]"])
+                .await;
+            if error.trim() != "0" {
+                panic!(
+                    "{}",
+                    browser
+                        .run(&["get", "text", ".upload-files [role=alert]"])
+                        .await
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let commit = repo.ref_oid(EDIT_REF).await.unwrap().unwrap();
+    let history: serde_json::Value = h
+        .http
+        .get(format!(
+            "{}/api/repos/team/private/commits?rev={commit}&limit=1",
+            h.origin
+        ))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history["items"][0]["parents"], json!([head]));
+    browser
+        .run(&[
+            "open",
+            &format!(
+                "{}/team/private/blob/file-recovery/dataset/raw/sample.bin",
+                h.origin
+            ),
+        ])
+        .await;
+    let link = "a[aria-label='Download Git LFS file']";
+    browser.run(&["wait", link]).await;
+    browser.run(&["click", link]).await;
+    let saved = downloads.join("sample.bin");
+    tokio::time::timeout(BUDGET, async {
+        while !std::fs::metadata(&saved).is_ok_and(|meta| meta.len() == SIZE)
+            || downloads.join("sample.bin.crdownload").exists()
+        {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let digest = |path| {
+        blake3::Hasher::new()
+            .update_reader(std::fs::File::open(path).unwrap())
+            .unwrap()
+            .finalize()
+    };
+    assert_eq!(digest(saved), digest(original));
+    drop(browser);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_lfs_content_prevents_the_entire_folder_commit() {
+    let h = crate::tests::http::Harness::new(false).await;
+    let (cookie, head, _directory) = seed_files(&h).await;
+    let body = json!({
+        "request_id": uuid::Uuid::new_v4(), "branch": EDIT_REF, "expected_head": head,
+        "message": "Incomplete upload", "files": [
+            {"path_hex":"612f62","content":"ordinary"},
+            {"path_hex":"612f63","lfs":{"sha256":"1".repeat(64),"size":1024}}
+        ]
+    });
+    let response = h
+        .write(
+            reqwest::Method::POST,
+            "/api/repos/team/private/uploads",
+            &cookie,
+            body,
+        )
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        response.text().await.unwrap()
+    );
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    assert_eq!(repo.ref_oid(EDIT_REF).await.unwrap().unwrap(), head);
     h.close().await;
 }

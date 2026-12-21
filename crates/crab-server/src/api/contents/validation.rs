@@ -16,6 +16,7 @@ pub(super) fn validate_input(input: &ChangeInput) -> Result<FileEdit, Error> {
     )?;
     Ok(FileEdit {
         path,
+        track_lfs: false,
         expected: expected_blob(input.expected_blob())?,
         content: input.content().map(|text| text.as_bytes().to_vec()),
     })
@@ -79,6 +80,7 @@ pub(super) struct FileEdit {
     pub(super) path: crab_remote_git::GitPath,
     pub(super) expected: Option<ObjectId>,
     pub(super) content: Option<Vec<u8>>,
+    pub(super) track_lfs: bool,
 }
 
 #[derive(Serialize)]
@@ -87,6 +89,13 @@ pub(super) enum EditIdentity {
     // Preserve existing upload digests for exact replay of create-only requests.
     Create(String, u64, [u8; 32]),
     Change(String, String, Option<(u64, [u8; 32])>),
+    // A literal pointer with the same bytes does not request tracking rules.
+    Lfs {
+        path: String,
+        expected: Option<String>,
+        oid: [u8; 32],
+        size: u64,
+    },
 }
 
 pub(super) struct ValidatedUpload {
@@ -101,9 +110,12 @@ fn expected_blob(value: Option<&str>) -> Result<Option<ObjectId>, Error> {
         .transpose()
 }
 
-pub(super) fn validate_upload(files: &[UploadFileInput]) -> Result<ValidatedUpload, Error> {
+pub(super) fn validate_upload(
+    files: &[UploadFileInput],
+    store: &crab_storage::Store,
+) -> Result<ValidatedUpload, Error> {
     if files.is_empty() || files.len() > MAX_UPLOAD_FILES {
-        return Err(Error::Input("Select 1–100 files to upload"));
+        return Err(Error::Input("Select 1–1,000 files to upload"));
     }
     let mut total = 0usize;
     let mut paths = crab_remote::objects::TreeEdits::default();
@@ -113,46 +125,72 @@ pub(super) fn validate_upload(files: &[UploadFileInput]) -> Result<ValidatedUplo
     for file in files {
         let path = validate_path(&file.path_hex)?;
         let expected = expected_blob(file.expected_blob.as_deref())?;
-        let content = match (&file.content, &file.content_base64) {
-            (Some(_), Some(_)) => return Err(Error::Input("Use one content encoding per file")),
-            (Some(text), None) => Some(text.as_bytes().to_vec()),
-            (None, Some(data)) => Some(
-                base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .map_err(|_| Error::Input("Uploaded file content must be valid base64"))?,
-            ),
-            (None, None) => None,
-        };
-        let length = content.as_ref().map_or(0, Vec::len);
-        if length > MAX_CONTENT_BYTES {
-            return Err(Error::Input(
-                "Each uploaded file must be 900 KiB or smaller",
-            ));
-        }
-        total = total
-            .checked_add(length)
-            .filter(|total| *total <= MAX_UPLOAD_BYTES)
-            .ok_or(Error::Input("Uploaded files must total 4 MiB or smaller"))?;
         paths
             .insert(&path, None)
             .map_err(|_| Error::Input("Uploaded file paths cannot overlap"))?;
         let raw_path = file.path_hex.to_ascii_lowercase();
-        let replacement = content
-            .as_ref()
-            .map(|bytes| (bytes.len() as u64, *blake3::hash(bytes).as_bytes()));
-        identities.push(match (expected, replacement) {
-            (Some(oid), replacement) => {
-                EditIdentity::Change(raw_path.clone(), oid.to_string(), replacement)
+        let content = if let Some(lfs) = &file.lfs {
+            if file.content.is_some() || file.content_base64.is_some() {
+                return Err(Error::Input("Use one content encoding per file"));
             }
-            (None, Some((length, digest))) => {
-                EditIdentity::Create(raw_path.clone(), length, digest)
+            if path
+                .components()
+                .any(|part| part.eq_ignore_ascii_case(b".gitattributes"))
+            {
+                return Err(Error::Input(
+                    ".gitattributes must remain a regular Git file",
+                ));
             }
-            (None, None) => return Err(Error::Input("New files require content")),
-        });
+            let pointer = lfs.pointer(store)?;
+            identities.push(EditIdentity::Lfs {
+                path: raw_path.clone(),
+                expected: expected.map(|oid| oid.to_string()),
+                oid: pointer.oid,
+                size: pointer.size,
+            });
+            Some(pointer.serialize())
+        } else {
+            let content = match (&file.content, &file.content_base64) {
+                (Some(_), Some(_)) => {
+                    return Err(Error::Input("Use one content encoding per file"));
+                }
+                (Some(text), None) => Some(text.as_bytes().to_vec()),
+                (None, Some(data)) => Some(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|_| Error::Input("Uploaded file content must be valid base64"))?,
+                ),
+                (None, None) => None,
+            };
+            let length = content.as_ref().map_or(0, Vec::len);
+            if length > MAX_CONTENT_BYTES {
+                return Err(Error::Input(
+                    "Each uploaded file must be 900 KiB or smaller",
+                ));
+            }
+            total = total
+                .checked_add(length)
+                .filter(|total| *total <= MAX_UPLOAD_BYTES)
+                .ok_or(Error::Input("Uploaded files must total 4 MiB or smaller"))?;
+            let replacement = content
+                .as_ref()
+                .map(|bytes| (bytes.len() as u64, *blake3::hash(bytes).as_bytes()));
+            identities.push(match (expected, replacement) {
+                (Some(oid), replacement) => {
+                    EditIdentity::Change(raw_path.clone(), oid.to_string(), replacement)
+                }
+                (None, Some((length, digest))) => {
+                    EditIdentity::Create(raw_path.clone(), length, digest)
+                }
+                (None, None) => return Err(Error::Input("New files require content")),
+            });
+            content
+        };
         edits.push(FileEdit {
             path,
             expected,
             content,
+            track_lfs: file.lfs.is_some(),
         });
         paths_hex.push(raw_path);
     }

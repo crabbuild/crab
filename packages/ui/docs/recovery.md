@@ -169,13 +169,20 @@ reload or close. Discard cannot stop a late PATCH.
 
 ### Upload workers
 
-Both attachment and asset uploads hash serially in a same-origin module
-worker with WebCrypto. Cancel terminates the worker. Ignore late results.
-Manifests and exports exclude binary data, credentials, CSRF tokens and grant URLs.
+Repository files, attachments and release assets share a same-origin
+[hashing worker](../src/lib/file-identity.worker.ts). It reads one stream
+at a time and computes SHA-256 incrementally with `@noble/hashes`.
+Cancellation terminates the worker. Ignore late results. Manifests and
+exports exclude binary data, credentials, CSRF tokens and grant URLs.
 
-Digesting can hold several full buffers. Verify peak memory and cancellation
-with a 512 MiB release asset and the paired production build. Check production
-Content Security Policy there too. Mocked browser runs cannot establish those limits.
+For [folder uploads](browsing.md#upload-files-and-folders), reselect the
+original files or folders in **Saved file command**. The browser checks
+paths, sizes, hashes and the exact commit request before retrying.
+Interrupted LFS uploads restart from the beginning.
+
+Release assets retain their separate 512 MiB limit. Verify peak memory,
+cancellation and Content Security Policy with a 512 MiB release asset
+and the paired production build.
 
 ## Credentials
 

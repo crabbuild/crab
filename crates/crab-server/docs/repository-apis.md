@@ -2524,17 +2524,46 @@ and submission checkpoints are durable. Exact acknowledgement clears only the
 captured draft copy, including after the editor has unmounted.
 
 The account-bound tab journal retains exact text commands and compact upload
-manifests; binary bytes stay in memory. Upload recovery requires reselecting the
+manifests. It stores no uploaded file bytes. Upload recovery requires reselecting the
 original files and verifying their names, sizes, SHA256 and reconstructed wire
 identity before HTTP. Reload never retries automatically. Storage failure blocks
 HTTP and keeps an exportable volatile copy; access failures retain the original.
 
 ## Change multiple files atomically
 
-Use `POST /api/repos/{owner}/{name}/uploads` with 1 to 100 entries in `files`.
-Each entry takes `path_hex` and may take UTF-8 `content` or `content_base64`.
-Each file can contain up to 900 KiB, and decoded batch content can total up to
-4 MiB.
+Use `POST /api/repos/{owner}/{name}/uploads` with 1 to 1,000 entries in `files`.
+Each entry takes `path_hex` for the full repository-relative path, including
+directories. Choose one of UTF-8 `content`, `content_base64`, or an `lfs`
+object. Inline content is limited to 900 KiB per file and 4 MiB decoded per
+batch. The upload JSON body limit is 8 MiB, including paths and encoding.
+
+For Git LFS, first send the raw file to
+`PUT /api/repos/{owner}/{name}/uploads/lfs?sha256={digest}&size={bytes}`
+with the same browser CSRF and repository UUID headers. Use a lowercase SHA-256
+digest and a positive size within the repository's
+[provider object limit](git.md#apply-lfs-limits). The server streams the body
+to reserved local disk before multipart storage. A successful PUT stores or
+reuses the repository object without changing a branch. Then include
+`"lfs": {"sha256": "<digest>", "size": 1048576}` with the actual digest
+and byte count in the file entry. Repeated content needs only one PUT per
+batch. The server constructs canonical pointers and verifies dependencies
+before publication. A failed commit can leave unreferenced LFS objects subject
+to normal repository retention and garbage collection.
+
+The commit appends literal LFS rules to each affected directory's
+`.gitattributes`, preserving existing rules or using the inline edit supplied
+for that path. Existing attributes must be ordinary files within 900 KiB each
+and 4 MiB combined. The receipt lists only the submitted paths, in order.
+The 1,000-file maximum leaves room within Git receive's 1,024 pointer
+dependency limit even when every selected file uses LFS.
+
+For capacity planning, a folder with 999 small inline files and one new
+1 GiB LFS object requires one browser PUT and one commit POST. The LFS
+storage path normally issues one HEAD, multipart initiation, 128 part PUTs
+at 8 MiB, completion, a verification receipt PUT and a full 1 GiB origin GET
+before publication. This estimate excludes retries, the Git pack and metadata
+operations. Each additional distinct new object incurs its own transfer and
+verification. Repeated content shares storage. There is no idle polling.
 
 Supply content to create a file at an absent path. Add `expected_blob` with
 the parent version's full Git blob ID to replace an existing file. Supply

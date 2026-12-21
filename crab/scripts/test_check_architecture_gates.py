@@ -14,6 +14,47 @@ GATES = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GATES)
 
 
+class CoordinationScopeTests(unittest.TestCase):
+    def check_scope(self, path, source, *, enabled=None, **codec):
+        package = {
+            "name": "crab-coordination",
+            "features": enabled or {"object-store-lock": ["dep:crab-metadata"]},
+            "dependencies": [
+                {"name": name, "kind": None, "optional": False, "features": ["sync"] if name == "tokio" else []}
+                for name in GATES.COORDINATION_MODULE_REQUIRED_NORMAL_PACKAGES
+            ] + [{
+                "name": "crab-metadata", "kind": None, "optional": True, "features": [],
+                "uses_default_features": False, "rename": None, **codec,
+            }],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            file = root / "crates/crab-coordination/src" / path
+            file.parent.mkdir(parents=True)
+            file.write_text(source, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return GATES.check_coordination_module_scope(root, {"packages": [package]})
+
+    def test_ref_codec_is_confined_to_fencing(self):
+        head = "use crab_metadata::capsule_protocol::{CapsuleRefHead, capsule_ref_name_key};"
+        error = "source: crab_metadata::error::MetadataError,"
+        self.assertTrue(self.check_scope("gc_fence/sweep.rs", head))
+        self.assertTrue(self.check_scope("error.rs", error))
+        self.assertFalse(self.check_scope("push_lock.rs", head))
+        self.assertFalse(self.check_scope("gc_fence/sweep.rs", head + " use crab_metadata::storage;"))
+        self.assertFalse(self.check_scope("gc_fence/sweep.rs", "use crab_metadata::capsule_protocol::*;"))
+
+    def test_ref_codec_cannot_enable_persistence_or_escape_lock_feature(self):
+        for change in (
+            {"optional": False}, {"uses_default_features": True}, {"rename": "codec"},
+            {"features": ["storage"]},
+            {"enabled": {"other": ["dep:crab-metadata"]}},
+            {"enabled": {"object-store-lock": ["crab-metadata?/storage"]}},
+        ):
+            with self.subTest(change=change):
+                self.assertFalse(self.check_scope("error.rs", "", **change))
+
+
 class CacheScopeTests(unittest.TestCase):
     def check_source(self, relative, text):
         metadata = {"packages": [{
