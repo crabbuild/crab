@@ -1,7 +1,7 @@
 //! Canonical protocol-v2 Git push path.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -205,6 +205,7 @@ async fn push_in_batches(
     // inside the cleanup boundary, just like upload and publication.
     let attempt = Box::pin(async {
         let mut advertised = advertised;
+        let mut sources = None;
         if advertised.is_none()
             && specs.len() == 1
             && !specs[0].src.is_empty()
@@ -224,9 +225,21 @@ async fn push_in_batches(
                 && !specs[0].force
                 && layout.store().staging_write_prefix().is_none())
             .then_some(name.as_str());
-            if branch.is_some()
-                && let Some((active, view)) = resume_branch(&layout, name).await?
-            {
+            // Overlap physical pack-index and source reads with the direct
+            // grant lookup. Only the observed remote tip can bound the walk.
+            let resumed = if branch.is_some() {
+                let git_dir = config.git_dir.clone();
+                let spec = specs[0].clone();
+                let local =
+                    tokio::task::spawn_blocking(move || LocalSources::open(git_dir, &[spec]));
+                let (remote, local) = tokio::join!(resume_branch(&layout, name), local);
+                let resumed = remote?;
+                sources = Some(local.map_err(std::io::Error::other)??);
+                resumed
+            } else {
+                None
+            };
+            if let Some((active, view)) = resumed {
                 advertised = Some(view);
                 pin = Some(active);
             } else {
@@ -243,6 +256,7 @@ async fn push_in_batches(
         Box::pin(run_inner(
             config,
             pin.as_mut(),
+            sources,
             false,
             specs,
             store,
@@ -457,6 +471,7 @@ pub(crate) async fn stream_update(
     match Box::pin(run_inner(
         config,
         Some(pin),
+        None,
         true,
         std::slice::from_ref(spec),
         store,
@@ -478,6 +493,44 @@ pub(crate) async fn stream_update(
     }
 }
 
+struct LocalSources {
+    git_dir: PathBuf,
+    common_git_dir: PathBuf,
+    database: gix_odb::Handle,
+    source_oids: HashMap<String, String>,
+    peeled: BTreeMap<String, String>,
+}
+
+impl LocalSources {
+    fn open(git_dir: Option<PathBuf>, specs: &[PushSpec]) -> Result<Self> {
+        let git_dir = git_dir.map_or_else(super::discover::discover_git_dir, Ok)?;
+        let common_git_dir = super::discover::resolve_common_dir(&git_dir);
+        let source_names = specs
+            .iter()
+            .filter(|spec| !spec.src.is_empty())
+            .map(|spec| spec.src.as_str())
+            .collect::<Vec<_>>();
+        // Keep the physical pack indexes open across ancestry, exclusion and
+        // pointer checks within one push. Never carry this handle across updates.
+        let database = local_objects(&common_git_dir)?;
+        let source_oids = crab_git::ref_resolve::resolve_refs_batch_at(&git_dir, &source_names)?;
+        let peeled = crab_git::tag::peeled_revision_targets_at(
+            &common_git_dir,
+            &source_oids
+                .iter()
+                .map(|(name, oid)| (name.clone(), oid.clone()))
+                .collect(),
+        )?;
+        Ok(Self {
+            git_dir,
+            common_git_dir,
+            database,
+            source_oids,
+            peeled,
+        })
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "push pipeline dependencies are explicit"
@@ -485,6 +538,7 @@ pub(crate) async fn stream_update(
 async fn run_inner(
     config: &PushConfig,
     mut pin: Option<&mut PinnedGitRoot>,
+    sources: Option<LocalSources>,
     streaming: bool,
     specs: &[PushSpec],
     store: &crate::storage::store::Store,
@@ -538,27 +592,16 @@ async fn run_inner(
         .require_current_format()?;
     let base = view.root_snapshot().clone();
     let push_ref_head_bases = view.push_ref_head_bases().clone();
-    let git_dir = config
-        .git_dir
-        .clone()
-        .map_or_else(super::discover::discover_git_dir, Ok)?;
-    let common_git_dir = super::discover::resolve_common_dir(&git_dir);
-    let source_names = specs
-        .iter()
-        .filter(|spec| !spec.src.is_empty())
-        .map(|spec| spec.src.as_str())
-        .collect::<Vec<_>>();
-    // Keep the physical pack indexes open across ancestry, exclusion and
-    // pointer checks within one push. Never carry this handle across updates.
-    let database = local_objects(&common_git_dir)?;
-    let source_oids = crab_git::ref_resolve::resolve_refs_batch_at(&git_dir, &source_names)?;
-    let peeled = crab_git::tag::peeled_revision_targets_at(
-        &common_git_dir,
-        &source_oids
-            .iter()
-            .map(|(name, oid)| (name.clone(), oid.clone()))
-            .collect(),
-    )?;
+    let LocalSources {
+        git_dir,
+        common_git_dir,
+        database,
+        source_oids,
+        peeled,
+    } = match sources {
+        Some(sources) => sources,
+        None => LocalSources::open(config.git_dir.clone(), specs)?,
+    };
     let hidden = hidden_ref_matcher(hidden_ref_patterns)?;
     let root = base.record().root();
     let linked_refs = root.linked_refs();
