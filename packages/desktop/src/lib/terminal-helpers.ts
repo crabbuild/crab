@@ -702,7 +702,7 @@ export class TerminalHelpers {
       // source handle through approval so the patch is re-read before apply.
       if (file && !committed) {
         const binding = await rpc.storageConnections(owner.repoId);
-        sourceRepoId = (await rpc.openLocal(run.cwd, binding.selected_id)).repo_id;
+        sourceRepoId = (await rpc.openAuxiliaryWorktree(run.cwd, binding.selected_id)).repo_id;
       }
       const selection = { head, staged: false, file };
       const patch = sourceRepoId ? { selection, text: await window.crab.termPatch(sourceRepoId, selection) } : undefined;
@@ -721,7 +721,7 @@ export class TerminalHelpers {
     const head = await verifyRun(repoId, run);
     if (!previous || previous.end !== head || head !== run.tip || previous.truncated) throw new Error("Branch changed or incomplete exit snapshot. Review the worktree first.");
     const binding = await rpc.storageConnections(repoId);
-    const handle = await rpc.openLocal(run.cwd, binding.selected_id);
+    const handle = await rpc.openAuxiliaryWorktree(run.cwd, binding.selected_id);
     try {
       const { snapshot } = await window.crab.termReview(handle.repo_id);
       const files = new Map(snapshot.files.map(entry => [entry.path, entry]));

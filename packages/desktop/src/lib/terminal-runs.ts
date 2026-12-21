@@ -222,7 +222,7 @@ async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, s
   const head = run.tip ?? current;
   if (run.branch) {
     const binding = await rpc.storageConnections(repoId);
-    handle = await rpc.openLocal(run.cwd, binding.selected_id);
+    handle = await rpc.openAuxiliaryWorktree(run.cwd, binding.selected_id);
   }
   try {
     const { entries } = await rpc.gitStatus(handle?.repo_id ?? repoId);

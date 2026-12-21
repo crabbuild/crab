@@ -545,6 +545,36 @@ async fn open_local_initializes_private_state_at_git_root() {
 }
 
 #[tokio::test]
+async fn auxiliary_open_does_not_create_workspace_files_for_a_forge_remote() {
+    let (_td, root) = git_init_repo();
+    let remote = sh(
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/repo.git",
+        ],
+    );
+    assert!(remote.status.success());
+    let state = State::new();
+    let opened = handle(
+        &state,
+        Request {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(1)),
+            method: "open_local".into(),
+            params: json!({ "repo_id": "review", "path": root, "auxiliary": true }),
+        },
+        Arc::new(tokio::sync::Mutex::new(tokio::io::stdout())),
+    )
+    .await;
+    state.shutdown().await.unwrap();
+    opened.unwrap();
+    assert!(!root.join(".crab/desktop").exists());
+}
+
+#[tokio::test]
 async fn desktop_layout_does_not_add_untracked_changes() {
     for linked in [false, true] {
         let (td, repo) = git_init_repo();

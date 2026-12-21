@@ -106,7 +106,7 @@ export function WorktreeDetailPanel({ repo, worktree, status, onClose }: Props) 
     // An auxiliary worktree needs its own handle with the parent's selected
     // storage identity. Falling back to the parent could mutate another tree.
     rpc.storageConnections(repo.repo_id)
-      .then(binding => cancelled ? null : rpc.openLocal(worktree.path, binding.selected_id))
+      .then(binding => cancelled ? null : rpc.openAuxiliaryWorktree(worktree.path, binding.selected_id))
       .then((handle) => {
         if (!handle) return;
         ownedRepoId = handle.repo_id;

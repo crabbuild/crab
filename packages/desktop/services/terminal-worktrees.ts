@@ -75,8 +75,8 @@ export async function checkRemoval(root: string, dir: string, terminals: () => P
   if (expected && (force || !tree.merged || tree.target !== expected.target ||
       tree.head !== expected.head || tree.branch !== expected.branch)) throw new Error("Worktree changed. Review cleanup again.");
   if (force) return;
-  // Opening a native review creates these two ignored seed files in
-  // ensure_desktop_layout. Never exempt a directory or modified settings.
+  // Opening a full workspace creates two ignored seeds in ensure_desktop_layout.
+  // Never exempt a directory or user settings.
   const status = await git(dir, "status", "--porcelain", "-z", "--ignore-submodules=none", "--ignored", "-uall");
   for (const row of status.split("\0").filter(Boolean)) {
     const seed = row === "!! .crab/desktop/.gitignore" ? "*\n" : row === "!! .crab/desktop/worktrees.json" ? "[]" : null;

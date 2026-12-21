@@ -159,7 +159,7 @@ export async function terminalCheck(owner: Owner, run: AgentRun | undefined, arg
   if (run && !run.branch) throw new Error("Choose an isolated agent checkout");
   if (run) await verifyRun(owner.repoId, run);
   const cwd = run?.cwd ?? owner.root;
-  const handle = run ? await rpc.openLocal(cwd, (await rpc.storageConnections(owner.repoId)).selected_id) : undefined;
+  const handle = run ? await rpc.openAuxiliaryWorktree(cwd, (await rpc.storageConnections(owner.repoId)).selected_id) : undefined;
   const id = handle?.repo_id ?? owner.repoId;
   let started = false;
   const close = async () => { if (handle) await rpc.close(id); };

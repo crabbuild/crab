@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import palettes from "../theme-tokens.json";
-import { resolveTheme } from "../src/lib/terminal-themes";
+import { resolveTheme, TERMINAL_SCHEMES } from "../src/lib/terminal-themes";
 import { importVsCodeTheme } from "../src/lib/vscode-theme-import";
 
 function luminance(value: string) {
@@ -70,6 +70,18 @@ it.each(["dark", "light"] as const)(
     );
   },
 );
+
+describe.each(TERMINAL_SCHEMES)("$name terminal selection", ({ id }) => {
+  it.each(["dark", "light"] as const)("keeps selected text legible in %s mode", (mode) => {
+    const theme = resolveTheme(id, mode);
+    const channels = (color: string) => color.startsWith("#")
+      ? color.slice(1).match(/../g)!.map(hex => parseInt(hex, 16)).join(" ")
+      : color.slice(4, -1).replaceAll(",", "");
+    const highlight = channels(theme.selectionBackground!);
+    expect(contrast(channels(theme.selectionForeground!), highlight)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(channels(theme.background!), highlight)).toBeGreaterThanOrEqual(3);
+  });
+});
 
 it("imports editor and sidebar colors without overwriting the editor background", () => {
   const theme = importVsCodeTheme({
