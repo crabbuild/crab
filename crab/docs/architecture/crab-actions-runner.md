@@ -3662,7 +3662,7 @@ npm ci --prefix crates/crab-server/tests/actions/language --ignore-scripts
 cargo test -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
 ```
 
-Checks cover three positive workflows, an invalid job, a composite action
+Checks cover seven positive workflows, an invalid job, a composite action
 and 15 expression results. The comparison checks declared dependencies,
 action refs, matrix axis values and job IDs. In a separate read-only scan
 at Crab `886b0437e14` and the three external revisions in the corpus table,

@@ -628,8 +628,17 @@ fn build(
                 "unsupported runner label" => {
                     "Select ubuntu-latest or ubuntu-24.04 for every matrix leg."
                 }
-                "action absent from catalog" | "action revision absent from catalog" => {
-                    "Select a revision in the installed action catalog."
+                "invalid output reference" => {
+                    "Check the step ID in steps.<id>.outputs.<name> or declare the job in needs before using needs.<job>.outputs.<name>."
+                }
+                "expected a pinned action" => {
+                    "Use owner/action@revision from the server catalog. Local step actions and Docker URLs are unsupported."
+                }
+                "action absent from catalog" => {
+                    "Ask the administrator for a Crab Server release that supports this action. Crab never downloads missing actions from GitHub."
+                }
+                "action revision absent from catalog" => {
+                    "The action is available, but this revision is missing. Ask the administrator to check support for the exact tag or commit before retrying."
                 }
                 "invalid persist-credentials" => "Set persist-credentials to true or false.",
                 "invalid checkout path" | "invalid working directory" => {

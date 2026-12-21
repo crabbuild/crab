@@ -170,12 +170,46 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     assert_ne!(changed["commit"], commit);
     assert_eq!(changed["workflows"].as_array().unwrap().len(), 1);
     let matrix = include_str!("../../tests/actions/language/matrix.yml");
-    for source in [
-        matrix.to_owned(),
-        matrix.replace("steps.record.", "steps.unknown."),
-        matrix.replace(
-            "checkout@v4",
-            "checkout@v4\n        with:\n          fetch-depth: 0",
+    for (source, problem) in [
+        (matrix.to_owned(), None),
+        (
+            matrix.replace("steps.record.", "steps.unknown."),
+            Some(("outputs:", "invalid output reference", "step ID")),
+        ),
+        (
+            matrix.replace(
+                "checkout@v4",
+                "checkout@v4\n        with:\n          fetch-depth: 0",
+            ),
+            Some((
+                "fetch-depth: 0",
+                "unsupported checkout input",
+                "persist-credentials",
+            )),
+        ),
+        (
+            matrix.replace("actions/checkout@v4", "./local"),
+            Some((
+                "- uses: ./local",
+                "expected a pinned action",
+                "Local step actions",
+            )),
+        ),
+        (
+            matrix.replace("checkout@v4", "cache@v4"),
+            Some((
+                "- uses: actions/cache@v4",
+                "action absent from catalog",
+                "supports this action",
+            )),
+        ),
+        (
+            matrix.replace("checkout@v4", "checkout@v9"),
+            Some((
+                "- uses: actions/checkout@v9",
+                "action revision absent from catalog",
+                "exact tag or commit",
+            )),
         ),
     ] {
         std::fs::write(workflows.join("matrix.yml"), &source).unwrap();
@@ -192,32 +226,24 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
             .await;
         let status = response.status();
         let body = response.json::<Value>().await.unwrap();
-        if source == matrix {
+        let Some((field, reason, hint)) = problem else {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["jobs"][0]["runner"], "ubuntu-latest");
             assert_eq!(body["jobs"][1]["runner"], "ubuntu-24.04");
             assert_eq!(body["jobs"][2]["state"], "blocked");
-        } else {
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-            assert_eq!(body["path"], ".github/workflows/matrix.yml");
-            let field = if source.contains("fetch-depth") {
-                assert_eq!(body["reason"], "unsupported checkout input");
-                assert!(
-                    body["remediation"]
-                        .as_str()
-                        .unwrap()
-                        .contains("persist-credentials")
-                );
-                "fetch-depth: 0"
-            } else {
-                "outputs:"
-            };
-            assert_eq!(
-                body["line"],
-                source.lines().position(|l| l.trim() == field).unwrap() + 1
-            );
-            assert!(body["remediation"].is_string());
-        }
+            continue;
+        };
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["path"], ".github/workflows/matrix.yml");
+        assert_eq!(body["reason"], reason);
+        assert!(
+            body["remediation"].as_str().unwrap().contains(hint),
+            "{body}"
+        );
+        assert_eq!(
+            body["line"],
+            source.lines().position(|l| l.trim() == field).unwrap() + 1
+        );
     }
     assert_eq!(h.json(RUNS, &alice).await, json!({"runs":[],"next":null}));
     h.close().await;

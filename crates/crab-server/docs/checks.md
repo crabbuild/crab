@@ -697,6 +697,12 @@ branch. For pull requests select the activity. For path filters list
 changed paths relative to the repository root, one per line. Changing
 any field clears the previous preview.
 
+If preview flags a `uses` line, check the action name and revision
+separately. A missing action needs support in Crab Server. A missing
+revision means Crab recognizes the action but cannot run that exact tag
+or commit. Crab never fetches missing actions from GitHub. Ask the server
+administrator to verify support before retrying.
+
 Only writers can dispatch. Keep secrets out of workflow inputs. This tab
 saves the submitted JSON, commit, workflow path and submission ID in
 session storage. It also saves the submission ID under a hash of the
