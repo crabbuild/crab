@@ -1,4 +1,5 @@
 import { AgentWorkspace, useComposerStore } from "./lib/agent-composer";
+import { AgentLaunchProgress } from "./components/AgentTurn";
 import { AgentComposer } from "./components/AgentComposer";
 import { DockResizeHandle, EditorTerminal, useTerminalDock } from "./components/EditorTerminal";
 import { currentSelection } from "./lib/terminal-context";
@@ -648,7 +649,8 @@ function Shell() {
           <section aria-label="Terminal page" style={{ height: "var(--terminal-panel-height, 100%)" }}
             className={terminalActive ? "absolute bottom-0 right-0 z-10 flex min-h-0 bg-background " + (launcher.quick ? "left-0" : "left-[var(--activity-bar-width)]") : "hidden"}>
             <DockResizeHandle />
-            {(terminalActivated || launcher.quick) && (
+            {terminalActive && composer && <AgentLaunchProgress store={composer} />}
+            {(terminalActive || terminalActivated || launcher.quick) && (
               <TerminalKeepAlive
                 ref={terminalKeepAliveRef}
                 repos={state.repos}

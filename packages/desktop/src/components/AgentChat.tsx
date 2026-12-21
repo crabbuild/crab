@@ -1,8 +1,8 @@
-import { ArrowDown, Bot, Check, ChevronRight, Copy, Loader2, Terminal } from "lucide-react";
+import { ArrowDown, Check, ChevronRight, Copy, Loader2, Terminal } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Streamdown } from "streamdown";
 import type { AgentMessage } from "../../services/terminal-agent-output";
-import { providers } from "../../services/terminal-providers";
+import { AgentTurn } from "./AgentTurn";
 import type { ChatTurn } from "@/lib/terminal-helpers";
 import type { OpenRun } from "./TerminalRuns";
 import { AgentComposer } from "./AgentComposer";
@@ -124,19 +124,14 @@ export function AgentChat({ run, turns, owner, composer }: {
         {turns.map(({ prompt, messages, notes, model, effort }, index) => {
           const last = index === turns.length - 1;
           const items = last && running ? live : messages;
-          return <article key={index} className="space-y-2">
-            <p aria-label="You" className="ml-auto w-fit max-w-[88%] select-text rounded-xl rounded-br-sm bg-muted px-3 py-2">{prompt}</p>
-            <div className="flex items-center gap-2 text-xs">
-              <Bot size={15} /><strong className="font-medium">{providers[agent].name}</strong>
-              <span className="truncate text-muted-foreground">{[model, effort].filter(Boolean).join(" · ")}</span>
-            </div>
+          return <AgentTurn key={index} agent={agent} prompt={prompt} model={model} effort={effort}>
             <Messages messages={notes ? [...items, ...notes].sort((a, b) => a.at - b.at) : items} />
             {last && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
               {running ? <><Loader2 size={13} className="motion-safe:animate-spin" />{run.question && !run.question.answeredAt ? run.question.text : "Working…"}</> :
                 run.exitCode ? "Exited with code " + run.exitCode + ". See terminal output." :
                 !items.some(item => item.kind === "assistant") && "No reply recorded. See terminal output."}
             </div>}
-          </article>;
+          </AgentTurn>;
         })}
       </div>
     </div>

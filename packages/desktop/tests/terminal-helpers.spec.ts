@@ -87,9 +87,9 @@ it("keeps direct launches in the composer and verifies the original checkout bef
   const { helpers, owner, crab, launch } = setup();
   const composer = { directLaunch: () => true, setDirectLaunch: vi.fn() };
   const request = { ...owner, controller: new AbortController(), composer };
+  const scan = vi.spyOn(crab, "termAgentList");
   await helpers.handle("one", ["run", "--bg", "--name", "task", "claude", "inspect"], request);
   helpers.exit("child", 0, { session: crypto.randomUUID(), output: "" });
-  const scan = vi.spyOn(crab, "termAgentList");
   crab.rpc.mockResolvedValue({ worktrees: [] });
   await expect(helpers.handle("one", ["resume", helpers.runs()[0].runId, "again"], request))
     .rejects.toThrow("original worktree");
@@ -98,6 +98,22 @@ it("keeps direct launches in the composer and verifies the original checkout bef
   expect(requestConfirmation).not.toHaveBeenCalled();
   vi.mocked(requestConfirmation).mockResolvedValue(false);
   await expect(launch()).rejects.toThrow("declined");
+});
+
+it("cancelling during checkout reports the retained worktree without sharing files or spawning", async () => {
+  const { helpers, owner, crab } = setup();
+  const controller = new AbortController();
+  const composer = { directLaunch: () => true, setDirectLaunch: vi.fn() };
+  crab.rpc.mockImplementationOnce(async () => {
+    controller.abort();
+    return { created: true, path: "/isolated", worktree: { head: "a".repeat(40) } };
+  });
+  const request = { ...owner, controller, composer, progress: vi.fn(), attachments: "[]" };
+  await expect(helpers.handle("one", ["run", "--bg", "--name", "task", "claude", "inspect"], request))
+    .rejects.toThrow("Worktree retained at /isolated");
+  expect(request.progress.mock.calls).toEqual([["worktree"]]);
+  expect(crab.termAttachments).not.toHaveBeenCalled();
+  expect(crab.termSpawn).not.toHaveBeenCalled();
 });
 
 it("shows snapshots before launch and keeps declined context out of storage", async () => {

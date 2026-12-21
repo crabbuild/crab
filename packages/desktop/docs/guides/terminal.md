@@ -18,6 +18,8 @@ panes, and deep integration with the Crab workflow.
 4. Choose **Review launch**. Check the task, destination and snapshots before confirming. New sessions start in a sibling worktree at HEAD. Uncommitted edits stay in the original checkout.
 5. Choose **Changes** in the task header or **Review** in the file list. The conversation stays open on the left. Select a file to see its diff, then choose **Follow up** to attach it to the same run.
 
+For a single task, the terminal panel shows your prompt while Desktop prepares the checkout. **Working** means the agent process has started. **Cancel launch** restores your draft. If checkout is already underway, Desktop waits for it to finish and shows the retained worktree path.
+
 To send future tasks and follow-ups directly, select **Skip confirmation** before confirming. This applies to the selected provider in this local repository, including attached snapshots. Clear the checkbox in **Run options** to restore review. Messages to running agents still require confirmation. Provider permissions stay the same.
 
 ### Review files alongside chat
