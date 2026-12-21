@@ -130,6 +130,7 @@ const api = {
   termAgentMessage: (id: string, owner: string, text?: string, questionId?: string) => ipcRenderer.invoke("crab:term-agent-message", id, owner, text, questionId),
   termAgentAck: (id: string, owner: string) => ipcRenderer.invoke("crab:term-agent-ack", id, owner),
   termAgentResult: (id: string, owner: string, attach = false) => ipcRenderer.invoke("crab:term-agent-result", id, owner, attach),
+  termAgentModels: (agent: string) => ipcRenderer.invoke("crab:term-agent-models", agent),
   termAgentCheck: (agent: string, model?: string) => ipcRenderer.invoke("crab:term-agent-check", agent, model),
   termAgentSteer: (id: string, owner: string, text: string) => ipcRenderer.invoke("crab:term-agent-steer", id, owner, text),
   termAgentList: () => ipcRenderer.invoke("crab:term-agent-list"),

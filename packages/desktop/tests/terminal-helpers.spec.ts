@@ -41,7 +41,7 @@ it.each([
   await launch("--worktree", "work");
   const session = agent === "opencode" ? "ses_0123456789abcdef" : crypto.randomUUID();
   helpers.exit("child", 0, { session, output: "" });
-  const run = { ...helpers.runs()[0], agent, model: "model-a" };
+  const run = { ...helpers.runs()[0], agent, model: "model-a", effort: agent === "codex" || agent === "opencode" ? "high" : undefined };
   const termAgentCommand = vi.fn().mockResolvedValue({ command: "interactive" });
   Object.assign(crab, { termAgentCommand });
   crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "work", head: "a".repeat(40) }] });
@@ -51,7 +51,8 @@ it.each([
   await expect(open()).resolves.toBe("native");
   expect(spawn).toHaveBeenCalledTimes(1);
   expect(spawn).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/isolated", startupCommand: "interactive", agentType: type }));
-  expect(termAgentCommand).toHaveBeenCalledWith(type, ["--model", "model-a", flag, session]);
+  const effort = agent === "codex" ? ["-c", "model_reasoning_effort=high"] : [];
+  expect(termAgentCommand).toHaveBeenCalledWith(type, ["--model", "model-a", ...effort, flag, session]);
   await expect(command("one", "resume", "worker", "again")).rejects.toThrow("in use");
   helpers.close("native");
   crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "other", head: "a".repeat(40) }] });
@@ -284,11 +285,11 @@ it("keeps live worktree review and unread counts scoped to the parent", async ()
 
 it("retains only verified checkout metadata and requires a new task after interruption", async () => {
   const { launch, command, helpers, crab } = setup();
-  await launch("--model", "model-1");
+  await launch("--model", "model-1", "--effort", "high");
   const [run] = helpers.history;
   helpers.close("child");
   helpers.history = readRuns([
-    { ...run, branch: undefined }, { ...run, base: "HEAD" }, { ...run, model: "--bad" },
+    { ...run, branch: undefined }, { ...run, base: "HEAD" }, { ...run, model: "--bad" }, { ...run, effort: "unsupported" },
     { ...run, task: "discard this", inbox: ["private"] }, run,
   ]);
   await expect(command("one", "history")).resolves.toEqual([{ ...run, state: "interrupted" }]);
@@ -303,7 +304,7 @@ it("retains only verified checkout metadata and requires a new task after interr
   ]);
   expect(crab.termSpawn).toHaveBeenCalledTimes(2);
   expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
-    cwd: run.cwd, helper: { agent: "claude", model: "model-1", task: "new task" },
+    cwd: run.cwd, helper: { agent: "claude", model: "model-1", effort: "high", task: "new task" },
   }));
 });
 

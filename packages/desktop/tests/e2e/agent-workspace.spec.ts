@@ -141,6 +141,12 @@ echo '{"type":"turn.completed"}'
     }, extra);
     await expect(dialog).toContainText("reference.txt");
     await button("Codex").click();
+    const model = live && process.env.CRAB_TEST_CODEX_MODEL;
+    if (model) {
+      await dialog.getByLabel("Model", { exact: true }).selectOption("@custom");
+      await dialog.getByLabel("Custom model").fill(model);
+      await dialog.getByLabel("Effort").selectOption("low");
+    }
     await dialog.getByText("Run options").click();
     await dialog.getByLabel("Run name").fill("demo");
     await dialog.getByLabel("Agent task").fill("Read the attached reference.txt snapshot. Replace the contents of src/note.txt and create new.txt in the repo root, both containing just the eight characters following proof= in that snapshot." +
@@ -149,6 +155,7 @@ echo '{"type":"turn.completed"}'
     const approval = page.getByRole("alertdialog");
     await expect(approval).toContainText("original");
     await expect(approval).toContainText(extra);
+    if (model) await expect(approval).toContainText(model + " · low effort");
     await approval.getByRole("button", { name: "Confirm" }).click();
     const aside = page.getByRole("complementary", { name: "Agent changes" });
     await expect(aside).toBeVisible({ timeout: 30000 });

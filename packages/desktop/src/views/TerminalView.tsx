@@ -1295,7 +1295,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
 
   useEffect(() => {
     if (!submission || !composer || !visible || !initialRestoreComplete || submitting.current) return;
-    const { target, agent, name, instructions, contents, durable, steer } = submission;
+    const { target, agent, name, instructions, contents, durable, steer, model, effort } = submission;
     const parent = target && "ownerTabId" in target ? target.ownerTabId : reportOwner;
     if (parent && parent !== foreground && findLeafByTab(splitTreeRef.current, parent) && parent !== pane?.activeTab) {
       selectTab(parent);
@@ -1361,9 +1361,10 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         const ref = submission.reviewHead ?? "HEAD";
         const { sha: head } = await rpc.resolveRef(repo.repo_id, ref);
         if (!isCommit(head) || (submission.reviewHead && head !== ref)) throw new Error("Fetch the starting commit before launching.");
+        const options = [...(durable ? ["--durable"] : []), ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
         for (const instruction of instructions) {
           const child = instructions.length === 1 ? name : name + "-" + (started + 1);
-          await send(["run", "--bg", "--name", child, ...(durable ? ["--durable"] : []), agent, instruction],
+          await send(["run", "--bg", "--name", child, ...options, agent, instruction],
             { head, focus: started === instructions.length - 1 });
           started++;
         }

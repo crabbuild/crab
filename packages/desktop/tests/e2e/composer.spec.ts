@@ -59,7 +59,14 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"complete"}
 echo '{"type":"turn.completed"}'
 `, { mode: 0o755 });
   const settings = path.join(root, "settings.json");
-  writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex: { binaryPath: script } } }));
+  writeFileSync(path.join(root, "models_cache.json"), JSON.stringify({ models: [
+    { slug: "test-model", visibility: "list", supported_reasoning_levels: [{ effort: "high" }, { effort: "low" }] },
+  ] }));
+  const pi = path.join(root, "fixture-pi");
+  writeFileSync(pi, '#!/bin/sh\n[ "$1" = "--list-models" ] || exit 22\necho "local basic 8k 1k no no"\n', { mode: 0o755 });
+  writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: {
+    codex: { binaryPath: script, env: { CODEX_HOME: root } }, "claude-code": { binaryPath: script }, pi: { binaryPath: pi },
+  } }));
   const app = await desktopApp.launch({
     executablePath: packagedExecutable(), args: ["--user-data-dir=" + profile],
     env: { ...process.env, HOME: root, USERPROFILE: root, CRAB_DESKTOP_SETTINGS_PATH: settings,
@@ -225,7 +232,28 @@ echo '{"type":"turn.completed"}'
     await button("sample · 4").click();
     await expect(composer).toContainText("secondary / secondary.ts");
     await button("Codex").click();
+    const model = composer.getByLabel("Model", { exact: true });
+    const effort = composer.getByLabel("Effort", { exact: true });
+    await expect(model).toHaveValue("");
+    await model.selectOption("test-model");
+    await expect(effort.locator("option")).toHaveCount(3);
+    await effort.selectOption("high");
+    await button("Pi").click();
+    await model.selectOption("@load");
+    await model.selectOption("local/basic");
+    await expect(effort).toBeDisabled();
+    await button("Claude Code").click();
+    await expect(model).toHaveValue("");
+    await expect(effort).toHaveValue("");
+    await model.selectOption("opus");
+    await effort.selectOption("max");
     await task.fill("first");
+    await model.selectOption("@custom");
+    await composer.getByLabel("Custom model").fill("--invalid");
+    await expect(button("Review launch")).toBeDisabled();
+    await button("Codex").click();
+    await expect(model).toHaveValue("test-model");
+    await expect(effort).toHaveValue("high");
     await composer.getByText("Run options").click();
     await composer.getByLabel("Run name").fill("audit");
     await button("Parallel task").click();
@@ -233,12 +261,14 @@ echo '{"type":"turn.completed"}'
     await page.screenshot({ path: test.info().outputPath("composer.png") });
     await button("Review launches").click();
     await expect(page.getByRole("alertdialog")).toContainText("audit-1");
+    await expect(page.getByRole("alertdialog")).toContainText("test-model · high effort");
     await confirm();
     await expect(page.getByRole("alertdialog")).toContainText("audit-2");
     await confirm();
     for (const name of ["first","second"]) {
       await expect.poll(() => result(name + "-received"), { timeout: 30000 }).toContain("new primary");
       expect(result(name + "-received")).toContain("export const secondary");
+      expect(result(name + "-arguments")).toContain("--model test-model -c model_reasoning_effort=high");
       expect(result(name + "-arguments")).not.toContain("export const secondary");
       await expect.poll(() => result(name + "-cwd")).toContain("primary-crab-audit");
     }
@@ -255,6 +285,8 @@ echo '{"type":"turn.completed"}'
     const target = composer.getByLabel("Agent session");
     const first = await target.locator("option").filter({ hasText: "audit-1" }).getAttribute("value");
     await target.selectOption(first!);
+    await expect(model).toBeHidden();
+    await expect(composer).toContainText("test-model · high effort");
     await expect(composer).toContainText("result.txt", { timeout: 15000 });
     await task.fill("hello first");
     await button("Review message").click();
@@ -279,6 +311,7 @@ echo '{"type":"turn.completed"}'
     await confirm();
     await expect.poll(() => result("again-received"), { timeout: 15000 }).toBe(result("first-received"));
     expect(result("again-arguments")).toContain("resume");
+    expect(result("again-arguments")).toContain("--model test-model -c model_reasoning_effort=high");
     await expect.poll(() => result("again-cwd")).toBe(result("first-cwd"));
     await page.getByText("secondary", { exact: true }).first().click();
     await expect(task).toHaveValue("secondary only");

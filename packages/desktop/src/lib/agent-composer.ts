@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import type { TerminalPresetContext } from "../components/PresetDropdown";
-import type { Provider } from "../../services/terminal-providers";
+import type { AgentModel } from "../../services/terminal-agent-command";
+import type { ModelChoice, Provider } from "../../services/terminal-providers";
 import { fileBufferKey } from "../hooks/useFileBuffer";
 import { rpc } from "../ipc";
 import type { OpenRepo } from "../state";
@@ -23,7 +24,7 @@ export interface Snapshot {
 
 export type ContextSource = () => Snapshot | Snapshot[] | Promise<Snapshot | Snapshot[]>;
 export type Destination = ReturnType<TerminalHelpers["runs"]>[number];
-export interface Submission {
+export interface Submission extends ModelChoice {
   agent: Provider;
   name: string;
   instructions: string[];
@@ -93,11 +94,17 @@ export interface Receipt {
   agent: Provider;
 }
 
+export interface ProviderChoice extends ModelChoice {
+  custom?: boolean;
+  models?: AgentModel[];
+}
+
 interface Draft {
   tray: boolean;
   preset?: TerminalPresetContext & { instruction?: string };
   reply?: { key: string; item: Snapshot };
   provider?: Provider;
+  choices: Partial<Record<Provider, ProviderChoice>>;
   durable?: boolean;
   steer?: boolean;
   receipts: Receipt[];
@@ -120,7 +127,7 @@ interface Draft {
 
 export class AgentComposerStore {
   private listeners = new Set<() => void>();
-  private draft: Draft = { tray: false, reset: 0, receipts: [], batch: [], open: false, focus: 0, items: [], instructions: [""], name: "", target: "",
+  private draft: Draft = { choices: {}, tray: false, reset: 0, receipts: [], batch: [], open: false, focus: 0, items: [], instructions: [""], name: "", target: "",
     loading: 0, targets: [], collections: {}, replies: {} };
   constructor(readonly repo: OpenRepo) {}
   private requestedReplies = new Map<string, string>();

@@ -1,5 +1,5 @@
 import { deliveryFailure, type DeliveryFailure } from "../../services/terminal-delivery";
-import { isProvider, validSession, type Provider } from "../../services/terminal-providers";
+import { efforts, isProvider, modelName, validSession, type ModelChoice, type Provider } from "../../services/terminal-providers";
 import { requestConfirmation } from "./application-dialogs";
 import { fileDiffCancellable, rpc, type RepoHandle } from "../ipc";
 
@@ -19,7 +19,7 @@ export const roles = {
   storage: "Inspect Git LFS and Crab/Xet pointers and tracking rules. Report integrity risks. Do not hydrate, upload or edit.",
 };
 
-export interface AgentRun {
+export interface AgentRun extends ModelChoice {
   delegatedBy?: string;
   role?: string;
   reviewOf?: { runId: string; base: string; head: string; file?: string; patch?: string };
@@ -30,7 +30,6 @@ export interface AgentRun {
   runId: string;
   name: string;
   agent: Provider;
-  model?: string;
   session?: string;
   durableId?: string;
   parentId?: string;
@@ -61,7 +60,6 @@ export function runOutcome(run: AgentRun) {
 }
 
 export const runLimit = 32;
-export const modelName = /^[a-zA-Z0-9][\w./:-]{0,127}$/;
 
 export function validBranch(branch: unknown): branch is string {
   return typeof branch === "string" && branch.length <= 128 && !branch.includes("..") &&
@@ -73,7 +71,7 @@ export function readRuns(value: unknown): AgentRun[] {
   const runs: AgentRun[] = [];
   for (const item of value.slice(0, runLimit)) {
     if (!item || typeof item !== "object") continue;
-    const { runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported } = item;
+    const { runId, name, agent, model, effort, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported } = item;
     if (!isProvider(agent) || (session !== undefined && !validSession(session, agent)) ||
         (durableId !== undefined && (typeof durableId !== "string" || !/^term-a-[a-f0-9-]{36}$/.test(durableId))) ||
         (parentId !== undefined && typeof parentId !== "string") ||
@@ -81,6 +79,7 @@ export function readRuns(value: unknown): AgentRun[] {
         typeof name !== "string" || !/^[a-zA-Z0-9][\w-]{0,31}$/.test(name) || name === "parent" ||
         typeof cwd !== "string" || !cwd ||
         (model !== undefined && (typeof model !== "string" || !modelName.test(model))) ||
+        (effort !== undefined && !efforts[agent].includes(effort)) ||
         !validBranch(branch) || (tip !== undefined && !isCommit(tip)) || (base !== undefined && !isCommit(base)) ||
         !Number.isSafeInteger(startedAt) || startedAt < 0 || startedAt > 8.64e15 ||
         (exitCode !== undefined && !Number.isInteger(exitCode)) ||
@@ -107,7 +106,7 @@ export function readRuns(value: unknown): AgentRun[] {
       originalParentId: typeof item.originalParentId === "string" ? item.originalParentId.slice(0, 128) : undefined,
       seen: item.seen === true || undefined, parentLabel: typeof item.parentLabel === "string" ? item.parentLabel.slice(0, 100) : undefined,
       rebound: item.rebound === true || undefined, messagingFailed: item.messagingFailed === true || undefined, savedDraft, tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
-      keepReport: item.keepReport === true || undefined, runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
+      keepReport: item.keepReport === true || undefined, runId, name, agent, model, effort, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
   }
   return runs;
 }

@@ -54,7 +54,7 @@ export function SessionInfo({ run, repoId }: { run: Destination; repoId: string 
     return () => { active = false; clearTimeout(timer); };
   }, [repoId, run.runId, run.startedAt, run.state]);
   return <div className="grid gap-1 text-muted-foreground">
-    <span className="flex items-center gap-1"><GitBranch size={12} />{run.branch || "Shared checkout"} · {run.model || providers[run.agent].name}</span>
+    <span className="flex items-center gap-1"><GitBranch size={12} />{run.branch || "Shared checkout"} · {run.model || providers[run.agent].name}{run.effort && " · " + run.effort + " effort"}</span>
     <span className="break-all font-mono">{run.cwd}</span>
     {files ? files.length ? <details><summary className="cursor-pointer">{files.length} changed files</summary>
       <div className="max-h-20 overflow-auto break-all font-mono">{files.map(file => <div key={file}>{file}</div>)}</div>

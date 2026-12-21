@@ -18,6 +18,22 @@ panes, and deep integration with the Crab workflow.
 4. Choose **Review launch**. Check the task, destination and snapshots before confirming. New sessions start in a sibling worktree at HEAD. Uncommitted edits stay in the original checkout.
 5. Watch **Changes** alongside the terminal. Select a file to see the diff, then choose **Follow up** to target that run.
 
+### Choose a model and effort
+
+For a new session, select the agent, then **Model** and **Effort**. **CLI default** leaves that setting to the provider. **Custom** accepts a model ID. Changing the model resets effort. Check both selections in the launch confirmation.
+
+| Agent | Model choices | Effort |
+| --- | --- | --- |
+| Codex | Visible models in the local Codex cache | Reasoning levels listed for the model, when available |
+| Claude Code | Sonnet, Opus and Haiku aliases | Claude effort |
+| OpenCode | **Load models** or enter `provider/model` | Model variant for background tasks |
+| Pi | **Load models** or enter `provider/model` | Thinking level, disabled for models listed without thinking |
+| Antigravity | Custom model ID | Unavailable |
+
+**Load models** calls the selected CLI, which may contact its providers. Access and effort support depend on your CLI version and account.
+
+Desktop remembers selections separately for each agent while the repository is open. Parallel tasks share the selections. Existing sessions keep their own settings. Terminal presets under **Run options** use their own configuration.
+
 ### Choose what to share
 
 | Action | Result |
@@ -149,7 +165,7 @@ For agent presets and background helpers, Desktop shows **Working** on launch or
 2. Check the CLI, path, branch and task in the confirmation. Approving starts the [selected provider](terminal-api.md#start-a-task) in noninteractive mode. For ordinary Claude Code helpers, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
 3. Continue in the parent tab. Run `crab agent wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper exited with code zero, reported and had no detected messaging failure. If the CLI sent no explicit message, Desktop delivers its successful final answer to the inbox automatically, up to 4,096 characters. **No report** means neither arrived. Inspect its output for permission errors. Review the result before merging or publishing.
 
-If the provider rejects your default model, insert `--model <model>` just before the provider ID. Use a model available to your account. Desktop retains that model for continuations of this worktree.
+To override the CLI defaults, insert `--model <model>` or `--effort <level>` before the provider ID, in that order when using both. Desktop retains the selections for continuations in this worktree.
 
 The default is a new branch from the owning repository’s `HEAD` in a sibling worktree with pointer-only hydration. Uncommitted files stay in the original checkout. Insert `--worktree codex/my-review` before the CLI name to choose a new branch. Use `--shared` instead only when the helper needs access to uncommitted changes. Failed creation stops the launch.
 
@@ -293,7 +309,7 @@ The summary separates process exit from agent claims. Line counts cover commits.
 
 **Git → Worktrees → Clean up merged** lists finished agent worktrees merged into the current checkout. Check the agent, task, branches and paths before confirming. Desktop rechecks each checkout before removal and stops if its tip, branch or destination moved, a terminal is active or local files remain, including ignored files. Branches stay in Git. For individual force removal, review the affected files before typing **REMOVE**. This permanently discards local edits.
 
-The selected parent can use an `@…` ID from `history` instead of a helper name for retained isolated runs. Desktop saves 32 run records with checkout identity, commit range, CLI, model, session IDs, time and outcome. The layout excludes prompts, replies and transcripts. Only explicitly kept drafts store task text in the run record. Removing a record leaves the branch and worktree intact.
+The selected parent can use an `@…` ID from `history` instead of a helper name for retained isolated runs. Desktop saves 32 run records with checkout identity, commit range, CLI, model, effort, session IDs, time and outcome. The layout excludes prompts, replies and transcripts. Only explicitly kept drafts store task text in the run record. Removing a record leaves the branch and worktree intact.
 
 #### Verify with installed CLIs
 

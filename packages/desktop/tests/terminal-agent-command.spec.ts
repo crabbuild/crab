@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getExpandedEnv } from "../services/env/userShellEnv";
-import { checkProvider, helperLaunch, registerTerminalAgentCommand, type DetectedAgent } from "../services/terminal-agent-command";
+import { agentModels, checkProvider, helperLaunch, registerTerminalAgentCommand, type DetectedAgent } from "../services/terminal-agent-command";
 
 vi.mock("../services/env/userShellEnv", () => ({ getExpandedEnv: vi.fn() }));
 
@@ -93,6 +93,47 @@ describe.skipIf(process.platform === "win32")("local terminal CLI presets", () =
       expect.stringContaining(command.task)]);
     const invalid = agent === "opencode" ? crypto.randomUUID() : "ses_0123456789abcdef";
     await expect(helperLaunch({ ...command, session: invalid }, true)).rejects.toThrow("Invalid CLI session");
+  });
+
+  it.each([
+    ["codex", "codex", "-c", "model_reasoning_effort=high"],
+    ["claude", "claude", "--effort", "high"],
+    ["opencode", "opencode", "--variant", "high"],
+    ["pi", "pi", "--thinking", "high"],
+  ] as const)("passes the selected model and effort to %s as separate arguments", async (agent, file, flag, value) => {
+    writeFileSync(path.join(root, file), readFileSync(binary), { mode: 0o755 });
+    const task = { agent, task: "review" };
+    const defaults = await helperLaunch(task, false);
+    expect(defaults.args).not.toContain("--model");
+    expect(defaults.args).not.toContain(flag);
+    const { args } = await helperLaunch({ ...task, model: "test-1", effort: "high" }, true);
+    const index = args.indexOf("--model");
+    expect(args.slice(index, index + 4)).toEqual(["--model", "test-1", flag, value]);
+  });
+
+  it("rejects unsupported effort and malformed model overrides at the launch boundary", async () => {
+    const task = { agent: "claude", task: "review" } as const;
+    await expect(helperLaunch({ ...task, effort: "ultra" }, false)).rejects.toThrow("Unsupported effort");
+    await expect(helperLaunch({ ...task, model: "--version" }, false)).rejects.toThrow("Invalid model");
+  });
+
+  it("reads only visible model IDs and supported levels from the configured Codex home", async () => {
+    writeFileSync(path.join(root, "codex"), readFileSync(binary), { mode: 0o755 });
+    writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex: { env: { CODEX_HOME: root, PROOF: proof } } } }));
+    writeFileSync(path.join(root, "models_cache.json"), JSON.stringify({ models: [
+      { slug: "hidden", visibility: "hide" }, { slug: "--bad", visibility: "list" },
+      { slug: "active", visibility: "list", supported_reasoning_levels: [{ effort: "low" }, { effort: "unknown" }] },
+    ] }));
+    expect(await agentModels("codex")).toEqual([{ id: "active", levels: ["low"] }]);
+    expect(existsSync(proof)).toBe(false);
+  });
+
+  it.each([
+    ["pi", "provider model context max-out thinking images\\nlocal small 10k 1k no yes", { id: "local/small", levels: [] }],
+    ["opencode", "local/small", { id: "local/small" }],
+  ] as const)("limits the %s catalog to model choices", async (agent, rows, expected) => {
+    writeFileSync(path.join(root, agent), "#!/bin/sh\nprintf '" + rows + "\\n'\n", { mode: 0o755 });
+    expect(await agentModels(agent)).toEqual([expected]);
   });
 
   it("distinguishes authentication from availability without returning probe output", async () => {

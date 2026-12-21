@@ -1,4 +1,4 @@
-import { installedProviders, isProvider, providers, resumeFlag, validSession } from "../../services/terminal-providers";
+import { efforts, installedProviders, isProvider, modelArgs, modelName, providers, resumeFlag, validSession } from "../../services/terminal-providers";
 import { attentionReason, priority } from "./terminal-attention";
 import { DeliveryQueue, type Question } from "../../services/terminal-delivery";
 import { checkResults, reviewReadiness, terminalCheck } from "./terminal-checks";
@@ -9,7 +9,7 @@ import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
 import type { DetectedAgent } from "../../services/terminal-agent-command";
 import type { AgentResult } from "../../services/terminal-agent-output";
-import { roles, reviewTask, parseFindings, type Finding, fingerprint, currentFindings, reviewEvidence, integrateRun, isCommit, modelName, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
+import { roles, reviewTask, parseFindings, type Finding, fingerprint, currentFindings, reviewEvidence, integrateRun, isCommit, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
 
 export async function attachmentInstruction(repoId: string, contents: string, contextId?: string) {
@@ -63,8 +63,8 @@ interface Owner {
   isolated?: { focus?: boolean; delegator?: string; head: string; file?: string; source?: AgentRun; sourceRepoId?: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
 }
 
-function record({ role, delegatedBy, reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
-  return { role, delegatedBy, reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode };
+function record({ role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
+  return { role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode };
 }
 
 // One instance per mounted checkout. Addresses are relative to the caller,
@@ -96,10 +96,11 @@ export class TerminalHelpers {
     const previous = this.interactive.get(run.runId);
     if (previous) return previous.id;
     if (run.exitCode === undefined || this.continuing.has(run.runId)) throw new Error("Task still in use");
-    const { agent, session, model } = run;
+    const { agent, session } = run;
     const provider = other ?? providers[agent];
     const same = provider.type === providers[agent].type;
-    const args = same && model ? ["--model", model] : [];
+    // OpenCode accepts --variant only on "run", never in its interactive UI.
+    const args = same ? modelArgs(agent, agent === "opencode" ? { model: run.model } : run) : [];
     if (same && session !== undefined) {
       if (!validSession(session, agent)) throw new Error("Invalid CLI session");
       args.push(resumeFlag[agent], session);
@@ -793,7 +794,7 @@ export class TerminalHelpers {
   private async run(parent: string, args: string[], owner: Owner, retained?: AgentRun) {
     const [, bg, flag, name, ...rest] = args;
     if (bg !== "--bg" || flag !== "--name" || !name || !/^[a-zA-Z0-9][\w-]{0,31}$/.test(name) || name === "parent") {
-      throw new Error("Expected run --bg --name <name> [--worktree <branch>|--shared] [--model <model>] <provider> <task>");
+      throw new Error("Expected run --bg --name <name> [--worktree <branch>|--shared] [--model <model>] [--effort <level>] <provider> <task>");
     }
     for (const job of this.children.values()) {
       if (job.parent === parent && job.name === name && job.runId !== retained?.runId) throw new Error("Helper name already in use");
@@ -821,6 +822,8 @@ export class TerminalHelpers {
       model = rest.splice(0, 2)[1];
       if (!model || !modelName.test(model)) throw new Error("Invalid model name");
     }
+    // A retry with a replacement model may not support the previous effort.
+    const effort = rest[0] === "--effort" ? rest.splice(0, 2)[1] : model === retained?.model ? retained?.effort : undefined;
     const role = rest[0] === "--role" ? rest.splice(0, 2)[1] : undefined;
     if (role !== undefined && !Object.hasOwn(roles, role)) throw new Error("Choose a role from roles");
     const [agent, instruction] = rest;
@@ -829,6 +832,7 @@ export class TerminalHelpers {
         !task.trim() || task.length > 600 || /[\p{Cc}\p{Bidi_Control}]/u.test(task)) {
       throw new Error("Choose a provider from capabilities --json and quote a task of up to 600 characters");
     }
+    if (effort !== undefined && !efforts[agent].includes(effort)) throw new Error("Unsupported effort for " + providers[agent].name);
     if (!shared && !retained) branch ??= agent + "/" + suffix;
     const check = () => {
       if (owner.controller.signal.aborted || !owner.foreground()) throw new Error("Parent terminal no longer active");
@@ -842,7 +846,8 @@ export class TerminalHelpers {
       retained ? "Existing worktree · new conversation" :
       branch ? "New pointer-only worktree" : "Shared checkout including local changes";
     check();
-    const label = providers[agent].name + (model ? " (" + model + ")" : "");
+    const options = [model, effort && effort + " effort"].filter(Boolean).join(" · ");
+    const label = providers[agent].name + (options ? " (" + options + ")" : "");
     const permissions = durable ? "This task keeps running after Desktop closes. The agent can receive messages and return one report on exit." : agent === "claude"
       ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
       : providers[agent].name + " uses its configured permissions and provider.";
@@ -891,14 +896,14 @@ export class TerminalHelpers {
       check();
       const { id } = await window.crab.termSpawn({
         cwd, ownerPath: owner.ownerPath, sessionType: durable ? "daemon" : "in-process",
-        helper: { agent, task: task + context, model, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
+        helper: { agent, task: task + context, model, effort, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
       });
       if (owner.controller.signal.aborted || (source?.delegator && !owner.foreground())) {
         await window.crab.termKill(id);
         throw new Error("Parent terminal closed");
       }
       const startedAt = Date.now();
-      const job: Helper = { reviewOf, role, delegatorTab: source?.delegator, delegatedBy: source?.delegator ? source.source?.runId : undefined, runId: retained?.runId ?? "@" + crypto.randomUUID(), agent, model, startedAt,
+      const job: Helper = { reviewOf, role, delegatorTab: source?.delegator, delegatedBy: source?.delegator ? source.source?.runId : undefined, runId: retained?.runId ?? "@" + crypto.randomUUID(), agent, model, effort, startedAt,
         tasks: retained?.tasks, taskBase: taskBase ?? base, keepReport, ownerPath: owner.ownerPath,
         lastActivityAt: startedAt, parent, originalParentId: durable ? retained?.originalParentId ?? parent : undefined, parentLabel: owner.parentLabel?.slice(0, 100), name, cwd, branch, base, session, reported: false,
         ...(durable ? { durableId: id, parentId: parent } : {}) };

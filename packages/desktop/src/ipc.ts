@@ -725,6 +725,7 @@ declare global {
       termAgentMessage: (id: string, owner: string, text?: string, questionId?: string) => Promise<import("../services/terminal-delivery").DeliveryQueue["status"]>;
       termAgentAck: (id: string, owner: string) => Promise<void>;
       termAgentResult: (id: string, owner: string, attach?: boolean) => Promise<import("../services/terminal-agent-output").AgentResult | null>;
+      termAgentModels: typeof import("../services/terminal-agent-command").agentModels;
       termAgentCheck: typeof import("../services/terminal-agent-command").checkProvider;
       termAgentSteer: (id: string, owner: string, text: string) => Promise<{ accepted: boolean }>;
       termAgentList: () => Promise<import("../services/terminal-agent-command").DetectedAgent[]>;

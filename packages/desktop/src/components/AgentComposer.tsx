@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Bot, ChevronDown, Paperclip, Plus, X } from "lucide-react";
-import { installedProviders, isProvider, providers, type Provider } from "../../services/terminal-providers";
+import { efforts, installedProviders, isProvider, modelName, providers, type Provider } from "../../services/terminal-providers";
 import { currentSelection } from "../lib/terminal-context";
 import { AgentTerminalPresets, type TerminalPresetContext } from "./PresetDropdown";
+import { AgentModelPicker } from "./AgentModelPicker";
 import { AgentAttachment } from "./AgentAttachment";
 import { AgentReceipt, CompareTasks, SessionInfo } from "./AgentSessions";
 import { sensitive, sources, templates } from "../lib/agent-context";
@@ -41,6 +42,15 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
   const repos = state.repos.filter(r => r.path && !r.is_remote && !r.deferred);
   const [available, setAvailable] = useState<Provider[]>();
   const { durable = false, steer = false, provider: agent } = draft;
+  const choice = !target && agent ? draft.choices[agent] : undefined;
+  const { model, effort } = choice ?? {};
+  const catalog = choice?.models;
+  const defaults = agent ? efforts[agent] : [];
+  const levels = !model && agent === "codex" && catalog?.some(row => row.levels?.length)
+    ? defaults.filter(level => catalog.some(row => row.levels?.includes(level)))
+    : catalog?.find(row => row.id === model)?.levels ?? defaults;
+  const invalidModel = model !== undefined && !modelName.test(model);
+  const invalidEffort = effort !== undefined && !levels.includes(effort);
   const [approved, approve] = useState<string>();
   const [literal, setLiteral] = useState<{ index: number; start: number; end: number }>();
   const [picker, setPicker] = useState(false);
@@ -50,7 +60,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
   const shared = useMemo(() => sources(items, store.repo.path!, store.repo.label), [items, store]);
   const contents = useMemo(() => shared.length ? JSON.stringify(shared) : undefined, [shared]);
   const warning = useMemo(() => items.some(sensitive) || instructions.some(text => sensitive({ label: "", text })), [items, instructions]);
-  const confirmation = warning ? JSON.stringify([target, agent, contents, instructions]) : undefined;
+  const confirmation = warning ? JSON.stringify([target, agent, model, effort, contents, instructions]) : undefined;
   const minimize = () => store.set({ open: false, tray: true });
   const closePicker = () => {
     setPicker(false);
@@ -123,14 +133,14 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
   const replyTo = draft.reply?.key;
   const size = contents ? bytes(contents) : 0;
   const tasks = instructions.map(text => text.trim().replace(/\s+/g, " "));
-  const valid = (!warning || confirmation === approved) && size <= maxContext &&
+  const valid = !invalidModel && !invalidEffort && (!warning || confirmation === approved) && size <= maxContext &&
     !(target && (tasks.length > 1 || replyTo || reviewHead)) && !(replyTo && tasks.length > 1) && tasks.every(text => text && text.length <= 600 && !/[\p{Cc}\p{Bidi_Control}]/u.test(text));
   const title = items.length ? "Ask Agent" : "New Agent";
   const parallel = tasks.length > 1;
   const submit = () => {
     const provider = selected?.agent ?? agent;
     if (!provider || (!target && !available?.includes(provider)) || !valid || loading || pending || (target && !selected) || (parallel && target)) return;
-    store.set({ error: undefined, status: undefined, pending: { agent: provider, durable, contents, instructions: tasks,
+    store.set({ error: undefined, status: undefined, pending: { agent: provider, model, effort, durable, contents, instructions: tasks,
       replyTo, reviewHead,
       name: draft.name || provider + "-" + crypto.randomUUID().slice(0, 6), target: selected, steer: steer && selected?.agent === "pi" } });
     activate();
@@ -237,13 +247,16 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
               available.map(id => <Button key={id} type="button" size="xs" variant={id === agent ? "default" : "outline"}
                 aria-pressed={id === agent} onClick={() => { store.set({ provider: id }); localStorage.setItem("crab.agent.provider", id); }}>{providers[id].name}</Button>)}
           </div>
+          {agent && available?.includes(agent) && <AgentModelPicker key={agent} store={store} agent={agent} levels={levels} />}
+          {invalidModel && <p role="alert" className="text-destructive">Enter a model ID starting with a letter or number. Use letters, numbers, dots, underscores, slashes, colons or hyphens.</p>}
+          {invalidEffort && <p role="alert" className="text-destructive">Choose an effort supported by this model.</p>}
           <details className="space-y-2">
             <summary className="cursor-pointer text-muted-foreground">Run options{draft.name && " · " + draft.name}{durable && " · Keep running"}</summary>
             <Input aria-label="Run name" placeholder="Run name (optional)" maxLength={parallel ? 29 : 32}
             pattern="(?!parent$)[A-Za-z0-9][A-Za-z0-9_\-]*" value={draft.name} onChange={e => store.set({ name: e.target.value })} />
             <label className="flex items-center gap-2"><Checkbox checked={durable} onCheckedChange={v => store.set({ durable: v === true })} />Keep running after Desktop closes</label>
             {draft.preset && !parallel && !warning && <>
-              <p className="text-muted-foreground">Presets use the selected Git context and their own instructions.</p>
+              <p className="text-muted-foreground">Presets use the selected Git context and their own model, effort and instructions.</p>
               <AgentTerminalPresets {...draft.preset} />
             </>}
           </details>
