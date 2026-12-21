@@ -964,15 +964,20 @@ async fn logical_immutable_reuse_does_not_mutate_attributes() {
 
 #[tokio::test]
 async fn create_strict_conflicts_even_for_identical_content() {
-    let store = memory_store();
+    let counter = Arc::new(crate::test_support::CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let store = Store::new(counter.clone());
     let path = Path::from("locks/refs/heads/main/lock");
     let body = Bytes::from_static(b"same payload");
 
     store.create_strict(&path, body.clone()).await.unwrap();
+    counter.reset();
     let err = store
         .create_strict(&path, body)
         .await
         .expect_err("strict create must not be idempotent for mutable coordination objects");
+    assert_eq!(counter.request_count(), 1);
     assert!(
         matches!(err, StorageError::StateConflict { .. }),
         "expected CasConflict, got {err:?}"

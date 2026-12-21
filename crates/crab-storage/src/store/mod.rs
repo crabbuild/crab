@@ -900,17 +900,21 @@ impl Store {
                 let write_inner = self.write_inner();
                 let opts = PutOptions::from(PutMode::Create);
                 let payload = upload_payload(bytes);
-                write_inner
-                    .put_opts(&write_path, payload, opts)
-                    .await
-                    .map(|result| {
+                match write_inner.put_opts(&write_path, payload, opts).await {
+                    Ok(result) => {
                         self.record_staged_write(&path, &write_path, &expected_hash, size);
-                        ETag::from(result)
-                    })
-                    .map_err(|e| map_object_store_error(e, write_path.as_ref()))
+                        Ok(Ok(ETag::from(result)))
+                    }
+                    // Only the caller can re-read state and choose another CAS.
+                    // Retrying this create could claim a key after its owner left.
+                    Err(error) => match map_object_store_error(error, write_path.as_ref()) {
+                        conflict @ StorageError::StateConflict { .. } => Ok(Err(conflict)),
+                        error => Err(error),
+                    },
+                }
             }
         })
-        .await
+        .await?
     }
 
     /// Writes `bytes` at `path`, replacing any existing object.
