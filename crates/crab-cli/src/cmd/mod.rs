@@ -44,6 +44,7 @@ pub mod login;
 pub mod logout;
 pub mod logs;
 pub mod ls_files;
+pub mod maintenance;
 pub mod metadb;
 pub mod metrics;
 pub mod migrate;

@@ -44,6 +44,13 @@ impl CapsuleRefState {
         self.prior.is_some()
     }
 
+    /// Upper bound on linked leaves since the head's last checkpoint.
+    /// A newer checkpoint may cut the chain. Never use this hint for admission.
+    #[must_use]
+    pub fn linked_leaf_hint(&self) -> u64 {
+        u64::from(self.prior.unwrap_or_default()) + self.frontier.len() as u64
+    }
+
     /// Whether the immutable predecessor pages still need to be captured.
     #[cfg(feature = "storage")]
     pub(in crate::capsule_protocol) fn needs_history(&self) -> bool {

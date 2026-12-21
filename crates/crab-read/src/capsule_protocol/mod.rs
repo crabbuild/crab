@@ -142,6 +142,54 @@ impl CapsuleRepositoryCapture {
         }))
     }
 
+    /// Capture visible transactions and estimate outstanding leaves before resolving history.
+    /// Shared transactions and racing checkpoints can overcount. Only the returned
+    /// future can supply the verified view for a maintenance decision.
+    pub async fn inspect_repack(
+        layout: StoreLayout<Store>,
+        root: crab_metadata::capsule_protocol::RootSnapshot,
+        limits: CapsuleReadLimits,
+    ) -> Result<(
+        u64,
+        BTreeMap<String, String>,
+        impl Future<Output = Result<CapsuleRepositoryView>>,
+    )> {
+        let base = root.record().root();
+        let heads = RefHeadSnapshot::capture_for_advertisement(&layout, base)
+            .await
+            .map_err(metadata_control_error)?;
+        let tips = crab_metadata::capsule_protocol::materialize_ref_tips(
+            base,
+            heads.heads(),
+            heads.active(),
+        )
+        .map_err(metadata_control_error)?;
+        let mut pending = base
+            .capsule_frontier()
+            .iter()
+            .map(|pointer| u64::from(pointer.capsule_count()))
+            .sum::<u64>();
+        for head in heads.heads() {
+            let state = head.visible(heads.active());
+            let checkpoint = base.compacted_ref_transactions().get(head.ref_name());
+            if state.transaction_id() != checkpoint.map(String::as_str) {
+                pending = pending.saturating_add(state.linked_leaf_hint());
+            }
+        }
+        Ok((pending, tips.transactions, async move {
+            let heads = heads
+                .resolve_history(&layout, root.record().root())
+                .await
+                .map_err(metadata_control_error)?;
+            let capture = Self {
+                layout,
+                root,
+                heads: Arc::new(heads),
+            };
+            capture.control_view(limits, ControlRead::Repack).await
+        }))
+    }
+
     /// Capture stable ref heads belonging to this authenticated root and origin.
     pub async fn from_root(
         layout: StoreLayout<Store>,

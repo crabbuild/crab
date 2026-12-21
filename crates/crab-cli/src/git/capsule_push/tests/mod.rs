@@ -2845,7 +2845,30 @@ async fn linked_refs_recover_across_checkpoint_races_and_gc() {
         || checkpoint::publish_capsule_checkpoint_from_view(&layout, &frozen, 1, limit, &cancel);
     assert!(Box::pin(publish()).await.unwrap().published);
     assert!(!Box::pin(publish()).await.unwrap().published);
+    // Maintenance can cut a page beneath a newer head. A cheap scheduling hint
+    // may overcount, but the captured view must reconcile the exact suffix.
+    let root = crab_metadata::capsule_protocol::load_root(&layout)
+        .await
+        .unwrap();
+    backend.reset();
+    let (hint, _, pending) = Box::pin(
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::inspect_repack(
+            layout.clone(),
+            root,
+            limits,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hint, 12);
+    assert!(
+        backend
+            .requests()
+            .iter()
+            .all(|request| !request.location.contains("/capsules/"))
+    );
     let tip = push(13).await;
+    assert_eq!(Box::pin(pending).await.unwrap().capsule_count().unwrap(), 7);
     let current = open_view(&layout, limits).await.unwrap();
     assert_eq!(current.refs()[dst], tip);
     assert_eq!(current.capsule_count().unwrap(), 8);

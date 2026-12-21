@@ -139,6 +139,45 @@ For an existing format 2 test repository, take a complete backup first.
    The per-ref safety limit is 32,768 uncheckpointed leaves. Repack well
    before that limit to bound read time and checkpoint work.
 
+### Schedule one Format 3 maintenance pass
+
+Run from a standalone checkout after a batch of writes and before independent
+readers fetch or pull. No daemon runs and pushes never invoke the planner.
+
+```sh
+crab maintenance plan --expected-readers 2 --json
+crab maintenance run --expected-readers 2 --json
+```
+
+`plan` reads storage without publishing. `run` evaluates the current state
+again, so a scheduler can call it directly. Both start with visible heads.
+For each expected reader the planner estimates one request per pending
+update before repack and 16 plus eight per checkpoint pack afterwards.
+It repacks when the estimated savings exceed one request per update plus
+32, or at 1,024 pending updates even with the default of one reader.
+Shared history can inflate the initial count. Crab checks the verified,
+deduplicated count before acting.
+
+`--max-repack-bytes` defaults to 512 MiB of selected compressed Git packs.
+It does not cap metadata, sidecars, dependencies or bytes read to plan.
+Check `reason` and `published`. Retry a busy or changing repository later.
+For `over_budget`, schedule a larger budget or use explicit `crab repack`
+before reaching the per-ref limit.
+
+**Schedule GC separately in a quiet window.** An applied repository sweep
+can revoke direct writer grants. It requires a checkpoint with no pending
+updates and enough eligible bytes after the grace period. For example,
+preview a 64 MiB minimum, then run if appropriate.
+
+```sh
+crab maintenance plan --gc-min-bytes 67108864 --json
+crab maintenance run --gc-min-bytes 67108864 --json
+```
+
+Each invocation can list the repository. An eligible run rechecks the
+root and tips, then recomputes reachability under the normal GC fences.
+A preview never authorizes deletion.
+
 ## Why use the CLI
 
 - **Own your storage:** Keep repository data in a bucket governed by your organization

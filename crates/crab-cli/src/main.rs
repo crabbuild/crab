@@ -445,6 +445,8 @@ enum Cmd {
         #[arg(long, default_value = "100MiB")]
         max_shard_size: String,
     },
+    /// Plan or run a bounded standalone Format 3 maintenance pass.
+    Maintenance(crab::cmd::maintenance::Args),
     /// Consolidate remote Git pack files.
     Repack {
         /// Report pack statistics without modifying the remote.
@@ -2128,6 +2130,7 @@ impl Cmd {
             | Self::Fsck { json, jsonl, .. }
             | Self::Repack { json, jsonl, .. }
             | Self::Prune { json, jsonl, .. } => OutputMode::from_flags(*json, *jsonl),
+            Self::Maintenance(args) => OutputMode::from_flags(args.json, false),
             Self::Optimize(command) => command.output_mode(),
             Self::Storage(StorageCmd::CopyContent(args)) => {
                 OutputMode::from_flags(args.json, false)
@@ -2379,6 +2382,7 @@ impl Cmd {
             Self::Gc { .. } => "gc",
             Self::Compact { .. } => "compact",
             Self::Fsck { .. } => "fsck",
+            Self::Maintenance(_) => "maintenance",
             Self::Repack { .. } => "repack",
             Self::Optimize(command) => command.schema_name(),
             Self::Tier(..) => "tier",
@@ -4187,6 +4191,10 @@ async fn run_cli_stub(
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+        Some(Cmd::Maintenance(args)) => {
+            Box::pin(crab::cmd::maintenance::run(&args, &cancel)).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Repack {
             dry_run,

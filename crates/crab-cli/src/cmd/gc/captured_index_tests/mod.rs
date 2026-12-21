@@ -146,7 +146,7 @@ impl ObjectStore for AgedObjects {
     }
 }
 
-async fn publish_blob(layout: &StoreLayout<crab_storage::Store>, name: &str) -> String {
+pub(crate) async fn publish_blob(layout: &StoreLayout<crab_storage::Store>, name: &str) -> String {
     let payload = name.as_bytes();
     let oid = crab_remote::objects::object_id(gix_object::Kind::Blob, payload)
         .unwrap()
