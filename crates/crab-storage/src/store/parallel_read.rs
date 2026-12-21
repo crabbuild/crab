@@ -25,6 +25,11 @@ impl Store {
     /// Callers still authenticate the complete hash and format. The returned
     /// body occupies its full size in memory; dropping this future cancels reads.
     pub async fn get_immutable_bounded(&self, path: &Path, max_bytes: u64) -> Result<Bytes> {
+        if let Some(body) = self.retained_capsule(path).await?
+            && body.len() as u64 <= max_bytes
+        {
+            return Ok(body);
+        }
         if max_bytes <= PARALLEL_THRESHOLD {
             return self
                 .get_with_etag_bounded(path, max_bytes)

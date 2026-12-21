@@ -65,8 +65,19 @@ pub const COMMAND_SECTIONS: &[(&str, &[&str])] = &[
     (
         "Storage and performance",
         &[
-            "du", "stat", "gc", "fsck", "compact", "repack", "optimize", "tier", "metadb",
-            "storage", "staging", "replica",
+            "du",
+            "stat",
+            "gc",
+            "fsck",
+            "compact",
+            "repack",
+            "maintenance",
+            "optimize",
+            "tier",
+            "metadb",
+            "storage",
+            "staging",
+            "replica",
         ],
     ),
     (

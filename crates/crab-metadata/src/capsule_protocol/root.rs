@@ -319,6 +319,20 @@ impl RepositoryRoot {
         Ok(root)
     }
 
+    /// Create a standalone format 3 root with its own ref authority from generation zero.
+    pub fn initial_linked(repository_id: &str, head: &str) -> Result<Self> {
+        let mut root = Self::initial(repository_id, head)?;
+        root.version = 3;
+        let mut epoch = blake3::Hasher::new_derive_key("Crab format 3 initial ref epoch");
+        root.ref_epoch = epoch
+            .update(repository_id.as_bytes())
+            .finalize()
+            .to_hex()
+            .to_string();
+        validate_root(&root)?;
+        Ok(root)
+    }
+
     /// Return whether every authority field still describes an unmodified origin.
     ///
     /// The caller must separately bind repository identity, HEAD and the complete

@@ -968,6 +968,18 @@ fn concatenate_complete_pack_inventory_preserves_pack_objects() -> Result<(), Re
     let second = source_descriptor(root.path().join(format!("second-{second_hash}.pack")))?;
     let sources = [first, second];
 
+    // A valid index pair from a different verified body must fail even
+    // when the compressed path gathers its inventory during dependency discovery.
+    let mut mismatched = sources[0].clone();
+    mismatched.verified_identity = Some(VerifiedPackIdentity {
+        git_sha1: [0; 20],
+        content_hash: hash_file(&mismatched.path)?.0,
+    });
+    assert!(matches!(
+        consolidate_committed_pack_suffix_with_concurrency(&[mismatched], 1),
+        Err(RepackError::SourceIntegrity { .. })
+    ));
+
     let concatenated = concatenate_complete_pack_inventory(&sources)?;
     assert_eq!(concatenated.object_count, 3);
     let index_path = concatenated.pack_path().with_extension("idx");

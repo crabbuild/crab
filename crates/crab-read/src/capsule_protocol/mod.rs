@@ -142,6 +142,54 @@ impl CapsuleRepositoryCapture {
         }))
     }
 
+    /// Capture visible transactions and estimate outstanding leaves before resolving history.
+    /// Shared transactions and racing checkpoints can overcount. Only the returned
+    /// future can supply the verified view for a maintenance decision.
+    pub async fn inspect_repack(
+        layout: StoreLayout<Store>,
+        root: crab_metadata::capsule_protocol::RootSnapshot,
+        limits: CapsuleReadLimits,
+    ) -> Result<(
+        u64,
+        BTreeMap<String, String>,
+        impl Future<Output = Result<CapsuleRepositoryView>>,
+    )> {
+        let base = root.record().root();
+        let heads = RefHeadSnapshot::capture_for_advertisement(&layout, base)
+            .await
+            .map_err(metadata_control_error)?;
+        let tips = crab_metadata::capsule_protocol::materialize_ref_tips(
+            base,
+            heads.heads(),
+            heads.active(),
+        )
+        .map_err(metadata_control_error)?;
+        let mut pending = base
+            .capsule_frontier()
+            .iter()
+            .map(|pointer| u64::from(pointer.capsule_count()))
+            .sum::<u64>();
+        for head in heads.heads() {
+            let state = head.visible(heads.active());
+            let checkpoint = base.compacted_ref_transactions().get(head.ref_name());
+            if state.transaction_id() != checkpoint.map(String::as_str) {
+                pending = pending.saturating_add(state.linked_leaf_hint());
+            }
+        }
+        Ok((pending, tips.transactions, async move {
+            let heads = heads
+                .resolve_history(&layout, root.record().root())
+                .await
+                .map_err(metadata_control_error)?;
+            let capture = Self {
+                layout,
+                root,
+                heads: Arc::new(heads),
+            };
+            capture.control_view(limits, ControlRead::Repack).await
+        }))
+    }
+
     /// Capture stable ref heads belonging to this authenticated root and origin.
     pub async fn from_root(
         layout: StoreLayout<Store>,
@@ -2174,8 +2222,13 @@ async fn install_git_pack_payloads(
                 maximum: max_input_bytes,
             });
         }
+        // One private directory per batch. Each immutable inode needs a unique
+        // name because installed packs can remain hard-linked after staging.
+        let staging = tempfile::Builder::new()
+            .prefix(".crab-capsule-pack-")
+            .tempdir_in(&pack_dir)?;
         let mut installed = Vec::new();
-        for GitPackPayload {
+        for (slot, GitPackPayload {
             pack,
             index,
             reverse_index,
@@ -2185,7 +2238,7 @@ async fn install_git_pack_payloads(
             git_checksum,
             object_count,
             external_delta_bases,
-        } in payloads
+        }) in payloads.into_iter().enumerate()
         {
             let final_pack = pack_dir.join(format!("pack-{content_hash}.pack"));
             let final_index = pack_dir.join(format!("pack-{content_hash}.idx"));
@@ -2203,22 +2256,19 @@ async fn install_git_pack_payloads(
                 pack
             };
             let needs_install = pack.is_some();
-            let (_temporary, pack_path, index_path, reverse_path) = if let Some(pack) = &pack {
-                let temporary = tempfile::Builder::new()
-                    .prefix(".crab-capsule-pack-")
-                    .tempdir_in(&pack_dir)?;
-                let pack_path = pack.materialize(temporary.path())?;
+            let (pack_path, index_path, reverse_path) = if let Some(pack) = &pack {
+                let staged = staging.path().join(slot.to_string());
+                let pack_path = pack.materialize(staged.with_extension("pack"))?;
                 if native_repository && !external_delta_bases.is_empty()
                     && crab_git::pack::verify_pack_file_sha1(&pack_path)? != git_checksum
                 {
                     return Err(corrupt_path("capsule Git pack", "thin pack checksum does not match its descriptor"));
                 }
-                let index_path = temporary.path().join("pack.idx");
-                let reverse_path = temporary.path().join("pack.rev");
+                let index_path = staged.with_extension("idx");
+                let reverse_path = staged.with_extension("rev");
                 std::fs::write(&index_path, &index)?;
                 std::fs::write(&reverse_path, &reverse_index)?;
                 (
-                    Some(temporary),
                     Some(pack_path),
                     Some(index_path),
                     Some(reverse_path),
@@ -2254,7 +2304,7 @@ async fn install_git_pack_payloads(
                             "local checkpoint sidecar does not match its authenticated section",
                         ));
                     }
-                    (None, None, None, None)
+                    (None, None, None)
                 };
             let index_for_validation = index_path.as_deref().unwrap_or(&final_index);
             let reverse_for_validation = reverse_path.as_deref().unwrap_or(&final_reverse);
@@ -2328,16 +2378,22 @@ async fn install_git_pack_payloads(
                         "pack installation destination already exists with different contents",
                     ));
                 }
-                crab_git::pack::install_pack_files_from_paths_with_identity(
-                    &pack_dir,
-                    pack_path,
-                    index_path,
-                    reverse_path,
-                    &content_hash,
-                    max_input_bytes,
-                    object_count,
-                    verified_identity,
-                )
+                // The same private sidecars passed PackLocationIter::open above.
+                // Resident capsule bodies still need the full installer check.
+                if let Some(identity) = verified_identity {
+                    if identity.git_sha1.as_slice() != locations.pack_checksum().as_bytes() {
+                        return Err(corrupt_path("capsule Git locator", "verified body differs from the pack index"));
+                    }
+                    crab_git::pack::install_pack_files_from_paths_with_verified_sidecars(
+                        &pack_dir, pack_path, index_path, reverse_path,
+                        &content_hash, max_input_bytes, object_count, identity,
+                    )
+                } else {
+                    crab_git::pack::install_pack_files_from_paths(
+                        &pack_dir, pack_path, index_path, reverse_path,
+                        &content_hash, max_input_bytes, object_count,
+                    )
+                }
             }
             .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
             if result.git_sha1 != git_checksum {
@@ -2897,17 +2953,21 @@ pub async fn install_layered_git_packs_from_store_sources_selected(
     cancel: &CancellationToken,
 ) -> Result<Vec<PathBuf>> {
     let selection = LayeredInstallSelection::Maintenance(selected);
-    // Publishing a consolidation requires source bytes from the selected bucket.
-    let origin = StoreLayout::with_global_prefix(
-        router.store().clone().without_cdn_route(),
-        router.repo_prefix().to_owned(),
-        router.global_prefix().to_owned(),
-    );
+    // Consolidation accepts only the selected bucket. Direct readers can
+    // reuse whole runs verified there during this capture. Routed readers
+    // must discard the edge and its retention before opening any window.
+    let origin = router.store().cdn_binding().is_some().then(|| {
+        StoreLayout::with_global_prefix(
+            router.store().clone().without_cdn_route(),
+            router.repo_prefix().to_owned(),
+            router.global_prefix().to_owned(),
+        )
+    });
     install_layered_git_packs_from_store_selected_with_sources(
         sources,
         additional_sources,
         capsules,
-        &origin,
+        origin.as_ref().unwrap_or(router),
         git_dir,
         max_input_bytes,
         selection,

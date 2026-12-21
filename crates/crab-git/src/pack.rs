@@ -851,32 +851,17 @@ fn install_pack_files_from_paths_impl(
         });
     }
 
-    let staged_pack = stage_source_artifact(pack_dir, pack_tmp_path, ".pack")?;
-    let staged_idx = stage_source_artifact(pack_dir, index_tmp_path, ".idx")?;
-    let staged_rev = stage_source_artifact(pack_dir, reverse_index_tmp_path, ".rev")?;
-    let staged_pack_path: &Path = staged_pack.as_ref();
-    let staged_idx_path: &Path = staged_idx.as_ref();
-    let staged_rev_path: &Path = staged_rev.as_ref();
-    if let Err(source) = std::fs::rename(staged_idx_path, &final_idx) {
-        return Err(io_error(
-            format!("rename {}", staged_idx_path.display()),
-            source,
-        ));
-    }
-    if let Err(source) = std::fs::rename(staged_rev_path, &final_rev) {
+    // A hard link publishes a complete immutable file without replacing a
+    // competing installer. Publish the pack last and roll back only our links.
+    install_artifact(index_tmp_path, &final_idx)?;
+    if let Err(error) = install_artifact(reverse_index_tmp_path, &final_rev) {
         let _ = std::fs::remove_file(&final_idx);
-        return Err(io_error(
-            format!("rename {}", staged_rev_path.display()),
-            source,
-        ));
+        return Err(error);
     }
-    if let Err(source) = std::fs::rename(staged_pack_path, &final_pack) {
+    if let Err(error) = install_artifact(pack_tmp_path, &final_pack) {
         let _ = std::fs::remove_file(&final_idx);
         let _ = std::fs::remove_file(&final_rev);
-        return Err(io_error(
-            format!("rename {}", staged_pack_path.display()),
-            source,
-        ));
+        return Err(error);
     }
 
     Ok(InstalledPack {
@@ -885,6 +870,34 @@ fn install_pack_files_from_paths_impl(
         idx_path: final_idx,
         rev_path: final_rev,
     })
+}
+
+fn install_artifact(source: &Path, destination: &Path) -> Result<()> {
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => Ok(()),
+        Err(error) if needs_copy(&error) => {
+            // Cross-device copies must finish in the destination directory
+            // before becoming visible at the canonical path.
+            let directory = destination
+                .parent()
+                .ok_or_else(|| io_error(format!("install {}", destination.display()), error))?;
+            let staged = copy_pack_to_install_temp(directory, source)?;
+            staged.persist_noclobber(destination).map_err(|error| {
+                io_error(format!("install {}", destination.display()), error.error)
+            })?;
+            Ok(())
+        }
+        Err(error) => Err(io_error(format!("link {}", destination.display()), error)),
+    }
+}
+
+fn needs_copy(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::CrossesDevices
+            | std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::PermissionDenied
+    )
 }
 
 fn stage_source_artifact(
@@ -911,14 +924,7 @@ fn stage_source_artifact(
     })?;
     match std::fs::hard_link(source, &staged_path) {
         Ok(()) => {}
-        Err(source_error)
-            if matches!(
-                source_error.kind(),
-                std::io::ErrorKind::CrossesDevices
-                    | std::io::ErrorKind::Unsupported
-                    | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
+        Err(source_error) if needs_copy(&source_error) => {
             std::fs::copy(source, &staged_path).map_err(|copy_error| {
                 io_error(
                     format!("copy source artifact {}", source.display()),

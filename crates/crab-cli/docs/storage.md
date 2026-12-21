@@ -83,8 +83,8 @@ the upgraded tools for other control format changes as well.
 
 Experimental root format 3 keeps each new ref head within 4 KiB. It moves
 Git packing of historical runs and catalog checkpointing to `crab repack`.
-It needs no background service. Cold reads follow one additional history
-page per three older updates until the last checkpoint.
+It needs no background service. Readers follow one history page per three
+older updates until the last checkpoint.
 
 In an existing checkout, protocol v2 can list tips and finish an unchanged
 fetch without reading these pages. A fetch or pull that needs objects uses
@@ -94,9 +94,30 @@ the evidence on reuse. For a single advertised ref, small visibility
 sections can share one read across header and full-section verification.
 Read admission and mutable discovery still contact storage.
 
-**Older clients cannot open format 3.** Use a standalone test repository
-with format 2 and a complete backup. Keep managed, protected and active-active
+In addition to that range cache, direct fetches and applied repacks can
+reuse an authenticated capsule for history, Git metadata and pack data.
+Each operation admits up to 64 MiB of read-ahead, including cache overhead,
+for capsules up to 1 MiB each. This
+reduces requests on long runs of small pushes. A selective read can transfer
+extra bytes. Larger capsules retain range reads. The cache expires with the
+operation and never supplies mutable refs or credentials.
+
+**Older clients cannot open format 3.** Keep managed, protected and replicated
 repositories on format 2. There is no in-place downgrade.
+
+For a new standalone test remote, run the following from a Git checkout,
+replacing the bucket and prefix with an unused location.
+
+```sh
+crab init --linked-refs crab://bucket/new-repository
+crab recover history upgrade-format --linked-refs --json
+```
+
+The preview reports format 3. Initialization writes the linked root directly.
+An existing remote in a different format fails the explicit request without
+changing its root. Run `crab repack` separately between batches.
+
+For an existing format 2 test repository, take a complete backup first.
 
 1. Follow the [offline upgrade precautions](../../../crab/docs/guides/repository-recovery.md#offline-storage-format-upgrade).
    Stop every writer and upgrade all readers and maintenance tools.
@@ -117,6 +138,45 @@ repositories on format 2. There is no in-place downgrade.
    Check `git ls-remote origin` and verify a cold clone after maintenance.
    The per-ref safety limit is 32,768 uncheckpointed leaves. Repack well
    before that limit to bound read time and checkpoint work.
+
+### Schedule one Format 3 maintenance pass
+
+Run from a standalone checkout after a batch of writes and before independent
+readers fetch or pull. No daemon runs and pushes never invoke the planner.
+
+```sh
+crab maintenance plan --expected-readers 2 --json
+crab maintenance run --expected-readers 2 --json
+```
+
+`plan` reads storage without publishing. `run` evaluates the current state
+again, so a scheduler can call it directly. Both start with visible heads.
+For each expected reader the planner estimates one request per pending
+update before repack and 16 plus eight per checkpoint pack afterwards.
+It repacks when the estimated savings exceed one request per update plus
+32, or at 1,024 pending updates even with the default of one reader.
+Shared history can inflate the initial count. Crab checks the verified,
+deduplicated count before acting.
+
+`--max-repack-bytes` defaults to 512 MiB of selected compressed Git packs.
+It does not cap metadata, sidecars, dependencies or bytes read to plan.
+Check `reason` and `published`. Retry a busy or changing repository later.
+For `over_budget`, schedule a larger budget or use explicit `crab repack`
+before reaching the per-ref limit.
+
+**Schedule GC separately in a quiet window.** An applied repository sweep
+can revoke direct writer grants. It requires a checkpoint with no pending
+updates and enough eligible bytes after the grace period. For example,
+preview a 64 MiB minimum, then run if appropriate.
+
+```sh
+crab maintenance plan --gc-min-bytes 67108864 --json
+crab maintenance run --gc-min-bytes 67108864 --json
+```
+
+Each invocation can list the repository. An eligible run rechecks the
+root and tips, then recomputes reachability under the normal GC fences.
+A preview never authorizes deletion.
 
 ## Why use the CLI
 

@@ -236,6 +236,17 @@ fn file_verification_computes_git_and_storage_hashes_in_one_pass() {
 }
 
 #[test]
+fn artifact_install_never_replaces_a_racing_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("candidate");
+    let target = dir.path().join("installed.idx");
+    std::fs::write(&source, b"candidate").unwrap();
+    std::fs::write(&target, b"winner").unwrap();
+    assert!(install_artifact(&source, &target).is_err());
+    assert_eq!(std::fs::read(target).unwrap(), b"winner");
+}
+
+#[test]
 fn indexed_pack_install_reuses_verified_sidecars() {
     let (dir, idx_path, _pack_hash) = pack_index_fixture();
     let pack_path = idx_path.with_extension("pack");

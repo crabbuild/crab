@@ -617,6 +617,9 @@ fn direct_parent_proves_fast_forward() {
     git(source.path(), &["merge", "--no-ff", "--no-edit", "side"]);
     let merge = git(source.path(), &["rev-parse", "HEAD"]);
 
+    // This side branch forked before the excluded child. Its parent must
+    // not be packed as newly introduced history.
+    assert!(direct_commit_range(&objects, &merge, &child, &mut Vec::new()).is_none());
     assert!(has_direct_parent(&objects, &child, &merge));
     assert!(has_direct_parent(&objects, &second_parent, &merge));
     assert_eq!(
@@ -2690,6 +2693,19 @@ fn small_pack_includes_merge_side_history_and_declines_hidden_pointers() {
         git(repo, &["checkout", "-B", "main", &first]);
         git(repo, &["merge", "--no-ff", "-m", "merge", label]);
         let tip = git(repo, &["rev-parse", "HEAD"]);
+        let range = direct_commit_range(
+            &local_objects(&repo.join(".git")).unwrap(),
+            &tip,
+            &first,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            range.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            git(repo, &["rev-list", &tip, &format!("^{first}")])
+                .lines()
+                .collect::<Vec<_>>()
+        );
         let mut objects = Some(small_pack::Objects::default());
         let cancel = CancellationToken::new();
         let pointers = incoming_native_candidates(
@@ -2749,7 +2765,10 @@ async fn linked_refs_recover_across_checkpoint_races_and_gc() {
     git(repo, &["init", "-b", "main"]);
     git(repo, &["config", "user.name", "Writer"]);
     git(repo, &["config", "user.email", "writer@example.invalid"]);
-    let store = crate::storage::store::Store::new(Arc::new(InMemory::new()));
+    let backend = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+    ));
+    let store = crate::storage::store::Store::new(backend.clone());
     let router = crate::storage::StoreLayout::new(store.clone(), "repos/history".into());
     let layout =
         crab_storage::StoreLayout::new(store.as_storage().clone(), router.repo_prefix().into());
@@ -2826,11 +2845,69 @@ async fn linked_refs_recover_across_checkpoint_races_and_gc() {
         || checkpoint::publish_capsule_checkpoint_from_view(&layout, &frozen, 1, limit, &cancel);
     assert!(Box::pin(publish()).await.unwrap().published);
     assert!(!Box::pin(publish()).await.unwrap().published);
+    // Maintenance can cut a page beneath a newer head. A cheap scheduling hint
+    // may overcount, but the captured view must reconcile the exact suffix.
+    let root = crab_metadata::capsule_protocol::load_root(&layout)
+        .await
+        .unwrap();
+    backend.reset();
+    let (hint, _, pending) = Box::pin(
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::inspect_repack(
+            layout.clone(),
+            root,
+            limits,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hint, 12);
+    assert!(
+        backend
+            .requests()
+            .iter()
+            .all(|request| !request.location.contains("/capsules/"))
+    );
     let tip = push(13).await;
+    assert_eq!(Box::pin(pending).await.unwrap().capsule_count().unwrap(), 7);
     let current = open_view(&layout, limits).await.unwrap();
     assert_eq!(current.refs()[dst], tip);
     assert_eq!(current.capsule_count().unwrap(), 8);
     assert_eq!(frozen.capsule_count().unwrap(), 5);
+    // Crossing history pages must not reopen a leaf for each admission section.
+    let reader = crab_storage::StoreLayout::new(
+        layout
+            .store()
+            .clone()
+            .with_target_identity([3; 32])
+            .with_capsule_read_ahead(),
+        layout.repo_prefix().to_owned(),
+    );
+    backend.reset();
+    let capture = Box::pin(
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::from_root(
+            reader,
+            crab_metadata::capsule_protocol::load_root(&layout)
+                .await
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let view = Box::pin(capture.tip_bound_control_view(limits))
+        .await
+        .unwrap();
+    Box::pin(view.tip_bound_transitions(&[dst.to_owned()]))
+        .await
+        .unwrap();
+    let reads = backend.requests();
+    for pointer in current.capsule_run_pointers() {
+        let path = layout.capsule_path(pointer.hash());
+        assert_eq!(
+            reads.iter().filter(|r| r.location == path.as_ref()).count(),
+            1,
+            "{path}"
+        );
+    }
     let snapshot = current.git_snapshot().unwrap();
     // Age all objects beyond grace so only genuine reachability protects them.
     let scan = repository_gc::plan(

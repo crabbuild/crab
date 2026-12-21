@@ -123,6 +123,9 @@ enum Cmd {
         /// Bucket-GC listing policy configured locally for this operator.
         #[arg(long, value_name = "PROFILE", value_parser = ["adaptive", "cost", "latency"])]
         gc_list_profile: Option<String>,
+        /// Create a standalone format 3 remote with linked refs and separate repacking.
+        #[arg(long, requires = "url", conflicts_with = "mirror")]
+        linked_refs: bool,
         /// Enable mirror mode: sync large files to Crab transparently on push.
         /// Value is the name of the existing git remote (typically "origin").
         #[arg(long)]
@@ -442,6 +445,8 @@ enum Cmd {
         #[arg(long, default_value = "100MiB")]
         max_shard_size: String,
     },
+    /// Plan or run a bounded standalone Format 3 maintenance pass.
+    Maintenance(crab::cmd::maintenance::Args),
     /// Consolidate remote Git pack files.
     Repack {
         /// Report pack statistics without modifying the remote.
@@ -2125,6 +2130,7 @@ impl Cmd {
             | Self::Fsck { json, jsonl, .. }
             | Self::Repack { json, jsonl, .. }
             | Self::Prune { json, jsonl, .. } => OutputMode::from_flags(*json, *jsonl),
+            Self::Maintenance(args) => OutputMode::from_flags(args.json, false),
             Self::Optimize(command) => command.output_mode(),
             Self::Storage(StorageCmd::CopyContent(args)) => {
                 OutputMode::from_flags(args.json, false)
@@ -2376,6 +2382,7 @@ impl Cmd {
             Self::Gc { .. } => "gc",
             Self::Compact { .. } => "compact",
             Self::Fsck { .. } => "fsck",
+            Self::Maintenance(_) => "maintenance",
             Self::Repack { .. } => "repack",
             Self::Optimize(command) => command.schema_name(),
             Self::Tier(..) => "tier",
@@ -3360,6 +3367,7 @@ async fn run_cli_stub(
             url,
             storage_provider,
             gc_list_profile,
+            linked_refs,
             mirror,
             json,
             jsonl,
@@ -3392,6 +3400,7 @@ async fn run_cli_stub(
                                 mode,
                                 storage_provider.clone(),
                                 gc_list_profile,
+                                linked_refs,
                             )
                             .await?;
                             // Sync .gitattributes with [track] patterns from crab.toml
@@ -3461,6 +3470,7 @@ async fn run_cli_stub(
                 mode,
                 storage_provider,
                 gc_list_profile,
+                linked_refs,
             )
             .await?;
 
@@ -4181,6 +4191,10 @@ async fn run_cli_stub(
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+        Some(Cmd::Maintenance(args)) => {
+            Box::pin(crab::cmd::maintenance::run(&args, &cancel)).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Repack {
             dry_run,

@@ -184,6 +184,10 @@ async fn layered_repack_reports_only_selected_body_io_and_zero_for_a_following_n
     let root = crab_write::capsule_protocol::open_root(&layout)
         .await
         .unwrap();
+    let view = open_repack_view(&layout, root.clone(), LIMIT)
+        .await
+        .unwrap();
+    let selected = crab_remote::checkpoint::repack_input_bytes(&view).unwrap();
     let store = Store::from_storage(layout.store().clone());
     let outcome = run_repack_from_root(
         &store,
@@ -204,6 +208,7 @@ async fn layered_repack_reports_only_selected_body_io_and_zero_for_a_following_n
     let sources = after.layered_checkpoint().unwrap().sources();
     assert_eq!(sources.len(), 2);
     assert_eq!(sources[0].compressed_bytes().unwrap(), sizes[0]);
+    assert_eq!(selected, outcome.bytes_read);
     assert_eq!(outcome.bytes_read, sizes[1..].iter().sum::<u64>());
     assert_eq!(
         outcome.bytes_written,
