@@ -1,7 +1,7 @@
 # Native Cellar runtime
 
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
-published [`cellar-main = 0.2.4`](https://crates.io/crates/cellar-main/0.2.4)
+published [`cellar-main = 0.3.0`](https://crates.io/crates/cellar-main/0.3.0)
 SDK, imported as `cellar`.
 
 The matching `cellar-container` adapter supports
@@ -43,14 +43,18 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   qualification gates remain.
 - The upgrade uses published crates. It has no dependency patches or vendored
   changes.
-- Cellar 0.2.4 serializes reload capture with checkpoint work. Reload therefore
+- [Cellar 0.3.0](https://github.com/crabbuild/cellar/releases/tag/v0.3.0)
+  requires fleet signatures for internal `/do` and `/evict` calls.
+  Failed root handlers return a generic error. Inspect private node logs
+  for details and keep the internal listener on loopback.
+- Cellar 0.3.0 serializes reload capture with checkpoint work. Reload therefore
   keeps only the database position already uploaded to object storage.
-- In 0.2.4 a detached effect uses one cancellation-aware join. Node renewal
+- In 0.3.0 a detached effect uses one cancellation-aware join. Node renewal
   timeouts distinguish preparation from a submitted conditional write.
   A submitted write may commit after timeout. Cellar must reconcile it
   before relying on the new lease.
 - Update and drain all peers together. Mixed Cellar runtime versions are not
-  qualified. Rollback against state written by 0.2.4 is not qualified.
+  qualified. Rollback against state written by 0.3.0 is not qualified.
 
 The [peer forwarder](src/peer/mod.rs) retires idle connections to the
 loopback Cellar HTTP server after a 10-second pool timeout. Even allowing
@@ -435,7 +439,7 @@ against an adversarial workflow.
   it. A missing directory fails the step. Paths, precedence and shell
   options are in the [workflow guide](docs/checks.md#run-directories).
 
-Cellar 0.2.4 limits `container.exec_output` to 64 KiB. Uploads use
+Cellar 0.3.0 limits `container.exec_output` to 64 KiB. Uploads use
 64 KiB reads. Restores send up to 128 KiB per command through bounded
 arguments. The parent assembles and verifies a complete stored ZIP under
 transfer admission. Budget 16 MiB of file data plus up to 128 KiB of ZIP
@@ -686,10 +690,10 @@ configuration.
 - Crab's Azure URL shape is `az://ACCOUNT/CONTAINER/PREFIX`. The adapter passes
   the account to Cellar separately.
 - S3 endpoint precedence follows `crab-storage`.
-- Cellar 0.2.4 requires path-style S3 for explicit endpoints and
+- Cellar 0.3.0 requires path-style S3 for explicit endpoints and
   virtual-hosted S3 otherwise. Contradictory addressing settings fail
   configuration.
-- Azure authentication is limited to Cellar 0.2.4's supported credential
+- Azure authentication is limited to Cellar 0.3.0's supported credential
   families and public-cloud restrictions.
 
 Production startup opens separate native storage transports for ordinary work
@@ -2979,7 +2983,7 @@ in [Preparation commands](#preparation-commands).
 ### Disk limits
 
 - `local_disk_limit_bytes` bounds the Crab staging envelope.
-- Cellar 0.2.4 has no injected shared disk budget. Put its cache on a filesystem
+- Cellar 0.3.0 has no injected shared disk budget. Put its cache on a filesystem
   with an appropriate quota.
 - Physical free-space checks still guard staging admission.
 - Staging reserves 20% of available disk, at least 1 GiB, for filesystem and

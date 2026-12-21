@@ -12,7 +12,8 @@ admits only reviewed short shell jobs. General workflow execution remains gated.
 The original design used `origin/crab-v2` at `395a4487745`. The 0.2.2
 qualification uses `origin/main` at `ec94a4feb8a` plus the local Actions changes.
 Crab pins the published `cellar-main` SDK and the `cellar-container`
-adapter at [0.2.4](https://crates.io/crates/cellar-main/0.2.4), built from
+adapter at [0.3.0](https://crates.io/crates/cellar-main/0.3.0), built from
+`3c4decf8d8ca58e49d552130a6edbc8b084bf345`. Results for 0.2.4 use
 `ad6ec5a6cdc722787bc792cfb21d255d854ac790`. Earlier results for 0.2.2
 refer to `f8ce5f3e59754919ab6d3c44f81686c0f628fcc9`.
 
@@ -1236,7 +1237,7 @@ and does not qualify Crab's own CI.
 
 #### Cellar qualification
 
-Crab's lockfile resolves the same 0.2.4 SDK artifact as the published
+Crab's lockfile resolves the same 0.3.0 SDK artifact as the published
 adapter's test lock. The [qualification script](../../../crates/crab-server/tests/actions/qualify_cellar.py)
 runs the adapter's original `child_execution` and `named_allocations` suites.
 Five support files live outside the published packages. The script reads
@@ -3677,7 +3678,7 @@ passed in 27.34, 16.57 and 17.90 seconds, with no remaining containers.
 
 The [HTTP test runtime](../../../crates/crab-server/src/cells/runtime.rs)
 owns a temporary state directory. After a complete shutdown it derives the
-host label from the node ID and absolute state path, matching Cellar 0.2.4.
+host label from the node ID and absolute state path, matching Cellar 0.3.0.
 The standalone probe reads the same label from the observed container.
 Both check for late containers for ten seconds, validate both empty bridges
 and remove them by immutable ID. A missing bridge, wrong owner or attached

@@ -29,7 +29,7 @@ blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 crab-read = { workspace = true, features = ["hydration"] }
 cellar = { workspace = true }
-cellar-container = "=0.2.4"
+cellar-container = "=0.3.0"
 crab-lfs = { workspace = true }
 crab-git = { workspace = true }
 crab-types = { workspace = true }
