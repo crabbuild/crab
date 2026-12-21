@@ -158,7 +158,7 @@ impl crate::StoreLayout<Store> {
             let Some(cache) = &store.capsule_reads else {
                 return Ok(());
             };
-            if size > 256 * 1024 {
+            if size > 1024 * 1024 {
                 return Ok(());
             }
             let path = self.capsule_path(hash);

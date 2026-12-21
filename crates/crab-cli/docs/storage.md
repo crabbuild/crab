@@ -95,9 +95,9 @@ sections can share one read across header and full-section verification.
 Read admission and mutable discovery still contact storage.
 
 In addition to that range cache, direct fetches and applied repacks can
-reuse an authenticated capsule for
-history, Git metadata and pack data. Each operation admits up to 64 MiB of
-read-ahead, including cache overhead, for capsules up to 256 KiB each. This
+reuse an authenticated capsule for history, Git metadata and pack data.
+Each operation admits up to 64 MiB of read-ahead, including cache overhead,
+for capsules up to 1 MiB each. This
 reduces requests on long runs of small pushes. A selective read can transfer
 extra bytes. Larger capsules retain range reads. The cache expires with the
 operation and never supplies mutable refs or credentials.

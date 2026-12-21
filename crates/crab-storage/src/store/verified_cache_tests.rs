@@ -277,8 +277,29 @@ async fn invalid_capsule_never_supplies_a_retained_range() {
 }
 
 #[tokio::test]
+async fn medium_capsules_share_one_get_within_the_operation_budget() {
+    let (store, _, reads) = counted(false, true).await;
+    let layout = crate::StoreLayout::new(store.with_capsule_read_ahead(), "repo".into());
+    for size in [256 * 1024 + 1, 1024 * 1024] {
+        let bytes = Bytes::from(vec![1; size]);
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let path = layout.capsule_path(&hash);
+        layout.store().put(&path, bytes).await.unwrap();
+        layout.retain_capsule(&hash, size as u64).await.unwrap();
+        let end = size as u64;
+        for range in [0..8, end - 8..end] {
+            assert_eq!(
+                layout.store().range_get(&path, range).await.unwrap(),
+                &[1; 8][..]
+            );
+        }
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn large_or_unbound_capsules_stay_paged() {
-    for (bound, size) in [(false, 8), (true, 256 * 1024 + 1)] {
+    for (bound, size) in [(false, 8), (true, 1024 * 1024 + 1)] {
         let (store, _, reads) = counted(false, bound).await;
         let layout = crate::StoreLayout::new(store.with_capsule_read_ahead(), "repo".into());
         layout.retain_capsule(&"a".repeat(64), size).await.unwrap();
