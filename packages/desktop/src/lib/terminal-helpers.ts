@@ -820,9 +820,11 @@ export class TerminalHelpers {
     if (branch && !(await window.crab.getCapabilities(owner.repoId)).canWorktree) throw new Error("Worktrees unavailable");
     let base = retained?.base;
     let cwd = retained ? retained.cwd : shared ? owner.root : owner.root.replace(/[\\/]+$/, "") + "-crab-" + suffix;
-    const destination = session ? "the existing worktree on " + branch + " using CLI session " + session : retained ? "the existing worktree on " + branch + " with a new task and no prior conversation" : branch ? "a new pointer-only worktree at " + (owner.isolated?.head ?? "HEAD") + " on " + branch : "your current checkout including local changes";
+    const destination = session ? "Existing worktree · resume session " + session :
+      retained ? "Existing worktree · new conversation" :
+      branch ? "New pointer-only worktree" : "Shared checkout including local changes";
     check();
-    const label = model ? agent + " (" + model + ")" : agent;
+    const label = providers[agent].name + (model ? " (" + model + ")" : "");
     const permissions = durable ? "This task keeps running after Desktop closes. The agent can receive messages and return one report on exit." : agent === "claude"
       ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
       : providers[agent].name + " uses its configured permissions and provider.";
@@ -831,11 +833,12 @@ export class TerminalHelpers {
     const retry = args[0] === "retry" ? retained : undefined;
     if (retry) await this.verifyRetry(owner.repoId, retry);
     check();
-    const requester = source?.delegator ? "Requested by " + source.source?.name + " · isolated specialist\n" : "";
-    const preview = source ? "\nRevision " + source.head + (source.patch ? "\nCopy this patch into the new worktree only?\n" + source.patch.text : "") : "";
-    const approved = await requestConfirmation(
-      requester + "Run " + label + " as " + name + " in " + destination + "?\n" + cwd + "\n" + permissions + retention + "\nTask: " + task + preview, owner.controller.signal,
-    );
+    const approved = await requestConfirmation({
+      title: "Run " + name + " with " + label + "?",
+      requester: source?.delegator ? source.source?.name : undefined,
+      task, destination, branch, cwd, revision: source?.head,
+      permissions: permissions + retention, patch: source?.patch?.text,
+    }, owner.controller.signal);
     if (!approved) throw new Error("Launch declined or expired");
     check();
     if (source?.source && await verifyRun(owner.repoId, source.source) !== source.head) {

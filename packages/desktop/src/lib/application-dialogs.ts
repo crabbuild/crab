@@ -8,6 +8,10 @@ export interface ApplicationDialog {
   initialValue: string;
   checkbox?: { label: string; changed: (checked: boolean) => void };
   preview?: GitPreview;
+  launch?: {
+    title: string; task: string; destination: string; cwd: string; permissions: string;
+    branch?: string; revision?: string; requester?: string; patch?: string;
+  };
   integration?: Awaited<ReturnType<typeof window.crab.termIntegration>>;
   resolve: (result: DialogResult) => void;
 }
@@ -60,7 +64,7 @@ export function requestPrompt(
   });
 }
 
-export function requestConfirmation(message: string, option?: GitPreview | AbortSignal, checkbox?: ApplicationDialog["checkbox"], integration?: ApplicationDialog["integration"]): Promise<boolean> {
+export function requestConfirmation(message: string | NonNullable<ApplicationDialog["launch"]>, option?: GitPreview | AbortSignal, checkbox?: ApplicationDialog["checkbox"], integration?: ApplicationDialog["integration"]): Promise<boolean> {
   const signal = option instanceof AbortSignal ? option : undefined;
   const preview = option instanceof AbortSignal ? undefined : option;
   return new Promise((resolve) => {
@@ -78,7 +82,8 @@ export function requestConfirmation(message: string, option?: GitPreview | Abort
       checkbox,
       preview,
       integration,
-      message,
+      message: typeof message === "string" ? message : message.title,
+      launch: typeof message === "string" ? undefined : message,
       initialValue: "",
       resolve: result => {
         signal?.removeEventListener("abort", cancel);

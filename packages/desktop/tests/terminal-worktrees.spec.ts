@@ -147,7 +147,8 @@ it("diagnoses large Git blobs and pointer replacements without reading or hydrat
   git("-C", tree, "add", ".");
   git("-C", tree, "commit", "-qm", "tracking changes");
   const head = git("-C", tree, "rev-parse", "HEAD");
-  const { warnings } = await reviewCheckout(tree, base, head);
+  const { warnings, lineStats } = await reviewCheckout(tree, base, head);
+  expect(lineStats).toEqual([{ path: "bad pointer", added: 2, deleted: 0 }]);
   expect(warnings).toEqual([
     { path: "asset", message: "Pointer replaced by Git content", committed: true },
     { path: "asset", message: "Large Git blob · check LFS/Xet tracking", committed: true },

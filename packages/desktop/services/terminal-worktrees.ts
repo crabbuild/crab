@@ -208,20 +208,23 @@ export async function reviewCheckout(root: string, base?: string, head?: string)
   if (!snapshot) throw new Error("Cannot verify working files");
   let added = 0, deleted = 0, binary = 0;
   const committed: string[] = [];
+  const lineStats: { path: string; added: number; deleted: number }[] = [];
   if (base && head && ![base, head].every(id => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) throw new Error("Invalid revision");
   if (base && head && base !== head) {
     const stats = await git(root, "-c", "core.bigFileThreshold=1m", "diff", "--no-ext-diff", "--no-textconv",
       "--no-renames", "--numstat", "-z", base, head, "--");
     for (const row of stats.split("\0").filter(Boolean)) {
       const [plus, minus] = row.split("\t");
-      if (committed.length < 64) committed.push(row.slice(plus.length + minus.length + 2));
+      const path = row.slice(plus.length + minus.length + 2);
+      if (committed.length < 64) committed.push(path);
+      if (plus !== "-") lineStats.push({ path, added: Number(plus), deleted: Number(minus) });
       if (plus === "-") binary++;
       else { added += Number(plus); deleted += Number(minus); }
     }
   }
   const storage = base && head ? await storageWarnings(root, base, head, committed, working, snapshot)
     : { warnings: [], pointers: [] };
-  return { snapshot, working, added, deleted, binary, ...storage };
+  return { snapshot, working, added, deleted, binary, lineStats, ...storage };
 }
 
 function localPath(file: string) {
