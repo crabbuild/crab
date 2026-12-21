@@ -72,17 +72,28 @@ pub(super) fn retire(
 
 pub(super) fn command(first: Value, runner: Value, until: i64) -> Value {
     let input = json!({"first": first, "runner":runner, "until":until});
-    json!([
+    job_command(&[
+        "/probe/runtime/bin/node",
+        "-e",
+        include_str!("shell.cjs"),
+        &input.to_string(),
+    ])
+}
+
+// gVisor's sentry and systrap threads share the 1,024-task host cgroup.
+// Bound the entire unprivileged job tree before it can starve the runtime.
+pub(super) fn job_command(args: &[&str]) -> Value {
+    let prefix = [
         "/usr/bin/env",
         "-i",
         "PATH=/usr/bin:/bin",
         "HOME=/tmp/job",
         "TMPDIR=/tmp/job",
-        "/probe/runtime/bin/node",
-        "-e",
-        include_str!("shell.cjs"),
-        input.to_string()
-    ])
+        "/usr/bin/prlimit",
+        "--nproc=400:400",
+        "--",
+    ];
+    json!([prefix.as_slice(), args].concat())
 }
 
 // Consume the exact refusal in the transaction that arms the next open.
@@ -190,12 +201,27 @@ pub(super) fn reconcile_open(
     })
 }
 
-pub(super) fn submitted(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Launch {
+    Prepare,
+    Retry,
+    Observe,
+}
+
+fn launch_state(checkpoint: Option<&Value>) -> Launch {
+    match checkpoint {
+        None => Launch::Prepare,
+        Some(saved) if saved.get("retry").is_some() => Launch::Retry,
+        Some(_) => Launch::Observe,
+    }
+}
+
+pub(super) fn launch(
     context: &Context,
     child: &SandboxAllocation,
-) -> <HandlerFuture<bool> as std::future::Future>::Output {
+) -> <HandlerFuture<Launch> as std::future::Future>::Output {
     let key = format!("actions/v1/command/{}", child.execution_scope);
-    Ok(context.storage()?.get_json(&key)?.is_some())
+    Ok(launch_state(context.storage()?.get_json(&key)?.as_ref()))
 }
 
 pub(super) struct Progress {
@@ -287,12 +313,13 @@ pub(super) fn resume(
     })
 }
 
-// One managed execution per generation. A persisted intent without an
-// observed launch remains uncertain until lease recovery retires the child.
+// One managed execution per generation. Only Cellar's typed capacity
+// refusal proves submission never reached the provider.
 pub(super) fn advance(
     context: &Context,
     child: SandboxAllocation,
     manifest: &str,
+    launch: Launch,
     cmd: Value,
 ) -> HandlerFuture<Option<Progress>> {
     let ctx = context.clone();
@@ -301,22 +328,50 @@ pub(super) fn advance(
         let storage = ctx.storage()?;
         let catalog = SandboxCatalog::open(&ctx)?;
         let key = format!("actions/v1/command/{}", child.execution_scope);
-        let Some(mut saved) = storage.get_json(&key)? else {
-            storage.put_json(
-                &key,
-                &json!({"input":input,"cursor":0,"data":"","index":0,"bytes":0}),
-            )?;
-            storage.sync().await?;
-            let mut request = input;
-            request["cmd"] = cmd;
-            catalog
-                .execute_child(&ctx, &child, "container.execution.submit", request)
-                .await?;
+        let checkpoint = storage.get_json(&key)?;
+        // Authority checks and staging can yield. Never turn an observation
+        // into a launch or reuse another turn's consumed retry permission.
+        if launch_state(checkpoint.as_ref()) != launch {
             return Ok(None);
-        };
-        if saved["input"] != input {
+        }
+        if checkpoint
+            .as_ref()
+            .is_some_and(|saved| saved["input"] != input)
+        {
             return Err(std::io::Error::other("Actions execution identity changed").into());
         }
+        let mut saved = match checkpoint {
+            Some(saved) if launch == Launch::Observe => saved,
+            pending => {
+                // Consume a proven refusal before crossing the launch gate. Losing
+                // the reply after sync must leave only an observation intent.
+                let argv = match pending {
+                    Some(mut saved) => saved["retry"].take(),
+                    None => cmd,
+                };
+                let mut intent = json!({"input":input,"cursor":0,"data":"","index":0,"bytes":0});
+                storage.put_json(&key, &intent)?;
+                storage.sync().await?;
+                let mut request = input;
+                request["cmd"] = argv.clone();
+                if let Err(error) = catalog
+                    .execute_child(&ctx, &child, "container.execution.submit", request)
+                    .await
+                {
+                    if error.downcast_ref::<SandboxFailure>().map(|f| f.kind)
+                        != Some(SandboxFailureKind::Capacity)
+                    {
+                        return Err(error);
+                    }
+                    // Cellar refused before creating the execution. Preserve the
+                    // exact staged inputs and deadline without repeating transfers.
+                    intent["retry"] = argv;
+                    storage.put_json(&key, &intent)?;
+                    storage.sync().await?;
+                }
+                return Ok(None);
+            }
+        };
         let status = catalog
             .execute_child(&ctx, &child, "container.execution.observe", input.clone())
             .await?;

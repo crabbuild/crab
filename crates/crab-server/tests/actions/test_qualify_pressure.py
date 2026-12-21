@@ -92,7 +92,7 @@ class Pressure(unittest.TestCase):
             pressure.main()
         inventory.assert_not_called()
 
-    def test_http_profiles_execute_only_the_selected_opt_in_test(self):
+    def test_opt_in_profiles_execute_only_the_selected_opt_in_test(self):
         self.enterContext(patch.object(pressure, "inventory", return_value=(set(), set())))
         self.binary.write_text(
             '#!/bin/sh\n'
@@ -101,11 +101,14 @@ class Pressure(unittest.TestCase):
             'while [ ! -e "$TMPDIR/synced" ]; do sleep 0.01; done\n'
         )
         synced = self.binary.with_name("synced")
-        for profile, test in [
-            ("push-filter", "push_filters_use_net_changes_even_after_an_intermediate_edit"),
-            ("rerun", "signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_separate"),
+        for profile, case in [
+            ("push-filter", "api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit"),
+            ("rerun", "api::actions::tests::signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_separate"),
+            ("compute-pids", "host::compute_runner_retires_at_pid_limit"),
+            ("compute-burst", "host::compute_runner_retires_after_pid_burst"),
+            ("compute-guarded", "host::compute_runner_preserves_runtime_headroom"),
+            ("spool", "host::exited_jobs_hold_both_output_slots_until_retirement"),
         ]:
-            case = f"api::actions::tests::{test}"
             args = ["qualify_pressure.py", str(self.binary), "--profile", profile]
             with self.subTest(profile=profile), patch.object(sys, "argv", args):
                 with patch.object(os, "fdatasync", lambda _: synced.touch(), create=True):
@@ -115,9 +118,9 @@ class Pressure(unittest.TestCase):
                     "--ignored", "--exact", case, "--test-threads=1", "--nocapture",
                 ])
 
-    def test_http_profiles_reject_an_unignored_test_before_docker_access(self):
+    def test_opt_in_profiles_reject_an_unignored_test_before_docker_access(self):
         inventory = self.enterContext(patch.object(pressure, "inventory"))
-        for profile, case in pressure.HTTP_PROBES.items():
+        for profile, case in pressure.OPT_IN_PROBES.items():
             args = ["qualify_pressure.py", "probe", "--profile", profile]
             with self.subTest(profile=profile), patch.object(sys, "argv", args):
                 with patch.object(subprocess, "check_output", side_effect=[f"{case}: test\n", ""]):

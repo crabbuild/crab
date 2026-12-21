@@ -113,7 +113,14 @@ impl Application for App {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
-            let parent = ctx.namespace("PARENTS")?.get_by_name("probe");
+            // A second parent exercises host-wide admission while the first
+            // still holds both of its own execution permits.
+            let owner = if request.url.split('/').nth(3) == Some("spool-next") {
+                "competitor"
+            } else {
+                "probe"
+            };
+            let parent = ctx.namespace("PARENTS")?.get_by_name(owner);
             Ok(Output::Http(parent.fetch(&ctx, request).await?))
         })
     }
@@ -159,16 +166,24 @@ const TASK_LIMIT: &str = r#"
 exec /probe/runtime/bin/node -e '
 const children = [];
 const spawn = require("node:child_process").spawn;
-// Keep every leaf alive, but let the runtime finish each spawn before
-// the next. A burst of transient startup threads is a different workload.
+// The paced case lets startup threads settle. The burst yields only
+// after the first refusal so its asynchronous error can reach the parent.
 async function load() {
+    if (process.argv[1] === "guarded") {
+        const limits = require("node:fs").readFileSync("/proc/self/limits", "utf8");
+        require("node:assert").match(limits, /^Max processes\s+400\s+400\s+processes/m);
+    }
     let refused;
     try {
         for (let i = 0; i < 1024; ++i) {
             const child = spawn("/bin/sleep", ["60"], {stdio:"ignore"});
             child.on("error", error => { refused = error.code; });
             if (child.pid) children.push(child);
-            await new Promise(resolve => setTimeout(resolve, 5));
+            if (process.argv[1] === "tasks") {
+                await new Promise(resolve => setTimeout(resolve, 5));
+            } else if (!child.pid) {
+                await new Promise(resolve => setImmediate(resolve));
+            }
             if (!child.pid || refused) break;
         }
     } catch (error) {
@@ -179,7 +194,7 @@ async function load() {
     setTimeout(() => process.exit(1), 30000);
 }
 load();
-'
+' "$1"
 "#;
 
 const WORKFLOW: &str = r#"
@@ -333,9 +348,15 @@ impl Cell for Parent {
                             runner,
                             i64::try_from(now.as_millis())? + 10_000,
                         );
-                        assert!(executor::advance(&ctx, child, &manifest, cmd)
-                            .await?
-                            .is_none());
+                        assert!(executor::advance(
+                            &ctx,
+                            child,
+                            &manifest,
+                            executor::Launch::Prepare,
+                            cmd
+                        )
+                        .await?
+                        .is_none());
                         json!(true)
                     }
                     "observe" if name == "partition" => {
@@ -353,10 +374,11 @@ impl Cell for Parent {
                         let child = catalog.get(&ctx, name)?.unwrap();
                         let until = storage.get_json("until")?.unwrap().as_i64().unwrap();
                         let cmd = executor::command(step, runner, until);
-                        let submitted = executor::submitted(&ctx, &child)?;
-                        match executor::advance(&ctx, child.clone(), &manifest, cmd).await? {
+                        let launch = executor::launch(&ctx, &child)?;
+                        match executor::advance(&ctx, child.clone(), &manifest, launch, cmd).await?
+                        {
                             Some(progress) if progress.index == 0 => {
-                                assert!(submitted);
+                                assert_eq!(launch, executor::Launch::Observe);
                                 assert!(progress.remainder.is_none());
                                 assert_eq!(progress.observation["env"]["VALUE"], "ok");
                                 executor::resume(&ctx, child, 0, json!({"count":2,"step":{"run":"test -s Cargo.lock && touch next"}})).await?;
@@ -383,10 +405,13 @@ impl Cell for Parent {
                 "failure" | "sealed" | "retired" => "echo started; sleep 3; exit 23",
                 "node" | "broken" => NODE,
                 "pressure" | "oom" => PRESSURE,
-                "tasks" => TASK_LIMIT,
+                "tasks" | "burst" | "guarded" => TASK_LIMIT,
                 "lease" | "cancel" => "sleep 120 & echo child-started; wait",
                 "timeout" => "sleep 120",
                 "lost" => "echo unread; sleep 120",
+                "spool-out" => "head -c 6291456 /dev/zero",
+                "spool-err" => "head -c 6291456 /dev/zero >&2",
+                "spool-next" => "echo reused",
                 "overflow" => "head -c 9437184 /dev/zero; sleep 120",
                 _ => return Ok(Output::Done),
             };
@@ -400,7 +425,12 @@ impl Cell for Parent {
                     address.ip().to_string(),
                     address.port().to_string()
                 ])
-            } else if matches!(name, "node" | "broken" | "pressure" | "oom") {
+            } else if name == "guarded" {
+                executor::job_command(&["/bin/sh", "-c", script, "probe", "guarded"])
+            } else if matches!(
+                name,
+                "node" | "broken" | "pressure" | "oom" | "tasks" | "burst"
+            ) {
                 let case = match name {
                     "node" => "branch_moved",
                     "broken" => "broken_test",
@@ -635,6 +665,39 @@ impl Cell for Parent {
                     "open" => {
                         input = json!({});
                         "container.capabilities"
+                    }
+                    "submit" if name == "spool-next" => {
+                        // Only the first alarm has the staged command. On subsequent
+                        // turns the executor must use its saved, refused submission.
+                        let launch = executor::launch(&ctx, &child)?;
+                        let cmd = match launch {
+                            executor::Launch::Prepare => command,
+                            executor::Launch::Retry => Value::Null,
+                            executor::Launch::Observe => panic!("unexpected resubmission"),
+                        };
+                        assert!(
+                            executor::advance(&ctx, child.clone(), &manifest, launch, cmd)
+                                .await?
+                                .is_none()
+                        );
+                        if executor::launch(&ctx, &child)? == executor::Launch::Retry {
+                            // Simulate an observer that yielded before the refusal.
+                            assert!(executor::advance(
+                                &ctx,
+                                child.clone(),
+                                &manifest,
+                                executor::Launch::Observe,
+                                Value::Null
+                            )
+                            .await?
+                            .is_none());
+                            assert_eq!(executor::launch(&ctx, &child)?, executor::Launch::Retry);
+                            return Ok(Output::Http(
+                                http::Response::from_json(&SandboxFailureKind::Capacity)?
+                                    .into_http(&ctx)?,
+                            ));
+                        }
+                        "container.execution.observe"
                     }
                     "submit" => {
                         if matches!(name, "timeout" | "lease") {
@@ -895,6 +958,22 @@ async fn admit(client: &reqwest::Client, address: &str, name: &str) {
     }
 }
 
+// Only synthetic fixture output enters this immutable test sink. Sync
+// the frame and its directory entry before allowing Cellar to evict it.
+fn commit_frame(logs: &Path, name: &str, sequence: u64, page: &Value) -> (Vec<u8>, String) {
+    assert_eq!(page["sequence"], sequence);
+    let raw = STANDARD.decode(page["data"].as_str().unwrap()).unwrap();
+    let chunk = digest(&raw);
+    assert_eq!(page["chunk_digest"], chunk);
+    let bytes = serde_json::to_vec(page).unwrap();
+    let mut entry = fs::File::create_new(logs.join(format!("{name}-{sequence}"))).unwrap();
+    entry.write_all(&bytes).unwrap();
+    entry.sync_all().unwrap();
+    fs::File::open(logs).unwrap().sync_all().unwrap();
+    let ack = format!("ack/{sequence}/{chunk}/{}", digest(&bytes));
+    (raw, ack)
+}
+
 const SETTLE_BUDGET: Duration = Duration::from_secs(80);
 
 async fn exercise(
@@ -939,7 +1018,7 @@ async fn exercise(
             .parse::<u64>()
             .unwrap()
     };
-    let initial_refusals = (name == "tasks").then(refusals);
+    let initial_refusals = matches!(name, "tasks" | "burst" | "guarded").then(refusals);
     let listener = if name == "workflow" {
         assert_eq!(
             call(client, address, "cancel", "open").await,
@@ -1010,22 +1089,12 @@ async fn exercise(
             }
             let page = request(&format!("read/{cursor}")).await;
             cursor += 1;
-            assert_eq!(page["sequence"], cursor);
-            let raw = STANDARD.decode(page["data"].as_str().unwrap()).unwrap();
-            let chunk = digest(&raw);
-            assert_eq!(page["chunk_digest"], chunk);
+            let (raw, ack) = commit_frame(logs, name, cursor, &page);
             match page["channel"].as_str().unwrap() {
                 "stdout" => stdout.extend_from_slice(&raw),
                 "stderr" => stderr.extend_from_slice(&raw),
                 other => panic!("unexpected stream {other}"),
             }
-            // Only synthetic fixture output enters this local immutable test sink.
-            let bytes = serde_json::to_vec(&page).unwrap();
-            let mut entry = fs::File::create_new(logs.join(format!("{name}-{cursor}"))).unwrap();
-            entry.write_all(&bytes).unwrap();
-            entry.sync_all().unwrap();
-            fs::File::open(logs).unwrap().sync_all().unwrap();
-            let ack = format!("ack/{cursor}/{chunk}/{}", digest(&bytes));
             let receipt = request(&ack).await;
             assert_eq!(receipt["sequence"], cursor);
             if cursor == 1 {
@@ -1049,13 +1118,22 @@ async fn exercise(
             if let Some(initial) = initial_refusals.filter(|_| stdout.ends_with(b"\n")) {
                 let line = std::str::from_utf8(&stdout).unwrap().trim();
                 let (children, errno) = line.split_once(' ').unwrap();
-                assert!((1..1024).contains(&children.parse::<u64>().unwrap()));
-                assert!(matches!(errno, "EAGAIN" | "ENOMEM"), "{line}");
-                // The guest error alone cannot distinguish PID limits from
-                // memory pressure. Require a new kernel refusal on this child.
+                let children = children.parse::<u64>().unwrap();
                 let hits = refusals().checked_sub(initial).unwrap();
-                assert!(hits > 0);
-                println!("tasks children={children} errno={errno} pids_limit_hits={hits}");
+                if name == "guarded" {
+                    assert!((350..400).contains(&children), "{line}");
+                    assert_eq!(errno, "EAGAIN");
+                    assert_eq!(hits, 0);
+                    let peak = usage("pids.peak");
+                    assert!(peak < 1024);
+                    println!("guarded peak_host_tasks={peak}");
+                } else {
+                    // A guest error alone cannot prove the kernel refused a task.
+                    assert!((1..1024).contains(&children));
+                    assert!(matches!(errno, "EAGAIN" | "ENOMEM"), "{line}");
+                    assert!(hits > 0);
+                }
+                println!("{name} children={children} errno={errno} pids_limit_hits={hits}");
                 let cancelled = request("cancel").await;
                 assert_eq!(cancelled["target"], *target);
                 assert_eq!(cancelled["cancel_requested"], true);
@@ -1162,7 +1240,10 @@ async fn exercise(
     }
     // Collection failure is recorded before the asynchronous stop. Prove that
     // stop independently so deletion cannot conceal a missed cancellation.
-    if matches!(name, "cancel" | "overflow" | "pressure" | "oom" | "tasks") {
+    if matches!(
+        name,
+        "cancel" | "overflow" | "pressure" | "oom" | "tasks" | "burst" | "guarded"
+    ) {
         let stop = std::time::Instant::now() + Duration::from_secs(10);
         while !docker(&["ps", "--quiet", "--filter", &format!("id={id}")]).is_empty() {
             if std::time::Instant::now() >= stop {

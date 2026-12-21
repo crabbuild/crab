@@ -338,8 +338,10 @@ pub(super) async fn drive(
         assignment: assignment.clone(),
         evidence: Evidence::Catalog(child.clone()),
     };
-    let submitted = executor::submitted(context, &child).map_err(Error::sdk)?;
-    if submitted && Box::pin(heartbeat(context, host, &permit, lease)).await? {
+    let launch = executor::launch(context, &child).map_err(Error::sdk)?;
+    if launch == executor::Launch::Observe
+        && Box::pin(heartbeat(context, host, &permit, lease)).await?
+    {
         // Never report completion using the sequence from before renewal.
         storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
         return Ok(());
@@ -348,7 +350,7 @@ pub(super) async fn drive(
     if step["step"]["uses"]
         .as_str()
         .is_some_and(|s| s.starts_with("actions/checkout@"))
-        && !submitted
+        && launch == executor::Launch::Prepare
     {
         let (source, renewed) = Box::pin(stage_checkout(context, host, &permit, lease)).await?;
         step["source"] = source;
@@ -361,7 +363,7 @@ pub(super) async fn drive(
             return Ok(());
         }
     }
-    if !submitted {
+    if launch == executor::Launch::Prepare {
         Box::pin(super::artifact_transfer::stage(
             context, host, &permit, &mut lease, 0, &mut step,
         ))
@@ -369,16 +371,21 @@ pub(super) async fn drive(
         // A lost submit reply must never leave an unguarded command. Arm
         // the child host before crossing the managed execution boundary.
         deliver_lease(context, host, &child, lease.until).await?;
-        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
-            || lease.until <= unix_now_ms()?
-        {
-            return Ok(());
-        }
+    }
+    // Capacity retries keep the original signed expiry. Only an observed
+    // running command can renew after staging.
+    if launch != executor::Launch::Observe
+        && (authority(context, &assignment).await?
+            != Some((Evidence::Catalog(child.clone()), lease))
+            || lease.until <= unix_now_ms()?)
+    {
+        return Ok(());
     }
     let cmd = executor::command(step, runner.clone(), lease.until);
-    let Some(mut progress) = executor::advance(context, child.clone(), &assignment.manifest, cmd)
-        .await
-        .map_err(Error::sdk)?
+    let Some(mut progress) =
+        executor::advance(context, child.clone(), &assignment.manifest, launch, cmd)
+            .await
+            .map_err(Error::sdk)?
     else {
         return Ok(());
     };
