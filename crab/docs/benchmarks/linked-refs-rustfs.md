@@ -343,6 +343,74 @@ write. The final tip, 59 audit events, remote fsck and a fresh clone with
 strict Git fsck all verified. This smoke check did not repeat the timing
 experiments.
 
+### Conditional write costs
+
+Repeat the 500-update fixture above on two fresh RustFS prefixes. Compare
+the restore guard with the write-only release SHA-256
+`e8d4592461370d43c95e5bd8388218ddd3f83b3b7fb4e26a0202bdf3f446d5b8`.
+The second build shares the static-key S3 connection pool and defers
+BLAKE3 until staging, conflict resolution or readback needs it.
+
+| Stream | GET | PUT | Mean requests | Median / p95 | Sent / received MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Restore guard | 82 | 1,000 | 2.164 | 702 / 1,684 ms | 41.81 / 0.070 |
+| Write changes | 70 | 1,000 | 2.140 | 547 / 1,677 ms | 41.80 / 0.061 |
+
+Every update used two or four requests. The median fraction spent on
+the two PUTs was 94.8% and 95.0% respectively. The second run's median
+capsule and ref PUTs were 253 and 219 ms. Shared disk load varied.
+The separate runs cannot attribute the median improvement to the client
+changes. Neither run met the latency targets.
+
+An isolated optimized Rust probe timed two BLAKE3 1.8.9 passes over the
+same resident buffer. After four warmups, the median of 31 pairs was
+24 µs at 10 KiB, 4.19 ms at 2 MiB and 65.55 ms at 32 MiB. These are
+CPU work estimates for the passes removed on a verified origin create.
+They exclude request signing, transport and provider durability waits.
+
+Both streams verified 502 audit events, remote fsck, incremental fetch
+and cold clone. Strict Git fsck passed and all 1,666 reachable IDs
+matched the writer in both readers.
+
+A separate trial alternated the first writer for each of the same 21
+merges. Each writer sent 37.00 MB in 42 PUTs and issued 22 GETs. The
+updated writer was faster on 10 pairs, with a median paired slowdown
+of 9 ms. The two medians were 1,042 and 1,478 ms. Subtracting proxy
+request time gave medians of 480 and 331 ms, including local scheduling.
+Both tips matched and both writers verified 23 audit events.
+
+### Fetch range consolidation
+
+Compare the restore guard with the combined release SHA-256
+`a21fe3b7f4d163b608d71e55d126cdae6e523616c1f8945dfb07b9728efa3753`.
+Use the restore guard's remote after 502 publications and a fresh reader per pull.
+Start at the registration commit for 500 updates or the penultimate
+commit for one. List refs, pull main with fast-forward only, fetch
+unchanged, then verify the tip, reachable IDs and strict Git fsck.
+
+| Updates | Build | Range GETs | All requests | Response bytes | Wall time |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Restore guard | 1,238 | 1,247 | 3,235,340 | 7.90 s |
+| 1 | Combined | 1,005 | 1,014 | 2,980,140 | 7.46 s |
+| 500 | Restore guard | 2,006 | 2,015 | 40,337,501 | 14.80 s |
+| 500 | Combined | 1,602 | 1,611 | 40,349,028 | 30.14 s |
+| 500 | Combined repeat | 1,627 | 1,636 | 40,353,493 | 15.95 s |
+
+Each pull also issued four ordinary GETs, two LISTs and three PUTs,
+including one conditional conflict. No HEAD or DELETE occurred. Unchanged
+fetches used seven or nine requests depending on read admission retries.
+Every reader verified the same 1,666 objects. An independent empty-cache
+clone of the write trial's prefix also passed strict Git fsck and matched
+the complete object set.
+
+The single update avoided 232 unrelated index probes and fetched the
+selected pack and index together. All 502 control and visibility pairs
+still cost 1,004 ranges. Both large pulls combined 479 small packs with
+their indexes. The bounded pack cache missed again for 77 and 102 bodies,
+adding 13,755 and 18,220 range bytes. Reuse saves requests without
+changing stored objects. Wall time varied and the 500-update runs were
+slower than the baseline.
+
 ## Full replay reproduction
 
 Build from the working tree on `f775c396414` with
