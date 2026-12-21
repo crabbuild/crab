@@ -131,6 +131,7 @@ http://{address} {{
                 counts["clock_us"] += micros
             if event["status"] == 412:
                 counts["preconditions"] += 1
+                counts[f"preconditions_{category}"] += 1
                 counts["precondition_us"] += micros
             traffic.storage_ms.append(1000 * event["duration"])
             counts["out_bytes"] += event["size"]
@@ -138,6 +139,11 @@ http://{address} {{
             if "/v2/" in unquote(request["uri"]):
                 counts[f"v2_{method}"] += 1
             if method == "PUT":
+                counts[f"puts_{category}"] += 1
+                if "If-None-Match" in request["headers"]:
+                    counts[f"creates_{category}"] += 1
+                elif "If-Match" in request["headers"]:
+                    counts[f"updates_{category}"] += 1
                 if "/v2/transactions/records/" in uri.path:
                     counts["activation_put"] += 1
                 elif "/v2/transactions/committed/" in uri.path:

@@ -128,11 +128,16 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         counts = None
         if traffic:
             time.sleep(0.3)
-            counts = traffic.counts - before
+            end = traffic.counts.copy()
+            counts = end - before
             counts["receive_pack_http_200"] = traffic.receives - receives
             counts["http_errors"] = traffic.http_errors - errors
             durations = traffic.storage_ms[storage_start:]
             counts["storage_ms"] = percentiles(durations) if durations else []
+            if args.settle_seconds:
+                # Keep delayed maintenance visible without changing the active sample.
+                time.sleep(args.settle_seconds)
+                counts.update({f"tail_{k}": v for k, v in (traffic.counts - end).items()})
         metrics = {k: v for k, v in result.items() if isinstance(v, (int, float))}
         print(json.dumps(dict(target=name, storage=counts, **metrics)), flush=True)
         if not result["ok"] or result["ok"] != result["pushes"] or result["cancelled"]:
@@ -216,10 +221,11 @@ if __name__ == "__main__":
     parser.add_argument("--writers", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--settle-seconds", type=int, default=0, help="Sample idle storage traffic after each Crab level")
     parser.add_argument("--bin", type=Path, default=Path("target/debug"))
     args = parser.parse_args()
-    if not __debug__ or min(args.writers) < 1 or args.seconds < 1 or args.warmup < 0:
-        parser.error("Require assertions, positive writers and seconds, and nonnegative warmup")
+    if not __debug__ or min(args.writers) < 1 or args.seconds < 1 or min(args.warmup, args.settle_seconds) < 0:
+        parser.error("Require assertions, positive writers and seconds, and nonnegative warmup and settle times")
     if len(set(args.writers)) != len(args.writers):
         parser.error("Writer levels must be distinct")
     for target in args.targets:
