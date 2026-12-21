@@ -200,6 +200,16 @@ For an interrupted delivery, **Review and resend** opens the last unread message
 
 Use Ctrl in place of ⌘ on other platforms. The Desktop launcher also lists open task tabs with their repository and branch.
 
+#### Continue in a provider terminal
+
+When a managed task finishes, select **Resume in [provider]** beside **Changes** in its tab or in **Agent runs**. Crab shows this action when the original CLI is enabled, executable and has a recorded session ID. The provider opens its interactive terminal in the same checkout. Select the task name above the terminal to return to the report. Choose **Show [provider]** to switch back.
+
+- Codex, Claude Code, Pi, OpenCode and Antigravity each use their own session history. If no ID was recorded, **New session** starts a fresh conversation. A provider may ask you to trust the checkout or sign in. If it cannot find the session, check its local history.
+- The arrow appears when other agents are available. If the original CLI is missing or disabled, use **Open in** to select an available agent. Switching agents starts a new conversation in the same checkout. Crab does not send the previous transcript, model or instructions.
+- Interact directly with the CLI. The original task keeps its original report. Close the interactive terminal before starting another managed turn or integrating. Refresh **Changes** to inspect edits since exit.
+
+Background tasks use structured CLI output. Long tool results are shortened in the tab. Use `crab agent read audit --lines 100` from the owning terminal to inspect recent output for a task named `audit`.
+
 #### Switch between a task and its worktree
 
 1. Open **Agent runs**. Each parent terminal lists its open tasks. Select a task name to focus its existing tab, including in another pane.
@@ -233,7 +243,7 @@ A lost process without a recorded exit appears as **Interrupted**. Desktop never
 #### Review and integrate
 
 1. Open **Agent runs → Changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip captured at process exit. Each run retains up to 16 task ranges with up to 256 local path statuses each. Working changes can include other contributors’ edits. Shared checkouts show working changes only.
-2. Select the parent terminal. To follow up, choose **Resume**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
+2. To delegate another managed turn, select the parent terminal and choose **Follow up** in **Agent runs**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
 3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. The confirmation shows check status, reviewer scope, overlaps and storage counts for the task. Expand **Resulting changes** to see the predicted diff against the destination. A cherry-pick previews only the chosen single-parent commit. Desktop blocks predicted conflicts and rechecks the tree, branch tips and evidence after confirmation. Resolve conflicts in Git.
 
 To publish instead, choose **Create PR**. Review the base, title and editable draft. It includes committed changes, checks, storage notes and reviewer status. Check the text for sensitive details. Desktop includes content verification results from this review for committed pointers. It omits agent conversations and finding text. **Push and create** requires a separate push confirmation. If PR creation fails after the push, the branch remains on origin.

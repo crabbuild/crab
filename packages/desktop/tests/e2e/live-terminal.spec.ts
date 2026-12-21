@@ -7,7 +7,12 @@ import path from "node:path";
 import { desktopApp } from "./native-app";
 import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
 
-test("installed agent CLIs report from separate background worktrees", async () => {
+test("installed agent CLIs report from separate background worktrees", () => liveTerminal());
+for (const agent of ["codex", "claude"] as const) {
+  test("interactive resume with " + agent, () => liveTerminal(agent));
+}
+
+async function liveTerminal(interactiveAgent?: "codex" | "claude") {
   test.skip(process.env.CRAB_LIVE_AGENTS !== "1" || process.platform === "win32", "Uses signed-in local CLI accounts and provider quota");
   test.setTimeout(480_000);
   const model = process.env.CRAB_TEST_CODEX_MODEL;
@@ -65,6 +70,79 @@ test("installed agent CLIs report from separate background worktrees", async () 
       if (approve && !output.startsWith("{")) throw new Error(output.slice(0, 200));
       if (output.startsWith("{") && JSON.parse(output).code) throw new Error(JSON.parse(output).message);
       return output;
+    }
+    if (interactiveAgent) {
+      const name = "check-" + interactiveAgent;
+      const word = randomUUID().slice(0, 8);
+      const provider = interactiveAgent === "codex" ? "Codex" : "Claude Code";
+      const selected = interactiveAgent === "codex" && model ? "--model " + model + " " : "";
+      await run("crab agent run --bg --name " + name + " " + selected + interactiveAgent +
+        " 'Remember the word " + word + " for my next question. Answer ready-" + word + ". Do not edit files or use tools.'", true);
+      const taskTabs = page.locator("[data-tab-id][data-session-type]");
+      const original = taskTabs.filter({ hasText: name }).first();
+      await expect(original.locator('[data-program-state="done"]')).toBeVisible({ timeout: 100000 });
+      await original.click();
+      const header = page.getByRole("navigation", { name: "Agent task" });
+      const resume = header.getByRole("button", { name: "Resume in " + provider });
+      await expect(resume).toBeVisible();
+      await page.screenshot({ path: test.info().outputPath(name + "-finished.png") });
+      const alternatives = (await page.evaluate(() => window.crab.termAgentList()))
+        .filter(agent => agent.available && agent.name !== provider);
+      if (alternatives.length) {
+        await header.getByRole("button", { name: "Open " + name + " with another agent" }).click();
+        await expect(page.getByRole("menuitem")).toHaveText(alternatives.map(agent => agent.name));
+        await page.screenshot({ path: test.info().outputPath(name + "-agents.png") });
+        await page.keyboard.press("Escape");
+      }
+      const capture = await page.evaluateHandle(() => {
+        const data = new Map<string, string>();
+        const stop = window.crab.onTermData(({ id, data: chunk }) => data.set(id, ((data.get(id) ?? "") + chunk).slice(-200000)));
+        return { data, stop };
+      });
+      await resume.click();
+      const interactive = taskTabs.filter({ hasText: provider + " · " + name });
+      await expect(interactive).toHaveCount(1);
+      const id = await interactive.getAttribute("data-tab-id");
+      const contains = (value: string) => capture.evaluate(({ data }, { id, value }) =>
+        (data.get(id ?? "") ?? "").replace(/\x1b\[[0-9;?]*[a-zA-Z]|\s/g, "").includes(value.replace(/\s/g, "")), { id, value });
+      try {
+        const trust = interactiveAgent === "codex" ? "Trust and continue" : "Yes, I trust this repository";
+        await expect.poll(async () => await contains(word) || await contains(trust), { timeout: 30000 }).toBe(true);
+        if (!await contains(word)) {
+          // Only accept the trust prompt for this test's disposable repository.
+          expect(await contains(path.basename(root))).toBe(true);
+          await terminal.focus();
+          if (interactiveAgent === "claude") {
+            // Wait for the picker to finish painting before moving its selection.
+            await expect.poll(() => contains("enter to confirm")).toBe(true);
+            await page.keyboard.press("ArrowDown", { delay: 200 });
+          }
+          await page.keyboard.press("Enter");
+          await expect.poll(() => contains(word), { timeout: 30000 }).toBe(true);
+        }
+        await header.getByRole("button", { name, exact: true }).click();
+        await header.getByRole("button", { name: "Show " + provider }).click();
+        await expect(interactive).toHaveCount(1);
+        await terminal.focus();
+        // Pace keystrokes so the provider can distinguish Enter from a pasted newline.
+        await page.keyboard.type("Reply only memory-WORD using the word from before. No tools.", { delay: 45 });
+        await page.keyboard.press("Enter");
+        // A TUI can repaint the answer in fragments. Search the rendered buffer.
+        await page.getByRole("button", { name: "Find", exact: true }).click();
+        const search = page.getByPlaceholder("Search terminal…");
+        await search.fill("memory-" + word);
+        await expect.poll(async () => {
+          await search.press("Enter");
+          return page.getByText("Match found", { exact: true }).isVisible();
+        }, { timeout: 65000 }).toBe(true);
+        await search.press("Escape");
+        console.log(provider, "interactive recall passed");
+      } finally {
+        await page.screenshot({ path: test.info().outputPath(name + "-interactive.png") });
+        await capture.evaluate(({ stop }) => stop());
+        await capture.dispose();
+      }
+      return;
     }
     expect(await run("crab status --help")).toContain("crab status");
     const cli = "crab agent ";
@@ -271,4 +349,4 @@ test("installed agent CLIs report from separate background worktrees", async () 
     await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
-});
+}

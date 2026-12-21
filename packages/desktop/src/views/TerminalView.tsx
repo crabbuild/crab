@@ -1,3 +1,4 @@
+import type { DetectedAgent } from "../../services/terminal-agent-command";
 import { providerFor, type Provider } from "../../services/terminal-providers";
 import { detach, dragOut } from "../lib/detach";
 import { EditorTerminal, DockControls, type AgentSource } from "../components/EditorTerminal";
@@ -1642,6 +1643,19 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     setSessionsManagerOpen(false);
   }
 
+  async function openInteractive(run: AgentRun, paneId: string, other?: DetectedAgent) {
+    if (!repo.path || repo.is_remote) return;
+    try {
+      const id = await helpers.openInteractive(run, repo.repo_id, repo.path, other, profile => {
+        if (!prevVisibleRef.current || !findLeaf(splitTreeRef.current, paneId)) throw new Error("Terminal pane closed");
+        return spawnTab(paneId, undefined, { ...profile, shell: "" }, "in-process");
+      });
+      if (id) focusOpenTab(id);
+    } catch (error) {
+      publishToast({ kind: "error", title: "Cannot open interactive session", body: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
   async function visitTask(run: OpenRun) {
     if (!onVisitTask || visiting.current) return;
     visiting.current = true;
@@ -2429,7 +2443,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   useEffect(() => {
     const off = ptyIpc.onExit(async ({ id, exitCode }) => {
       const t = terminalsRef.current.get(id);
-      const message = "\r\n\x1b[90m[Process exited with code " + exitCode + "]\x1b[0m\r\n";
+      const message = helpers.owns(id) && exitCode === 0 ? "" :
+        "\r\n\x1b[90m[Process exited with code " + exitCode + "]\x1b[0m\r\n";
       t?.status.prompt();
       t?.vt.write(message);
       helpers.finishPreset(id, exitCode);
@@ -2582,7 +2597,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     return () => window.removeEventListener("keydown", jump, true);
   }, [visible, pane, tasks, attention, repo.repo_id, dock?.active, local]);
   const reviewing = runs.find(run => run.runId === runReview?.runId);
-  const canAct = foreground && (!reviewing || !("ownerTabId" in reviewing) || reviewing.ownerTabId === foreground);
+  const canAct = foreground && !reviewing?.interactiveTab && (!reviewing || !("ownerTabId" in reviewing) || reviewing.ownerTabId === foreground);
   const openTerminalTabs = leaves.flatMap((leaf) =>
     leaf.tabs.map((tab) => ({ paneId: leaf.id, tab: tab as TermTab })),
   );
@@ -2620,7 +2635,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         onStart={startAgent} onClose={() => setComposer(undefined)} />}
       {visible && preview && runReview === undefined && <AgentPeek key={preview.tabId} run={preview} owner={persistenceKey}
         mailbox={reportOwner === preview.ownerTabId ? helpers : undefined}
-        onResume={foreground === preview.ownerTabId && preview.state === "exited" && preview.session && preview.branch
+        onResume={!preview.interactiveTab && foreground === preview.ownerTabId && preview.state === "exited" && preview.session && preview.branch
           ? text => { setPeek(undefined); void continueRun(preview, true, false, text?.slice(0, 600)); } : undefined}
         onMessage={foreground === preview.ownerTabId && preview.state === "running" ? async (action, questionId) => {
           setPeek(undefined);
@@ -2642,7 +2657,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         onVisit={onVisitTask && (() => { setPeek(undefined); void visitTask(preview); })}
         onReview={() => { setPeek(undefined); setRunReview(preview); }} />}
       {visible && runReview !== undefined && (
-        <TerminalRuns onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
+        <TerminalRuns onInteractive={(run, other) => void openInteractive(run, activePaneId, other)} onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
           onFocus={focusOpenTab} onVisit={onVisitTask && visitTask}
           reports={reportOwner ? helpers.reports(reportOwner) : []}
           onRead={id => { if (reportOwner) helpers.receive(reportOwner, id); }}
@@ -3140,7 +3155,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
             onResize={(id, sizes) => setSplitTree(tree => updateBranchSizes(tree, id, sizes))}
             root={splitTree}
             renderLeaf={(leaf) => {
-              const task = runs.find((run): run is OpenRun => "tabId" in run && run.tabId === leaf.activeTab);
+              const task = tasks.find(run => run.tabId === leaf.activeTab || run.interactiveTab?.id === leaf.activeTab);
               const parent = task && tabs.find(tab => tab.id === task.ownerTabId);
               // Build a map of tab ID → resolvedSessionType for this leaf's tabs.
               const sessionTypes = new Map<string, "daemon" | "in-process">();
@@ -3169,7 +3184,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 onSplitDown={() => splitPane("vertical", leaf.id)}
                 onClose={getAllLeaves(splitTree).length > 1 ? () => removePane(leaf.id) : undefined}
                 onSetActiveTab={selectTab}
-                taskBreadcrumb={task && parent && <TaskBreadcrumb run={task} parent={parent}
+                taskBreadcrumb={task && parent && <TaskBreadcrumb run={task} parent={parent} interactive={task.tabId !== leaf.activeTab} onInteractive={(run, other) => void openInteractive(run, leaf.id, other)}
                   onVisit={onVisitTask && visitTask} onFocus={focusOpenTab} onSelect={setRunReview} />}
                 onRenameTab={renameTab}
                 renamingTab={renamingTab}
