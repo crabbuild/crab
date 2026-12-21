@@ -530,7 +530,7 @@ impl Read for PrepareStep {
 // attempt-specific values back into the approved definition or its digest.
 fn runtime_plan(ctx: &Transaction<'_>, run: &Run) -> Result<Plan> {
     let mut plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
-    plan.bind_identity(run.key);
+    plan.bind_identity(run.key, &run.commit);
     if let Some(pull) = &run.pull {
         plan.bind_pull(pull, &run.commit);
     }

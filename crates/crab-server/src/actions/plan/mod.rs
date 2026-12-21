@@ -47,8 +47,10 @@ pub(crate) struct Concurrency {
 }
 
 impl Plan {
-    pub(crate) fn bind_identity(&mut self, key: crate::cells::actions::Key) {
+    pub(crate) fn bind_identity(&mut self, key: crate::cells::actions::Key, commit: &str) {
         self.github.extend([
+            ("sha".into(), Value::from(commit)),
+            ("workspace".into(), Value::from(runtime::WORKSPACE)),
             ("run_id".into(), Value::from(key.run_id())),
             ("run_attempt".into(), Value::from(key.attempt.to_string())),
         ]);
@@ -67,7 +69,6 @@ impl Plan {
                     "ref_name".into(),
                     Value::from(reference.trim_start_matches("refs/")),
                 ),
-                ("sha".into(), Value::from(commit)),
                 ("event.action".into(), Value::from("checks_requested")),
                 ("event.merge_group.head_sha".into(), Value::from(commit)),
                 ("event.merge_group.head_ref".into(), Value::from(reference)),
@@ -84,7 +85,6 @@ impl Plan {
                 "ref_name".into(),
                 Value::from(format!("{}/merge", pull.number)),
             ),
-            ("sha".into(), Value::from(commit)),
             ("event.action".into(), Value::from(pull.activity.name())),
             ("event.number".into(), Value::from(pull.number)),
             (
@@ -257,7 +257,7 @@ fn run_options(options: &Fields, scope: &condition::Context<'_>) -> Check<()> {
     }
     if let Some(v) = options.get("working-directory")
         && let Some(path) = scope.template(v)?
-        && !path.as_str().is_some_and(workspace_directory)
+        && path.as_str().and_then(run_directory).is_none()
     {
         return Err("invalid working directory");
     }
@@ -318,6 +318,13 @@ fn workspace_directory(path: &str) -> bool {
         && path.len() <= 512
         && path.split('/').count() <= 16
         && path.split('/').all(|part| part.len() <= 255)
+}
+
+// Only the sandbox workspace may prefix an absolute working directory.
+// Keep the command protocol relative so the collector checks every component.
+fn run_directory(path: &str) -> Option<&str> {
+    let path = runtime::relative_to(path, runtime::WORKSPACE).unwrap_or(path);
+    workspace_directory(path).then_some(path)
 }
 
 pub(crate) fn artifact_path(path: &str) -> bool {
@@ -726,9 +733,11 @@ impl Builder<'_> {
             inputs::resolve(on, "workflow_dispatch", args)?
         };
         if prefix.is_empty() {
-            let name = doc
-                .get("name")
-                .map_or(Ok(path), |v| v.as_str().ok_or("invalid workflow name"))?;
+            let name = doc.get("name").map_or(Ok(path), |v| {
+                v.as_str()
+                    .filter(|s| !s.contains('\0') && s.len() <= 16 * 1024)
+                    .ok_or("invalid workflow name")
+            })?;
             self.plan
                 .github
                 .insert("workflow".into(), Value::from(name));

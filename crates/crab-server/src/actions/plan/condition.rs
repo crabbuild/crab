@@ -139,7 +139,7 @@ impl Context<'_> {
                 (event, name),
                 (
                     "pull_request" | "merge_group",
-                    "ref" | "ref_name" | "sha" | "event.action"
+                    "ref" | "ref_name" | "event.action"
                 ) | (
                     "pull_request",
                     "event.number" | "event.pull_request.head.sha" | "event.pull_request.base.sha"
@@ -433,10 +433,12 @@ impl<'a> Evaluation<'a> {
                     }
                 }
                 let token = path.join(".").to_ascii_lowercase();
-                // Run IDs are assigned after admission. Defer templates and
-                // step conditions, but never leave a job predicate waiting on one.
-                if matches!(token.as_str(), "github.run_id" | "github.run_attempt")
-                    && (!self.allow_status || self.context.step.is_some())
+                // Only an admitted attempt supplies these fields. A preview
+                // must never leave a job predicate waiting for execution.
+                if matches!(
+                    token.as_str(),
+                    "github.run_id" | "github.run_attempt" | "github.sha" | "github.workspace"
+                ) && (!self.allow_status || self.context.step.is_some())
                 {
                     return Ok(self.context.github.get(&token["github.".len()..]).cloned());
                 }

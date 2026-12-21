@@ -25,7 +25,9 @@ function collect(step, ttl = 60000, following = [], source, file_suffixes) {
                 sha256: source.sha256 ?? createHash("sha256").update(pack).digest("hex") };
         }
         const first = { step, file_suffixes, id: step?.id, count: following.length + 1,
-            run_id: "12345", run_attempt: "2", source, log_lines: ["approved"] };
+            github_env: { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
+                GITHUB_REF: "refs/heads/topic", GITHUB_EVENT_NAME: "push", GITHUB_JOB: "build" },
+            source, log_lines: ["approved"] };
         const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" } });
         return spawnSync(process.execPath, ["-e", collector, input], {
             env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir },
@@ -167,6 +169,17 @@ test("run identity and temporary files are isolated from step overrides and cont
     const final = JSON.parse(result.stdout.trim().split("\n").at(-1));
     assert.equal(final.failed, false);
     assert.deepEqual(final.files, {});
+});
+
+test("the first instruction binds job defaults even when its step is skipped", () => {
+    const result = collect(null, 60000, [{ step: {
+        env: { GITHUB_SHA: "fake", GITHUB_REF: "fake", RUNNER_OS: "fake", GITHUB_WORKSPACE: "/fake" },
+        run: 'test "$GITHUB_SHA" = ' + "a".repeat(40) + ' && test "$GITHUB_REF" = refs/heads/topic && ' +
+            'test "$GITHUB_EVENT_NAME" = push && test "$GITHUB_JOB" = build && ' +
+            'test "$RUNNER_OS" = Linux && test "$GITHUB_WORKSPACE" = "$TMPDIR/workspace" && test "$GITHUB_WORKSPACE" -ef "$PWD"',
+    } }]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout.trim().split("\n").at(-1)).failed, false);
 });
 
 test("a skipped step observes an empty workspace", () => {

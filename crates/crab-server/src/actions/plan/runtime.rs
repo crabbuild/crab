@@ -9,9 +9,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-// This fixed path is created inside each fresh Linux sandbox by shell.cjs.
-// It must not depend on an observation or a workflow environment override.
+// shell.cjs creates both roots in each fresh Linux sandbox. Neither
+// may depend on observations or workflow environment overrides.
+pub(super) const WORKSPACE: &str = "/tmp/job/workspace";
 pub(super) const RUNNER_TEMP: &str = "/tmp/job/temp";
+
+// Match a whole directory component before resolving a sandbox path.
+pub(super) fn relative_to<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    match path.strip_prefix(root)? {
+        "" | "/" => Some("."),
+        rest => rest.strip_prefix('/'),
+    }
+}
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -82,8 +91,8 @@ impl Observation {
                 .and_then(Value::as_str)
                 .ok_or("expected hashFiles pattern")?;
             let (pattern, include) = raw.strip_prefix('!').map_or((raw, true), |p| (p, false));
-            let pattern = pattern
-                .strip_prefix("./")
+            let pattern = relative_to(pattern, WORKSPACE)
+                .or_else(|| pattern.strip_prefix("./"))
                 .or_else(|| pattern.strip_prefix('/'))
                 .unwrap_or(pattern);
             if !super::checkout_path(pattern) {
@@ -121,6 +130,8 @@ impl Observation {
 #[derive(Serialize)]
 pub(crate) struct Instruction {
     pub step: Option<Fields>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_env: Option<Fields>,
     id: Option<String>,
     pub count: usize,
     file_suffixes: Option<BTreeSet<String>>,
@@ -157,6 +168,29 @@ impl Plan {
         true
     }
 
+    // Project only documented fields. A complete event can contain private
+    // metadata and must never become part of the shell environment.
+    fn job_environment(&self, name: &str) -> Fields {
+        let mut env = Fields::from_iter([("GITHUB_JOB".into(), Value::from(name))]);
+        for key in [
+            "event_name",
+            "ref",
+            "ref_name",
+            "run_id",
+            "run_attempt",
+            "sha",
+            "workflow",
+        ] {
+            if let Some(value) = self.github.get(key) {
+                env.insert(
+                    format!("GITHUB_{}", key.to_ascii_uppercase()),
+                    value.clone(),
+                );
+            }
+        }
+        env
+    }
+
     pub(crate) fn prepare_step(
         &self,
         changes: &BTreeMap<usize, Change>,
@@ -186,6 +220,8 @@ impl Plan {
                 let steps = job["steps"].as_array().ok_or("missing steps")?;
                 let consumer = steps.get(index + 1).unwrap_or(&job["outputs"]);
                 prepared = Some(Instruction {
+                    // Bind defaults even when the first step is skipped.
+                    github_env: (index == 0).then(|| self.job_environment(name)),
                     file_suffixes: condition::hash_suffixes(consumer),
                     step,
                     id: job["steps"][index]["id"].as_str().map(str::to_owned),
@@ -313,10 +349,12 @@ fn prepare(
         }
     }
     // A previous step can supply the directory only after admission.
-    if let Some(path) = result.get("working-directory")
-        && !path.as_str().is_some_and(super::workspace_directory)
-    {
-        return Err("invalid working directory");
+    if let Some(path) = result.get_mut("working-directory") {
+        let relative = path
+            .as_str()
+            .and_then(super::run_directory)
+            .ok_or("invalid working directory")?;
+        *path = Value::from(relative);
     }
     if let Some(cmd) = result.get_mut("run") {
         let script = condition::text(cmd)?;

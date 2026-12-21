@@ -23,13 +23,10 @@ pub(crate) fn valid_name(name: &str) -> bool {
 fn relative(value: &str) -> (bool, &str) {
     for (root, temp) in [
         (super::runtime::RUNNER_TEMP, true),
-        ("/tmp/job/workspace", false),
+        (super::runtime::WORKSPACE, false),
     ] {
-        if value == root {
-            return (temp, ".");
-        }
-        if let Some(path) = value.strip_prefix(root).and_then(|s| s.strip_prefix('/')) {
-            return (temp, if path.is_empty() { "." } else { path });
+        if let Some(path) = super::runtime::relative_to(value, root) {
+            return (temp, path);
         }
     }
     (false, value)

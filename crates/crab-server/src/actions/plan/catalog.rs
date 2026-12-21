@@ -42,6 +42,7 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
                 include_str!("../../cells/action_artifacts.rs"),
             );
             let mut hash = Sha256::new();
+            hash.update(super::runtime::WORKSPACE);
             hash.update(super::runtime::RUNNER_TEMP);
             hash.update(implementation);
             format!("{:x}", hash.finalize())

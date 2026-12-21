@@ -222,8 +222,6 @@ pub(super) async fn drive(
     let count = first.count;
     let output_files = first.output_files;
     let mut step = serde_json::to_value(first)?;
-    step["run_id"] = Value::from(run.key.run_id());
-    step["run_attempt"] = Value::from(run.key.attempt.to_string());
     step["log_lines"] = serde_json::to_value(host.log_lines())?;
     // The lease is assigned after reservation. Bind all static command
     // bytes first, then obtain the deadline only from Repository authority.

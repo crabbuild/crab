@@ -31,11 +31,14 @@ fn run_identity_is_bound_after_admission_for_steps_and_dependent_outputs() {
     let id = run.as_u128().to_string();
     for attempt in [1, 2] {
         let mut plan = serde_json::from_slice::<Plan>(&saved).unwrap();
-        plan.bind_identity(crate::cells::actions::Key {
-            repository,
-            run,
-            attempt,
-        });
+        plan.bind_identity(
+            crate::cells::actions::Key {
+                repository,
+                run,
+                attempt,
+            },
+            &"a".repeat(40),
+        );
         let first = plan
             .prepare_step(&BTreeMap::new(), 0, 0, &empty)
             .unwrap()
@@ -53,9 +56,70 @@ fn run_identity_is_bound_after_admission_for_steps_and_dependent_outputs() {
         assert_eq!(download["with"]["name"], format!("bundle-{id}-{attempt}"));
         assert_eq!(download["with"]["path"], "/tmp/job/temp/restored");
     }
-    assert!(
-        fixture(&yaml.replace("  build:\n", "  build:\n    if: github.run_id != ''\n")).is_err()
-    );
+    for field in ["run_id", "run_attempt", "sha", "workspace"] {
+        let job = format!("  build:\n    if: github.{field} != ''\n");
+        assert!(fixture(&yaml.replace("  build:\n", &job)).is_err());
+        let group = format!("concurrency: ${{{{ github.{field} }}}}\n{yaml}");
+        assert!(fixture(&group).is_err());
+    }
+}
+
+#[test]
+fn step_identity_uses_the_admitted_revision_without_changing_the_approved_plan() {
+    let yaml = r#"name: CI
+on: push
+env:
+  TREE: ${{ github.workspace }}/tree
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - if: false
+        run: echo skipped
+      - run: echo ${{ github.sha }}
+        working-directory: ${{ env.TREE }}
+"#;
+    let plan = fixture_event(
+        yaml,
+        Event::Push {
+            branch: "feature/docs".into(),
+            changed_paths: None,
+        },
+    )
+    .unwrap();
+    let approved = serde_json::to_vec(&plan).unwrap();
+    for commit in ["a".repeat(40), "b".repeat(40)] {
+        let mut plan: Plan = serde_json::from_slice(&approved).unwrap();
+        plan.bind_identity(
+            crate::cells::actions::Key {
+                repository: uuid::Uuid::now_v7(),
+                run: uuid::Uuid::now_v7(),
+                attempt: 1,
+            },
+            &commit,
+        );
+        let prepare = |index| {
+            serde_json::to_value(
+                plan.prepare_step(&BTreeMap::new(), 0, index, &Observation::default())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let first = prepare(0);
+        assert!(first["step"].is_null());
+        let env = &first["github_env"];
+        assert_eq!(env["GITHUB_SHA"], commit);
+        assert_eq!(env["GITHUB_JOB"], "build");
+        assert_eq!(env["GITHUB_EVENT_NAME"], "push");
+        assert_eq!(env["GITHUB_REF"], "refs/heads/feature/docs");
+        assert_eq!(env["GITHUB_REF_NAME"], "feature/docs");
+        assert_eq!(env["GITHUB_WORKFLOW"], "CI");
+        let next = prepare(1);
+        assert!(next.get("github_env").is_none());
+        assert_eq!(next["step"]["run"], format!("echo {commit}"));
+        assert_eq!(next["step"]["working-directory"], "tree");
+        assert_eq!(next["step"]["env"]["TREE"], "/tmp/job/workspace/tree");
+    }
 }
 
 #[test]
@@ -78,7 +142,7 @@ fn artifact_retention_follows_the_admitted_attempt_and_rejects_invalid_expansion
     );
     for attempt in [1, 2, 30, 31] {
         key.attempt = attempt;
-        plan.bind_identity(key);
+        plan.bind_identity(key, &"a".repeat(40));
         let upload = plan
             .prepare_step(&BTreeMap::new(), 0, 2, &observed)
             .unwrap()
@@ -282,6 +346,7 @@ fn compare_with_github_actions_language_services() {
     ];
     let context =
         json!({"inputs":{"version":22},"matrix":{"os":"latest"},"github":{"ref_name":"main"}});
+    let rerun = include_str!("../../../tests/actions/artifact-rerun.yml");
     let workflows = [
         NODE,
         PINNED,
@@ -290,6 +355,7 @@ fn compare_with_github_actions_language_services() {
         include_str!("../../../tests/actions/artifacts.yml"),
         include_str!("../../../tests/actions/artifact-context.yml"),
         DISPATCH,
+        rerun,
     ];
     let mut child = Command::new("node")
         .current_dir("tests/actions/language")
@@ -335,17 +401,17 @@ fn compare_with_github_actions_language_services() {
                 source: Some((*source).into()),
             }],
         };
-        let event = Event::Push {
-            branch: "main".into(),
-            changed_paths: None,
+        let event = if *source == rerun {
+            Event::WorkflowDispatch {
+                inputs: Fields::new(),
+            }
+        } else {
+            Event::Push {
+                branch: "main".into(),
+                changed_paths: None,
+            }
         };
-        let plan = build(
-            &discovery,
-            path,
-            Fields::new(),
-            Some(&event),
-            branch_context("push", "refs/heads/main"),
-        );
+        let plan = preview(&discovery, path, event, "refs/heads/main");
         let reference = &result["plans"][i];
         if i == 3 {
             assert!(reference.is_null() && plan.is_err());
@@ -482,7 +548,13 @@ fn only_complete_hash_queries_can_use_a_filtered_observation() {
         .as_mut()
         .unwrap()
         .insert("src/Cargo.lock".into(), [1; 32]);
-    assert_ne!(obs.hash_files(&[Some(json!("**/Cargo.lock"))]).unwrap(), "");
+    let digest = obs.hash_files(&[Some(json!("**/Cargo.lock"))]).unwrap();
+    assert_ne!(digest, "");
+    assert_eq!(
+        obs.hash_files(&[Some(json!("/tmp/job/workspace/src/Cargo.lock"))])
+            .unwrap(),
+        digest
+    );
     assert!(obs.hash_files(&[Some(json!("**/*.lock"))]).is_err());
     assert!(obs.hash_files(&[Some(json!("**"))]).is_err());
 }
@@ -657,7 +729,18 @@ jobs:
             "."
         );
     }
-    for path in ["build", "../temp", "a/.GiT", "/tmp", "a//b", ""] {
+    for path in [
+        "build",
+        "../temp",
+        "a/.GiT",
+        "/tmp",
+        "a//b",
+        "",
+        "/tmp/job/workspace-other/foo",
+        "/tmp/job/workspace/../lease",
+        "/tmp/job/workspace/.git",
+        "/tmp/job/workspace//outside",
+    ] {
         observed.steps.insert(
             "choose".into(),
             runtime::Step {
