@@ -1064,9 +1064,10 @@ async fn metadata_views_deduplicate_shared_capsules_across_compacted_origins() {
         let store = Store::new(inner);
         let router = StoreLayout::new(store.clone(), "repositories/test".to_owned());
         let root = load_root(&router).await.unwrap();
-        let (heads, active) = capture_ref_heads(&router, root.record().root())
-            .await
-            .unwrap();
+        let (heads, active) =
+            crab_metadata::capsule_protocol::capture_ref_heads(&router, root.record().root())
+                .await
+                .unwrap();
         let feature = heads
             .iter()
             .find(|head| head.ref_name() == "refs/heads/feature")

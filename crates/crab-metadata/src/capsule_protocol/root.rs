@@ -391,7 +391,7 @@ impl RepositoryRoot {
             ));
         }
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch: self.ref_epoch.clone(),
             generation: self
@@ -444,7 +444,7 @@ impl RepositoryRoot {
             !self.capsule_frontier.is_empty(),
         )?;
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch: self.ref_epoch.clone(),
             generation: self.generation,
@@ -490,7 +490,7 @@ impl RepositoryRoot {
         }
         self.validate_history_successor(parent_root_digest, Some(&history), true)?;
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch: self.ref_epoch.clone(),
             generation: self
@@ -546,7 +546,7 @@ impl RepositoryRoot {
             ));
         }
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch: self.ref_epoch.clone(),
             generation: self.generation,
@@ -589,7 +589,7 @@ impl RepositoryRoot {
             ));
         }
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch,
             generation: self.generation,
@@ -676,7 +676,7 @@ impl RepositoryRoot {
             ));
         }
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch: self.ref_epoch.clone(),
             generation: self
@@ -747,14 +747,15 @@ impl RepositoryRoot {
     }
 
     fn upgrade_base(&self, ref_epoch: String) -> Result<Self> {
-        if self.version != 1 || self.gc_fence.is_some() || ref_epoch == self.ref_epoch {
+        if !matches!(self.version, 1 | 2) || self.gc_fence.is_some() || ref_epoch == self.ref_epoch
+        {
             return Err(contract_error(
-                "format upgrade requires an unfenced v1 root and a new ref epoch",
+                "format upgrade requires an unfenced previous-format root and a new ref epoch",
             ));
         }
         validate_content_hash(&ref_epoch, "upgraded ref epoch", "capsule-protocol root")?;
         let mut root = self.clone();
-        root.version = ROOT_VERSION;
+        root.version += 1;
         root.ref_epoch = ref_epoch;
         Ok(root)
     }
@@ -765,12 +766,18 @@ impl RepositoryRoot {
         self.version
     }
 
+    /// Whether ref heads use immutable predecessor pages and deferred compaction.
+    #[must_use]
+    pub const fn linked_refs(&self) -> bool {
+        self.version == 3
+    }
+
     /// Reject ordinary writes to a tagged v1 repository before publication effects.
     ///
     /// Existing bytes remain readable. Only the explicit writer-drained upgrade
     /// may change the format and retire the previous ref authority epoch.
     pub fn require_current_format(&self) -> Result<()> {
-        if self.version != ROOT_VERSION {
+        if !matches!(self.version, ROOT_VERSION | 3) {
             return Err(MetadataError::RepositoryFormatUpgradeRequired {
                 found: self.version,
                 supported: ROOT_VERSION,
@@ -938,9 +945,9 @@ impl RootRecord {
                 .try_into()
                 .map_err(|_| corrupt("root version is truncated"))?,
         );
-        if !matches!(version, 1 | 2) {
+        if !matches!(version, 1..=3) {
             return Err(corrupt(format!(
-                "root envelope must use version {ROOT_VERSION}"
+                "unsupported root envelope version {version}"
             )));
         }
         let payload_length = u64::from_be_bytes(
@@ -1089,8 +1096,11 @@ fn validate_gc_fence(fence: &GcFence) -> Result<()> {
 }
 
 fn validate_root(root: &RepositoryRoot) -> Result<()> {
-    if !matches!(root.version, 1 | 2) {
-        return Err(corrupt(format!("root must use version {ROOT_VERSION}")));
+    if !matches!(root.version, 1..=3) {
+        return Err(corrupt(format!(
+            "unsupported root version {}",
+            root.version
+        )));
     }
     validate_content_hash(
         &root.repository_id,
@@ -1098,6 +1108,11 @@ fn validate_root(root: &RepositoryRoot) -> Result<()> {
         "capsule-protocol root",
     )?;
     validate_content_hash(&root.ref_epoch, "root ref epoch", "capsule-protocol root")?;
+    if root.linked_refs() && root.ref_epoch == root.repository_id {
+        return Err(contract_error(
+            "linked ref heads require a fresh authority epoch",
+        ));
+    }
     if !root.head.starts_with("refs/heads/") || !valid_ref_name(&root.head) {
         return Err(contract_error("root HEAD must name a branch"));
     }

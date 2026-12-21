@@ -54,6 +54,7 @@ pub(super) async fn run(
         ));
     }
     let mut push = PushConfig::from_config(&config);
+    push.direct_ref_grants = super::direct_ref_grants(&context.main_worktree_root);
     push.git_dir = Some(context.per_worktree_git_dir);
     let store =
         crate::auth::build_store(&config, target.parsed_url.clone(), "push", cancel).await?;
@@ -62,11 +63,6 @@ pub(super) async fn run(
         router.store().as_storage(),
         router.repo_prefix(),
     )?;
-    let layout = crab_storage::StoreLayout::with_global_prefix(
-        router.store().as_storage().clone(),
-        router.repo_prefix().to_owned(),
-        router.global_prefix().to_owned(),
-    );
     let audit = context.main_worktree_root.join(default_log_path());
     // A blocked Tokio stdin read can hold runtime shutdown open after Ctrl-C.
     // This thread only reads input, never owns a pin or starts publication.
@@ -104,18 +100,12 @@ pub(super) async fn run(
             {
                 old.release().await?;
             }
-            let active = if let Some(active) = &mut pin {
-                active
-            } else {
+            if pin.is_none() {
                 opened = Instant::now();
-                let opened_pin = PinnedGitRoot::open(layout.clone()).await?.ok_or_else(|| {
-                    CrabError::Protocol("direct publication unavailable. Retry with crab push".into())
-                })?;
-                pin.insert(opened_pin)
-            };
+            }
             let spec = PushSpec { src, dst: branch.to_owned(), force: false };
             let outcome = crate::git::capsule_push::stream_update(
-                active, &push, &spec, &router, &config.transfer_hide_refs, cancel
+                &mut pin, &push, &spec, &router, &config.transfer_hide_refs, cancel
             ).await?;
             let specs = std::slice::from_ref(&spec);
             let elapsed = start.elapsed().as_millis() as u64;

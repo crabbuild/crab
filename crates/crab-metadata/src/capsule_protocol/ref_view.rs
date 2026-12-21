@@ -23,11 +23,47 @@ pub fn materialize_visible_ref_heads(
     heads: &[crate::capsule_protocol::CapsuleRefHead],
     active: &BTreeSet<String>,
 ) -> Result<VisibleRefHeads> {
+    materialize(root, heads, active, false)
+}
+
+/// Advertised values only. An unexpanded page cannot prove run counts or reachability.
+pub struct RefTips {
+    pub refs: BTreeMap<String, String>,
+    pub peeled_refs: BTreeMap<String, String>,
+    pub transactions: BTreeMap<String, String>,
+}
+
+/// Resolve advertised tips without opening linked history. The writer must
+/// recheck each edited checkpoint boundary before the conditional update.
+pub fn materialize_ref_tips(
+    root: &RepositoryRoot,
+    heads: &[super::CapsuleRefHead],
+    active: &BTreeSet<String>,
+) -> Result<RefTips> {
+    let view = materialize(root, heads, active, true)?;
+    Ok(RefTips {
+        refs: view.refs,
+        peeled_refs: view.peeled_refs,
+        transactions: view.transactions,
+    })
+}
+
+fn materialize(
+    root: &RepositoryRoot,
+    heads: &[super::CapsuleRefHead],
+    active: &BTreeSet<String>,
+    tips_only: bool,
+) -> Result<VisibleRefHeads> {
     let mut refs = root.refs().clone();
     let mut peeled_refs = root.peeled_refs().clone();
     let mut transactions = BTreeMap::new();
     let mut frontiers = BTreeMap::new();
     let mut pointers = root.capsule_frontier().to_vec();
+    let mut by_hash = pointers
+        .iter()
+        .enumerate()
+        .map(|(index, p)| (p.hash().to_owned(), index))
+        .collect::<BTreeMap<_, _>>();
     // A physical run may retain a checkpointed prefix. Count only selected
     // transactions, deduplicating publications shared by several ref heads.
     let mut pending = root
@@ -38,6 +74,11 @@ pub fn materialize_visible_ref_heads(
         .collect::<BTreeSet<_>>();
     for head in heads {
         let state = head.visible(active);
+        if state.transaction_id().is_some() && root.linked_refs() != state.is_linked() {
+            return Err(frontier_contract(
+                "ref history does not match the root format",
+            ));
+        }
         if let Some(transaction_id) = state.transaction_id() {
             transactions.insert(head.ref_name().to_owned(), transaction_id.to_owned());
         }
@@ -66,19 +107,25 @@ pub fn materialize_visible_ref_heads(
                 peeled_refs.remove(head.ref_name());
             }
         }
+        if state.needs_history() {
+            if tips_only && root.linked_refs() {
+                continue;
+            }
+            return Err(frontier_contract("unresolved ref history"));
+        }
         for pointer in state.frontier() {
-            match pointers
-                .iter()
-                .find(|candidate| candidate.hash() == pointer.hash())
-            {
-                Some(candidate) if candidate != pointer => {
+            match by_hash.get(pointer.hash()) {
+                Some(&index) if &pointers[index] != pointer => {
                     return Err(corrupt_path(
                         "capsule-protocol ref heads",
                         "capsule run identity has conflicting authenticated metadata",
                     ));
                 }
                 Some(_) => {}
-                None => pointers.push(pointer.clone()),
+                None => {
+                    by_hash.insert(pointer.hash().to_owned(), pointers.len());
+                    pointers.push(pointer.clone());
+                }
             }
         }
         // Pointers commit to exact ordered transaction IDs; both run loaders

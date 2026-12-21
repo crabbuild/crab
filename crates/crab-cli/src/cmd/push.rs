@@ -36,6 +36,16 @@ const INTEGRATION_RETRY_BACKOFF_CAP: Duration = Duration::from_secs(3);
 const AGENT_INTEGRATION_LOCK_WAIT: Duration = Duration::from_secs(300);
 const DEFAULT_AGENT_REBASE_RETRY_LIMIT: u32 = 256;
 
+fn direct_ref_grants(repo_root: &Path) -> bool {
+    // Enabling the grant changes remotely stored records. Never let a
+    // global setting or an included file opt in unrelated repositories.
+    gix_config::File::from_path_no_includes(
+        repo_root.join(".git/config"),
+        gix_config::Source::Local,
+    )
+    .is_ok_and(|git| matches!(git.boolean("crab.directRefGrants"), Some(Ok(true))))
+}
+
 /// Arguments for `crab push`.
 #[derive(Debug, Clone, Parser)]
 pub struct PushArgs {
@@ -626,14 +636,7 @@ async fn run_push_once(
 
     // Build push config from resolved Config + CLI overrides.
     let mut push_config = PushConfig::from_config(&config);
-    // Enabling the grant changes remotely stored records. Never let a
-    // global setting or an included file opt in unrelated repositories.
-    push_config.direct_ref_grants = explicit_context.is_none()
-        && gix_config::File::from_path_no_includes(
-            repo_root.join(".git/config"),
-            gix_config::Source::Local,
-        )
-        .is_ok_and(|git| matches!(git.boolean("crab.directRefGrants"), Some(Ok(true))));
+    push_config.direct_ref_grants = explicit_context.is_none() && direct_ref_grants(&repo_root);
     let progress_stream = (mode == OutputMode::Jsonl).then(|| {
         Arc::new(Mutex::new(JsonlStream::new(
             "push.event",

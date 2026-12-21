@@ -2,9 +2,12 @@
 
 **Format scope.** Checkpoint format 1 (`CRBCKP01`) supports bounded ref-head
 receipts, paged catalogs and authenticated visibility. The [root and catalog rules](../../../crates/crab-metadata/docs/roots.md#upgrade-a-format-1-root)
-write format 2 and retain reads of tagged format 1.
+default to format 2 and retain reads of tagged format 1.
 
-Experimental layouts require republishing to fresh storage with a matching
+Standalone CLI test repositories can [upgrade offline to root format 3](../../../crates/crab-cli/docs/storage.md#defer-compaction-on-a-standalone-test-remote).
+The [linked ref history](../../../crates/crab-metadata/docs/roots.md#capture-linked-ref-history)
+keeps new heads within 4 KiB. Run `crab repack` independently. Other
+experimental layouts require republishing to fresh storage with a matching
 client. The recorded results do not qualify a newer build. Git wire and
 Xet/LFS formats have independent versions.
 
@@ -280,6 +283,21 @@ Budgets describe an uncontended attempt with no transient failure. They MUST
 be enforced by transport-level counters, not inferred from application cache
 hits. A provider SDK that internally emits multiple HTTP operations must
 report those operations separately.
+
+### Standalone format-3 budget
+
+After grant registration, each eligible single-part Git fast-forward uses two
+GETs (root and ref) and two PUTs (immutable leaf and conditional ref). A live
+stream can omit the GETs after an acknowledged CAS. These counts assume
+verified upload receipts, an unchanged checkpoint and no retries. There is
+no idle polling. See the [writer rules](../../../crates/crab-write/docs/publication.md#defer-historical-work-in-format-3).
+
+Cold reconstruction and maintenance pay for history reads. With no checkpoint,
+100 leaves on a branch need 33 predecessor range GETs, and 5,000 need 1,666,
+in addition to normal data reads. Each fetch covers the authenticated control
+suffix up to the run footer limit. Ref advertisement skips these pages.
+Repacking cuts future walks at the captured position. Historical runs remain
+subject to history retention and GC grace.
 
 ### 5.1 Pointer-free foreground budgets
 

@@ -18,6 +18,9 @@ use object_store::{
 use tokio::sync::Semaphore;
 
 const MULTIPART_THRESHOLD: usize = 32 * 1024 * 1024;
+// The direct writer already holds the complete capsule. Keep a single
+// conditional upload and its full-object receipt for medium Git packs.
+const DIRECT_PUT_LIMIT: usize = 128 * 1024 * 1024;
 const PART_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PARTS: usize = 10_000;
 const MAX_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -335,17 +338,19 @@ impl ObjectStore for S3Store {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if opts.mode == PutMode::Create
+            && payload.content_length() <= DIRECT_PUT_LIMIT
+            && CHECKSUM.try_with(|_| ()).is_ok()
+        {
+            // Native S3 already signs checksums on its primary client.
+            let checked = self.checked.as_ref().unwrap_or(&self.inner);
+            return checked.put_opts(path, payload, opts).await;
+        }
         if self.conditional_create
             && opts.mode == PutMode::Create
             && payload.content_length() >= MULTIPART_THRESHOLD
         {
             return self.create(path, payload, opts).await;
-        }
-        if opts.mode == PutMode::Create
-            && CHECKSUM.try_with(|_| ()).is_ok()
-            && let Some(checked) = &self.checked
-        {
-            return checked.put_opts(path, payload, opts).await;
         }
         self.inner.put_opts(path, payload, opts).await
     }

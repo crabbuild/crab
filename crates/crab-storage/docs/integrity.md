@@ -11,9 +11,16 @@ Immutable write
 ## Upload integrity and multipart transfer
 
 Official AWS S3 builders send an explicit SHA-256 upload checksum and expose
-that provider-validated integrity evidence through `Store`. Custom S3
-endpoints, GCS, Azure, URL-parsed stores, and raw `Store::new` wrappers remain
-readback-required; endpoint names and ETags never qualify an immutable write.
+that provider-validated integrity evidence through `Store`. Ordinary writes
+to custom S3 endpoints, GCS, Azure, URL-parsed stores and raw `Store::new`
+wrappers require readback. Endpoint names and ETags never qualify an
+immutable write.
+
+`Store::put_direct_capsule` requests a signed SHA-256 checksum on a
+conditional S3 PUT for capsules up to and including 128 MiB. A custom
+S3 endpoint must return exactly one matching full-object checksum on
+that request to avoid readback. Missing or ambiguous evidence still
+requires full byte verification before ref publication.
 
 Uploads divide existing byte buffers into zero-copy 8 MiB HTTP frames so
 multi-GiB objects do not exceed macOS's vectored-write limit.
@@ -28,7 +35,8 @@ For a one-part composite, SHA-256 hashes the binary digest of that part.
 User metadata and ETags cannot establish this proof. Missing, ambiguous
 or unsupported headers require the caller's normal verification path.
 
-S3 create-only bodies of at least 32 MiB use multipart transfer with 16 MiB parts and at most
+Other S3 create-only bodies of at least 32 MiB and direct capsules over
+128 MiB use multipart transfer with 16 MiB parts and at most
 four active parts per built store, shared by its clones. Part planning grows
 the part size when necessary to stay within 10,000 parts.
 

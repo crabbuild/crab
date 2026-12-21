@@ -45,7 +45,7 @@ impl Endpoint {
                 tokio::spawn(serve(socket, state));
             }
         });
-        let s3 = AmazonS3Builder::new()
+        let builder = AmazonS3Builder::new()
             .with_bucket_name("bucket")
             .with_access_key_id("test")
             .with_secret_access_key("test")
@@ -56,11 +56,16 @@ impl Endpoint {
                 max_retries: 0,
                 ..Default::default()
             })
-            .with_http_connector(crate::transport_read_admission::ReadAdmissionConnector::default())
+            .with_http_connector(
+                crate::transport_read_admission::ReadAdmissionConnector::default(),
+            );
+        let s3 = builder.clone().build().unwrap();
+        let checked = builder
+            .with_checksum_algorithm(object_store::aws::Checksum::SHA256)
             .build()
             .unwrap();
         let store = crate::Store::with_retry(
-            Arc::new(S3Store::new(Arc::new(s3), true, None)),
+            Arc::new(S3Store::new(Arc::new(s3), true, Some(Arc::new(checked)))),
             crate::RetryPolicy {
                 max_attempts: 2,
                 base: std::time::Duration::from_millis(1),
@@ -219,6 +224,30 @@ fn body(value: u8) -> Bytes {
         chunk.fill(value.wrapping_add(index as u8));
     }
     Bytes::from(bytes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_capsule_above_multipart_threshold_preserves_conditional_creation() {
+    let endpoint = Endpoint::new().await;
+    let path = Path::from("objects/direct");
+    let bytes = body(3);
+    assert!(
+        endpoint
+            .store
+            .put_direct_capsule(&path, bytes.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        endpoint
+            .store
+            .put_direct_capsule(&path, body(4))
+            .await
+            .is_err()
+    );
+    let state = endpoint.state.lock().unwrap();
+    assert_eq!(state.next, 0);
+    assert_eq!(state.object.as_deref(), Some(bytes.as_ref()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -65,14 +65,47 @@ Registration, compaction, shared files, retries and missing checksum receipts
 can cost more.
 
 For an explicit remote with a single unchanged URL, the CLI reads the
-effective Git configuration once. Small single-parent updates can reuse
-the verified object walk to build and index the pack in memory. The limit
-is 64 objects and 64 KiB of input and output each. Merges, shallow history,
-pointer updates and larger packs use the full Git path. After a sweep or handoff the writer registers again.
+effective Git configuration once. Eligible fast-forwards can build a pack in
+memory from up to 1,024 verified objects totaling 16 MiB. Each object and
+the compressed pack are limited to 4 MiB.
+For merges, Git lists all incoming commits including side branches. Shallow
+history, Xet or LFS pointers and over-budget updates use the full Git path.
+After a sweep or handoff the writer registers again.
 
 To stop creating grants, unset the setting in each writer. Existing grants
 remain until an upgraded exclusive sweep or handoff revokes them. Keep
 the upgraded tools for other control format changes as well.
+
+### Defer compaction on a standalone test remote
+
+Experimental root format 3 keeps each new ref head within 4 KiB. It moves
+Git packing of historical runs and catalog checkpointing to `crab repack`.
+It needs no background service. Cold reads follow one additional history
+page per three older updates until the last checkpoint.
+
+**Older clients cannot open format 3.** Use a standalone test repository
+with format 2 and a complete backup. Keep managed, protected and active-active
+repositories on format 2. There is no in-place downgrade.
+
+1. Follow the [offline upgrade precautions](../../../crab/docs/guides/repository-recovery.md#offline-storage-format-upgrade).
+   Stop every writer and upgrade all readers and maintenance tools.
+2. From the checkout, preview the change. Confirm the repository ID and target 3.
+
+   ```sh
+   crab recover history upgrade-format --linked-refs --json
+   ```
+
+3. Apply once. Check that the repository ID stayed the same, the epoch changed
+   and a fresh clone has the expected tips and file bytes.
+
+   ```sh
+   crab recover history upgrade-format --linked-refs --apply --json
+   ```
+
+4. Resume compatible writers. Run `crab repack` separately between batches.
+   Check `git ls-remote origin` and verify a cold clone after maintenance.
+   The per-ref safety limit is 32,768 uncheckpointed leaves. Repack well
+   before that limit to bound read time and checkpoint work.
 
 ## Why use the CLI
 
@@ -132,7 +165,7 @@ Each `crab push origin main` reads the root and branch together after
 admission. The CLI still checks publication authority and releases the pin
 before exit. No background service is required.
 
-For Git-only fast-forwards, Crab keeps up to 15 small Git capsules in
+For format-2 Git-only fast-forwards, Crab keeps up to 15 small Git capsules in
 `crab-push-leaf-*` files in the worktree Git directory (960 KiB total).
 These files can contain committed content. Remove them to discard the
 cache. During compaction, missing or mismatched entries cause a verified
@@ -151,6 +184,11 @@ git ls-remote origin refs/heads/main
 
 Send one full lowercase commit ID per line. Wait for `ok <id>` before
 sending the next ID. The final remote tip should match `git rev-parse HEAD`.
+With local branch grants, the stream reads the root and ref together at
+startup and renewal. An existing grant and a verified upload allow four
+requests for that update. After acknowledgment, a successor can use
+just the capsule PUT and conditional head PUT. A stale receipt
+cannot overwrite another writer. Repeated tips require an origin read.
 Close stdin when done. The first failure stops the process. Earlier
 acknowledgments remain committed. If the connection breaks, check the
 remote tip before resuming.

@@ -109,6 +109,9 @@ pub struct HistoryRestoreArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct HistoryUpgradeArgs {
+    /// Enable experimental format 3 on a standalone format-2 repository.
+    #[arg(long)]
+    pub linked_refs: bool,
     /// Commit the upgrade with all writers stopped. Otherwise show the current root.
     #[arg(long)]
     pub apply: bool,

@@ -2424,6 +2424,11 @@ async fn branch_grant_reuses_admission_but_verifies_capsules_without_a_checksum(
     exercise_direct_pushes(false, true).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_resumes_registered_grant_and_rejects_a_stale_receipt() {
+    exercise_direct_pushes(true, true).await;
+}
+
 async fn exercise_direct_pushes(stream: bool, grants: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();
@@ -2494,8 +2499,13 @@ async fn exercise_direct_pushes(stream: bool, grants: bool) {
         }
         return;
     }
-    let mut pin = PinnedGitRoot::open(layout.clone()).await.unwrap().unwrap();
-    for version in 2..=16 {
+    let mut pin = if grants {
+        one_shot(&spec(commit(repo, "register"))).await;
+        None
+    } else {
+        Some(PinnedGitRoot::open(layout.clone()).await.unwrap().unwrap())
+    };
+    for version in 2..=if grants { 4 } else { 16 } {
         let next = spec(commit(repo, &format!("version {version}")));
         backend.reset();
         assert!(
@@ -2512,7 +2522,11 @@ async fn exercise_direct_pushes(stream: bool, grants: bool) {
         } else {
             assert_eq!(
                 calls,
-                if version == 2 { 4 } else { 3 },
+                if version == 2 {
+                    if grants { 5 } else { 4 }
+                } else {
+                    3
+                },
                 "{:?}",
                 backend.requests()
             );
@@ -2529,7 +2543,7 @@ async fn exercise_direct_pushes(stream: bool, grants: bool) {
             .unwrap()
             .all_ok()
     );
-    pin.release().await.unwrap();
+    pin.unwrap().release().await.unwrap();
     let view = crab_read::capsule_protocol::open_ref_view_from_root_for_push(
         &layout,
         crab_write::capsule_protocol::open_root(&layout)
@@ -2603,4 +2617,217 @@ fn small_pack_matches_git_for_nested_changes_and_duplicate_blobs() {
             .collect::<BTreeSet<_>>(),
         expected.lines().map(str::to_owned).collect()
     );
+}
+
+#[test]
+fn small_pack_includes_merge_side_history_and_declines_hidden_pointers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Writer"]);
+    git(repo, &["config", "user.email", "writer@example.invalid"]);
+    let first = commit(repo, "base");
+    let lfs = crab_git::lfs_pointer::LfsPointer {
+        oid: [3; 32],
+        size: 4096,
+        extensions: vec![],
+    };
+    let native = crab_types::pointer::Pointer {
+        file_hash: [7; 32],
+        size: 1234,
+        shard_hint: Some([8; 32]),
+    };
+    for (label, body) in [
+        ("ordinary", vec![9; 128 * 1024]),
+        ("native", native.serialize()),
+        ("lfs", lfs.serialize()),
+        ("oversized", vec![9; 4 * 1024 * 1024 + 1]),
+    ] {
+        git(repo, &["checkout", "-B", label, &first]);
+        std::fs::write(repo.join("transient"), body).unwrap();
+        git(repo, &["add", "transient"]);
+        if label == "ordinary" {
+            for name in ["generated-a", "generated-b"] {
+                let body = name.repeat(256 * 1024);
+                std::fs::write(repo.join(name), body).unwrap();
+                git(repo, &["add", name]);
+            }
+        }
+        git(repo, &["commit", "-m", "side"]);
+        git(repo, &["rm", "transient"]);
+        std::fs::write(repo.join("kept"), label).unwrap();
+        git(repo, &["add", "kept"]);
+        git(repo, &["commit", "-m", "remove"]);
+        git(repo, &["checkout", "-B", "main", &first]);
+        git(repo, &["merge", "--no-ff", "-m", "merge", label]);
+        let tip = git(repo, &["rev-parse", "HEAD"]);
+        let mut objects = Some(small_pack::Objects::default());
+        let cancel = CancellationToken::new();
+        let pointers = incoming_native_candidates(
+            &repo.join(".git"),
+            &[RefUpdate {
+                ref_name: "refs/heads/main".into(),
+                old_sha: Some(first.clone()),
+                new_sha: tip.clone(),
+                force: false,
+            }],
+            std::slice::from_ref(&first),
+            &cancel,
+            &mut objects,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pointers.len(), usize::from(label == "native"));
+        let prepared = objects.and_then(|o| o.prepare(0, &cancel).unwrap());
+        if label != "ordinary" {
+            assert!(prepared.is_none(), "{label}");
+            continue;
+        }
+        let prepared = prepared.unwrap();
+        let expected = git(
+            repo,
+            &[
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                &tip,
+                &format!("^{first}"),
+            ],
+        );
+        assert_eq!(
+            prepared
+                .visibility_objects
+                .unwrap()
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect::<BTreeSet<_>>(),
+            expected.lines().map(str::to_owned).collect()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_refs_recover_across_checkpoint_races_and_gc() {
+    use crab_read::capsule_protocol::{
+        CapsuleReadLimits, open_view, open_view_from_root_with_metadata,
+    };
+    use crab_remote::{checkpoint, repository_gc};
+    use std::time::{Duration, SystemTime};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Writer"]);
+    git(repo, &["config", "user.email", "writer@example.invalid"]);
+    let store = crate::storage::store::Store::new(Arc::new(InMemory::new()));
+    let router = crate::storage::StoreLayout::new(store.clone(), "repos/history".into());
+    let layout =
+        crab_storage::StoreLayout::new(store.as_storage().clone(), router.repo_prefix().into());
+    let dst = "refs/heads/main";
+    let cfg = PushConfig {
+        direct_ref_grants: true,
+        git_dir: Some(repo.join(".git")),
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    let push = async |version: usize| {
+        let src = commit(repo, &format!("version {version}"));
+        let spec = PushSpec {
+            src: src.clone(),
+            dst: dst.into(),
+            force: false,
+        };
+        let (result, _) = Box::pin(run(
+            &cfg,
+            &[spec],
+            &store,
+            &router,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            &cancel,
+        ))
+        .await
+        .unwrap();
+        assert!(result.all_ok());
+        src
+    };
+    let limit = 16 * 1024 * 1024;
+    let limits = CapsuleReadLimits {
+        max_capsule_bytes: limit,
+        max_frontier_bytes: limit,
+    };
+    let base = crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), dst)
+        .await
+        .unwrap();
+    let initial = push(0).await;
+    let upgraded = Box::pin(checkpoint::upgrade_linked_refs(&layout, limit, &cancel))
+        .await
+        .unwrap();
+    assert_eq!(upgraded.record().root().format(), 3);
+    assert_ne!(
+        upgraded.record().root().ref_epoch(),
+        base.record().root().ref_epoch()
+    );
+    assert_eq!(
+        open_view(&layout, limits).await.unwrap().refs()[dst],
+        initial
+    );
+    assert_eq!(
+        Box::pin(checkpoint::upgrade_linked_refs(&layout, limit, &cancel))
+            .await
+            .unwrap()
+            .record()
+            .digest(),
+        upgraded.record().digest()
+    );
+    for i in 1..=5 {
+        push(i).await;
+    }
+    let frozen = open_view_from_root_with_metadata(&layout, upgraded, limits)
+        .await
+        .unwrap();
+    for i in 6..=12 {
+        push(i).await;
+    }
+    let publish =
+        || checkpoint::publish_capsule_checkpoint_from_view(&layout, &frozen, 1, limit, &cancel);
+    assert!(Box::pin(publish()).await.unwrap().published);
+    assert!(!Box::pin(publish()).await.unwrap().published);
+    let tip = push(13).await;
+    let current = open_view(&layout, limits).await.unwrap();
+    assert_eq!(current.refs()[dst], tip);
+    assert_eq!(current.capsule_count().unwrap(), 8);
+    assert_eq!(frozen.capsule_count().unwrap(), 5);
+    let snapshot = current.git_snapshot().unwrap();
+    // Age all objects beyond grace so only genuine reachability protects them.
+    let scan = repository_gc::plan(
+        &layout,
+        repository_gc::Snapshot {
+            root: current.root().root(),
+            capsule_runs: current.capsule_run_pointers(),
+            manifest: &snapshot.manifest,
+            protected_keys: &Default::default(),
+            snapshot_at: SystemTime::now() + Duration::from_hours(2),
+            grace_period: repository_gc::MINIMUM_GRACE,
+            reader_retirement_time: None,
+            additional_objects: Vec::new(),
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    for run in current
+        .capsule_run_pointers()
+        .iter()
+        .chain(frozen.capsule_run_pointers())
+    {
+        assert!(
+            !scan
+                .candidate_paths()
+                .any(|key| key == &layout.capsule_path(run.hash()))
+        );
+    }
 }

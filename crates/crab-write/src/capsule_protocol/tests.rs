@@ -2594,3 +2594,109 @@ async fn ref_mismatch_fails_before_capsule_upload() {
             .all(|observation| observation.operation != StorageOperation::Put)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state() {
+    use crab_metadata::capsule_protocol::{capsule_ref_name_key, capture_ref_heads};
+    let name = "refs/heads/main";
+    let inner = Arc::new(InMemory::new());
+    let observer = Arc::new(RecordingObserver::default());
+    let store = Store::new(inner.clone())
+        .with_immutable_write_verification(ImmutableWriteVerification::Sha256Checksum)
+        .with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/linked".into());
+    let base = initialize(&router, &"1".repeat(64), name).await.unwrap();
+    upgrade_unborn(&router, base, "2".repeat(64)).await.unwrap();
+    crab_coordination::PublicationHandoff::acquire(router.store().inner(), router.repo_prefix())
+        .await
+        .unwrap()
+        .abort()
+        .await
+        .unwrap();
+    let (installer, ()) =
+        PinnedGitRoot::open_with(router.clone(), Some(name), std::future::ready(()))
+            .await
+            .unwrap()
+            .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut old = format!("{:040x}", 1);
+    let first = transaction(installer.root(), None, &old);
+    installer
+        .publish(&first, capsule(&first), &Default::default(), &cancel)
+        .await
+        .unwrap();
+    installer.release().await.unwrap();
+    let mut ids = vec![first.id().unwrap()];
+    for i in 2..=501 {
+        observer.observations.lock().unwrap().clear();
+        let (mut pin, head, etag) = PinnedGitRoot::resume_branch(router.clone(), name)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut captured = std::collections::BTreeMap::from([(
+            name.to_owned(),
+            Some((head.encode().unwrap(), etag)),
+        )]);
+        for step in 0..2 {
+            let next = format!("{:040x}", i * 2 + step);
+            let change = transaction(pin.root(), Some(&old), &next);
+            pin.publish(&change, capsule(&change), &captured, &cancel)
+                .await
+                .unwrap();
+            let (head, etag) = pin.take_receipt().unwrap();
+            let body = head.encode().unwrap();
+            assert!(body.len() <= 4096);
+            captured.insert(name.to_owned(), Some((body, etag)));
+            let operations = observer
+                .observations
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(|o| o.operation)
+                .collect::<Vec<_>>();
+            use StorageOperation::{Get, Put};
+            assert_eq!(
+                operations,
+                if step == 0 {
+                    vec![Get, Get, Put, Put]
+                } else {
+                    vec![Put, Put]
+                }
+            );
+            ids.push(change.id().unwrap());
+            old = next;
+        }
+        pin.release().await.unwrap();
+    }
+    let cold = StoreLayout::new(Store::new(inner), router.repo_prefix().to_owned());
+    let root = open_root(&cold).await.unwrap();
+    let (heads, active) = capture_ref_heads(&cold, root.record().root())
+        .await
+        .unwrap();
+    let state = heads[0].visible(&active);
+    assert_eq!(state.oid(), Some(old.as_str()));
+    assert_eq!(
+        state
+            .frontier()
+            .iter()
+            .flat_map(CapsulePointer::transaction_ids)
+            .collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
+    );
+    let path = cold.capsule_ref_head_path(&capsule_ref_name_key(name));
+    assert_eq!(
+        heads[0].encode().unwrap(),
+        cold.store().get_with_etag(&path).await.unwrap().0
+    );
+    let anchor = &state.frontier()[3];
+    let path = cold.capsule_path(anchor.hash());
+    cold.store()
+        .put_overwrite(&path, Bytes::from(vec![0; anchor.size() as usize]))
+        .await
+        .unwrap();
+    assert!(
+        capture_ref_heads(&cold, root.record().root())
+            .await
+            .is_err()
+    );
+}

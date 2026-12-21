@@ -8,7 +8,7 @@ use crab_metadata::capsule_protocol::{
     CheckpointPointer, LayeredCheckpoint, PackMemberDescriptor, PackRange, PackSourceDescriptor,
     PackSourceKind, PointerCatalog, PointerCatalogAssembly, RefHeadCache, RefHeadSnapshot,
     RootRecord, VisibilityReconciliation, apply_transaction_visibility_index,
-    capture_ref_head_snapshot, capture_ref_heads, load_root, resolve_referenced_activations,
+    capture_ref_head_snapshot, capture_ref_tips, load_root, resolve_referenced_activations,
     visibility_is_ready,
 };
 use crab_metadata::capsule_protocol::{
@@ -1322,7 +1322,7 @@ impl CapsuleRepositoryView {
                     crab_metadata::capsule_protocol::PointerCatalogLookup::empty(max_input_bytes)
                 });
             lookup_sources = lookup_sources.with_pointer_catalog(lookup);
-        } else if self.root().root().format() == 2 {
+        } else if self.root().root().format() >= 2 {
             lookup_sources = lookup_sources.without_pointer_intent();
         }
         crab_remote_git::RemoteGitRepository::from_snapshot_with_lookup_sources(
@@ -1693,7 +1693,7 @@ impl CapsuleRepositoryView {
         if self.catalog_sources.is_some() {
             lookup_sources = lookup_sources
                 .with_pointer_catalog(self.pointer_catalog_lookup(&layout, max_input_bytes)?);
-        } else if self.root().root().format() == 2 {
+        } else if self.root().root().format() >= 2 {
             lookup_sources = lookup_sources.without_pointer_intent();
         }
         if let Some(index) = object_index {
@@ -4210,8 +4210,8 @@ pub async fn open_ref_view_from_root(
     router: &StoreLayout<Store>,
     snapshot: crab_metadata::capsule_protocol::RootSnapshot,
 ) -> Result<CapsuleRefView> {
-    let (heads, active) = capture_ref_heads(router, snapshot.record().root()).await?;
-    let visible = materialize_visible_ref_heads(snapshot.record().root(), &heads, &active)
+    let visible = capture_ref_tips(router, snapshot.record().root())
+        .await
         .map_err(metadata_control_error)?;
     Ok(CapsuleRefView {
         root: snapshot,
@@ -4276,8 +4276,12 @@ pub async fn open_ref_view_from_root_for_refs(
 ) -> Result<CapsuleRefView> {
     let (heads, active) =
         capture_selected_ref_heads(router, snapshot.record().root(), ref_names).await?;
-    let visible = materialize_visible_ref_heads(snapshot.record().root(), &heads, &active)
-        .map_err(metadata_control_error)?;
+    let visible = crab_metadata::capsule_protocol::materialize_ref_tips(
+        snapshot.record().root(),
+        &heads,
+        &active,
+    )
+    .map_err(metadata_control_error)?;
     Ok(CapsuleRefView {
         root: snapshot,
         refs: visible
@@ -4416,7 +4420,7 @@ async fn materialize_push_ref_heads(
     router: &StoreLayout<Store>,
     root: &crab_metadata::capsule_protocol::RepositoryRoot,
     heads: Vec<crab_metadata::capsule_protocol::CapsuleRefHead>,
-) -> Result<crab_metadata::capsule_protocol::VisibleRefHeads> {
+) -> Result<crab_metadata::capsule_protocol::RefTips> {
     let heads = heads
         .into_iter()
         .filter(|head| head.ref_epoch() == root.ref_epoch())
@@ -4432,7 +4436,8 @@ async fn materialize_push_ref_heads(
             ));
         }
     }
-    materialize_visible_ref_heads(root, &heads, &active).map_err(metadata_control_error)
+    crab_metadata::capsule_protocol::materialize_ref_tips(root, &heads, &active)
+        .map_err(metadata_control_error)
 }
 
 /// Load the immutable objects named by one already authenticated root.

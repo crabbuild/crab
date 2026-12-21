@@ -1,4 +1,4 @@
-//! Reuse the physical single-parent walk for bounded, ordinary Git updates.
+//! Reuse the verified physical commit walk for bounded, ordinary Git updates.
 
 use super::{PreparedGitPush, Result, check_cancelled};
 use crab_git::incoming_pack::BaseObject;
@@ -10,8 +10,12 @@ use std::collections::BTreeMap;
 use std::io::Error;
 use tokio_util::sync::CancellationToken;
 
-const MAX_OBJECTS: u32 = 64;
-const MAX_BYTES: usize = 64 * 1024;
+const MAX_OBJECTS: u32 = 1024;
+// Many generated files can compress into a small merge pack. Budget their
+// aggregate separately from the largest allocation and the wire payload.
+const MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PACK_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Objects {
@@ -24,7 +28,10 @@ impl Objects {
         if self.data.contains_key(&oid) {
             return true;
         }
-        if self.data.len() >= MAX_OBJECTS as usize || object.data.len() > MAX_BYTES - self.size {
+        if self.data.len() >= MAX_OBJECTS as usize
+            || object.data.len() > MAX_OBJECT_BYTES
+            || object.data.len() > MAX_INPUT_BYTES - self.size
+        {
             return false;
         }
         self.size += object.data.len();
@@ -62,9 +69,9 @@ impl Objects {
             .values()
             .map(|obj| Ok((obj.kind, obj.data.len() as u64, obj.data.as_slice())));
         let maximum = if limit == 0 {
-            MAX_BYTES as u64
+            MAX_PACK_BYTES
         } else {
-            limit.min(MAX_BYTES as u64)
+            limit.min(MAX_PACK_BYTES)
         };
         match crab_git::pack_writer::write_pack(&mut pack, objects, maximum, || {
             cancel.is_cancelled()
@@ -80,8 +87,8 @@ impl Objects {
         let limits = StreamLimits {
             max_pack_bytes: maximum,
             max_objects: MAX_OBJECTS,
-            max_object_bytes: MAX_BYTES,
-            max_inflated_bytes: MAX_BYTES as u64,
+            max_object_bytes: MAX_OBJECT_BYTES,
+            max_inflated_bytes: MAX_INPUT_BYTES as u64,
             max_delta_depth: 0,
             max_cache_bytes: 0,
         };

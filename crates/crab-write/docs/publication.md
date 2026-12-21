@@ -70,7 +70,21 @@ an unreadable result remains uncertain rather than being reported as stale.
 Single- and multi-ref publication share this ref-head recovery. Transaction
 commit-vs-abort records, root maintenance and rollback keep their own protocols.
 
-## Compact the ref frontier
+## Defer historical work in format 3
+
+Standalone writers append one new leaf. When the inline page fills, the next
+leaf also carries [the previous page](../../crab-metadata/docs/roots.md#capture-linked-ref-history).
+There is no additional immutable PUT, retention write or old pack download.
+A grant-backed push normally needs two GETs and two PUTs. A live stream can
+reuse the last acknowledged head and CAS token until admission expires.
+Unverified uploads still require readback. A concurrent checkpoint can require
+a page walk to establish the new base.
+
+Run `crab repack` independently to consolidate packs and publish a checkpoint.
+Storage admission based on a prepared frontier, coordinated replay and
+pre-encoded streamed server imports require format 2.
+
+## Compact the format-2 ref frontier
 
 Ref-frontier compaction gathers one selected contiguous window, then
 performs one final `CapsuleRun::compact` on a blocking worker. Ordinary push and

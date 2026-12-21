@@ -66,6 +66,7 @@ impl RootSnapshot {
             .checked_add(1)
             .ok_or_else(|| contract_error("root generation overflowed"))?;
         if record.root().generation() != generation
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().ref_epoch() != self.record.root().ref_epoch()
         {
@@ -80,6 +81,7 @@ impl RootSnapshot {
     pub fn committed_checkpoint(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -106,6 +108,7 @@ impl RootSnapshot {
             .checked_add(1)
             .ok_or_else(|| contract_error("root generation overflowed"))?;
         if record.root().generation() != generation
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -132,8 +135,7 @@ impl RootSnapshot {
         } else {
             before.generation()
         };
-        if before.format() != 1
-            || after.format() != 2
+        if after.format() != before.format() + 1
             || after.generation() != generation
             || after.parent_root_digest() != Some(self.record.digest())
             || after.repository_id() != before.repository_id()
@@ -153,6 +155,7 @@ impl RootSnapshot {
     pub fn committed_head(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -176,6 +179,7 @@ impl RootSnapshot {
     pub fn committed_maintenance(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -200,6 +204,7 @@ impl RootSnapshot {
         self.record.root().require_current_format()?;
         if self.record.root().gc_fence().is_none()
             || record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -224,6 +229,7 @@ impl RootSnapshot {
     pub fn committed_restore_fence(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() == self.record.root().ref_epoch()
@@ -254,6 +260,7 @@ impl RootSnapshot {
             .ok_or_else(|| contract_error("root generation overflowed"))?;
         if self.record.root().gc_fence().is_none()
             || record.root().generation() != generation
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -735,7 +742,20 @@ pub async fn capture_ref_head_snapshot(
     router: &StoreLayout<Store>,
     root: &super::RepositoryRoot,
 ) -> Result<RefHeadSnapshot> {
-    capture_ref_head_snapshot_inner(router, root, None).await
+    let mut snapshot = capture_ref_head_snapshot_inner(router, root, None).await?;
+    for head in &mut snapshot.heads {
+        head.resolve_history(router, root, &snapshot.active).await?;
+    }
+    Ok(snapshot)
+}
+
+/// Advertise stable ref values without walking the immutable history of every branch.
+pub async fn capture_ref_tips(
+    router: &StoreLayout<Store>,
+    root: &super::RepositoryRoot,
+) -> Result<super::RefTips> {
+    let snapshot = capture_ref_head_snapshot_inner(router, root, None).await?;
+    super::materialize_ref_tips(root, &snapshot.heads, &snapshot.active)
 }
 
 /// Capture refs with a cumulative body-read budget and no checkpoint-cache reads.

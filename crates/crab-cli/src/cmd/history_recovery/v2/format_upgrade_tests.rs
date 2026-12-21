@@ -55,6 +55,7 @@ async fn preview_reports_the_authenticated_root_without_changing_it() {
         &layout,
         root,
         &HistoryUpgradeArgs {
+            linked_refs: false,
             apply: false,
             json: true,
         },
@@ -89,6 +90,7 @@ async fn apply_returns_the_exact_upgraded_root_and_retries_without_a_new_epoch()
     let old_epoch = root.record().root().ref_epoch().to_owned();
     let identity = root.record().root().repository_id().to_owned();
     let args = HistoryUpgradeArgs {
+        linked_refs: false,
         apply: true,
         json: true,
     };
@@ -145,7 +147,11 @@ async fn protected_authority_cannot_preview_or_upgrade_the_origin() {
                 &authority,
                 &layout,
                 root.clone(),
-                &HistoryUpgradeArgs { apply, json: true },
+                &HistoryUpgradeArgs {
+                    linked_refs: false,
+                    apply,
+                    json: true,
+                },
                 &CancellationToken::new(),
             )
             .await;
@@ -173,6 +179,7 @@ async fn cancelled_apply_leaves_the_original_root_authoritative() {
         &layout,
         root.clone(),
         &HistoryUpgradeArgs {
+            linked_refs: false,
             apply: true,
             json: false,
         },
