@@ -280,7 +280,7 @@ async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, s
       base: run.base, head, current, working: entries, committed, commits };
     const retained = retain ? handle : undefined;
     if (retain) handle = undefined;
-    return { changes, handle: retained, storageFiles: storageFiles.sort((a, b) => a.path.localeCompare(b.path)) };
+    return { changes, handle: retained, lineStats: review?.lineStats, storageFiles: storageFiles.sort((a, b) => a.path.localeCompare(b.path)) };
   } finally {
     if (handle) await rpc.close(handle.repo_id);
   }

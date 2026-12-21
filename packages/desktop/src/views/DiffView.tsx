@@ -11,7 +11,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { FileMinus, GitCompareArrows, Loader2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CommentGutter,
   type CommentsByLine,
@@ -20,7 +20,7 @@ import {
 import { DatasetDiff } from "../components/DatasetDiff";
 import { LargeFileDiffView } from "../components/LargeFileDiffView";
 import { NotebookDiffView } from "../components/NotebookDiffView";
-import { PatchMinimap } from "../components/PatchMinimap";
+import { extractPatchLines, PatchMinimap } from "../components/PatchMinimap";
 import { SafePatchDiff } from "../components/SafePatchDiff";
 import { useEffectiveTheme } from "../hooks/useEffectiveTheme";
 import {
@@ -39,6 +39,7 @@ type Comparison = "working" | "unstaged" | "staged";
 
 interface Props {
   contextRepoId?: string;
+  diffStyle?: "unified" | "split";
   annotations?: Map<number, React.ReactNode>;
   repo: OpenRepo;
   path: string;
@@ -67,7 +68,7 @@ function DiffHeader({
   onComparisonChange,
 }: {
   path: string;
-  badge: string;
+  badge: React.ReactNode;
   action?: React.ReactNode;
   comparison?: Comparison;
   onComparisonChange?: (value: Comparison) => void;
@@ -80,7 +81,7 @@ function DiffHeader({
       <span className="min-w-0 truncate font-mono text-foreground" title={path}>
         {path}
       </span>
-      <span className="chip text-[9px]">{badge}</span>
+      {typeof badge === "string" ? <span className="chip text-[9px]">{badge}</span> : badge}
       {action}
       <span className="ml-auto">
         {onComparisonChange && comparison ? (
@@ -125,9 +126,19 @@ function DiffHeader({
 }
 
 /** Compare selected versions through one cancellable capture operation. */
-export function DiffView({ repo, contextRepoId, annotations, path, base, head, commentsByLine, onAddComment }: Props) {
+export function DiffView({ repo, diffStyle, contextRepoId, annotations, path, base, head, commentsByLine, onAddComment }: Props) {
   const [result, setResult] = useState<FileComparison | null>(null);
   const patch = result?.kind === "git" ? result.patch : null;
+  const stats = useMemo(() => {
+    if (!diffStyle || !patch) return;
+    const lines = extractPatchLines(patch);
+    let added = 0, deleted = 0;
+    for (const line of lines) {
+      if (line.kind === "add") added++;
+      if (line.kind === "del") deleted++;
+    }
+    return { added, deleted, length: lines.length };
+  }, [patch, diffStyle]);
   const largeFileDiff = result?.kind === "large_file" ? result : null;
   const notebook = result?.kind === "notebook" ? result : null;
   const [err, setErr] = useState<string | null>(null);
@@ -195,7 +206,9 @@ export function DiffView({ repo, contextRepoId, annotations, path, base, head, c
         }} />}
         path={path}
         badge={
-          result?.kind === "large_file"
+          stats && stats.length ? <span className="shrink-0 font-mono text-xs">
+            <span className="text-success">+{stats.added}</span>{" "}<span className="text-destructive">−{stats.deleted}</span>
+          </span> : result?.kind === "large_file"
             ? "large file"
             : (result?.kind ?? "diff")
         }
@@ -258,7 +271,9 @@ export function DiffView({ repo, contextRepoId, annotations, path, base, head, c
                 side: "additions" as const, lineNumber, metadata: null,
               })) : undefined}
               renderAnnotation={annotations ? item => annotations.get(item.lineNumber) : undefined}
-              options={{ ...diffOptions(effective), enableLineSelection: true, onLineSelected: lines => { range.current = lines; } }}
+              options={{ ...diffOptions(effective),
+                ...(diffStyle && { diffStyle, disableFileHeader: true, overflow: "wrap" as const }),
+                enableLineSelection: true, onLineSelected: lines => { range.current = lines; } }}
             />
           )}
           {result?.kind === "git" && (hasComments || onAddComment) && (
@@ -268,7 +283,7 @@ export function DiffView({ repo, contextRepoId, annotations, path, base, head, c
             />
           )}
         </div>
-        {minimap && !largeFileDiff && patch != null && patch.trim().length > 0 && (
+        {minimap && (!stats || stats.length > 40) && !largeFileDiff && patch != null && patch.trim().length > 0 && (
           <PatchMinimap patch={patch} scrollContainer={scrollRef.current} />
         )}
       </div>

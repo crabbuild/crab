@@ -42,7 +42,7 @@ export function ApplicationDialogs() {
   }, [request]);
   useEffect(() => () => applicationDialogs.cancel(), []);
   if (!request) return null;
-  const { preview, integration } = request;
+  const { preview, integration, launch } = request;
   if (request.kind === "confirm")
     return (
       <AlertDialog
@@ -53,13 +53,28 @@ export function ApplicationDialogs() {
         }}
       >
         <AlertDialogContent
-          className={integration ? "max-h-[90vh] overflow-auto sm:max-w-2xl" : undefined}
+          className={integration ? "max-h-[90vh] overflow-auto sm:max-w-2xl" : launch ? "max-h-[90vh] overflow-auto sm:max-w-xl" : undefined}
           onCloseAutoFocus={restoreOwner}
           aria-describedby={undefined}
         >
           <AlertDialogTitle className="max-h-[55vh] overflow-auto whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">
             {request.message}
           </AlertDialogTitle>
+          {launch && <div className="min-w-0 space-y-3 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+            {launch.requester && <p>Requested by {launch.requester} · isolated specialist</p>}
+            <p className="max-h-36 overflow-auto rounded-md bg-muted px-3 py-2.5 text-sm leading-relaxed text-foreground select-text">{launch.task}</p>
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2">
+              <dt>Checkout</dt><dd className="text-foreground">{launch.destination}</dd>
+              {launch.branch && <><dt>Branch</dt><dd className="font-mono text-foreground">{launch.branch}</dd></>}
+              {launch.revision && <><dt>Revision</dt><dd className="font-mono select-text">{launch.revision}</dd></>}
+              <dt>Folder</dt><dd className="select-text">{launch.cwd}</dd>
+            </dl>
+            {launch.patch && <div className="space-y-2 text-foreground">
+              <p>Copy this patch into the new worktree only?</p>
+              <pre className="max-h-[32vh] overflow-auto rounded-md bg-muted p-2 select-text">{launch.patch}</pre>
+            </div>}
+            <p className="whitespace-pre-line border-t border-border pt-3 leading-relaxed">{launch.permissions}</p>
+          </div>}
           {integration && <details className="min-w-0 text-xs">
             <summary className="cursor-pointer">Resulting changes · {integration.files} {integration.files === 1 ? "file" : "files"} · +{integration.added} −{integration.deleted}</summary>
             {integration.truncated && <p className="text-warning">Large diff. Partial preview of {integration.files} files.</p>}

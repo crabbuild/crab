@@ -205,7 +205,9 @@ it("distinguishes an exit without a report from successful message delivery", as
 it("includes a per-task model choice in the confirmation and CLI launch", async () => {
   const { launch, crab } = setup();
   await launch("--model", "test-model");
-  expect(requestConfirmation).toHaveBeenCalledWith(expect.stringContaining("claude (test-model)"), expect.any(AbortSignal));
+  expect(requestConfirmation).toHaveBeenCalledWith(expect.objectContaining({
+    title: "Run worker with Claude Code (test-model)?", task: "inspect",
+  }), expect.any(AbortSignal));
   expect(crab.termSpawn).toHaveBeenCalledWith(expect.objectContaining({
     helper: { agent: "claude", task: "inspect", model: "test-model" },
   }));
