@@ -1,4 +1,5 @@
 //! Repository-owned manual intent, quota and durable delivery to ActionRun.
+pub(in crate::cells) mod cache;
 pub(crate) mod gate;
 pub(crate) mod permits;
 pub(crate) mod publication;

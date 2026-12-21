@@ -1,15 +1,17 @@
 //! Native v4 artifact steps. Only the parent receives repository storage access.
 use super::{
-    Error, Result, Transaction,
+    Address, Error, Read, Request, Result, Transaction,
     action_dispatch::{authority, deliver_lease, report},
+    command_from_alarm, fetch_cell,
 };
 use crate::{
-    actions::plan::{artifact, artifact_path},
+    actions::plan::{artifact, artifact_path, cache as inputs},
     cells::{
         action_artifacts::{self, Artifact, MAX_CONTENT},
         enrollment::Enrollment,
         executor::{self, PACK_CHUNK_BYTES},
         repository::actions::{
+            cache,
             permits::{Evidence, ExecutorPermit},
             reports::{LEASE_MS, Lease},
         },
@@ -24,13 +26,14 @@ use cellar::sdk::{
     Context,
     containers::{SandboxAllocation, SandboxCatalog, SandboxFailure, SandboxFailureKind},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     io::{Cursor, Write},
 };
+use uuid::Uuid;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const MAX_FILES: usize = 128;
@@ -162,9 +165,16 @@ impl Transfer<'_> {
             && self.lease.until < self.lease.deadline
             && self.lease.until <= unix_now_ms()? + LEASE_MS / 2
         {
-            self.lease.until = report(self.context, self.host, self.permit, *self.lease, None)
-                .await?
-                .ok_or(Error::RequestConflict)?;
+            self.lease.until = report(
+                self.context,
+                self.host,
+                self.permit,
+                *self.lease,
+                None,
+                Vec::new(),
+            )
+            .await?
+            .ok_or(Error::RequestConflict)?;
             self.lease.sequence += 1;
             if self.index > 0 {
                 deliver_lease(self.context, self.host, self.child, self.lease.until).await?;
@@ -210,16 +220,16 @@ impl Transfer<'_> {
 
     async fn capture(
         &mut self,
-        args: &Value,
         upload: artifact::Upload<'_>,
+        hidden: bool,
+        cache: bool,
     ) -> Result<Option<Bytes>> {
         // Before submit the isolated workspace is empty.
-        if self.index == 0 {
+        if self.index == 0 && !cache {
             return Ok(None);
         }
         let base = upload.base.to_owned();
         let temp = upload.temp;
-        let hidden = args["include-hidden-files"] == true || args["include-hidden-files"] == "true";
         // Select names before requesting any file bytes. A large, unrelated
         // sibling must not consume the selected payload or file budget.
         let raw = self
@@ -275,10 +285,40 @@ impl Transfer<'_> {
                 }
             }
         }
-        let body = tokio::task::spawn_blocking(move || archive(files, &base, data))
+        // Unlike artifacts a cache restores its original relative paths.
+        let body = tokio::task::spawn_blocking(move || {
+            archive(files, if cache { "." } else { &base }, data)
+        })
+        .await
+        .map_err(Error::sdk)??;
+        Ok(Some(body))
+    }
+
+    async fn download(
+        &mut self,
+        repo: &Repository,
+        key: crate::cells::actions::Key,
+        found: &Artifact,
+        temp: bool,
+        destination: &str,
+    ) -> Result<Value> {
+        let body = found.read(repo, key).await?;
+        let bytes = body.clone();
+        let files = tokio::task::spawn_blocking(move || offsets(bytes))
             .await
             .map_err(Error::sdk)??;
-        Ok(Some(body))
+        for (i, block) in body.chunks(PACK_CHUNK_BYTES).enumerate() {
+            if i.is_multiple_of(8) {
+                self.check(i != 0).await?;
+            }
+            let path = format!("/tmp/job/artifact-{}-{i}", self.index);
+            executor::publish(self.context, self.child, &path, block)
+                .await
+                .map_err(Error::sdk)?;
+        }
+        Ok(
+            json!({"files":files,"sha256":found.sha256,"chunks":body.len().div_ceil(PACK_CHUNK_BYTES),"temp":temp,"destination":destination}),
+        )
     }
 
     async fn transfer(
@@ -310,29 +350,13 @@ impl Transfer<'_> {
         let ledger = storage
             .transaction_sync(|s| Ok(action_artifacts::ledger(&Transaction::alarm(s, now))?))
             .map_err(Error::sdk)?;
-        let prior = ledger.into_iter().find(|a| a.name == name);
+        let prior = ledger.into_iter().find(|a| !a.cache && a.name == name);
         if download {
             let (temp, destination) = artifact::destination(path).map_err(|_| INVALID)?;
             let Some(found) = prior.filter(|a| a.sealed && a.expires_ms > now) else {
                 return Ok(json!({"error":"artifact unavailable"}));
             };
-            let body = found.read(repo, key).await?;
-            let bytes = body.clone();
-            let files = tokio::task::spawn_blocking(move || offsets(bytes))
-                .await
-                .map_err(Error::sdk)??;
-            for (i, block) in body.chunks(PACK_CHUNK_BYTES).enumerate() {
-                if i.is_multiple_of(8) {
-                    self.check(i != 0).await?;
-                }
-                let path = format!("/tmp/job/artifact-{}-{i}", self.index);
-                executor::publish(self.context, self.child, &path, block)
-                    .await
-                    .map_err(Error::sdk)?;
-            }
-            return Ok(
-                json!({"files":files,"sha256":found.sha256,"chunks":body.len().div_ceil(PACK_CHUNK_BYTES),"temp":temp,"destination":destination}),
-            );
+            return self.download(repo, key, &found, temp, destination).await;
         }
         // Only an omitted input selects the default implicitly. A malformed
         // step output must fail before capture, even for an empty selection.
@@ -349,7 +373,9 @@ impl Transfer<'_> {
         let saved = if let Some(entry) = prior.filter(|a| a.sealed) {
             entry
         } else {
-            let Some(body) = self.capture(args, upload).await? else {
+            let hidden =
+                args["include-hidden-files"] == true || args["include-hidden-files"] == "true";
+            let Some(body) = self.capture(upload, hidden, false).await? else {
                 return Ok(match args["if-no-files-found"].as_str() {
                     Some("error") => json!({"error":"no files found"}),
                     Some("ignore") => json!({}),
@@ -363,21 +389,7 @@ impl Transfer<'_> {
                 tokio::task::spawn_blocking(move || Artifact::new(job, index, label, days, &data))
                     .await
                     .map_err(Error::sdk)??;
-            self.check(false).await?;
-            let reserved = storage
-                .transaction_sync(|s| Ok(request.reserve(&Transaction::alarm(s, unix_now_ms()?))?))
-                .map_err(|error| error.downcast::<Error>().unwrap_or_else(Error::sdk))?;
-            // Persist quota and the exact key before PUT. Replaying a lost
-            // reply must verify the same bytes before publishing the receipt.
-            storage.sync().await.map_err(Error::sdk)?;
-            self.check(false).await?;
-            reserved.store(server, repo, key, body).await?;
-            self.check(false).await?;
-            storage
-                .transaction_sync(|s| Ok(reserved.seal(&Transaction::alarm(s, unix_now_ms()?))?))
-                .map_err(Error::sdk)?;
-            storage.sync().await.map_err(Error::sdk)?;
-            reserved
+            self.store(server, repo, request, body, None).await?
         };
         // The unqualified download route follows the latest attempt. A link
         // emitted by a step must keep naming its own upload after a rerun.
@@ -400,7 +412,7 @@ pub(super) async fn stage(
     let step = &instruction["step"];
     if !matches!(
         step["uses"].as_str(),
-        Some("actions/upload-artifact@v4" | "actions/download-artifact@v4")
+        Some("actions/cache@v4" | "actions/upload-artifact@v4" | "actions/download-artifact@v4")
     ) {
         return Ok(());
     }
@@ -431,7 +443,11 @@ pub(super) async fn stage(
     let admission = server.acquire_transfer(&cancel).await.map_err(Error::sdk)?;
     let result = async {
         transfer.check(false).await?;
-        let value = transfer.transfer(&server, &repo, step).await;
+        let value = if step["uses"] == "actions/cache@v4" {
+            transfer.restore_cache(&repo, &step["with"]).await
+        } else {
+            transfer.transfer(&server, &repo, step).await
+        };
         transfer.check(false).await?;
         match value {
             Err(Error::Invalid(_)) => Ok(json!({"error":"invalid artifact"})),
@@ -442,4 +458,236 @@ pub(super) async fn stage(
     admission.release().await;
     instruction["artifact"] = result?;
     Ok(())
+}
+
+// A replay must use the same hit (or miss) even if another job has since
+// published a newer entry. Never put mutable cache state in the signed plan.
+#[derive(Serialize, Deserialize)]
+struct Selection {
+    query: cache::Query,
+    path: String,
+    matched: Option<cache::Entry>,
+    required: bool,
+}
+
+fn cache_prefix(job: usize) -> String {
+    format!("actions/v1/cache/{job}/")
+}
+
+impl Transfer<'_> {
+    async fn restore_cache(&mut self, repo: &Repository, args: &Value) -> Result<Value> {
+        for (key, value) in args.as_object().ok_or(INVALID)? {
+            inputs::validate(key, value).map_err(|_| INVALID)?;
+        }
+        let enabled = |name: &str| args[name] == true || args[name] == "true";
+        let path = args["path"].as_str().ok_or(INVALID)?;
+        let upload = artifact::Upload::parse(path).map_err(|_| INVALID)?;
+        let key = args["key"].as_str().ok_or(INVALID)?.trim();
+        let restore = args["restore-keys"].as_str().unwrap_or_default();
+        let version = format!("zip-v1/{}/{path}", std::env::consts::ARCH);
+        let query = cache::Query {
+            key: key.to_owned(),
+            restore: restore.to_owned(),
+            version: blake3::hash(version.as_bytes()).to_string(),
+        };
+        let assignment = &self.permit.assignment;
+        let storage = self.context.storage().map_err(Error::sdk)?;
+        let slot = format!("{}{}", cache_prefix(assignment.job), self.index);
+        let selection: Selection = if let Some(saved) =
+            storage.get_json(&slot).map_err(Error::sdk)?
+        {
+            serde_json::from_value(saved)?
+        } else {
+            let request = Request {
+                target: Address::Repository(assignment.run.key.repository),
+                operation: cache::Find::ID,
+                mutation: None,
+                minimum: None,
+                input: serde_json::to_value((assignment, &query))?,
+            };
+            let matched = serde_json::from_value(fetch_cell(self.context, request).await?.output)?;
+            let saved = Selection {
+                query: query.clone(),
+                path: path.to_owned(),
+                matched,
+                required: enabled("fail-on-cache-miss"),
+            };
+            storage
+                .transaction_sync(|s| {
+                    Ok(Transaction::alarm(s, unix_now_ms()?).put_document(&slot, &saved)?)
+                })
+                .map_err(Error::sdk)?;
+            storage.sync().await.map_err(Error::sdk)?;
+            saved
+        };
+        if selection.query != query || selection.path != path {
+            return Err(Error::RequestConflict);
+        }
+        let Some(found) = selection.matched else {
+            return Ok(if enabled("fail-on-cache-miss") {
+                json!({"error":"cache miss"})
+            } else {
+                json!({})
+            });
+        };
+        let mut value = if enabled("lookup-only") {
+            json!({})
+        } else {
+            self.download(repo, found.source, &found.archive, upload.temp, ".")
+                .await?
+        };
+        value["hit"] = json!(found.key == key);
+        Ok(value)
+    }
+
+    async fn save_cache(
+        &mut self,
+        server: &Server,
+        repo: &Repository,
+        selection: Selection,
+    ) -> Result<Option<Uuid>> {
+        let assignment = &self.permit.assignment;
+        let job = assignment.job;
+        let step = self.index;
+        let storage = self.context.storage().map_err(Error::sdk)?;
+        let ledger = storage
+            .transaction_sync(|s| {
+                Ok(action_artifacts::ledger(&Transaction::alarm(
+                    s,
+                    unix_now_ms()?,
+                ))?)
+            })
+            .map_err(Error::sdk)?;
+        if let Some(saved) = ledger
+            .iter()
+            .find(|a| a.cache && a.job == job && a.step == step && a.sealed)
+        {
+            return Ok(Some(saved.id));
+        }
+        self.check(false).await?;
+        let upload = artifact::Upload::parse(&selection.path).map_err(|_| INVALID)?;
+        let Some(body) = self.capture(upload, true, true).await? else {
+            return Ok(None);
+        };
+        let data = body.clone();
+        let request =
+            tokio::task::spawn_blocking(move || Artifact::new(job, step, String::new(), 7, &data))
+                .await
+                .map_err(Error::sdk)??;
+        let saved = self
+            .store(server, repo, request, body, Some(selection.query))
+            .await?;
+        Ok(Some(saved.id))
+    }
+
+    // The attempt ledger must survive a lost PUT reply. Cache publication
+    // also needs a repository quota reservation before writing any object.
+    async fn store(
+        &mut self,
+        server: &Server,
+        repo: &Repository,
+        mut request: Artifact,
+        body: Bytes,
+        cache: Option<cache::Query>,
+    ) -> Result<Artifact> {
+        let assignment = &self.permit.assignment;
+        let storage = self.context.storage().map_err(Error::sdk)?;
+        request.cache = cache.is_some();
+        self.check(false).await?;
+        let reserved = storage
+            .transaction_sync(|s| Ok(request.reserve(&Transaction::alarm(s, unix_now_ms()?))?))
+            .map_err(|error| error.downcast::<Error>().unwrap_or_else(Error::sdk))?;
+        storage.sync().await.map_err(Error::sdk)?;
+        let target = Address::Repository(assignment.run.key.repository);
+        if let Some(query) = cache
+            && !command_from_alarm::<cache::Reserve>(
+                self.context,
+                target,
+                (assignment.clone(), query, reserved.clone()),
+            )
+            .await?
+        {
+            return Err(Error::Invalid("Actions cache reservation declined"));
+        }
+        self.check(false).await?;
+        reserved
+            .store(server, repo, assignment.run.key, body)
+            .await?;
+        self.check(false).await?;
+        storage
+            .transaction_sync(|s| Ok(reserved.seal(&Transaction::alarm(s, unix_now_ms()?))?))
+            .map_err(Error::sdk)?;
+        storage.sync().await.map_err(Error::sdk)?;
+        Ok(reserved)
+    }
+}
+
+pub(super) async fn save_caches(
+    context: &Context,
+    host: &Enrollment,
+    permit: &ExecutorPermit,
+    lease: &mut Lease,
+) -> Result<Vec<Uuid>> {
+    let assignment = &permit.assignment;
+    let prefix = cache_prefix(assignment.job);
+    let storage = context.storage().map_err(Error::sdk)?;
+    let selections = storage
+        .transaction_sync(|s| {
+            Ok(Transaction::alarm(s, unix_now_ms()?).documents::<Selection>(&prefix, None, 8)?)
+        })
+        .map_err(Error::sdk)?;
+    let mut ids = Vec::new();
+    if selections.is_empty() {
+        return Ok(ids);
+    }
+    let Evidence::Catalog(child) = &permit.evidence else {
+        return Err(Error::RequestConflict);
+    };
+    let server = host
+        .server
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or(Error::Unavailable)?;
+    let run = &assignment.run;
+    let repo = server
+        .repositories
+        .by_id(run.key.repository)
+        .filter(|r| r.ownership_epoch == run.owner_epoch)
+        .ok_or(Error::AccessDenied)?;
+    for (slot, selection) in selections {
+        if selection
+            .matched
+            .as_ref()
+            .map_or(selection.required, |m| m.key == selection.query.key)
+        {
+            continue;
+        }
+        let index = slot
+            .strip_prefix(&prefix)
+            .and_then(|i| i.parse().ok())
+            .ok_or(INVALID)?;
+        let mut transfer = Transfer {
+            context,
+            child,
+            permit,
+            host,
+            lease,
+            index,
+        };
+        let cancel = server.cancellation.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let admission = server.acquire_transfer(&cancel).await.map_err(Error::sdk)?;
+        let saved = transfer.save_cache(&server, &repo, selection).await;
+        admission.release().await;
+        match saved {
+            Ok(Some(id)) => ids.push(id),
+            Ok(None) | Err(Error::Invalid(_)) => tracing::warn!(
+                job = assignment.job,
+                step = index,
+                "Actions cache was not saved"
+            ),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ids)
 }

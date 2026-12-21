@@ -37,6 +37,7 @@ pub(super) async fn report(
     permit: &ExecutorPermit,
     lease: Lease,
     result: Option<Observation>,
+    caches: Vec<Uuid>,
 ) -> Result<Option<i64>> {
     let mut report = Report {
         assignment: permit.assignment.clone(),
@@ -50,6 +51,7 @@ pub(super) async fn report(
             lease.deadline.min(unix_now_ms()?.saturating_add(LEASE_MS))
         },
         result,
+        caches,
         signature: Vec::new(),
     };
     report.signature = host.key.sign(&report.message(permit)?).to_bytes().to_vec();
@@ -105,7 +107,7 @@ async fn heartbeat(
         if status["state"] != "running" || status["cancel_requested"] != false {
             return Ok(false);
         }
-        report(context, host, permit, lease, None)
+        report(context, host, permit, lease, None, Vec::new())
             .await?
             .ok_or(Error::RequestConflict)?
     };
@@ -167,7 +169,7 @@ async fn stage_checkout(
             && lease.until < lease.deadline
             && lease.until <= unix_now_ms()? + LEASE_MS / 2
         {
-            lease.until = report(context, host, permit, lease, None)
+            lease.until = report(context, host, permit, lease, None, Vec::new())
                 .await?
                 .ok_or(Error::RequestConflict)?;
             lease.sequence += 1;
@@ -467,6 +469,14 @@ pub(super) async fn drive(
         result.files = None;
         result.file_suffixes = None;
     }
-    report(context, host, &permit, lease, Some(result)).await?;
+    let caches = if result.failed || run.pull.is_some() {
+        Vec::new()
+    } else {
+        Box::pin(super::artifact_transfer::save_caches(
+            context, host, &permit, &mut lease,
+        ))
+        .await?
+    };
+    report(context, host, &permit, lease, Some(result), caches).await?;
     Ok(())
 }

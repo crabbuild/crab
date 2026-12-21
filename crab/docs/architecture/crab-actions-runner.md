@@ -1149,7 +1149,7 @@ diagnostics relative to each caller.
 Read `catalog_gaps` to distinguish missing actions from missing revisions.
 Each workflow includes direct steps and reachable local calls. The scanner
 uses its own [pinned archives](../../../crates/crab-server/tests/actions/inputs.sha256)
-and the native v4 artifact tags. It never substitutes a tag for an exact
+and the native v4 artifact and cache tags. It never substitutes a tag for an exact
 commit. An empty map covers references only. Check the inputs, runner
 profile and signed release separately.
 
@@ -1159,6 +1159,11 @@ missing references, 12 named actions outside the catalog and three used
 unavailable revisions. The most common gaps were `dtolnay/rust-toolchain`
 in 11 workflows and `Swatinem/rust-cache` in ten. All six external
 workflows at the revisions below had catalog gaps.
+
+At Crab `26f90520a78`, 17 of 20 files passed inventory. Fourteen had catalog
+gaps, including ten using `dtolnay/rust-toolchain@stable` and nine using
+`Swatinem/rust-cache@v2`. None referenced `actions/cache@v4` directly.
+The native cache contract alone cannot run those Rust workflows.
 
 For artifact actions, look up the job in `artifact_steps`. Each entry
 identifies the one-based step and lists input shapes to review. The report
@@ -4367,6 +4372,37 @@ Current and cached server readers must reject both hidden names and SHAs.
 This covers Git only. Xet and LFS data, physical repack, destructive GC
 and release after the last reference remain open.
 
+The [cache workflow](../../../crates/crab-server/tests/actions/cache.yml)
+uses the [v4 restore contract](https://raw.githubusercontent.com/actions/cache/v4/src/restoreImpl.ts)
+and [success-only post step](https://raw.githubusercontent.com/actions/cache/v4/action.yml).
+The parent freezes the hit or miss in ActionRun storage before delivery.
+The [repository index](../../../crates/crab-server/src/cells/repository/actions/cache.rs)
+charges concurrent reservations before PUT. Only the signed successful
+job transaction can publish a cache ID. The attempt's artifact alarm
+collects hidden objects. The index filters expired metadata on reads
+and drops it on the next write.
+
+Cache payload budget per step, excluding Cellar metadata and retries:
+a miss or lookup needs no object requests. A restore reads one verified
+ZIP with one GET. A save uses one conditional PUT plus up to two GET or
+HEAD requests for storage accounting. Cleanup targets one exact key per
+reservation. No object LIST or idle polling. See the
+[cache limits](../../../crates/crab-server/docs/checks.md#dependency-caches).
+The shared storage test measured one PUT and one GET for a 105-byte ZIP
+and one GET to restore it. Both paths issued zero LIST and HEAD requests.
+
+The ignored Linux test
+`api::actions::tests::cache_saves_after_success_and_restores_across_jobs_and_attempts`
+ran in 144 seconds on ARM64 with Cellar 0.3.0 and gVisor
+`release-20261207.4`. A signed HTTP dispatch and retained rerun each ran
+two isolated jobs. They checked an initial miss, an exact lookup without
+extraction, a required miss for a different path, a prefix restore of
+300,000 bytes and a hidden marker, and immutable reuse on rerun.
+Only the named artifact appeared in each attempt. Container, network
+and volume inventories returned to baseline. Capacity eviction,
+package-manager home paths, executable metadata and production-scale
+caches remain open.
+
 The [native artifact fixture](../../../crates/crab-server/tests/actions/artifacts.yml)
 uses v4 upload and download tags across two isolated jobs. The
 [parent](../../../crates/crab-server/src/cells/application/artifact_transfer.rs)
@@ -4454,7 +4490,7 @@ It adds no per-file object requests.
   verify HEAD and qualify post-job credential retirement.
 - Deliver the independently installable catalog, Ubuntu images, Node tools,
   job contexts, read-only identity, local action resolution, broader artifact
-  support and cache services. Qualify the section 4 action set with all GitHub access
+  support and production-scale cache services. Qualify the section 4 action set with all GitHub access
   denied, including a cold setup and an upgrade.
 - Release retention and admission only through the recorded cleanup ordering.
 

@@ -16,7 +16,7 @@ const MAX_BYTES: u64 = 1 << 30;
 // One stored ZIP block beyond the content budget covers both copies of
 // each bounded filename, local headers and the central directory.
 pub(super) const MAX_CONTENT: usize = 16 << 20;
-const MAX_ARCHIVE: u64 = (MAX_CONTENT + super::executor::PACK_CHUNK_BYTES) as u64;
+pub(super) const MAX_ARCHIVE: u64 = (MAX_CONTENT + super::executor::PACK_CHUNK_BYTES) as u64;
 const DAY: i64 = 86_400_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -29,6 +29,10 @@ pub(crate) struct Artifact {
     pub sha256: String,
     pub expires_ms: i64,
     pub sealed: bool,
+    // A cache shares this attempt's upload and collection ledger. Never
+    // expose it through a named download or the repository artifacts API.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(in crate::cells) cache: bool,
 }
 
 pub(super) fn path(repo: &Repository, key: Key, id: Uuid) -> object_store::path::Path {
@@ -45,7 +49,7 @@ pub(super) fn ledger(ctx: &Transaction<'_>) -> Result<Vec<Artifact>> {
 pub(super) fn visible(ctx: &Transaction<'_>) -> Result<Vec<Artifact>> {
     Ok(ledger(ctx)?
         .into_iter()
-        .filter(|a| a.sealed && a.expires_ms > ctx.now_ms())
+        .filter(|a| !a.cache && a.sealed && a.expires_ms > ctx.now_ms())
         .collect())
 }
 
@@ -58,11 +62,12 @@ impl Artifact {
             return Err(Error::RequestConflict);
         }
         let mut entries = ledger(ctx)?;
-        if let Some(prior) = entries
-            .iter()
-            .find(|a| a.name == self.name || (a.job, a.step) == (self.job, self.step))
-        {
-            if prior.name != self.name
+        if let Some(prior) = entries.iter().find(|a| {
+            (!a.cache && !self.cache && a.name == self.name)
+                || (a.job, a.step) == (self.job, self.step)
+        }) {
+            if prior.cache != self.cache
+                || prior.name != self.name
                 || prior.job != self.job
                 || prior.step != self.step
                 || prior.sha256 != self.sha256
@@ -125,6 +130,7 @@ impl Artifact {
             sha256: format!("{:x}", Sha256::digest(body)),
             expires_ms: super::unix_now_ms()?.saturating_add(retention * DAY),
             sealed: false,
+            cache: false,
         })
     }
 

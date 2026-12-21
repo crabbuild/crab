@@ -140,6 +140,26 @@ test("artifact receipt exposes the verified digest and a duplicate upload fails 
     assert.equal(final.failed, true);
 });
 
+test("cache distinguishes misses, prefix restores, exact lookups and required misses", () => {
+    const step = { uses: "actions/cache@v4" };
+    const sha256 = createHash("sha256").update("bytes").digest("hex");
+    const result = collect({ run: 'printf bytes > "$TMPDIR/artifact-2-0"' }, 60000, [
+        { id: "cold", step, artifact: {} },
+        { id: "prefix", step, artifact: { hit: false, files: [[".deps/data", 0, 5]], chunks: 1, sha256, destination: "." } },
+        { id: "exact", step, artifact: { hit: true } },
+        { id: "verify", step: { run: 'test "$(cat .deps/data)" = bytes' } },
+        { id: "required", step, artifact: { error: "cache miss" } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const final = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    assert.deepEqual(final.steps.cold.outputs, {});
+    assert.equal(final.steps.prefix.outputs["cache-hit"], "false");
+    assert.equal(final.steps.exact.outputs["cache-hit"], "true");
+    assert.equal(final.steps.verify.outcome, "success");
+    assert.equal(final.steps.required.outcome, "failure");
+    assert.equal(final.failed, true);
+});
+
 test("download rejects changed bytes, path escapes and reserved directories", () => {
     const step = { uses: "actions/download-artifact@v4", with: { name: "site" } };
     const digest = createHash("sha256").update("bytes").digest("hex");

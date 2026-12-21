@@ -260,7 +260,9 @@ fn supported_job(job: &Value, read: bool) -> bool {
                 name.starts_with("actions/setup-node@")
                     || matches!(
                         name,
-                        "actions/upload-artifact@v4" | "actions/download-artifact@v4"
+                        "actions/cache@v4"
+                            | "actions/upload-artifact@v4"
+                            | "actions/download-artifact@v4"
                     )
             }
         })

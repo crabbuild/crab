@@ -1,0 +1,58 @@
+on: workflow_dispatch
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        id: deps
+        with:
+          path: .deps
+          key: build-${{ runner.os }}-v1
+      - run: |
+          if [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
+            test -z "${{ steps.deps.outputs.cache-hit }}"
+            test ! -e .deps
+          else
+            test "${{ steps.deps.outputs.cache-hit }}" = true
+            test "$(cat .deps/.marker)" = first
+          fi
+          mkdir -p .deps dist/sub
+          printf artifact > dist/sub/note
+          head -c 300000 /dev/zero > dist/data
+      - uses: actions/upload-artifact@v4
+        with: {name: bundle, path: dist}
+      - run: |
+          cp dist/data .deps/data
+          if [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
+            printf first > .deps/.marker
+          else
+            printf overwritten > .deps/.marker
+          fi
+  check:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/cache@v4
+        id: probe
+        with: {path: .deps, key: build-Linux-v1, lookup-only: true, fail-on-cache-miss: true}
+      - run: |
+          test "${{ steps.probe.outputs.cache-hit }}" = true
+          test ! -e .deps
+      - uses: actions/cache@v4
+        id: missing
+        continue-on-error: true
+        with: {path: different, key: build-Linux-v1, fail-on-cache-miss: true}
+      - uses: actions/cache@v4
+        id: restored
+        with:
+          path: .deps
+          key: other-${{ github.run_attempt }}
+          restore-keys: |
+            absent-
+            build-Linux-
+      - run: |
+          test "${{ steps.missing.outcome }}" = failure
+          test "${{ steps.restored.outputs.cache-hit }}" = false
+          test "$(cat .deps/.marker)" = first
+          head -c 300000 /dev/zero | cmp - .deps/data

@@ -340,6 +340,15 @@ function restore(artifact, index) {
 }
 
 async function execute(step, index, output, environment, artifact) {
+    if (step.uses === "actions/cache@v4") {
+        requireValid(artifact);
+        if (artifact.error) return 1;
+        if (artifact.files) restore(artifact, index);
+        if (typeof artifact.hit === "boolean") {
+            fs.writeFileSync(output, "cache-hit=" + artifact.hit + "\n");
+        }
+        return 0;
+    }
     if (step.uses === "actions/upload-artifact@v4" || step.uses === "actions/download-artifact@v4") {
         requireValid(artifact);
         if (artifact.error) return 1;

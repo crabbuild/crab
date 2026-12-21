@@ -124,6 +124,7 @@ pub(crate) struct Report {
     pub sequence: u64,
     pub valid_until_ms: i64,
     pub result: Option<Observation>,
+    pub caches: Vec<Uuid>,
     pub signature: Vec<u8>,
 }
 
@@ -137,6 +138,7 @@ impl Report {
             self.sequence,
             self.valid_until_ms,
             &self.result,
+            &self.caches,
         ))?)
     }
 }
@@ -195,6 +197,12 @@ impl Mutation for Report {
             Signature::from_slice(&input.signature).map_err(|_| Error::RequestConflict)?;
         key.verify_strict(&input.message(&permit)?, &signature)
             .map_err(|_| Error::RequestConflict)?;
+        if !input.caches.is_empty() {
+            if input.caches.len() > 8 || input.result.as_ref().is_none_or(|result| result.failed) {
+                return Err(Error::RequestConflict);
+            }
+            cache::publish(ctx, row.run.key, job, &input.caches)?;
+        }
         let until = if let Some(result) = input.result {
             row.observe(ctx, job, Change::Completed(result))?;
             None

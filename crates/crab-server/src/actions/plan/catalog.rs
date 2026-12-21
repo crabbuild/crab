@@ -28,7 +28,7 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
     // always requires the original verified tree.
     if matches!(
         name,
-        "actions/upload-artifact" | "actions/download-artifact"
+        "actions/cache" | "actions/upload-artifact" | "actions/download-artifact"
     ) {
         if reference != "v4" {
             return Err("action revision absent from catalog");
@@ -38,6 +38,8 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
         static DIGEST: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             let implementation = concat!(
                 include_str!("artifact.rs"),
+                include_str!("cache.rs"),
+                include_str!("../../cells/repository/actions/cache.rs"),
                 include_str!("../../cells/application/artifact_transfer.rs"),
                 include_str!("../../cells/application/artifact.cjs"),
                 include_str!("../../cells/shell.cjs"),

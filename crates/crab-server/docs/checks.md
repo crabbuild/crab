@@ -977,6 +977,41 @@ allows 64 reservations and 1 GiB of ZIPs. Restoring can replace regular
 files in the destination. Character classes, `?`, links, `.git`, SHA-pinned
 artifact actions and cross-run downloads are outside this profile.
 
+#### Dependency caches
+
+The [two-job workflow](../tests/actions/cache.yml) uses `actions/cache@v4`
+without contacting GitHub. Choose a workspace or `runner.temp` path and
+a nonempty key of up to 512 bytes. Keys cannot contain commas or control
+characters. List up to nine prefixes under `restore-keys`, one per line.
+
+| Match | `cache-hit` | After a successful job |
+| --- | --- | --- |
+| Exact key | `true` | Keep the original entry |
+| Newest entry under the first matching prefix | `false` | Try to save under the requested key |
+| Miss | Unset | Try to save under the requested key |
+
+Set `lookup-only: true` to skip the download. Set `fail-on-cache-miss: true`
+to fail the step on a miss. A required miss never schedules a save.
+Plan for a cold cache on every run. Concurrent saves keep the first
+published entry. Empty selections and exhausted quotas skip the save.
+
+Crab isolates entries by repository, ownership epoch, workflow, event,
+ref, signed executor approval, runner architecture, path input and archive
+format. Changing approvals can cause a miss. Pull request and merge group
+jobs cannot save entries. There is no default-branch fallback.
+
+Cache only disposable regular files. Hidden files are included. Never
+cache credentials. The artifact path patterns, file limits and attempt
+quota above apply. Crab restores the original relative paths with mode
+`0644`. Home paths, links, executable modes and cross-OS archives are
+unsupported. Caches stay out of artifact lists and downloads.
+
+Entries expire seven days after reservation. The bounded repository index
+allows 96 reservations, 128 KiB of metadata and 5 GiB of archives, whichever
+limit comes first. Pending and competing reservations count until expiry.
+The per-entry cap of 16 MiB of content makes the count limit stricter in
+this profile. A hit does not extend retention.
+
 #### Execution logs
 
 In **Actions**, open a run and select a job. Writers can choose **Follow
