@@ -95,7 +95,26 @@ def backend(name, root, env, upstream, run):
             yield
 
 
-def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restart=None):
+def accepted_groups(lines):
+    groups = Counter()
+    for line in lines:
+        if b"Git publication group decision" in line and b"accepted=true" in line:
+            groups[int(re.search(rb"count=(\d+)", line)[1])] += 1
+    return groups
+
+
+def push_costs(counts, groups):
+    # Each completed origin call belongs to exactly one path, including
+    # range reads, failed conditionals, retries and batch deletes.
+    active = sum(v for k, v in counts.items() if k.startswith("path_"))
+    tail = sum(v for k, v in counts.items() if k.startswith("tail_path_"))
+    return dict(active_requests=active, total_requests=active + tail,
+                total_puts=counts.get("PUT", 0) + counts.get("tail_PUT", 0),
+                grouped_receives=sum(size * n for size, n in groups.items()),
+                group_commits=sum(groups.values()))
+
+
+def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restart=None, log=None):
     def git(*cmd):
         proc = subprocess.run(["git", *cmd], env=env, cwd=home, capture_output=True, timeout=180)
         if proc.returncode:
@@ -113,6 +132,7 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         output = home / f"result-{writers}.json"
         if traffic:
             time.sleep(0.3)
+            start = os.fstat(log.fileno()).st_size
             before = traffic.counts.copy()
             storage_start = len(traffic.storage_ms)
             receives = traffic.receives
@@ -129,6 +149,10 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         if traffic:
             time.sleep(0.3)
             end = traffic.counts.copy()
+            # Read only this writer level without moving the live server's
+            # file offset. Never emit raw log lines or repository identities.
+            length = os.fstat(log.fileno()).st_size - start
+            groups = accepted_groups(os.pread(log.fileno(), length, start).splitlines())
             counts = end - before
             counts["receive_pack_http_200"] = traffic.receives - receives
             counts["http_errors"] = traffic.http_errors - errors
@@ -138,6 +162,7 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
                 # Keep delayed maintenance visible without changing the active sample.
                 time.sleep(args.settle_seconds)
                 counts.update({f"tail_{k}": v for k, v in (traffic.counts - end).items()})
+            counts.update(push_costs(counts, groups))
         metrics = {k: v for k, v in result.items() if isinstance(v, (int, float))}
         print(json.dumps(dict(target=name, storage=counts, **metrics)), flush=True)
         if not result["ok"] or result["ok"] != result["pushes"] or result["cancelled"]:
@@ -198,7 +223,7 @@ def hosted(root, env, binary, *, scenario, run_client, args):
         crab("auth", "login", "--hostname", browser.host, "--with-token", data=token)
         crab("auth", "setup-git")
         url = json.loads(crab("repo", "create", "perf", "--private", "--json"))["data"]["cloneUrl"]
-        benchmark(args, "crab", home, client, url, token, traffic, lambda: restart(binary))
+        benchmark(args, "crab", home, client, url, token, traffic, lambda: restart(binary), log)
 
     # Discard everything except accepted group sizes. Raw server logs never
     # leave the isolated process and temporary workspace.
@@ -208,11 +233,7 @@ def hosted(root, env, binary, *, scenario, run_client, args):
             hosted_round_trip(root, env, binary, benchmark=exercise, observe=traffic.observe, server_stderr=log)
         finally:
             log.seek(0)
-            groups = Counter()
-            for line in log:
-                if b"Git publication group decision" in line and b"accepted=true" in line:
-                    groups[int(re.search(rb"count=(\d+)", line)[1])] += 1
-            print(json.dumps(dict(target="crab", accepted_groups=groups)), flush=True)
+            print(json.dumps(dict(target="crab", accepted_groups=accepted_groups(log))), flush=True)
 
 
 if __name__ == "__main__":
