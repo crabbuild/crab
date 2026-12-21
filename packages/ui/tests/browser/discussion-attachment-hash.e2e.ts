@@ -30,7 +30,7 @@ async function installHashGate(page: Page) {
         for (const deliver of messages) deliver();
       },
     };
-    // Hold delivery of real WebCrypto results, never manufacture a digest or
+    // Hold delivery of real worker results, never manufacture a digest or
     // successful API reply. Release can deliver an already-cancelled result late.
     window.Worker = class extends OriginalWorker {
       private readonly hashing: boolean;

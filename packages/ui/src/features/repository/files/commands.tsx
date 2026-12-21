@@ -9,8 +9,9 @@ import {
 } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { endpoint, type Repository } from "@/lib/api";
-import { hashFile } from "@/lib/file-identity";
-import { useRequestLifetime } from "@/lib/request-lifetime";
+import { hashFile, hashFiles } from "@/lib/file-identity";
+import { lfsPaths, type SelectedFile } from "./upload";
+import { captureRequest, useRequestLifetime } from "@/lib/request-lifetime";
 import {
   fileJournal,
   matchesFileResult,
@@ -22,6 +23,7 @@ import {
   type FileResult,
   type ProjectRequest,
   type UploadIntent,
+  type UploadManifest,
 } from "./journal";
 
 function load(account: string | null) {
@@ -51,46 +53,66 @@ function base64(buffer: ArrayBuffer) {
     value += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
   return btoa(value);
 }
-async function uploadBody(
-  intent: UploadIntent,
-  files: File[],
+async function prepareUpload(
+  body: FileMetadata,
+  files: (SelectedFile & { path_hex: string })[],
   signal: AbortSignal,
   current: () => boolean,
+  progress: (message: string) => void,
+  original?: UploadIntent,
 ) {
-  if (files.length !== intent.files.length)
-    throw new Error("Select all original files before retrying this upload.");
-  const selected = new Map(files.map((f) => [f.name, f]));
-  if (selected.size !== files.length)
-    throw new Error("Select each original file once.");
+  progress("Checking file contents…");
+  const hashes = await hashFiles(
+    files.map(({ file }) => file),
+    signal,
+    (index, bytes) => {
+      if (!current() || (!bytes && index % 25)) return;
+      const { name, file } = files[index];
+      const percent = bytes
+        ? ` · ${Math.floor((bytes / file.size) * 100)}%`
+        : "";
+      progress(`Checking ${name} (${index + 1} of ${files.length})${percent}…`);
+    },
+  );
+  if (!current()) return;
+  const large = lfsPaths(files);
   const rows = [];
-  for (const entry of intent.files) {
-    const file = selected.get(entry.name);
-    if (
-      !file ||
-      file.size !== entry.size ||
-      (await hashFile(file, signal)) !== entry.sha256
-    )
+  const objects = new Map<string, File>();
+  const manifest: UploadManifest[] = [];
+  for (const [index, { name, file, path_hex }] of files.entries()) {
+    const sha256 = hashes[index];
+    const saved = original?.files[index];
+    if (saved && (saved.size !== file.size || saved.sha256 !== sha256))
       throw new Error(
         "The selected files differ from the original upload. No request was sent.",
       );
-    if (!current()) return;
-    const bytes = await file.arrayBuffer();
-    if (!current()) return;
-    rows.push({ path_hex: entry.path_hex, content_base64: base64(bytes) });
+    const entry: UploadManifest = { name, path_hex, size: file.size, sha256 };
+    if (saved ? saved.lfs : large.has(name)) {
+      entry.lfs = true;
+      objects.set(sha256, file);
+      rows.push({ path_hex, lfs: { sha256, size: file.size } });
+    } else {
+      const bytes = await file.arrayBuffer();
+      if (!current()) return;
+      rows.push({ path_hex, content_base64: base64(bytes) });
+    }
+    manifest.push(entry);
   }
-  const prepared = JSON.stringify({ ...intent.body, files: rows });
-  if (
-    (await hashFile(new File([prepared], "file-command.json"), signal)) !==
-    intent.wire_sha256
-  )
+  const prepared = JSON.stringify({ ...body, files: rows });
+  const wire_sha256 = await hashFile(
+    new File([prepared], "file-command.json"),
+    signal,
+  );
+  if (original && original.wire_sha256 !== wire_sha256)
     throw new Error(
       "The rebuilt upload differs from the original request. No request was sent.",
     );
-  return current() ? prepared : undefined;
+  if (current()) return { manifest, prepared, wire_sha256, objects };
 }
 interface Commands {
   locked: boolean;
   pending: boolean;
+  progress?: string;
   error?: string;
   raw: string | null;
   intent: FileIntent | null;
@@ -98,7 +120,7 @@ interface Commands {
   unsent: boolean;
   reload: () => void;
   discard: (raw: string) => void;
-  retry: (files?: File[]) => Promise<FileResult | undefined>;
+  retry: (files?: SelectedFile[]) => Promise<FileResult | undefined>;
   text: (
     repo: Repository,
     method: FileMethod,
@@ -109,7 +131,7 @@ interface Commands {
   upload: (
     repo: Repository,
     body: Omit<FileMetadata, "request_id">,
-    files: { file: File; path_hex: string }[],
+    files: (SelectedFile & { path_hex: string })[],
     current: () => boolean,
   ) => Promise<FileResult | undefined>;
   project: (
@@ -130,6 +152,7 @@ export function FileCommandsProvider({
 }) {
   const mutation = useMutation(csrf, null);
   const [saved, setSaved] = useState(() => load(account));
+  const [progress, setProgress] = useState<string>();
   const [preparing, setPreparing] = useState(false);
   const [confirmed, setConfirmed] = useState<FileResult | null>(null);
   const original = useRef(saved.intent);
@@ -148,6 +171,63 @@ export function FileCommandsProvider({
     setSaved({ intent, raw: null, error: undefined });
     setConfirmed(null);
   }
+  function checkpoint(intent: FileIntent) {
+    fileJournal.save(intent);
+    setSaved({
+      intent,
+      raw: fileJournal.raw(intent.account),
+      error: undefined,
+    });
+  }
+  async function sendUpload(
+    intent: UploadIntent,
+    prepared: string,
+    objects: Map<string, File>,
+    signal: AbortSignal,
+    current: () => boolean,
+  ) {
+    const lifetime = captureRequest(current);
+    // Checkpoint before the first object transfer. Never publish pointers until
+    // all distinct objects have been accepted by this repository.
+    if (objects.size) checkpoint(intent);
+    let index = 0;
+    for (const [sha256, file] of objects) {
+      setProgress(
+        `Uploading ${file.name} to Git LFS (${++index} of ${objects.size})…`,
+      );
+      const response = await lifetime.fetch(
+        endpoint(intent.repo, "uploads/lfs", {
+          sha256,
+          size: String(file.size),
+        }),
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-CSRF-Token": csrf,
+            "X-Crab-Repository-Id": intent.repo.id,
+          },
+          // Fetch streams a disk-backed File with its known length, including
+          // over HTTP/1.1. A ReadableStream request would require HTTP/2.
+          body: file,
+          signal,
+          redirect: "error",
+        },
+      );
+      if (!response.ok) {
+        const failure = await response.json().catch(() => null);
+        throw new Error(
+          failure?.error?.message ??
+            failure?.message ??
+            `Git LFS upload failed for ${file.name} (${response.status}).`,
+        );
+      }
+    }
+    if (current()) {
+      setProgress("Creating commit…");
+      return send(intent, prepared, current);
+    }
+  }
   async function send(
     intent: FileIntent,
     prepared: string,
@@ -161,14 +241,7 @@ export function FileCommandsProvider({
       {
         prepared,
         current,
-        save: () => {
-          fileJournal.save(intent);
-          setSaved({
-            intent,
-            raw: fileJournal.raw(intent.account),
-            error: undefined,
-          });
-        },
+        save: () => checkpoint(intent),
       },
     );
     if (!current() || !result) return;
@@ -210,7 +283,10 @@ export function FileCommandsProvider({
       controller.abort();
       if (hashing.current === controller) hashing.current = null;
       busy.current = false;
-      if (lifetime.current()) setPreparing(false);
+      if (lifetime.current()) {
+        setProgress(undefined);
+        setPreparing(false);
+      }
     }
   }
   return (
@@ -223,6 +299,7 @@ export function FileCommandsProvider({
           preparing ||
           mutation.pending,
         pending: preparing || mutation.pending,
+        progress,
         error: saved.error ?? mutation.error,
         intent: saved.intent,
         confirmed,
@@ -271,13 +348,45 @@ export function FileCommandsProvider({
           if (!intent || intent.account !== account)
             return Promise.resolve(undefined);
           return run(async (signal, current) => {
-            const prepared =
-              intent.kind === "upload"
-                ? await uploadBody(intent, files, signal, current)
-                : intent.kind === "text"
+            if (intent.kind !== "upload") {
+              const prepared =
+                intent.kind === "text"
                   ? intent.prepared
                   : JSON.stringify(intent.body);
-            if (prepared && current()) return send(intent, prepared, current);
+              if (current()) return send(intent, prepared, current);
+              return;
+            }
+            const selected = new Map(
+              files.map(({ name, file }) => [name, file]),
+            );
+            if (selected.size !== intent.files.length)
+              throw new Error(
+                "Select all original files before retrying this upload.",
+              );
+            const ordered = intent.files.map(({ name, path_hex, size }) => {
+              const file = selected.get(name);
+              if (!file || file.size !== size)
+                throw new Error(
+                  "The selected files differ from the original upload. No request was sent.",
+                );
+              return { file, name, path_hex };
+            });
+            const upload = await prepareUpload(
+              intent.body,
+              ordered,
+              signal,
+              current,
+              setProgress,
+              intent,
+            );
+            if (upload)
+              return sendUpload(
+                intent,
+                upload.prepared,
+                upload.objects,
+                signal,
+                current,
+              );
           });
         },
         text: (repo, method, body, ownerCurrent, draft) => {
@@ -323,47 +432,31 @@ export function FileCommandsProvider({
             return Promise.resolve(undefined);
           return run(async (signal, current) => {
             const request = { ...body, request_id: crypto.randomUUID() };
-            if (
-              !files.length ||
-              files.length > 100 ||
-              files.some(({ file }) => file.size > 900 * 1024) ||
-              files.reduce((sum, { file }) => sum + file.size, 0) >
-                4 * 1024 * 1024
-            )
-              throw new Error(
-                "Choose 1–100 files, each at most 900 KB and at most 4 MB in total.",
-              );
-            const manifest = [];
-            const rows = [];
-            for (const { file, path_hex } of files) {
-              const sha256 = await hashFile(file, signal);
-              if (!current() || !ownerCurrent()) return;
-              const bytes = await file.arrayBuffer();
-              if (!current() || !ownerCurrent()) return;
-              manifest.push({
-                name: file.name,
-                path_hex,
-                size: file.size,
-                sha256,
-              });
-              rows.push({ path_hex, content_base64: base64(bytes) });
-            }
-            const prepared = JSON.stringify({ ...request, files: rows });
-            const wire_sha256 = await hashFile(
-              new File([prepared], "file-command.json"),
+            const active = () => current() && ownerCurrent();
+            const upload = await prepareUpload(
+              request,
+              files,
               signal,
+              active,
+              setProgress,
             );
-            if (!current() || !ownerCurrent()) return;
+            if (!upload || !active()) return;
             const intent: UploadIntent = {
               account,
               repo: { id: repo.id, owner: repo.owner, name: repo.name },
               kind: "upload",
               body: request,
-              files: manifest,
-              wire_sha256,
+              files: upload.manifest,
+              wire_sha256: upload.wire_sha256,
             };
             remember(intent);
-            return send(intent, prepared, current);
+            return sendUpload(
+              intent,
+              upload.prepared,
+              upload.objects,
+              signal,
+              current,
+            );
           });
         },
       }}

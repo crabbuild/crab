@@ -40,7 +40,10 @@ use super::{
 };
 use crate::{
     api::revalidation::shared_cause,
-    git::{objects::commit_bytes, receive},
+    git::{
+        objects::{commit_bytes, track, tracked_attributes},
+        receive,
+    },
     repository::Repository,
 };
 
@@ -877,7 +880,7 @@ impl Build<'_> {
         changes: &BTreeMap<Vec<u8>, Change>,
         lines: &[String],
     ) -> Result<Vec<u8>, Refusal> {
-        let mut current = match changes.get(attributes) {
+        let current = match changes.get(attributes) {
             Some(Change::Write { bytes, .. }) => bytes.clone(),
             Some(Change::Delete) => Vec::new(),
             None => {
@@ -902,46 +905,8 @@ impl Build<'_> {
                 }
             }
         };
-        for line in lines {
-            // Move a repeated literal rule to the end so a later wildcard
-            // cannot select a different filter for the new pointer.
-            current = current
-                .split_inclusive(|byte| *byte == b'\n')
-                .filter(|existing| {
-                    let existing = existing.strip_suffix(b"\n").unwrap_or(existing);
-                    existing.strip_suffix(b"\r").unwrap_or(existing) != line.as_bytes()
-                })
-                .flatten()
-                .copied()
-                .collect();
-            if !current.is_empty() && !current.ends_with(b"\n") {
-                current.push(b'\n');
-            }
-            current.extend_from_slice(line.as_bytes());
-            current.push(b'\n');
-        }
-        Ok(current)
+        Ok(tracked_attributes(current, lines))
     }
-}
-
-/// Records the literal rule that filters an uploaded file in its folder.
-fn track(
-    tracked: &mut BTreeMap<Vec<u8>, Vec<String>>,
-    path: &GitPath,
-    attributes_line: fn(&[u8]) -> String,
-) {
-    let bytes = path.as_bytes();
-    let (attributes, filename) = match bytes.iter().rposition(|byte| *byte == b'/') {
-        Some(slash) => (
-            [&bytes[..=slash], b".gitattributes".as_slice()].concat(),
-            &bytes[slash + 1..],
-        ),
-        None => (b".gitattributes".to_vec(), bytes),
-    };
-    tracked
-        .entry(attributes)
-        .or_default()
-        .push(attributes_line(filename));
 }
 
 #[cfg(test)]

@@ -470,7 +470,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Git receive validation, publication outcome, and protocol acknowledgement are distinct steps. Trace validate/publish and fault tests before changing error mapping. Source: `crates/crab-server/src/git/receive/mod.rs`.
 - Public Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
 - Branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
-- Browser file reservations contain metadata only. Resolve uncertain publication from the original Git plan and committed transaction proof retained through GC. See [browser file command persistence](CELLAR.md#browser-file-command-persistence).
+- Browser uploads stage large files through `git::lfs::upload_object` before `api/contents/` builds the pointers and tracking rules. Browser file reservations contain metadata only. Resolve uncertain publication from the original Git plan and committed transaction proof retained through GC. See [browser file command persistence](CELLAR.md#browser-file-command-persistence).
 - Recent-push intent recording is advisory for Git receive. `api/pulls/recent_pushes.rs` checks committed receipts and live ref transactions before offering comparison links.
 - Fork sync runs under the upstream ref lease. Copy receipts bind the requested tip and expected absence to a submission UUID.
 - Review suggestion commits: the actor and exact batch bind the Capsule plan. Retry reads its durable branch receipt before checking live tips.

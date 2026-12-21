@@ -1,4 +1,6 @@
+use crab_remote_git::GitPath;
 use gix_hash::ObjectId;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::auth::Identity;
 
@@ -70,4 +72,51 @@ pub(crate) fn rebased_commit_bytes(
     let mut bytes = Vec::new();
     rewritten.write_to(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Records the literal rule that filters an uploaded file in its folder.
+pub(crate) fn track(
+    tracked: &mut BTreeMap<Vec<u8>, Vec<String>>,
+    path: &GitPath,
+    attributes_line: fn(&[u8]) -> String,
+) {
+    let bytes = path.as_bytes();
+    let (attributes, filename) = match bytes.iter().rposition(|byte| *byte == b'/') {
+        Some(slash) => (
+            [&bytes[..=slash], b".gitattributes".as_slice()].concat(),
+            &bytes[slash + 1..],
+        ),
+        None => (b".gitattributes".to_vec(), bytes),
+    };
+    tracked
+        .entry(attributes)
+        .or_default()
+        .push(attributes_line(filename));
+}
+
+pub(crate) fn tracked_attributes(current: Vec<u8>, lines: &[String]) -> Vec<u8> {
+    // Keep the last occurrence after all wildcards. Scan existing rules only
+    // once, even when an entire directory needs LFS tracking.
+    let mut rules = BTreeSet::new();
+    let additions: Vec<_> = lines
+        .iter()
+        .rev()
+        .map(String::as_bytes)
+        .filter(|line| rules.insert(*line))
+        .collect();
+    let mut result = Vec::with_capacity(current.len());
+    for line in current.split_inclusive(|byte| *byte == b'\n') {
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        if !rules.contains(text.strip_suffix(b"\r").unwrap_or(text)) {
+            result.extend_from_slice(line);
+        }
+    }
+    for line in additions.into_iter().rev() {
+        if !result.is_empty() && !result.ends_with(b"\n") {
+            result.push(b'\n');
+        }
+        result.extend_from_slice(line);
+        result.push(b'\n');
+    }
+    result
 }

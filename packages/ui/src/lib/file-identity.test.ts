@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { hashFile } from "./file-identity";
+import { hashFile, hashFiles } from "./file-identity";
 
 class WorkerFixture {
   static workers: WorkerFixture[] = [];
@@ -56,4 +56,24 @@ it("terminates cancelled work and rejects malformed digest output", async () => 
   await vi.waitFor(() => expect(WorkerFixture.workers).toHaveLength(2));
   WorkerFixture.workers[1].finish("not-a-digest");
   await expect(next).rejects.toThrow("could not be hashed");
+});
+
+it("reuses one worker for a folder and keeps progress separate from ordered hashes", async () => {
+  vi.stubGlobal("Worker", WorkerFixture);
+  const files = [new File(["a"], "a"), new File(["b"], "b")];
+  const progress = vi.fn();
+  const work = hashFiles(files, new AbortController().signal, progress);
+  await vi.waitFor(() => expect(WorkerFixture.workers).toHaveLength(1));
+  const worker = WorkerFixture.workers[0];
+  worker.onmessage?.(new MessageEvent("message", { data: { bytes: 1 } }));
+  expect(worker.postMessage).toHaveBeenCalledTimes(1);
+  worker.finish("a".repeat(64));
+  expect(worker.postMessage).toHaveBeenLastCalledWith(files[1]);
+  worker.finish("b".repeat(64));
+  await expect(work).resolves.toEqual(["a".repeat(64), "b".repeat(64)]);
+  expect(progress.mock.calls).toEqual([
+    [0, 1],
+    [1, 0],
+  ]);
+  expect(worker.terminate).toHaveBeenCalledOnce();
 });

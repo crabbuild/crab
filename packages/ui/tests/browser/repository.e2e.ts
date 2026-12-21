@@ -6,7 +6,8 @@ import { strToU8, zipSync } from "fflate";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import initSqlJs from "sql.js";
 import { emptyIssueTemplates } from "./fixtures";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import {
   expectNoAccessibilityViolations,
@@ -9711,6 +9712,129 @@ test("file checkpoint failure prevents HTTP and preserves exportable input", asy
     .getAttribute("href");
   expect(decodeURIComponent(href!)).toContain("Keep unsent input");
   expect(writes).toBe(0);
+});
+
+test("folder upload by drop preserves the hierarchy and skips Git metadata", async ({
+  page,
+}, info) => {
+  const folder = info.outputPath("project");
+  await mkdir(folder + "/docs", { recursive: true });
+  await mkdir(folder + "/.git");
+  await writeFile(folder + "/.git/config", "local only");
+  await writeFile(folder + "/README", "root");
+  await writeFile(folder + "/docs/README", "nested");
+  for (let index = 0; index < 100; index++)
+    await writeFile(`${folder}/item-${index}`, String(index));
+  await page.goto("/team/project/upload/main");
+  const zone = page.locator(".upload-dropzone");
+  await expect(zone).toBeVisible();
+  const box = await zone.boundingBox();
+  const client = await page.context().newCDPSession(page);
+  try {
+    for (const type of ["dragEnter", "dragOver", "drop"] as const) {
+      await client.send("Input.dispatchDragEvent", {
+        type,
+        x: box!.x + 20,
+        y: box!.y + 20,
+        data: { items: [], files: [folder], dragOperationsMask: 1 },
+      });
+    }
+  } finally {
+    await client.detach();
+  }
+  const files = page.getByRole("list", { name: "Files to upload" });
+  await expect(files.getByRole("listitem")).toHaveCount(102);
+  await files
+    .getByRole("button", { name: "Remove project/README", exact: true })
+    .click();
+  await expect(files).toContainText("project/docs/README");
+  await expect(files.getByRole("listitem")).toHaveCount(101);
+});
+
+test("folder upload keeps duplicate basenames and retries LFS before one commit", async ({
+  page,
+}, info) => {
+  const folder = info.outputPath("weights");
+  const bytes = Buffer.alloc(1024 * 1024, 42);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  await mkdir(folder + "/raw", { recursive: true });
+  await mkdir(folder + "/sample");
+  await writeFile(folder + "/raw/file.bin", bytes);
+  await writeFile(folder + "/sample/file.bin", "small");
+  await writeFile(folder + "/copy.bin", bytes);
+  for (let index = 0; index < 125; index++)
+    await writeFile(`${folder}/sample/${index}.txt`, String(index));
+  const calls: string[] = [];
+  const id = "00000000-0000-4000-8000-000000000099";
+  await page.route(
+    (url) => url.pathname.endsWith("/uploads/lfs"),
+    async (route) => {
+      const request = route.request();
+      const query = new URL(request.url()).searchParams;
+      expect(request.method()).toBe("PUT");
+      expect(request.headers()["x-crab-repository-id"]).toBe(id);
+      expect(query.get("sha256")).toBe(sha256);
+      expect(query.get("size")).toBe(String(bytes.length));
+      calls.push("object");
+      if (calls.length === 1)
+        return route.fulfill({
+          status: 503,
+          json: { message: "Storage busy" },
+        });
+      return route.fulfill({ status: 200 });
+    },
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/uploads"),
+    async (route) => {
+      const body = route.request().postDataJSON();
+      calls.push("commit");
+      const lfs = { sha256, size: bytes.length };
+      expect(body.files).toHaveLength(128);
+      expect(body.files).toEqual(
+        expect.arrayContaining([
+          {
+            path_hex: pathHex("src/weights/sample/file.bin"),
+            content_base64: "c21hbGw=",
+          },
+          { path_hex: pathHex("src/weights/raw/file.bin"), lfs },
+          { path_hex: pathHex("src/weights/copy.bin"), lfs },
+        ]),
+      );
+      return route.fulfill({
+        status: 201,
+        json: {
+          request_id: body.request_id,
+          repository_id: id,
+          branch: body.branch,
+          commit: "9".repeat(40),
+          paths_hex: body.files.map((f: { path_hex: string }) => f.path_hex),
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/upload/main/src");
+  await page.getByLabel("Choose folder to upload").setInputFiles(folder);
+  const list = page.getByRole("list", { name: "Files to upload" });
+  await expect(list).toContainText("weights/raw/file.bin");
+  await expect(list).toContainText("weights/sample/file.bin");
+  await expect(list.getByText("Git LFS", { exact: true })).toHaveCount(2);
+  await page.getByLabel("Commit message").fill("Upload folder");
+  await page
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  await expect(page.getByRole("alert")).toContainText("Storage busy");
+  expect(calls).toEqual(["object"]);
+  await page.reload();
+  const recovery = await openRecovery(page, "Saved file command");
+  await recovery
+    .getByLabel("Reselect original upload folder")
+    .setInputFiles(folder);
+  await recovery
+    .getByRole("button", { name: "Retry original file command" })
+    .click();
+  await expect(recovery.getByRole("status")).toContainText("9".repeat(40));
+  expect(calls).toEqual(["object", "object", "commit"]);
 });
 
 test("file upload recovery verifies original bytes before exact resend", async ({

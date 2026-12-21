@@ -117,6 +117,21 @@ Use one [Highlights](https://diffs.com/docs#highlights) backend per browser
 thread for source, diffs, symbol previews, Markdown and editors. Incremental
 UTF-16 changes update viewport decorations. WebAssembly requires `wasm-unsafe-eval`.
 
+### Upload files and folders
+
+Choose **Add file → Upload files**. Select or drop a folder and review
+the paths and Git LFS badges. The [upload command](../src/features/repository/files/commands.tsx)
+saves the ordered manifest, uploads each distinct LFS object once per
+attempt and sends one commit request. See the [limits and tracking rules](../../../crates/crab-server/docs/browser.md#upload-files-and-folders)
+and [recovery steps](recovery.md#upload-workers).
+
+To check a retry after an interrupted transfer, run the
+[folder upload tests](../tests/browser/repository.e2e.ts) from `packages/ui/`.
+
+```sh
+npm run test:browser -- repository.e2e.ts --grep 'folder upload'
+```
+
 ## SQL workbench
 
 | Format | Browser read |

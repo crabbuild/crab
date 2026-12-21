@@ -7,7 +7,8 @@ import {
 } from "./draft";
 import { useContext, useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { UploadPicker } from "./upload-picker";
+import type { SelectedFile } from "./upload";
 import { Link } from "@/components/navigation/link";
 import { RecoveryPanel } from "@/components/request/recovery-panel";
 import { GitCommitIcon, PencilIcon } from "@primer/octicons-react";
@@ -27,7 +28,7 @@ export function FileRecovery({ repositories }: { repositories: Repository[] }) {
 function FileCommandRecovery({ repositories }: { repositories: Repository[] }) {
   const account = useContext(RequestIdentity);
   const commands = useFileCommands();
-  const [files, setFiles] = useState<File[]>([]);
+  const [files, setFiles] = useState<SelectedFile[]>([]);
   const [discard, setDiscard] = useState<string | null>(null);
   if (!account || (!commands.raw && !commands.error && !commands.confirmed))
     return null;
@@ -73,26 +74,32 @@ function FileCommandRecovery({ repositories }: { repositories: Repository[] }) {
             {intent?.kind === "upload" && (
               <div className="grid gap-2">
                 <p>
-                  Reselect the original files. Names, paths, sizes, content
-                  hashes and original request bytes must match before any upload
-                  is sent.
+                  Reselect the original files or folders. Only the listed paths
+                  will be sent. Names, paths, sizes, content hashes and original
+                  request bytes must match before any upload is sent.
                 </p>
-                <ul>
+                <ul className="max-h-64 overflow-auto wrap-anywhere">
                   {intent.files.map((f) => (
                     <li key={f.path_hex}>
                       {f.name} · {f.size} bytes
                     </li>
                   ))}
                 </ul>
-                <Input
-                  type="file"
-                  multiple
-                  aria-label="Reselect original upload files"
+                <UploadPicker
                   disabled={commands.pending}
-                  onChange={(event) =>
-                    setFiles(Array.from(event.target.files ?? []))
-                  }
+                  recovery
+                  select={(added) => {
+                    const next = new Map(files.map((row) => [row.name, row]));
+                    const names = new Set(intent.files.map((f) => f.name));
+                    for (const row of added)
+                      if (names.has(row.name)) next.set(row.name, row);
+                    setFiles([...next.values()]);
+                  }}
                 />
+                <p role="status">
+                  {commands.progress ??
+                    `${files.length} of ${intent.files.length} original paths selected`}
+                </p>
               </div>
             )}
             <div className="flex flex-wrap gap-2">
@@ -100,7 +107,11 @@ function FileCommandRecovery({ repositories }: { repositories: Repository[] }) {
                 <Button
                   size="sm"
                   disabled={commands.pending}
-                  onClick={() => void commands.retry(files)}
+                  onClick={() =>
+                    void commands.retry(files).then((result) => {
+                      if (result) setFiles([]);
+                    })
+                  }
                 >
                   Retry original file command
                 </Button>

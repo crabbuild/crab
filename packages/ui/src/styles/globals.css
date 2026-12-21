@@ -7619,16 +7619,11 @@ html:has(.mobile-file-tree[data-state="open"]) {
   border-radius: var(--radius);
   color: var(--muted-foreground);
   background: var(--muted);
-  cursor: pointer;
   text-align: center;
 }
 .upload-dropzone strong {
   color: var(--foreground);
   font-size: var(--text-base);
-}
-.upload-dropzone > span {
-  color: var(--info);
-  font-weight: 600;
 }
 .upload-dropzone:hover,
 .upload-dropzone.dragging,
@@ -7641,6 +7636,8 @@ html:has(.mobile-file-tree[data-state="open"]) {
   outline-offset: 2px;
 }
 .upload-file-list {
+  max-height: 50vh;
+  overflow: auto;
   margin: --spacing(4) 0 0;
   padding: 0;
   border: 1px solid var(--border);
@@ -7659,9 +7656,8 @@ html:has(.mobile-file-tree[data-state="open"]) {
   border-top: 1px solid var(--border);
 }
 .upload-file-list li > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
   font-weight: 600;
 }
 .upload-file-list small {

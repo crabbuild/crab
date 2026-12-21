@@ -2,10 +2,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
-    http::StatusCode,
+    extract::{Path, Query, Request, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{post, put},
 };
 use base64::Engine;
 use crab_remote::objects::object_id;
@@ -34,7 +34,7 @@ use validation::{
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_CONTENT_BYTES: usize = 900 * 1024;
 const MAX_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
-const MAX_UPLOAD_FILES: usize = 100;
+const MAX_UPLOAD_FILES: usize = 1_000;
 const MAX_MESSAGE_CHARS: usize = 256;
 
 pub(crate) fn routes() -> Router<Arc<Server>> {
@@ -46,9 +46,11 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
                 .delete(remove)
                 .layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
         )
+        .route("/api/repos/{owner}/{name}/uploads/lfs", put(upload_lfs))
         .route(
             "/api/repos/{owner}/{name}/uploads",
-            post(upload).layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
+            // Allow 4 MiB of base64-encoded input plus 1,000 hex paths and metadata.
+            post(upload).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
 }
 
@@ -109,8 +111,33 @@ struct UploadInput {
 struct UploadFileInput {
     path_hex: String,
     content_base64: Option<String>,
+    lfs: Option<LfsInput>,
     content: Option<String>,
     expected_blob: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LfsInput {
+    sha256: String,
+    size: u64,
+}
+
+impl LfsInput {
+    fn pointer(&self, store: &crab_storage::Store) -> Result<crab_git::LfsPointer, Error> {
+        if self.size == 0 {
+            return Err(Error::Input("Empty files must use inline content"));
+        }
+        if self.sha256.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Err(Error::Input("Enter a lowercase SHA-256 object ID"));
+        }
+        crate::git::lfs::pointer(&self.sha256, self.size, store).map_err(|error| match error {
+            crate::git::lfs::Error::TooLarge => {
+                Error::Input("LFS file exceeds the storage provider's object limit")
+            }
+            _ => Error::Input("Enter a lowercase SHA-256 object ID"),
+        })
+    }
 }
 
 enum ChangeInput {
@@ -429,6 +456,18 @@ impl IntoResponse for Error {
                 "not_directory",
                 "A path component is not a directory",
             ),
+            Self::Receive(error)
+                if matches!(error.as_ref(), ReceiveError::Dependency(proof)
+                if matches!(proof.as_ref(), crab_read::dependency_proof::DependencyProofError::Lfs {
+                    source: crab_lfs::LfsError::ObjectMissing { .. } | crab_lfs::LfsError::ObjectCorrupt { .. }, ..
+                })) =>
+            {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_lfs_object",
+                    "An LFS object is missing or differs from its declared size or SHA-256. Retry the original upload.",
+                )
+            }
             Self::Receive(error) if matches!(error.as_ref(), ReceiveError::Busy) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "busy",
@@ -481,6 +520,25 @@ async fn remove(
     change(server, principal, owner, name, ChangeInput::Delete(input)).await
 }
 
+async fn upload_lfs(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(key): Path<(String, String)>,
+    Query(input): Query<LfsInput>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Response, Error> {
+    let repo = app::repository(&server, &principal, &key)?;
+    let pointer = input.pointer(&repo.store)?;
+    // Keep the browser UUID and CSRF boundary while sharing native LFS admission,
+    // staging, grant revalidation, billing and integrity checks.
+    Ok(
+        crate::git::lfs::upload_object(&server, principal, repo, pointer, headers, request)
+            .await
+            .into_response(),
+    )
+}
+
 async fn upload(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -524,7 +582,7 @@ async fn change(
         "Expected head must be a full SHA-1 commit ID",
     )?;
     let (path, upload) = match &input {
-        ChangeInput::Upload(i) => (None, Some(validate_upload(&i.files)?)),
+        ChangeInput::Upload(i) => (None, Some(validate_upload(&i.files, &repo.store)?)),
         _ => (Some(validate_input(&input)?), None),
     };
     let actor = app::actor(&principal)?;
@@ -661,6 +719,11 @@ async fn change(
     .await;
     let built = match finish_build(operation, built).await? {
         BuildOutcome::Committed(built) => built,
+        BuildOutcome::Attributes => {
+            return Err(Error::Input(
+                "LFS tracking requires a regular .gitattributes file within the browser edit limits",
+            ));
+        }
         BuildOutcome::Exists => return Err(Error::Exists),
         BuildOutcome::Missing => return Err(Error::Missing),
         BuildOutcome::FileChanged => return Err(Error::FileChanged),
