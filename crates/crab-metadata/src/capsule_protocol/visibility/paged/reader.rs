@@ -105,6 +105,20 @@ impl CapsuleVisibilityReader {
         }
     }
 
+    pub(crate) fn coalesce_transition(&mut self, remaining: &mut u64) {
+        // Include the descriptor so the later full-section hash check can
+        // reuse the header read. Keep large and shared edits paged.
+        if self.ref_count() == 1
+            && self.length <= (crate::pages::TARGET_BYTES / 2) as u64
+            && self.length <= self.maximum.min(*remaining)
+        {
+            *remaining -= self.length;
+            self.cache = std::sync::Arc::new(PageCache::for_region(
+                self.offset..self.offset + self.length,
+            ));
+        }
+    }
+
     /// Read only scalar edit metadata, preserving requested ref order and authenticated misses.
     pub async fn headers(
         &self,

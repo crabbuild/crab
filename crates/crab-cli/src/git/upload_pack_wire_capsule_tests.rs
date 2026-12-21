@@ -864,3 +864,81 @@ async fn complete_view_promotion_keeps_advertised_capsule_ref_state() {
         assert_eq!(result.status.success(), expected);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_discovery_defers_ranges_and_fetch_reuses_verified_pages() {
+    use crab_read::capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ranges = Arc::new(AtomicUsize::new(0));
+    let observed = ranges.clone();
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_target_identity([7; 32])
+        .with_read_request_observer(Arc::new(move |kind| {
+            if matches!(kind, crab_storage::StorageReadKind::Range) {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    let name = "refs/heads/main";
+    let layout = StoreLayout::new(store.clone(), "repositories/linked".into());
+    crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), name)
+        .await
+        .unwrap();
+    let root = Box::pin(crab_remote::checkpoint::upgrade_linked_refs(
+        &layout,
+        LIMIT,
+        &CancellationToken::new(),
+    ))
+    .await
+    .unwrap();
+    let mut tip = None;
+    for i in 0..7 {
+        tip = Some(Box::pin(publish_commit(&layout, name, tip, false, &i.to_string())).await);
+    }
+    let tip = tip.unwrap();
+    let limits = CapsuleReadLimits {
+        max_capsule_bytes: LIMIT,
+        max_frontier_bytes: LIMIT,
+    };
+    ranges.store(0, Ordering::Relaxed);
+    let baseline = CapsuleRepositoryCapture::from_root(layout.clone(), root.clone())
+        .await
+        .unwrap();
+    let pages = ranges.load(Ordering::Relaxed);
+    assert_eq!(pages, 2);
+    baseline.tip_bound_control_view(limits).await.unwrap();
+    let uncached = ranges.swap(0, Ordering::Relaxed);
+
+    let cached = StoreLayout::new(
+        store.with_verified_read_cache(crab_storage::VerifiedReadCache::new(1 << 20)),
+        layout.repo_prefix().to_owned(),
+    );
+    let (refs, history) = CapsuleRepositoryCapture::advertise(cached, root)
+        .await
+        .unwrap();
+    assert_eq!(refs.refs()[name], tip.to_string());
+    assert_eq!(ranges.load(Ordering::Relaxed), 0);
+    Box::pin(publish_commit(
+        &layout,
+        name,
+        Some(tip),
+        false,
+        "racing update",
+    ))
+    .await;
+    ranges.store(0, Ordering::Relaxed);
+    let capture = history.await.unwrap();
+    let view = capture.tip_bound_control_view(limits).await.unwrap();
+    assert_eq!(view.refs()[name], tip.to_string());
+    let fetched = ranges.load(Ordering::Relaxed);
+    assert!(
+        fetched + pages <= uncached,
+        "uncached {uncached}, fetched {fetched}"
+    );
+    let transitions = view
+        .tip_bound_transitions(&[name.to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(transitions[name].len(), 7);
+    assert_eq!(ranges.load(Ordering::Relaxed), fetched);
+}

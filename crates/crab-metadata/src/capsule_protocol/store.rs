@@ -706,6 +706,27 @@ pub struct RefHeadSnapshot {
 }
 
 impl RefHeadSnapshot {
+    /// Capture physical heads and activation outcomes for tip advertisement only.
+    /// Resolve history on this same origin and root before reading objects.
+    pub async fn capture_for_advertisement(
+        router: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+    ) -> Result<Self> {
+        capture_ref_head_snapshot_inner(router, root, None).await
+    }
+
+    /// Load the visible immutable pages without repeating mutable discovery.
+    pub async fn resolve_history(
+        mut self,
+        router: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+    ) -> Result<Self> {
+        for head in &mut self.heads {
+            head.resolve_history(router, root, &self.active).await?;
+        }
+        Ok(self)
+    }
+
     /// Return the validated current-epoch heads in canonical ref-name order.
     #[must_use]
     pub fn heads(&self) -> &[CapsuleRefHead] {
@@ -742,11 +763,10 @@ pub async fn capture_ref_head_snapshot(
     router: &StoreLayout<Store>,
     root: &super::RepositoryRoot,
 ) -> Result<RefHeadSnapshot> {
-    let mut snapshot = capture_ref_head_snapshot_inner(router, root, None).await?;
-    for head in &mut snapshot.heads {
-        head.resolve_history(router, root, &snapshot.active).await?;
-    }
-    Ok(snapshot)
+    RefHeadSnapshot::capture_for_advertisement(router, root)
+        .await?
+        .resolve_history(router, root)
+        .await
 }
 
 /// Advertise stable ref values without walking the immutable history of every branch.

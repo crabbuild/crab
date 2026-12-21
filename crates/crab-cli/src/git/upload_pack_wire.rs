@@ -660,16 +660,21 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let capture = crab_read::capsule_protocol::CapsuleRepositoryCapture::from_root(
-        crab_storage::StoreLayout::new(store.clone(), prefix.to_owned()),
+    // A linked page and its Git control often cover the same range. Keep
+    // verified bytes for this session only. Each consumer rechecks its proof.
+    let session_store = store
+        .clone()
+        .with_verified_read_cache(crab_storage::VerifiedReadCache::new(8 << 20));
+    let (view, pending) = crab_read::capsule_protocol::CapsuleRepositoryCapture::advertise(
+        crab_storage::StoreLayout::new(session_store, prefix.to_owned()),
         capsule_root,
     )
     .await?;
-    let refs = {
-        let view = capture.ref_view()?;
-        RepositoryRefs::from_maps(view.head(), view.refs(), view.peeled_refs())
-            .map_err(CrabError::from)?
-    };
+    let refs = RepositoryRefs::from_maps(view.head(), view.refs(), view.peeled_refs())
+        .map_err(CrabError::from)?;
+    drop(view);
+    let mut pending = Some(pending);
+    let mut capture = None;
     let mut cold_clone_pack = None;
     let mut fetch_snapshot: Option<(RemoteGitRepository, UploadPackVisibilityProof)> = None;
     let visible_ref_names = visible_ref_names(&refs, hidden_ref_patterns)?;
@@ -757,13 +762,25 @@ where
                     )
                     .await;
                 }
+                if let Some(history) = pending.take() {
+                    capture = match history.await {
+                        Ok(resolved) => Some(resolved),
+                        Err(error) => {
+                            return reject_protocol_request(writer, error.into(), cancellation)
+                                .await;
+                        }
+                    };
+                }
+                let capture = capture.as_ref().ok_or_else(|| {
+                    CrabError::Internal("upload-pack lost its advertised ref capture".into())
+                })?;
                 if fetch_snapshot.is_none() {
                     // The captured tips and frontier authenticate ordinary fetches
                     // even before a checkpoint; maintenance state is not admission.
                     let footer_only =
                         tip_bound_fetch_eligible(&fetch, fetch_policy, &refs, &visible_ref_names);
                     let admitted = match open_capsule_repository_from_capture(
-                        &capture,
+                        capture,
                         footer_only,
                         fetch.done && negotiated_haves.is_empty(),
                         runtime,
@@ -800,7 +817,7 @@ where
                     // repository's large lookup and visibility allocations.
                     drop(fetch_snapshot.take());
                     let admitted = match open_capsule_repository_from_capture(
-                        &capture,
+                        capture,
                         false,
                         false,
                         runtime,

@@ -941,6 +941,16 @@ impl CapsuleControl {
     }
 
     #[cfg(feature = "storage")]
+    /// Share a bounded visibility read between header validation and a selected transition.
+    pub fn coalesce_transition(&mut self, remaining: &mut u64) {
+        if let Some(ControlVisibility::Paged(reader)) = &mut self.visibility
+            && let Some(reader) = Arc::get_mut(reader)
+        {
+            reader.coalesce_transition(remaining);
+        }
+    }
+
+    #[cfg(feature = "storage")]
     /// Validate captured scalar visibility bindings without loading object sets.
     ///
     /// Returns `None` when visibility is absent. Present visibility must be paged;
