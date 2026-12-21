@@ -447,7 +447,13 @@ async fn force_rewrite_without_local_remote_tip_preserves_policy_and_visibility(
         let divergent = commit(&contender, "divergent");
         let git_dir = contender.join(".git");
         assert_eq!(
-            is_ancestor(&git_dir, &second, &divergent).unwrap(),
+            is_ancestor(
+                &git_dir,
+                &local_objects(&git_dir).unwrap(),
+                &second,
+                &divergent
+            )
+            .unwrap(),
             None,
             "{name}"
         );
@@ -570,8 +576,13 @@ fn missing_remote_tip_requests_refresh_instead_of_internal_failure() {
     let tip = commit(source.path(), "tip");
 
     assert_eq!(
-        is_ancestor(&source.path().join(".git"), &"f".repeat(40), &tip)
-            .expect("missing object is a normal refresh condition"),
+        is_ancestor(
+            &source.path().join(".git"),
+            &local_objects(&source.path().join(".git")).unwrap(),
+            &"f".repeat(40),
+            &tip
+        )
+        .expect("missing object is a normal refresh condition"),
         None
     );
 }
@@ -589,8 +600,12 @@ fn direct_parent_proves_fast_forward() {
     let child = commit(source.path(), "child");
     let git_dir = source.path().join(".git");
 
-    assert!(has_direct_parent(&git_dir, &parent, &child));
-    assert_eq!(is_ancestor(&git_dir, &parent, &child).unwrap(), Some(true));
+    let objects = local_objects(&git_dir).unwrap();
+    assert!(has_direct_parent(&objects, &parent, &child));
+    assert_eq!(
+        is_ancestor(&git_dir, &objects, &parent, &child).unwrap(),
+        Some(true)
+    );
 
     git(source.path(), &["branch", "side", &parent]);
     git(source.path(), &["checkout", "side"]);
@@ -602,10 +617,10 @@ fn direct_parent_proves_fast_forward() {
     git(source.path(), &["merge", "--no-ff", "--no-edit", "side"]);
     let merge = git(source.path(), &["rev-parse", "HEAD"]);
 
-    assert!(has_direct_parent(&git_dir, &child, &merge));
-    assert!(has_direct_parent(&git_dir, &second_parent, &merge));
+    assert!(has_direct_parent(&objects, &child, &merge));
+    assert!(has_direct_parent(&objects, &second_parent, &merge));
     assert_eq!(
-        is_ancestor(&git_dir, &second_parent, &merge).unwrap(),
+        is_ancestor(&git_dir, &objects, &second_parent, &merge).unwrap(),
         Some(true)
     );
 }
@@ -627,8 +642,9 @@ fn direct_parent_uses_physical_history_despite_local_overrides() {
     std::fs::write(git_dir.join("shallow"), format!("{child}\n")).unwrap();
     std::fs::write(git_dir.join("info/grafts"), format!("{child} {root}\n")).unwrap();
 
-    assert!(has_direct_parent(&git_dir, &parent, &child));
-    assert!(!has_direct_parent(&git_dir, &root, &child));
+    let objects = local_objects(&git_dir).unwrap();
+    assert!(has_direct_parent(&objects, &parent, &child));
+    assert!(!has_direct_parent(&objects, &root, &child));
 }
 
 #[test]
@@ -652,7 +668,8 @@ fn direct_parent_requires_authenticated_commit_bodies() {
     std::fs::remove_file(loose(&child)).unwrap();
     std::fs::copy(loose(&other), loose(&child)).unwrap();
 
-    assert!(!has_direct_parent(&git_dir, &parent, &child));
+    let objects = local_objects(&git_dir).unwrap();
+    assert!(!has_direct_parent(&objects, &parent, &child));
 }
 
 #[test]
@@ -672,14 +689,15 @@ fn non_direct_ancestry_and_divergence_keep_the_git_graph_check() {
     let side_tip = commit(source.path(), "side");
     let git_dir = source.path().join(".git");
 
-    assert!(!has_direct_parent(&git_dir, &root, &main_descendant));
+    let objects = local_objects(&git_dir).unwrap();
+    assert!(!has_direct_parent(&objects, &root, &main_descendant));
     assert_eq!(
-        is_ancestor(&git_dir, &root, &main_descendant).unwrap(),
+        is_ancestor(&git_dir, &objects, &root, &main_descendant).unwrap(),
         Some(true)
     );
-    assert!(!has_direct_parent(&git_dir, &main_tip, &side_tip));
+    assert!(!has_direct_parent(&objects, &main_tip, &side_tip));
     assert_eq!(
-        is_ancestor(&git_dir, &main_tip, &side_tip).unwrap(),
+        is_ancestor(&git_dir, &objects, &main_tip, &side_tip).unwrap(),
         Some(false)
     );
 }
@@ -898,7 +916,7 @@ async fn exact_pack_lfs_absence_matches_range_discovery() {
             git(source.path(), &["replace", &original, &replacement]);
         }
         let remote_refs = BTreeMap::from([("refs/heads/main".to_owned(), old.clone())]);
-        let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
+        let excluded = pack_exclusions(&local_objects(&git_dir).unwrap(), &remote_refs, false);
         let prepared = prepare_git_packs(
             &git_dir,
             &remote_refs,
@@ -956,7 +974,7 @@ async fn fast_forward_visibility_reuses_proven_ancestry_for_empty_removals() {
         new_sha: new_oid.clone(),
         force: false,
     }];
-    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
+    let excluded = pack_exclusions(&local_objects(&git_dir).unwrap(), &remote_refs, false);
     let prepared = prepare_git_packs(
         &git_dir,
         &remote_refs,
@@ -979,7 +997,7 @@ async fn fast_forward_visibility_reuses_proven_ancestry_for_empty_removals() {
         (multi.as_slice(), false),
         (updates.as_slice(), true),
     ] {
-        let excluded = pack_exclusions(&git_dir, &remote_refs, full_graph).unwrap();
+        let excluded = pack_exclusions(&local_objects(&git_dir).unwrap(), &remote_refs, full_graph);
         let unproven = prepare_git_packs(
             &git_dir,
             &remote_refs,
@@ -1069,7 +1087,7 @@ async fn sibling_ref_objects_are_not_used_as_a_fast_forward_visibility_delta() {
         force: false,
     }];
 
-    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
+    let excluded = pack_exclusions(&local_objects(&git_dir).unwrap(), &remote_refs, false);
     let prepared = prepare_git_packs(
         &git_dir,
         &remote_refs,
@@ -1246,7 +1264,7 @@ async fn full_graph_pack_contains_more_history_than_incremental_pack() {
         force: false,
     }];
 
-    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
+    let excluded = pack_exclusions(&local_objects(&git_dir).unwrap(), &remote_refs, false);
     let incremental = prepare_git_packs(
         &git_dir,
         &remote_refs,
@@ -2581,6 +2599,7 @@ fn small_pack_matches_git_for_nested_changes_and_duplicate_blobs() {
         let mut objects = Some(small_pack::Objects::default());
         let candidates = incoming_native_candidates(
             &repo.join(".git"),
+            &local_objects(&repo.join(".git")).unwrap(),
             std::slice::from_ref(&change),
             std::slice::from_ref(&first),
             &cancel,
@@ -2647,7 +2666,14 @@ fn small_pack_includes_merge_side_history_and_declines_hidden_pointers() {
         std::fs::write(repo.join("transient"), body).unwrap();
         git(repo, &["add", "transient"]);
         if label == "ordinary" {
-            for name in ["generated-a", "generated-b"] {
+            for name in [
+                "generated-a",
+                "generated-b",
+                "generated-c",
+                "generated-d",
+                "generated-e",
+                "generated-f",
+            ] {
                 let body = name.repeat(256 * 1024);
                 std::fs::write(repo.join(name), body).unwrap();
                 git(repo, &["add", name]);
@@ -2665,6 +2691,7 @@ fn small_pack_includes_merge_side_history_and_declines_hidden_pointers() {
         let cancel = CancellationToken::new();
         let pointers = incoming_native_candidates(
             &repo.join(".git"),
+            &local_objects(&repo.join(".git")).unwrap(),
             &[RefUpdate {
                 ref_name: "refs/heads/main".into(),
                 old_sha: Some(first.clone()),

@@ -14,7 +14,7 @@ const MAX_OBJECTS: u32 = 1024;
 // Many generated files can compress into a small merge pack. Budget their
 // aggregate separately from the largest allocation and the wire payload.
 const MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACK_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Default)]
@@ -63,26 +63,25 @@ impl Objects {
                 return Ok(None);
             }
         }
-        let mut pack = Vec::new();
         let objects = self
             .data
             .values()
-            .map(|obj| Ok((obj.kind, obj.data.len() as u64, obj.data.as_slice())));
+            .map(|obj| (obj.kind, obj.data.as_slice()))
+            .collect::<Vec<_>>();
         let maximum = if limit == 0 {
             MAX_PACK_BYTES
         } else {
             limit.min(MAX_PACK_BYTES)
         };
-        match crab_git::pack_writer::write_pack(&mut pack, objects, maximum, || {
-            cancel.is_cancelled()
-        }) {
-            Ok(()) => {}
-            Err(crab_git::pack_writer::Error::Limit) => return Ok(None),
-            Err(crab_git::pack_writer::Error::Cancelled) => {
-                return Err(super::CrabError::Cancelled);
-            }
-            Err(error) => return Err(Error::other(error).into()),
-        }
+        let pack =
+            match crab_git::pack_writer::pack_slices(&objects, maximum, || cancel.is_cancelled()) {
+                Ok(pack) => pack,
+                Err(crab_git::pack_writer::Error::Limit) => return Ok(None),
+                Err(crab_git::pack_writer::Error::Cancelled) => {
+                    return Err(super::CrabError::Cancelled);
+                }
+                Err(error) => return Err(Error::other(error).into()),
+            };
         check_cancelled(cancel)?;
         let limits = StreamLimits {
             max_pack_bytes: maximum,

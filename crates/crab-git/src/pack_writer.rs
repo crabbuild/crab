@@ -123,34 +123,7 @@ where
             output.write_all(b"PACK\0\0\0\x02")?;
             output.write_all(&count.to_be_bytes())?;
         }
-        for object in objects {
-            check(&cancelled)?;
-            let (kind, size, mut reader) = object?;
-            let header = match kind {
-                Kind::Commit => gix_pack::data::entry::Header::Commit,
-                Kind::Tree => gix_pack::data::entry::Header::Tree,
-                Kind::Blob => gix_pack::data::entry::Header::Blob,
-                Kind::Tag => gix_pack::data::entry::Header::Tag,
-            };
-            header.write_to(size, &mut output)?;
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(&mut output, flate2::Compression::default());
-            let mut remaining = size;
-            while remaining != 0 {
-                check(&cancelled)?;
-                let length = remaining.min(buffer.len() as u64) as usize;
-                reader.read_exact(&mut buffer[..length])?;
-                encoder.write_all(&buffer[..length])?;
-                remaining -= length as u64;
-            }
-            check(&cancelled)?;
-            match reader.read_exact(&mut buffer[..1]) {
-                Ok(()) => return Err(Error::ObjectSize),
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
-                Err(error) => return Err(error.into()),
-            }
-            encoder.finish()?;
-        }
+        write_entries(&mut output, objects, &mut buffer, &cancelled)?;
         check(&cancelled)?;
         let checksum = output.hash.clone().try_finalize()?;
         output.write_all(checksum.as_bytes())?;
@@ -164,6 +137,133 @@ where
     } else {
         result
     }
+}
+
+fn write_entries<R: Read>(
+    output: &mut impl Write,
+    objects: impl Iterator<Item = io::Result<(Kind, u64, R)>>,
+    buffer: &mut [u8],
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), Error> {
+    for object in objects {
+        check(cancelled)?;
+        let (kind, size, mut reader) = object?;
+        let header = match kind {
+            Kind::Commit => gix_pack::data::entry::Header::Commit,
+            Kind::Tree => gix_pack::data::entry::Header::Tree,
+            Kind::Blob => gix_pack::data::entry::Header::Blob,
+            Kind::Tag => gix_pack::data::entry::Header::Tag,
+        };
+        header.write_to(size, &mut *output)?;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(&mut *output, flate2::Compression::default());
+        let mut remaining = size;
+        while remaining != 0 {
+            check(cancelled)?;
+            let length = remaining.min(buffer.len() as u64) as usize;
+            reader.read_exact(&mut buffer[..length])?;
+            encoder.write_all(&buffer[..length])?;
+            remaining -= length as u64;
+        }
+        check(cancelled)?;
+        match reader.read_exact(&mut buffer[..1]) {
+            Ok(()) => return Err(Error::ObjectSize),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error.into()),
+        }
+        encoder.finish()?;
+    }
+    Ok(())
+}
+
+/// Encode independent full entries in order using up to four bounded groups.
+///
+/// Accepts in-memory objects only. Each worker may buffer up to `maximum`
+/// bytes. The complete pack, including the trailer, must fit that same limit.
+/// Call from a blocking worker. Small inputs use the serial streaming writer.
+pub fn pack_slices(
+    objects: &[(Kind, &[u8])],
+    maximum: u64,
+    cancelled: impl Fn() -> bool + Sync,
+) -> Result<Vec<u8>, Error> {
+    fn entries<'a>(
+        group: &'a [(Kind, &'a [u8])],
+    ) -> impl ExactSizeIterator<Item = io::Result<(Kind, u64, &'a [u8])>> {
+        group
+            .iter()
+            .map(|&(kind, bytes)| Ok((kind, bytes.len() as u64, bytes)))
+    }
+    let count = u32::try_from(objects.len()).map_err(|_| Error::ObjectCount)?;
+    let total = objects
+        .iter()
+        .fold(0usize, |sum, (_, data)| sum.saturating_add(data.len()));
+    let mut pack = Vec::new();
+    if total < 2 * 1024 * 1024 || objects.len() < 2 {
+        write_pack(&mut pack, entries(objects), maximum, cancelled)?;
+        return Ok(pack);
+    }
+    // Split by input bytes, never inside an entry. Independent compressors
+    // produce the same bytes as the serial writer, even for uneven blobs.
+    let threshold = total.div_ceil(4);
+    let mut groups = Vec::new();
+    let mut start = 0;
+    let mut size = 0usize;
+    for (i, (_, data)) in objects.iter().enumerate() {
+        size = size.saturating_add(data.len());
+        // Keep trailing empty objects in the final group.
+        if (size >= threshold && groups.len() < 3) || i + 1 == objects.len() {
+            groups.push(&objects[start..=i]);
+            start = i + 1;
+            size = 0;
+        }
+    }
+    if maximum < 32 {
+        return Err(Error::Limit);
+    }
+    pack.extend_from_slice(b"PACK\0\0\0\x02");
+    pack.extend_from_slice(&count.to_be_bytes());
+    let encode = |group: &[(Kind, &[u8])]| {
+        let mut output = Output {
+            writer: Vec::new(),
+            hash: gix_hash::hasher(gix_hash::Kind::Sha1),
+            written: 0,
+            maximum: maximum - 32,
+            limit_hit: false,
+        };
+        let result = write_entries(&mut output, entries(group), &mut [0; 64 * 1024], &cancelled);
+        if output.limit_hit {
+            return Err(Error::Limit);
+        }
+        result?;
+        Ok(output.writer)
+    };
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for group in &groups[1..] {
+            workers.push(std::thread::Builder::new().spawn_scoped(scope, || encode(group))?);
+        }
+        let mut append = |chunk: Vec<u8>| {
+            if chunk.len() as u64 > maximum - 20 - pack.len() as u64 {
+                return Err(Error::Limit);
+            }
+            pack.extend_from_slice(&chunk);
+            Ok(())
+        };
+        append(encode(groups[0])?)?;
+        for worker in workers {
+            append(
+                worker
+                    .join()
+                    .map_err(|_| io::Error::other("pack encoder panicked"))??,
+            )?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    check(&cancelled)?;
+    let mut hash = gix_hash::hasher(gix_hash::Kind::Sha1);
+    hash.update(&pack);
+    pack.extend_from_slice(hash.try_finalize()?.as_bytes());
+    Ok(pack)
 }
 
 fn copy_base(

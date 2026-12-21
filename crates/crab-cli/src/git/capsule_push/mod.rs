@@ -534,6 +534,9 @@ async fn run_inner(
         .filter(|spec| !spec.src.is_empty())
         .map(|spec| spec.src.as_str())
         .collect::<Vec<_>>();
+    // Keep the physical pack indexes open across ancestry, exclusion and
+    // pointer checks within one push. Never carry this handle across updates.
+    let database = local_objects(&common_git_dir)?;
     let source_oids = crab_git::ref_resolve::resolve_refs_batch_at(&git_dir, &source_names)?;
     let peeled = crab_git::tag::peeled_revision_targets_at(
         &common_git_dir,
@@ -628,7 +631,7 @@ async fn run_inner(
             let is_fast_forward = if spec.dst.starts_with("refs/tags/") {
                 Some(false)
             } else {
-                is_ancestor(&common_git_dir, old_oid, &new_oid)?
+                is_ancestor(&common_git_dir, &database, old_oid, &new_oid)?
             };
             let is_fast_forward = match is_fast_forward {
                 Some(proven) => proven,
@@ -737,7 +740,7 @@ async fn run_inner(
     }
     // Candidate discovery and the pushed pack must share one boundary: blobs
     // outside the probed history may otherwise enter the pack unclassified.
-    let excluded_tips = pack_exclusions(&common_git_dir, &pack_refs, config.force_full_graph)?;
+    let excluded_tips = pack_exclusions(&database, &pack_refs, config.force_full_graph);
     let shallow = gix_shallow::read(&common_git_dir.join("shallow"))
         .map_err(std::io::Error::other)?
         .map(|oids| oids.into_iter().collect::<Vec<_>>())
@@ -753,6 +756,7 @@ async fn run_inner(
             let mut objects = direct.then(small_pack::Objects::default);
             let pointers = incoming_native_candidates(
                 &candidate_git_dir,
+                &database,
                 &candidate_updates,
                 &candidate_excluded,
                 &candidate_cancel,
@@ -1237,7 +1241,9 @@ async fn run_inner(
         }
     };
     if let Some(active_active_commit) = committed {
-        if hint_indexed {
+        // A Git-only publication cannot invalidate any chunk misses. Avoid
+        // taking the candidate database's SQLite write lock for an empty set.
+        if hint_indexed && !pointer_delta.xorbs().is_empty() {
             let cache_path = crate::cache::add_remote_candidate_cache_path(
                 &crate::cache::default_cache_root(),
                 &store.bucket_identity(),
@@ -1639,8 +1645,24 @@ fn hidden_ref_matcher(patterns: &[String]) -> Result<globset::GlobSet> {
     })
 }
 
-fn is_ancestor(git_dir: &Path, old_oid: &str, new_oid: &str) -> Result<Option<bool>> {
-    if has_direct_parent(git_dir, old_oid, new_oid) {
+fn local_objects(git_dir: &Path) -> std::io::Result<gix_odb::Handle> {
+    gix_odb::at_opts(
+        git_dir.join("objects"),
+        [],
+        gix_odb::store::init::Options {
+            alloc_limit_bytes: Some(LOCAL_OBJECT_ALLOCATION_BYTES),
+            ..Default::default()
+        },
+    )
+}
+
+fn is_ancestor(
+    git_dir: &Path,
+    objects: &gix_odb::Handle,
+    old_oid: &str,
+    new_oid: &str,
+) -> Result<Option<bool>> {
+    if has_direct_parent(objects, old_oid, new_oid) {
         return Ok(Some(true));
     }
 
@@ -1668,7 +1690,7 @@ fn is_ancestor(git_dir: &Path, old_oid: &str, new_oid: &str) -> Result<Option<bo
 // A direct parent edge proves fast-forward without scanning prior history.
 // Both checks use the same physical history as packing and visibility; a local
 // replacement or graft must not turn a divergent update into a fast-forward.
-fn has_direct_parent(git_dir: &Path, old_oid: &str, new_oid: &str) -> bool {
+fn has_direct_parent(objects: &gix_odb::Handle, old_oid: &str, new_oid: &str) -> bool {
     let (Ok(old_oid), Ok(new_oid)) = (
         gix_hash::ObjectId::from_hex(old_oid.as_bytes()),
         gix_hash::ObjectId::from_hex(new_oid.as_bytes()),
@@ -1677,16 +1699,6 @@ fn has_direct_parent(git_dir: &Path, old_oid: &str, new_oid: &str) -> bool {
     };
     // Read physical objects directly: no replacement refs, grafts, shallow
     // boundary or lazy fetch may manufacture the edge used by admission.
-    let Ok(objects) = gix_odb::at_opts(
-        git_dir.join("objects"),
-        [],
-        gix_odb::store::init::Options {
-            alloc_limit_bytes: Some(LOCAL_OBJECT_ALLOCATION_BYTES),
-            ..Default::default()
-        },
-    ) else {
-        return false;
-    };
     let mut buffer = Vec::new();
     let Ok(Some(parent)) = objects.try_find(&old_oid, &mut buffer) else {
         return false;
@@ -1862,24 +1874,21 @@ async fn prepare_generated_git_packs(
 
 /// Remote tips bounding the pushed pack, or `None` when the full graph is sent.
 fn pack_exclusions(
-    git_dir: &Path,
+    objects: &gix_odb::Handle,
     remote_refs: &BTreeMap<String, String>,
     force_full_graph: bool,
-) -> Result<Option<Vec<String>>> {
+) -> Option<Vec<String>> {
     if force_full_graph {
-        return Ok(None);
+        return None;
     }
-    let objects = gix_odb::at(git_dir.join("objects")).map_err(|error| {
-        CrabError::Internal(format!("failed to open local Git object database: {error}"))
-    })?;
-    Ok(Some(
+    Some(
         remote_refs
             .values()
             .filter_map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).ok())
             .filter(|oid| objects.exists(oid))
             .map(|oid| oid.to_string())
             .collect(),
-    ))
+    )
 }
 
 #[derive(Default)]
@@ -2032,6 +2041,7 @@ struct OversizedProbeObject;
 // histories before starting this probe.
 fn incoming_native_candidates(
     git_dir: &Path,
+    database: &gix_odb::Handle,
     updates: &[RefUpdate],
     excluded: &[String],
     cancel: &CancellationToken,
@@ -2045,15 +2055,6 @@ fn incoming_native_candidates(
             .map_err(|_| {
                 CrabError::Internal("Git visibility limit does not fit usize".to_owned())
             })?;
-    let database = gix_odb::at_opts(
-        git_dir.join("objects"),
-        [],
-        gix_odb::store::init::Options {
-            alloc_limit_bytes: Some(LOCAL_OBJECT_ALLOCATION_BYTES),
-            ..Default::default()
-        },
-    )
-    .map_err(std::io::Error::other)?;
     let mut buffer = Vec::new();
     if !matches!((updates, excluded), ([update], [base])
         if !update.force && update.old_sha.as_ref() == Some(base)
