@@ -80,6 +80,24 @@ echo '{"type":"turn.completed"}'
     await row("src/note.txt").click();
     const editor = page.locator(".monaco-editor .view-lines");
     await expect(editor).toContainText("original");
+    // Small drags must follow the pointer even when grabbing off center.
+    const grip = (await separator.boundingBox())!;
+    const x = Math.round(grip.x + grip.width / 2);
+    const y = Math.round(grip.y + 1);
+    const initialPanelHeight = (await panel.boundingBox())!.height;
+    const viewport = panel.locator("[data-terminal]:visible").first();
+    const canvas = viewport.locator("canvas").first();
+    const initialCanvasHeight = (await canvas.boundingBox())!.height;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x, y - 2);
+    await expect.poll(async () => (await panel.boundingBox())!.height).toBeCloseTo(initialPanelHeight + 2, 0);
+    await page.mouse.move(x, y - 120);
+    await expect.poll(async () => (await canvas.boundingBox())!.height).toBeGreaterThan(initialCanvasHeight);
+    await page.mouse.move(x, y);
+    await page.mouse.up();
+    await expect.poll(async () => (await canvas.boundingBox())!.height).toBe(initialCanvasHeight);
+    expect((await panel.boundingBox())!.height).toBe(initialPanelHeight);
     await page.keyboard.press("Control+Backquote");
     await expect(panel).toBeHidden();
     await page.keyboard.press("Control+Backquote");

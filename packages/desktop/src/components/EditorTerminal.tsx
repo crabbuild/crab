@@ -1,5 +1,5 @@
 import { useSession } from "../lib/session-context";
-import { createContext, useCallback, useContext, useLayoutEffect, useState } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
 import { Maximize2, Minimize2, Terminal, X } from "lucide-react";
 import { Button } from "./ui/button";
 
@@ -13,7 +13,6 @@ type Request = { cwd: string } | { source: AgentSource };
 export function useTerminalDock(repoKey: string | null) {
   const sessions = useSession();
   const [dock, setDock] = useState<{ id: string; maximized: boolean; request?: Request }>();
-  const [height, setHeight] = useState(40);
   const active = dock?.id === repoKey ? dock : undefined;
   // Persist visibility only. Editor selections and launch requests never replay.
   useLayoutEffect(() => {
@@ -29,12 +28,11 @@ export function useTerminalDock(repoKey: string | null) {
     setDock(undefined);
   }, [repoKey, sessions]);
   return {
-    active, height, open,
+    active, open,
     close,
     toggle: () => active ? close() : open(),
     maximize: () => active && setDock({ ...active, maximized: !active.maximized }),
     consume: () => setDock(current => current && current === active ? { ...current, request: undefined } : current),
-    resize: (value: number) => setHeight(Math.max(20, Math.min(80, Math.round(value)))),
   };
 }
 
@@ -62,19 +60,41 @@ export function DockControls() {
 
 export function DockResizeHandle() {
   const dock = useContext(EditorTerminal);
-  if (!dock?.active || dock.active.maximized) return null;
-  return <div role="separator" aria-label="Resize terminal panel" aria-orientation="horizontal"
-    aria-valuemin={20} aria-valuemax={80} aria-valuenow={dock.height} tabIndex={0}
-    className="absolute inset-x-0 -top-0.5 z-10 h-1 cursor-row-resize touch-none hover:bg-primary focus-visible:bg-primary"
-    onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
-    onPointerMove={event => {
-      if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-      const bounds = event.currentTarget.closest("main")!.getBoundingClientRect();
-      dock.resize(100 * (bounds.bottom - event.clientY) / bounds.height);
+  const visible = !!dock?.active && !dock.active.maximized;
+  const handle = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ y: number; height: number; total: number }>();
+  const [height, setHeight] = useState(40);
+
+  // Size both siblings in one layout pass without rendering the app on every move.
+  useLayoutEffect(() => {
+    const main = handle.current?.closest("main");
+    if (!main) return;
+    main.style.setProperty("--terminal-panel-height", height + "%");
+    return () => { main.style.removeProperty("--terminal-panel-height"); };
+  }, [height, visible]);
+
+  if (!visible) return null;
+  const resize = (value: number) => setHeight(Math.max(20, Math.min(80, value)));
+  return <div ref={handle} role="separator" aria-label="Resize terminal panel" aria-orientation="horizontal"
+    aria-valuemin={20} aria-valuemax={80} aria-valuenow={Math.round(height)} tabIndex={0}
+    className="absolute inset-x-0 -top-1 z-10 h-2 cursor-row-resize touch-none select-none focus-visible:outline-none
+      after:absolute after:inset-x-0 after:top-1/2 after:h-px after:-translate-y-1/2 after:bg-muted-foreground/75
+      hover:after:bg-primary active:after:bg-primary focus-visible:after:bg-primary focus-visible:after:h-0.5"
+    onPointerDown={event => {
+      if (!event.isPrimary || event.button !== 0) return;
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      drag.current = { y: event.clientY, height, total: event.currentTarget.closest("main")!.clientHeight };
     }}
+    onPointerMove={event => {
+      const start = drag.current;
+      if (!start || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+      resize(start.height + (start.y - event.clientY) * 100 / start.total);
+    }}
+    onLostPointerCapture={() => { drag.current = undefined; }}
     onKeyDown={event => {
       if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
       event.preventDefault();
-      dock.resize(dock.height + (event.key === "ArrowUp" ? 5 : -5));
+      resize(height + (event.key === "ArrowUp" ? 5 : -5));
     }} />;
 }

@@ -240,6 +240,13 @@ interface TermInstance {
   search: SearchAddon;
 }
 
+// FitAddon.fit() drops requests for 50 ms, including the last drag position.
+// Use its cell metrics directly. Ghostty skips unchanged sizes in resize().
+function fitTerminal({ fit, vt }: TermInstance) {
+  const size = fit.proposeDimensions();
+  if (size) vt.resize(size.cols, size.rows);
+}
+
 /** Saved terminal profile. */
 interface TermProfile {
   agentType?: string;
@@ -805,7 +812,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         for (const [id, inst] of terminalsRef.current.entries()) {
           const wrapper = inst.vt.element;
           if (!wrapper || wrapper.offsetWidth <= 0 || wrapper.offsetHeight <= 0) continue;
-          inst.fit.fit();
+          fitTerminal(inst);
           replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, inst.vt);
           const pending = pendingDataRef.current.get(id);
           if (pending && pending.length > 0) {
@@ -2089,7 +2096,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     setFontConfig(config);
     for (const inst of terminalsRef.current.values()) {
       applyFontConfig(inst.vt, config);
-      inst.fit.fit();
+      fitTerminal(inst);
     }
   }
 
@@ -3470,7 +3477,7 @@ function TerminalPane({
       if (inst) {
         requestAnimationFrame(() => {
           if (container.offsetWidth > 0 && container.offsetHeight > 0) {
-            inst.fit.fit();
+            fitTerminal(inst);
             replayRestoreThenBufferedData(pane.activeTab!, inst.vt);
           }
         });
@@ -3728,12 +3735,16 @@ function TerminalPane({
       requestAnimationFrame(() => {
         if (!visibleRef.current) return;
         if (container.offsetWidth <= 0 || container.offsetHeight <= 0) return;
-        activeInst.fit.fit();
+        fitTerminal(activeInst);
         replayRestoreThenBufferedData(pane.activeTab!, activeInst.vt);
       });
     }
 
-    const obs = new ResizeObserver(() => { if (!visibleRef.current) return; if (!pane.activeTab) return; const t = terminalsRef.current.get(pane.activeTab); if (t && container.offsetWidth > 0 && container.offsetHeight > 0) t.fit.fit(); });
+    const obs = new ResizeObserver(() => {
+      if (!visibleRef.current || !pane.activeTab) return;
+      const terminal = terminalsRef.current.get(pane.activeTab);
+      if (terminal) fitTerminal(terminal);
+    });
     obs.observe(container);
     return () => { obs.disconnect(); clearTimeout(focusTimer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps

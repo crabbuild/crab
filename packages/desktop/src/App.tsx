@@ -564,7 +564,6 @@ function Shell() {
   const launcher = useDesktopLauncher(context, view => handleNavigate({ view }), () => setDrawerOpen(true), launchTerminal);
   const fullPage = launcher.quick || terminalRepoId === active?.repo_id;
   const terminalActive = active != null && (fullPage || !!dock.active);
-  const panelHeight = !fullPage && dock.active && !dock.active.maximized ? dock.height + "%" : undefined;
   useEffect(() => {
     if (terminalActive) setTerminalActivated(true);
   }, [terminalActive]);
@@ -621,8 +620,7 @@ function Shell() {
           <Sidebar onCollapse={() => setRepoSidebarOpen(false)} onOpenSettings={() => handleNavigate({ view: "settings" })} />
         )}
         <EditorTerminal.Provider value={active?.path && !active.is_remote && !fullPage ? dock : null}>
-        <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden"
-          style={{ "--terminal-panel-height": panelHeight } as React.CSSProperties}>
+        <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
           {active ? (
             <AgentLaunch.Provider value={active.path && !active.is_remote ? launchAgent : null}>
               <RepoDetail
@@ -645,7 +643,7 @@ function Shell() {
           )}
           {/* Share the rail width with WorkspaceShell; keep one host mounted
               across page and repository changes so PTYs are never recreated. */}
-          <section aria-label="Terminal page" style={{ height: panelHeight ?? "100%" }}
+          <section aria-label="Terminal page" style={{ height: "var(--terminal-panel-height, 100%)" }}
             className={terminalActive ? "absolute bottom-0 right-0 z-10 flex min-h-0 bg-background " + (launcher.quick ? "left-0" : "left-[var(--activity-bar-width)]") : "hidden"}>
             <DockResizeHandle />
             {(terminalActivated || launcher.quick) && (
