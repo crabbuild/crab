@@ -907,6 +907,24 @@ async fn signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_sep
     .await;
 }
 
+// The HTTP harness leaves the receiver available for lost-delivery tests.
+// Ordinary execution needs the same output deletion worker as a serving node.
+#[cfg(target_os = "linux")]
+fn start_output_worker(h: &mut Harness) -> tokio::task::JoinHandle<crate::Result<()>> {
+    tokio::spawn(crate::server::management::action_sources::run(
+        h.server.clone(),
+        h.source_work.take().unwrap(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+async fn close_with_worker(h: Harness, worker: tokio::task::JoinHandle<crate::Result<()>>) {
+    h.server.cancellation.cancel();
+    let result = worker.await;
+    h.close().await;
+    result.unwrap().unwrap();
+}
+
 #[cfg(target_os = "linux")]
 async fn exercise_artifact_transfer(
     source: &str,
@@ -942,7 +960,7 @@ async fn exercise_artifact_transfer(
     let keys = tempfile::tempdir().unwrap();
     let dir = keys.path().to_owned();
     let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
-    let h=Harness::with_executor(crab_storage::Store::new(origin.clone()),move |repo,epoch|{
+    let mut h=Harness::with_executor(crab_storage::Store::new(origin.clone()),move |repo,epoch|{
         let issuer=SigningKey::from_bytes(&rand::random());
         let key=SigningKey::from_bytes(&rand::random());
         signed(&dir,&issuer,&key,json!({
@@ -951,6 +969,7 @@ async fn exercise_artifact_transfer(
             "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
         }))
     }).await;
+    let worker = start_output_worker(&mut h);
     let alice = h.login().await;
     let token = enable_pushes(&h, &alice).await;
     let remote = format!("{}/git/team/private.git", h.origin);
@@ -973,6 +992,7 @@ async fn exercise_artifact_transfer(
     assert_eq!(accepted["execution_enabled"], true);
     let requests = || std::mem::take(&mut *origin.requests.lock().unwrap());
     let mut records = Vec::new();
+    let mut logs = Vec::new();
     for attempt in 1..=notes.len() {
         if attempt > 1 {
             // Never let a rerun succeed by fetching the new tip or reusing
@@ -1013,7 +1033,7 @@ async fn exercise_artifact_transfer(
         let view = match result {
             Ok(view) if view["status"] == "success" => view,
             other => {
-                h.close().await;
+                close_with_worker(h, worker).await;
                 panic!(
                     "artifact attempt {attempt} failed: {:?}",
                     other.map(|v| v["status"].clone())
@@ -1030,6 +1050,32 @@ async fn exercise_artifact_transfer(
         let record = &view["artifacts"][0];
         assert_eq!(record["name"], expected(id.parse().unwrap()));
         records.push(record.clone());
+        for job in view["jobs"].as_array().unwrap() {
+            let id = job["id"].as_str().unwrap();
+            let encoded: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+            logs.push(format!("{detail}/jobs/{encoded}/logs?attempt={attempt}"));
+        }
+    }
+    // Archived attempts keep their own alarms. Deleting log pages must
+    // leave both attempts' longer-lived artifacts available for download.
+    assert_eq!(logs.len(), notes.len() * 2);
+    let purged = tokio::time::timeout(Duration::from_secs(45), async {
+        for url in logs {
+            loop {
+                let receipt = h.json(&url, &alice).await;
+                if receipt["purged"] == true {
+                    assert_eq!(receipt["expired"], true);
+                    assert!(receipt["pages"].as_u64().unwrap() > 0);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    })
+    .await;
+    if purged.is_err() {
+        close_with_worker(h, worker).await;
+        panic!("artifact job log cleanup timed out");
     }
     // Download only after the final success so stale URLs, namespace reuse
     // and overwrite of a prior attempt are observable through HTTP.
@@ -1095,7 +1141,7 @@ async fn exercise_artifact_transfer(
         assert_eq!(data, vec![0u8; 300_000]);
         assert!(costs.read_bytes >= 300_000 && costs.read_bytes < 600_000);
     }
-    h.close().await;
+    close_with_worker(h, worker).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1204,7 +1250,7 @@ jobs:
     let reviewed = commit.clone();
     let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
     let store = crab_storage::Store::new(origin.clone());
-    let h = Harness::with_executor(store, move |repo, epoch| {
+    let mut h = Harness::with_executor(store, move |repo, epoch| {
         let issuer = SigningKey::from_bytes(&rand::random());
         let key = SigningKey::from_bytes(&rand::random());
         signed(&dir,&issuer,&key,json!({
@@ -1213,6 +1259,7 @@ jobs:
             "log_lines":["build ready"],"expires_ms":crate::cells::unix_now_ms().unwrap()+(timeout as i64 + 40)*1000
         }))
     }).await;
+    let worker = start_output_worker(&mut h);
     let alice = h.login().await;
     let token = enable_pushes(&h, &alice).await;
     let remote = format!("{}/git/team/private.git", h.origin);
@@ -1287,7 +1334,7 @@ jobs:
     let view = match result {
         Ok(view) if view["status"] == "success" => view,
         other => {
-            h.close().await;
+            close_with_worker(h, worker).await;
             panic!(
                 "dispatch did not succeed: {:?}",
                 other.map(|view| view["status"].clone())
@@ -1314,7 +1361,7 @@ jobs:
     assert_eq!(history["runs"].as_array().unwrap().len(), 1);
     assert_eq!(history["runs"][0]["status"], "success");
     let retained = h.json(&detail, &alice).await;
-    h.close().await;
+    close_with_worker(h, worker).await;
     let costs = calls();
     eprintln!("Actions HTTP to sandbox including branch push {costs:?}");
     assert!(claimed);
@@ -1327,6 +1374,8 @@ jobs:
     let expired = expired.unwrap();
     assert_eq!(expired["expired"], true);
     assert_eq!(expired["sha256"], page["sha256"]);
+    assert_eq!(expired["pages"], end["next"]);
+    assert!(costs.deletes as u64 >= expired["pages"].as_u64().unwrap());
     assert!(expired.get("step").is_none());
     assert_eq!(retained["status"], "success");
     assert_eq!(page["job"], job);

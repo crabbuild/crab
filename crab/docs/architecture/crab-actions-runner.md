@@ -3293,10 +3293,27 @@ missing wake-source warnings. Both successful runs restored the initial
 Docker inventory. Both used a 2-CPU, 4 GiB, zero-swap, 1,024-PID cgroup
 on a 3 GiB VM. This verifies the settings only.
 
-These ceilings include branch movement, replay and polling. Ranges
-count toward GETs. The fixture uses local Cell buckets and measures
-in-memory Git traffic only. The trials do not qualify cloud storage costs,
-the maximum checkout size or unattended recovery after a node fence.
+After log pages moved to repository storage, both checkout cases timed
+out waiting for purge with zero DELETEs. The HTTP harness held the
+output queue without running the [serving worker](../../../crates/crab-server/src/server/management/action_sources.rs).
+Starting that worker restored the deletion receipt within the original
+45-second timeout. The page count matched the final cursor's `next`
+value and both run histories retained success.
+
+The Linux ARM64 repeats on Cellar 0.2.4 each logged four missing wake
+sources. The larger case also deferred Git projection reconciliation.
+Both removed their observed cgroup and restored the Docker inventory.
+
+| Files | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Bytes read | Bytes written |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 324 | 131.99 | 379 (56) | 90 | 24 | 101 | 7 | 2,130,120 | 90,312 |
+| 2,500 | 131.19 | 418 (100) | 103 | 18 | 91 | 7 | 23,662,159 | 250,529 |
+
+The following ceilings include branch movement, replay and polling.
+Ranges count toward GETs. These trials use local Cell buckets and
+measure in-memory repository requests, including stored log pages.
+They do not qualify cloud storage costs, the maximum checkout size
+or unattended recovery after a node fence.
 
 | Files | GET + HEAD | LIST | PUT | DELETE | Read | Written |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -3703,16 +3720,23 @@ the restored note. The upload step returns a link pinned to the producing
 attempt. After both runs complete, download both ZIPs and check that
 swapping their attempt numbers returns 404 before reading either object.
 
+The HTTP harness starts the serving node's output worker. Before either
+download, the test requires a log purge receipt for every job on both
+attempts. With the 12-second test log lifetime, those receipts must
+coexist with the longer-lived artifacts and the retained run history.
+
 On Linux ARM64 with Cellar 0.2.4 and gVisor, the signed rerun passed
-in 114.09 seconds. The pressure trial took 89.49 seconds with 3,121
-syncs (204,537,856 bytes) and 1.1% guest I/O stall time. Each trial
+in 123.94 seconds. The pressure trial took 101.67 seconds with 3,543
+syncs (232,194,048 bytes) and 1.4% guest I/O stall time. Each trial
 used four fresh sandboxes and logged eight missing wake-source warnings.
-Each authorized ZIP download measured five GETs, three HEADs and three
-PUTs including concurrent metadata, with 301,495–301,508 bytes read and
-286 written. No range reads, LISTs or DELETEs were recorded.
+Cellar reported two unsuccessful node lease attempts in the first trial.
+Each authorized ZIP download measured four or five GETs, three HEADs
+and two or three PUTs including concurrent metadata, with 301,403–301,492
+bytes read and 189–289 written. No range reads, LISTs or DELETEs were
+recorded during the downloads.
 
 The original and run identity fixtures passed on the same binary in
-56.66 and 56.67 seconds. All 12 observed sandboxes ran as 65534:65534
+68.50 and 68.40 seconds. All 12 observed sandboxes ran as 65534:65534
 on internal networks with two CPUs, 4 GiB memory, zero swap and 1,024
 PIDs. Each trial restored the original container and network inventory
 and removed the observed cgroups. These single-host results do not cover
