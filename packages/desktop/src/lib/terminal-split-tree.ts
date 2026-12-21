@@ -31,6 +31,8 @@ export interface LeafTab {
   shell: string;
   cwd?: string;
   helper?: boolean;
+  // Session-only evidence. A restored shell cannot inherit attribution.
+  baseline?: import("../../services/terminal-checkpoints").CheckoutSnapshot;
   presetName?: string;
   resolvedSessionType?: "daemon" | "in-process";
   sshRemote?: {

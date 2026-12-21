@@ -1,7 +1,8 @@
+import { EditorTerminal } from "./EditorTerminal";
 import { forgetContext, rememberSelection } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
 import { ResizableHandle } from "@/components/ui/resizable";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { repositoryWorktree } from "../lib/repository-worktree";
 import { OpenRepo, repositoryKey } from "../state";
 import { CommitRow, DirEntry, HydratedWorktreeEntry, WorktreeStatus, rpc } from "../ipc";
@@ -184,29 +185,6 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
     return () => window.removeEventListener("crab:active-view-changed", handler);
   }, [sessionKey, sessionManager]);
 
-  const terminalReturnView = useRef<SidebarView>("explorer");
-  useEffect(() => {
-    if (activeView !== "terminal") terminalReturnView.current = activeView;
-  }, [activeView]);
-
-  useEffect(() => {
-    const openTerminal = () => setActiveView("terminal");
-    const onKey = (event: KeyboardEvent) => {
-      if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && (event.key === "`" || event.code === "Backquote")) {
-        // Capture the app shortcut before Ghostty encodes it for the PTY.
-        event.stopPropagation();
-        event.preventDefault();
-        setActiveView(activeView === "terminal" ? terminalReturnView.current : "terminal");
-      }
-    };
-    window.addEventListener("crab:open-terminal", openTerminal);
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("crab:open-terminal", openTerminal);
-      window.removeEventListener("keydown", onKey, true);
-    };
-  }, [activeView, setActiveView]);
-
   const [stageTarget, setStageTarget] = useState<string>();
   const [storageTarget, setStorageTarget] = useState<string>();
   const [workflowTarget, setWorkflowTarget] = useState<string>();
@@ -258,6 +236,33 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
     }
     return [];
   });
+
+  const hasOpenTabs = editorTabs.length > 0 || diffTabs.length > 0;
+  const dock = useContext(EditorTerminal);
+  const terminalReturnView = useRef<SidebarView>("explorer");
+  useEffect(() => {
+    if (activeView !== "terminal") terminalReturnView.current = activeView;
+  }, [activeView]);
+
+  useEffect(() => {
+    const openTerminal = () => setActiveView("terminal");
+    const onKey = (event: KeyboardEvent) => {
+      if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && (event.key === "`" || event.code === "Backquote")) {
+        // Capture the app shortcut before Ghostty encodes it for the PTY.
+        event.stopPropagation();
+        event.preventDefault();
+        // The dashboard keeps the full-page shortcut until a file or panel is open.
+        if (dock && (hasOpenTabs || dock.active) && (activeView === "explorer" || activeView === "search")) return dock.toggle();
+        setActiveView(activeView === "terminal" ? terminalReturnView.current : "terminal");
+      }
+    };
+    window.addEventListener("crab:open-terminal", openTerminal);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("crab:open-terminal", openTerminal);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [activeView, setActiveView, dock, hasOpenTabs]);
 
   // Derive the active file path from the active tab key for session
   // persistence. Diff tabs use "diff::path", editor tabs use
@@ -555,7 +560,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
   }, [repo.repo_id, activeFilePath, selectedBranch, selectedCommit, conflictPath, storageTarget]);
 
   useEffect(() => {
-    if (activeView !== "terminal" || !repo.path || repo.is_remote) return;
+    if ((activeView !== "terminal" && !dock?.active) || !repo.path || repo.is_remote) return;
     const show = (event: Event) => {
       const { path, view, target, file, stage } = (event as CustomEvent<{
         path: string; view: string; target?: string; stage?: string; file?: { size: number; pointer_hash: string | null };
@@ -587,7 +592,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
     };
     window.addEventListener("crab:terminal-show", show);
     return () => window.removeEventListener("crab:terminal-show", show);
-  }, [activeView, repo.path, repo.is_remote, repo.forge_provider, setActiveView, openFile]);
+  }, [activeView, dock?.active, repo.path, repo.is_remote, repo.forge_provider, setActiveView, openFile]);
 
   // Pinned-at-rev variant used by the commit detail view. The
   // tab's rev is fixed to the supplied sha so future rev changes in
@@ -861,8 +866,6 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
   };
 
   const activeDiff = diffTabs.find((t) => t.key === activeKey);
-
-  const hasOpenTabs = editorTabs.length > 0 || diffTabs.length > 0;
 
   // Views that render their own full-pane content (not the editor pane).
   // When the active view is NOT one of these and there are no open tabs,

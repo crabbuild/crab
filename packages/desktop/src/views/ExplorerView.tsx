@@ -505,6 +505,7 @@ export const ExplorerView = memo(function ExplorerView({
               hydrationByPath={hydrationByPath}
               fileTransfers={fileTransfers}
               onOpenFile={onOpenFile}
+              localExplorer={!repo.is_remote && rev === null}
               workspacePath={repoRootPath}
               repoId={repo.repo_id}
               canEdit={canEdit}

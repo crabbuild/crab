@@ -174,6 +174,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
                   else onSelect(first);
                 }} />
             </div>
+            {!all.length && <p className="py-4 text-center text-xs text-muted-foreground">No managed runs yet. Choose New Agent in the terminal toolbar to start a task.</p>}
             {!runs.length && query && <p className="text-xs text-muted-foreground">No matching tasks</p>}
             {tabs.map(tab => {
               const children = runs.filter(run => "tabId" in run && run.ownerTabId === tab.id);

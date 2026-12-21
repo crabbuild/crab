@@ -1,3 +1,4 @@
+import { DockResizeHandle, EditorTerminal, useTerminalDock } from "./components/EditorTerminal";
 import { currentSelection } from "./lib/terminal-context";
 import { AgentLaunch } from "./components/PresetDropdown";
 import { ApplicationDialogs } from "@/components/ApplicationDialogs";
@@ -171,6 +172,7 @@ function Shell() {
   const sessionManager = useSession();
   const wsSessionManager = useWorkspaceSession();
   const activeRepoPath = useActiveRepoKey();
+  const dock = useTerminalDock(active?.path && !active.is_remote ? activeRepoPath : null);
   const prevRepoPathRef = useRef<string | null>(null);
 
   // Snapshot the old history before the incoming RepoDetail reports its
@@ -537,8 +539,8 @@ function Shell() {
   }, [state.repos]);
 
   const handleViewChanged = useCallback((entry: NavEntry) => {
+    if (entry.view !== "explorer" && entry.view !== "search") dock.close();
     setTerminalRepoId(entry.view === "terminal" ? (active?.repo_id ?? null) : null);
-    if (entry.view === "terminal") setTerminalActivated(true);
     // Session restoration can replace the stack after this render.
     const { entries, index } = nav.getState();
     const current = entries[index];
@@ -549,7 +551,7 @@ function Shell() {
       repoPath === (current.repoPath ?? null)
     ) return;
     nav.push({ ...entry, repoPath });
-  }, [nav, activeWorkspaceRelativePath, active?.repo_id]);
+  }, [nav, activeWorkspaceRelativePath, active?.repo_id, dock.close]);
 
   const handleNavigate = useCallback((entry: NavEntry) => {
     nav.navigate({ ...entry, repoPath: entry.repoPath ?? activeWorkspaceRelativePath });
@@ -560,11 +562,12 @@ function Shell() {
     setTerminalTarget(repoId);
   }
   const launcher = useDesktopLauncher(context, view => handleNavigate({ view }), () => setDrawerOpen(true), launchTerminal);
-  const terminalActive = active != null && (launcher.quick || terminalRepoId === active.repo_id);
-
+  const fullPage = launcher.quick || terminalRepoId === active?.repo_id;
+  const terminalActive = active != null && (fullPage || !!dock.active);
+  const panelHeight = !fullPage && dock.active && !dock.active.maximized ? dock.height + "%" : undefined;
   useEffect(() => {
-    if (launcher.quick) setTerminalActivated(true);
-  }, [launcher.quick]);
+    if (terminalActive) setTerminalActivated(true);
+  }, [terminalActive]);
 
   const handleBack = useCallback(() => {
     nav.back();
@@ -617,7 +620,9 @@ function Shell() {
         {repoSidebarOpen && !launcher.quick && (
           <Sidebar onCollapse={() => setRepoSidebarOpen(false)} onOpenSettings={() => handleNavigate({ view: "settings" })} />
         )}
-        <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+        <EditorTerminal.Provider value={active?.path && !active.is_remote && !fullPage ? dock : null}>
+        <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden"
+          style={{ "--terminal-panel-height": panelHeight } as React.CSSProperties}>
           {active ? (
             <AgentLaunch.Provider value={active.path && !active.is_remote ? launchAgent : null}>
               <RepoDetail
@@ -640,7 +645,9 @@ function Shell() {
           )}
           {/* Share the rail width with WorkspaceShell; keep one host mounted
               across page and repository changes so PTYs are never recreated. */}
-          <section aria-label="Terminal page" className={terminalActive ? "absolute inset-y-0 right-0 flex min-h-0 bg-background " + (launcher.quick ? "left-0" : "left-[var(--activity-bar-width)]") : "hidden"}>
+          <section aria-label="Terminal page" style={{ height: panelHeight ?? "100%" }}
+            className={terminalActive ? "absolute bottom-0 right-0 z-10 flex min-h-0 bg-background " + (launcher.quick ? "left-0" : "left-[var(--activity-bar-width)]") : "hidden"}>
+            <DockResizeHandle />
             {(terminalActivated || launcher.quick) && (
               <TerminalKeepAlive
                 ref={terminalKeepAliveRef}
@@ -664,6 +671,7 @@ function Shell() {
             )}
           </section>
         </main>
+        </EditorTerminal.Provider>
       </div>
       {launcher.worktree && active && (
         <AgentWorktree key={active.repo_id} repo={active} onClose={launcher.closeWorktree}

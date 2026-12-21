@@ -1,0 +1,168 @@
+import { test, expect } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
+import { desktopApp } from "./native-app";
+import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
+
+test("editor and managed agent share a terminal with live isolated changes", async () => {
+  test.skip(process.platform === "win32", "Requires a POSIX shell");
+  const live = process.env.CRAB_LIVE_CODEX === "1";
+  test.setTimeout(live ? 300_000 : 120_000);
+  const root = mkdtempSync(path.join(tmpdir(), "crab-panel-"));
+  const repo = path.join(root, "project");
+  const home = path.join(root, "home");
+  const settings = path.join(root, "settings.json");
+  const word = randomUUID().slice(0, 8);
+  mkdirSync(path.join(repo, "src"), { recursive: true });
+  mkdirSync(home);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "--initial-branch=main");
+  writeFileSync(path.join(repo, "src/note.txt"), "original\n");
+  writeFileSync(path.join(repo, "local.txt"), "clean");
+  git("add", ".");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Initial");
+  writeFileSync(path.join(repo, "local.txt"), "dirty");
+
+  const fixture = path.join(root, "fixture-codex");
+  writeFileSync(fixture, `#!/bin/sh
+set -eu
+echo '{"type":"thread.started","thread_id":"${randomUUID()}"}'
+echo ${word} > src/note.txt
+echo ${word} > new.txt
+sleep 6
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"${word}"}}'
+echo '{"type":"turn.completed"}'
+`, { mode: 0o755 });
+  const codex = live ? { binaryPath: execFileSync("which", ["codex"], { encoding: "utf8" }).trim(),
+    env: { HOME: homedir() }, extraArgs: ["--sandbox", "workspace-write"] } : { binaryPath: fixture };
+  writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex } }));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CODEX_") || k === "CODEX_HOME"));
+  const profile = path.join(root, "profile");
+  const app = await desktopApp.launch({
+    executablePath: packagedExecutable(), args: ["--user-data-dir=" + profile],
+    env: { ...env, HOME: home, USERPROFILE: home, CRAB_DESKTOP_SETTINGS_PATH: settings, CRAB_PTY_MODE: "in-process", CRAB_CACHE_DIR: path.join(root, "cache") },
+  });
+  const page = await app.firstWindow();
+  page.setDefaultTimeout(15000);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const row = (file: string) => page.locator('[role="treeitem"][data-item-path="' + file + '"]');
+  try {
+    await button("Skip").click();
+    await button("No thanks").click();
+    const handle = await call(page, "open_local", { repo_id: "panel", path: repo });
+    await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
+    await row("src/").click({ button: "right" });
+    await button("Open Terminal Here").click();
+    const panel = page.getByRole("region", { name: "Terminal page" });
+    const terminal = panel.locator("textarea[aria-label='Terminal input']:visible").first();
+    const proof = path.join(root, "proof");
+    async function shell() {
+      await terminal.focus();
+      await page.keyboard.type('echo "$$ $PWD" >> "' + proof + '"');
+      await page.keyboard.press("Enter");
+    }
+    await shell();
+    await expect.poll(() => existsSync(proof) && readFileSync(proof, "utf8")).toContain(repo + "/src");
+    await expect(button("New Agent")).toBeVisible();
+    await button("Agent runs").click();
+    await expect(page.getByText(/No managed runs yet/)).toBeVisible();
+    await page.keyboard.press("Escape");
+    const separator = page.getByRole("separator", { name: "Resize terminal panel" });
+    const height = (await panel.boundingBox())!.height;
+    await separator.press("ArrowUp");
+    expect((await panel.boundingBox())!.height).toBeGreaterThan(height);
+    await button("Maximize terminal panel").click();
+    await button("Restore terminal panel").click();
+    await row("src/").click();
+    await row("src/note.txt").click();
+    const editor = page.locator(".monaco-editor .view-lines");
+    await expect(editor).toContainText("original");
+    await page.keyboard.press("Control+Backquote");
+    await expect(panel).toBeHidden();
+    await page.keyboard.press("Control+Backquote");
+    await shell();
+    await expect.poll(() => readFileSync(proof, "utf8").trim().split("\n")).toHaveLength(2);
+    expect(new Set(readFileSync(proof, "utf8").trim().split("\n")).size).toBe(1);
+    await button("Hide terminal panel").click();
+    await expect(editor).toBeVisible();
+    await button("Toggle terminal panel").click();
+    await expect(terminal).toBeVisible();
+    await row("src/note.txt").click({ button: "right" });
+    await button("Ask Agent").click();
+    await expect(page.getByRole("dialog")).toContainText("src/note.txt");
+    await page.keyboard.press("Escape");
+    await button("New Agent").click();
+    await expect(page.getByRole("dialog", { name: "New Agent" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await editor.click();
+    await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+    await editor.click({ button: "right", position: { x: 10, y: 8 } });
+    // Monaco delays activating the mouseup handler to avoid accidental clicks.
+    await page.getByRole("menuitem", { name: "Ask Agent" }).click({ delay: 400 });
+    const dialog = page.getByRole("dialog", { name: "Ask Agent" });
+    await expect(dialog).toContainText("original");
+    await button("Codex").click();
+    await dialog.getByLabel("Run name").fill("demo");
+    await dialog.getByLabel("Agent task").fill("Replace the contents of src/note.txt and create new.txt in the repo root, both containing just " + word +
+      " followed by a newline. Then run sleep 10 to allow live review before reporting success. Do not commit.");
+    await button("Review launch").click();
+    const approval = page.getByRole("alertdialog");
+    await expect(approval).toContainText("original");
+    await approval.getByRole("button", { name: "Confirm" }).click();
+    const aside = page.getByRole("complementary", { name: "Agent changes" });
+    await expect(aside).toBeVisible({ timeout: 30000 });
+    await expect(aside).toContainText("new.txt", { timeout: live ? 150000 : 20000 });
+    const task = page.locator("[data-tab-id]").filter({ hasText: "demo" });
+    await expect(task.locator("[data-program-state]")).toHaveText("Working");
+    await expect(aside).not.toContainText("local.txt");
+    await aside.getByRole("button", { name: /src\/note.txt/ }).click();
+    const diff = page.getByRole("region", { name: "Agent diff" });
+    await expect(diff.locator("diffs-container")).toContainText("original");
+    await expect(diff.locator("diffs-container")).toContainText(word);
+    await page.screenshot({ path: test.info().outputPath("live.png") });
+    await button("Maximize terminal panel").click();
+    await aside.getByRole("button", { name: /new.txt/ }).click();
+    await expect(diff.locator("diffs-container")).toContainText("new.txt");
+    await expect(diff.locator("diffs-container")).toContainText(word);
+    await page.screenshot({ path: test.info().outputPath("full.png") });
+    await button("Close agent diff").click();
+    await button("Hide agent changes").click();
+    await expect(aside).toBeHidden();
+    await button("Toggle agent changes").click();
+    await expect(aside).toContainText("new.txt");
+    await expect(task.locator("[data-program-state]")).toHaveText("Done", { timeout: live ? 90000 : 20000 });
+    const checkout = readdirSync(root).find(dir => dir.startsWith("project-crab-demo-"))!;
+    for (const file of ["new.txt", "src/note.txt"]) expect(readFileSync(path.join(root, checkout, file), "utf8")).toBe(word + "\n");
+    expect(git("status", "--porcelain")).toBe("M local.txt");
+    expect(readFileSync(path.join(repo, "local.txt"), "utf8")).toBe("dirty");
+
+    // Only the fixture may write to the shared checkout. Confirm switching
+    // between an interactive preset and the managed task changes the diff source.
+    if (!live) {
+      await button("Back to parent terminal").click();
+      await button("Terminal presets").click();
+      await page.getByRole("menuitem", { name: "OpenAI Codex", exact: true }).press("ArrowRight");
+      await page.getByRole("menuitem", { name: /Launch OpenAI Codex/ }).press("Enter");
+      await expect(aside).toContainText("Shared checkout");
+      await expect(aside.getByRole("button", { name: /local.txt/ })).toContainText("Pre-existing");
+      await expect(aside.getByRole("button", { name: /new.txt/ })).not.toContainText("Pre-existing");
+      writeFileSync(path.join(repo, "new.txt"), "shared edit\n");
+      await aside.getByRole("button", { name: /new.txt/ }).click();
+      await expect(diff.locator("diffs-container")).toContainText("shared edit");
+      await button("Close agent diff").click();
+      await task.click();
+      await expect(aside).toContainText("demo");
+      await aside.getByRole("button", { name: /new.txt/ }).click();
+      await expect(diff.locator("diffs-container")).toContainText(word);
+      await expect(aside).not.toContainText("local.txt");
+    }
+  } finally {
+    if (!page.isClosed()) await page.screenshot({ path: test.info().outputPath("final.png") });
+    await app.close();
+    await closeFixtureDaemon(profile);
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -164,6 +164,44 @@ async function storageWarnings(root: string, base: string, head: string, committ
   return { warnings, pointers };
 }
 
+// Keep live reads local. Unlike a full review this does not inspect storage,
+// scan peer worktrees or walk commit history.
+export async function liveChanges(root: string, base?: string) {
+  const working: WorkingFile[] = [];
+  const snapshot = await checkoutSnapshot(root, working);
+  if (!snapshot) throw new Error("Cannot verify working files");
+  const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+  if (base && !oid.test(base)) throw new Error("Invalid starting revision");
+  const { head, branch, files } = snapshot;
+  const stats = async (...refs: string[]) => {
+    const rows = (await git(root, "-c", "core.bigFileThreshold=1m", "diff", "--no-ext-diff", "--no-textconv",
+      "--no-renames", "--raw", "--numstat", "-z", ...refs, "--")).split("\0");
+    const result = new Map<string, { code: string; added?: number; deleted?: number }>();
+    // With -z and renames disabled Git emits metadata/path pairs followed by
+    // numstat rows. Only the first two tabs in a numstat row are separators.
+    for (let i = 0; i < rows.length && rows[i]; i++) {
+      const row = rows[i];
+      if (row.startsWith(":")) {
+        result.set(rows[++i], { code: row.slice(-1) });
+        continue;
+      }
+      const [plus, minus] = row.split("\t", 2);
+      const file = result.get(row.slice(plus.length + minus.length + 2));
+      if (file && plus !== "-") Object.assign(file, { added: Number(plus), deleted: Number(minus) });
+    }
+    return result;
+  };
+  const local = files.some(file => file.code !== "??") && oid.test(head) ? await stats(head) : undefined;
+  const committed = base && base !== head && oid.test(head) ? await stats(base, head) : new Map<never, never>();
+  const lines = new Map(working.map(file => [file.path, file.lines]));
+  const edits = files.map(file => {
+    const count = lines.get(file.path);
+    return { ...local?.get(file.path), ...file, ...(count === undefined ? {} : { added: count, deleted: 0 }) };
+  });
+  return { head, branch, edits, truncated: snapshot.truncated || committed.size > 256,
+    committed: Array.from(committed, ([path, change]) => ({ path, ...change })).slice(0, 256) };
+}
+
 export async function reviewCheckout(root: string, base?: string, head?: string) {
   const working: WorkingFile[] = [];
   const snapshot = await checkoutSnapshot(root, working);

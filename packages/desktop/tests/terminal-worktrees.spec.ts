@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { checkRemoval, compareStorage, previewIntegration, selectedPatch, reviewCheckout, worktreeStates } from "../services/terminal-worktrees";
+import { checkRemoval, compareStorage, previewIntegration, selectedPatch, liveChanges, reviewCheckout, worktreeStates } from "../services/terminal-worktrees";
 
 let root: string, tree: string;
 const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
@@ -20,6 +20,27 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const dir of [tree, root]) rmSync(dir, { recursive: true, force: true });
+});
+
+it("reports committed, staged, modified and new paths from the selected worktree", async () => {
+  const base = git("rev-parse", "HEAD");
+  writeFileSync(path.join(root, "parent-only"), "local");
+  writeFileSync(path.join(tree, "added\tfile"), "committed\n");
+  git("-C", tree, "add", ".");
+  git("-C", tree, "commit", "-qm", "agent");
+  writeFileSync(path.join(tree, "added\tfile"), "changed\n");
+  writeFileSync(path.join(tree, "new"), "two\nlines");
+  writeFileSync(path.join(tree, "binary"), Buffer.from([0, 1]));
+  git("-C", tree, "rm", "-q", ".gitignore");
+  const result = await liveChanges(tree, base);
+  expect(result.committed).toEqual([{ path: "added\tfile", code: "A", added: 1, deleted: 0 }]);
+  expect(result.edits).toMatchObject([
+    { path: ".gitignore", code: "D ", added: 0, deleted: 1 },
+    { path: "added\tfile", code: " M", added: 1, deleted: 1 },
+    { path: "binary", code: "??" },
+    { path: "new", code: "??", added: 2, deleted: 0 },
+  ]);
+  expect(result.edits[2].added).toBeUndefined();
 });
 
 it("refuses active, main and locked trees even with force", async () => {

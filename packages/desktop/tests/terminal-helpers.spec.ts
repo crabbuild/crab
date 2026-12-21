@@ -13,6 +13,8 @@ afterEach(() => {
 
 function setup() {
   const crab = {
+    termReview: vi.fn(async () => ({ snapshot: { head: "0".repeat(40), branch: "main",
+      files: [{ path: "user.txt", code: " M" }], truncated: false } })),
     termAgentList: async () => [{ binary: "claude", available: true }],
     getCapabilities: async () => ({ canWorktree: true }),
     rpc: vi.fn(async (): Promise<unknown> => ({ path: "/isolated", created: true, worktree: { head: "0".repeat(40) } })),
@@ -59,6 +61,16 @@ it("shares the owning checkout only on explicit request", async () => {
   expect(crab.termSpawn).toHaveBeenCalledWith({
     cwd: "/repo", ownerPath: "/repo", sessionType: "in-process", helper: { agent: "claude", task: "inspect" },
   });
+});
+
+it("captures shared edits before the process can write, keeping the baseline out of history", async () => {
+  const { launch, crab, owner, helpers } = setup();
+  await launch("--shared");
+  expect(crab.termReview).toHaveBeenCalledBefore(crab.termSpawn);
+  expect(owner.append).toHaveBeenCalledWith(expect.objectContaining({
+    baseline: expect.objectContaining({ files: [{ path: "user.txt", code: " M" }] }),
+  }));
+  expect(helpers.runs()[0]).not.toHaveProperty("baseline");
 });
 
 it("restricts discovery, delivery and cancellation to direct family", async () => {
