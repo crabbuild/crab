@@ -3,6 +3,12 @@
 New repositories open in **Files → Explorer**. Returning to a repository
 restores its saved view. Open **Git → Changes** to stage, review and commit.
 
+In Explorer, click **Show revision and filters** at the right of the toolbar
+to choose a branch or tag, filter paths, or show only tracked or untracked files.
+The same panel contains the file and folder creation, refresh and collapse
+buttons. Hiding the panel keeps your choices active. Hover over the dotted
+sliders button to see which revision or filters are in effect.
+
 Drag the empty space on either side of the repository name to move the window.
 Click the name for Overview. Use the adjacent arrow to switch repositories.
 **Cmd/Ctrl+Shift+B** toggles the sidebar. Open **Settings →

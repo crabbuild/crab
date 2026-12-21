@@ -109,6 +109,7 @@ test("desktop SSH connection opens and reads a real logical large file through t
     expect(readdirSync(source).sort()).toEqual(workingEntries);
     await page.screenshot({ path: test.info().outputPath("ssh-materialization-cancelled.png") });
     await expect(page.getByText("No command output. Transfer progress is shown with each job.", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Show revision and filters" }).click();
     await expect(page.getByRole("button", { name: "New File", exact: true })).toBeEnabled();
     await expect.poll(() => fixture.commands.size).toBe(1);
     [...fixture.commands][0].stdin.end();

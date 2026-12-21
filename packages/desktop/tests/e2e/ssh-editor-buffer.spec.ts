@@ -135,6 +135,7 @@ test("SSH editor retains failed edits across tabs and writes the latest buffer a
     expect(readFileSync(path.join(source, "pending.crab-tmp"), "utf8")).toBe("UNRELATED_USER_FILE\n");
     expect(readdirSync(source).filter(name => name.startsWith(".crab-write-") && name !== userTemporaryName)).toEqual([]);
     expect(readFileSync(path.join(source, userTemporaryName), "utf8")).toBe("USER_OWNED_FILE");
+    await page.getByRole("button", { name: "Show revision and filters" }).click();
     await page.getByRole("button", { name: "Refresh file tree", exact: true }).click();
     await expect(page.locator(`[role="treeitem"][data-item-path="${userTemporaryName}"]`)).toBeVisible();
     for (const [filename, marker] of [["report.part0", "A"], ["report.part1", "B"]]) {

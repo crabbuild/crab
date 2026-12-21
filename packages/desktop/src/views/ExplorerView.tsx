@@ -9,9 +9,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import clsx from "clsx";
-import { ChevronsDownUp, FilePlus, Filter, FolderPlus, Loader2, RefreshCw, Search } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronsDownUp, FilePlus, Filter, FolderPlus, Loader2, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { ExplorerToolbar } from "../components/WorkspaceShell";
 import { FileTree } from "../components/FileTree";
 import { TransferDropZone } from "../components/ssh/TransferDropZone";
 import { useFileTransfers } from "../hooks/useFileTransfers";
@@ -37,9 +37,8 @@ interface Props {
 
 /**
  * Sidebar content for the Explorer view. Owns:
- *   - the ref dropdown
- *   - the repo stats strip
- *   - the tree listing + filter
+ *   - file actions and revision controls in the Files sidebar
+ *   - the tree listing and filters
  *
  * The tree itself (`<FileTree/>`) is shared with the Changes view —
  * anywhere we render a path-first hierarchy we route through the
@@ -76,6 +75,8 @@ export const ExplorerView = memo(function ExplorerView({
   const entries = currentListing?.entries ?? null;
   const loading = currentListing?.loading ?? Boolean(selection.sessionId);
   const error = currentListing?.error ?? null;
+  const filtersId = useId();
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [trackFilter, setTrackFilter] = useState<"all" | "tracked" | "untracked">("all");
   const [collapseKey, setCollapseKey] = useState(0);
@@ -315,65 +316,94 @@ export const ExplorerView = memo(function ExplorerView({
   // debounce since listing the full tree is a non-trivial RPC.
   useFileWatcher(getWatchPath(repo), refresh, 400);
 
+  const activeFilters = [
+    rev?.replace(/^refs\/(heads|tags)\//, ""),
+    filter.trim(),
+    trackFilter === "all" ? null : trackFilter,
+  ].filter(Boolean).join(" · ");
+  const toggleLabel = filtersOpen ? "Hide revision and filters" : "Show revision and filters";
+
   return (
     <>
-      <div className="shrink-0 border-b border-border px-3 py-2">
-        <div className="mb-2 flex items-center justify-between text-[10px] uppercase tracking-wider text-muted-foreground">
-          <span>Revision</span>
-          <Button
-            variant="ghost"
-            size="compact"
-            type="button" className="text-muted-foreground hover:text-foreground" onClick={refresh} title="Refresh" aria-label="Refresh file tree">
-            <RefreshCw size={11} />
+      <ExplorerToolbar>
+        <Button
+          variant="ghost"
+          size="icon"
+          type="button"
+          className="relative aria-expanded:bg-accent aria-expanded:text-foreground"
+          title={!filtersOpen && activeFilters ? `${toggleLabel} · ${activeFilters}` : toggleLabel}
+          aria-label={toggleLabel}
+          aria-description={activeFilters || undefined}
+          aria-expanded={filtersOpen}
+          aria-controls={filtersId}
+          onClick={() => setFiltersOpen((open) => !open)}
+        >
+          <SlidersHorizontal size={14} />
+          {!filtersOpen && activeFilters && (
+            <span className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-primary ring-1 ring-card" />
+          )}
+        </Button>
+      </ExplorerToolbar>
+      <div id={filtersId} hidden={!filtersOpen} className="shrink-0 border-b border-border px-3 py-2">
+        <div className="mb-1 flex flex-wrap items-center">
+          <span className="mr-auto text-[10px] uppercase tracking-wider text-muted-foreground">Revision</span>
+          <Button variant="ghost" size="icon" type="button" title="New File" disabled={!canEdit}
+            onClick={() => { setNewItemMode("file"); setNewItemName(""); }}>
+            <FilePlus size={14} />
+          </Button>
+          <Button variant="ghost" size="icon" type="button" title="New Folder" disabled={!canEdit}
+            onClick={() => { setNewItemMode("directory"); setNewItemName(""); }}>
+            <FolderPlus size={14} />
+          </Button>
+          <Button variant="ghost" size="icon" type="button" title="Refresh file tree" onClick={refresh}>
+            <RefreshCw size={14} />
+          </Button>
+          <Button variant="ghost" size="icon" type="button" title="Collapse All" onClick={() => setCollapseKey((key) => key + 1)}>
+            <ChevronsDownUp size={14} />
           </Button>
         </div>
         <Select
-          value={":" + String(rev ?? "")}
-          onValueChange={(selectedValue) => {
-            const value = selectedValue.slice(1);
-            return onChangeRev(value || null);
-          }}
+          value={":" + (rev ?? "")}
+          onValueChange={(value) => onChangeRev(value.slice(1) || null)}
         >
-          <SelectTrigger className="mb-2 w-full rounded border border-border bg-background px-2 py-1 text-xs focus-visible:outline-none focus:border-primary">
+          <SelectTrigger aria-label="Revision" className="w-full rounded border border-border bg-background px-2 py-1 text-xs focus-visible:outline-none focus:border-primary">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectGroup>
-              <SelectItem value={":" + String("")}>HEAD (default)</SelectItem>
-          {branches.length > 0 && (
-            <SelectGroup>
-                  <SelectLabel>{"Branches"}</SelectLabel>
-              {branches.map((r) => (
-                <SelectItem key={r.name} value={":" + String(r.name)}>
-                  {r.name.replace(/^refs\/heads\//, "")}
-                </SelectItem>
-                  ))}
-                </SelectGroup>
-          )}
-          {tags.length > 0 && (
-            <SelectGroup>
-                  <SelectLabel>{"Tags"}</SelectLabel>
-              {tags.map((r) => (
-                <SelectItem key={r.name} value={":" + String(r.name)}>
-                  {r.name.replace(/^refs\/tags\//, "")}
-                </SelectItem>
-                  ))}
-                </SelectGroup>
-              )}
-            </SelectGroup>
+            <SelectItem value=":">HEAD (default)</SelectItem>
+            {branches.length > 0 && (
+              <SelectGroup>
+                <SelectLabel>Branches</SelectLabel>
+                {branches.map((r) => (
+                  <SelectItem key={r.name} value={":" + r.name}>
+                    {r.name.replace(/^refs\/heads\//, "")}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            )}
+            {tags.length > 0 && (
+              <SelectGroup>
+                <SelectLabel>Tags</SelectLabel>
+                {tags.map((r) => (
+                  <SelectItem key={r.name} value={":" + r.name}>
+                    {r.name.replace(/^refs\/tags\//, "")}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            )}
           </SelectContent>
         </Select>
         <div className="relative mt-2">
           <Search size={12} className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <Input
             className="w-full rounded border border-border bg-background pl-7 pr-2 py-1 text-xs focus-visible:outline-none focus:border-primary"
+            aria-label="Filter files"
             placeholder="Filter files…"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
           />
         </div>
-        {/* Tracked / Untracked filter + action icons */}
-        <div className="mt-2 flex items-center gap-1">
+        <div className="mt-2 flex flex-wrap items-center gap-1">
           <Filter size={10} className="shrink-0 text-muted-foreground" />
           {(["all", "tracked", "untracked"] as const).map((v) => (
             <Button
@@ -381,64 +411,16 @@ export const ExplorerView = memo(function ExplorerView({
               size="compact"
               key={v}
               type="button"
+              aria-pressed={trackFilter === v}
               onClick={() => setTrackFilter(v)}
-              className={clsx(
-                "rounded px-1.5 py-0.5 text-[10px] transition",
-                trackFilter === v
-                  ? "bg-primary/20 text-primary"
-                  : "text-muted-foreground hover:text-foreground hover:bg-accent",
-              )}
+              className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground aria-pressed:bg-accent aria-pressed:text-foreground"
             >
               {v === "all" ? "All" : v === "tracked" ? "Tracked" : "Untracked"}
             </Button>
           ))}
-          {/* Right-aligned action icons */}
-          <div className="ml-auto flex items-center gap-0.5">
-            <Button
-              variant="ghost"
-              size="compact"
-              type="button"
-              className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40 disabled:pointer-events-none"
-              title="New File"
-              aria-label="New File"
-              disabled={!canEdit}
-              onClick={() => {
-                setNewItemMode("file");
-                setNewItemName("");
-              }}
-            >
-              <FilePlus size={13} />
-            </Button>
-            <Button
-              variant="ghost"
-              size="compact"
-              type="button"
-              className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40 disabled:pointer-events-none"
-              title="New Folder"
-              aria-label="New Folder"
-              disabled={!canEdit}
-              onClick={() => {
-                setNewItemMode("directory");
-                setNewItemName("");
-              }}
-            >
-              <FolderPlus size={13} />
-            </Button>
-            <Button
-              variant="ghost"
-              size="compact"
-              type="button"
-              className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-              title="Collapse All"
-              aria-label="Collapse All"
-              onClick={() => setCollapseKey((k) => k + 1)}
-            >
-              <ChevronsDownUp size={13} />
-            </Button>
-          </div>
         </div>
       </div>
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 flex-col pt-1.5">
         {/* Inline new file/folder input */}
         {newItemMode && canEdit && (
           <div className="shrink-0 border-b border-border px-3 py-2">

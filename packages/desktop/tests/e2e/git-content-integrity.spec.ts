@@ -84,6 +84,7 @@ test("captured Git text and SQLite reject wrong object bodies and recover after 
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const handle = await call(page, "open_local", { repo_id: "git-integrity", path: source });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
+    await page.getByRole("button", { name: "Show revision and filters" }).click();
     await chooseSelect(page.getByRole("combobox").filter({ hasText: "HEAD (default)" }), { label: "captured" });
     const open = (file: string) => page.locator(`[role="treeitem"][data-item-path="${file}"]`).click();
     await expect(page.locator('[role="treeitem"][data-item-path="data.txt"]')).toBeVisible();
