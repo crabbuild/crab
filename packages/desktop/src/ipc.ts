@@ -1154,6 +1154,9 @@ export const rpc = {
   openLocal: (path: string, storage_connection_id?: string | null, repo_id = nextRepoId("local")) =>
     call<RepoHandle>("open_local", { repo_id, path, ...(storage_connection_id !== undefined ? { storage_connection_id } : {}) }),
 
+  openAuxiliaryWorktree: (path: string, storage_connection_id: string | null) =>
+    call<RepoHandle>("open_local", { repo_id: nextRepoId("local"), path, storage_connection_id, auxiliary: true }),
+
   reopen: async (path: string, repository?: Pick<RepoHandle, "repo_id" | "is_remote" | "url">): Promise<RepoHandle> => {
     const remote = parseRepoId(path);
     if (remote) return window.crab.ssh.openAsRepo(remote.profileId, remote.remotePath);

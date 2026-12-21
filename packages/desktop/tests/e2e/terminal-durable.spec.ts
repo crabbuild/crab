@@ -145,6 +145,7 @@ echo '${report("ready-" + words[index])}'
       if (live) expect(await command("send task" + i + " " + words[i])).toEqual({ queued: true });
     }
     expect(jobs[0].cwd).not.toEqual(jobs[1].cwd);
+    expect(git("status", "--porcelain", "-uall", "--", ".crab/worktrees")).toBe("");
     expect(jobs.every(job => job.durableId.startsWith("term-a-"))).toBe(true);
     if (!live) await expect.poll(() => clients.every(name => existsSync(path.join(root, name + ".pid")))).toBe(true);
     if (!live) {
@@ -451,6 +452,12 @@ echo '${report("ready-" + words[index])}'
     expect(await command("review " + jobs[0].runId + " --summary")).toMatchObject({ readiness: "Integrated" });
     await command("cherry-pick " + jobs[1].runId + " " + other.sha, true);
     expect(readFileSync(path.join(repo, "claude.txt"), "utf8")).toBe("content\n");
+    // A recognized forge previously caused review to persist ignored settings,
+    // so even a clean worktree failed the subsequent removal check.
+    git("remote", "add", "origin", "https://github.com/example/repo.git");
+    await command("review " + jobs[1].runId + " --summary");
+    expect(existsSync(path.join(jobs[1].cwd, ".crab/desktop/settings.json"))).toBe(false);
+    git("remote", "remove", "origin");
     await command("discard " + jobs[1].runId, true);
     expect(existsSync(jobs[1].cwd)).toBe(false);
     const branch = git("-C", jobs[0].cwd, "branch", "--show-current");

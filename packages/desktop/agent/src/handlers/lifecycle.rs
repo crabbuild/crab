@@ -12,6 +12,8 @@ use crate::{AgentError, Result};
 pub(super) struct OpenLocalParams {
     repo_id: String,
     path: PathBuf,
+    #[serde(default)]
+    auxiliary: bool,
     op_id: Option<String>,
 }
 
@@ -23,7 +25,7 @@ pub(super) struct OpenUrlParams {
 }
 
 enum Location {
-    Local(PathBuf),
+    Local { path: PathBuf, auxiliary: bool },
     Url(String),
 }
 
@@ -32,7 +34,10 @@ pub(super) async fn open_local(state: &State, params: OpenLocalParams) -> Result
         state,
         params.repo_id,
         params.op_id,
-        Location::Local(params.path),
+        Location::Local {
+            path: params.path,
+            auxiliary: params.auxiliary,
+        },
     )
     .await
 }
@@ -63,7 +68,7 @@ async fn open(
         state.remove(&repo_id).await?;
         scope.check()?;
         prepared = Some(match &location {
-            Location::Local(path) => BrowseSession::open_local(path, &scope).await?,
+            Location::Local { path, .. } => BrowseSession::open_local(path, &scope).await?,
             Location::Url(url) => BrowseSession::open_url(url, &scope).await?,
         });
         let repo = prepared.as_ref().ok_or_else(|| {
@@ -73,18 +78,22 @@ async fn open(
             "repo_id": repo_id, "url": repo.url,
             "is_remote": repo.work_dir.is_none(), "cache_dir": "",
         });
-        if let Location::Local(_) = &location {
+        if let Location::Local { auxiliary, .. } = location {
             scope.check()?;
             // Discovery resolves Git's worktree root. Desktop writes and resume
             // lookup must not start in a caller's selected subdirectory.
             let work_dir = repo.work_dir.as_deref().ok_or_else(|| {
                 AgentError::Other("local repository has no working directory".into())
             })?;
-            ensure_desktop_layout(work_dir).await;
-            let detected = crate::forge::detect::detect_and_persist(work_dir, &scope).await;
             response["work_dir"] = json!(work_dir);
-            response["active_op"] = find_active_op(work_dir);
-            response["forge_provider"] = json!(detected.as_ref().map(|forge| forge.provider));
+            // Inspecting another checkout must not initialize a workspace there.
+            // Even ignored forge settings prevent safe worktree removal.
+            if !auxiliary {
+                ensure_desktop_layout(work_dir).await;
+                let detected = crate::forge::detect::detect_and_persist(work_dir, &scope).await;
+                response["active_op"] = find_active_op(work_dir);
+                response["forge_provider"] = json!(detected.as_ref().map(|forge| forge.provider));
+            }
         }
         scope.check()?;
         Ok(response)
