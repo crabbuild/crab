@@ -31,6 +31,7 @@ interface Props {
   active?: string | null;
   onFocus: (id: string) => void;
   onPeek: (run: OpenRun) => void;
+  onReview: (run: OpenRun) => void;
   onInteractive: (run: Run, other?: DetectedAgent) => void;
   onDisposition?: (id: string, finding: Finding, state: Finding["state"]) => void;
   onHandoff?: (run: AgentRun, agent: Provider, file?: string, committed?: boolean) => void;
@@ -49,7 +50,7 @@ interface Props {
 
 function Branch({ run, onVisit }: { run: Run; onVisit?: Props["onVisit"] }) {
   if (!run.branch) return <span className="text-xs text-muted-foreground">Shared checkout</span>;
-  const label = <><GitBranch size={13} /><span className="truncate font-mono">{run.branch}</span></>;
+  const label = <><GitBranch size={13} /><span className="task-label truncate font-mono">{run.branch}</span></>;
   if (!onVisit || !("tabId" in run)) return <span title={run.cwd} className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">{label}</span>;
   return (
     <Button size="xs" variant="ghost" className="min-w-0 max-w-full text-muted-foreground hover:text-foreground"
@@ -85,7 +86,7 @@ function InteractiveAction({ run, onInteractive, catalog }: {
   if (run.state !== "exited") return null;
   if (run.interactiveTab) return (
     <Button size="xs" variant="outline" onClick={() => onInteractive(run)} title={run.cwd}>
-      <Terminal />Show {run.interactiveTab.name}
+      <Terminal /><span className="task-label">Show {run.interactiveTab.name}</span>
     </Button>
   );
   const { agents, refresh } = catalog;
@@ -98,7 +99,7 @@ function InteractiveAction({ run, onInteractive, catalog }: {
   return <div className="flex shrink-0 items-center">
     {original && <Button size="xs" variant="outline" onClick={() => onInteractive(run)}
       title={run.session ? run.cwd : "No session recorded. Start fresh in " + run.cwd}>
-      <Terminal />{run.session ? "Resume in " + original.name : "New " + original.name + " session"}
+      <Terminal /><span className="task-label">{run.session ? "Resume in " + original.name : "New " + original.name + " session"}</span>
     </Button>}
     {!!others.length && <DropdownMenu onOpenChange={open => { if (open) refresh(); }}>
       <DropdownMenuTrigger asChild>
@@ -117,15 +118,15 @@ function InteractiveAction({ run, onInteractive, catalog }: {
   </div>;
 }
 
-export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect, onInteractive, interactive }: Pick<Props, "onFocus" | "onVisit" | "onSelect" | "onInteractive"> & {
-  run: OpenRun; parent: LeafTab; interactive: boolean;
+export function TaskBreadcrumb({ toggle, run, parent, onFocus, onVisit, onSelect, onReview, onInteractive, interactive }: Pick<Props, "onReview" | "onFocus" | "onVisit" | "onSelect" | "onInteractive"> & {
+  toggle?: React.ReactNode; run: OpenRun; parent: LeafTab; interactive: boolean;
 }) {
   const catalog = useAvailableAgents(!interactive && run.state === "exited" && !run.interactiveTab ? run.runId : undefined);
   return (
-    <nav aria-label="Agent task" className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-card px-2 py-0.5 text-xs">
+    <nav aria-label="Agent task" className="agent-task flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-card px-2 py-0.5 text-xs">
       <Button variant="ghost" size="xs" className="max-w-[28%] shrink-0" aria-label="Back to parent terminal"
         title={`Back to ${parent.title}`} onClick={() => onFocus(parent.id)}>
-        <Terminal /><span className="truncate">{parent.presetName || parent.title}</span>
+        <Terminal /><span className="task-label truncate">{parent.presetName || parent.title}</span>
       </Button>
       <ChevronRight size={14} className="shrink-0 text-muted-foreground" />
       <Button size="xs" variant="ghost" className="max-w-[30%] shrink-0" title={interactive ? "Back to task report" : "Switch agent task"}
@@ -134,14 +135,15 @@ export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect, onInte
       </Button>
       <Branch run={run} onVisit={onVisit} />
       <div className="ml-auto flex shrink-0 items-center gap-1">
-        <Button variant="ghost" size="xs" onClick={() => onSelect(run)}><FileDiff />Changes</Button>
+        {toggle}
+        <Button variant="ghost" size="xs" title="Changes" onClick={() => onReview(run)}><FileDiff /><span className="task-label">Changes</span></Button>
         {!interactive && <InteractiveAction run={run} onInteractive={onInteractive} catalog={catalog} />}
       </div>
     </nav>
   );
 }
 
-export function TerminalRuns({ repo, tabs, active, onInteractive, onFocus, onVisit, onPeek, onHandoff, onDisposition, runs: all, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
+export function TerminalRuns({ repo, tabs, active, onReview, onInteractive, onFocus, onVisit, onPeek, onHandoff, onDisposition, runs: all, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
   const [query, setQuery] = useState("");
   const catalog = useAvailableAgents(!selected && all.some(run => run.state === "exited" && !run.interactiveTab) ? "runs" : undefined);
   const runs = all.filter(run => [repo.label, run.branch, run.name, run.agent, run.parentLabel, run.runId, run.state,
@@ -209,7 +211,8 @@ export function TerminalRuns({ repo, tabs, active, onInteractive, onFocus, onVis
             <Button size="xs" variant="outline" disabled={!canContinue}
               aria-label={`Continue ${run.name}`} onClick={() => onContinue?.(run)}>Continue</Button>
           )}
-          <Button size="xs" aria-label={`Review changes for ${run.name}`} onClick={() => onSelect(run)} variant="ghost"><FileDiff />Changes</Button>
+          {open && <Button size="xs" variant="ghost" aria-label={`Run details for ${run.name}`} onClick={() => onSelect(run)}>Details</Button>}
+          <Button size="xs" aria-label={`Review changes for ${run.name}`} onClick={() => open ? onReview(run) : onSelect(run)} variant="ghost"><FileDiff />Changes</Button>
         </div>
       </li>
     );
@@ -613,7 +616,9 @@ function RunReview({ repo, run, runs, report, onReturn, integrate, onCheck, onHa
                 diffStyle={split ? "split" : "unified"} repo={target} contextRepoId={repo.repo_id} path={selection.path}
                 base={selection.committed ? result.changes.base : undefined} head={selection.committed ? result.changes.head : undefined} />
             </div>
-            <AgentReviewFiles result={result} viewed={viewed} setViewed={setViewed} selection={selection} select={select} split={split} onSplit={() => setSplit(value => !value)} />
+            <aside aria-label="Changed files" className="flex w-[25%] min-w-48 max-w-80 shrink-0 flex-col border-l border-border bg-card">
+              <AgentReviewFiles source={result} viewed={viewed} setViewed={setViewed} selection={selection} select={select} split={split} onSplit={() => setSplit(value => !value)} />
+            </aside>
           </TabsContent>}
         </>}
       </Tabs>

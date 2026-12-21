@@ -1,20 +1,34 @@
 import {
   forwardRef,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useImperativeHandle,
   useRef,
   useState,
 } from "react";
-import { lazy, Suspense } from "react";
 import type { SshTerminalRequest } from "../views/TerminalView";
-const TerminalView = lazy(async () => {
+import type { StartupCommand } from "../lib/terminal-presets";
+import type { OpenRepo } from "../state";
+
+async function loadTerminal() {
   const [view, engine] = await Promise.all([import("../views/TerminalView"), import("@aurigax-ai/ghostty-web")]);
   await engine.init();
   return { default: view.TerminalView };
-});
-import type { StartupCommand } from "../lib/terminal-presets";
-import type { OpenRepo } from "../state";
+}
+
+// Ghostty only caches completed initialization. Share an in-flight load
+// when Review launch is clicked while the composer is warming the engine.
+let terminal: ReturnType<typeof loadTerminal> | undefined;
+const TerminalView = lazy(() => terminal ??= loadTerminal());
+
+export function preloadTerminal() {
+  if (terminal) return;
+  terminal = loadTerminal();
+  // A failed speculative load should be retried by the actual terminal.
+  void terminal.catch(() => { terminal = undefined; });
+}
 
 // --- Memory API typing (WebView2 only) ---
 

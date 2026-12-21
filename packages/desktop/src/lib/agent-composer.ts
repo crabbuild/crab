@@ -25,6 +25,7 @@ export interface Snapshot {
 export type ContextSource = () => Snapshot | Snapshot[] | Promise<Snapshot | Snapshot[]>;
 export type Destination = ReturnType<TerminalHelpers["runs"]>[number];
 export interface Submission extends ModelChoice {
+  reply?: AgentComposerStore;
   agent: Provider;
   name: string;
   instructions: string[];
@@ -129,7 +130,58 @@ export class AgentComposerStore {
   private listeners = new Set<() => void>();
   private draft: Draft = { choices: {}, tray: false, reset: 0, receipts: [], batch: [], open: false, focus: 0, items: [], instructions: [""], name: "", target: "",
     loading: 0, targets: [], collections: {}, replies: {} };
-  constructor(readonly repo: OpenRepo) {}
+  private chats = new Map<string, AgentComposerStore>();
+  private mounted = false;
+  mountReply() {
+    this.mounted = true;
+    return () => { this.mounted = false; };
+  }
+  visibleReply(target: string) {
+    return [...this.chats.values()].find(chat => chat.mounted && chat.draft.target === target);
+  }
+  constructor(readonly repo: OpenRepo, readonly parent?: AgentComposerStore) {}
+
+  // Keep unsent replies across tab switches, separate from the floating
+  // composer. A resumed task gets a new tab and its own model selection.
+  forChat({ tabId, runId, agent, model, effort }: Extract<Destination, { tabId: string }>) {
+    let chat = this.chats.get(tabId);
+    if (!chat) {
+      chat = new AgentComposerStore(this.repo, this);
+      chat.set({ open: true, target: runId, provider: agent,
+        choices: { [agent]: { model, effort, models: this.draft.choices[agent]?.models } } });
+      this.chats.set(tabId, chat);
+    }
+    return chat;
+  }
+
+  // Repo handles change on reopen. Only this local checkout and provider
+  // share a preference, never a project-controlled settings document.
+  private reviewKey(agent: Provider) {
+    return "crab.agent.direct." + agent + ":" + this.repo.path;
+  }
+  directLaunch(agent: Provider) {
+    try {
+      return !!this.repo.path && localStorage.getItem(this.reviewKey(agent)) === "true";
+    } catch {
+      return false;
+    }
+  }
+  setDirectLaunch(agent: Provider, direct: boolean) {
+    try {
+      if (direct) localStorage.setItem(this.reviewKey(agent), "true");
+      else localStorage.removeItem(this.reviewKey(agent));
+      this.set({ error: undefined });
+      // The floating composer and open chats share one checkout preference.
+      const workspace = this.parent ?? this;
+      if (this.parent) workspace.set({});
+      for (const chat of workspace.chats.values()) {
+        if (chat !== this && chat.draft.provider === agent) chat.set({});
+      }
+    } catch {
+      this.set({ error: "Could not save the launch confirmation preference." });
+    }
+  }
+
   private requestedReplies = new Map<string, string>();
   trackReply(runId: string, key: string) { this.requestedReplies.set(runId, key); }
   finishReply(runId: string, text?: string) {
@@ -156,6 +208,11 @@ export class AgentComposerStore {
     return () => { this.listeners.delete(listen); };
   };
   set(patch: Partial<Draft>) {
+    if (patch.targets) {
+      for (const id of this.chats.keys()) {
+        if (!patch.targets.some(run => "tabId" in run && run.tabId === id)) this.chats.delete(id);
+      }
+    }
     if (patch.items) {
       if (this.draft.reply && !patch.items.includes(this.draft.reply.item)) patch.reply = undefined;
       if (!("preset" in patch)) patch.preset = undefined;
@@ -170,7 +227,14 @@ export class AgentComposerStore {
     if (this.draft.pending) return;
     this.set({ open: focus || this.draft.open, tray: !focus && !this.draft.open,
       error: undefined, status: undefined, focus: this.draft.focus + Number(focus) });
-    if (!source) return;
+    const hasDraft = () => this.draft.items.length || this.draft.instructions.some(text => text.trim()) || this.draft.instructions.length > 1;
+    if (!source) {
+      if (target && target !== this.draft.target) {
+        if (this.draft.loading || hasDraft()) this.set({ error: "Finish this draft or choose New task before switching sessions." });
+        else this.set({ target, steer: false });
+      }
+      return;
+    }
     this.set({ loading: this.draft.loading + 1 });
     try {
       const value = await source();
@@ -180,7 +244,7 @@ export class AgentComposerStore {
       const draft = this.draft;
       const items = combineSnapshots(draft.items, added);
       const destination = items.some(item => item.reviewHead) ? "" : target ?? draft.target;
-      const busy = draft.items.length || draft.instructions.length > 1 || draft.instructions.some(text => text.trim());
+      const busy = hasDraft();
       if (busy && (replyKey || (draft.reply && (instruction || target)) ||
           destination !== draft.target)) {
         throw new Error("This action needs a separate task. Finish this draft or choose New task, then try again.");

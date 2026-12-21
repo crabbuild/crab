@@ -691,7 +691,7 @@ function Shell() {
         repoId={active?.repo_id ?? ""}
         context={context}
       />
-      <ToastManager />
+      <ToastManager composer={composer} />
       <ApplicationDialogs />
       <Welcome />
       {fuzzySwitcher.open && state.workspaces.length > 0 && (

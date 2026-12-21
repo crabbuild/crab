@@ -5,7 +5,14 @@ import { stripVTControlCharacters } from "node:util";
 
 import { checkoutSnapshot, type CheckoutSnapshot } from "./terminal-checkpoints";
 
+export interface AgentMessage {
+  at: number;
+  kind: "assistant" | "tool" | "error";
+  text: string;
+}
+
 export interface AgentResult {
+  messages?: AgentMessage[];
   snapshot?: CheckoutSnapshot;
   mail?: DeliveryQueue["status"];
   recovered?: boolean;
@@ -133,6 +140,7 @@ export class AgentOutput {
           this.lastTool = mail;
           const command = mail === "receive" ? "Check inbox" : mail === "send" ? "Report to parent" :
             mail === "ask" ? "Ask parent" : mail === "ack" ? "Acknowledge reply" : clean.replace(/\s+/g, " ").trim();
+          if (!mail) this.recordMessage("tool", command);
           display += "\x1b[2m› " + (command.length > 160 ? command.slice(0, 159) + "…" : command) + "\x1b[0m\r\n";
         } else {
           if (entry.kind === "receipt") continue;
@@ -176,6 +184,25 @@ export class AgentOutput {
     }
   }
 
+  // Keep a bounded, in-memory conversation separate from diagnostics.
+  // Neither command output nor arbitrary PTY text can impersonate a reply.
+  private recordMessage(kind: AgentMessage["kind"], raw: string) {
+    const content = stripVTControlCharacters(raw).replace(/[\p{Cc}]/gu, c => c === "\n" ? c : " ").trim();
+    if (!content) return raw;
+    const messages = this.result.messages ??= [];
+    const limit = kind === "tool" ? 512 : 32768;
+    messages.push({ at: Date.now(), kind, text: content.length > limit ? content.slice(0, limit - 1) + "…" : content });
+    let remaining = 32768;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      remaining -= messages[i].text.length;
+      if (i < messages.length - 64 || remaining < 0) {
+        messages.splice(0, i + 1);
+        break;
+      }
+    }
+    return raw;
+  }
+
   private session(id: unknown) {
     if (!this.result.session && validSession(id, this.agent)) {
       this.result.session = id;
@@ -200,7 +227,7 @@ export class AgentOutput {
     if (!this.completed || !Array.isArray(last.content)) return text(last.errorMessage);
     const answer = last.content.map(object).filter(p => p.type === "text").map(p => text(p.text)).join("");
     this.answer = answer.trim().slice(0, 4096);
-    return answer;
+    return this.recordMessage("assistant", answer);
   }
 
   private openCode(event: Record<string, unknown>) {
@@ -219,7 +246,7 @@ export class AgentOutput {
     if (event.type === "text") {
       const answer = text(part.text);
       this.answer = (this.answer + answer).slice(0, 4096);
-      return answer;
+      return this.recordMessage("assistant", answer);
     }
     if (event.type === "step_finish") {
       this.completed = part.reason === "stop";
@@ -244,7 +271,7 @@ export class AgentOutput {
     if (!this.completed) return text(result.error) || text(result.status) || "Agent error";
     const answer = text(result.response);
     this.answer = answer.trim().slice(0, 4096);
-    return answer;
+    return this.recordMessage("assistant", answer);
   }
 
   private line(line: string) {
@@ -254,7 +281,7 @@ export class AgentOutput {
     if (event.type === "turn.failed" || event.is_error || event.type === "error") {
       this.completed = false;
       const error = object(event.error);
-      return text(event.message) || text(error.message) || text(object(error.data).message) || text(event.result) || "Agent error";
+      return this.recordMessage("error", text(event.message) || text(error.message) || text(object(error.data).message) || text(event.result) || "Agent error");
     }
     if (this.agent === "antigravity") return this.antigravity(event);
     if (this.agent === "pi") return this.pi(event);
@@ -273,7 +300,7 @@ export class AgentOutput {
       const echoed = !codex && this.answer === answer.trim();
       this.answer = answer.trim().slice(0, 4096);
       this.completed = !codex;
-      return echoed ? "" : answer;
+      return echoed ? "" : this.recordMessage("assistant", answer);
     }
     if (codex && item.type === "command_execution") {
       const command = text(item.command);
@@ -291,6 +318,10 @@ export class AgentOutput {
         if (event.type === "user" && part.type === "tool_result") this.finishTool(text(part.tool_use_id), part.is_error === true);
       }
       if (event.type !== "assistant") return "";
+      for (const block of content.map(object)) {
+        if (block.type === "tool_use") this.recordMessage("tool", text(block.name));
+        else if (block.type === "text" || !block.type) this.recordMessage("assistant", text(block.text));
+      }
       const preview = content.map(part => text(object(part).name) || text(object(part).text)).filter(Boolean).join("\n");
       this.completed = false;
       this.answer = preview.trim();

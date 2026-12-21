@@ -83,13 +83,30 @@ it("declining a launch creates neither a worktree nor a process", async () => {
   expect([crab.rpc, crab.termSpawn].map(fn => fn.mock.calls.length)).toEqual([0, 0]);
 });
 
+it("keeps direct launches in the composer and verifies the original checkout before resuming", async () => {
+  const { helpers, owner, crab, launch } = setup();
+  const composer = { directLaunch: () => true, setDirectLaunch: vi.fn() };
+  const request = { ...owner, controller: new AbortController(), composer };
+  await helpers.handle("one", ["run", "--bg", "--name", "task", "claude", "inspect"], request);
+  helpers.exit("child", 0, { session: crypto.randomUUID(), output: "" });
+  const scan = vi.spyOn(crab, "termAgentList");
+  crab.rpc.mockResolvedValue({ worktrees: [] });
+  await expect(helpers.handle("one", ["resume", helpers.runs()[0].runId, "again"], request))
+    .rejects.toThrow("original worktree");
+  expect(scan).not.toHaveBeenCalled();
+  expect(crab.termSpawn).toHaveBeenCalledTimes(1);
+  expect(requestConfirmation).not.toHaveBeenCalled();
+  vi.mocked(requestConfirmation).mockResolvedValue(false);
+  await expect(launch()).rejects.toThrow("declined");
+});
+
 it("shows snapshots before launch and keeps declined context out of storage", async () => {
   const { helpers, owner, crab } = setup();
   vi.mocked(requestConfirmation).mockResolvedValue(false);
   const attachments = JSON.stringify([{ label: "local", text: "private material" }]);
   await expect(helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "inspect"],
     { ...owner, controller: new AbortController(), attachments })).rejects.toThrow("declined");
-  expect(vi.mocked(requestConfirmation).mock.calls[0][0]).toMatchObject({ attachments });
+  expect(vi.mocked(requestConfirmation).mock.calls[0][0]).toMatchObject({ attachments: JSON.parse(attachments) });
   expect(crab.termAttachments).not.toHaveBeenCalled();
 });
 
@@ -233,8 +250,8 @@ it("includes a per-task model choice in the confirmation and CLI launch", async 
   const { launch, crab } = setup();
   await launch("--model", "test-model");
   expect(requestConfirmation).toHaveBeenCalledWith(expect.objectContaining({
-    title: "Run worker with Claude Code (test-model)?", task: "inspect",
-  }), expect.any(AbortSignal));
+    name: "worker", provider: "Claude Code (test-model)", task: "inspect",
+  }), expect.any(AbortSignal), undefined);
   expect(crab.termSpawn).toHaveBeenCalledWith(expect.objectContaining({
     helper: { agent: "claude", task: "inspect", model: "test-model" },
   }));
@@ -305,6 +322,21 @@ it("retains only verified checkout metadata and requires a new task after interr
   expect(crab.termSpawn).toHaveBeenCalledTimes(2);
   expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
     cwd: run.cwd, helper: { agent: "claude", model: "model-1", effort: "high", task: "new task" },
+  }));
+});
+
+it("clears both model overrides when a chat reply selects CLI defaults", async () => {
+  const { launch, helpers, crab, owner } = setup();
+  await launch("--model", "sonnet", "--effort", "high");
+  const [run] = helpers.history;
+  helpers.close("child");
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: run.branch, head: "a".repeat(40) }] });
+  await helpers.handle("one", ["continue", run.runId, "new task"], {
+    ...owner, controller: new AbortController(), choice: {},
+    composer: { directLaunch: () => true, setDirectLaunch: vi.fn() },
+  });
+  expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
+    cwd: run.cwd, helper: { agent: "claude", model: undefined, effort: undefined, task: "new task" },
   }));
 });
 
@@ -747,4 +779,15 @@ it("cancels a delegation if its requester exits during confirmation", async () =
   });
   await expect(command("child", "delegate", "checks", "claude", "inspect")).rejects.toThrow("no longer active");
   expect(crab.termSpawn).toHaveBeenCalledTimes(1);
+});
+
+it("keeps composer turns local to their tab and out of CLI and saved run data", async () => {
+  const { helpers, owner, command } = setup();
+  await helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "private question"],
+    { ...owner, controller: new AbortController(), composer: { directLaunch: () => false, setDirectLaunch: vi.fn() } });
+  helpers.exit("child", 0, { output: "", messages: [{ at: 1, kind: "assistant", text: "private reply" }] });
+  expect(helpers.conversation("child")).toMatchObject([{ prompt: "private question", messages: [{ text: "private reply" }] }]);
+  expect(JSON.stringify([helpers.history, await command("one", "list")])).not.toContain("private");
+  helpers.close("child");
+  expect(helpers.conversation("child")).toBeUndefined();
 });

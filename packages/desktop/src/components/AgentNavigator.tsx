@@ -81,7 +81,7 @@ export function AgentNavigator({ tabs, tasks, active, folded, onFold, onFocus, o
                 disabled={!onVisit} onClick={() => onVisit?.(task)}><GitBranch /><span className="truncate font-mono text-[11px]">{task.branch}</span></Button>
                 {snapshot && (snapshot.files.length > 0 || task.base !== task.tip) &&
                   <Button size="xs" variant="ghost" className="ml-auto shrink-0 px-1 text-[11px] text-muted-foreground"
-                    title="Review changes at exit" onClick={() => onReview(task)}>
+                    title="Review current changes" onClick={() => onReview(task)}>
                     {task.base !== task.tip && <><GitCommitHorizontal /><span className="sr-only">Commits</span></>}
                     {snapshot.files.length > 0 && `${snapshot.files.length}${snapshot.truncated ? "+" : ""} local`}
                   </Button>}

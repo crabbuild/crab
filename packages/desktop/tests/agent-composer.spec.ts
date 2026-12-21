@@ -12,6 +12,26 @@ import { fileBuffers } from "../src/lib/file-buffer-store";
 
 const repo = { repo_id: "r", path: "/repo", label: "repo", is_remote: false, native_session_id: null, url: "", cache_dir: "", openedAt: 1 };
 
+it("remembers direct launches only for the same local checkout and provider", () => {
+  const values = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: values.get.bind(values), setItem: values.set.bind(values), removeItem: values.delete.bind(values),
+  });
+  try {
+    const original = new AgentComposerStore(repo);
+    expect(original.directLaunch("codex")).toBe(false);
+    original.setDirectLaunch("codex", true);
+    const reopened = new AgentComposerStore({ ...repo, repo_id: "new" });
+    expect(reopened.directLaunch("codex")).toBe(true);
+    expect(reopened.directLaunch("claude")).toBe(false);
+    expect(new AgentComposerStore({ ...repo, path: "/other" }).directLaunch("codex")).toBe(false);
+    reopened.setDirectLaunch("codex", false);
+    expect(original.directLaunch("codex")).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("previews the unsaved buffer and keeps the approved snapshot stable during further edits", async () => {
   const store = new AgentComposerStore(repo);
   const key = fileBufferKey(repo, "current.ts");
@@ -146,4 +166,13 @@ it("warns on sensitive paths, configuration entries and key material without fla
   expect(sensitive({ label: "settings", text: "API_KEY=example-only" })).toBe(true);
   expect(sensitive({ label: "log", text: "-----BEGIN PRIVATE KEY-----" })).toBe(true);
   expect(sensitive({ label: "a.ts", text: "export const x = 42" })).toBe(false);
+});
+
+it("opens a chat reply without redirecting an existing draft to another agent", async () => {
+  const store = new AgentComposerStore(repo);
+  await store.open(undefined, true, { target: "first" });
+  expect(store.snapshot().target).toBe("first");
+  store.set({ instructions: ["keep this"], open: false });
+  await store.open(undefined, true, { target: "second" });
+  expect(store.snapshot()).toMatchObject({ target: "first", instructions: ["keep this"], error: expect.stringContaining("draft") });
 });

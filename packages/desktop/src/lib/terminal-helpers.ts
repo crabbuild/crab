@@ -1,4 +1,4 @@
-import { efforts, installedProviders, isProvider, modelArgs, modelName, providers, resumeFlag, validSession } from "../../services/terminal-providers";
+import { type ModelChoice, efforts, installedProviders, isProvider, modelArgs, modelName, providers, resumeFlag, validSession } from "../../services/terminal-providers";
 import { attentionReason, priority } from "./terminal-attention";
 import { DeliveryQueue, type Question } from "../../services/terminal-delivery";
 import { checkResults, reviewReadiness, terminalCheck } from "./terminal-checks";
@@ -8,7 +8,8 @@ import { requestConfirmation } from "./application-dialogs";
 import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
 import type { DetectedAgent } from "../../services/terminal-agent-command";
-import type { AgentResult } from "../../services/terminal-agent-output";
+import type { AgentComposerStore } from "./agent-composer";
+import type { AgentMessage, AgentResult } from "../../services/terminal-agent-output";
 import { roles, reviewTask, parseFindings, type Finding, fingerprint, currentFindings, reviewEvidence, integrateRun, isCommit, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
 
@@ -27,7 +28,14 @@ interface Activity {
   shown?: ProgramState | "quiet";
 }
 
+export interface ChatTurn extends ModelChoice {
+  prompt: string;
+  notes?: { at: number; kind: "inbox" | "steer"; text: string }[];
+  messages: AgentMessage[];
+}
+
 interface Helper extends AgentRun, Activity {
+  conversation?: ChatTurn[];
   parent: string;
   delegatorTab?: string;
   specialistReport?: string;
@@ -55,6 +63,8 @@ interface Owner {
   foreground: () => boolean;
   append: (tab: LeafTab) => void;
   parentLabel?: string;
+  choice?: ModelChoice;
+  composer?: Pick<AgentComposerStore, "directLaunch" | "setDirectLaunch">;
   attachments?: string;
   contextId?: string;
   onQueued?: (id: string) => void;
@@ -66,6 +76,8 @@ interface Owner {
 function record({ role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
   return { role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode };
 }
+
+export class LaunchDeclined extends Error {}
 
 // One instance per mounted checkout. Addresses are relative to the caller,
 // never arbitrary terminal IDs, and messages never enter the PTY input stream.
@@ -216,6 +228,16 @@ export class TerminalHelpers {
     })) ?? [];
     const reply = this.inbox.get(parent)?.slice().reverse().find(item => item.runId === job.runId)?.text;
     return { deliveries, contextReads: mail?.contextReads, question: mail?.question, reply, repliedAt: job.lastRepliedAt };
+  }
+
+  conversation(id: string) { return this.children.get(id)?.conversation; }
+
+  note(id: string, text: string, steer: boolean) {
+    const turn = this.conversation(id)?.at(-1);
+    if (!turn) return;
+    const notes = turn.notes ??= [];
+    notes.push({ at: Date.now(), kind: steer ? "steer" : "inbox", text });
+    if (notes.length > 32) notes.shift();
   }
 
   reportOwner(id: string) { return this.children.get(id)?.parent ?? id; }
@@ -817,13 +839,14 @@ export class TerminalHelpers {
       branch = rest.splice(0, 2)[1];
       if (!validBranch(branch)) throw new Error("Invalid worktree branch");
     }
-    let model = retained?.model;
-    if (rest[0] === "--model") {
-      model = rest.splice(0, 2)[1];
-      if (!model || !modelName.test(model)) throw new Error("Invalid model name");
-    }
+    // A chat reply can explicitly return to CLI defaults. Only inherit
+    // the retained settings when the caller supplied no selection.
+    const choice = owner.choice ?? retained;
+    let model = choice?.model;
+    if (rest[0] === "--model") model = rest.splice(0, 2)[1] ?? "";
+    if (model !== undefined && !modelName.test(model)) throw new Error("Invalid model name");
     // A retry with a replacement model may not support the previous effort.
-    const effort = rest[0] === "--effort" ? rest.splice(0, 2)[1] : model === retained?.model ? retained?.effort : undefined;
+    const effort = rest[0] === "--effort" ? rest.splice(0, 2)[1] : model === choice?.model ? choice?.effort : undefined;
     const role = rest[0] === "--role" ? rest.splice(0, 2)[1] : undefined;
     if (role !== undefined && !Object.hasOwn(roles, role)) throw new Error("Choose a role from roles");
     const [agent, instruction] = rest;
@@ -837,33 +860,52 @@ export class TerminalHelpers {
     const check = () => {
       if (owner.controller.signal.aborted || !owner.foreground()) throw new Error("Parent terminal no longer active");
     };
-    const agents = await window.crab.termAgentList();
-    if (!installedProviders(agents).includes(agent)) throw new Error(agent + " CLI unavailable");
-    if (branch && !(await window.crab.getCapabilities(owner.repoId)).canWorktree) throw new Error("Worktrees unavailable");
-    let base = retained?.base;
-    let cwd = retained ? retained.cwd : shared ? owner.root : owner.root.replace(/[\\/]+$/, "") + "-crab-" + suffix;
-    const destination = session ? "Existing worktree · resume session " + session :
-      retained ? "Existing worktree · new conversation" :
-      branch ? "New pointer-only worktree" : "Shared checkout including local changes";
-    check();
-    const options = [model, effort && effort + " effort"].filter(Boolean).join(" · ");
-    const label = providers[agent].name + (options ? " (" + options + ")" : "");
-    const permissions = durable ? "This task keeps running after Desktop closes. The agent can receive messages and return one report on exit." : agent === "claude"
-      ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
-      : providers[agent].name + " uses its configured permissions and provider.";
-    const retention = keepReport ? "\nSave the final report locally until read. It may contain sensitive data." : "";
     const source = owner.isolated;
     const retry = args[0] === "retry" ? retained : undefined;
+    // Only explicit composer submissions can opt out. A CLI, delegation or
+    // patch handoff must still obtain its own approval in the foreground.
+    const composer = branch && !keepReport && !retry && !source?.source && !source?.delegator && !source?.patch
+      ? owner.composer : undefined;
+    const direct = composer?.directLaunch(agent);
+    // A resumed task creates no worktree. Spawn resolves the selected CLI,
+    // so composer follow-ups can skip probing every installed provider.
+    const [agents, capabilities, verifiedHead] = await Promise.all([
+      composer && retained ? undefined : window.crab.termAgentList(),
+      branch ? window.crab.getCapabilities(owner.repoId) : undefined,
+      direct && retained ? verifyRun(owner.repoId, retained) : undefined,
+    ]);
+    if (agents && !installedProviders(agents).includes(agent)) throw new Error(agent + " CLI unavailable");
+    if (branch && !capabilities?.canWorktree) throw new Error("Worktrees unavailable");
+    let base = retained?.base;
+    let cwd = retained ? retained.cwd : shared ? owner.root : owner.root.replace(/[\\/]+$/, "") + "-crab-" + suffix;
     if (retry) await this.verifyRetry(owner.repoId, retry);
     check();
-    const approved = await requestConfirmation({
-      title: "Run " + name + " with " + label + "?",
-      requester: source?.delegator ? source.source?.name : undefined,
-      task, destination, branch, cwd, revision: source?.head,
-      permissions: permissions + retention, patch: source?.patch?.text, attachments: owner.attachments,
-    }, owner.controller.signal);
-    if (!approved) throw new Error("Launch declined or expired");
-    check();
+    if (!direct) {
+      const destination = session ? "Existing worktree · resume session " + session :
+        retained ? "Existing worktree · new conversation" :
+        branch ? "New pointer-only worktree" : "Shared checkout including local changes";
+      const options = [model, effort && effort + " effort"].filter(Boolean).join(" · ");
+      const label = providers[agent].name + (options ? " (" + options + ")" : "");
+      const permissions = durable ? "This task keeps running after Desktop closes. The agent can receive messages and return one report on exit." : agent === "claude"
+        ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
+        : providers[agent].name + " uses its configured permissions and provider.";
+      const retention = keepReport ? "\nSave the final report locally until read. It may contain sensitive data." : "";
+      let remember = false;
+      const checkbox = composer && {
+        label: "Skip confirmation for future " + providers[agent].name + " tasks and follow-ups in this repository",
+        changed: (value: boolean) => { remember = value; },
+      };
+      const approved = await requestConfirmation({
+        name, provider: label,
+        requester: source?.delegator ? source.source?.name : undefined,
+        task, destination, branch, cwd, revision: source?.head,
+        permissions: permissions + retention, patch: source?.patch?.text,
+        attachments: owner.attachments ? JSON.parse(owner.attachments) : undefined,
+      }, owner.controller.signal, checkbox);
+      check();
+      if (!approved) throw new LaunchDeclined("Launch declined");
+      if (remember) composer?.setDirectLaunch(agent, true);
+    }
     if (source?.source && await verifyRun(owner.repoId, source.source) !== source.head) {
       throw new Error("Source task changed. Refresh the review.");
     }
@@ -874,7 +916,7 @@ export class TerminalHelpers {
     } : undefined;
     let taskBase: string | undefined;
     if (retained) {
-      taskBase = retry ? await this.verifyRetry(owner.repoId, retry) : await verifyRun(owner.repoId, retained);
+      taskBase = retry ? await this.verifyRetry(owner.repoId, retry) : verifiedHead ?? await verifyRun(owner.repoId, retained);
     } else if (branch) {
       const result = await rpc.gitWorktreeAdd(owner.repoId, {
         path: cwd, branch, create_branch: true, start_point: source?.head ?? "HEAD", hydration: "pointers_only",
@@ -907,6 +949,12 @@ export class TerminalHelpers {
         tasks: retained?.tasks, taskBase: taskBase ?? base, keepReport, ownerPath: owner.ownerPath,
         lastActivityAt: startedAt, parent, originalParentId: durable ? retained?.originalParentId ?? parent : undefined, parentLabel: owner.parentLabel?.slice(0, 100), name, cwd, branch, base, session, reported: false,
         ...(durable ? { durableId: id, parentId: parent } : {}) };
+      if (owner.composer) {
+        // The previous tab is removed after a successful follow-up. Carry
+        // turns across that handoff, never into the persisted run ledger.
+        const previous = retained && [...this.children.values()].find(child => child.runId === retained.runId);
+        job.conversation = [...previous?.conversation?.slice(-7) ?? [], { prompt: task, model, effort, messages: [] }];
+      }
       this.findings.delete(job.runId);
       this.remember(job);
       this.children.set(id, job);
@@ -952,6 +1000,8 @@ export class TerminalHelpers {
     job.exitCode = code;
     job.output = result?.output;
     job.finalAnswer = code === 0 ? result?.finalAnswer : undefined;
+    const turn = job.conversation?.at(-1);
+    if (turn) turn.messages = result?.messages ?? (job.finalAnswer ? [{ at: Date.now(), kind: "assistant", text: job.finalAnswer }] : []);
     job.session = result?.session ?? job.session;
     // A successful final answer cannot acknowledge an unread parent message
     // or undo a failed tool call. Keep the report available for review.

@@ -194,9 +194,11 @@ esac
       await review.getByRole("button", { name: "Back to terminal" }).click();
       await expect(review).toHaveCount(0);
       await page.getByRole("navigation", { name: "Agent task" }).getByRole("button", { name: "Changes" }).click();
-      await expect(patch).toContainText("modelExtensions");
-      await review.getByRole("button", { name: "Follow up" }).click();
+      const inline = page.getByRole("region", { name: "Agent diff" });
       await expect(review).toHaveCount(0);
+      await expect(inline.locator("diffs-container")).toContainText("modelExtensions");
+      await inline.getByRole("button", { name: "Follow up" }).click();
+      await expect(inline).toBeVisible();
       const composer = page.locator("[data-agent-composer]");
       await expect(composer.getByLabel("Agent session").locator("option:checked")).toContainText("models");
       await composer.getByRole("button", { name: /tracking\.ts/ }).first().click();
