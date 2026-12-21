@@ -786,8 +786,45 @@ quota. Replaying the same submission keeps its original pins. Execution also req
 an independent release signature binding that inventory to the server
 source, platform, runner and fence images, plus a deployment approval.
 
-Writers can cancel a pending or queued attempt with
-`POST /api/repos/{owner}/{name}/actions/runs/{run}/cancel` (no body).
+#### Rerun or cancel a manual workflow
+
+1. In **Actions**, open a completed manual run and choose **Re-run jobs**.
+   Write access and retained source are required. A run with execution
+   disabled stays disabled.
+2. Check that the attempt number increased and the commit stayed the same.
+   Use **Previous attempt** and **Latest attempt** to compare job results.
+   Both attempts share the original source expiration date.
+
+If the response is lost, reload the same tab. If the old attempt is still
+current, choose **Re-run jobs** again. Crab reuses the saved submission ID
+for that account, repository, run and attempt. Closing the tab or clearing
+session storage discards the ID. Check the latest attempt before retrying.
+
+For an API rerun, send a fresh UUID and the displayed attempt number to
+`POST /api/repos/{owner}/{name}/actions/runs/{run}/rerun`.
+
+```json
+{"submission_id":"f33b6a2b-64a8-4883-9e01-0169cc993129","expected_attempt":1}
+```
+
+HTTP 202 returns the same `run.key.run` and a new `run.key.attempt`.
+Retry an uncertain submission with the same body and account. A competing
+submission for the same attempt returns 409. Refresh the run before trying
+again. HTTP 429 means the repository queue is full.
+
+Crab reuses the captured inputs, workflow, action pins and commit even if
+the branch moved. It refuses a new attempt while cleanup is outstanding,
+after source expiry or if workflow identity, catalog or required executor
+approval changed. Push, pull request and merge group runs cannot be rerun.
+
+Add `?attempt=N` to a run or artifact URL to read a specific attempt.
+Omit it for the latest. Send `attempt=N` on **every** log page and cancellation
+request. Omitting it on these two routes selects attempt 1, so an old cursor
+or delayed cancellation cannot affect a newer attempt.
+
+Writers can cancel an active run with
+`POST /api/repos/{owner}/{name}/actions/runs/{run}/cancel?attempt=N`
+(no body). A superseded attempt number returns 409.
 HTTP 202 means cancellation is pending. Poll the same run until it leaves
 `cancelling`. Cancellation includes blocked jobs. A timeout that already
 committed still wins. Repeating the request after the terminal receipt

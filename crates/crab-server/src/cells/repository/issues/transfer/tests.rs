@@ -754,6 +754,7 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
         "on: workflow_dispatch\njobs: {a: {runs-on: ubuntu-latest, steps: [{run: echo hello}]}}";
     let intent = queue::Intent {
         short_queue: false,
+        short_source: false,
         binding: queue::Binding {
             actor,
             repository: origin_id,

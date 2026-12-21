@@ -381,6 +381,7 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::push::Resolve::ID => invoke_mutation::<actions::push::Resolve>(context, input),
         actions::Prepare::ID => invoke_mutation::<actions::Prepare>(context, input),
         actions::Reserve::ID => invoke_mutation::<actions::Reserve>(context, input),
+        actions::rerun::Rerun::ID => invoke_mutation::<actions::rerun::Rerun>(context, input),
         actions::Admit::ID => invoke_mutation::<actions::Admit>(context, input),
         actions::CancelRun::ID => invoke_mutation::<actions::CancelRun>(context, input),
         actions::Finish::ID => invoke_mutation::<actions::Finish>(context, input),
@@ -759,6 +760,7 @@ pub(in crate::cells) fn dispatch_read(
         actions::GetState::ID => invoke_read::<actions::GetState>(context, input),
         actions::Submission::ID => invoke_read::<actions::Submission>(context, input),
         actions::History::ID => invoke_read::<actions::History>(context, input),
+        actions::rerun::Attempt::ID => invoke_read::<actions::rerun::Attempt>(context, input),
         actions::Lookup::ID => invoke_read::<actions::Lookup>(context, input),
         actions::permits::Authority::ID => {
             invoke_read::<actions::permits::Authority>(context, input)

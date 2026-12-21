@@ -1010,6 +1010,7 @@ test("native Actions retries the same submission and shows job logs and cancella
   const id = "01941d40-a8b2-74ee-b639-8d0671d97033";
   const path = ".github/workflows/build.yml";
   const run = {
+    key: { run: id, attempt: 1 },
     path,
     commit: oid,
     queued_ms: 1730000000000,
@@ -1371,6 +1372,109 @@ test("native Actions requires a saved request and explicit confirmation to forge
   ]);
 });
 
+test("native Actions retries one rerun and separates logs and controls by attempt", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  const run = "**/api/repos/team/project/actions/runs/" + id;
+  let current = 1;
+  let cancelled = false;
+  const submissions: string[] = [];
+  await page.route(run + "?*", (route) => {
+    const attempt = Number(
+      new URL(route.request().url()).searchParams.get("attempt") ?? current,
+    );
+    const status =
+      attempt === 1 ? "failure" : cancelled ? "cancelled" : "queued";
+    return route.fulfill({
+      json: {
+        run: {
+          key: { run: id, attempt },
+          path: ".github/workflows/ci.yml",
+          reference: "refs/heads/main",
+          commit: oid,
+          queued_ms: Date.now(),
+          source_expires_ms: Date.now() + 3600000,
+        },
+        status,
+        source: "retained",
+        execution_enabled: true,
+        jobs: [
+          { id: "build", runner: "ubuntu-latest", needs: [], state: status },
+        ],
+      },
+    });
+  });
+  await page.route(run + "/jobs/build/logs?*", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    expect(query.get("cursor")).toBe("0");
+    return route.fulfill({
+      json: {
+        cursor: 0,
+        next: 1,
+        complete: true,
+        eof: true,
+        step: {
+          index: 0,
+          part: 0,
+          partial: false,
+          stdout: { lines: ["output " + query.get("attempt")] },
+          stderr: { lines: [] },
+        },
+      },
+    });
+  });
+  await page.route(run + "/rerun?*", (route) => {
+    expect(route.request().method()).toBe("POST");
+    const data = route.request().postDataJSON();
+    expect(data).toEqual({
+      submission_id: expect.any(String),
+      expected_attempt: 1,
+    });
+    submissions.push(data.submission_id);
+    if (submissions.length === 1) return route.abort();
+    current = 2;
+    return route.fulfill({
+      status: 202,
+      json: {
+        run: {
+          key: {
+            repository: "00000000-0000-4000-8000-000000000099",
+            run: id,
+            attempt: 2,
+          },
+        },
+      },
+    });
+  });
+  await page.route(run + "/cancel?*", (route) => {
+    expect(new URL(route.request().url()).searchParams.get("attempt")).toBe(
+      "2",
+    );
+    cancelled = true;
+    return route.fulfill({ status: 202 });
+  });
+  await page.goto("/team/project/actions/runs/" + id);
+  await expect(page.getByText("output 1")).toBeVisible();
+  const rerun = page.getByRole("button", { name: "Re-run jobs" });
+  await rerun.click();
+  await expect(page.getByRole("alert")).toContainText("Rerun unconfirmed");
+  await page.reload();
+  await expect(page.getByText("output 1")).toBeVisible();
+  await rerun.click();
+  await expect(page.getByText("output 2")).toBeVisible();
+  expect(submissions).toEqual([expect.any(String), submissions[0]]);
+  await expect(page.getByText("output 1")).toHaveCount(0);
+  await page.getByRole("button", { name: "Previous attempt" }).click();
+  await expect(page.getByText("output 1")).toBeVisible();
+  await expect(rerun).toHaveCount(0);
+  await page.getByRole("button", { name: "Latest attempt" }).click();
+  await page.getByRole("button", { name: "Cancel run" }).click();
+  await expect(
+    page.getByText("cancelled", { exact: true }).first(),
+  ).toBeVisible();
+});
+
 test("native Actions downloads an artifact from the displayed run", async ({
   page,
 }) => {
@@ -1381,6 +1485,7 @@ test("native Actions downloads an artifact from the displayed run", async ({
     route.fulfill({
       json: {
         run: {
+          key: { run: id, attempt: 1 },
           path: ".github/workflows/ci.yml",
           reference: "refs/heads/main",
           commit: oid,
@@ -1441,6 +1546,7 @@ test("native Actions waits for the first log, follows new parts and stops at exp
     route.fulfill({
       json: {
         run: {
+          key: { run: id, attempt: 1 },
           path: ".github/workflows/ci.yml",
           reference: "refs/heads/main",
           commit: oid,

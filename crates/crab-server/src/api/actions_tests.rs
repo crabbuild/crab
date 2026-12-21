@@ -315,6 +315,26 @@ jobs:
     let detail = h.json(&format!("{RUNS}/{id}"), &alice).await;
     assert_eq!(detail["jobs"][0]["runner"], "ubuntu-24.04");
     assert_eq!(detail["jobs"][0]["state"], "queued");
+    let click = async |label: &str| {
+        browser.run(&["wait", "--text", label]).await;
+        browser
+            .run(&[
+                "find", "role", "button", "click", "--name", label, "--exact",
+            ])
+            .await;
+    };
+    click("Cancel run").await;
+    click("Re-run jobs").await;
+    browser.run(&["wait", "--text", "Attempt 2"]).await;
+    browser.run(&["wait", "--text", "ubuntu-24.04"]).await;
+    click("Previous attempt").await;
+    browser.run(&["wait", "--text", "Attempt 1"]).await;
+    click("Latest attempt").await;
+    browser.run(&["wait", "--text", "Attempt 2"]).await;
+    let latest = h.json(&format!("{RUNS}/{id}"), &alice).await;
+    assert_eq!(latest["run"]["key"]["attempt"], 2);
+    assert_eq!(latest["run"]["commit"], commit);
+    assert_eq!(latest["jobs"][0]["state"], "queued");
     drop(browser);
     h.close().await;
 }
@@ -390,7 +410,8 @@ jobs:
             }}
         })
     );
-    let dispatch = async |body: Value| {
+    let dispatch = async |mut body: Value| {
+        body["short_source"] = json!(true);
         h.write(
             Method::POST,
             &format!("{ROUTE}/ci.yml/dispatch"),
@@ -761,6 +782,18 @@ jobs:
     }
     let expired = h.json(&detail, &alice).await;
     assert!(expired["source"]["expired"]["transaction"].is_string());
+    let rerun_path = format!("{detail}/rerun");
+    let rerun = async || {
+        h.write(
+            Method::POST,
+            &rerun_path,
+            &alice,
+            json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1}),
+        )
+        .await
+        .status()
+    };
+    assert_eq!(rerun().await, StatusCode::CONFLICT);
     assert_eq!(
         dispatch(body.clone()).await.json::<Value>().await.unwrap(),
         accepted
@@ -812,6 +845,7 @@ jobs:
         .await
         .unwrap();
     assert_eq!(dispatch(body).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(rerun().await, StatusCode::FORBIDDEN);
     assert_eq!(cancel(&third).await, StatusCode::FORBIDDEN);
     assert_eq!(observe(&third).await["status"], "queued");
     h.server.cancellation.cancel();
@@ -2566,4 +2600,141 @@ jobs:
         );
         assert!(sample.read_bytes <= 128 * 1024 * 1024 && sample.written_bytes <= 16 * 1024 * 1024);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(origin.clone())).await;
+    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let workflows = path.join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let push = async |job: &str| {
+        std::fs::write(workflows.join("ci.yml"), format!("on: workflow_dispatch\njobs:\n  {job}:\n    runs-on: ubuntu-latest\n    steps: [{{run: echo hello}}]\n")).unwrap();
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", job]).await;
+        assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+        git::success(path, &["rev-parse", "HEAD"]).await
+    };
+    let commit = push("original").await;
+    let body = json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit});
+    let dispatch = format!("{ROUTE}/ci.yml/dispatch");
+    let first: Value = h
+        .write(Method::POST, &dispatch, &alice, body.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = first["run"]["key"]["run"].as_str().unwrap();
+    let detail = format!("{RUNS}/{id}");
+    let rerun = format!("{detail}/rerun");
+    let cancel = format!("{detail}/cancel");
+    let again = async |request: Value| h.write(Method::POST, &rerun, &alice, request).await;
+    let request = json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1});
+    assert_eq!(again(request.clone()).await.status(), StatusCode::CONFLICT);
+    let wait = async |status: &str| {
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            loop {
+                let value = h.json(&detail, &alice).await;
+                if value["status"] == status && value["source"] == "retained" {
+                    break value;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let original = wait("queued").await;
+    assert_eq!(original["jobs"][0]["id"], "original[0]");
+    assert_eq!(
+        h.write(Method::POST, &cancel, &alice, json!({}))
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    wait("cancelled").await;
+    assert_ne!(push("changed").await, commit);
+    let rival = json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1});
+    let _ = calls();
+    let (a, b) = tokio::join!(again(request.clone()), again(rival.clone()));
+    let cost = calls();
+    eprintln!("racing manual reruns {cost:?}");
+    assert!(
+        cost.gets + cost.heads <= 64
+            && cost.ranges == 0
+            && cost.puts <= 24
+            && cost.lists <= 2
+            && cost.deletes <= 8
+    );
+    assert!(cost.read_bytes <= 1024 * 1024 && cost.written_bytes <= 512 * 1024);
+    let (winner, loser, replay) = if a.status() == StatusCode::ACCEPTED {
+        (a, b, request)
+    } else {
+        (b, a, rival)
+    };
+    assert_eq!(winner.status(), StatusCode::ACCEPTED);
+    assert_eq!(loser.status(), StatusCode::CONFLICT);
+    let accepted: Value = winner.json().await.unwrap();
+    for field in [
+        "commit",
+        "event",
+        "source_transaction",
+        "source_expires_ms",
+        "plan_digest",
+        "workflow",
+        "reference",
+    ] {
+        assert_eq!(accepted["run"][field], first["run"][field], "{field}");
+    }
+    assert_eq!(accepted["run"]["key"]["attempt"], 2);
+    assert_eq!(accepted["run"]["key"]["run"], id);
+    assert_eq!(again(replay).await.json::<Value>().await.unwrap(), accepted);
+    assert_eq!(
+        h.write(Method::POST, &dispatch, &alice, body)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(wait("queued").await["jobs"], original["jobs"]);
+    assert_eq!(
+        h.json(&format!("{detail}?attempt=1"), &alice).await["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        h.write(Method::POST, &cancel, &alice, json!({}))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let page = h.json(RUNS, &alice).await;
+    assert_eq!(page["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(page["runs"][0]["attempt"], 2);
+    assert_eq!(
+        h.write(
+            Method::POST,
+            &format!("{cancel}?attempt=2"),
+            &alice,
+            json!({})
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+    wait("cancelled").await;
+    h.close().await;
 }

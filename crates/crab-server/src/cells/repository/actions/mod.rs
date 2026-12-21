@@ -7,6 +7,7 @@ pub(crate) mod push;
 pub(crate) mod queue;
 pub(crate) mod refresh;
 pub(crate) mod reports;
+pub(crate) mod rerun;
 pub(crate) mod retention;
 
 use crate::actions::plan::Change;
@@ -25,11 +26,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
-#[cfg(not(test))]
+const RUN_MS: i64 = 21_600_000;
 const SOURCE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-// Exercise publication after the age boundary in the HTTP fixture.
-#[cfg(test)]
-const SOURCE_RETENTION_MS: i64 = 1000;
 
 const STATE: &str = "actions/v1/state";
 const WAKE: &str = "actions/v1/wake/";
@@ -472,6 +470,8 @@ impl Read for History {
 pub(crate) struct Intent {
     #[cfg(test)]
     pub short_queue: bool,
+    #[cfg(test)]
+    pub short_source: bool,
     pub binding: Binding,
     pub generation: u64,
     pub head: (String, String),
@@ -575,6 +575,8 @@ impl Mutation for Admit {
         let trigger = Trigger::Manual {
             #[cfg(test)]
             short_queue: intent.short_queue,
+            #[cfg(test)]
+            short_source: intent.short_source,
         };
         let Intent {
             reference,
@@ -598,6 +600,8 @@ enum Trigger {
     Manual {
         #[cfg(test)]
         short_queue: bool,
+        #[cfg(test)]
+        short_source: bool,
     },
 }
 
@@ -618,11 +622,27 @@ impl Admit {
         } = self;
         let now = ctx.now_ms();
         let id = Uuid::now_v7();
+        let retention_ms = SOURCE_RETENTION_MS;
+        // Only expiry tests and automatic event fixtures shorten retention.
+        #[cfg(test)]
+        let retention_ms = if matches!(
+            &trigger,
+            Trigger::Manual {
+                short_source: false,
+                ..
+            }
+        ) {
+            retention_ms
+        } else {
+            1000
+        };
         let (push, pull, queue_ms) = match trigger {
             // Only the restart test waits for queue expiry. Shortening other
             // runs can retire them during slow Git operations in HTTP tests.
             #[cfg(test)]
-            Trigger::Manual { short_queue: true } => (None, None, 45_000),
+            Trigger::Manual {
+                short_queue: true, ..
+            } => (None, None, 45_000),
             Trigger::Manual { .. } => (None, None, QUEUE_MS),
             Trigger::Push(push) => (Some(push), None, QUEUE_MS),
             Trigger::Pull(pull) => (None, Some(pull), QUEUE_MS),
@@ -645,9 +665,9 @@ impl Admit {
             owner_epoch: binding.owner_epoch,
             plan_digest: plan.digest()?,
             queued_ms: now,
-            source_expires_ms: now + SOURCE_RETENTION_MS,
+            source_expires_ms: now + retention_ms,
             queue_deadline_ms: now + queue_ms,
-            deadline_ms: now + 21_600_000,
+            deadline_ms: now + RUN_MS,
         };
         if let Some(host) = ctx.executor
             && let Some(enrollment) = host.approve(&run, now)
@@ -659,6 +679,17 @@ impl Admit {
         if run.automatic() && run.enrollment.is_none() {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         }
+        Self::queue(ctx, binding, run, plan)
+    }
+
+    fn queue(
+        ctx: &mut Transaction<'_>,
+        binding: Binding,
+        mut run: Run,
+        plan: crate::actions::plan::Plan,
+    ) -> Result<MutationResult<Decision>> {
+        let id = run.key.run;
+        let now = run.queued_ms;
         let mut check = None;
         if run.automatic() {
             check = native::reserve(ctx, &run)?;
@@ -1007,6 +1038,7 @@ pub(in crate::cells) fn acknowledged(
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct CancelRun {
+    pub attempt: u32,
     pub repository: Uuid,
     pub owner_epoch: u32,
     pub run: Uuid,
@@ -1014,6 +1046,7 @@ pub(crate) struct CancelRun {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum CancelResult {
+    Stale,
     Missing,
     Accepted,
     Finished,
@@ -1032,6 +1065,9 @@ impl Mutation for CancelRun {
         }) else {
             return Ok(MutationResult::Rejected(CancelResult::Missing));
         };
+        if entry.run.key.attempt != request.attempt {
+            return Ok(MutationResult::Rejected(CancelResult::Stale));
+        }
         if entry.finished() {
             return Ok(MutationResult::Success(CancelResult::Finished));
         }

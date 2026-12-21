@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { confirmedRun, dispatchJournal } from "./dispatch";
+import { confirmedRun, dispatchJournal, retainedRerun } from "./dispatch";
 
 const request = {
   path: ".github/workflows/build.yml",
@@ -96,4 +96,26 @@ it("rejects a receipt for a different repository, run format, submission, file o
       confirmedRun({ run: { ...run, ...change } }, "project", request),
     ).toBeUndefined();
   }
+});
+
+it("scopes uncertain reruns to the account, repository, run and expected attempt", () => {
+  const run = request.body.submission_id;
+  const begin = () => retainedRerun("alice", "project", run, 1);
+  const saved = begin();
+  for (const other of [
+    retainedRerun("bob", "project", run, 1),
+    retainedRerun("alice", "other", run, 1),
+    retainedRerun("alice", "project", crypto.randomUUID(), 1),
+    retainedRerun("alice", "project", run, 2),
+  ])
+    expect(other.body.submission_id).not.toBe(saved.body.submission_id);
+  const confirm = (attempt: number) =>
+    saved.confirm({ run: { key: { repository: "project", run, attempt } } });
+  expect(() => confirm(1)).toThrow();
+  expect(begin().body).toEqual(saved.body);
+  confirm(2);
+  const next = begin();
+  expect(next.body).not.toEqual(saved.body);
+  confirm(2);
+  expect(begin().body).toEqual(next.body);
 });

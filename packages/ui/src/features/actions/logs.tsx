@@ -52,11 +52,13 @@ export function Logs({
   repo,
   id,
   job,
+  attempt,
   live,
 }: {
   repo: Repository;
   id: string;
   job: string;
+  attempt: number;
   live: boolean;
 }) {
   const [{ cursor, previous }, seek] = useState<{
@@ -66,6 +68,7 @@ export function Logs({
   const log = useRequest<LogPage | null>(
     endpoint(repo, `actions/runs/${id}/jobs/${encodeURIComponent(job)}/logs`, {
       cursor: String(cursor),
+      attempt: String(attempt),
     }),
     repo.id,
     cursor === 0 ? firstPage : undefined,

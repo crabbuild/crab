@@ -105,3 +105,37 @@ export function confirmedRun(
   )
     return key.run;
 }
+
+// The expected attempt is also the revision guard. A response from an
+// earlier request must never clear a newer submission after navigation.
+export function retainedRerun(
+  account: string | null,
+  repository: string,
+  run: string,
+  attempt: number,
+) {
+  if (!account || !uuid(run) || !Number.isSafeInteger(attempt) || attempt < 1)
+    throw new Error("Invalid rerun scope");
+  const key =
+    "crab.actions.rerun.v1:" +
+    JSON.stringify([account, repository, run, attempt]);
+  const submission = sessionStorage.getItem(key) ?? crypto.randomUUID();
+  if (!uuid(submission)) throw new Error("Invalid rerun request");
+  sessionStorage.setItem(key, submission);
+  return {
+    body: { submission_id: submission, expected_attempt: attempt },
+    confirm(result: unknown) {
+      if (!object(result) || !object(result.run) || !object(result.run.key))
+        throw new Error("Missing run");
+      const next = result.run.key;
+      if (
+        next.repository !== repository ||
+        next.run !== run ||
+        next.attempt !== attempt + 1
+      )
+        throw new Error("Unexpected attempt");
+      if (sessionStorage.getItem(key) === submission)
+        sessionStorage.removeItem(key);
+    },
+  };
+}

@@ -4,6 +4,7 @@ import {
   confirmedRun,
   dispatchJournal,
   fitsDispatchLimit,
+  retainedRerun,
   type Submission,
 } from "./dispatch";
 import { useContext, useState } from "react";
@@ -70,7 +71,10 @@ interface Artifact {
   expires_ms: number;
 }
 interface Detail {
+  source?: "retained" | "deleting" | { expired: { transaction: string } };
   run: Source & {
+    key: { run: string; attempt: number };
+    source_expires_ms: number;
     push: { previous: string | null } | null;
     pull?: {
       number: number;
@@ -702,24 +706,28 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
 
 function Run({ repo, csrf, id }: Props & { id: string }) {
   const [job, setJob] = useState<string>();
+  const [historical, selectAttempt] = useState<number>();
+  const account = useContext(RequestIdentity);
   const [downloading, setDownloading] = useState<string>();
   const [downloadError, setDownloadError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const capture = useRequestLifetime({ scope: repo.id, route: true });
   const detail = useRequest<Detail>(
-    endpoint(repo, `actions/runs/${id}`),
+    endpoint(repo, `actions/runs/${id}`, { attempt: historical?.toString() }),
     repo.id,
     undefined,
     { interval: (d) => (active(d.status) ? 3000 : null) },
   );
-  async function download(artifact: Artifact) {
+  async function download(artifact: Artifact, attempt: number) {
     const lifetime = capture();
     setDownloading(artifact.id);
     setDownloadError(undefined);
     try {
       const response = await lifetime.fetch(
-        endpoint(repo, `actions/runs/${id}/artifacts/${artifact.id}`),
+        endpoint(repo, `actions/runs/${id}/artifacts/${artifact.id}`, {
+          attempt: String(attempt),
+        }),
       );
       if (
         !response.ok ||
@@ -744,13 +752,75 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
       if (lifetime.current()) setDownloading(undefined);
     }
   }
-  async function cancel() {
+  function showAttempt(attempt?: number) {
+    selectAttempt(attempt);
+    setJob(undefined);
+    setError(undefined);
+    setDownloadError(undefined);
+  }
+  async function rerun(attempt: number) {
+    const lifetime = capture();
+    setBusy(true);
+    setError(undefined);
+    let request;
+    try {
+      request = retainedRerun(account, repo.id, id, attempt);
+    } catch {
+      setError(
+        "Could not save the rerun request. Check browser storage before retrying.",
+      );
+      setBusy(false);
+      return;
+    }
+    try {
+      const response = await lifetime.fetch(
+        endpoint(repo, `actions/runs/${id}/rerun`),
+        {
+          method: "POST",
+          headers: headers(repo, csrf),
+          body: JSON.stringify(request.body),
+        },
+      );
+      if (!lifetime.current()) return;
+      if (response.status === 409) {
+        setError(
+          "Cannot rerun this attempt. Check the latest attempt, source retention and executor approval.",
+        );
+      } else if (response.status === 403) {
+        setError("Write access is required to rerun this workflow.");
+      } else if (response.status === 429) {
+        setError("The workflow queue is full. Try again after a job finishes.");
+      } else if (response.status !== 202) {
+        throw new Error();
+      } else {
+        request.confirm(await response.json());
+        if (!lifetime.current()) return;
+        setJob(undefined);
+        setDownloadError(undefined);
+      }
+      // Always reload the authoritative attempt. A competing writer can win
+      // even when our request reports a conflict.
+      detail.retry();
+    } catch {
+      if (lifetime.current()) {
+        setError(
+          "Rerun unconfirmed. Check the latest attempt before retrying.",
+        );
+        detail.retry();
+      }
+    } finally {
+      if (lifetime.current()) setBusy(false);
+    }
+  }
+  async function cancel(attempt: number) {
     const lifetime = capture();
     setBusy(true);
     setError(undefined);
     try {
       const response = await lifetime.fetch(
-        endpoint(repo, `actions/runs/${id}/cancel`),
+        endpoint(repo, `actions/runs/${id}/cancel`, {
+          attempt: String(attempt),
+        }),
         { method: "POST", headers: headers(repo, csrf) },
       );
       if (!response.ok) throw new Error();
@@ -774,6 +844,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
       </Link>
       <Result state={detail}>
         {(data) => {
+          const attempt = data.run.key.attempt;
           const selected =
             data.jobs?.find((j) => j.id === job) ?? data.jobs?.[0];
           const write = repo.access === "write";
@@ -831,6 +902,29 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                     )}
                   </span>
                   <Revision source={data.run} />
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                    Attempt {attempt}
+                    {attempt > 1 && (
+                      <button
+                        type="button"
+                        className="cursor-pointer underline"
+                        disabled={busy || !!downloading}
+                        onClick={() => showAttempt(attempt - 1)}
+                      >
+                        Previous attempt
+                      </button>
+                    )}
+                    {historical !== undefined && (
+                      <button
+                        type="button"
+                        className="cursor-pointer underline"
+                        disabled={busy || !!downloading}
+                        onClick={() => showAttempt()}
+                      >
+                        Latest attempt
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <Status
                   status={
@@ -840,9 +934,33 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   }
                 />
                 {write &&
+                  historical === undefined &&
+                  !active(data.status) &&
+                  !data.run.pull &&
+                  !data.run.push &&
+                  (data.source === "retained" &&
+                  data.run.source_expires_ms > Date.now() ? (
+                    <Button
+                      disabled={busy || !!downloading}
+                      variant="outline"
+                      onClick={() => rerun(attempt)}
+                    >
+                      Re-run jobs
+                    </Button>
+                  ) : (
+                    <span className="text-sm text-muted-foreground">
+                      Source expired
+                    </span>
+                  ))}
+                {write &&
+                  historical === undefined &&
                   active(data.status) &&
                   data.status !== "cancelling" && (
-                    <Button disabled={busy} variant="outline" onClick={cancel}>
+                    <Button
+                      disabled={busy}
+                      variant="outline"
+                      onClick={() => cancel(attempt)}
+                    >
                       Cancel run
                     </Button>
                   )}
@@ -876,7 +994,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                             type="button"
                             disabled={!!downloading}
                             className="inline-flex min-w-0 cursor-pointer items-center gap-2 text-left font-medium text-link hover:underline disabled:opacity-60"
-                            onClick={() => download(artifact)}
+                            onClick={() => download(artifact, attempt)}
                           >
                             <Download className="size-4 shrink-0" aria-hidden />
                             <span className="wrap-anywhere">
@@ -936,7 +1054,8 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                       <p>Execution was disabled for this run.</p>
                     ) : (
                       <Logs
-                        key={selected.id}
+                        key={`${attempt}:${selected.id}`}
+                        attempt={attempt}
                         repo={repo}
                         id={id}
                         job={selected.id}
@@ -970,7 +1089,7 @@ export default function Actions({
         Actions
       </h1>
       {run ? (
-        <Run repo={repo} csrf={csrf} id={run} />
+        <Run key={run} repo={repo} csrf={csrf} id={run} />
       ) : (
         <Overview repo={repo} csrf={csrf} before={before} />
       )}

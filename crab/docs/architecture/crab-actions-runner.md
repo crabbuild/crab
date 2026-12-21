@@ -913,10 +913,10 @@ and uncertain-write contract.
 | `runs/{run}/rerun` POST | New attempt for the retained original inputs |
 | `runs/{run}/jobs/{job}/logs` GET | Cursor-based verified output |
 
-Attempt selection is explicit on job/output requests. An omitted attempt resolves
-once to the selected attempt and is returned in every page/cursor; a concurrent
-rerun cannot splice its output into the previous stream. Job keys are validated
-plan identifiers, rather than filesystem paths. Public reads use private cache
+The browser sends the displayed attempt on every log page, artifact download
+and cancellation. Run detail and artifact requests default to the latest
+attempt. Cancellation and log cursors default to attempt 1 to isolate delayed
+requests. Job keys must match validated plan identifiers. Public reads use private cache
 policy and current authorization even when data objects are immutable.
 
 Checkout is a separately classified machine route authenticated by an
@@ -3760,7 +3760,26 @@ cargo nextest run -p crab-server --lib --locked --run-ignored only \
 The [browser test](../../../crates/crab-server/src/api/actions_tests.rs)
 pushes a private workflow, signs in and previews all four input types.
 Preview must leave history empty. Dispatch and reload must show one
-queued job at the pushed commit. Execution remains disabled in this test.
+queued job at the pushed commit. Cancel and rerun must show a second attempt
+at that commit and preserve the first result. Execution remains disabled in
+this test.
+
+[Manual reruns](../../../crates/crab-server/docs/checks.md#rerun-or-cancel-a-manual-workflow)
+require the delivering ActionRun to acknowledge the terminal receipt.
+The [Repository mutation](../../../crates/crab-server/src/cells/repository/actions/rerun.rs)
+checks retirement, retained source, authority and the expected attempt
+before archiving the terminal row and queuing the original plan together.
+The new attempt uses its own ActionRun, executor receipts, logs and artifacts.
+Expiry stays with the latest attempt and covers the shared Git roots.
+The browser saves the rerun UUID per account, repository, run and attempt
+in tab session storage. It clears the ID only after matching the returned
+repository, run and next attempt. A reload never sends a request on its own.
+
+Each fresh rerun reads the submission, the attempt and its immutable plan,
+then submits one Repository command under the usual policy lease. It adds
+one archive row and one submission receipt per accepted attempt. Reading
+a previous attempt adds one keyed row lookup. Neither path scans Git files
+or adds idle polls. Execution and output storage are charged per attempt.
 
 The [dispatch journal](../../../packages/ui/src/features/actions/dispatch.ts)
 keeps one unresolved request per account, repository ID and workflow path
@@ -4033,7 +4052,8 @@ output readers on this profile still need qualification.
 - Exercise native workflow revocation, policy sweeps and ambiguous
   publication across host loss. Preserve the separate candidate proof
   through final Git publication and qualify concurrent required workflows.
-- Extend the browser with reruns, graph navigation and
+- Extend reruns to automatic checks and queue candidates with fresh
+  eligibility and result selection. Add graph navigation and
   submission recovery after losing the browser session. Qualify downloads
   from the live browser through expiration and access revocation.
 - Update generated UI contracts from their Rust owners and operational/docs

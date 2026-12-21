@@ -79,8 +79,8 @@ impl Mutation for Expire {
         {
             return Ok(MutationResult::Rejected(false));
         }
-        // Each manual event has one attempt. Until reruns and checkout grants
-        // exist, its terminal receipt closes the last reference to both roots.
+        // Rerun admission moves expiry to the latest attempt in this same
+        // transaction domain. A stale cleanup cannot claim its shared roots.
         match (&row.source, request.transaction) {
             (Source::Retained, None) => row.source = Source::Deleting,
             (Source::Deleting, None) | (Source::Expired { .. }, None) => {

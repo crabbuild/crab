@@ -55,8 +55,14 @@ fn hex(value: &str, length: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn receipt_key(id: Uuid, job: usize) -> String {
-    format!("actions/v1/executors/{id}/{job}")
+pub(super) fn receipt_key(key: Key, job: usize) -> String {
+    // Preserve the original open intent for any first attempt still retiring.
+    let id = key.run;
+    if key.attempt == 1 {
+        format!("actions/v1/executors/{id}/{job}")
+    } else {
+        format!("actions/v1/executors/{id}/attempts/{}/{job}", key.attempt)
+    }
 }
 
 pub(in crate::cells) struct Active;
@@ -76,7 +82,7 @@ impl Read for Active {
             .executing
             .into_iter()
             .map(|job| {
-                ctx.document::<ExecutorPermit>(&receipt_key(id, job))?
+                ctx.document::<ExecutorPermit>(&receipt_key(run.key, job))?
                     .filter(|p| {
                         p.assignment.run == run && p.assignment.job == job && !p.evidence.released()
                     })
@@ -112,7 +118,8 @@ impl Read for Authority {
         {
             return Err(Error::RequestConflict);
         }
-        let Some(saved) = ctx.document::<ExecutorPermit>(&receipt_key(id, job))? else {
+        let Some(saved) = ctx.document::<ExecutorPermit>(&receipt_key(assignment.run.key, job))?
+        else {
             return Ok(None);
         };
         let lease = row
@@ -151,7 +158,7 @@ impl Mutation for ExecutorPermit {
             .filter(|entry| entry.run == *run)
             .ok_or(Error::RequestConflict)?;
         let name = assignment.name()?;
-        let receipt = receipt_key(run.key.run, job);
+        let receipt = receipt_key(run.key, job);
         let prior = ctx.document::<Self>(&receipt)?;
         if let Some(saved) = prior.as_ref() {
             if saved.assignment != *assignment {

@@ -4,6 +4,7 @@ use crate::app::Error;
 use crate::cells::{
     Address,
     actions::Inspect,
+    application::Mutation,
     directory::IdentityKey,
     repository::actions::{self as queue, Decision},
 };
@@ -169,6 +170,9 @@ async fn inspect(
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Dispatch {
+    #[cfg(test)]
+    #[serde(default)]
+    short_source: bool,
     submission_id: Uuid,
     expected_commit: String,
     #[serde(rename = "ref")]
@@ -245,7 +249,9 @@ pub(super) async fn dispatch(
                     };
                     let tracker = server.receives.clone();
                     let result = tracker
-                        .spawn(async move { recover(&server, &principal, &repo, proof).await })
+                        .spawn(async move {
+                            confirm_under_lease(&server, &principal, &repo, proof).await
+                        })
                         .await
                         .map_err(|_| Error::CellUnavailable)??;
                     return decision(result);
@@ -335,6 +341,8 @@ pub(super) async fn dispatch(
     let intent = queue::Intent {
         #[cfg(test)]
         short_queue: false,
+        #[cfg(test)]
+        short_source: request.short_source,
         binding,
         generation: git.generation(),
         head: (head.name.clone(), head.target.to_string()),
@@ -389,20 +397,24 @@ async fn authorize(server: &Server, principal: &Principal, repo: &Repository) ->
     Ok(())
 }
 
-async fn confirm(server: &Server, repo: &Repository, proof: queue::Admit) -> Result<Decision> {
+async fn confirm<C: Mutation<Input = C, Output = Decision>>(
+    server: &Server,
+    repo: &Repository,
+    proof: C,
+) -> Result<Decision> {
     app::command_output(
         app::repository_cell(server, repo)?
             .client
-            .command::<queue::Admit>(repo.id, app::mutation_identity()?, proof)
+            .command::<C>(repo.id, app::mutation_identity()?, proof)
             .await,
     )
 }
 
-async fn recover(
+async fn confirm_under_lease<C: Mutation<Input = C, Output = Decision>>(
     server: &Server,
     principal: &Principal,
     repo: &Repository,
-    proof: queue::Admit,
+    proof: C,
 ) -> Result<Decision> {
     settings::with_ruleset_lease::<_, ReceiveError, _, _>(
         server,
@@ -489,7 +501,7 @@ async fn admit(
     })) = &outcome
         && let Some(transaction) = source.receipt(repo).await.map_err(source_error)?
     {
-        return recover(
+        return confirm_under_lease(
             server,
             principal,
             repo,
@@ -504,10 +516,107 @@ async fn admit(
     outcome.map_err(source_error)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Rerun {
+    submission_id: Uuid,
+    expected_attempt: u32,
+}
+
+pub(super) async fn rerun(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+    Json(request): Json<Rerun>,
+) -> Result<Response> {
+    let repo = app::repository(&server, &principal, &(owner, name))?;
+    let member = app::membership(&server, &principal, &repo).await?;
+    if !member.principal.can_write(repo.id) {
+        return Err(Error::Forbidden);
+    }
+    let actor = app::actor(&member.principal)?;
+    if request.submission_id.is_nil() || request.expected_attempt == 0 {
+        return Err(Error::Invalid("Invalid submission or run attempt"));
+    }
+    let previous = crate::cells::actions::Key {
+        repository: repo.id,
+        run: id,
+        attempt: request.expected_attempt,
+    };
+    let binding = queue::Binding {
+        repository: repo.id,
+        owner_epoch: repo.ownership_epoch,
+        actor: IdentityKey {
+            issuer: actor.issuer,
+            subject: actor.subject,
+        },
+        submission: request.submission_id,
+        fingerprint: blake3::hash(format!("rerun:{id}:{}", previous.attempt).as_bytes())
+            .to_string(),
+    };
+    let cell = app::repository_cell(&server, &repo)?;
+    if let Some(saved) = app::query_output(
+        cell.client
+            .query::<queue::Submission>(repo.id, None, binding.clone())
+            .await,
+    )? {
+        return decision(saved);
+    }
+    // An identical submission may have won after our first receipt read.
+    // Load the exact attempt so the command can still resolve its receipt.
+    let entry = load_attempt(&cell, &repo, id, Some(previous.attempt)).await?;
+    if !entry.finished() || entry.run.automatic() {
+        return Err(Error::Conflict);
+    }
+    let plan = app::query_output(
+        cell.client
+            .query::<crate::cells::actions::RetainedPlan>(
+                Address::ActionRun(previous),
+                None,
+                entry.run,
+            )
+            .await,
+    )?
+    .ok_or(Error::Conflict)?;
+    let input = queue::rerun::Rerun {
+        binding,
+        previous,
+        plan,
+    };
+    let tracker = server.receives.clone();
+    let result = tracker
+        .spawn(async move { confirm_under_lease(&server, &principal, &repo, input).await })
+        .await
+        .map_err(|_| Error::CellUnavailable)??;
+    decision(result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AttemptQuery {
+    attempt: Option<u32>,
+}
+
+async fn load_attempt(
+    cell: &crate::cells::RepositoryCell,
+    repo: &Repository,
+    id: Uuid,
+    attempt: Option<u32>,
+) -> Result<queue::Entry> {
+    app::query_output(
+        cell.client
+            .query::<queue::rerun::Attempt>(repo.id, None, queue::rerun::Attempt { id, attempt })
+            .await,
+    )?
+    .filter(|e| e.run.key.repository == repo.id && e.run.owner_epoch == repo.ownership_epoch)
+    .ok_or(Error::NotFound)
+}
+
 pub(super) async fn cancel(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, run)): Path<(String, String, Uuid)>,
+    axum::extract::Query(query): axum::extract::Query<AttemptQuery>,
 ) -> Result<StatusCode> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let member = app::membership(&server, &principal, &repo).await?;
@@ -516,6 +625,7 @@ pub(super) async fn cancel(
     }
     app::actor(&member.principal)?;
     let request = queue::CancelRun {
+        attempt: query.attempt.unwrap_or(1),
         repository: repo.id,
         owner_epoch: repo.ownership_epoch,
         run,
@@ -526,6 +636,7 @@ pub(super) async fn cancel(
             .command::<queue::CancelRun>(repo.id, app::mutation_identity()?, request)
             .await,
     )? {
+        queue::CancelResult::Stale => Err(Error::Conflict),
         queue::CancelResult::Missing => Err(Error::NotFound),
         queue::CancelResult::Accepted => Ok(StatusCode::ACCEPTED),
         queue::CancelResult::Finished => Ok(StatusCode::NO_CONTENT),
@@ -535,6 +646,7 @@ pub(super) async fn cancel(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LogCursor {
+    attempt: Option<u32>,
     #[serde(default)]
     cursor: usize,
 }
@@ -553,14 +665,10 @@ pub(super) async fn logs(
         return Err(Error::Forbidden);
     }
     let cell = app::repository_cell(&server, &repo)?;
-    let entry = app::query_output(cell.client.query::<queue::Lookup>(repo.id, None, id).await)?
-        .filter(|e| {
-            !e.pending
-                && e.run.enrollment.is_some()
-                && e.run.key.repository == repo.id
-                && e.run.owner_epoch == repo.ownership_epoch
-        })
-        .ok_or(Error::NotFound)?;
+    let entry = load_attempt(&cell, &repo, id, Some(query.attempt.unwrap_or(1))).await?;
+    if entry.pending || entry.run.enrollment.is_none() {
+        return Err(Error::NotFound);
+    }
     let key = entry.run.key;
     let target = Address::ActionRun(key);
     let page = Page {
@@ -594,20 +702,17 @@ pub(super) async fn artifact(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, id, artifact)): Path<(String, String, Uuid, Uuid)>,
+    axum::extract::Query(query): axum::extract::Query<AttemptQuery>,
 ) -> Result<Response> {
     use futures_util::{StreamExt, stream};
     let path = (owner, name);
     let repo = app::repository(&server, &principal, &path)?;
     app::membership(&server, &principal, &repo).await?;
     let cell = app::repository_cell(&server, &repo)?;
-    let entry = app::query_output(cell.client.query::<queue::Lookup>(repo.id, None, id).await)?
-        .filter(|e| {
-            !e.pending
-                && e.run.enrollment.is_some()
-                && e.run.key.repository == repo.id
-                && e.run.owner_epoch == repo.ownership_epoch
-        })
-        .ok_or(Error::NotFound)?;
+    let entry = load_attempt(&cell, &repo, id, query.attempt).await?;
+    if entry.pending || entry.run.enrollment.is_none() {
+        return Err(Error::NotFound);
+    }
     let key = entry.run.key;
     let view = app::query_output(
         cell.client
@@ -711,6 +816,7 @@ pub(super) async fn run(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, id)): Path<(String, String, Uuid)>,
+    axum::extract::Query(query): axum::extract::Query<AttemptQuery>,
 ) -> Result<Json<Value>> {
     let path = (owner, name);
     let repo = app::repository(&server, &principal, &path)?;
@@ -724,9 +830,7 @@ pub(super) async fn run(
         Ok(())
     };
     let cell = app::repository_cell(&server, &repo)?;
-    let entry = app::query_output(cell.client.query::<queue::Lookup>(repo.id, None, id).await)?
-        .filter(|e| e.run.key.repository == repo.id && e.run.owner_epoch == repo.ownership_epoch)
-        .ok_or(Error::NotFound)?;
+    let entry = load_attempt(&cell, &repo, id, query.attempt).await?;
     check_owner()?;
     if entry.phase() == "check_limit" {
         return Ok(Json(json!({

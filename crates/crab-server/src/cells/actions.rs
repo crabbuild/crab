@@ -450,6 +450,29 @@ pub(super) fn write(
     }
 }
 
+pub(crate) struct RetainedPlan;
+
+impl Read for RetainedPlan {
+    const RETRY_UNAVAILABLE: bool = true;
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 4;
+    type Input = Run;
+    type Output = Option<Plan>;
+
+    fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<Self::Output> {
+        // The terminal job result can precede executor retirement and the
+        // Repository receipt. Neither permits a second attempt by itself.
+        if ctx.document::<Run>(STATE)?.as_ref() != Some(&run)
+            || !ctx
+                .document::<Terminal>(RESULT)?
+                .is_some_and(|t| t.delivered)
+        {
+            return Ok(None);
+        }
+        ctx.document(PLAN)
+    }
+}
+
 pub(crate) struct Inspect;
 
 impl Read for Inspect {
@@ -537,6 +560,7 @@ impl PrepareStep {
 pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -> Result<Value> {
     let target = serde_json::to_value(key)?;
     match id {
+        RetainedPlan::ID if input["key"] == target => invoke_read::<RetainedPlan>(ctx, input),
         Inspect::ID if input["key"] == target => invoke_read::<Inspect>(ctx, input),
         super::action_logs::Page::ID if input["run"]["key"] == target => {
             invoke_read::<super::action_logs::Page>(ctx, input)
