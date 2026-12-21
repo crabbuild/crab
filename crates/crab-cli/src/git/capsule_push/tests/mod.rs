@@ -2447,6 +2447,92 @@ async fn stream_resumes_registered_grant_and_rejects_a_stale_receipt() {
     exercise_direct_pushes(true, true).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_stream_cannot_acknowledge_a_repeated_oid_after_restore() {
+    use crab_coordination::{GcFenceLease, gc_fence::DEFAULT_GC_FENCE_TTL};
+    use crab_write::capsule_protocol::{begin_restore, end_gc, initialize, open_root};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Writer"]);
+    git(repo, &["config", "user.email", "writer@example.invalid"]);
+    let store = crate::storage::store::Store::new(Arc::new(InMemory::new()));
+    let router = crate::storage::StoreLayout::new(store.clone(), "repos/restore".into());
+    let layout =
+        crab_storage::StoreLayout::new(store.as_storage().clone(), router.repo_prefix().into());
+    let dst = "refs/heads/main";
+    let cfg = PushConfig {
+        direct_ref_grants: true,
+        git_dir: Some(repo.join(".git")),
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    let spec = |message| PushSpec {
+        src: commit(repo, message),
+        dst: dst.into(),
+        force: false,
+    };
+    initialize(&layout, &"1".repeat(64), dst).await.unwrap();
+    for message in ["initial", "register"] {
+        let (result, _) = Box::pin(run(
+            &cfg,
+            &[spec(message)],
+            &store,
+            &router,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            &cancel,
+        ))
+        .await
+        .unwrap();
+        assert!(result.all_ok());
+    }
+    Box::pin(crab_remote::checkpoint::publish_capsule_checkpoint(
+        &layout,
+        0,
+        16 << 20,
+        &cancel,
+    ))
+    .await
+    .unwrap();
+    let mut pin = None;
+    let next = spec("after checkpoint");
+    for _ in 0..2 {
+        assert!(
+            stream_update(&mut pin, &cfg, &next, &router, &[], &cancel)
+                .await
+                .unwrap()
+                .all_ok()
+        );
+    }
+    let sweep = GcFenceLease::acquire_sweep(
+        layout.store().inner(),
+        layout.repo_prefix(),
+        DEFAULT_GC_FENCE_TTL,
+    )
+    .await
+    .unwrap();
+    let fenced = begin_restore(
+        &layout,
+        open_root(&layout).await.unwrap(),
+        crab_metadata::capsule_protocol::GcFence::new("f".repeat(64), 1).unwrap(),
+        "e".repeat(64),
+    )
+    .await
+    .unwrap();
+    let restored = end_gc(&layout, fenced, &"f".repeat(64)).await.unwrap();
+    sweep.release().await.unwrap();
+    assert_ne!(restored.record().root().refs()[dst], next.src);
+    let repeated = stream_update(&mut pin, &cfg, &next, &router, &[], &cancel).await;
+    pin.unwrap().release().await.unwrap();
+    assert!(matches!(repeated, Err(CrabError::CasConflict { path, .. })
+        if path == layout.capsule_root_path().to_string()));
+}
+
 async fn exercise_direct_pushes(stream: bool, grants: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();

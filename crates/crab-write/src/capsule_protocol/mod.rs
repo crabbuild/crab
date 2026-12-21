@@ -304,6 +304,24 @@ impl PinnedGitRoot {
         Some((receipt.head, receipt.etag))
     }
 
+    /// Confirm a freshly read stream head when no successor CAS will prove authority.
+    pub async fn confirm_observation(&self, name: &str, version: Option<&ETag>) -> Result<()> {
+        // A restore can leave the old head readable. Only a live physical pin
+        // excludes epoch rotation. A resumed grant also needs its exact version.
+        if self.pin.is_some() && self.live() {
+            return Ok(());
+        }
+        verify_ref_epoch(&self.layout, &self.root).await?;
+        if self
+            .grant
+            .as_ref()
+            .is_some_and(|grant| grant.name != name || grant.predecessor.as_ref() != version)
+        {
+            return Err(WriteError::CapsuleRootChanged { path: name.into() });
+        }
+        Ok(())
+    }
+
     /// Prepare and publish a single direct update without a coordinator leaf.
     /// Restores must drain pins and revoke grants before rotating the ref epoch.
     pub async fn publish(

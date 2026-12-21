@@ -418,8 +418,22 @@ pub(crate) async fn stream_update(
                     .await?,
                 )
             }
-            // A no-op cannot revalidate a cached tip. Always observe it at origin.
-            _ => None,
+            // A no-op has no conditional write to detect a revoked grant.
+            _ => {
+                let view = crab_read::capsule_protocol::open_ref_view_from_root_for_push(
+                    &layout,
+                    pin.root().clone(),
+                    &BTreeSet::from([spec.dst.clone()]),
+                )
+                .await?;
+                let version = view
+                    .push_ref_head_bases()
+                    .get(&spec.dst)
+                    .and_then(Option::as_ref)
+                    .map(|(_, etag)| etag);
+                pin.confirm_observation(&spec.dst, version).await?;
+                Some(view)
+            }
         };
         (pin, view)
     } else {
