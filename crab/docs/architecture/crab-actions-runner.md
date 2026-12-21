@@ -3504,11 +3504,12 @@ The admission fixtures below use the default configuration with execution disabl
   owner exits. Retrying an already deleted generation after owner loss
   must bypass the initial crash hook and reconcile its original permit.
   Both the explicit cancel and deadline cases preserved their outcomes.
-- The [publication test](../../../crates/crab-server/src/server/peer_e2e_tests/fence_requests.rs)
-  used a native catalog owner, Git pushes and HTTP dispatches. A removal
-  and re-addition between dispatches changed only the restored file's
-  workflow ID. The neighboring workflow retained its ID. The untracked
-  push still met both existing GC fence request budgets.
+- The [workflow identity test](../../../crates/crab-server/src/server/peer_e2e_tests/fence_requests.rs)
+  used a native catalog owner, three Git pushes and four HTTP dispatches.
+  Deleting and restoring a workflow between dispatches gave it a new ID.
+  Its unchanged neighbor kept its ID. This test runs independently of
+  the [steady-state GC request check](../benchmarks/hosted-tiny-push.md)
+  so a storage cost regression cannot mask an identity failure.
 - The [issue-transfer test](../../../crates/crab-server/src/cells/repository/issues/transfer/tests.rs)
   verified publication and Actions delivery during the same restart.
   Planner tests rejected duplicate YAML keys, aliases, dependency and call

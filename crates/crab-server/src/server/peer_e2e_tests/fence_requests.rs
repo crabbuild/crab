@@ -8,7 +8,11 @@ use object_store::{
 };
 
 use super::{Bucket, Host, ShutdownMode};
-use crate::{storage_root::StorageRoot, tests::git::success};
+use crate::{
+    repository::Repository,
+    storage_root::StorageRoot,
+    tests::{git::success, tls::IdentityFiles},
+};
 
 /// In-memory provider that records the location of every request.
 #[derive(Debug, Default)]
@@ -97,16 +101,17 @@ impl ObjectStore for Requests {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn push_decision_pins_through_the_receive_gc_admission() {
-    let local = tempfile::tempdir().unwrap();
-    let bucket = Bucket::open_dev(&local.path().join("cellar.sqlite")).unwrap();
-    let files = crate::tests::tls::IdentityFiles::generate();
+async fn start(
+    local: &std::path::Path,
+    files: &IdentityFiles,
+    checkout: &std::path::Path,
+) -> (Host, Arc<Repository>, Arc<Requests>) {
+    let bucket = Bucket::open_dev(&local.join("cellar.sqlite")).unwrap();
     let requests = Arc::new(Requests::default());
     let host = Host::start_with_catalog(
-        local.path(),
+        local,
         "fence-requests",
-        &files,
+        files,
         (bucket.clone(), bucket),
         crate::CellDurabilityMode::Object,
         Some(StorageRoot::memory(
@@ -134,6 +139,22 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
         .await
         .unwrap();
     let repo = server.repositories.by_id(record.id).unwrap();
+    success(
+        checkout,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    (host, repo, requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_decision_pins_through_the_receive_gc_admission() {
+    let local = tempfile::tempdir().unwrap();
+    let files = IdentityFiles::generate();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (host, repo, requests) = start(local.path(), &files, path).await;
+    let server = host.server.as_ref().unwrap();
     // Deferred maintenance keeps its own generation-owner fences out of the window.
     let permits = u32::try_from(server.maintenance_admission.available_permits()).unwrap();
     let maintenance = server
@@ -143,13 +164,6 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
         .await
         .unwrap();
     let url = format!("{}/git/team/repo.git", host.origin);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    success(
-        path,
-        &["init", "--initial-branch=main", "--object-format=sha1", "."],
-    )
-    .await;
     std::fs::write(path.join("README.md"), "first\n").unwrap();
     success(path, &["add", "README.md"]).await;
     success(path, &["commit", "-m", "first"]).await;
@@ -162,6 +176,8 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
     success(path, &["push", &url, "main"]).await;
 
     let paths = requests.take();
+    drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
     let fence_requests = |domain: &str| {
         let fence = format!(
             "{}/internal/gc-fence/",
@@ -181,6 +197,16 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
         ),
         ((14, 6), (8, 0))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_recreation_replaces_only_the_deleted_workflow_id() {
+    let local = tempfile::tempdir().unwrap();
+    let files = IdentityFiles::generate();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (host, repo, _) = start(local.path(), &files, path).await;
+    let url = format!("{}/git/team/repo.git", host.origin);
     // The ordinary HTTP fixture bypasses the publication fence. Exercise
     // continuity through a real owner and two pushes with no dispatch between.
     let workflows = path.join(".github/workflows");
@@ -229,6 +255,5 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
     publish(true).await;
     assert_ne!(dispatch("ci.yml").await, prior);
     assert_eq!(dispatch("keep.yml").await, stable);
-    drop(maintenance);
     host.stop(ShutdownMode::Preserve).await;
 }
