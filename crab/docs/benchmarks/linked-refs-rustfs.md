@@ -1,13 +1,92 @@
 # Standalone linked-ref publication on RustFS
 
-**Rollout remains blocked.** Redis met all four targets in one continuous
-stream on December 20, 2026. Kubernetes exceeded the 200 ms p95 limit.
-Both missed that limit when replayed in ten rounds on the shared Apple
-Silicon host. Each replay covers 5,000 first-parent updates. These are
-direct Git-only pushes with registered grants and verified checksum
-receipts. They do not establish remote-cloud or large-file transfer latency.
+Both continuous streams met the four push targets on December 21, 2026.
+**Keep rollout gated.** Kubernetes missed p95 under concurrent build
+load. The results cover direct Git-only pushes with registered grants,
+local RustFS and checksum receipts. They do not establish remote-cloud,
+large-file transfer or periodic-maintenance latency.
 
-## Continuous release streams
+## December 21 release replays
+
+| Repository | Requests per push | Median | p95 | p99 | Largest ref | Updates/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Redis | 2.0040 | 12.44 ms | 48.35 ms | 118.10 ms | 1,795 B | 48.0 |
+| Kubernetes | 2.0100 | 25.25 ms | 156.01 ms | 475.28 ms | 1,800 B | 19.8 |
+
+The [provider trial](#rustfs-write-placement-and-verified-history-reuse)
+informed the 1 MiB inline threshold. Leave Git compression unchanged.
+The release SHA-256 was
+`cb85499bf9060c94abd30b5360882f81c4437e60897c8879fbed81f2dacc1826`.
+For both streams, use the [sources below](#full-replay-reproduction)
+in separate fresh prefixes. Publish the parent of the seed on main,
+repack, register main by pushing the seed and repack again. Seed setup
+used the previous release. Clone the seed, check connectivity and run
+step 6 on main for 5,000 commits without intermediate maintenance.
+Stop local builds and tests before timing. Measure throughput across
+the entire stream, including the harness between acknowledgments.
+
+| Repository | GET | PUT | Sent / received bytes | Preparation p95 | Capsule PUT p95 | Ref PUT p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Redis | 20 | 10,000 | 532,029,841 / 25,784 | 29.69 ms | 5 ms | 4 ms |
+| Kubernetes | 50 | 10,000 | 898,426,548 / 68,811 | 120.33 ms | 15 ms | 5 ms |
+
+All 10,000 exact acknowledgments followed one conditional capsule create
+and one conditional ref replacement. Only 35 updates also needed two
+GETs. No HEAD, LIST, DELETE, multipart request or retry occurred during
+the streams. Redis update 4,218 used two requests. Of 192 Kubernetes
+updates at or above 200 ms, preparation dominated 170.
+
+A separate run with concurrent compilation and 4 MiB inline storage
+used release `88e17e932e59739d262a3258e57adc74dbcb17c92bcb48b4d6556f558c87ef69`
+before fetch batching. Redis measured 23.28/134.42 ms median/p95
+and 2.0092 requests. Kubernetes measured 51.63/309.62 ms and 2.0184
+requests. Preparation dominated 299 of 381 slow Kubernetes pushes.
+Both had a four-request maximum. Shared load and placement varied.
+The full runs cannot isolate the effect of either change.
+
+### One-commit follow-up fetch
+
+Fetch main in the seed clone after all 5,000 pushes. Compare
+`FETCH_HEAD` with the expected tip and run `git fsck --connectivity-only`.
+Verify the writer's audit log. Commit the same tree with the final
+tip as its sole parent, push it and repeat the fetch from a fresh
+helper process. Intersect requested keys with all 5,000 capsule PUT
+keys from the stream.
+
+| Repository | First catch-up requests | Follow-up without retention | Follow-up with retention | Response bytes before → after | Local batch bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Redis | 20,102 | 10,014 | 12 | 31,389,291 → 14,556 | 34,684,278 |
+| Kubernetes | 21,023 | 11,002 | 13 | 40,865,453 → 15,693 | 43,735,640 |
+
+The first trial precreated `CRAB_CACHE_DIR` with mode 0755. The private
+cache rejected that directory and fetch used origin. For the repeat,
+create the cache directory with mode 0700. Both trials used the same
+batched reader. Cold catch-up still fetched the history, transferring
+513,330,413 bytes for Redis and 965,758,159 bytes for Kubernetes in
+the repeat.
+
+Neither warm reader requested a historical capsule. Both used three
+ordinary GETs including the absent replica-discovery probe, two LISTs
+and two admission PUTs. The remaining GETs covered one checkpoint
+range and four or five ranges of the new capsule. No HEAD or DELETE
+was needed. A missing, evicted or invalid batch still requires origin
+reads. The [retention contract](../../../crates/crab-storage/docs/transport.md#preserve-object-identity)
+limits local storage and requires verification on every hit.
+
+Clone again with a new, empty cache after the follow-up commit.
+Both cold and incremental readers matched the expected tips and
+passed Git connectivity checks. Sorted reachable object IDs at each
+replay tip matched the source in both readers, covering 75,985 Redis
+objects and 1,700,877 Kubernetes objects. Both writers verified
+5,002 audit events before the follow-up. Both remote fscks reported
+zero errors and no repairs.
+
+Cold clones still pay for complete recovery and generated pack cache
+fills. Redis used 26,809 requests and received 687,875,863 bytes.
+Kubernetes used 26,980 and received 2,156,704,412 bytes. These totals
+include multipart and admission traffic outside the push budget.
+
+## December 20 continuous release streams
 
 | Repository | Requests per push | Median | p95 | p99 | Largest ref |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -410,6 +489,36 @@ their indexes. The bounded pack cache missed again for 77 and 102 bodies,
 adding 13,755 and 18,220 range bytes. Reuse saves requests without
 changing stored objects. Wall time varied and the 500-update runs were
 slower than the baseline.
+
+## RustFS write placement and verified history reuse
+
+On December 21, 2026, compare three separate volumes in one four-vCPU,
+4 GiB Colima VM with the same pinned RustFS 1.0.0 image. Leave durability
+at its strict default. Rotate the first writer, send the same random bytes
+to each provider with a conditional create and verify the SHA-256 receipt.
+Follow each create with a 1,712-byte conditional replacement using the last
+ETag. Read back the first and last payloads. Exclude three warmups and take
+the median of 24 samples per size. Times include the local S3 client.
+
+| Payload | 128 KiB inline | 1 MiB inline | 4 MiB inline |
+| --- | ---: | ---: | ---: |
+| 16 KiB | 7.17 ms | 5.93 ms | 5.55 ms |
+| 256 KiB | 97.04 ms | 10.92 ms | 11.21 ms |
+| 768 KiB | 93.27 ms | 16.71 ms | 14.81 ms |
+| 1,536 KiB | 155.81 ms | 125.63 ms | 125.12 ms |
+| 3,456 KiB | 166.60 ms | 181.97 ms | 199.02 ms |
+| Ref replacement | 8.04 ms | 7.24 ms | 6.88 ms |
+
+Use `RUSTFS_STORAGE_CLASS_INLINE_BLOCK=1MiB` for this replay fixture.
+Both larger configurations stored the 1,536 and 3,456 KiB objects with a
+separate part. RustFS also limits inline writes to one erasure block.
+The provider warns above 128 KiB, so qualify memory and read costs on
+the actual deployment. Crab leaves provider settings alone.
+
+A second paired trial at 1 MiB compared buffered writes with
+`RUSTFS_OBJECT_DIRECT_IO_WRITE_ENABLE=true`. Direct I/O raised the
+median at 1,536 KiB from 168 to 239 ms and at 3,456 KiB from 221 to
+264 ms. The 6 MiB medians were within 2 ms. Keep buffered writes.
 
 ## Full replay reproduction
 
