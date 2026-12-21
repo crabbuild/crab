@@ -5,7 +5,8 @@ use std::{future::Future, pin::Pin, time::Instant};
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
     Capsule, CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction, HistorySegment,
-    HistorySegmentState, LayeredCheckpoint, RepositoryRoot, RootRecord, create_root, load_root,
+    HistorySegmentState, LayeredCheckpoint, RefHistory, RepositoryRoot, RootRecord, create_root,
+    load_root,
 };
 use crab_storage::{ETag, StorageError, Store, StoreLayout};
 use futures_util::future::try_join_all;
@@ -81,11 +82,16 @@ fn run_pointer(run: &CapsuleRun) -> Result<CapsulePointer> {
 /// fail closed to probing every member rather than changing publication
 /// correctness or rejecting an otherwise valid legacy fixture.
 pub fn capsule_leaf_run(capsule: Capsule) -> Result<CapsuleRun> {
-    match capsule_member_oids(&capsule) {
-        Ok(member_oids) => Ok(CapsuleRun::leaf_with_member_oids(capsule, member_oids)?),
-        Err(WriteError::GitLocator(_)) => Ok(CapsuleRun::leaf(capsule)?),
-        Err(error) => Err(error),
-    }
+    leaf_with_history(capsule, RefHistory::default())
+}
+
+fn leaf_with_history(capsule: Capsule, history: RefHistory) -> Result<CapsuleRun> {
+    let members = match capsule_member_oids(&capsule) {
+        Ok(member_oids) => Some(member_oids),
+        Err(WriteError::GitLocator(_)) => None,
+        Err(error) => return Err(error),
+    };
+    Ok(CapsuleRun::linked_leaf(capsule, members, history)?)
 }
 
 /// Initialize a capsule-protocol repository with one unborn generation-zero root.
@@ -270,7 +276,9 @@ impl PinnedGitRoot {
 
     /// Reuse immutable small runs across one-shot pushes from this checkout.
     pub fn cache_leaves_in(&mut self, git_dir: &std::path::Path) {
-        self.recent.directory = Some(git_dir.to_owned());
+        if !self.root.record().root().linked_refs() {
+            self.recent.directory = Some(git_dir.to_owned());
+        }
     }
 
     /// Captured epoch. A revoked grant can no longer commit against it.
@@ -289,8 +297,29 @@ impl PinnedGitRoot {
     /// Only an exact conditional write can validate it, never a no-op.
     pub fn take_receipt(&mut self) -> Option<(CapsuleRefHead, ETag)> {
         let receipt = self.receipt.take()?;
+        if let Some(grant) = &mut self.grant {
+            grant.predecessor = Some(receipt.etag.clone());
+        }
         self.recent.remember(receipt.leaf);
         Some((receipt.head, receipt.etag))
+    }
+
+    /// Confirm a freshly read stream head when no successor CAS will prove authority.
+    pub async fn confirm_observation(&self, name: &str, version: Option<&ETag>) -> Result<()> {
+        // A restore can leave the old head readable. Only a live physical pin
+        // excludes epoch rotation. A resumed grant also needs its exact version.
+        if self.pin.is_some() && self.live() {
+            return Ok(());
+        }
+        verify_ref_epoch(&self.layout, &self.root).await?;
+        if self
+            .grant
+            .as_ref()
+            .is_some_and(|grant| grant.name != name || grant.predecessor.as_ref() != version)
+        {
+            return Err(WriteError::CapsuleRootChanged { path: name.into() });
+        }
+        Ok(())
     }
 
     /// Prepare and publish a single direct update without a coordinator leaf.
@@ -408,7 +437,7 @@ impl PinnedGitRoot {
                     .put_if_absent_verified(&path, bytes)
                     .await?;
             }
-            Some(run)
+            (!self.root.record().root().linked_refs()).then_some(run)
         };
         if cancel.is_cancelled() || !self.live() {
             return Err(WriteError::Cancelled);
@@ -557,6 +586,11 @@ impl PreparedCapsulePublication {
             })?
             .candidate
             .visible(&std::collections::BTreeSet::new());
+        if state.is_linked() {
+            return Err(WriteError::Internal(
+                "linked ref byte accounting requires a captured view".into(),
+            ));
+        }
         state.frontier().iter().try_fold(0u64, |total, pointer| {
             total.checked_add(pointer.size()).ok_or_else(|| {
                 WriteError::Internal("prepared ref frontier byte count overflowed".to_owned())
@@ -583,6 +617,11 @@ impl PreparedCapsulePublication {
         &self,
     ) -> Result<crab_coordination::write_coordinator::CoordinatedCapsulePublication> {
         let transaction_id = self.transaction.id()?;
+        if self.base.record().root().linked_refs() {
+            return Err(WriteError::Internal(
+                "coordinated publication requires format 2".into(),
+            ));
+        }
         Ok(coordinated_publication_descriptor(
             self.base.record().digest(),
             &transaction_id,
@@ -665,7 +704,11 @@ async fn prepare_leaf(
 
     // Leaf authentication scans the full payload. Keep lease renewal and
     // other async work schedulable while encoding a large publication.
-    let run = tokio::task::spawn_blocking(move || capsule_leaf_run(capsule)).await??;
+    let mut history = RefHistory::default();
+    for snapshot in &snapshots {
+        history.include(snapshot.head.ref_name(), &snapshot.visible);
+    }
+    let run = tokio::task::spawn_blocking(move || leaf_with_history(capsule, history)).await??;
     Ok((snapshots, run))
 }
 
@@ -1016,6 +1059,12 @@ pub async fn publish_streamed_authorized(
     cancel: &tokio_util::sync::CancellationToken,
     authority: Option<PublicationAuthority<'_>>,
 ) -> Result<RootSnapshot> {
+    // A pre-encoded server import cannot bind the predecessor pages captured here.
+    if base.record().root().linked_refs() {
+        return Err(WriteError::Internal(
+            "streamed import requires format 2".into(),
+        ));
+    }
     let transaction_id = streamed_transaction_id(&base, transaction, run)?;
     let root = base.record().root();
     let snapshots = futures_util::stream::iter(
@@ -1360,6 +1409,11 @@ pub async fn materialize_coordinated_repair(
     observer: Option<&ActivationObserver<'_>>,
 ) -> Result<CoordinatedRepairOutcome> {
     base.record().root().require_current_format()?;
+    if base.record().root().linked_refs() {
+        return Err(WriteError::Internal(
+            "coordinated repair requires format 2".into(),
+        ));
+    }
     let (run, _, transaction) = load_coordinated_publication(router, descriptor).await?;
     let root = base.record().root();
     let snapshots = futures_util::stream::iter(
@@ -1780,7 +1834,11 @@ async fn read_ref_head_from_capture(
         active.insert(activation_id.to_owned());
     }
     let visible = head.visible(&active).clone();
-    let visible = ref_state_at_checkpoint(root, ref_name, visible, &path)?;
+    let visible = if root.linked_refs() {
+        visible.linked_base(router, root, ref_name).await?
+    } else {
+        ref_state_at_checkpoint(root, ref_name, visible, &path)?
+    };
     Ok(RefHeadSnapshot {
         head,
         visible,
@@ -1796,6 +1854,12 @@ pub fn ref_state_at_checkpoint(
     visible: crab_metadata::capsule_protocol::CapsuleRefState,
     path: &Path,
 ) -> Result<crab_metadata::capsule_protocol::CapsuleRefState> {
+    if visible.is_linked() {
+        return Err(WriteError::CorruptObject {
+            path: path.to_string(),
+            reason: "linked ref history requires a format-3 capture".into(),
+        });
+    }
     let visible = match root.compacted_ref_transactions().get(ref_name) {
         Some(compacted) => {
             let position = visible
@@ -2003,6 +2067,22 @@ async fn build_ref_successor(
     known_leaf: Option<&CapsuleRun>,
     recent: &compaction::RecentLeaves,
 ) -> Result<(PreparedRefHead, Option<CapsuleRun>)> {
+    if snapshot.visible.is_linked() {
+        let state = snapshot.visible.append_linked(
+            edit,
+            transaction_id,
+            leaf,
+            known_leaf.map(CapsuleRun::ref_history),
+        )?;
+        let candidate = snapshot.head.commit(state)?;
+        return Ok((
+            PreparedRefHead {
+                original: snapshot,
+                candidate,
+            },
+            None,
+        ));
+    }
     let mut frontier = snapshot.visible.frontier().to_vec();
     frontier.push(leaf.clone());
     let compacted = compact_ref_frontier(router, &mut frontier, known_leaf, recent).await?;
@@ -2466,9 +2546,9 @@ async fn publish_checkpoint_inner(
 ) -> Result<RootSnapshot> {
     let format_upgrade = upgrade_epoch.is_some();
     if format_upgrade {
-        if base.record().root().format() != 1 {
+        if base.record().root().format() >= 3 {
             return Err(WriteError::Internal(
-                "format upgrade requires a v1 repository".into(),
+                "repository already uses the newest format".into(),
             ));
         }
     } else {

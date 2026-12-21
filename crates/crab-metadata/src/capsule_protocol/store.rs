@@ -66,6 +66,7 @@ impl RootSnapshot {
             .checked_add(1)
             .ok_or_else(|| contract_error("root generation overflowed"))?;
         if record.root().generation() != generation
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().ref_epoch() != self.record.root().ref_epoch()
         {
@@ -80,6 +81,7 @@ impl RootSnapshot {
     pub fn committed_checkpoint(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -106,6 +108,7 @@ impl RootSnapshot {
             .checked_add(1)
             .ok_or_else(|| contract_error("root generation overflowed"))?;
         if record.root().generation() != generation
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -132,8 +135,7 @@ impl RootSnapshot {
         } else {
             before.generation()
         };
-        if before.format() != 1
-            || after.format() != 2
+        if after.format() != before.format() + 1
             || after.generation() != generation
             || after.parent_root_digest() != Some(self.record.digest())
             || after.repository_id() != before.repository_id()
@@ -153,6 +155,7 @@ impl RootSnapshot {
     pub fn committed_head(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -176,6 +179,7 @@ impl RootSnapshot {
     pub fn committed_maintenance(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -200,6 +204,7 @@ impl RootSnapshot {
         self.record.root().require_current_format()?;
         if self.record.root().gc_fence().is_none()
             || record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -224,6 +229,7 @@ impl RootSnapshot {
     pub fn committed_restore_fence(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() == self.record.root().ref_epoch()
@@ -254,6 +260,7 @@ impl RootSnapshot {
             .ok_or_else(|| contract_error("root generation overflowed"))?;
         if self.record.root().gc_fence().is_none()
             || record.root().generation() != generation
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -461,15 +468,32 @@ pub async fn load_capsule_run_control(
     router: &StoreLayout<Store>,
     pointer: &super::CapsulePointer,
 ) -> Result<(CapsuleRunControl, Vec<CapsuleControl>)> {
+    let control = load_run_suffix(router, pointer).await?;
+    let path = router.capsule_path(pointer.hash());
+    let detached = load_detached_control_sections(router, &path, pointer.size(), &control).await?;
+    super::decode::run(move || {
+        let capsules = control.materialize_capsules_with_external_controls(&detached)?;
+        Ok((control, capsules))
+    })
+    .await
+}
+
+async fn load_run_suffix(
+    router: &StoreLayout<Store>,
+    pointer: &super::CapsulePointer,
+) -> Result<CapsuleRunControl> {
     super::root::validate_capsule_pointer(pointer)?;
     let path = router.capsule_path(pointer.hash());
-    let control = router
+    router
         .store()
         .read_verified(
             &path,
             pointer.size(),
             Some(pointer.control_offset()..pointer.size()),
             |suffix| async {
+                if suffix.len() as u64 != pointer.control_size() {
+                    return Err(corrupt(&path, "capsule control read is truncated"));
+                }
                 let control = CapsuleRunControl::decode_suffix(
                     suffix,
                     pointer.size(),
@@ -487,13 +511,41 @@ pub async fn load_capsule_run_control(
                 Ok(control)
             },
         )
-        .await?;
-    let detached = load_detached_control_sections(router, &path, pointer.size(), &control).await?;
-    super::decode::run(move || {
-        let capsules = control.materialize_capsules_with_external_controls(&detached)?;
-        Ok((control, capsules))
-    })
-    .await
+        .await
+}
+
+/// Authenticate a small leaf's complete placement hints while keeping visibility paged.
+/// The caller admits the aggregate suffix bytes before starting concurrent reads.
+pub async fn load_capsule_run_fetch_control(
+    router: &StoreLayout<Store>,
+    pointer: &super::CapsulePointer,
+) -> Result<(CapsuleRunControl, Vec<CapsuleControl>)> {
+    if pointer.level() != 0 || pointer.control_size() > crate::pages::READ_AHEAD_BYTES {
+        return load_capsule_run_git_control(router, pointer).await;
+    }
+    let control = load_run_suffix(router, pointer).await?;
+    if let Some(admission) = control.admission() {
+        // Full admission decoding verifies canonical counts. Bind them to
+        // the pack directory too, just as the paged count reader does.
+        let mut counts = vec![0_u64; control.git_packs().len()];
+        for (_, members) in admission.entries() {
+            for &member in members {
+                counts[member as usize] += 1;
+            }
+        }
+        if counts
+            .iter()
+            .zip(control.git_packs())
+            .any(|(count, pack)| *count != pack.object_count())
+        {
+            return Err(corrupt(
+                &router.capsule_path(pointer.hash()),
+                "capsule member counts do not match its authenticated pack directory",
+            ));
+        }
+    }
+    let capsules = control.materialize_capsules_with_paged_visibility(router, None)?;
+    Ok((control, capsules))
 }
 
 /// Load complete reference controls while validating admission counts through authenticated pages.
@@ -699,6 +751,27 @@ pub struct RefHeadSnapshot {
 }
 
 impl RefHeadSnapshot {
+    /// Capture physical heads and activation outcomes for tip advertisement only.
+    /// Resolve history on this same origin and root before reading objects.
+    pub async fn capture_for_advertisement(
+        router: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+    ) -> Result<Self> {
+        capture_ref_head_snapshot_inner(router, root, None).await
+    }
+
+    /// Load the visible immutable pages without repeating mutable discovery.
+    pub async fn resolve_history(
+        mut self,
+        router: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+    ) -> Result<Self> {
+        for head in &mut self.heads {
+            head.resolve_history(router, root, &self.active).await?;
+        }
+        Ok(self)
+    }
+
     /// Return the validated current-epoch heads in canonical ref-name order.
     #[must_use]
     pub fn heads(&self) -> &[CapsuleRefHead] {
@@ -735,7 +808,19 @@ pub async fn capture_ref_head_snapshot(
     router: &StoreLayout<Store>,
     root: &super::RepositoryRoot,
 ) -> Result<RefHeadSnapshot> {
-    capture_ref_head_snapshot_inner(router, root, None).await
+    RefHeadSnapshot::capture_for_advertisement(router, root)
+        .await?
+        .resolve_history(router, root)
+        .await
+}
+
+/// Advertise stable ref values without walking the immutable history of every branch.
+pub async fn capture_ref_tips(
+    router: &StoreLayout<Store>,
+    root: &super::RepositoryRoot,
+) -> Result<super::RefTips> {
+    let snapshot = capture_ref_head_snapshot_inner(router, root, None).await?;
+    super::materialize_ref_tips(root, &snapshot.heads, &snapshot.active)
 }
 
 /// Capture refs with a cumulative body-read budget and no checkpoint-cache reads.

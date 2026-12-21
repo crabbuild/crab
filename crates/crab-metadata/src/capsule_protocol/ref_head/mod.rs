@@ -9,6 +9,8 @@ use super::{CapsulePointer, valid_ref_name};
 
 pub(in crate::capsule_protocol) mod cache;
 pub use cache::RefHeadCache;
+mod linked;
+pub use linked::RefHistory;
 
 const REF_HEAD_VERSION: u32 = 1;
 /// Maximum number of independently mutable ref heads accepted for one repository.
@@ -30,6 +32,11 @@ pub struct CapsuleRefState {
     checkpoint_transaction_id: Option<String>,
     transaction_id: Option<String>,
     frontier: Vec<CapsulePointer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior: Option<u32>,
+    // Capture-local expansion must never change CAS bytes or checkpoint caches.
+    #[serde(skip)]
+    resolved: Option<(Option<String>, Vec<CapsulePointer>)>,
 }
 
 impl CapsuleRefState {
@@ -47,6 +54,8 @@ impl CapsuleRefState {
             checkpoint_transaction_id: Some(checkpoint_transaction_id),
             transaction_id,
             frontier,
+            prior: None,
+            resolved: None,
         };
         validate_state(&state)?;
         Ok(state)
@@ -73,13 +82,18 @@ impl CapsuleRefState {
     /// Return the checkpoint transaction immediately preceding this frontier.
     #[must_use]
     pub fn checkpoint_transaction_id(&self) -> Option<&str> {
-        self.checkpoint_transaction_id.as_deref()
+        match &self.resolved {
+            Some((base, _)) => base.as_deref(),
+            None => self.checkpoint_transaction_id.as_deref(),
+        }
     }
 
     /// Return the bounded immutable capsule runs needed by this ref.
     #[must_use]
     pub fn frontier(&self) -> &[CapsulePointer] {
-        &self.frontier
+        self.resolved
+            .as_ref()
+            .map_or(&self.frontier, |(_, runs)| runs)
     }
 
     /// Build the next state while preserving this state's checkpoint base.
@@ -96,6 +110,8 @@ impl CapsuleRefState {
             checkpoint_transaction_id: self.checkpoint_transaction_id.clone(),
             transaction_id: Some(transaction_id),
             frontier,
+            prior: None,
+            resolved: None,
         };
         validate_state(&state)?;
         Ok(state)
@@ -141,6 +157,8 @@ impl CapsuleRefHead {
                 checkpoint_transaction_id: None,
                 transaction_id: None,
                 frontier: Vec::new(),
+                prior: None,
+                resolved: None,
             },
             prepared: None,
             direct: None,
@@ -166,9 +184,21 @@ impl CapsuleRefHead {
     /// Encode this head as deterministic JSON.
     pub fn encode(&self) -> Result<Bytes> {
         validate_head(self)?;
-        serde_json::to_vec(self).map(Bytes::from).map_err(|source| {
-            MetadataError::Internal(format!("capsule ref-head serialization failed: {source}"))
-        })
+        let bytes = serde_json::to_vec(self)
+            .map(Bytes::from)
+            .map_err(|source| {
+                MetadataError::Internal(format!("capsule ref-head serialization failed: {source}"))
+            })?;
+        if bytes.len() > 4096
+            && (self.committed.prior.is_some()
+                || self
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|p| p.state.prior.is_some()))
+        {
+            return Err(contract_error("linked ref head exceeds 4 KiB"));
+        }
+        Ok(bytes)
     }
 
     /// Return the canonical ref name protected by this head.
@@ -367,6 +397,7 @@ fn validate_state(state: &CapsuleRefState) -> Result<()> {
             "capsule-protocol ref head",
         )?;
     }
+    state.validate_link()?;
     if state.frontier.len() > MAX_CAPSULE_REF_FRONTIER {
         return Err(contract_error(
             "ref-head capsule frontier exceeds its bound",

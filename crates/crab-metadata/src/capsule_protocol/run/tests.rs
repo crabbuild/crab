@@ -311,8 +311,13 @@ fn mixed_level_compaction_preserves_capsules_and_complete_member_admission() {
             .collect::<Vec<_>>();
         let expected_admission =
             CapsuleRunAdmission::from_member_oids(&member_oids, member_oids.len()).unwrap();
-        let expected =
-            CapsuleRun::encode(count.ilog2() as u8, capsules, Some(expected_admission)).unwrap();
+        let expected = CapsuleRun::encode(
+            count.ilog2() as u8,
+            capsules,
+            Some(expected_admission),
+            Default::default(),
+        )
+        .unwrap();
         let mut runs = vec![CapsuleRun::compact(leaves[..count / 2].to_vec()).unwrap()];
         runs.extend_from_slice(&leaves[count / 2..]);
         let compacted = CapsuleRun::compact(runs).unwrap();

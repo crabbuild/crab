@@ -606,7 +606,10 @@ impl RemoteGitRepository {
         self.state.inventory.len()
     }
 
-    pub(crate) fn exact_pack_reuse_inventory(&self) -> Vec<GitPackInventoryEntry> {
+    pub(crate) fn exact_pack_reuse_inventory(
+        &self,
+        selected: &[ObjectId],
+    ) -> Vec<GitPackInventoryEntry> {
         let layered = self
             .state
             .reader
@@ -619,6 +622,15 @@ impl RemoteGitRepository {
         inventory.sort_unstable_by(|left, right| {
             left.pack_id.to_string().cmp(&right.pack_id.to_string())
         });
+        // An exact pack must contain the first selected OID. A placement hint
+        // only changes probe order. A miss still searches the pinned inventory.
+        if let Some(oid) = selected.first()
+            && let Some(reader) = &self.state.reader
+            && let Some(id) = reader.preferred_pack(oid)
+            && let Some(position) = inventory.iter().position(|entry| entry.pack_id == id)
+        {
+            inventory[..=position].rotate_right(1);
+        }
         inventory
     }
 

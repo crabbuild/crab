@@ -8,7 +8,7 @@ use crab_metadata::capsule_protocol::{
     CheckpointPointer, LayeredCheckpoint, PackMemberDescriptor, PackRange, PackSourceDescriptor,
     PackSourceKind, PointerCatalog, PointerCatalogAssembly, RefHeadCache, RefHeadSnapshot,
     RootRecord, VisibilityReconciliation, apply_transaction_visibility_index,
-    capture_ref_head_snapshot, capture_ref_heads, load_root, resolve_referenced_activations,
+    capture_ref_head_snapshot, capture_ref_tips, load_root, resolve_referenced_activations,
     visibility_is_ready,
 };
 use crab_metadata::capsule_protocol::{
@@ -113,6 +113,35 @@ pub struct CapsuleRepositoryCapture {
 }
 
 impl CapsuleRepositoryCapture {
+    /// Advertise current tips and defer immutable history until Git requests objects.
+    /// The future owns the exact physical heads, activation decisions and origin.
+    pub async fn advertise(
+        layout: StoreLayout<Store>,
+        root: crab_metadata::capsule_protocol::RootSnapshot,
+    ) -> Result<(CapsuleRefView, impl Future<Output = Result<Self>>)> {
+        let heads = RefHeadSnapshot::capture_for_advertisement(&layout, root.record().root())
+            .await
+            .map_err(metadata_control_error)?;
+        let visible = crab_metadata::capsule_protocol::materialize_ref_tips(
+            root.record().root(),
+            heads.heads(),
+            heads.active(),
+        )
+        .map_err(metadata_control_error)?;
+        let refs = CapsuleRefView::from_tips(root.clone(), visible);
+        Ok((refs, async move {
+            let heads = heads
+                .resolve_history(&layout, root.record().root())
+                .await
+                .map_err(metadata_control_error)?;
+            Ok(Self {
+                layout,
+                root,
+                heads: Arc::new(heads),
+            })
+        }))
+    }
+
     /// Capture stable ref heads belonging to this authenticated root and origin.
     pub async fn from_root(
         layout: StoreLayout<Store>,
@@ -438,6 +467,19 @@ pub struct CapsuleRefView {
 }
 
 impl CapsuleRefView {
+    fn from_tips(
+        root: crab_metadata::capsule_protocol::RootSnapshot,
+        tips: crab_metadata::capsule_protocol::RefTips,
+    ) -> Self {
+        Self {
+            root,
+            refs: tips.refs,
+            peeled_refs: tips.peeled_refs,
+            visible_ref_transactions: tips.transactions,
+            push_ref_head_bases: BTreeMap::new(),
+        }
+    }
+
     /// Return the authoritative repository root captured with this ref state.
     #[must_use]
     pub fn root_snapshot(&self) -> &crab_metadata::capsule_protocol::RootSnapshot {
@@ -1322,7 +1364,7 @@ impl CapsuleRepositoryView {
                     crab_metadata::capsule_protocol::PointerCatalogLookup::empty(max_input_bytes)
                 });
             lookup_sources = lookup_sources.with_pointer_catalog(lookup);
-        } else if self.root().root().format() == 2 {
+        } else if self.root().root().format() >= 2 {
             lookup_sources = lookup_sources.without_pointer_intent();
         }
         crab_remote_git::RemoteGitRepository::from_snapshot_with_lookup_sources(
@@ -1693,7 +1735,7 @@ impl CapsuleRepositoryView {
         if self.catalog_sources.is_some() {
             lookup_sources = lookup_sources
                 .with_pointer_catalog(self.pointer_catalog_lookup(&layout, max_input_bytes)?);
-        } else if self.root().root().format() == 2 {
+        } else if self.root().root().format() >= 2 {
             lookup_sources = lookup_sources.without_pointer_intent();
         }
         if let Some(index) = object_index {
@@ -4210,16 +4252,10 @@ pub async fn open_ref_view_from_root(
     router: &StoreLayout<Store>,
     snapshot: crab_metadata::capsule_protocol::RootSnapshot,
 ) -> Result<CapsuleRefView> {
-    let (heads, active) = capture_ref_heads(router, snapshot.record().root()).await?;
-    let visible = materialize_visible_ref_heads(snapshot.record().root(), &heads, &active)
+    let visible = capture_ref_tips(router, snapshot.record().root())
+        .await
         .map_err(metadata_control_error)?;
-    Ok(CapsuleRefView {
-        root: snapshot,
-        refs: visible.refs,
-        peeled_refs: visible.peeled_refs,
-        visible_ref_transactions: visible.transactions,
-        push_ref_head_bases: BTreeMap::new(),
-    })
+    Ok(CapsuleRefView::from_tips(snapshot, visible))
 }
 
 /// Inspect one root and every visible per-ref position without loading payloads.
@@ -4276,8 +4312,12 @@ pub async fn open_ref_view_from_root_for_refs(
 ) -> Result<CapsuleRefView> {
     let (heads, active) =
         capture_selected_ref_heads(router, snapshot.record().root(), ref_names).await?;
-    let visible = materialize_visible_ref_heads(snapshot.record().root(), &heads, &active)
-        .map_err(metadata_control_error)?;
+    let visible = crab_metadata::capsule_protocol::materialize_ref_tips(
+        snapshot.record().root(),
+        &heads,
+        &active,
+    )
+    .map_err(metadata_control_error)?;
     Ok(CapsuleRefView {
         root: snapshot,
         refs: visible
@@ -4416,7 +4456,7 @@ async fn materialize_push_ref_heads(
     router: &StoreLayout<Store>,
     root: &crab_metadata::capsule_protocol::RepositoryRoot,
     heads: Vec<crab_metadata::capsule_protocol::CapsuleRefHead>,
-) -> Result<crab_metadata::capsule_protocol::VisibleRefHeads> {
+) -> Result<crab_metadata::capsule_protocol::RefTips> {
     let heads = heads
         .into_iter()
         .filter(|head| head.ref_epoch() == root.ref_epoch())
@@ -4432,7 +4472,8 @@ async fn materialize_push_ref_heads(
             ));
         }
     }
-    materialize_visible_ref_heads(root, &heads, &active).map_err(metadata_control_error)
+    crab_metadata::capsule_protocol::materialize_ref_tips(root, &heads, &active)
+        .map_err(metadata_control_error)
 }
 
 /// Load the immutable objects named by one already authenticated root.
@@ -4985,7 +5026,7 @@ async fn assemble_layered_control_view(
     let visible_ref_transactions = visible.transactions;
     let ref_frontiers = visible.frontiers;
     let pointers = visible.pointers;
-    admit_frontier(&pointers, limits)?;
+    let frontier_bytes = admit_frontier(&pointers, limits)?;
     // Each validated ref contains a unique subset of the admitted global
     // frontier, so its sum cannot overflow the already checked byte total.
     let ref_frontier_bytes = ref_frontiers
@@ -5023,15 +5064,33 @@ async fn assemble_layered_control_view(
             .iter()
             .map(|pointer| (pointer.size(), pointer.transaction_ids().len())),
     );
+    // Reuse small leaf suffixes already read for counts. Bound decoded
+    // placement independently so it cannot displace visibility read-ahead.
+    let headroom = limits.max_frontier_bytes - frontier_bytes;
+    let mut remaining = headroom.min(8 << 20);
+    let mut placement_bytes = (headroom - remaining).min(4 << 20);
     let loaded = futures_util::stream::iter(pointers.iter().cloned().zip(inline).map(
-        |(pointer, inline)| async move {
-            if inline {
-                let run = load_run(router, &pointer).await?;
-                let (control, capsules) = run.verified_controls()?;
-                Ok::<_, ReadError>((control, capsules, Some(run.bytes().clone())))
-            } else {
-                let (control, capsules) =
-                    if matches!(read, ControlRead::Git | ControlRead::TipBoundFetch) {
+        |(pointer, inline)| {
+            let placement = matches!(read, ControlRead::TipBoundFetch)
+                && expected_refs.len() == 1
+                && pointer.level() == 0
+                && pointer.control_size() <= placement_bytes.min(16 << 10);
+            if placement {
+                placement_bytes -= pointer.control_size();
+            }
+            async move {
+                if inline {
+                    let run = load_run(router, &pointer).await?;
+                    let (control, capsules) = run.verified_controls()?;
+                    Ok::<_, ReadError>((control, capsules, Some(run.bytes().clone())))
+                } else {
+                    let (control, capsules) = if placement {
+                        crab_metadata::capsule_protocol::load_capsule_run_fetch_control(
+                            router, &pointer,
+                        )
+                        .await
+                        .map_err(metadata_control_error)?
+                    } else if matches!(read, ControlRead::Git | ControlRead::TipBoundFetch) {
                         crab_metadata::capsule_protocol::load_capsule_run_git_control(
                             router, &pointer,
                         )
@@ -5040,7 +5099,8 @@ async fn assemble_layered_control_view(
                     } else {
                         load_run_control(router, &pointer).await?
                     };
-                Ok((control, capsules, None))
+                    Ok((control, capsules, None))
+                }
             }
         },
     ))
@@ -5049,7 +5109,17 @@ async fn assemble_layered_control_view(
     .await?;
     let mut runs = BTreeMap::new();
     let mut capsule_run_bytes = BTreeMap::new();
-    for (control, capsules, bytes) in loaded {
+    // A single advertised branch selects its own transitions. Multiple refs
+    // keep exact reads so a fetch never preloads other branches' object sets.
+    for (control, mut capsules, bytes) in loaded {
+        if matches!(read, ControlRead::TipBoundFetch)
+            && expected_refs.len() == 1
+            && let [capsule] = capsules.as_mut_slice()
+            && let [edit] = capsule.transaction().edits()
+            && expected_refs.contains_key(edit.ref_name())
+        {
+            capsule.coalesce_transition(&mut remaining);
+        }
         let hash = control.hash().to_owned();
         // Ref-only runs have no pack source; validate the source boundary
         // only when this run actually contributes Git members.
@@ -5674,7 +5744,7 @@ async fn load_layered_checkpoint_control(
         })
 }
 
-fn admit_frontier(pointers: &[CapsulePointer], limits: CapsuleReadLimits) -> Result<()> {
+fn admit_frontier(pointers: &[CapsulePointer], limits: CapsuleReadLimits) -> Result<u64> {
     let mut total = 0u64;
     for pointer in pointers {
         if pointer.size() > limits.max_capsule_bytes {
@@ -5696,7 +5766,7 @@ fn admit_frontier(pointers: &[CapsulePointer], limits: CapsuleReadLimits) -> Res
             });
         }
     }
-    Ok(())
+    Ok(total)
 }
 
 // Read consumers classify corrupt captured state separately from metadata I/O.

@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 mod base_verification;
 mod format_upgrade;
-pub use format_upgrade::upgrade_repository_format;
+pub use format_upgrade::{upgrade_linked_refs, upgrade_repository_format};
 mod scratch;
 pub use scratch::{
     repack_capsule_checkpoint_from_receipt_with_scratch_limit,

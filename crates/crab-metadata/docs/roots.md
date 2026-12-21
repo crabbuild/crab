@@ -38,6 +38,25 @@ Git objects. A paused old writer's previous-epoch head cannot become visible
 afterward. Retry observes the committed format-2 root; serving never performs
 migration or resets data.
 
+## Capture linked ref history
+
+[Standalone format 3](../../crab-cli/docs/storage.md#defer-compaction-on-a-standalone-test-remote)
+keeps up to three leaf pointers in each committed or prepared state. The
+next leaf stores that full page under the ref name in its authenticated run
+footer. The head records how many older leaves precede its inline pointers.
+Both states, the grant and the ref identity share one 4 KiB encoded limit.
+
+A stable capture resolves the activation first. It follows only the visible
+state, verifying footer hashes, run identities and transaction order back to
+the checkpoint. A checkpoint can split a page. The selected suffix excludes
+the checkpointed prefix, including after the next append. Missing pages,
+repeated transactions and inconsistent checkpoint positions fail closed.
+Resolved pointers stay out of serialized heads and checkpoint caches.
+
+GC marks the same physical runs as the captured Git and pointer views.
+Each page lives inside its successor run. A checkpoint retains the previous
+sources through its immutable history segment before replacing the root by CAS.
+
 ## Classify literal Git blobs
 
 Format 2 authenticates ordinary pointer-shaped Git blobs by exact SHA-1 OID and
@@ -59,7 +78,8 @@ native or LFS payloads never become ordinary content.
 
 | Object | Write version | Read versions |
 | --- | --- | --- |
-| Root envelope (`CRBROOT1`) and pointer catalog (`CRBCAT01`) | 2 for new objects | 1 and 2 |
+| Root envelope (`CRBROOT1`) | 2 by default, 3 after opt-in | 1, 2 and 3 |
+| Pointer catalog (`CRBCAT01`) | 2 | 1 and 2 |
 | Run catalog directories | 2 | Tagged 1 and current 2 |
 | Capsules (`CRBCAPS1`), checkpoints (`CRBCKP01`) and runs (`CRBRUN01`) | 1 | 1 |
 | Transactions, ref heads, history, admission and visibility | 1 | 1 |

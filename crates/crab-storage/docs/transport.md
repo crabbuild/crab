@@ -55,8 +55,18 @@ routes and admission/observation wrappers preserve the prefix's proof.
 entries by store instance, bound transport target, path and exact range of at
 most 64 KiB. Routed and staged prefixes are never retained.
 
-Every hit runs the
-caller's verifier again; a rejected hit is dropped and the origin answers.
+Direct protocol v2 fetches also enable `with_local_capsules` for the selected
+repository. The [cache adapter](../../crab-cache-store/src/capsule_control.rs)
+opens one local history file on demand. It batches up to 65,536 exact
+immutable capsule ranges or 64 MiB including their keys, subject to the
+local cache budget. Each key binds the selected physical target, authority
+namespace, path and byte offsets. CDN routes retain their own viewer checks.
+
+Each new fetch still reads current authority and obtains read admission.
+Every hit runs the caller's verifier again. A missing or rejected entry
+falls back to the provider. After successful serving, a changed batch can
+replace the previous file. Concurrent fills may lose cache hits. They
+cannot publish a ref or supply its version token.
 Retained bytes can outlive the origin object, so strict presence proofs use
 `without_cdn_route`, which drops both edge routes and retention.
 

@@ -796,6 +796,10 @@ impl RemoteGitRepository {
             }
             result.map(|()| unique)
         };
+        let operation = match &result {
+            Ok(selected) => operation.with_response_read_ahead(selected),
+            Err(_) => operation,
+        };
         // Keep propagation inside this scope so every generation failure still
         // reaches explicit locator-session closure with its semantic error.
         let result = async {
@@ -2842,7 +2846,7 @@ async fn try_reuse_exact_pack(
     allowed_external_bases: &[ObjectId],
     cancellation: &CancellationToken,
 ) -> Result<Option<GeneratedPack>> {
-    let inventories = repository.exact_pack_reuse_inventory();
+    let inventories = repository.exact_pack_reuse_inventory(object_ids);
     let exact_pack_count = inventories.len();
     for inventory in inventories {
         if inventory.object_count != object_ids.len() as u64 {

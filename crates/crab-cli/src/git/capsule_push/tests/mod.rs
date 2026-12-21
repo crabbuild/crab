@@ -447,7 +447,13 @@ async fn force_rewrite_without_local_remote_tip_preserves_policy_and_visibility(
         let divergent = commit(&contender, "divergent");
         let git_dir = contender.join(".git");
         assert_eq!(
-            is_ancestor(&git_dir, &second, &divergent).unwrap(),
+            is_ancestor(
+                &git_dir,
+                &local_objects(&git_dir).unwrap(),
+                &second,
+                &divergent
+            )
+            .unwrap(),
             None,
             "{name}"
         );
@@ -570,8 +576,13 @@ fn missing_remote_tip_requests_refresh_instead_of_internal_failure() {
     let tip = commit(source.path(), "tip");
 
     assert_eq!(
-        is_ancestor(&source.path().join(".git"), &"f".repeat(40), &tip)
-            .expect("missing object is a normal refresh condition"),
+        is_ancestor(
+            &source.path().join(".git"),
+            &local_objects(&source.path().join(".git")).unwrap(),
+            &"f".repeat(40),
+            &tip
+        )
+        .expect("missing object is a normal refresh condition"),
         None
     );
 }
@@ -589,8 +600,12 @@ fn direct_parent_proves_fast_forward() {
     let child = commit(source.path(), "child");
     let git_dir = source.path().join(".git");
 
-    assert!(has_direct_parent(&git_dir, &parent, &child));
-    assert_eq!(is_ancestor(&git_dir, &parent, &child).unwrap(), Some(true));
+    let objects = local_objects(&git_dir).unwrap();
+    assert!(has_direct_parent(&objects, &parent, &child));
+    assert_eq!(
+        is_ancestor(&git_dir, &objects, &parent, &child).unwrap(),
+        Some(true)
+    );
 
     git(source.path(), &["branch", "side", &parent]);
     git(source.path(), &["checkout", "side"]);
@@ -602,10 +617,10 @@ fn direct_parent_proves_fast_forward() {
     git(source.path(), &["merge", "--no-ff", "--no-edit", "side"]);
     let merge = git(source.path(), &["rev-parse", "HEAD"]);
 
-    assert!(has_direct_parent(&git_dir, &child, &merge));
-    assert!(has_direct_parent(&git_dir, &second_parent, &merge));
+    assert!(has_direct_parent(&objects, &child, &merge));
+    assert!(has_direct_parent(&objects, &second_parent, &merge));
     assert_eq!(
-        is_ancestor(&git_dir, &second_parent, &merge).unwrap(),
+        is_ancestor(&git_dir, &objects, &second_parent, &merge).unwrap(),
         Some(true)
     );
 }
@@ -627,8 +642,9 @@ fn direct_parent_uses_physical_history_despite_local_overrides() {
     std::fs::write(git_dir.join("shallow"), format!("{child}\n")).unwrap();
     std::fs::write(git_dir.join("info/grafts"), format!("{child} {root}\n")).unwrap();
 
-    assert!(has_direct_parent(&git_dir, &parent, &child));
-    assert!(!has_direct_parent(&git_dir, &root, &child));
+    let objects = local_objects(&git_dir).unwrap();
+    assert!(has_direct_parent(&objects, &parent, &child));
+    assert!(!has_direct_parent(&objects, &root, &child));
 }
 
 #[test]
@@ -652,7 +668,8 @@ fn direct_parent_requires_authenticated_commit_bodies() {
     std::fs::remove_file(loose(&child)).unwrap();
     std::fs::copy(loose(&other), loose(&child)).unwrap();
 
-    assert!(!has_direct_parent(&git_dir, &parent, &child));
+    let objects = local_objects(&git_dir).unwrap();
+    assert!(!has_direct_parent(&objects, &parent, &child));
 }
 
 #[test]
@@ -672,14 +689,15 @@ fn non_direct_ancestry_and_divergence_keep_the_git_graph_check() {
     let side_tip = commit(source.path(), "side");
     let git_dir = source.path().join(".git");
 
-    assert!(!has_direct_parent(&git_dir, &root, &main_descendant));
+    let objects = local_objects(&git_dir).unwrap();
+    assert!(!has_direct_parent(&objects, &root, &main_descendant));
     assert_eq!(
-        is_ancestor(&git_dir, &root, &main_descendant).unwrap(),
+        is_ancestor(&git_dir, &objects, &root, &main_descendant).unwrap(),
         Some(true)
     );
-    assert!(!has_direct_parent(&git_dir, &main_tip, &side_tip));
+    assert!(!has_direct_parent(&objects, &main_tip, &side_tip));
     assert_eq!(
-        is_ancestor(&git_dir, &main_tip, &side_tip).unwrap(),
+        is_ancestor(&git_dir, &objects, &main_tip, &side_tip).unwrap(),
         Some(false)
     );
 }
@@ -898,7 +916,7 @@ async fn exact_pack_lfs_absence_matches_range_discovery() {
             git(source.path(), &["replace", &original, &replacement]);
         }
         let remote_refs = BTreeMap::from([("refs/heads/main".to_owned(), old.clone())]);
-        let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
+        let excluded = pack_exclusions(&local_objects(&git_dir).unwrap(), &remote_refs, false);
         let prepared = prepare_git_packs(
             &git_dir,
             &remote_refs,
@@ -956,7 +974,7 @@ async fn fast_forward_visibility_reuses_proven_ancestry_for_empty_removals() {
         new_sha: new_oid.clone(),
         force: false,
     }];
-    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
+    let excluded = pack_exclusions(&local_objects(&git_dir).unwrap(), &remote_refs, false);
     let prepared = prepare_git_packs(
         &git_dir,
         &remote_refs,
@@ -979,7 +997,7 @@ async fn fast_forward_visibility_reuses_proven_ancestry_for_empty_removals() {
         (multi.as_slice(), false),
         (updates.as_slice(), true),
     ] {
-        let excluded = pack_exclusions(&git_dir, &remote_refs, full_graph).unwrap();
+        let excluded = pack_exclusions(&local_objects(&git_dir).unwrap(), &remote_refs, full_graph);
         let unproven = prepare_git_packs(
             &git_dir,
             &remote_refs,
@@ -1069,7 +1087,7 @@ async fn sibling_ref_objects_are_not_used_as_a_fast_forward_visibility_delta() {
         force: false,
     }];
 
-    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
+    let excluded = pack_exclusions(&local_objects(&git_dir).unwrap(), &remote_refs, false);
     let prepared = prepare_git_packs(
         &git_dir,
         &remote_refs,
@@ -1246,7 +1264,7 @@ async fn full_graph_pack_contains_more_history_than_incremental_pack() {
         force: false,
     }];
 
-    let excluded = pack_exclusions(&git_dir, &remote_refs, false).unwrap();
+    let excluded = pack_exclusions(&local_objects(&git_dir).unwrap(), &remote_refs, false);
     let incremental = prepare_git_packs(
         &git_dir,
         &remote_refs,
@@ -1534,6 +1552,9 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         max_capsule_bytes: 16 * 1024 * 1024,
         max_frontier_bytes: 16 * 1024 * 1024,
     };
+    // Each cold read must capture a fresh view. Share the construction site
+    // so debug builds don't reserve a large future per read on the test stack.
+    let open_view = || Box::pin(crab_read::capsule_protocol::open_view(&layout, limits));
     let initial_view = crab_read::capsule_protocol::open_view_from_root(&layout, root, limits)
         .await
         .expect("open initial view");
@@ -1589,16 +1610,12 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         first_requests <= 20,
         "first push used {first_requests} requests"
     );
-    let committed = crab_read::capsule_protocol::open_view(&layout, limits)
-        .await
-        .expect("open committed first push");
+    let committed = open_view().await.expect("open committed first push");
     assert_eq!(committed.refs()["refs/heads/main"], first);
 
     let destination = tempfile::tempdir().expect("destination repository");
     git(destination.path(), &["init", "--bare"]);
-    let view = crab_read::capsule_protocol::open_view(&layout, limits)
-        .await
-        .expect("open first generation");
+    let view = open_view().await.expect("open first generation");
     crab_read::capsule_protocol::install_git_packs(&view, destination.path(), 16 * 1024 * 1024)
         .await
         .expect("install first pack");
@@ -1631,20 +1648,20 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
     // Count below the storage facade so direct admission, cleanup and any
     // clock probes cannot silently escape the ordinary push budget.
     assert_eq!(backend.request_count(), 8, "{:?}", backend.requests());
-    let committed = crab_read::capsule_protocol::open_view(&layout, limits)
-        .await
-        .expect("open committed second push");
+    let committed = open_view().await.expect("open committed second push");
     assert_eq!(committed.refs()["refs/heads/main"], second);
     assert_eq!(committed.capsules().len(), 2);
 
     let before_repack = observer.count();
-    let repack = crate::cmd::repack::run_repack_from_root(
+    // Repack and GC each capture a full repository view. Keep their futures
+    // off the push fixture's stack on native debug test runners.
+    let repack = Box::pin(crate::cmd::repack::run_repack_from_root(
         &store,
         "repos/test",
         committed.root_snapshot().clone(),
         false,
         &CancellationToken::new(),
-    )
+    ))
     .await
     .expect("checkpoint repack");
     assert_eq!(repack.packs_before, 2);
@@ -1702,9 +1719,7 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
 
     let fresh = tempfile::tempdir().expect("fresh clone target");
     git(fresh.path(), &["init", "--bare"]);
-    let view = crab_read::capsule_protocol::open_view(&layout, limits)
-        .await
-        .expect("open checkpoint and delta");
+    let view = open_view().await.expect("open checkpoint and delta");
     assert!(view.layered_checkpoint().is_some());
     assert_eq!(view.capsules().len(), 1);
     crab_read::capsule_protocol::install_git_packs_from_store(
@@ -1727,7 +1742,7 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         .put(&orphan, Bytes::from_static(b"unreachable capsule"))
         .await
         .expect("write GC orphan");
-    let gc = crate::cmd::gc::run_repo_remote_gc(
+    let gc = Box::pin(crate::cmd::gc::run_repo_remote_gc(
         &crate::cmd::gc::GcArgs {
             force: true,
             yes: true,
@@ -1739,7 +1754,7 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         &CancellationToken::new(),
         std::time::Duration::ZERO,
         None,
-    )
+    ))
     .await
     .expect("capsule-protocol GC");
     assert_eq!(gc.packs_deleted, 0);
@@ -1751,15 +1766,9 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         .await
         .expect("root after GC");
     assert!(root.record().root().gc_fence().is_none());
-    crab_read::capsule_protocol::open_view(
-        &layout,
-        crab_read::capsule_protocol::CapsuleReadLimits {
-            max_capsule_bytes: 16 * 1024 * 1024,
-            max_frontier_bytes: 16 * 1024 * 1024,
-        },
-    )
-    .await
-    .expect("GC preserves every referenced checkpoint and capsule");
+    open_view()
+        .await
+        .expect("GC preserves every referenced checkpoint and capsule");
     assert!(
         repack_requests <= 12,
         "repack used {repack_requests} requests: {repack_operations:?}"
@@ -1797,8 +1806,7 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
         dst: "refs/heads/main".to_owned(),
     };
     let cancel = CancellationToken::new();
-    for index in 0..32 {
-        commit(source.path(), &format!("version {index}"));
+    let push = async |staging: Option<&Arc<StagingAreaReadOnly>>| {
         let (result, _) = run(
             &config,
             std::slice::from_ref(&spec),
@@ -1806,7 +1814,7 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
             &router,
             None,
             &[],
-            None,
+            staging,
             None,
             None,
             &cancel,
@@ -1814,52 +1822,46 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
         .await
         .unwrap();
         assert!(result.all_ok());
+    };
+    let stage = async |bytes: &[u8], message: &str| {
+        let staging_root = source.path().join(".crab/staging");
+        let staging = crab_staging::StagingArea::open(staging_root.clone())
+            .await
+            .unwrap();
+        let staged = stage_reader_streaming(
+            &mut std::io::Cursor::new(bytes),
+            Path::new("model.bin"),
+            &staging,
+            StreamStageProgress::default(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        staging
+            .delegate_publication(&[(&staged.batch_id, Path::new("model.bin"))])
+            .unwrap();
+        let pointer = crab_types::pointer::Pointer {
+            file_hash: staged.file_hash,
+            size: staged.size,
+            shard_hint: None,
+        };
+        std::fs::write(source.path().join("model.bin"), pointer.serialize()).unwrap();
+        git(source.path(), &["add", "model.bin"]);
+        git(source.path(), &["commit", "-m", message]);
+        staging.close().await.unwrap();
+        let staging = Arc::new(StagingAreaReadOnly::open(staging_root).await.unwrap());
+        (pointer, staging)
+    };
+    for index in 0..32 {
+        commit(source.path(), &format!("version {index}"));
+        push(None).await;
     }
     let before = crab_metadata::capsule_protocol::load_root(&layout)
         .await
         .unwrap();
     assert!(before.record().root().checkpoint().is_none());
-    let staging_root = source.path().join(".crab/staging");
-    let staging = crab_staging::StagingArea::open(staging_root.clone())
-        .await
-        .unwrap();
-    let staged = stage_reader_streaming(
-        &mut std::io::Cursor::new(b"checkpoint payload"),
-        Path::new("model.bin"),
-        &staging,
-        StreamStageProgress::default(),
-        &cancel,
-    )
-    .await
-    .unwrap();
-    staging
-        .delegate_publication(&[(&staged.batch_id, Path::new("model.bin"))])
-        .unwrap();
-    let pointer = crab_types::pointer::Pointer {
-        file_hash: staged.file_hash,
-        size: staged.size,
-        shard_hint: None,
-    };
-    std::fs::write(source.path().join("model.bin"), pointer.serialize()).unwrap();
-    git(source.path(), &["add", "model.bin"]);
-    git(source.path(), &["commit", "-m", "managed payload"]);
-    staging.close().await.unwrap();
-    let staging = Arc::new(StagingAreaReadOnly::open(staging_root).await.unwrap());
-    let (result, _) = run(
-        &config,
-        std::slice::from_ref(&spec),
-        &store,
-        &router,
-        None,
-        &[],
-        Some(&staging),
-        None,
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap();
-    assert!(result.all_ok());
+    let (pointer, staging) = Box::pin(stage(b"checkpoint payload", "managed payload")).await;
+    push(Some(&staging)).await;
     assert!(
         crab_metadata::capsule_protocol::load_root(&layout)
             .await
@@ -1872,71 +1874,19 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
     );
     for index in 33..128 {
         commit(source.path(), &format!("version {index}"));
-        let (result, _) = run(
-            &config,
-            std::slice::from_ref(&spec),
-            &store,
-            &router,
-            None,
-            &[],
-            None,
-            None,
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap();
-        assert!(result.all_ok());
+        push(None).await;
     }
     drop(staging);
-    let staging_root = source.path().join(".crab/staging");
-    let staging = crab_staging::StagingArea::open(staging_root.clone())
-        .await
-        .unwrap();
-    let staged = stage_reader_streaming(
-        &mut std::io::Cursor::new(b"later checkpoint payload"),
-        Path::new("model.bin"),
-        &staging,
-        StreamStageProgress::default(),
-        &cancel,
-    )
-    .await
-    .unwrap();
-    staging
-        .delegate_publication(&[(&staged.batch_id, Path::new("model.bin"))])
-        .unwrap();
-    let later_pointer = crab_types::pointer::Pointer {
-        file_hash: staged.file_hash,
-        size: staged.size,
-        shard_hint: None,
-    };
-    std::fs::write(source.path().join("model.bin"), later_pointer.serialize()).unwrap();
-    git(source.path(), &["add", "model.bin"]);
-    git(
-        source.path(),
-        &["commit", "-m", "managed payload after four tiers"],
-    );
+    let (_, staging) = Box::pin(stage(
+        b"later checkpoint payload",
+        "managed payload after four tiers",
+    ))
+    .await;
     let tip = git(source.path(), &["rev-parse", "HEAD"]);
-    staging.close().await.unwrap();
-    let staging = Arc::new(StagingAreaReadOnly::open(staging_root).await.unwrap());
-    let (result, _) = run(
-        &config,
-        std::slice::from_ref(&spec),
-        &store,
-        &router,
-        None,
-        &[],
-        Some(&staging),
-        None,
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap();
+    push(Some(&staging)).await;
     let after = crab_metadata::capsule_protocol::load_root(&layout)
         .await
         .unwrap();
-    assert!(result.all_ok());
     assert!(after.record().root().checkpoint().is_some());
     let visible = crab_read::capsule_protocol::read_visible_refs(&layout)
         .await
@@ -1946,21 +1896,7 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
     // A later head rebases onto that checkpoint; Xet discovery needs current
     // catalog authority rather than replaying it through the older Git base.
     commit(source.path(), "after checkpoint");
-    let (result, _) = run(
-        &config,
-        &[spec],
-        &store,
-        &router,
-        None,
-        &[],
-        None,
-        None,
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap();
-    assert!(result.all_ok());
+    push(None).await;
     let admission = crate::maintenance::GcWriterLeases::acquire(
         &store,
         layout.global_prefix(),
@@ -1969,26 +1905,25 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
     )
     .await
     .unwrap();
-    admission
-        .run(async {
-            let (delta, _) = super::super::xet_publication::prepare_delta(
-                &layout,
-                &before,
-                &[pointer],
-                None,
-                None,
-                None,
-                4,
-                true,
-                None,
-                &cancel,
-            )
-            .await?;
-            assert!(delta.is_empty());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    Box::pin(admission.run(async {
+        let (delta, _) = super::super::xet_publication::prepare_delta(
+            &layout,
+            &before,
+            &[pointer],
+            None,
+            None,
+            None,
+            4,
+            true,
+            None,
+            &cancel,
+        )
+        .await?;
+        assert!(delta.is_empty());
+        Ok(())
+    }))
+    .await
+    .unwrap();
     for domain in [layout.global_prefix(), layout.repo_prefix()] {
         let sweep = crab_coordination::GcFenceLease::acquire_sweep(
             layout.store().inner(),
@@ -2424,6 +2359,97 @@ async fn branch_grant_reuses_admission_but_verifies_capsules_without_a_checksum(
     exercise_direct_pushes(false, true).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_resumes_registered_grant_and_rejects_a_stale_receipt() {
+    exercise_direct_pushes(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_stream_cannot_acknowledge_a_repeated_oid_after_restore() {
+    use crab_coordination::{GcFenceLease, gc_fence::DEFAULT_GC_FENCE_TTL};
+    use crab_write::capsule_protocol::{begin_restore, end_gc, initialize, open_root};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Writer"]);
+    git(repo, &["config", "user.email", "writer@example.invalid"]);
+    let store = crate::storage::store::Store::new(Arc::new(InMemory::new()));
+    let router = crate::storage::StoreLayout::new(store.clone(), "repos/restore".into());
+    let layout =
+        crab_storage::StoreLayout::new(store.as_storage().clone(), router.repo_prefix().into());
+    let dst = "refs/heads/main";
+    let cfg = PushConfig {
+        direct_ref_grants: true,
+        git_dir: Some(repo.join(".git")),
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    let spec = |message| PushSpec {
+        src: commit(repo, message),
+        dst: dst.into(),
+        force: false,
+    };
+    initialize(&layout, &"1".repeat(64), dst).await.unwrap();
+    for message in ["initial", "register"] {
+        let (result, _) = Box::pin(run(
+            &cfg,
+            &[spec(message)],
+            &store,
+            &router,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            &cancel,
+        ))
+        .await
+        .unwrap();
+        assert!(result.all_ok());
+    }
+    Box::pin(crab_remote::checkpoint::publish_capsule_checkpoint(
+        &layout,
+        0,
+        16 << 20,
+        &cancel,
+    ))
+    .await
+    .unwrap();
+    let mut pin = None;
+    let next = spec("after checkpoint");
+    for _ in 0..2 {
+        assert!(
+            stream_update(&mut pin, &cfg, &next, &router, &[], &cancel)
+                .await
+                .unwrap()
+                .all_ok()
+        );
+    }
+    let sweep = GcFenceLease::acquire_sweep(
+        layout.store().inner(),
+        layout.repo_prefix(),
+        DEFAULT_GC_FENCE_TTL,
+    )
+    .await
+    .unwrap();
+    let fenced = begin_restore(
+        &layout,
+        open_root(&layout).await.unwrap(),
+        crab_metadata::capsule_protocol::GcFence::new("f".repeat(64), 1).unwrap(),
+        "e".repeat(64),
+    )
+    .await
+    .unwrap();
+    let restored = end_gc(&layout, fenced, &"f".repeat(64)).await.unwrap();
+    sweep.release().await.unwrap();
+    assert_ne!(restored.record().root().refs()[dst], next.src);
+    let repeated = stream_update(&mut pin, &cfg, &next, &router, &[], &cancel).await;
+    pin.unwrap().release().await.unwrap();
+    assert!(matches!(repeated, Err(CrabError::CasConflict { path, .. })
+        if path == layout.capsule_root_path().to_string()));
+}
+
 async fn exercise_direct_pushes(stream: bool, grants: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();
@@ -2494,8 +2520,13 @@ async fn exercise_direct_pushes(stream: bool, grants: bool) {
         }
         return;
     }
-    let mut pin = PinnedGitRoot::open(layout.clone()).await.unwrap().unwrap();
-    for version in 2..=16 {
+    let mut pin = if grants {
+        one_shot(&spec(commit(repo, "register"))).await;
+        None
+    } else {
+        Some(PinnedGitRoot::open(layout.clone()).await.unwrap().unwrap())
+    };
+    for version in 2..=if grants { 4 } else { 16 } {
         let next = spec(commit(repo, &format!("version {version}")));
         backend.reset();
         assert!(
@@ -2512,7 +2543,11 @@ async fn exercise_direct_pushes(stream: bool, grants: bool) {
         } else {
             assert_eq!(
                 calls,
-                if version == 2 { 4 } else { 3 },
+                if version == 2 {
+                    if grants { 5 } else { 4 }
+                } else {
+                    3
+                },
                 "{:?}",
                 backend.requests()
             );
@@ -2529,7 +2564,7 @@ async fn exercise_direct_pushes(stream: bool, grants: bool) {
             .unwrap()
             .all_ok()
     );
-    pin.release().await.unwrap();
+    pin.unwrap().release().await.unwrap();
     let view = crab_read::capsule_protocol::open_ref_view_from_root_for_push(
         &layout,
         crab_write::capsule_protocol::open_root(&layout)
@@ -2567,6 +2602,7 @@ fn small_pack_matches_git_for_nested_changes_and_duplicate_blobs() {
         let mut objects = Some(small_pack::Objects::default());
         let candidates = incoming_native_candidates(
             &repo.join(".git"),
+            &local_objects(&repo.join(".git")).unwrap(),
             std::slice::from_ref(&change),
             std::slice::from_ref(&first),
             &cancel,
@@ -2603,4 +2639,225 @@ fn small_pack_matches_git_for_nested_changes_and_duplicate_blobs() {
             .collect::<BTreeSet<_>>(),
         expected.lines().map(str::to_owned).collect()
     );
+}
+
+#[test]
+fn small_pack_includes_merge_side_history_and_declines_hidden_pointers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Writer"]);
+    git(repo, &["config", "user.email", "writer@example.invalid"]);
+    let first = commit(repo, "base");
+    let lfs = crab_git::lfs_pointer::LfsPointer {
+        oid: [3; 32],
+        size: 4096,
+        extensions: vec![],
+    };
+    let native = crab_types::pointer::Pointer {
+        file_hash: [7; 32],
+        size: 1234,
+        shard_hint: Some([8; 32]),
+    };
+    for (label, body) in [
+        ("ordinary", vec![9; 128 * 1024]),
+        ("native", native.serialize()),
+        ("lfs", lfs.serialize()),
+        ("oversized", vec![9; 4 * 1024 * 1024 + 1]),
+    ] {
+        git(repo, &["checkout", "-B", label, &first]);
+        std::fs::write(repo.join("transient"), body).unwrap();
+        git(repo, &["add", "transient"]);
+        if label == "ordinary" {
+            for name in [
+                "generated-a",
+                "generated-b",
+                "generated-c",
+                "generated-d",
+                "generated-e",
+                "generated-f",
+            ] {
+                let body = name.repeat(256 * 1024);
+                std::fs::write(repo.join(name), body).unwrap();
+                git(repo, &["add", name]);
+            }
+        }
+        git(repo, &["commit", "-m", "side"]);
+        git(repo, &["rm", "transient"]);
+        std::fs::write(repo.join("kept"), label).unwrap();
+        git(repo, &["add", "kept"]);
+        git(repo, &["commit", "-m", "remove"]);
+        git(repo, &["checkout", "-B", "main", &first]);
+        git(repo, &["merge", "--no-ff", "-m", "merge", label]);
+        let tip = git(repo, &["rev-parse", "HEAD"]);
+        let mut objects = Some(small_pack::Objects::default());
+        let cancel = CancellationToken::new();
+        let pointers = incoming_native_candidates(
+            &repo.join(".git"),
+            &local_objects(&repo.join(".git")).unwrap(),
+            &[RefUpdate {
+                ref_name: "refs/heads/main".into(),
+                old_sha: Some(first.clone()),
+                new_sha: tip.clone(),
+                force: false,
+            }],
+            std::slice::from_ref(&first),
+            &cancel,
+            &mut objects,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pointers.len(), usize::from(label == "native"));
+        let prepared = objects.and_then(|o| o.prepare(0, &cancel).unwrap());
+        if label != "ordinary" {
+            assert!(prepared.is_none(), "{label}");
+            continue;
+        }
+        let prepared = prepared.unwrap();
+        let expected = git(
+            repo,
+            &[
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                &tip,
+                &format!("^{first}"),
+            ],
+        );
+        assert_eq!(
+            prepared
+                .visibility_objects
+                .unwrap()
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect::<BTreeSet<_>>(),
+            expected.lines().map(str::to_owned).collect()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_refs_recover_across_checkpoint_races_and_gc() {
+    use crab_read::capsule_protocol::{
+        CapsuleReadLimits, open_view, open_view_from_root_with_metadata,
+    };
+    use crab_remote::{checkpoint, repository_gc};
+    use std::time::{Duration, SystemTime};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Writer"]);
+    git(repo, &["config", "user.email", "writer@example.invalid"]);
+    let store = crate::storage::store::Store::new(Arc::new(InMemory::new()));
+    let router = crate::storage::StoreLayout::new(store.clone(), "repos/history".into());
+    let layout =
+        crab_storage::StoreLayout::new(store.as_storage().clone(), router.repo_prefix().into());
+    let dst = "refs/heads/main";
+    let cfg = PushConfig {
+        direct_ref_grants: true,
+        git_dir: Some(repo.join(".git")),
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    let push = async |version: usize| {
+        let src = commit(repo, &format!("version {version}"));
+        let spec = PushSpec {
+            src: src.clone(),
+            dst: dst.into(),
+            force: false,
+        };
+        let (result, _) = Box::pin(run(
+            &cfg,
+            &[spec],
+            &store,
+            &router,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            &cancel,
+        ))
+        .await
+        .unwrap();
+        assert!(result.all_ok());
+        src
+    };
+    let limit = 16 * 1024 * 1024;
+    let limits = CapsuleReadLimits {
+        max_capsule_bytes: limit,
+        max_frontier_bytes: limit,
+    };
+    let base = crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), dst)
+        .await
+        .unwrap();
+    let initial = push(0).await;
+    let upgraded = Box::pin(checkpoint::upgrade_linked_refs(&layout, limit, &cancel))
+        .await
+        .unwrap();
+    assert_eq!(upgraded.record().root().format(), 3);
+    assert_ne!(
+        upgraded.record().root().ref_epoch(),
+        base.record().root().ref_epoch()
+    );
+    assert_eq!(
+        open_view(&layout, limits).await.unwrap().refs()[dst],
+        initial
+    );
+    assert_eq!(
+        Box::pin(checkpoint::upgrade_linked_refs(&layout, limit, &cancel))
+            .await
+            .unwrap()
+            .record()
+            .digest(),
+        upgraded.record().digest()
+    );
+    for i in 1..=5 {
+        push(i).await;
+    }
+    let frozen = open_view_from_root_with_metadata(&layout, upgraded, limits)
+        .await
+        .unwrap();
+    for i in 6..=12 {
+        push(i).await;
+    }
+    let publish =
+        || checkpoint::publish_capsule_checkpoint_from_view(&layout, &frozen, 1, limit, &cancel);
+    assert!(Box::pin(publish()).await.unwrap().published);
+    assert!(!Box::pin(publish()).await.unwrap().published);
+    let tip = push(13).await;
+    let current = open_view(&layout, limits).await.unwrap();
+    assert_eq!(current.refs()[dst], tip);
+    assert_eq!(current.capsule_count().unwrap(), 8);
+    assert_eq!(frozen.capsule_count().unwrap(), 5);
+    let snapshot = current.git_snapshot().unwrap();
+    // Age all objects beyond grace so only genuine reachability protects them.
+    let scan = repository_gc::plan(
+        &layout,
+        repository_gc::Snapshot {
+            root: current.root().root(),
+            capsule_runs: current.capsule_run_pointers(),
+            manifest: &snapshot.manifest,
+            protected_keys: &Default::default(),
+            snapshot_at: SystemTime::now() + Duration::from_hours(2),
+            grace_period: repository_gc::MINIMUM_GRACE,
+            reader_retirement_time: None,
+            additional_objects: Vec::new(),
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    for run in current
+        .capsule_run_pointers()
+        .iter()
+        .chain(frozen.capsule_run_pointers())
+    {
+        assert!(
+            !scan
+                .candidate_paths()
+                .any(|key| key == &layout.capsule_path(run.hash()))
+        );
+    }
 }

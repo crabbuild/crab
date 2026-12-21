@@ -141,6 +141,8 @@ struct RunControlSections {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CapsuleRunFooter {
+    #[serde(default, skip_serializing_if = "super::RefHistory::is_empty")]
+    history: super::RefHistory,
     version: u32,
     level: u8,
     capsules: Vec<RunCapsuleLocation>,
@@ -180,6 +182,7 @@ pub struct CapsuleRun {
 /// Authenticated control-only view of one capsule run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapsuleRunControl {
+    pub(super) history: super::RefHistory,
     hash: String,
     object_size: u64,
     control_offset: u64,
@@ -523,6 +526,7 @@ impl CapsuleRunControl {
             control_size: object_size
                 .checked_sub(control_offset)
                 .ok_or_else(|| corrupt("capsule run control range is invalid"))?,
+            history: footer.history,
             level: footer.level,
             footer_hash,
             capsules: controls,
@@ -937,6 +941,16 @@ impl CapsuleControl {
     }
 
     #[cfg(feature = "storage")]
+    /// Share a bounded visibility read between header validation and a selected transition.
+    pub fn coalesce_transition(&mut self, remaining: &mut u64) {
+        if let Some(ControlVisibility::Paged(reader)) = &mut self.visibility
+            && let Some(reader) = Arc::get_mut(reader)
+        {
+            reader.coalesce_transition(remaining);
+        }
+    }
+
+    #[cfg(feature = "storage")]
     /// Validate captured scalar visibility bindings without loading object sets.
     ///
     /// Returns `None` when visibility is absent. Present visibility must be paged;
@@ -1095,7 +1109,7 @@ impl CapsuleControlLocation {
 impl CapsuleRun {
     /// Wrap one verified push capsule as a level-zero run.
     pub fn leaf(capsule: Capsule) -> Result<Self> {
-        Self::encode(0, vec![capsule], None)
+        Self::encode(0, vec![capsule], None, Default::default())
     }
 
     /// Wrap one verified push capsule with its exact Git object admission.
@@ -1105,7 +1119,24 @@ impl CapsuleRun {
     ) -> Result<Self> {
         let member_count = capsule.git_packs().len();
         let admission = CapsuleRunAdmission::from_member_oids(&member_oids, member_count)?;
-        Self::encode(0, vec![capsule], Some(admission))
+        Self::encode(0, vec![capsule], Some(admission), Default::default())
+    }
+
+    /// Bind the previous ref pages to this leaf's authenticated footer.
+    pub fn linked_leaf(
+        capsule: Capsule,
+        members: Option<Vec<Vec<[u8; 20]>>>,
+        history: super::RefHistory,
+    ) -> Result<Self> {
+        let admission = members
+            .map(|oids| CapsuleRunAdmission::from_member_oids(&oids, capsule.git_packs().len()))
+            .transpose()?;
+        Self::encode(0, vec![capsule], admission, history)
+    }
+
+    /// Check the page selected by a ref successor before publishing or repairing it.
+    pub fn ref_history(&self) -> &super::RefHistory {
+        &self.footer.history
     }
 
     /// Compact ordered adjacent runs without changing their capsule bytes.
@@ -1142,13 +1173,14 @@ impl CapsuleRun {
                 .ok_or_else(|| contract_error("capsule run member count overflowed"))?;
             capsules.extend(run.capsules);
         }
-        Self::encode(level, capsules, admission)
+        Self::encode(level, capsules, admission, Default::default())
     }
 
     fn encode(
         level: u8,
         capsules: Vec<Capsule>,
         admission: Option<CapsuleRunAdmission>,
+        history: super::RefHistory,
     ) -> Result<Self> {
         let RunMetadata {
             capacity,
@@ -1158,7 +1190,7 @@ impl CapsuleRun {
             git_packs,
             admission,
             ..
-        } = encode_metadata(level, &capsules, admission)?;
+        } = encode_metadata(level, &capsules, admission, history)?;
         let (capsules, bytes) = if capsules.len() == 1 {
             let capsule = capsules
                 .into_iter()
@@ -1544,7 +1576,12 @@ impl StreamedLeafRun {
             git_packs,
             admission,
             ..
-        } = encode_metadata(0, std::slice::from_ref(&capsule), Some(admission))?;
+        } = encode_metadata(
+            0,
+            std::slice::from_ref(&capsule),
+            Some(admission),
+            Default::default(),
+        )?;
         let mut hasher = capsule.hasher().clone();
         hasher.update(&metadata);
         let mut suffix = Vec::with_capacity(capsule.suffix_bytes().len() + metadata.len());
@@ -1668,6 +1705,7 @@ fn encode_metadata<C: CapsuleSource>(
     level: u8,
     capsules: &[C],
     admission: Option<CapsuleRunAdmission>,
+    history: super::RefHistory,
 ) -> Result<RunMetadata> {
     validate_level_count(level, capsules.len())?;
     let mut capsule_bytes = 0_usize;
@@ -1787,6 +1825,7 @@ fn encode_metadata<C: CapsuleSource>(
         })
         .transpose()?;
     let footer = CapsuleRunFooter {
+        history,
         version: RUN_VERSION,
         level,
         capsules: locations,

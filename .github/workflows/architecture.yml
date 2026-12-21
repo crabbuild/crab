@@ -204,9 +204,12 @@ jobs:
   cell-runtime-rustfs:
     name: Server Cell RustFS recovery
     runs-on: ubuntu-latest
-    # Cold builds and the full server suite precede the process restart proof.
-    timeout-minutes: ${{ inputs.hub_large && 150 || 75 }}
+    # Leave time after cold server builds for Iceberg, Hub and restart proofs.
+    timeout-minutes: ${{ inputs.hub_large && 150 || 120 }}
     env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
       AWS_ACCESS_KEY_ID: crab
       AWS_SECRET_ACCESS_KEY: crab
       AWS_DEFAULT_REGION: us-east-1
@@ -243,6 +246,13 @@ jobs:
           npm run build --prefix packages/ui
           npm exec --prefix packages/ui -- playwright install --with-deps chromium
 
+      # The browser contract check builds the server test binary used by recovery.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cell-runtime-rustfs
+          workspaces: ". -> ../crab-architecture-target"
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
+
       - name: Verify server and browser contracts
         run: npm run contracts:check --prefix packages/ui
 
@@ -252,12 +262,6 @@ jobs:
           sudo apt-get install -y pipx caddy
           pipx install awscli
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: cell-runtime-rustfs
-          workspaces: ". -> ../crab-architecture-target"
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
 
       - name: Verify multi-GiB deduplicated Xet content
         run: >-

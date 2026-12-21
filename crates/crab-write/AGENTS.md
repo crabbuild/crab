@@ -36,7 +36,10 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
   lease token, then await `publish_prepared` through commit resolution. Do not
   drop publication on renewal loss or reinterpret committed success as cleanup
   failure. Source: `crates/crab-write/src/capsule_protocol/mod.rs`.
-- Foreground compaction preserves large historical runs, bounds ordinary input
+- Format 3 binds a full predecessor page into the next leaf before its head
+  CAS. Keep Git and catalog compaction in independent checkpoint maintenance.
+  Test with `linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state`.
+- Format 2 foreground compaction preserves large historical runs, bounds ordinary input
   bytes, and respects the persisted 64-segment/512-capsule ceilings. Selected
   windows may precede the new leaf. Load each selected source by identity.
   Pinned direct pushes may omit the standalone leaf only when absent from

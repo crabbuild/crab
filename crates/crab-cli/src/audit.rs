@@ -195,10 +195,18 @@ pub fn default_log_path() -> PathBuf {
 }
 
 pub fn append_event(path: &Path, event: &AuditEvent) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    // Reopen for each event so log rotation takes effect immediately. Only
+    // a missing log needs directory creation on the acknowledgment path.
+    let mut file = match OpenOptions::new().append(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            OpenOptions::new().create(true).append(true).open(path)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     let mut bytes = serde_json::to_vec(event)
         .map_err(|err| CrabError::Internal(format!("serialize audit event: {err}")))?;
     bytes.push(b'\n');

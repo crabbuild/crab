@@ -1007,9 +1007,10 @@ async fn protocol_v2_cache_facade_reads_from_selected_store() {
         .await
         .expect("write selected replica pack");
 
-    let facade = cache_aware_storage_for_selected_read(
+    let (facade, _) = cache_aware_storage_for_selected_read(
         &selected_store,
         &crate::core::config::CacheConfig::default(),
+        "org/repo",
     );
     let (actual, _) = facade
         .get_with_etag(&path)
