@@ -952,7 +952,7 @@ pub(super) async fn run(
     };
     let cell = app::repository_cell(&server, &repo)?;
     let entry = load_attempt(&cell, &repo, id, query.attempt).await?;
-    let actor = portraits(&server, &principal, &[entry.actor.clone()])
+    let actor = portraits(&server, &principal, std::slice::from_ref(&entry.actor))
         .await
         .pop();
     check_owner()?;
