@@ -51,6 +51,31 @@ async fn with_storage(check: Check) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn failed_job_retry_never_collects_the_original_artifact() {
+    with_storage(Arc::new(|storage| {
+        Box::pin(async move {
+            storage.transaction_sync(|s| {
+                let ctx = Transaction::alarm(s, unix_now_ms()?);
+                let mut saved = Artifact::new(0, 2, "saved".into(), 1, b"data")?;
+                saved.sealed = true;
+                saved.source_attempt = Some(1);
+                let expires = saved.expires_ms;
+                action_artifacts::inherit(&ctx, &[saved])?;
+                assert_eq!(action_artifacts::visible(&ctx)?.len(), 1);
+                let expired = Transaction::alarm(s, expires);
+                assert!(action_artifacts::visible(&expired)?.is_empty());
+                assert_eq!(action_artifacts::schedule(&expired, None)?, None);
+                assert_eq!(s.get_alarm()?, None);
+                s.rollback()?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn artifact_alarm_retries_the_same_key_and_preserves_log_expiry() {
     with_storage(Arc::new(|storage| {
         Box::pin(async move {
@@ -232,6 +257,7 @@ fn check_logs(
         }
         calls();
         let response = page(7, now)?.unwrap().read(&repo, key).await?;
+        assert_eq!(response["steps"], json!([[0, 0]]));
         assert_eq!(
             response["step"]["stdout"]["lines"],
             json!(["build ready", "[redacted]"])

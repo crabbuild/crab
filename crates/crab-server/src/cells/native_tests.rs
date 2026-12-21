@@ -1585,3 +1585,166 @@ jobs:
     .unwrap();
     stop(restarted.node).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_job_retry_grants_only_failed_work_and_preserves_successful_outputs() {
+    use crate::actions::plan::{Change, Observation};
+    use crate::cells::actions::{Apply, Inspect, PrepareStep, RetainedPlan, Scope, Update};
+    use crate::cells::repository::actions::{Binding, Decision, rerun::Rerun};
+    use std::time::Duration;
+    let local = tempfile::tempdir().unwrap();
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), public.local_addr().unwrap()).await;
+    let client = &node.client;
+    let repository = Uuid::now_v7();
+    client.initialize(repository).await.unwrap();
+    let entry = submit(
+        client,
+        repository,
+        r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ github.run_attempt }}
+    steps: [{run: echo build}]
+  test:
+    runs-on: ubuntu-latest
+    steps: [{run: echo test}]
+  deploy:
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ${{ needs.build.outputs.version }}-${{ github.run_attempt }}
+"#,
+    )
+    .await;
+    let ready = async |run: &crate::cells::actions::Run, count: usize| {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(view) = client
+                    .query::<Inspect>(Address::ActionRun(run.key), None, run.clone())
+                    .await
+                    && view.output.permits.len() == count
+                {
+                    break view.output;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let first = ready(&entry.run, 2).await;
+    let results = first
+        .permits
+        .iter()
+        .map(|&i| {
+            (
+                i,
+                Change::Completed(Observation {
+                    failed: first.jobs[i].id == "test[0]",
+                    ..Default::default()
+                }),
+            )
+        })
+        .collect();
+    let target = Address::ActionRun(entry.run.key);
+    client
+        .command::<Apply>(
+            target,
+            identity(),
+            Update {
+                run: entry.run.clone(),
+                scope: Scope::Jobs(results),
+            },
+        )
+        .await
+        .unwrap();
+    let (plan, replay) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(input) = client
+                .query::<RetainedPlan>(target, None, (entry.run.clone(), true))
+                .await
+                .unwrap()
+                .output
+            {
+                break input;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = Rerun {
+        binding: Binding {
+            actor: directory::IdentityKey {
+                issuer: "urn:crab:test".into(),
+                subject: "alice".into(),
+            },
+            repository,
+            owner_epoch: 1,
+            submission: Uuid::now_v7(),
+            fingerprint: "d".repeat(64),
+        },
+        previous: entry.run.key,
+        plan,
+        replay,
+    };
+    let Decision::Accepted(next) = client
+        .command::<Rerun>(repository, identity(), request)
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("failed rerun rejected")
+    };
+    let view = ready(&next, 1).await;
+    assert_eq!(view.reused_jobs.get("build[0]"), Some(&1));
+    let test = *view.permits.first().unwrap();
+    assert_eq!(view.jobs[test].id, "test[0]");
+    let target = Address::ActionRun(next.key);
+    let demand = client
+        .command::<Apply>(
+            target,
+            identity(),
+            Update {
+                run: (*next).clone(),
+                scope: Scope::Jobs([(test, Change::Completed(Observation::default()))].into()),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    let deploy = *demand.ready.first().unwrap();
+    assert_eq!(view.jobs[deploy].id, "deploy[0]");
+    // Drive the ordinary grant directly after supplying a synthetic completion.
+    client
+        .command::<crate::cells::actions::Grant>(
+            target,
+            identity(),
+            crate::cells::actions::Grant {
+                run: (*next).clone(),
+                jobs: demand.ready,
+            },
+        )
+        .await
+        .unwrap();
+    let step = client
+        .query::<PrepareStep>(
+            target,
+            None,
+            PrepareStep {
+                run: *next,
+                job: deploy,
+                step: 0,
+                observation: Observation::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(step["run"], "echo 1-2");
+    stop(node.node).await;
+}

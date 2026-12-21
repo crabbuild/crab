@@ -742,8 +742,16 @@ automatic push or pull request execution or publish a required check.
 `GET /api/repos/{owner}/{name}/actions/runs` returns `runs` in descending
 run UUID order and `next`. Pass the last page's non-null `next` as
 `before` to continue. The optional `limit` accepts 1–20 and defaults to 20.
+Select a workflow or **All workflows**. Filter by event, status or branch
+and search for a workflow path or commit prefix. The URL keeps the filters
+when you choose **Older runs**. The API accepts `workflow` (full path),
+`event`, `status`, `branch` (short name or full ref) and `q` (search).
+Filters apply to a single index page. Follow `next` even on an empty page.
+
 The response excludes prior ownership epochs. Each summary includes
-the trigger (`push`, `pull_request` or `workflow_dispatch`), workflow path, ref, exact commit, admission time, attempt, status
+the trigger (`push`, `pull_request`, `merge_group` or `workflow_dispatch`),
+workflow path, ref, exact commit, admission time, finish time when available,
+attempt, status
 and execution eligibility. `executing` means the executor holds a claim.
 A terminal outcome appears in history after the Repository accepts the
 retirement receipt, which can follow the job detail update.
@@ -885,9 +893,15 @@ steps:
    Use **Previous attempt** and **Latest attempt** to compare job results.
    Both attempts share the original source expiration date.
 
+For a failed manual run, **Re-run failed jobs** retries the failed jobs
+and their dependents, including downstream cleanup steps. Other successful
+jobs keep their evaluated outputs and link to the original logs. Their
+sealed artifacts retain the original expiry. Choose **Re-run jobs** if
+you need to refresh expired artifacts or repeat independent cancelled jobs.
+
 If the response is lost, reload the same tab. If the old attempt is still
-current, choose **Re-run jobs** again. Crab reuses the saved submission ID
-for that account, repository, run and attempt. Closing the tab or clearing
+current, choose the same rerun option again. Crab reuses the saved submission ID
+for that account, repository, run, attempt and rerun option. Closing the tab or clearing
 session storage discards the ID. Check the latest attempt before retrying.
 
 For an API rerun, send a fresh UUID and the displayed attempt number to
@@ -896,6 +910,9 @@ For an API rerun, send a fresh UUID and the displayed attempt number to
 ```json
 {"submission_id":"f33b6a2b-64a8-4883-9e01-0169cc993129","expected_attempt":1}
 ```
+
+Add `"failed_only": true` for **Re-run failed jobs**. Omitting the field
+reruns the entire workflow. Changing scope requires a fresh submission ID.
 
 HTTP 202 returns the same `run.key.run` and a new `run.key.attempt`.
 Retry an uncertain submission with the same body and account. A competing
@@ -979,7 +996,10 @@ artifact actions and cross-run downloads are outside this profile.
 
 #### Execution logs
 
-In **Actions**, open a run and select a job. Writers can choose **Follow
+In **Actions**, open a run and select a job in the dependency graph.
+Expand a step to inspect its output. Search and **Download page** cover
+the displayed page of redacted output. Select another step to jump to
+its first page. Writers can choose **Follow
 output** once the first page arrives. The viewer keeps the last page
 visible until the next one arrives. Use **Pause** to read at your own pace
 or **Previous** to review earlier output. If collection ends early, the
@@ -990,7 +1010,8 @@ Repository writers can read one page at a time with
 URL-encode the expanded ID from `jobs[].id` as one path segment.
 For example, `build[0]` becomes `build%5B0%5D`. Continue with the returned
 `next` cursor. A page contains `job`, `cursor`, `next`, `step`, `complete`,
-`eof`, `expires_ms` and the job log's current `sha256`.
+`eof`, `expires_ms` and the job log's current `sha256`. The `steps` list
+contains pairs of zero-based step index and first page cursor.
 
 A step can span multiple pages. Group them by the zero-based `step.index`
 and append each stream in `step.part` order. A full group of 256 lines

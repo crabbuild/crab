@@ -199,43 +199,47 @@ impl Plan {
         runtime: &Observation,
     ) -> Check<Instruction> {
         let mut prepared = None;
-        let states = self.walk(changes, |i, name, scope| {
-            if i == job {
-                let source = self
-                    .sources
-                    .get(&self.jobs[i].workflow)
-                    .ok_or("missing workflow")?;
-                let (doc, _) = source::parse(source, &mut None)?;
-                let job = &doc["jobs"][name];
-                let step = prepare(&doc, job, index, scope, runtime)?;
-                if step
-                    .as_ref()
-                    .and_then(|s| s.get("uses"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|v| v.starts_with("actions/checkout@"))
-                    && !self.jobs[i].contents_read
-                {
-                    return Err("checkout requires contents read permission");
+        let states = self.walk(
+            changes,
+            |i, name, scope| {
+                if i == job {
+                    let source = self
+                        .sources
+                        .get(&self.jobs[i].workflow)
+                        .ok_or("missing workflow")?;
+                    let (doc, _) = source::parse(source, &mut None)?;
+                    let job = &doc["jobs"][name];
+                    let step = prepare(&doc, job, index, scope, runtime)?;
+                    if step
+                        .as_ref()
+                        .and_then(|s| s.get("uses"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| v.starts_with("actions/checkout@"))
+                        && !self.jobs[i].contents_read
+                    {
+                        return Err("checkout requires contents read permission");
+                    }
+                    let steps = job["steps"].as_array().ok_or("missing steps")?;
+                    let consumer = steps.get(index + 1).unwrap_or(&job["outputs"]);
+                    prepared = Some(Instruction {
+                        // Bind defaults even when the first step is skipped.
+                        github_env: (index == 0).then(|| self.job_environment(name)),
+                        file_suffixes: condition::hash_suffixes(consumer),
+                        step,
+                        id: job["steps"][index]["id"].as_str().map(str::to_owned),
+                        output_files: job["outputs"].as_object().is_some_and(|outputs| {
+                            outputs
+                                .values()
+                                .filter_map(Value::as_str)
+                                .any(|s| s.to_ascii_lowercase().contains("hashfiles"))
+                        }),
+                        count: steps.len(),
+                    });
                 }
-                let steps = job["steps"].as_array().ok_or("missing steps")?;
-                let consumer = steps.get(index + 1).unwrap_or(&job["outputs"]);
-                prepared = Some(Instruction {
-                    // Bind defaults even when the first step is skipped.
-                    github_env: (index == 0).then(|| self.job_environment(name)),
-                    file_suffixes: condition::hash_suffixes(consumer),
-                    step,
-                    id: job["steps"][index]["id"].as_str().map(str::to_owned),
-                    output_files: job["outputs"].as_object().is_some_and(|outputs| {
-                        outputs
-                            .values()
-                            .filter_map(Value::as_str)
-                            .any(|s| s.to_ascii_lowercase().contains("hashfiles"))
-                    }),
-                    count: steps.len(),
-                });
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+            |_, _| {},
+        )?;
         if states.get(job) != Some(&"queued") {
             return Err("job is not runnable");
         }

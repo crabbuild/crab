@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Result } from "@/components/request/result";
+import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import {
   endpoint,
@@ -15,6 +16,7 @@ interface Stream {
 }
 interface LogPage {
   expired?: boolean;
+  steps?: [number, number][];
   cursor: number;
   complete: boolean;
   eof: boolean;
@@ -107,18 +109,12 @@ export function Logs({
         ) : (
           <>
             {page.step ? (
-              <div className="grid min-w-0 gap-2">
-                <h3 aria-live="polite" className="text-sm font-medium">
-                  Step {page.step.index + 1} · Part {page.step.part + 1}
-                  {page.step.exit != null && ` · Exit ${page.step.exit}`}
-                </h3>
-                <pre className="max-h-96 overflow-auto rounded-md bg-muted p-4 font-mono text-xs">
-                  {[
-                    ...page.step.stdout.lines,
-                    ...page.step.stderr.lines.map((line) => "stderr  " + line),
-                  ].join("\n") || "No output"}
-                </pre>
-              </div>
+              <StepLog
+                key={page.step.index}
+                page={page}
+                step={page.step}
+                jump={(cursor) => seek({ cursor })}
+              />
             ) : (
               <p role="status">
                 {live ? "Waiting for output…" : "End of available output."}
@@ -167,5 +163,94 @@ export function Logs({
         )
       }
     </Result>
+  );
+}
+
+// The manifest supplies step boundaries. Fetch only the selected page so
+// opening a long job never downloads every object or retains expired output.
+function StepLog({
+  page,
+  step,
+  jump,
+}: {
+  page: LogPage;
+  step: NonNullable<LogPage["step"]>;
+  jump: (cursor: number) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const lines = [
+    ...step.stdout.lines,
+    ...step.stderr.lines.map((line) => "stderr  " + line),
+  ];
+  const matches = lines
+    .map((line, i) => ({ line, i }))
+    .filter(({ line }) => line.toLowerCase().includes(search.toLowerCase()));
+  function download() {
+    const href = URL.createObjectURL(
+      new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" }),
+    );
+    const link = document.createElement("a");
+    link.href = href;
+    link.download = `step-${step.index + 1}-part-${step.part + 1}.txt`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(href), 0);
+  }
+  return (
+    <div className="min-w-0 divide-y rounded-lg border text-sm">
+      {(page.steps ?? [[step.index, page.cursor]]).map(([index, cursor]) =>
+        index === step.index ? (
+          <details open key={index}>
+            <summary
+              aria-live="polite"
+              className="cursor-pointer bg-muted/60 p-3 font-medium"
+            >
+              Step {step.index + 1} · Part {step.part + 1}
+              {step.exit != null && ` · Exit ${step.exit}`}
+            </summary>
+            <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+              <Input
+                aria-label="Search this log page"
+                placeholder="Search this page"
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="min-w-32 flex-1"
+              />
+              <Button size="sm" variant="ghost" onClick={download}>
+                Download page
+              </Button>
+            </div>
+            <div className="max-h-96 min-w-0 overflow-auto bg-muted/40 p-3 font-mono text-xs leading-5">
+              {matches.length
+                ? matches.map(({ line, i }) => (
+                    <div key={i} className="flex gap-3">
+                      <span
+                        aria-hidden
+                        className="w-7 shrink-0 text-right text-muted-foreground select-none"
+                      >
+                        {i + 1}
+                      </span>
+                      <pre className="min-w-0 whitespace-pre-wrap wrap-anywhere">
+                        {line}
+                      </pre>
+                    </div>
+                  ))
+                : search
+                  ? "No matching lines on this page."
+                  : "No output"}
+            </div>
+          </details>
+        ) : (
+          <button
+            key={index}
+            aria-expanded={false}
+            className="block w-full cursor-pointer p-3 text-left hover:bg-muted"
+            onClick={() => jump(cursor)}
+          >
+            ▸ Step {index + 1}
+          </button>
+        ),
+      )}
+    </div>
   );
 }

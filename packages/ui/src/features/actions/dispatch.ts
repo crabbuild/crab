@@ -156,17 +156,23 @@ export function retainedRerun(
   repository: string,
   run: string,
   attempt: number,
+  failedOnly = false,
 ) {
   if (!account || !uuid(run) || !Number.isSafeInteger(attempt) || attempt < 1)
     throw new Error("Invalid rerun scope");
   const key =
     "crab.actions.rerun.v1:" +
-    JSON.stringify([account, repository, run, attempt]);
+    JSON.stringify([account, repository, run, attempt]) +
+    (failedOnly ? ":failed" : "");
   const submission = sessionStorage.getItem(key) ?? crypto.randomUUID();
   if (!uuid(submission)) throw new Error("Invalid rerun request");
   sessionStorage.setItem(key, submission);
   return {
-    body: { submission_id: submission, expected_attempt: attempt },
+    body: {
+      submission_id: submission,
+      expected_attempt: attempt,
+      ...(failedOnly ? { failed_only: true } : {}),
+    },
     confirm(result: unknown) {
       if (!object(result) || !object(result.run) || !object(result.run.key))
         throw new Error("Missing run");

@@ -14,6 +14,8 @@ pub(crate) enum Change {
     Replaced(uuid::Uuid),
     Expired,
     Completed(Observation),
+    Reused { attempt: u32, outputs: Fields },
+    Skipped,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -34,7 +36,51 @@ impl Plan {
     // Recompute from immutable observations on retry. A call exposes only
     // explicitly declared exports. A matrix merges in frozen leg order.
     pub(crate) fn schedule(&self, changes: &BTreeMap<usize, Change>) -> Check<Vec<&'static str>> {
-        self.walk(changes, |_, _, _| Ok(()))
+        self.walk(changes, |_, _, _| Ok(()), |_, _| {})
+    }
+
+    // Preserve the original evaluated outputs, including run_attempt and
+    // matrix expressions. Re-evaluating them in the next attempt changes needs.
+    pub(crate) fn reuse_successes(
+        &self,
+        changes: &BTreeMap<usize, Change>,
+        attempt: u32,
+    ) -> Check<BTreeMap<usize, Change>> {
+        let mut values = BTreeMap::new();
+        let states = self.walk(
+            changes,
+            |_, _, _| Ok(()),
+            |i, outputs| {
+                values.insert(i, outputs.clone());
+            },
+        )?;
+        if !states.contains(&"failure") {
+            return Err("no failed jobs");
+        }
+        let mut retry = BTreeSet::new();
+        let mut reused = BTreeMap::new();
+        // Expanded jobs are topological. Include successful always() jobs
+        // downstream of a failure, even through skipped dependencies.
+        for (i, (job, state)) in self.jobs.iter().zip(states).enumerate() {
+            if state == "failure" || job.needs.iter().any(|id| retry.contains(id)) {
+                retry.insert(job.id.clone());
+                continue;
+            }
+            let change = match state {
+                "success" => Change::Reused {
+                    attempt: match changes.get(&i) {
+                        Some(Change::Reused { attempt, .. }) => *attempt,
+                        _ => attempt,
+                    },
+                    outputs: values.remove(&i).ok_or("missing job outputs")?,
+                },
+                "skipped" => Change::Skipped,
+                "cancelled" => Change::Expired,
+                _ => return Err("unfinished job"),
+            };
+            reused.insert(i, change);
+        }
+        Ok(reused)
     }
 
     // Use the same dependency outputs, call scope and matrix order at
@@ -43,6 +89,7 @@ impl Plan {
         &self,
         changes: &BTreeMap<usize, Change>,
         mut visit: impl FnMut(usize, &str, &Context<'_>) -> Check<()>,
+        mut record: impl FnMut(usize, &Fields),
     ) -> Check<Vec<&'static str>> {
         let mut states = vec!["queued"; self.jobs.len()];
         let mut outputs = vec![Fields::new(); self.jobs.len()];
@@ -54,6 +101,11 @@ impl Plan {
                     "success"
                 }
                 Change::Completed(_) => "failure",
+                Change::Reused { outputs: prior, .. } => {
+                    outputs[i] = prior.clone();
+                    "success"
+                }
+                Change::Skipped => "skipped",
                 _ => "cancelled",
             };
         }
@@ -140,6 +192,7 @@ impl Plan {
                                 .insert(name.to_ascii_lowercase(), Value::from(text));
                         }
                     }
+                    record(range.start, &outputs[range.start]);
                 }
                 // Keep raw job outputs visible to siblings until all jobs in
                 // the called scope have been evaluated. Only exports escape.

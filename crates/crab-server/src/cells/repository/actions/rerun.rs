@@ -49,6 +49,7 @@ pub(crate) struct Rerun {
     pub binding: Binding,
     pub previous: Key,
     pub plan: crate::actions::plan::Plan,
+    pub replay: Replay,
 }
 
 impl Mutation for Rerun {
@@ -62,6 +63,7 @@ impl Mutation for Rerun {
             binding,
             previous,
             plan,
+            replay,
         } = request;
         if let Some(decision) = Submission::execute(ctx, binding.clone())? {
             return Ok(MutationResult::Success(decision));
@@ -123,6 +125,6 @@ impl Mutation for Rerun {
         ctx.put_document(&archive(previous), &prior)?;
         ledger.queued += 1;
         ctx.put_document(STATE, &ledger)?;
-        Admit::queue(ctx, binding, run, plan)
+        Admit::queue(ctx, binding, run, plan, replay)
     }
 }

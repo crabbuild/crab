@@ -554,6 +554,8 @@ async fn admit(
 pub(super) struct Rerun {
     submission_id: Uuid,
     expected_attempt: u32,
+    #[serde(default)]
+    failed_only: bool,
 }
 
 pub(super) async fn rerun(
@@ -572,12 +574,17 @@ pub(super) async fn rerun(
         run: id,
         attempt: request.expected_attempt,
     };
+    let mode = if request.failed_only {
+        "rerun-failed"
+    } else {
+        "rerun"
+    };
     let binding = queue::Binding {
         repository: repo.id,
         owner_epoch: repo.ownership_epoch,
         actor,
         submission: request.submission_id,
-        fingerprint: blake3::hash(format!("rerun:{id}:{}", previous.attempt).as_bytes())
+        fingerprint: blake3::hash(format!("{mode}:{id}:{}", previous.attempt).as_bytes())
             .to_string(),
     };
     let cell = app::repository_cell(&server, &repo)?;
@@ -591,15 +598,18 @@ pub(super) async fn rerun(
     // An identical submission may have won after our first receipt read.
     // Load the exact attempt so the command can still resolve its receipt.
     let entry = load_attempt(&cell, &repo, id, Some(previous.attempt)).await?;
-    if !entry.finished() || entry.run.automatic() {
+    if !entry.finished()
+        || entry.run.automatic()
+        || (request.failed_only && entry.phase() != "failure")
+    {
         return Err(Error::Conflict);
     }
-    let plan = app::query_output(
+    let (plan, replay) = app::query_output(
         cell.client
             .query::<crate::cells::actions::RetainedPlan>(
                 Address::ActionRun(previous),
                 None,
-                entry.run,
+                (entry.run, request.failed_only),
             )
             .await,
     )?
@@ -608,6 +618,7 @@ pub(super) async fn rerun(
         binding,
         previous,
         plan,
+        replay,
     };
     let tracker = server.receives.clone();
     let result = tracker
@@ -802,6 +813,11 @@ pub(super) async fn artifact(
 pub(super) struct HistoryPage {
     before: Option<Uuid>,
     limit: Option<usize>,
+    workflow: Option<String>,
+    event: Option<String>,
+    status: Option<String>,
+    branch: Option<String>,
+    q: Option<String>,
 }
 
 pub(super) async fn history(
@@ -821,6 +837,11 @@ pub(super) async fn history(
         epoch: repo.ownership_epoch,
         before: page.before,
         limit,
+        workflow: page.workflow,
+        event: page.event,
+        status: page.status,
+        branch: page.branch,
+        q: page.q,
     };
     let value = app::query_output(
         cell.client
@@ -890,7 +911,7 @@ pub(super) async fn run(
     let pending = view.status == "queued" && !entry.permitted.is_subset(&view.permits);
     Ok(Json(json!({
         "run":view.run, "status":view.status, "superseded_by":superseded_by,
-        "jobs":view.jobs, "artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
+        "jobs":view.jobs, "reused_jobs":view.reused_jobs,"finished_ms":entry.finished_ms,"artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
         "executor_jobs":executor_jobs, "source":entry.source,
         "execution_enabled":view.run.enrollment.is_some()
     })))

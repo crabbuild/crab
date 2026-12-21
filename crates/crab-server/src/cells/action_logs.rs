@@ -406,7 +406,15 @@ impl Read for Page {
             approved: log.approved,
         });
         let next = page.cursor + usize::from(object.is_some());
-        let value = json!({"job":page.job,"cursor":page.cursor,"step":null,"next":next,
+        // Step navigation comes from the checked manifest. Do not read log
+        // objects until the caller selects a page.
+        let mut steps = Vec::new();
+        for (cursor, chunk) in log.pages.iter().enumerate() {
+            if steps.last().map(|&(index, _)| index) != Some(chunk.index) {
+                steps.push((chunk.index, cursor));
+            }
+        }
+        let value = json!({"job":page.job,"steps":steps,"cursor":page.cursor,"step":null,"next":next,
             "complete":log.sealed,"eof":log.sealed && next==log.pages.len(),"sha256":log.digest,
             "expires_ms":expires});
         Ok(Some(Receipt { value, object }))

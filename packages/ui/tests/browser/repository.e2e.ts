@@ -11629,3 +11629,183 @@ test("Data Studio plays repository audio and video after switching splits on mob
     await player.getByRole("button", { name: "Pause", exact: true }).click();
   }
 });
+
+test("native Actions keeps filters when paging through sparse workflow history", async ({
+  page,
+}) => {
+  const base = "**/api/repos/team/project/actions";
+  const path = ".github/workflows/build.yaml";
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        workflows: [{ path, diagnostic: null }],
+        dispatch_forms: {},
+      },
+    }),
+  );
+  await page.route(base + "/runs?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const match =
+      params.get("workflow") === path &&
+      params.get("branch") === "feat/ui" &&
+      params.get("status") === "failure" &&
+      params.get("event") === "push" &&
+      params.get("q") === "abc123";
+    return route.fulfill({
+      json: {
+        runs:
+          match && params.get("before") === id
+            ? [
+                {
+                  id: "01941d40-a8b2-74ee-b639-8d0671d97035",
+                  path,
+                  trigger: "push",
+                  reference: "refs/heads/feat/ui",
+                  commit: "abc123" + oid.slice(6),
+                  queued_ms: 1000,
+                  finished_ms: 66000,
+                  status: "failure",
+                  execution_enabled: true,
+                },
+              ]
+            : [],
+        next: match && !params.has("before") ? id : null,
+      },
+    });
+  });
+  await page.goto("/team/project/actions");
+  await page.locator("summary").filter({ hasText: "build.yaml" }).click();
+  await page.getByLabel("Filter by event").selectOption("push");
+  await page.getByLabel("Filter by status").selectOption("failure");
+  await page.getByLabel("Filter by branch").fill("feat/ui");
+  await page.getByLabel("Search workflow runs").fill("abc123");
+  await page.getByRole("button", { name: "Filter", exact: true }).click();
+  await page.getByRole("link", { name: /Older runs/ }).click();
+  await expect(page.getByText("1m 5s")).toBeVisible();
+  await page.reload();
+  await expect(page.getByLabel("Filter by branch")).toHaveValue("feat/ui");
+  await expect(page.getByText("abc123aa")).toBeVisible();
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await expect(page).toHaveURL("/team/project/actions");
+});
+
+test("native Actions re-runs failures and navigates original logs through the job graph", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  const base = "**/api/repos/team/project/actions/runs/" + id;
+  let attempt = 1;
+  const calls: string[] = [];
+  await page.route(base + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          path: ".github/workflows/build.yaml",
+          reference: "refs/heads/main",
+          commit: oid,
+          key: { run: id, attempt },
+          queued_ms: Date.now(),
+          source_expires_ms: Date.now() + 60000,
+        },
+        status: attempt === 1 ? "failure" : "queued",
+        execution_enabled: true,
+        source: "retained",
+        reused_jobs: attempt === 2 ? { build: 1 } : {},
+        jobs: [
+          { id: "build", state: "success", runner: "ubuntu-latest", needs: [] },
+          {
+            id: "test",
+            state: attempt === 1 ? "failure" : "queued",
+            runner: "ubuntu-latest",
+            needs: ["build"],
+          },
+          {
+            id: "deploy",
+            state: attempt === 1 ? "skipped" : "blocked",
+            runner: "ubuntu-latest",
+            needs: ["test"],
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(base + "/rerun?*", (route) => {
+    expect(route.request().postDataJSON()).toEqual({
+      expected_attempt: 1,
+      submission_id: expect.any(String),
+      failed_only: true,
+    });
+    attempt = 2;
+    return route.fulfill({
+      status: 202,
+      json: {
+        run: {
+          key: {
+            repository: "00000000-0000-4000-8000-000000000099",
+            run: id,
+            attempt,
+          },
+        },
+      },
+    });
+  });
+  await page.route(base + "/jobs/*/logs?*", (route) => {
+    const url = new URL(route.request().url());
+    const job = url.pathname.split("/").at(-2);
+    const cursor = Number(url.searchParams.get("cursor"));
+    const text =
+      job +
+      " attempt " +
+      url.searchParams.get("attempt") +
+      " step " +
+      (cursor + 1);
+    calls.push(text);
+    return route.fulfill({
+      json: {
+        cursor,
+        next: cursor + 1,
+        complete: true,
+        eof: cursor === 1,
+        steps: [
+          [0, 0],
+          [1, 1],
+        ],
+        step: {
+          index: cursor,
+          part: 0,
+          partial: false,
+          stdout: { lines: [text, "[redacted]"] },
+          stderr: { lines: [] },
+          exit: 0,
+        },
+      },
+    });
+  });
+  await page.goto("/team/project/actions/runs/" + id);
+  await expect(page.getByText("build attempt 1 step 1")).toBeVisible();
+  await page.getByRole("button", { name: "Re-run failed jobs" }).click();
+  await expect(page.getByText("Reused from attempt 1")).toBeVisible();
+  const graph = page.getByRole("navigation", { name: "Job dependencies" });
+  await graph.getByRole("button", { name: "test", exact: true }).click();
+  await expect(graph.locator(":scope > div > svg path").first()).not.toHaveCSS(
+    "stroke",
+    "none",
+  );
+  await expect(page.getByText("test attempt 2 step 1")).toBeVisible();
+  const step = page.locator("summary").filter({ hasText: "Step 1" });
+  await step.click();
+  await expect(page.getByText("test attempt 2 step 1")).toBeHidden();
+  await page.getByRole("button", { name: /Step 2/ }).click();
+  await expect(page.getByText("test attempt 2 step 2")).toBeVisible();
+  await page.getByLabel("Search this log page").fill("attempt");
+  await expect(page.getByText("[redacted]")).toBeHidden();
+  await graph.getByRole("button", { name: "build", exact: true }).click();
+  await expect(page.getByText("build attempt 1 step 1")).toBeVisible();
+  expect(calls).not.toContain("build attempt 2 step 1");
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+});

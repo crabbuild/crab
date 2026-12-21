@@ -19,7 +19,7 @@ use super::collaboration::lifecycle::{
 use super::{CLASS, Mutation, MutationResult, Read, SqlValue, Transaction, schedule};
 use crate::cells::{
     Error, Result,
-    actions::{Capture, Demand, Grant, JOB_LIMIT, Key, Run, Scope, Update},
+    actions::{Capture, Demand, Grant, JOB_LIMIT, Key, Replay, Run, Scope, Update},
     directory::IdentityKey,
 };
 use serde::{Deserialize, Serialize};
@@ -210,6 +210,7 @@ struct Saved {
 pub(crate) struct Entry {
     pub run: Run,
     pub pending: bool,
+    pub finished_ms: Option<i64>,
     check: Option<u64>,
     status: String,
     pub source: retention::Source,
@@ -459,6 +460,11 @@ pub(crate) struct History {
     pub epoch: u32,
     pub before: Option<Uuid>,
     pub limit: usize,
+    pub workflow: Option<String>,
+    pub event: Option<String>,
+    pub status: Option<String>,
+    pub branch: Option<String>,
+    pub q: Option<String>,
 }
 
 impl Read for History {
@@ -478,7 +484,14 @@ impl Read for History {
         let mut runs = Vec::new();
         let mut next = None;
         let mut last = None;
-        for (key, entry) in entries {
+        let search = request
+            .q
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        // Bound each request to one index page even for sparse filters.
+        // Advance past nonmatches so an empty page still reaches older runs.
+        for (offset, (key, entry)) in entries.into_iter().enumerate() {
             let run = &entry.run;
             if key != index(run.key.run) || run.key.repository != request.repository {
                 return Err(Error::RequestConflict);
@@ -486,16 +499,38 @@ impl Read for History {
             if run.owner_epoch != request.epoch {
                 continue;
             }
-            if runs.len() == request.limit {
+            if offset == request.limit {
                 next = last;
                 break;
             }
             last = Some(run.key.run);
+            if request
+                .workflow
+                .as_ref()
+                .is_some_and(|path| *path != run.path)
+                || request
+                    .event
+                    .as_ref()
+                    .is_some_and(|event| event != run.trigger())
+                || request
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status != entry.phase())
+                || request.branch.as_ref().is_some_and(|branch| {
+                    branch != &run.reference
+                        && run.reference.strip_prefix("refs/heads/") != Some(branch.as_str())
+                })
+                || (!search.is_empty()
+                    && !run.path.to_ascii_lowercase().contains(&search)
+                    && !run.commit.starts_with(&search))
+            {
+                continue;
+            }
             runs.push(serde_json::json!({
                 "id":run.key.run, "attempt":run.key.attempt, "path":run.path,
                 "trigger":run.trigger(),
                 "commit":run.commit, "reference":run.reference, "queued_ms":run.queued_ms,
-                "status":entry.phase(), "execution_enabled":run.enrollment.is_some()
+                "finished_ms":entry.finished_ms, "status":entry.phase(), "execution_enabled":run.enrollment.is_some()
             }));
         }
         Ok(serde_json::json!({"runs":runs,"next":next}))
@@ -715,7 +750,7 @@ impl Admit {
         if run.automatic() && run.enrollment.is_none() {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         }
-        Self::queue(ctx, binding, run, plan)
+        Self::queue(ctx, binding, run, plan, Replay::default())
     }
 
     fn queue(
@@ -723,7 +758,9 @@ impl Admit {
         binding: Binding,
         mut run: Run,
         plan: crate::actions::plan::Plan,
+        replay: Replay,
     ) -> Result<MutationResult<Decision>> {
+        let states = replay.states(&plan)?;
         let id = run.key.run;
         let now = run.queued_ms;
         let mut check = None;
@@ -737,6 +774,7 @@ impl Admit {
             run: run.clone(),
             check,
             pending: true,
+            finished_ms: None,
             status: "queued".into(),
             source: retention::Source::Retained,
             source_wake: None,
@@ -770,6 +808,7 @@ impl Admit {
             ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
             entry.pending = false;
             entry.status = "check_limit".into();
+            entry.finished_ms = Some(now);
             entry.schedule_source(ctx, Some(run.source_expires_ms))?;
             ctx.put_document(STATE, &ledger)?;
             ctx.put_document(&index(id), &entry)?;
@@ -786,13 +825,10 @@ impl Admit {
         // Only ready legs can displace pending work. A skipped job or a leg
         // still waiting for dependencies or max-parallel owns no queue slot.
         for (&i, policy) in &plan.job_groups {
-            let job = plan
-                .jobs
-                .get(i)
-                .ok_or(Error::Invalid("Invalid grouped job"))?;
-            if job.state == "queued" {
+            let state = states.get(i).ok_or(Error::Invalid("Invalid grouped job"))?;
+            if state == "queued" {
                 entry.claim(ctx, &policy.group, Some(i))?;
-            } else if job.state == "blocked" {
+            } else if state == "blocked" {
                 entry.unclaimed.insert(i, policy.group.clone());
             }
         }
@@ -802,6 +838,7 @@ impl Admit {
             &Capture {
                 run: run.clone(),
                 plan,
+                replay,
             },
         )?;
         ctx.put_document(&wake(id, now), &(now, id))?;
@@ -1178,6 +1215,7 @@ impl Mutation for Finish {
                 native::publish(ctx, &run, number, native::Phase::Finished(conclusion))?;
             }
             entry.status = status;
+            entry.finished_ms = Some(ctx.now_ms());
             let expires = entry.run.source_expires_ms;
             entry.schedule_source(ctx, Some(expires))?;
             entry.clear_grant(ctx)?;

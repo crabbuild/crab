@@ -29,6 +29,8 @@ pub(crate) struct Artifact {
     pub sha256: String,
     pub expires_ms: i64,
     pub sealed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_attempt: Option<u32>,
 }
 
 pub(super) fn path(repo: &Repository, key: Key, id: Uuid) -> object_store::path::Path {
@@ -40,6 +42,15 @@ pub(super) fn path(repo: &Repository, key: Key, id: Uuid) -> object_store::path:
 
 pub(super) fn ledger(ctx: &Transaction<'_>) -> Result<Vec<Artifact>> {
     Ok(ctx.document(LEDGER)?.unwrap_or_default())
+}
+
+// A selective retry borrows immutable archives until their original
+// expiration. Only the uploading attempt owns deletion and storage charges.
+pub(super) fn inherit(ctx: &Transaction<'_>, entries: &[Artifact]) -> Result<()> {
+    if !entries.is_empty() {
+        ctx.put_document(LEDGER, &entries)?;
+    }
+    Ok(())
 }
 
 pub(super) fn visible(ctx: &Transaction<'_>) -> Result<Vec<Artifact>> {
@@ -125,6 +136,7 @@ impl Artifact {
             sha256: format!("{:x}", Sha256::digest(body)),
             expires_ms: super::unix_now_ms()?.saturating_add(retention * DAY),
             sealed: false,
+            source_attempt: None,
         })
     }
 
@@ -147,7 +159,13 @@ impl Artifact {
         Ok(())
     }
 
-    pub(crate) async fn read(&self, repo: &Repository, key: Key) -> Result<Bytes> {
+    pub(crate) async fn read(&self, repo: &Repository, mut key: Key) -> Result<Bytes> {
+        if let Some(attempt) = self.source_attempt {
+            if attempt == 0 || attempt >= key.attempt {
+                return Err(Error::RequestConflict);
+            }
+            key.attempt = attempt;
+        }
         if key.repository != repo.id
             || !self.sealed
             || self.expires_ms <= super::unix_now_ms()?
@@ -174,6 +192,7 @@ impl Artifact {
 pub(super) fn schedule(ctx: &Transaction<'_>, logs: Option<i64>) -> Result<Option<Uuid>> {
     let next = ledger(ctx)?
         .into_iter()
+        .filter(|a| a.source_attempt.is_none())
         .min_by_key(|a| if a.sealed { a.expires_ms } else { 0 });
     let Some(entry) = next else {
         ctx.set_alarm(logs)?;

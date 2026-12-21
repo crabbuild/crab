@@ -1,3 +1,5 @@
+import { JobGraph, type Job } from "./graph";
+import { RunFilters, useFilters } from "./filters";
 import { InputFields, enteredInputs, type DispatchForm } from "./inputs";
 import { Logs } from "./logs";
 import {
@@ -49,6 +51,8 @@ interface Source {
   queued_ms: number;
 }
 interface Summary extends Source {
+  finished_ms?: number;
+  attempt?: number;
   id: string;
   trigger: "push" | "merge_group" | "pull_request" | "workflow_dispatch";
   status: string;
@@ -57,12 +61,6 @@ interface Summary extends Source {
 interface History {
   runs: Summary[];
   next: string | null;
-}
-interface Job {
-  id: string;
-  state: string;
-  runner: string;
-  needs: string[];
 }
 interface Artifact {
   id: string;
@@ -88,6 +86,8 @@ interface Detail {
   jobs?: Job[];
   artifacts?: Artifact[];
   executor_jobs?: string[];
+  reused_jobs?: Record<string, number>;
+  finished_ms?: number;
   execution_enabled: boolean;
 }
 interface Preview {
@@ -125,6 +125,19 @@ function Status({ status }: { status: string }) {
       {status === "executing"
         ? "executor assigned"
         : status.replaceAll("_", " ")}
+    </span>
+  );
+}
+
+function Elapsed({ start, end }: { start: number; end?: number }) {
+  if (!end || end < start) return null;
+  const seconds = Math.floor((end - start) / 1000);
+  return (
+    <span
+      className="text-xs text-muted-foreground"
+      title="Time from queue to completion"
+    >
+      {Math.floor(seconds / 60)}m {seconds % 60}s
     </span>
   );
 }
@@ -609,8 +622,9 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
     endpoint(repo, "actions/workflows"),
     repo.id,
   );
+  const filters = useFilters(repo);
   const history = useRequest<History>(
-    endpoint(repo, "actions/runs", { before }),
+    endpoint(repo, "actions/runs", { before, ...filters.values }),
     repo.id,
     undefined,
     {
@@ -654,7 +668,7 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
     (writer && records ? records : []).map((entry) => [entry.path, entry]),
   );
   // Keep the form open when a rejected request returns to editing.
-  const [expanded] = useState(() => new Set(saved.keys()));
+  const [expanded, setExpanded] = useState(() => new Set(saved.keys()));
   const discovery = files.loading || files.error ? undefined : files.data;
   const workflows = new Map(
     (discovery?.diagnostic ? [] : discovery?.workflows)?.map((w) => [
@@ -664,10 +678,18 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
   );
   // Recovery uses the captured revision even if discovery fails or the file disappears.
   for (const path of saved.keys()) workflows.set(path, null);
+  const selectedPath = filters.values.workflow;
   return (
     <div className="grid items-start gap-6 md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
       <section className="grid min-w-0 gap-3">
         <h2 className="font-semibold">Workflows</h2>
+        <Link
+          href={filters.href({ workflow: undefined })}
+          aria-current={selectedPath ? undefined : "page"}
+          className="rounded-md px-3 py-2 text-sm font-medium hover:bg-muted aria-current:bg-secondary"
+        >
+          All workflows
+        </Link>
         {writer &&
           receipts?.map((id) =>
             records?.some((entry) => entry.body.submission_id === id) ? null : (
@@ -711,10 +733,27 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
               return (
                 <details
                   key={path}
-                  open={expanded.has(path)}
+                  open={expanded.has(path) || selectedPath === path}
                   className="wrap-anywhere text-sm"
                 >
-                  <summary className="cursor-pointer p-3 font-medium">
+                  <summary
+                    onClick={(event) => {
+                      event.preventDefault();
+                      if (expanded.has(path)) {
+                        const remaining = new Set(expanded);
+                        remaining.delete(path);
+                        setExpanded(remaining);
+                        if (selectedPath !== path) return;
+                      }
+                      navigate(
+                        filters.href({
+                          workflow: selectedPath === path ? undefined : path,
+                        }),
+                      );
+                    }}
+                    className="cursor-pointer p-3 font-medium aria-current:bg-secondary"
+                    aria-current={selectedPath === path ? "page" : undefined}
+                  >
                     {path.split("/").at(-1)}
                   </summary>
                   {diagnostic ? (
@@ -745,7 +784,11 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
       </section>
       <section className="grid min-w-0 gap-3">
         <div className="flex items-center justify-between">
-          <h2 className="font-semibold">Workflow runs</h2>
+          <h2 className="font-semibold wrap-anywhere">
+            {selectedPath
+              ? "Runs for " + selectedPath.split("/").at(-1)
+              : "Workflow runs"}
+          </h2>
           <Button
             variant="ghost"
             size="sm"
@@ -757,6 +800,7 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
             Refresh
           </Button>
         </div>
+        <RunFilters filters={filters} />
         <Result state={history}>
           {(data) => (
             <>
@@ -786,6 +830,12 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                         </div>
                         <div className="grid gap-1">
                           <Status status={r.status} />
+                          <Elapsed start={r.queued_ms} end={r.finished_ms} />
+                          {r.attempt && r.attempt > 1 && (
+                            <span className="text-xs text-muted-foreground">
+                              Attempt {r.attempt}
+                            </span>
+                          )}
                           {!r.execution_enabled && active(r.status) && (
                             <span className="text-xs text-muted-foreground">
                               No approved executor
@@ -798,22 +848,15 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                 </ol>
               ) : (
                 <p className="rounded-lg border p-6 text-center text-sm text-muted-foreground">
-                  No workflow runs on this page.
+                  {filters.active
+                    ? "No matching runs on this page."
+                    : "No workflow runs on this page."}
                 </p>
               )}
               <nav className="flex gap-4 text-sm" aria-label="Run history">
-                {before && (
-                  <Link href={repoHref(repo, { view: "actions" })}>
-                    Latest runs
-                  </Link>
-                )}
+                {before && <Link href={filters.href()}>Latest runs</Link>}
                 {data.next && (
-                  <Link
-                    href={repoHref(repo, {
-                      view: "actions",
-                      before: data.next,
-                    })}
-                  >
+                  <Link href={filters.href({ before: data.next })}>
                     Older runs →
                   </Link>
                 )}
@@ -823,45 +866,6 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
         </Result>
       </section>
     </div>
-  );
-}
-
-function JobConnections({
-  jobs,
-  selected,
-  select,
-}: {
-  jobs: Job[];
-  selected: Job;
-  select: (id: string) => void;
-}) {
-  const needs = jobs.filter((job) => selected.needs.includes(job.id));
-  const downstream = jobs.filter((job) => job.needs.includes(selected.id));
-  if (!needs.length && !downstream.length) return null;
-  return (
-    <nav aria-label="Job dependencies" className="grid gap-2 text-sm">
-      {Object.entries({ Needs: needs, "Needed by": downstream }).map(
-        ([label, related]) =>
-          related.length > 0 && (
-            <div
-              key={label}
-              className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1"
-            >
-              <span className="text-muted-foreground">{label}</span>
-              {related.map((job) => (
-                <button
-                  type="button"
-                  key={job.id}
-                  className="min-w-0 cursor-pointer wrap-anywhere text-left text-link underline focus-visible:outline-2"
-                  onClick={() => select(job.id)}
-                >
-                  {job.id}
-                </button>
-              ))}
-            </div>
-          ),
-      )}
-    </nav>
   );
 }
 
@@ -924,13 +928,13 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
     setError(undefined);
     setDownloadError(undefined);
   }
-  async function rerun(attempt: number) {
+  async function rerun(attempt: number, failedOnly = false) {
     const lifetime = capture();
     setBusy(true);
     setError(undefined);
     let request;
     try {
-      request = retainedRerun(account, repo.id, id, attempt);
+      request = retainedRerun(account, repo.id, id, attempt, failedOnly);
     } catch {
       setError(
         "Could not save the rerun request. Check browser storage before retrying.",
@@ -1014,8 +1018,9 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
           const selected =
             data.jobs?.find((j) => j.id === job) ?? data.jobs?.[0];
           const write = repo.access === "write";
+          const origin = selected ? data.reused_jobs?.[selected.id] : undefined;
           return (
-            <div className="grid gap-5">
+            <div className="grid min-w-0 grid-cols-1 gap-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="grid gap-2">
                   <h2 className="wrap-anywhere text-lg font-semibold">
@@ -1070,6 +1075,10 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   <Revision source={data.run} />
                   <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                     Attempt {attempt}
+                    <Elapsed
+                      start={data.run.queued_ms}
+                      end={data.finished_ms}
+                    />
                     {attempt > 1 && (
                       <button
                         type="button"
@@ -1100,25 +1109,38 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   }
                 />
                 {write &&
+                  !repo.archived &&
                   historical === undefined &&
                   !active(data.status) &&
                   !data.run.pull &&
                   !data.run.push &&
                   (data.source === "retained" &&
                   data.run.source_expires_ms > Date.now() ? (
-                    <Button
-                      disabled={busy || !!downloading}
-                      variant="outline"
-                      onClick={() => rerun(attempt)}
-                    >
-                      Re-run jobs
-                    </Button>
+                    <div className="flex flex-wrap gap-2">
+                      {data.status === "failure" &&
+                        data.jobs?.some((j) => j.state === "failure") && (
+                          <Button
+                            disabled={busy || !!downloading}
+                            onClick={() => rerun(attempt, true)}
+                          >
+                            Re-run failed jobs
+                          </Button>
+                        )}
+                      <Button
+                        disabled={busy || !!downloading}
+                        variant="outline"
+                        onClick={() => rerun(attempt)}
+                      >
+                        Re-run jobs
+                      </Button>
+                    </div>
                   ) : (
                     <span className="text-sm text-muted-foreground">
                       Source expired
                     </span>
                   ))}
                 {write &&
+                  !repo.archived &&
                   historical === undefined &&
                   active(data.status) &&
                   data.status !== "cancelling" && (
@@ -1143,6 +1165,14 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   No executor was approved for this commit and plan. This run
                   cannot start.
                 </p>
+              )}
+              {data.jobs && data.jobs.length > 1 && selected && (
+                <JobGraph
+                  jobs={data.jobs}
+                  selected={selected}
+                  executing={data.executor_jobs}
+                  select={selectJob}
+                />
               )}
               {!!data.artifacts?.length && (
                 <section className="grid min-w-0 gap-2" aria-label="Artifacts">
@@ -1218,11 +1248,11 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                     >
                       {selected.id} · {selected.runner}
                     </h2>
-                    <JobConnections
-                      jobs={data.jobs ?? []}
-                      selected={selected}
-                      select={selectJob}
-                    />
+                    {origin && (
+                      <p className="text-sm text-muted-foreground">
+                        Reused from attempt {origin}
+                      </p>
+                    )}
                     {!write ? (
                       <p>Viewing job logs requires write access.</p>
                     ) : !data.execution_enabled ? (
@@ -1230,7 +1260,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                     ) : (
                       <Logs
                         key={`${attempt}:${selected.id}`}
-                        attempt={attempt}
+                        attempt={origin ?? attempt}
                         repo={repo}
                         id={id}
                         job={selected.id}
@@ -1258,7 +1288,7 @@ export default function Actions({
   before,
 }: Props & { run?: string; before?: string }) {
   return (
-    <section className="mx-auto grid max-w-6xl gap-5">
+    <section className="mx-auto grid max-w-6xl grid-cols-1 gap-5">
       <h1 className="flex items-center gap-2 text-xl font-semibold">
         <Workflow aria-hidden="true" size={20} />
         Actions

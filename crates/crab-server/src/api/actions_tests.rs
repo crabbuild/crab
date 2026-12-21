@@ -688,6 +688,24 @@ jobs:
     assert_eq!(page["runs"][0]["commit"], skipped_commit);
     assert_eq!(page["runs"][1]["id"], third);
     assert_eq!(page["next"], third);
+    let filtered = h
+        .json(
+            &format!(
+                "{RUNS}?event=workflow_dispatch&status=invalid_workflow&branch=main&q={}",
+                &skipped_commit[..8]
+            ),
+            &alice,
+        )
+        .await;
+    assert_eq!(filtered["runs"], json!([page["runs"][0]]));
+    let sparse = h
+        .json(
+            &format!("{RUNS}?limit=2&workflow=.github%2Fworkflows%2Fmissing.yml"),
+            &alice,
+        )
+        .await;
+    assert_eq!(sparse["runs"], json!([]));
+    assert_eq!(sparse["next"], third);
     let previous = h
         .json(
             &format!("{RUNS}?before={}", page["next"].as_str().unwrap()),
@@ -709,6 +727,11 @@ jobs:
                     repository: repo.id,
                     epoch: repo.ownership_epoch + 1,
                     before: None,
+                    workflow: None,
+                    event: None,
+                    status: None,
+                    branch: None,
+                    q: None,
                     limit: 20
                 }
             )
@@ -2838,6 +2861,9 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
         StatusCode::ACCEPTED
     );
     wait("cancelled").await;
+    let failed =
+        json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1,"failed_only":true});
+    assert_eq!(again(failed).await.status(), StatusCode::CONFLICT);
     assert_ne!(push("changed").await, commit);
     let rival = json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1});
     let _ = calls();
@@ -2875,6 +2901,9 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
     assert_eq!(accepted["run"]["key"]["run"], id);
     wait("queued").await;
     check_submission_receipts(&h, &alice, [(&body, &first), (&replay, &accepted)], calls).await;
+    let changed_scope =
+        json!({"submission_id":replay["submission_id"], "expected_attempt":1, "failed_only":true});
+    assert_eq!(again(changed_scope).await.status(), StatusCode::CONFLICT);
     assert_eq!(again(replay).await.json::<Value>().await.unwrap(), accepted);
     assert_eq!(
         h.write(Method::POST, &dispatch, &alice, body)
