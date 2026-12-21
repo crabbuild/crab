@@ -1341,7 +1341,9 @@ docker build --pull=false --network=none --build-arg BASE="$image" \
 
 The host submits only fixed fixtures through `SandboxCatalog`. Cellar owns
 creation, cancellation and retirement of every child. The Docker CLI supplies
-independent observations. After shutdown and a ten-second watch for late
+independent observations. The opt-in spool test also stops the exact
+test containers after command exit to separate compute from output
+retention. After shutdown and a ten-second watch for late
 helpers, the harness removes only empty bridges with the exact test host
 label and expected name. Each test uses unique temporary state. Production
 hosts reuse these networks across restarts and must retain them. The local
@@ -1840,8 +1842,10 @@ TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compu
 ```
 
 Use an idle, dedicated Docker socket at `/var/run/docker.sock`. The
-default is one trial. The harness requires a non-ignored fleet test
-before accessing Docker. Repeated trials run serially and stop on the first
+default is one trial. The harness checks the exact test name and
+whether the selected profile requires an ignored test before accessing
+Docker. The default `basic` and `compute-2` tests run normally. The PID
+and spool cases require explicit opt-in. Repeated trials run serially and stop on the first
 failed test, missing I/O stall evidence, leftover container or changed
 network inventory. The probe never removes unfamiliar resources.
 
@@ -2083,7 +2087,7 @@ The old target replayed, the original frame remained readable and a new
 command started only after retirement. The temporary harness used the
 upstream checkout independently.
 
-Crab now uses the published 0.2.4 SDK and adapter. The enrolled
+Crab now uses the published 0.3.0 SDK and adapter. The enrolled
 `crab-steps-v6` profile defaults to one `compute-2` instance with 4 GiB
 of capacity. A [signed second slot](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
 requires another 4 GiB. The SDK charges a retained spool against its slot
@@ -2092,6 +2096,116 @@ and 4,096 frames. Reissue approvals and drain peers before changing
 the runtime. Repeat the pressure and partition trials on this release,
 including competing collectors, before production deployment. The
 standalone `basic` qualification fixture keeps its original limits.
+
+#### Guest and host process limits
+
+Use the [dedicated VM](#fleet-placement-and-disk-contention) with the
+two pinned images. These tests intentionally exhaust task limits.
+Run each separately and check the exit status and inventory.
+
+```sh
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compute-pids --trials 3
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compute-burst --trials 3
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compute-guarded --trials 3
+```
+
+| Probe | Load | Required result before cancellation |
+| --- | --- | --- |
+| `compute-pids` | One child every 5 ms | Live output and a new kernel PID refusal |
+| `compute-burst` | Unpaced | Same kernel refusal and live output |
+| `compute-guarded` | Unpaced through the managed job launcher | Both guest limits at 400, EAGAIN, no kernel refusal, peak below 1,024 |
+
+On 2026-12-21 the published 0.3.0 adapter passed three standard
+`compute-2` trials and three paced trials with the disk writer. The
+paced trials reached 494 children apiece. Two raw bursts passed, then
+the third hit the PID controller and lost live output. Docker recorded
+exec exit 128 and container exit 2. The probe retired the child,
+sealed both node logs and failed. The same host passed the managed
+restart probe and nine separate owner-loss cases with its disk intact.
+
+A direct Docker reproduction with the same script, no network and
+gVisor diagnostic logging failed on trial five. The sandbox boot log
+recorded `newosproc` and errno 11 creating an OS thread. Docker reported
+exit 2 without an OOM kill. With Docker's guest `nproc` limits set to
+400, all 12 direct bursts reached 392 children, reported EAGAIN and
+left the container running.
+
+The [managed command](../../../crates/crab-server/src/cells/executor.rs)
+sets the same soft and hard limits in the guest before Node starts.
+The bound applies to the job user. The host still enforces 1,024 tasks
+across the runtime and workload. Do not infer a fixed ratio between guest
+and host tasks from one image, CPU architecture or gVisor version.
+
+On the published release a guarded split-role trial without the writer
+passed in 24.94 seconds at 391 children and 820 peak host tasks. Four
+writer runs and a separate idle run stopped at cold placement before
+the workload started. One read-only observation showed two node leases
+and a refresh claim without a previous sample. The claim lasted beyond
+the 10-second retry budget.
+
+[Cellar #457](https://github.com/crabbuild/cellar/pull/457) moves the
+embedded node's first fleet scan after lease acquisition. With this
+unreleased change and the same deadlines, all six guarded trials and
+three standard `compute-2` trials passed with the writer. Each guarded
+trial reached 391 children with EAGAIN and zero kernel PID refusals.
+Host peaks ranged from 818 to 820 tasks. Live output, cancellation,
+handoff and inventory checks passed. The guarded trials took 21.85 to
+60.73 seconds with 4.9% to 57.4% I/O stalls.
+
+The candidate used the Cellar source workspace on the same ARM64 VM.
+Crab still depends on published 0.3.0. Repeat on the next published
+adapter. Check other architectures, highly threaded workloads, independent
+hosts and raw burst failures before approving a production profile.
+
+#### Retained output across two slots
+
+On the [disposable Linux VM](#fleet-placement-and-disk-contention)
+provision four CPUs and 14 GiB of RAM for two `compute-2` slots.
+Use the same empty daemon and scratch disk. This probe stops its own
+job containers by ID after both commands exit.
+
+```sh
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile spool --trials 3
+```
+
+The [probe](../../../crates/crab-server/tests/actions/runsc/host.rs)
+leaves 6 MiB each on stdout and stderr in separate jobs. A second
+parent can start a container but must see two explicit output capacity
+refusals with revision zero and no execution target. The first precedes
+any read. The second follows durable acknowledgement of all stdout
+frames. A stale observer cannot consume the retry. Retiring one child
+allows the saved command to run while the other job retains stderr.
+The test verifies every sequence, channel, byte and digest across both
+streams, each cgroup and the final inventory.
+
+The [executor](../../../crates/crab-server/src/cells/executor.rs)
+uses the existing dispatch alarm and command key. Each refused submit
+adds one synchronized checkpoint of the command, bounded by Cellar's
+256 KiB request limit plus checkpoint metadata. The next attempt replaces
+it with intent before calling Cellar. A retry adds a Repository authority
+read after the initial lease check. It makes no direct Git, artifact or
+log object requests and adds no idle polling. The test uses local storage
+and does not measure physical fleet replication costs.
+
+On 2026-12-21, published Cellar 0.3.0 passed three trials without
+the writer and three with it. One ARM64 Linux VM used Docker 29.5.2,
+gVisor release-20261207.4 and the 128 MiB overlay. Each sandbox had
+two CPUs, 4 GiB and 1,024 PIDs. Docker recorded nine exec creations
+and nine starts in each set of three trials. Inventory returned to
+baseline after each run. The six trials verified 72 MiB across
+2,615 frames. These fixture parents share one physical host.
+Independent host loss and sustained high pressure remain open.
+
+| Disk writer | Elapsed | Syncs | I/O PSI some | Stdout frames | Stderr frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 35.05 s | 0 | — | 228 | 205 |
+| Off | 53.89 s | 0 | — | 213 | 205 |
+| Off | 31.04 s | 0 | — | 235 | 234 |
+| On | 32.21 s | 1,094 | 5.8% | 225 | 201 |
+| On | 36.69 s | 1,042 | 14.6% | 218 | 220 |
+| On | 33.66 s | 1,060 | 13.8% | 236 | 195 |
+
+#### Earlier split-role trials
 
 The 0.2.4 split-role trial passed in 66.26 seconds on one Linux ARM64 VM.
 The API node routed to the runner, observed refusal at capacity and
@@ -2183,6 +2297,9 @@ lease runs down. The next dispatch alarm must consume the stored refusal
 before trying the exact same reservation. This uses the open checkpoint
 and the existing three-second dispatch alarm. A second retry needs
 another capacity refusal. No waiting job renews its placement lease.
+A separate [execution capacity refusal](#retained-output-across-two-slots)
+can follow staging. Only that explicit refusal allows the alarm to retry
+the same staged command under the original deadline.
 After an ambiguous start it records the original reservation. While
 the lease remains live, the next alarm can inspect that same child.
 Recovery from a reservation requires both a ready child and a running
@@ -3842,11 +3959,22 @@ value and both run histories retained success.
 The Linux ARM64 repeats on Cellar 0.2.4 each logged four missing wake
 sources. The larger case also deferred Git projection reconciliation.
 Both removed their observed cgroup and restored the Docker inventory.
+The 0.3.0 repeats used the managed guest process limit on a four-CPU,
+14 GiB VM. Both passed checkout, lease renewal, redaction and log expiry
+and restored inventory. The large run again deferred Git projection
+reconciliation.
 
-| Files | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Bytes read | Bytes written |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 324 | 131.99 | 379 (56) | 90 | 24 | 101 | 7 | 2,130,120 | 90,312 |
-| 2,500 | 131.19 | 418 (100) | 103 | 18 | 91 | 7 | 23,662,159 | 250,529 |
+| Cellar | Files | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Bytes read | Bytes written |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.2.4 | 324 | 131.99 | 379 (56) | 90 | 24 | 101 | 7 | 2,130,120 | 90,312 |
+| 0.2.4 | 2,500 | 131.19 | 418 (100) | 103 | 18 | 91 | 7 | 23,662,159 | 250,529 |
+| 0.3.0 | 324 | 163.31 | 374 (58) | 89 | 22 | 93 | 7 | 2,117,219 | 88,388 |
+| 0.3.0 | 2,500 | 130.43 | 425 (105) | 103 | 18 | 92 | 7 | 24,013,928 | 250,661 |
+
+After serializing source publication with Git, the 2,500-file case passed
+again in 162.41 seconds. It used 512 GETs (155 ranges), 108 HEADs,
+24 LISTs, 102 PUTs and 7 DELETEs. It read 23,034,887 bytes and wrote
+304,187 bytes. The projection warning did not recur in that run.
 
 The following ceilings include branch movement, replay and polling.
 Ranges count toward GETs. These trials use local Cell buckets and
@@ -4197,10 +4325,16 @@ symbolic HEAD pointing into the reserved tree.
 Manual dispatch observes the repository and global GC barriers before
 opening the Git view. A temporary read claim retains that view during
 planning. Under the plan lease, sorted branch and destination leases,
-GC writers and policy lease, the server rechecks placement, ownership,
-write access, default branch and both tips. The Repository freezes the
+GC writers, local publication lock and policy lease, the server rechecks
+placement, ownership, write access, default branch and both tips. The Repository freezes the
 intent and charges quota before publication. This cannot displace a
 group or send a start.
+
+Source capture and cleanup take the same repository publication lock
+as native Git pushes before acquiring the policy lease. Recovery waits
+for the local publisher to finish before inspecting a pending decision.
+This avoids competing for an active writer's plan. Storage leases and
+the Repository epoch still fence other processes.
 
 The [server publisher](../../../crates/crab-server/src/git/receive/publish.rs)
 creates `refs/crab/actions/events/<submission>/{source,definition}` in
@@ -4922,7 +5056,7 @@ The following gates remain open after the Phase 0 probes.
 
 | Gate | Owner and required delivery | Blocking effect |
 | --- | --- | --- |
-| Long-running execution | Cellar must reconcile unresolved daemon creates and bound aggregate spool usage across exited children. | No production driver until the Linux host retires all resources |
+| Long-running execution | Reconcile unresolved daemon creates. Repeat the [two-slot output test](#retained-output-across-two-slots) across host loss and sustained pressure. | No production driver until the Linux host retires all resources |
 | Workflow portability | Crab: qualify the single-job engine, standard labels, event semantics, job services and unchanged corpus | No first release on shell-only evidence |
 | Independent distribution | Release owners: signed catalog, images, tools and offline upgrade media with provenance and retained versions | No release until clean install, upgrade, run and rerun pass with GitHub blocked |
 | Isolation profile | Runner deployment: approved image with step executable, explicit `runsc`, effective network policy, encrypted spool and enforced disk quota | Refuse runner readiness until the combined Linux profile passes |

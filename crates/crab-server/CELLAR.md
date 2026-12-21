@@ -128,7 +128,7 @@ requires proof that a revoked claim never started, a permanent open
 refusal before provider submission or a later Deleted record for the same
 catalog generation. A terminal receipt retries while any claim remains.
 
-A typed Cellar `Capacity` refusal keeps the charge and the original
+A typed Cellar `Capacity` refusal during open keeps the charge and the original
 60-second lease. The next alarm rechecks Repository authority, records
 consumption of the refusal and checks the local permit after the write
 is durable. Only an unchanged first-generation reservation can retry
@@ -256,7 +256,7 @@ on a drained host to import the selected images and check their Docker IDs.
 Hosts without a source checkout can use the
 [standalone offline installer](../../crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
 Keep the verified receipt. The runner image must provide `/usr/bin/env`,
-`/bin/bash`, `/bin/sh`, `/probe/runtime/bin/node`, a writable `/tmp/job`
+`/usr/bin/prlimit`, `/bin/bash`, `/bin/sh`, `/probe/runtime/bin/node`, a writable `/tmp/job`
 and an idle entrypoint. Checkout needs `/usr/bin/git`. For Node jobs install
 the pinned setup-node distribution and Node 22.24.0 cache as in
 [`install_inputs.sh`](tests/actions/install_inputs.sh) under `/probe`.
@@ -398,8 +398,26 @@ verified images. A pre-start refusal can retry on the original lease.
 It cannot block cancellation or destruction. A failure after provider
 submission still requires reconciliation. The executor never retries
 an ambiguous create.
-Cellar reserves one output spool per host slot. Unread output can
-therefore block another command even after container exit.
+
+The job command sets both guest process limits to 400 with
+`prlimit --nproc=400:400` before launching the collector. The unprivileged
+job and its steps inherit the limit. A missing or failing `prlimit`
+prevents workflow code from starting. Keep the 1,024-task host cgroup
+limit. It also charges gVisor threads and helper processes. See the
+[PID pressure trials](../../crab/docs/architecture/crab-actions-runner.md#guest-and-host-process-limits).
+
+Cellar reserves one encrypted output spool per configured host slot.
+Each holds at most 8 MiB of ciphertext and 4,096 frames. An exited
+container can release compute while its unread output still occupies
+a slot. Retire the child and release all readers to return that slot.
+
+Only an explicit Cellar capacity refusal before execution submission
+allows another launch attempt. The ActionRun keeps the original staged
+command and expiry, then rechecks Repository authority on the next
+dispatch alarm. It consumes the retry permission durably before calling
+Cellar. An uncertain reply leaves the job in observation and cleanup.
+The retry does not repeat checkout, transfer artifacts or renew the lease.
+
 The standalone `basic` pressure probe has its own smaller limits.
 This profile still needs disk and PID qualification.
 
