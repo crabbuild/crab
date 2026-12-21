@@ -29,6 +29,48 @@ function setup() {
   return { crab, helpers, command, launch, owner, changed };
 }
 
+it.each([
+  ["codex", "codex", "resume"], ["claude", "claude-code", "--resume"], ["pi", "pi", "--session"],
+  ["opencode", "opencode", "--session"], ["antigravity", "antigravity", "--conversation"],
+] as const)("opens the exact %s conversation once, without replaying its prompt", async (agent, type, flag) => {
+  const { crab, helpers, launch, command } = setup();
+  await launch("--worktree", "work");
+  const session = agent === "opencode" ? "ses_0123456789abcdef" : crypto.randomUUID();
+  helpers.exit("child", 0, { session, output: "" });
+  const run = { ...helpers.runs()[0], agent, model: "model-a" };
+  const termAgentCommand = vi.fn().mockResolvedValue({ command: "interactive" });
+  Object.assign(crab, { termAgentCommand });
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "work", head: "a".repeat(40) }] });
+  const spawn = vi.fn().mockResolvedValue("native");
+  const open = () => helpers.openInteractive(run, "repo", "/repo", undefined, spawn);
+  await expect(open()).resolves.toBe("native");
+  await expect(open()).resolves.toBe("native");
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(spawn).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/isolated", startupCommand: "interactive", agentType: type }));
+  expect(termAgentCommand).toHaveBeenCalledWith(type, ["--model", "model-a", flag, session]);
+  await expect(command("one", "resume", "worker", "again")).rejects.toThrow("in use");
+  helpers.close("native");
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "other", head: "a".repeat(40) }] });
+  await expect(open()).rejects.toThrow("unavailable");
+  expect(spawn).toHaveBeenCalledTimes(1);
+});
+
+it("starts fresh without a session or when changing providers", async () => {
+  const { crab, helpers, launch } = setup();
+  await launch("--shared");
+  helpers.exit("child", 0, { output: "" });
+  const termAgentCommand = vi.fn().mockResolvedValue({ command: "interactive" });
+  Object.assign(crab, { termAgentCommand });
+  const run = helpers.runs()[0];
+  const spawn = vi.fn().mockResolvedValue("new");
+  await helpers.openInteractive(run, "repo", "/repo", undefined, spawn);
+  expect(termAgentCommand).toHaveBeenCalledWith("claude-code", []);
+  helpers.finishPreset("new", 0);
+  await helpers.openInteractive({ ...run, model: "private", session: crypto.randomUUID() }, "repo", "/repo",
+    { type: "pi", name: "Pi", binary: "pi", available: true }, spawn);
+  expect(termAgentCommand).toHaveBeenLastCalledWith("pi", []);
+});
+
 it("declining a launch creates neither a worktree nor a process", async () => {
   const { launch, crab } = setup();
   vi.mocked(requestConfirmation).mockResolvedValue(false);

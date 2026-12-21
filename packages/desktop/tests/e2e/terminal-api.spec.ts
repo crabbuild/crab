@@ -45,6 +45,13 @@ case "$*" in
   "run --help") echo "--format json"; exit ;;
 esac
 test "$(cat marker)" = clean
+if test "$#" -eq 0 || test "$#" -eq 2 && test -t 0; then
+  pwd > ../native-dir
+  echo "$*" > ../native-args
+  read -r line
+  echo "$line" > ../native-input
+  exit
+fi
 test "$(echo '{"method":"receive"}' | crab agent api)" = "[]"
 case "$*" in
   *"${option} ${id}"*)
@@ -161,6 +168,60 @@ esac
     const snapshot = await api("events", { once: true, snapshot: true });
     expect(snapshot.snapshot.children).toContainEqual(expect.objectContaining({ name: "specialist", delegatedBy: lead.runId, cwd: expect.not.stringMatching(lead.cwd) }));
     const { cursor } = snapshot;
+    const tabs = page.locator("[data-tab-id][data-session-type]");
+    const names = { antigravity: "Antigravity", opencode: "OpenCode", pi: "Pi" };
+    const proof = (file: string) => path.join(root, "native-" + file);
+    async function nativeSession(name: string, agent: keyof typeof sessions, cwd: string, change = false) {
+      for (const file of ["dir", "args", "input"]) rmSync(proof(file), { force: true });
+      await tabs.filter({ hasText: name }).last().click();
+      const header = page.getByRole("navigation", { name: "Agent task" });
+      if (change) {
+        const list = await page.evaluate(() => window.crab.termAgentList());
+        const changeAvailability = async (...enabled: string[]) => {
+          const configs = list.map(({ type }) => [type, { ...orchestratorAgentConfigs[type], enabled: enabled.includes(type) }]);
+          writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: Object.fromEntries(configs) }));
+          await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        };
+        const choose = header.getByRole("button", { name: "Open " + name + " with another agent" });
+        await expect(choose).toBeVisible();
+        await changeAvailability(name);
+        await expect(choose).toBeHidden();
+        await expect(header.getByRole("button", { name: "Resume in OpenCode" })).toBeVisible();
+        await changeAvailability();
+        await expect(header.getByRole("button", { name: /No agents available/ })).toBeVisible();
+        await changeAvailability(agent);
+        await expect(choose).toHaveText("Open in");
+        await expect(header.getByRole("button", { name: /Resume in/ })).toHaveCount(0);
+        await choose.click();
+        await expect(page.getByRole("menuitem")).toHaveCount(1);
+        await page.getByRole("menuitem", { name: names[agent], exact: true }).click();
+        writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs }));
+      } else {
+        await header.getByRole("button", { name: "Resume in " + names[agent] }).click();
+      }
+      const native = tabs.filter({ hasText: names[agent] + " · " + name });
+      await expect(native).toHaveCount(1);
+      await expect.poll(() => existsSync(proof("args"))).toBe(true);
+      expect(readFileSync(proof("dir"), "utf8").trim()).toBe(cwd);
+      const flag = agent === "antigravity" ? "--conversation" : "--session";
+      expect(readFileSync(proof("args"), "utf8").trim()).toBe(change ? "" : flag + " " + sessions[agent]);
+      await header.getByRole("button", { name, exact: true }).click();
+      await header.getByRole("button", { name: "Show " + names[agent] }).click();
+      await expect(native).toHaveCount(1);
+      await terminal.focus();
+      await page.keyboard.type("continue here");
+      await page.keyboard.press("Enter");
+      await expect.poll(() => existsSync(proof("input")) && readFileSync(proof("input"), "utf8").trim()).toBe("continue here");
+      await native.hover();
+      await native.getByRole("button", { name: "Close terminal" }).click();
+      const confirmClose = page.getByRole("alertdialog").filter({ hasText: "A command is still running" });
+      await expect.poll(async () => !await native.count() || await confirmClose.isVisible()).toBe(true);
+      if (await confirmClose.isVisible()) await confirmClose.getByRole("button", { name: "Confirm" }).click();
+      await expect(native).toHaveCount(0);
+      await tabs.filter({ hasText: name }).last().click();
+      await header.getByRole("button", { name: "Back to parent terminal" }).click();
+      await expect(header).toBeHidden();
+    }
     for (const agent of agents) {
       const job = await api("run", { name: agent, agent, task: "first task", durable: agent === "opencode" }, true);
       expect(job).toMatchObject({ agent, name: agent, state: "running", branch: expect.stringMatching("^" + agent + "/") });
@@ -168,6 +229,8 @@ esac
       expect(await api("wait", { target })).toMatchObject({ text: "first" });
       expect(await api("status", { target })).toMatchObject({ session: sessions[agent], exitCode: 0 });
       expect(await api("changes", { target })).toMatchObject({ untracked: [{ path: "change" }] });
+      await nativeSession(agent, agent, job.cwd);
+      if (agent === "opencode") await nativeSession(agent, "pi", job.cwd, true);
       expect(await api("resume", { target, task: "second task" }, true)).toMatchObject({ agent, cwd: job.cwd });
       expect(await api("wait", { target })).toMatchObject({ text: "resumed" });
     }

@@ -1,4 +1,4 @@
-import { installedProviders, isProvider, providers } from "../../services/terminal-providers";
+import { installedProviders, isProvider, providers, resumeFlag, validSession } from "../../services/terminal-providers";
 import { attentionReason, priority } from "./terminal-attention";
 import { DeliveryQueue, type Question } from "../../services/terminal-delivery";
 import { checkResults, reviewReadiness, terminalCheck } from "./terminal-checks";
@@ -7,6 +7,7 @@ import { rpc } from "../ipc";
 import { requestConfirmation } from "./application-dialogs";
 import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
+import type { DetectedAgent } from "../../services/terminal-agent-command";
 import type { AgentResult } from "../../services/terminal-agent-output";
 import { roles, reviewTask, parseFindings, type Finding, fingerprint, currentFindings, reviewEvidence, integrateRun, isCommit, modelName, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
@@ -77,6 +78,39 @@ export class TerminalHelpers {
   history: AgentRun[] = [];
   private tracking = new Map<string, Activity>();
   private continuing = new Set<string>();
+  private interactive = new Map<string, { id: string; name: string }>();
+
+  async openInteractive(run: AgentRun, repoId: string, root: string, other: DetectedAgent | undefined,
+    launch: (profile: { name: string; cwd: string; agentType: string; startupCommand: string; env?: Record<string, string> }) => Promise<string | undefined>) {
+    const previous = this.interactive.get(run.runId);
+    if (previous) return previous.id;
+    if (run.exitCode === undefined || this.continuing.has(run.runId)) throw new Error("Task still in use");
+    const { agent, session, model } = run;
+    const provider = other ?? providers[agent];
+    const same = provider.type === providers[agent].type;
+    const args = same && model ? ["--model", model] : [];
+    if (same && session !== undefined) {
+      if (!validSession(session, agent)) throw new Error("Invalid CLI session");
+      args.push(resumeFlag[agent], session);
+    }
+    // Hand the conversation to the provider. Never replay the task, its
+    // mailbox or the headless flags, even when the provider has no history.
+    this.continuing.add(run.runId);
+    try {
+      const { command, env } = await window.crab.termAgentCommand(provider.type, args);
+      if (run.branch) await verifyRun(repoId, run);
+      else if (run.cwd !== root) throw new Error("The original checkout is unavailable");
+      const id = await launch({ name: provider.name + " · " + run.name, cwd: run.cwd, agentType: provider.type, startupCommand: command, env });
+      if (id) this.interactive.set(run.runId, { id, name: provider.name });
+      return id;
+    } finally {
+      this.continuing.delete(run.runId);
+    }
+  }
+
+  private releaseInteractive(id: string) {
+    for (const [runId, tab] of this.interactive) if (tab.id === id) this.interactive.delete(runId);
+  }
 
   constructor(
     private readonly changed?: (id: string, state?: ProgramState | "quiet", detail?: string) => void,
@@ -254,6 +288,7 @@ export class TerminalHelpers {
   }
 
   finishPreset(id: string, code: number) {
+    this.releaseInteractive(id);
     if (!this.children.has(id) && this.tracking.delete(id)) this.changed?.(id, code ? "error" : "done", code ? "Exit " + code : undefined);
   }
 
@@ -306,7 +341,7 @@ export class TerminalHelpers {
     const live = Array.from(this.children, ([tabId, job]) => ({
       ...this.describe(job), tabId, ownerTabId: job.parent, seen: job.seen,
     })).reverse();
-    return [...live, ...this.retained()].map(run => ({ ...run, findings: this.findings.get(run.runId) }));
+    return [...live, ...this.retained()].map(run => ({ ...run, interactiveTab: this.interactive.get(run.runId), findings: this.findings.get(run.runId) }));
   }
 
   // A closed tab can leave a report behind, even after the name is reused.
@@ -482,7 +517,7 @@ export class TerminalHelpers {
     if (action === "run" || action === "continue" || action === "resume" || action === "retry") {
       if (!selectedParent) throw new Error("Select the parent terminal to launch a helper");
       if (this.launching.has(id) || (!followUp && jobs.length >= 8)) throw new Error("Finish the launch or close a helper tab first");
-      if (retained && this.continuing.has(retained.runId)) throw new Error("Run already in use");
+      if (retained && (this.continuing.has(retained.runId) || this.interactive.has(retained.runId))) throw new Error("Run already in use");
       this.launching.set(id, owner.controller);
       try {
         if (action !== "run") {
@@ -559,6 +594,7 @@ export class TerminalHelpers {
       if (action === "commits") return runCommits(owner.repoId, run);
       if (action === "diff") return runDiff(owner.repoId, run, args.slice(2), owner.controller.signal, owner.nativeSession);
       if (action === "merge" || action === "cherry-pick" || action === "discard") {
+        if (this.interactive.has(run.runId)) throw new Error("Close the interactive agent terminal before integrating");
         if (!selectedParent || run.exitCode === undefined || this.continuing.has(run.runId) || this.integrating) throw new Error("Select the parent and finish the run before integrating");
         this.integrating = true;
         this.continuing.add(run.runId);
@@ -923,6 +959,7 @@ export class TerminalHelpers {
   }
 
   close(id: string, detach = false) {
+    this.releaseInteractive(id);
     this.streams.get(id)?.close();
     this.streams.delete(id);
     this.tracking.delete(id);

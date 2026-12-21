@@ -1,7 +1,9 @@
+import type { DetectedAgent } from "../../services/terminal-agent-command";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "./ui/dropdown-menu";
 import { deliveryFailures } from "../../services/terminal-delivery";
 import { installedProviders, providers, type Provider } from "../../services/terminal-providers";
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowUpRight, ChevronRight, CircleAlert, Eye, FileDiff, GitBranch, GitMerge, GitPullRequest,
+import { ArrowLeft, ArrowUpRight, ChevronDown, ChevronRight, CircleAlert, Eye, FileDiff, GitBranch, GitMerge, GitPullRequest,
   History, ListChecks, MessageSquare, Network, Play, RefreshCw, Search, SendToBack, Terminal, Trash2 } from "lucide-react";
 import { cn } from "../lib/utils";
 import type { LeafTab } from "../lib/terminal-split-tree";
@@ -27,6 +29,7 @@ interface Props {
   active?: string | null;
   onFocus: (id: string) => void;
   onPeek: (run: OpenRun) => void;
+  onInteractive: (run: Run, other?: DetectedAgent) => void;
   onDisposition?: (id: string, finding: Finding, state: Finding["state"]) => void;
   onHandoff?: (run: AgentRun, agent: Provider, file?: string, committed?: boolean) => void;
   onVisit?: (run: OpenRun) => void;
@@ -54,9 +57,68 @@ function Branch({ run, onVisit }: { run: Run; onVisit?: Props["onVisit"] }) {
   );
 }
 
-export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect }: Pick<Props, "onFocus" | "onVisit" | "onSelect"> & {
-  run: OpenRun; parent: LeafTab;
+// Share one local executable lookup across the run list, including history.
+function useAvailableAgents(scope?: string) {
+  const [agents, setAgents] = useState<DetectedAgent[]>();
+  const [revision, setRevision] = useState(0);
+  const refresh = () => setRevision(n => n + 1);
+  useEffect(() => {
+    if (!scope) return;
+    let active = true;
+    void window.crab.termAgentList().then(list => {
+      if (active) setAgents(list.filter(agent => agent.available));
+    }).catch(() => { if (active) setAgents([]); });
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [scope, revision]);
+  return { agents, refresh };
+}
+
+function InteractiveAction({ run, onInteractive, catalog }: {
+  run: Run; onInteractive: Props["onInteractive"]; catalog: ReturnType<typeof useAvailableAgents>;
 }) {
+  if (run.state !== "exited") return null;
+  if (run.interactiveTab) return (
+    <Button size="xs" variant="outline" onClick={() => onInteractive(run)} title={run.cwd}>
+      <Terminal />Show {run.interactiveTab.name}
+    </Button>
+  );
+  const { agents, refresh } = catalog;
+  if (!agents) return null;
+  if (!agents.length) return (
+    <Button size="icon-xs" variant="ghost" title="No agents available. Check again" onClick={refresh}><RefreshCw /></Button>
+  );
+  const original = agents.find(agent => agent.type === providers[run.agent].type);
+  const others = agents.filter(agent => agent !== original);
+  return <div className="flex shrink-0 items-center">
+    {original && <Button size="xs" variant="outline" onClick={() => onInteractive(run)}
+      title={run.session ? run.cwd : "No session recorded. Start fresh in " + run.cwd}>
+      <Terminal />{run.session ? "Resume in " + original.name : "New " + original.name + " session"}
+    </Button>}
+    {!!others.length && <DropdownMenu onOpenChange={open => { if (open) refresh(); }}>
+      <DropdownMenuTrigger asChild>
+        <Button variant={original ? "ghost" : "outline"} size={original ? "icon-xs" : "xs"}
+          aria-label={"Open " + run.name + " with another agent"}>
+          {!original && <><Terminal />Open in</>}<ChevronDown />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuLabel>Same checkout · new conversation</DropdownMenuLabel>
+        {others.map(agent => <DropdownMenuItem key={agent.type} onSelect={() => onInteractive(run, agent)}>
+          {agent.name}
+        </DropdownMenuItem>)}
+      </DropdownMenuContent>
+    </DropdownMenu>}
+  </div>;
+}
+
+export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect, onInteractive, interactive }: Pick<Props, "onFocus" | "onVisit" | "onSelect" | "onInteractive"> & {
+  run: OpenRun; parent: LeafTab; interactive: boolean;
+}) {
+  const catalog = useAvailableAgents(!interactive && run.state === "exited" && !run.interactiveTab ? run.runId : undefined);
   return (
     <nav aria-label="Agent task" className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-card px-2 py-0.5 text-xs">
       <Button variant="ghost" size="xs" className="max-w-[28%] shrink-0" aria-label="Back to parent terminal"
@@ -64,17 +126,22 @@ export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect }: Pick
         <Terminal /><span className="truncate">{parent.presetName || parent.title}</span>
       </Button>
       <ChevronRight size={14} className="shrink-0 text-muted-foreground" />
-      <Button size="xs" variant="ghost" className="max-w-[30%] shrink-0" title="Switch agent task" onClick={() => onSelect(null)}>
+      <Button size="xs" variant="ghost" className="max-w-[30%] shrink-0" title={interactive ? "Back to task report" : "Switch agent task"}
+        onClick={() => interactive ? onFocus(run.tabId) : onSelect(null)}>
         <Network /><span className="truncate">{run.name}</span>
       </Button>
       <Branch run={run} onVisit={onVisit} />
-      <Button variant="ghost" size="xs" className="ml-auto shrink-0" onClick={() => onSelect(run)}><FileDiff />Changes</Button>
+      <div className="ml-auto flex shrink-0 items-center gap-1">
+        <Button variant="ghost" size="xs" onClick={() => onSelect(run)}><FileDiff />Changes</Button>
+        {!interactive && <InteractiveAction run={run} onInteractive={onInteractive} catalog={catalog} />}
+      </div>
     </nav>
   );
 }
 
-export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onHandoff, onDisposition, runs: all, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
+export function TerminalRuns({ repo, tabs, active, onInteractive, onFocus, onVisit, onPeek, onHandoff, onDisposition, runs: all, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
   const [query, setQuery] = useState("");
+  const catalog = useAvailableAgents(!selected && all.some(run => run.state === "exited" && !run.interactiveTab) ? "runs" : undefined);
   const runs = all.filter(run => [repo.label, run.branch, run.name, run.agent, run.parentLabel, run.runId, run.state,
     "activity" in run && run.activity, "unread" in run && run.unread && "unread"].filter(Boolean)
     .join(" ").toLowerCase().includes(query.trim().toLowerCase()));
@@ -82,7 +149,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
   function row(run: Run) {
     const open = "tabId" in run;
     const current = open && run.tabId === active;
-    const canContinue = onContinue && (!open || run.ownerTabId === active);
+    const canContinue = !run.interactiveTab && onContinue && (!open || run.ownerTabId === active);
     const state = run.state === "running" ? run.activity ?? "working" : run.state === "interrupted" ? "interrupted"
       : runOutcome(run);
     const status = state === "interrupted" ? "Interrupted"
@@ -127,9 +194,10 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
               {run.draft ? "Edit draft" : "Draft follow-up"}
             </Button>
           )}
+          <InteractiveAction run={run} onInteractive={onInteractive} catalog={catalog} />
           {run.branch && run.state !== "running" && run.session && (
             <Button size="xs" variant="outline" disabled={!canContinue}
-              aria-label={`Resume ${run.name}`} onClick={() => onContinue?.(run, true)}>{run.draft ? "Review draft" : "Resume"}</Button>
+              aria-label={`Follow up on ${run.name}`} onClick={() => onContinue?.(run, true)}>{run.draft ? "Review draft" : "Follow up"}</Button>
           )}
           {run.branch && run.tip && run.exitCode !== undefined && runOutcome(run) !== "done" && (
             <Button size="xs" variant="outline" disabled={!canContinue}
@@ -204,7 +272,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
               <ul>{history.map(row)}</ul>
             </section>}
             {!onContinue && history.length < runs.length && <p className="border-t border-border px-2 pt-3 text-xs text-muted-foreground">
-              Select a parent terminal to resume or integrate changes.
+              Select the parent terminal for managed follow-ups or integration.
             </p>}
           </div>
         )}

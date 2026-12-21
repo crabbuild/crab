@@ -1,4 +1,4 @@
-import { validSession, type Provider } from "./terminal-providers";
+import { providers, validSession, type Provider } from "./terminal-providers";
 import { DeliveryQueue, deliveryFailure, type DeliveryFailure } from "./terminal-delivery";
 import { openMailbox } from "./terminal-mailbox";
 import { stripVTControlCharacters } from "node:util";
@@ -37,6 +37,7 @@ export class AgentOutput {
   private oversized = false;
   private answer = "";
   private completed = false;
+  private lastTool?: string;
   private messagingTools = new Map<string, DeliveryFailure>();
 
   failedMessage(reason: DeliveryFailure) {
@@ -104,10 +105,33 @@ export class AgentOutput {
     const lines = (this.partial + chunk).split("\n");
     this.partial = lines.pop() ?? "";
     let output = "";
+    let display = "";
     for (const line of lines) {
       if (!this.oversized && line.length <= 1024 * 1024) {
-        const text = this.line(stripVTControlCharacters(line).replace(/\r/g, ""));
-        if (text) output += text.replace(/[\p{Cc}]/gu, c => c === "\n" ? "\r\n" : " ") + "\r\n";
+        const entry = this.line(stripVTControlCharacters(line).replace(/\r/g, ""));
+        const raw = typeof entry === "string" ? entry : entry.text;
+        if (!raw) continue;
+        const clean = stripVTControlCharacters(raw).replace(/[\p{Cc}]/gu, c => c === "\n" ? "\r\n" : " ");
+        output += clean + "\r\n";
+        // Keep the diagnostic tail for read and Peek. Only the PTY view
+        // abbreviates tool output, and only Desktop supplies escape codes.
+        if (typeof entry === "string") {
+          this.lastTool = undefined;
+          display += clean + "\r\n";
+        } else if (entry.kind === "start") display += "\x1b[1m" + providers[this.agent].name + "\x1b[0m · Background task\r\n\r\n";
+        else if (entry.kind === "command") {
+          const mail = messagingCommand.exec(clean)?.[1];
+          if (mail === "receive" && this.lastTool === mail) continue;
+          this.lastTool = mail;
+          const command = mail === "receive" ? "Check inbox" : mail === "send" ? "Report to parent" :
+            mail === "ask" ? "Ask parent" : mail === "ack" ? "Acknowledge reply" : clean.replace(/\s+/g, " ").trim();
+          display += "\x1b[2m› " + (command.length > 160 ? command.slice(0, 159) + "…" : command) + "\x1b[0m\r\n";
+        } else {
+          if (entry.kind === "receipt") continue;
+          const lines = clean.trimEnd().split("\r\n");
+          const tail = lines.slice(-3).join("\r\n").slice(-360);
+          if (tail) display += "\x1b[2m" + (tail.length < clean.trimEnd().length ? "… " : "") + tail + "\x1b[0m\r\n";
+        }
       }
       this.oversized = false;
     }
@@ -116,7 +140,7 @@ export class AgentOutput {
       this.oversized = true;
     }
     this.result.output = (this.result.output + output).slice(-65536);
-    return output;
+    return display;
   }
 
   finish(code: number) {
@@ -142,7 +166,7 @@ export class AgentOutput {
     if (!this.result.session && validSession(id, this.agent)) {
       this.result.session = id;
       this.save?.(this.result);
-      return "Session started";
+      return { kind: "start", text: "Session started" };
     }
     return "";
   }
@@ -152,7 +176,7 @@ export class AgentOutput {
     if (event.type === "tool_execution_start") {
       const command = text(object(event.args).command);
       if (event.toolName === "bash") this.trackTool(text(event.toolCallId), command);
-      return command || text(event.toolName);
+      return { kind: "command", text: command || text(event.toolName) };
     }
     if (event.type === "tool_execution_end") this.finishTool(text(event.toolCallId), !!event.isError);
     if (event.type === "agent_start") this.completed = false;
@@ -176,7 +200,7 @@ export class AgentOutput {
       const state = object(part.state);
       const command = text(object(state.input).command);
       if (part.tool === "bash" && state.status === "error") this.failedCommand(command);
-      return command || text(part.tool);
+      return { kind: "command", text: command || text(part.tool) };
     }
     if (event.type === "text") {
       const answer = text(part.text);
@@ -197,7 +221,7 @@ export class AgentOutput {
       const tool = object(step.tool_info);
       const command = text(object(tool.parameters).CommandLine);
       if (tool.name === "run_command" && tool.error) this.failedCommand(command);
-      return step.state === "DONE" ? command || text(step.tool_name) : "";
+      return step.state === "DONE" ? { kind: "command", text: command || text(step.tool_name) } : "";
     }
     if (event.event !== "result") return "";
     const result = object(event.result);
@@ -209,7 +233,7 @@ export class AgentOutput {
     return answer;
   }
 
-  private line(line: string): string {
+  private line(line: string) {
     if (!line.startsWith("{")) return line;
     let event: Record<string, unknown>;
     try { event = object(JSON.parse(line)); } catch { return line; }
@@ -230,15 +254,19 @@ export class AgentOutput {
       ? event.type === "item.completed" && item.type === "agent_message" && text(item.text)
       : event.type === "result" && text(event.result);
     if (answer) {
+      // Claude echoes the last assistant message in its final result.
+      // Only the result confirms completion, even when already displayed.
+      const echoed = !codex && this.answer === answer.trim();
       this.answer = answer.trim().slice(0, 4096);
       this.completed = !codex;
-      return answer;
+      return echoed ? "" : answer;
     }
     if (codex && item.type === "command_execution") {
-      if (event.type === "item.completed" && (item.status === "failed" || typeof item.exit_code === "number" && item.exit_code !== 0)) {
-        this.failedCommand(text(item.command));
-      }
-      return event.type === "item.started" ? text(item.command) : text(item.aggregated_output).slice(-8192);
+      const command = text(item.command);
+      if (event.type === "item.started") return { kind: "command", text: command };
+      const failed = item.status === "failed" || typeof item.exit_code === "number" && item.exit_code !== 0;
+      if (event.type === "item.completed" && failed) this.failedCommand(command);
+      return { kind: !failed && messagingCommand.test(command) ? "receipt" : "output", text: text(item.aggregated_output).slice(-8192) };
     }
     const content = object(event.message).content;
     if (!codex && Array.isArray(content)) {
@@ -249,7 +277,10 @@ export class AgentOutput {
         if (event.type === "user" && part.type === "tool_result") this.finishTool(text(part.tool_use_id), part.is_error === true);
       }
       if (event.type !== "assistant") return "";
-      return content.map(part => text(object(part).name) || text(object(part).text)).filter(Boolean).join("\n");
+      const preview = content.map(part => text(object(part).name) || text(object(part).text)).filter(Boolean).join("\n");
+      this.completed = false;
+      this.answer = preview.trim();
+      return preview;
     }
     return "";
   }
