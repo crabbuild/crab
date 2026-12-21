@@ -869,7 +869,7 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
 }
 
 pub(in crate::cells) enum Delivery {
-    Start(Capture),
+    Start(Box<Capture>),
     Apply(Update),
     Grant(Grant),
 }
@@ -883,7 +883,7 @@ pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i
         return Ok(None);
     }
     let retry = ctx.now_ms() + 30_000;
-    let delivery = match ctx.document::<Capture>(&outbox(id))? {
+    let delivery = match ctx.document::<Box<Capture>>(&outbox(id))? {
         Some(capture) => Delivery::Start(capture),
         None => {
             let mut row = ctx
