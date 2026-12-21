@@ -944,6 +944,71 @@ async fn linked_discovery_defers_ranges_and_fetch_reuses_verified_pages() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_skips_history_write_until_next_linked_push() {
+    let store =
+        Store::new(Arc::new(object_store::memory::InMemory::new())).with_target_identity([7; 32]);
+    let prefix = "repositories/covered";
+    let name = "refs/heads/main";
+    let layout = StoreLayout::new(store.clone(), prefix.to_owned());
+    let cancellation = CancellationToken::new();
+    crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), name)
+        .await
+        .unwrap();
+    Box::pin(crab_remote::checkpoint::upgrade_linked_refs(
+        &layout,
+        LIMIT,
+        &cancellation,
+    ))
+    .await
+    .unwrap();
+    let seed = Box::pin(publish_commit(&layout, name, None, false, "seed")).await;
+    Box::pin(crab_remote::checkpoint::publish_capsule_checkpoint(
+        &layout,
+        0,
+        LIMIT,
+        &cancellation,
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = crab_cache_store::CachingStore::new_with_local_cache(
+        store,
+        crab_cache_store::CacheConfig::default(),
+        Arc::new(crab_cache::LocalCache::new(dir.path().join("cache"))),
+    )
+    .unwrap();
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    for pending in [false, true] {
+        if pending {
+            Box::pin(publish_commit(&layout, name, Some(seed), false, "next")).await;
+        }
+        let root = crab_write::capsule_protocol::open_root(&layout)
+            .await
+            .unwrap();
+        let (reader, mut history) = cache.fetch_session(prefix);
+        assert!(history.is_some());
+        Box::pin(serve_admitted(
+            &mut history,
+            &mut BufReader::new(Cursor::new(Vec::<u8>::new())),
+            &mut Vec::new(),
+            &reader,
+            prefix,
+            &[],
+            &FetchAdmissionPolicy::default(),
+            false,
+            root,
+            &Arc::new(tokio::sync::Mutex::new(None)),
+            &runtime,
+            &cancellation,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(history.is_some(), pending);
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reopened_fetch_reads_only_the_new_linked_transition() {
     use crab_read::capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture};
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -160,6 +160,10 @@ once more. A second busy result defers the pass. These checks cost up to
 Lease checks are advisory. Readers that arrive later can still overlap the
 repack, and reads before publication still traverse pending history.
 
+When a checkpoint covers every advertised ref, Git protocol v2 fetches can
+reuse verified local ranges without rewriting the history cache. New pushes
+resume history caching until the next checkpoint.
+
 Automatic repack does not run GC. To disable it for this checkout, run
 `git config --local crab.autoMaintenance false`. Use
 `git config --local --unset crab.autoMaintenance` to restore the default.

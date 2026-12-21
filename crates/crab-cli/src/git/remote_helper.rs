@@ -897,7 +897,8 @@ where
                     } else {
                         stateless_store
                     };
-                    let result = crate::git::upload_pack_wire::serve(
+                    crate::git::upload_pack_wire::serve_with_history(
+                        history,
                         &mut reader,
                         &mut writer,
                         &stateless_store,
@@ -909,13 +910,7 @@ where
                         &cache.git_runtime,
                         &cancel,
                     )
-                    .await;
-                    if result.is_ok()
-                        && let Some(history) = history
-                    {
-                        history.finish().await;
-                    }
-                    result
+                    .await
                 } else {
                     // The helper protocol defines `fallback` as the only
                     // non-error response that lets Git select another fetch or
