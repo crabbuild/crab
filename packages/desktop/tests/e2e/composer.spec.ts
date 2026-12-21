@@ -40,6 +40,7 @@ case "$*" in
   *"Task: first"*) job=first ;;
   *"Task: second"*) job=second ;;
   *"Task: again"*) job=again ;;
+  *"Task: direct"*) job=direct ;;
   *) exit 22 ;;
 esac
 echo '{"type":"thread.started","thread_id":"${randomUUID()}"}'
@@ -280,7 +281,10 @@ echo '{"type":"turn.completed"}'
     const approval = page.getByRole("alertdialog");
     await expect(approval).toContainText("Claude Code (claude-fable-5-2)");
     await expect(approval.getByRole("button", { name: "Cancel" })).toBeFocused();
+    const skip = approval.getByRole("checkbox", { name: /Skip confirmation/ });
+    await expect(skip).not.toBeChecked();
     await page.screenshot({ path: test.info().outputPath("launch-review.png") });
+    await skip.check();
     const attachment = approval.getByText("secondary / secondary.ts", { exact: true });
     await attachment.click();
     await expect(approval.getByText("export const secondary = 42;", { exact: true })).toBeVisible();
@@ -289,6 +293,7 @@ echo '{"type":"turn.completed"}'
     await expect(task).toHaveValue("Trace the request through the API and explain where it is validated.");
     await expect(composer.getByRole("alert")).toHaveCount(0);
     await button("Review launch").click();
+    await expect(skip).not.toBeChecked();
     await approval.getByRole("button", { name: "Cancel" }).click();
     await expect(task).toBeFocused();
     await expect(composer.getByRole("alert")).toHaveCount(0);
@@ -314,6 +319,7 @@ echo '{"type":"turn.completed"}'
     await expect(page.getByRole("alertdialog")).toContainText("test-model · high effort");
     await confirm();
     await expect(page.getByRole("alertdialog")).toContainText("audit-2");
+    await skip.check();
     await confirm();
     for (const name of ["first","second"]) {
       await expect.poll(() => result(name + "-received"), { timeout: 30000 }).toContain("new primary");
@@ -348,7 +354,14 @@ echo '{"type":"turn.completed"}'
     expect(result("second-messages")).not.toContain("hello first");
     await expect(composer).toContainText("Last message · Retrieved", { timeout: 12000 });
     writeFileSync(path.join(root, "finish"), "");
-    await expect(button("Review follow-up")).toBeVisible({ timeout: 15000 });
+    await expect(button("Send follow-up")).toBeVisible({ timeout: 15000 });
+    await button("Run options").click();
+    const preference = composer.getByRole("checkbox", { name: /Skip confirmation/ });
+    await expect(preference).toBeChecked();
+    await preference.click();
+    await expect(button("Review follow-up")).toBeVisible();
+    await preference.click();
+    await button("Run options").click();
     await expect(composer).toContainText("Run completed", { timeout: 12000 });
     await button("Compare tasks").click();
     await expect(comparison.getByText("complete", { exact: true })).toHaveCount(2);
@@ -357,8 +370,10 @@ echo '{"type":"turn.completed"}'
     await button("Collections").click();
     await button("sample · 4").click();
     await task.fill("again");
-    await button("Review follow-up").click();
-    await confirm();
+    await task.press("Shift+Enter");
+    await expect(task).toHaveValue("again\n");
+    await task.press("Enter");
+    await expect(approval).toBeHidden();
     await expect.poll(() => result("again-received"), { timeout: 15000 }).toBe(result("first-received"));
     expect(result("again-arguments")).toContain("resume");
     expect(result("again-arguments")).toContain("--model test-model -c model_reasoning_effort=high");
@@ -370,6 +385,19 @@ echo '{"type":"turn.completed"}'
     await expect(chat.getByText("complete", { exact: true })).toHaveCount(2);
     await expect(chat.getByText("second", { exact: true })).toHaveCount(0);
     await page.screenshot({ path: test.info().outputPath("chat-follow-up.png") });
+    await button("Open agent composer").click();
+    await expect(button("Launch")).toBeVisible();
+    await pick("Agent provider", "Claude Code");
+    await expect(button("Review launch")).toBeVisible();
+    await pick("Agent provider", "Codex");
+    await button("Context").click();
+    await button("Collections").click();
+    await button("sample · 4").click();
+    await task.fill("direct");
+    await button("Launch").click();
+    await expect.poll(() => result("direct-received"), { timeout: 15000 }).toBe(result("first-received"));
+    await expect(chat.getByText("direct", { exact: true })).toBeVisible();
+    await expect(approval).toBeHidden();
     await page.getByText("secondary", { exact: true }).first().click();
     await expect(task).toHaveValue("secondary only");
   } finally {

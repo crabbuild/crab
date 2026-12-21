@@ -16,11 +16,19 @@ panes, and deep integration with the Crab workflow.
 2. Type `@` for files, symbols or changes. Use the arrows and Enter to attach a result, Escape to cancel or `@@` for a literal `@`. You can also drag in a text file or Explorer row.
 3. Choose a template or enter up to 600 characters per task. Attach up to 32 items totaling 512 KiB including JSON. The token estimate assumes four characters per token.
 4. Choose **Review launch**. Check the task, destination and snapshots before confirming. New sessions start in a sibling worktree at HEAD. Uncommitted edits stay in the original checkout.
-5. Read the conversation beside **Changes**. Expand tool calls to inspect commands. Select a file to see its diff, then choose **Follow up** to attach it to the same run.
+5. Choose **Changes** in the task header or **Review** in the file list. The conversation stays open on the left. Select a file to see its diff, then choose **Follow up** to attach it to the same run.
+
+To send future tasks and follow-ups directly, select **Skip confirmation** before confirming. This applies to the selected provider in this local repository, including attached snapshots. Clear the checkbox in **Run options** to restore review. Messages to running agents still require confirmation. Provider permissions stay the same.
+
+### Review files alongside chat
+
+Drag either divider or focus it and use the arrow keys. Desktop remembers the layout. In narrow windows the file list moves below the preview.
+
+Filter by path and press Enter to open the first match. **Diff** compares working files with HEAD or committed files with the starting revision. **File** shows read-only text up to 1 MiB, using the earlier version for deleted files. **Mark viewed** tracks working and committed versions separately. The marker clears when the file changes.
 
 ### Continue a conversation
 
-Choose **Message agent** during a run or **Ask a follow-up** after it finishes. Review the destination before sending. If the provider did not record a session, **Continue in worktree** starts a fresh conversation in that checkout.
+Choose **Message agent** during a run or **Ask a follow-up** after it finishes. With confirmation off, press Enter to send a follow-up or Shift+Enter for a new line. If the provider did not record a session, **Continue in worktree** starts a fresh conversation in that checkout.
 
 **Terminal output** shows the task log. **Show chat** returns to the conversation. These controls do not restart the agent. To take over in the provider’s interactive terminal, use its resume action after the task finishes.
 
@@ -269,7 +277,7 @@ Background tasks use structured CLI output. Long tool results are shortened in t
 
 **Changes** opens the task diff without switching repositories. Select the parent before resuming a task or integrating changes. Closed isolated tasks appear in **History**. Desktop remembers the navigator, collapsed groups, selected durable task and return destination when both repositories reopen. If a recovered task needs a different parent, its row identifies the previous parent.
 
-**Changes** shows readiness, check status and warnings above the diff. Expand **Run details** for the checkout path, exit status, storage counts and task snapshots. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose a different installed provider and select **Ask**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
+**Agent runs → Details** shows readiness, check status and warnings above the recorded diff. Expand **Run details** for the checkout path, exit status, storage counts and task snapshots. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose a different installed provider and select **Ask**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
 
 **Reported** means a reviewer returned a report for the displayed scope. Only a person approves changes. Desktop records the run IDs, revision range, time and optional file and patch fingerprint. **Outdated** means the revision or patch changed or can no longer be verified. Refresh the review and choose **Request re-review** to confirm a new handoff.
 
@@ -293,7 +301,7 @@ A lost process without a recorded exit appears as **Interrupted**. Desktop never
 
 #### Review and integrate
 
-1. Open **Agent runs → Changes**. The first changed file opens automatically. A clean checkout opens a compact summary. Choose **Summary** for commits and the latest unread report available to the parent terminal.
+1. In **Agent runs**, choose **Changes** to review an open task beside its terminal. For the recorded report, checks and integration actions, choose **Details** on an open task or **Changes** on a historical run. Choose **Summary** for commits and the latest unread report available to the parent terminal.
 2. Filter files by path and press Enter to open the first match. Use the arrows for previous and next, and switch between unified and split diffs. **Mark viewed** tracks working and committed versions separately until you refresh, change the task range or close the review. It does not approve or stage edits.
 3. To delegate another managed turn, select the parent terminal and choose **Follow up** in **Agent runs**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
 4. To integrate a finished run, review the destination branch and confirm **Merge commits** or choose **Cherry-pick** beside a commit in **Summary**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. The confirmation shows check status, reviewer scope, overlaps and storage counts for the task. Expand **Resulting changes** to see the predicted diff against the destination. A cherry-pick previews only the chosen single-parent commit. Desktop blocks predicted conflicts and rechecks the tree, branch tips and evidence after confirmation. Resolve conflicts in Git.

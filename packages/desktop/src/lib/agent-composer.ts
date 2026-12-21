@@ -130,6 +130,28 @@ export class AgentComposerStore {
   private draft: Draft = { choices: {}, tray: false, reset: 0, receipts: [], batch: [], open: false, focus: 0, items: [], instructions: [""], name: "", target: "",
     loading: 0, targets: [], collections: {}, replies: {} };
   constructor(readonly repo: OpenRepo) {}
+  // Repo handles change on reopen. Only this local checkout and provider
+  // share a preference, never a project-controlled settings document.
+  private reviewKey(agent: Provider) {
+    return "crab.agent.direct." + agent + ":" + this.repo.path;
+  }
+  directLaunch(agent: Provider) {
+    try {
+      return !!this.repo.path && localStorage.getItem(this.reviewKey(agent)) === "true";
+    } catch {
+      return false;
+    }
+  }
+  setDirectLaunch(agent: Provider, direct: boolean) {
+    try {
+      if (direct) localStorage.setItem(this.reviewKey(agent), "true");
+      else localStorage.removeItem(this.reviewKey(agent));
+      this.set({ error: undefined });
+    } catch {
+      this.set({ error: "Could not save the launch confirmation preference." });
+    }
+  }
+
   private requestedReplies = new Map<string, string>();
   trackReply(runId: string, key: string) { this.requestedReplies.set(runId, key); }
   finishReply(runId: string, text?: string) {

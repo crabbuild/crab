@@ -137,7 +137,7 @@ export function ApplicationDialogs() {
             </div>
           )}
           {request.checkbox && (
-            <label className="flex items-center gap-2 text-sm">
+            <label className={launch ? "flex shrink-0 cursor-pointer items-center gap-2 px-5 pb-3 text-xs" : "flex items-center gap-2 text-sm"}>
               <input type="checkbox" onChange={event => request.checkbox?.changed(event.target.checked)} />
               {request.checkbox.label}
             </label>

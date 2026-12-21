@@ -83,6 +83,23 @@ it("declining a launch creates neither a worktree nor a process", async () => {
   expect([crab.rpc, crab.termSpawn].map(fn => fn.mock.calls.length)).toEqual([0, 0]);
 });
 
+it("keeps direct launches in the composer and verifies the original checkout before resuming", async () => {
+  const { helpers, owner, crab, launch } = setup();
+  const composer = { directLaunch: () => true, setDirectLaunch: vi.fn() };
+  const request = { ...owner, controller: new AbortController(), composer };
+  await helpers.handle("one", ["run", "--bg", "--name", "task", "claude", "inspect"], request);
+  helpers.exit("child", 0, { session: crypto.randomUUID(), output: "" });
+  const scan = vi.spyOn(crab, "termAgentList");
+  crab.rpc.mockResolvedValue({ worktrees: [] });
+  await expect(helpers.handle("one", ["resume", helpers.runs()[0].runId, "again"], request))
+    .rejects.toThrow("original worktree");
+  expect(scan).not.toHaveBeenCalled();
+  expect(crab.termSpawn).toHaveBeenCalledTimes(1);
+  expect(requestConfirmation).not.toHaveBeenCalled();
+  vi.mocked(requestConfirmation).mockResolvedValue(false);
+  await expect(launch()).rejects.toThrow("declined");
+});
+
 it("shows snapshots before launch and keeps declined context out of storage", async () => {
   const { helpers, owner, crab } = setup();
   vi.mocked(requestConfirmation).mockResolvedValue(false);
@@ -234,7 +251,7 @@ it("includes a per-task model choice in the confirmation and CLI launch", async 
   await launch("--model", "test-model");
   expect(requestConfirmation).toHaveBeenCalledWith(expect.objectContaining({
     name: "worker", provider: "Claude Code (test-model)", task: "inspect",
-  }), expect.any(AbortSignal));
+  }), expect.any(AbortSignal), undefined);
   expect(crab.termSpawn).toHaveBeenCalledWith(expect.objectContaining({
     helper: { agent: "claude", task: "inspect", model: "test-model" },
   }));
@@ -752,7 +769,7 @@ it("cancels a delegation if its requester exits during confirmation", async () =
 it("keeps composer turns local to their tab and out of CLI and saved run data", async () => {
   const { helpers, owner, command } = setup();
   await helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "private question"],
-    { ...owner, controller: new AbortController(), composer: true });
+    { ...owner, controller: new AbortController(), composer: { directLaunch: () => false, setDirectLaunch: vi.fn() } });
   helpers.exit("child", 0, { output: "", messages: [{ at: 1, kind: "assistant", text: "private reply" }] });
   expect(helpers.conversation("child")).toMatchObject([{ prompt: "private question", messages: [{ text: "private reply" }] }]);
   expect(JSON.stringify([helpers.history, await command("one", "list")])).not.toContain("private");

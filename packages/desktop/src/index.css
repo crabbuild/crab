@@ -82,6 +82,13 @@
   from { opacity: 0; }
 }
 
+/* The task toolbar shares its pane with chat, even inside a terminal split. */
+.agent-task { container: task / inline-size; }
+@container task (max-width: 42rem) {
+  .task-label { @apply sr-only; }
+  .agent-task button { @apply gap-1 px-1; }
+}
+
 /* Terminal drop indicator animation */
 .terminal-drop-active {
   animation: terminal-drop-pulse 1s ease-in-out infinite;

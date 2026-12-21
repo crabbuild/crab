@@ -2,8 +2,9 @@ import type { DetectedAgent } from "../../services/terminal-agent-command";
 import { providerFor, type Provider } from "../../services/terminal-providers";
 import { detach, dragOut } from "../lib/detach";
 import { EditorTerminal, DockControls } from "../components/EditorTerminal";
-import { useAgent, type Receipt, type Submission } from "../lib/agent-composer";
+import { useAgent, type AgentComposerStore, type Receipt, type Submission } from "../lib/agent-composer";
 import { AgentChat } from "../components/AgentChat";
+import { ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { AgentChanges } from "../components/AgentChanges";
 import { Bot, FileDiff, ExternalLink } from "lucide-react";
 import { rpc } from "../ipc";
@@ -621,6 +622,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const submission = useSyncExternalStore(composer?.subscribe ?? noSubscription, composer?.pending ?? noSubmission);
   const submitting = useRef<Submission>();
   const [showChanges, setShowChanges] = useState(true);
+  const [diffTask, setDiffTask] = useState<string>();
   const [runReview, setRunReview] = useState<AgentRun | null>();
   const visiting = useRef(false);
   const [peek, setPeek] = useState<string>();
@@ -1209,7 +1211,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   visitRef.current = onVisitTask;
   const handleHelper = useCallback((id: string, args: string[], controller: AbortController,
     isolated?: Parameters<TerminalHelpers["handle"]>[2]["isolated"],
-    review?: { run: AgentRun; agent: Provider; task: string; file?: string; committed: boolean; durable: boolean }, attachments?: string, receipt?: Pick<Receipt, "contextId" | "delivery">) => {
+    review?: { run: AgentRun; agent: Provider; task: string; file?: string; committed: boolean; durable: boolean }, attachments?: string,
+    request?: { composer: AgentComposerStore; receipt: Pick<Receipt, "contextId" | "delivery">; activeTab?: string }) => {
     const root = repo.path;
     if (!root || repo.is_remote) return;
     const leaf = findLeafByTab(splitTreeRef.current, id);
@@ -1218,8 +1221,12 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     const tab = leaf?.tabs.find(tab => tab.id === id);
     if (tab?.sshRemote || (tab?.helper && !helpers.owns(id))) return;
     const parentId = args[0] === "delegate" ? helpers.reportOwner(id) : id;
+    const receipt = request?.receipt;
+    // A task can be dragged into a different pane from its parent. Keep
+    // the replacement tab in the pane where the user submitted the reply.
+    const anchor = request?.activeTab ?? parentId;
     const owner: Parameters<TerminalHelpers["handle"]>[2] = {
-      review: setRunReview, isolated, attachments, composer: !!receipt, contextId: receipt?.contextId,
+      review: setRunReview, isolated, attachments, composer: request?.composer, contextId: receipt?.contextId,
       onQueued: receipt ? id => { receipt.delivery = id; } : undefined, parentLabel: tab?.presetName || tab?.title,
       navigate: async (action, target) => {
         if (action === "focus") return focusOpenTab(target);
@@ -1239,13 +1246,13 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         if (pane) removeTabFromLayout(pane.id, child);
       },
       foreground: () => restoreMountedRef.current && prevVisibleRef.current &&
-        findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === parentId,
+        findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === anchor,
       append: tab => {
         setBroadcastMode(false);
         setSplitTree(tree => {
-          const parent = findLeafByTab(tree, parentId);
-          if (!parent) return tree;
-          return updateLeaf(tree, parent.id, pane => ({ ...pane, tabs: [...pane.tabs, tab],
+          const leaf = findLeafByTab(tree, anchor);
+          if (!leaf) return tree;
+          return updateLeaf(tree, leaf.id, pane => ({ ...pane, tabs: [...pane.tabs, tab],
             activeTab: (isolated?.focus ?? !!receipt) ? tab.id : pane.activeTab }));
         });
       },
@@ -1277,11 +1284,16 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     if (!submission || !composer || !visible || !initialRestoreComplete || submitting.current) return;
     const { target, agent, name, instructions, contents, durable, steer, model, effort } = submission;
     const parent = target && "ownerTabId" in target ? target.ownerTabId : reportOwner;
-    if (parent && parent !== foreground && findLeafByTab(splitTreeRef.current, parent) && parent !== pane?.activeTab) {
+    // A composer reply from the active task stays on that tab. Its parent
+    // still owns the launch and the exact task must remain in the foreground.
+    const activeTab = target && "tabId" in target && target.tabId === pane?.activeTab &&
+      helpers.reportOwner(target.tabId) === target.ownerTabId ? target.tabId : undefined;
+    const owner = activeTab ? parent : foreground;
+    if (parent && parent !== owner && findLeafByTab(splitTreeRef.current, parent) && parent !== pane?.activeTab) {
       selectTab(parent);
       return;
     }
-    if (!foreground) {
+    if (!owner) {
       if (spawningRef.current) return;
       spawningRef.current = true;
       void spawnTab(activePaneId, undefined, { name: repo.label, shell: "", cwd: repo.path }, "in-process")
@@ -1299,7 +1311,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       const controller = new AbortController();
       const attempt = () => ({ contextId: contents ? "context-" + crypto.randomUUID() : undefined });
       const send = async (args: string[], isolated?: { head: string; focus: boolean }, token = attempt()) => {
-        const pending = handleHelper(foreground, args, controller, isolated, undefined, contents, token);
+        const pending = handleHelper(owner, args, controller, isolated, undefined, contents, { composer, receipt: token, activeTab });
         if (!pending) throw new Error("Parent terminal unavailable");
         const result = await pending;
         const run = target?.state === "running" ? target :
@@ -1319,7 +1331,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       if (target) {
         const current = helpers.runs().find(run => run.runId === target.runId);
         if (!current || current.startedAt !== target.startedAt || current.state !== target.state ||
-            "ownerTabId" in current && current.ownerTabId !== foreground) throw new Error("Session changed. Review the destination again.");
+            "ownerTabId" in current && current.ownerTabId !== owner) throw new Error("Session changed. Review the destination again.");
         if (target.state === "running") {
           const task = instructions[0];
           if (steer) {
@@ -1331,14 +1343,14 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
             }
             const token = attempt();
             const suffix = contents ? await attachmentInstruction(repo.repo_id, contents, token.contextId) : "";
-            if (!prevVisibleRef.current || findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab !== foreground) {
+            if (!prevVisibleRef.current || findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab !== (activeTab ?? owner)) {
               throw new Error("Parent terminal changed");
             }
             await send(["send", target.runId, task + suffix], undefined, token);
           }
           if ("tabId" in current && helpers.conversation(current.tabId)) {
             helpers.note(current.tabId, task, steer);
-            selectTab(current.tabId);
+            if (!activeTab) selectTab(current.tabId);
           }
         } else await send([target.session ? "resume" : "continue", target.runId, instructions[0]]);
       } else {
@@ -1365,7 +1377,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           { error: partial ? partial + " " + String(error) : String(error) }) });
     }).finally(() => { submitting.current = undefined; });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submission, composer, visible, initialRestoreComplete, foreground, reportOwner]);
+  }, [submission, composer, visible, initialRestoreComplete, foreground, reportOwner, pane?.activeTab]);
 
   useEffect(() => {
     const source = startupRequest?.isolated;
@@ -2643,6 +2655,12 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const tracked = activeTask ?? tasks.find(task => task.ownerTabId === pane?.activeTab);
   const changesTab = tabs.find(tab => tracked ? tab.id === tracked.tabId : tab.id === pane?.activeTab && tab.baseline);
   const preview = tasks.find(task => task.tabId === peek);
+  const changeId = tracked?.runId ?? changesTab?.id;
+  function reviewOpenTask(task: OpenRun) {
+    focusOpenTab(task.tabId);
+    setShowChanges(true);
+    setDiffTask(task.runId);
+  }
   useEffect(() => {
     if (visible && pane?.activeTab) helpers.markSeen(pane.activeTab);
   }, [helpers, pane?.activeTab, visible, runVersion]);
@@ -2731,9 +2749,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         } : undefined}
         onClose={() => setPeek(undefined)} onFocus={() => focusOpenTab(preview.tabId)} onPin={() => pinTask(preview)}
         onVisit={onVisitTask && (() => { setPeek(undefined); void visitTask(preview); })}
-        onReview={() => { setPeek(undefined); setRunReview(preview); }} />}
+        onReview={() => reviewOpenTask(preview)} />}
       {visible && runReview !== undefined && (
-        <TerminalRuns onInteractive={(run, other) => void openInteractive(run, activePaneId, other)} onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
+        <TerminalRuns onReview={reviewOpenTask} onInteractive={(run, other) => void openInteractive(run, activePaneId, other)} onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
           onFocus={focusOpenTab} onVisit={onVisitTask && visitTask}
           reports={reportOwner ? helpers.reports(reportOwner) : []}
           onRead={id => { if (reportOwner) helpers.receive(reportOwner, id); }}
@@ -3223,10 +3241,12 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         {sessionSidebarSide === "left" && sessionManager}
         {navigatorOpen && tasks.length > 0 && <AgentNavigator tabs={tabs} tasks={tasks} active={pane?.activeTab} folded={folded}
           onFold={setFolded} onFocus={focusOpenTab} onClose={() => setNavigatorOpen(false)}
-          onPeek={previewTask} onVisit={onVisitTask && visitTask} onReview={setRunReview} />}
+          onPeek={previewTask} onVisit={onVisitTask && visitTask} onReview={reviewOpenTask} />}
 
-        {/* Split pane layout — recursive tree renderer */}
-        <div className="min-h-0 min-w-0 flex-1">
+        {/* Keep the terminal subtree mounted as review panels come and go.
+            Replacing its parent would detach the active PTY and reset chat scroll. */}
+        <ResizablePanelGroup data-agent-workspace direction="horizontal" autoSaveId={visible ? "agent-workspace" : undefined} className="min-w-0 flex-1">
+          <ResizablePanel id={visible ? "agent-conversation" : undefined} order={1} minSize={24}>
           <SplitTreeRenderer
             onResize={(id, sizes) => setSplitTree(tree => updateBranchSizes(tree, id, sizes))}
             root={splitTree}
@@ -3266,7 +3286,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                   onReply={composer && !task.interactiveTab && (task.branch || task.state === "running")
                     ? () => void composer.open(undefined, true, { target: task.runId }) : undefined} />}
                 taskBreadcrumb={task && parent && (toggle => <TaskBreadcrumb toggle={toggle} run={task} parent={parent} interactive={task.tabId !== leaf.activeTab} onInteractive={(run, other) => void openInteractive(run, leaf.id, other)}
-                  onVisit={onVisitTask && visitTask} onFocus={focusOpenTab} onSelect={setRunReview} />)}
+                  onVisit={onVisitTask && visitTask} onFocus={focusOpenTab} onSelect={setRunReview} onReview={reviewOpenTask} />)}
                 onRenameTab={renameTab}
                 renamingTab={renamingTab}
                 setRenamingTab={setRenamingTab}
@@ -3309,10 +3329,14 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
               );
             }}
           />
-        </div>
-
-        {visible && local && changesTab && showChanges && <AgentChanges key={changesTab.id}
-          repo={repo} tab={changesTab} run={tracked} onReview={() => setRunReview(tracked)} onClose={() => setShowChanges(false)} />}
+          </ResizablePanel>
+          {visible && local && changesTab && showChanges && <AgentChanges key={changesTab.id}
+            repo={repo} tab={changesTab} run={tracked} reviewing={diffTask === changeId}
+            onReview={open => {
+              if (open && tracked && !activeTask) focusOpenTab(tracked.tabId);
+              setDiffTask(open ? changeId : undefined);
+            }} onClose={() => setShowChanges(false)} />}
+        </ResizablePanelGroup>
         {sessionSidebarSide === "right" && sessionManager}
       </div>
 
@@ -4129,9 +4153,9 @@ function TerminalPane({
       </div>
 
       {/* Breadcrumb bar — shows tracked cwd above terminal viewport (per-tab toggle) */}
-      {taskBreadcrumb?.(chat && <Button size="xs" variant="ghost"
+      {taskBreadcrumb?.(chat && <Button size="xs" variant="ghost" title={inChat ? "Terminal output" : "Show chat"}
         onClick={() => setOutputTab(inChat ? pane.activeTab : null)}>
-        {inChat ? "Terminal output" : "Show chat"}
+        {inChat ? <TerminalIcon /> : <Bot />}<span className="task-label">{inChat ? "Terminal output" : "Show chat"}</span>
       </Button>) ?? (() => {
         const tabId = pane.activeTab;
         const enabled = tabId ? (breadcrumbPerTab.get(tabId) ?? breadcrumbDefault) : breadcrumbDefault;

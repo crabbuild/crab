@@ -88,6 +88,9 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
   };
   const selected = targets.find(run => run.runId === target);
   const running = selected?.state === "running";
+  const provider = target ? selected?.agent : agent;
+  const canSkip = !target || (selected?.state === "exited" && !!selected.branch && !selected.keepReport);
+  const direct = open && canSkip && provider && store.directLaunch(provider);
   useEffect(() => {
     const show = () => void store.open();
     const ask = () => void store.open(store.editor);
@@ -126,6 +129,9 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
     setLiteral(undefined);
     approve(undefined);
     setAvailable(undefined);
+    // A follow-up already has a provider and model. Only new tasks need
+    // the installed-agent menu and its executable probes.
+    if (target) return;
     void window.crab.termAgentList().then(list => {
       if (!active) return;
       const installed = installedProviders(list);
@@ -135,7 +141,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
       store.set({ provider: isProvider(saved) && installed.includes(saved) ? saved : installed[0] });
     }).catch(err => { if (active) store.set({ error: String(err) }); });
     return () => { active = false; };
-  }, [store, open, draft.reset]);
+  }, [store, open, draft.reset, target]);
   useEffect(() => {
     if (open && focus) input.current?.focus();
   }, [open, focus]);
@@ -147,9 +153,11 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
     !(target && (tasks.length > 1 || replyTo || reviewHead)) && !(replyTo && tasks.length > 1) && tasks.every(text => text && text.length <= 600 && !/[\p{Cc}\p{Bidi_Control}]/u.test(text));
   const title = target || items.length ? "Ask Agent" : "New Agent";
   const parallel = tasks.length > 1;
+  const action = target ? running ? "Review message" : direct ? "Send follow-up" : "Review follow-up"
+    : direct ? parallel ? "Launch tasks" : "Launch"
+    : parallel ? "Review launches" : "Review launch";
   const destination = target ? selected?.name ?? "Unavailable" : reviewHead ? "PR " + reviewHead.slice(0, 10) : "Isolated · HEAD";
   const submit = () => {
-    const provider = selected?.agent ?? agent;
     if (!provider || (!target && !available?.includes(provider)) || !valid || loading || pending || (target && !selected) || (parallel && target)) return;
     store.set({ error: undefined, status: undefined, pending: { agent: provider, model, effort, durable, contents, instructions: tasks,
       replyTo, reviewHead,
@@ -213,7 +221,8 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
     </header>
     <form className="grid min-w-0 gap-2 px-2 pb-2" onSubmit={e => { e.preventDefault(); submit(); }}
       onKeyDown={e => {
-        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        const quickReply = direct && target && e.target === input.current && !picker && !e.shiftKey && !e.altKey;
+        if (e.key === "Enter" && !e.nativeEvent.isComposing && (quickReply || e.ctrlKey || e.metaKey)) {
           e.preventDefault(); e.stopPropagation(); e.currentTarget.requestSubmit();
         }
       }}>
@@ -236,7 +245,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
         {instructions.map((instruction, i) => <div key={i} className="grid min-w-0 rounded-lg border bg-background focus-within:border-ring/70">
           <Textarea ref={i ? undefined : input} required aria-label={i ? "Parallel task " + (i + 1) : "Agent task"}
             className="w-full resize-y border-0 bg-transparent p-3 text-[13px] leading-5 focus-visible:ring-0"
-            placeholder={target ? "Reply or type @ for context…" : "Describe the task or type @ for context…"} rows={target ? 2 : parallel ? 3 : 4} value={instruction}
+            placeholder={target ? direct ? "Reply… Enter to send, Shift+Enter for a new line" : "Reply or type @ for context…" : "Describe the task or type @ for context…"} rows={target ? 2 : parallel ? 3 : 4} value={instruction}
             onKeyDown={e => { if (e.key === "@" && !e.nativeEvent.isComposing && !/\S$/.test(instruction.slice(0, e.currentTarget.selectionStart))) {
               e.preventDefault();
               setLiteral({ index: i, start: e.currentTarget.selectionStart, end: e.currentTarget.selectionEnd });
@@ -266,14 +275,20 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
             </div>
           </div>
         </div>)}
-        {!target && options && <div className="grid gap-2 rounded-md border p-2">
+        {options && canSkip && <div className="grid gap-2 rounded-md border p-2">
+          {provider && <label className="flex cursor-pointer items-center gap-2">
+            <Checkbox checked={!!direct} onCheckedChange={v => store.setDirectLaunch(provider, v === true)} />
+            Skip confirmation for {providers[provider].name} tasks and follow-ups in this repository
+          </label>}
+          {!target && <>
             <Input aria-label="Run name" placeholder="Run name (optional)" maxLength={parallel ? 29 : 32}
-            pattern="(?!parent$)[A-Za-z0-9][A-Za-z0-9_\-]*" value={draft.name} onChange={e => store.set({ name: e.target.value })} />
+              pattern="(?!parent$)[A-Za-z0-9][A-Za-z0-9_\-]*" value={draft.name} onChange={e => store.set({ name: e.target.value })} />
             <label className="flex items-center gap-2"><Checkbox checked={durable} onCheckedChange={v => store.set({ durable: v === true })} />Keep running after Desktop closes</label>
             {draft.preset && !parallel && !warning && <>
               <p className="text-muted-foreground">Presets use the selected Git context and their own model, effort and instructions.</p>
               <AgentTerminalPresets {...draft.preset} />
             </>}
+          </>}
         </div>}
         {running && selected.agent === "pi" && <label className="flex items-center gap-2"><Checkbox checked={steer}
           onCheckedChange={v => store.set({ steer: v === true })} />Steer Pi immediately</label>}
@@ -309,12 +324,12 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
               <span className="h-4 w-px bg-border" />
               {agent && <AgentModelPicker key={agent} store={store} agent={agent} levels={levels} />}
             </>}
-            <Button type="button" size="icon-xs" variant="ghost" title="Run options" aria-expanded={options}
-              className={options || durable || draft.name ? "bg-accent" : ""} onClick={() => setOptions(!options)}><SlidersHorizontal /></Button>
           </>}
+          {canSkip && <Button type="button" size="icon-xs" variant="ghost" title="Run options" aria-expanded={options}
+            className={options || durable || draft.name ? "bg-accent" : ""} onClick={() => setOptions(!options)}><SlidersHorizontal /></Button>}
           <Button className="ml-auto" variant="default" size="xs" type="submit" aria-busy={!!pending}
             disabled={!!pending || !!loading || !valid || (target ? !selected : !agent || !available?.includes(agent))}>
-            {running ? "Review message" : target ? "Review follow-up" : parallel ? "Review launches" : "Review launch"}
+            {pending && direct ? target ? "Sending…" : "Launching…" : action}
             {pending ? <Loader2 aria-hidden className="motion-safe:animate-spin" /> : <ArrowUpRight />}
           </Button>
         </footer>

@@ -8,6 +8,7 @@ import { requestConfirmation } from "./application-dialogs";
 import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
 import type { DetectedAgent } from "../../services/terminal-agent-command";
+import type { AgentComposerStore } from "./agent-composer";
 import type { AgentMessage, AgentResult } from "../../services/terminal-agent-output";
 import { roles, reviewTask, parseFindings, type Finding, fingerprint, currentFindings, reviewEvidence, integrateRun, isCommit, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
@@ -62,7 +63,7 @@ interface Owner {
   foreground: () => boolean;
   append: (tab: LeafTab) => void;
   parentLabel?: string;
-  composer?: boolean;
+  composer?: Pick<AgentComposerStore, "directLaunch" | "setDirectLaunch">;
   attachments?: string;
   contextId?: string;
   onQueued?: (id: string) => void;
@@ -857,39 +858,52 @@ export class TerminalHelpers {
     const check = () => {
       if (owner.controller.signal.aborted || !owner.foreground()) throw new Error("Parent terminal no longer active");
     };
-    const [agents, capabilities] = await Promise.all([
-      window.crab.termAgentList(),
+    const source = owner.isolated;
+    const retry = args[0] === "retry" ? retained : undefined;
+    // Only explicit composer submissions can opt out. A CLI, delegation or
+    // patch handoff must still obtain its own approval in the foreground.
+    const composer = branch && !keepReport && !retry && !source?.source && !source?.delegator && !source?.patch
+      ? owner.composer : undefined;
+    const direct = composer?.directLaunch(agent);
+    // A resumed task creates no worktree. Spawn resolves the selected CLI,
+    // so composer follow-ups can skip probing every installed provider.
+    const [agents, capabilities, verifiedHead] = await Promise.all([
+      composer && retained ? undefined : window.crab.termAgentList(),
       branch ? window.crab.getCapabilities(owner.repoId) : undefined,
+      direct && retained ? verifyRun(owner.repoId, retained) : undefined,
     ]);
-    if (!installedProviders(agents).includes(agent)) throw new Error(agent + " CLI unavailable");
+    if (agents && !installedProviders(agents).includes(agent)) throw new Error(agent + " CLI unavailable");
     if (branch && !capabilities?.canWorktree) throw new Error("Worktrees unavailable");
     let base = retained?.base;
     let cwd = retained ? retained.cwd : shared ? owner.root : owner.root.replace(/[\\/]+$/, "") + "-crab-" + suffix;
-    const destination = session ? "Existing worktree · resume session " + session :
-      retained ? "Existing worktree · new conversation" :
-      branch ? "New pointer-only worktree" : "Shared checkout including local changes";
-    check();
-    const options = [model, effort && effort + " effort"].filter(Boolean).join(" · ");
-    const label = providers[agent].name + (options ? " (" + options + ")" : "");
-    const permissions = durable ? "This task keeps running after Desktop closes. The agent can receive messages and return one report on exit." : agent === "claude"
-      ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
-      : providers[agent].name + " uses its configured permissions and provider.";
-    const retention = keepReport ? "\nSave the final report locally until read. It may contain sensitive data." : "";
-    const source = owner.isolated;
-    const retry = args[0] === "retry" ? retained : undefined;
     if (retry) await this.verifyRetry(owner.repoId, retry);
     check();
-    // Preview the frozen payload that will be shared, even if the editor
-    // changes while the launch waits in the approval queue.
-    const approved = await requestConfirmation({
-      name, provider: label,
-      requester: source?.delegator ? source.source?.name : undefined,
-      task, destination, branch, cwd, revision: source?.head,
-      permissions: permissions + retention, patch: source?.patch?.text,
-      attachments: owner.attachments ? JSON.parse(owner.attachments) : undefined,
-    }, owner.controller.signal);
-    check();
-    if (!approved) throw new LaunchDeclined("Launch declined");
+    if (!direct) {
+      const destination = session ? "Existing worktree · resume session " + session :
+        retained ? "Existing worktree · new conversation" :
+        branch ? "New pointer-only worktree" : "Shared checkout including local changes";
+      const options = [model, effort && effort + " effort"].filter(Boolean).join(" · ");
+      const label = providers[agent].name + (options ? " (" + options + ")" : "");
+      const permissions = durable ? "This task keeps running after Desktop closes. The agent can receive messages and return one report on exit." : agent === "claude"
+        ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
+        : providers[agent].name + " uses its configured permissions and provider.";
+      const retention = keepReport ? "\nSave the final report locally until read. It may contain sensitive data." : "";
+      let remember = false;
+      const checkbox = composer && {
+        label: "Skip confirmation for future " + providers[agent].name + " tasks and follow-ups in this repository",
+        changed: (value: boolean) => { remember = value; },
+      };
+      const approved = await requestConfirmation({
+        name, provider: label,
+        requester: source?.delegator ? source.source?.name : undefined,
+        task, destination, branch, cwd, revision: source?.head,
+        permissions: permissions + retention, patch: source?.patch?.text,
+        attachments: owner.attachments ? JSON.parse(owner.attachments) : undefined,
+      }, owner.controller.signal, checkbox);
+      check();
+      if (!approved) throw new LaunchDeclined("Launch declined");
+      if (remember) composer?.setDirectLaunch(agent, true);
+    }
     if (source?.source && await verifyRun(owner.repoId, source.source) !== source.head) {
       throw new Error("Source task changed. Refresh the review.");
     }
@@ -900,7 +914,7 @@ export class TerminalHelpers {
     } : undefined;
     let taskBase: string | undefined;
     if (retained) {
-      taskBase = retry ? await this.verifyRetry(owner.repoId, retry) : await verifyRun(owner.repoId, retained);
+      taskBase = retry ? await this.verifyRetry(owner.repoId, retry) : verifiedHead ?? await verifyRun(owner.repoId, retained);
     } else if (branch) {
       const result = await rpc.gitWorktreeAdd(owner.repoId, {
         path: cwd, branch, create_branch: true, start_point: source?.head ?? "HEAD", hydration: "pointers_only",

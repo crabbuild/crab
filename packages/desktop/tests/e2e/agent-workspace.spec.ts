@@ -181,6 +181,7 @@ echo '{"type":"turn.completed"}'
     await expect(approval).toContainText("original");
     await expect(approval).toContainText(extra);
     if (model) await expect(approval).toContainText(model + " · low effort");
+    if (live) await approval.getByRole("checkbox", { name: /Skip confirmation/ }).check();
     await approval.getByRole("button", { name: "Confirm" }).click();
     const aside = page.getByRole("complementary", { name: "Agent changes" });
     await expect(aside).toBeVisible({ timeout: 30000 });
@@ -197,16 +198,62 @@ echo '{"type":"turn.completed"}'
       await page.screenshot({ path: test.info().outputPath("chat-working.png") });
     }
     await expect(aside).not.toContainText("local.txt");
-    await aside.getByRole("button", { name: /src\/note.txt/ }).click();
+    await aside.getByRole("button", { name: "Review", exact: true }).click();
     const diff = page.getByRole("region", { name: "Agent diff" });
+    await expect(diff).toBeVisible();
+    await expect(chat).toBeVisible();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await aside.getByRole("button", { name: /src\/note.txt/ }).click();
     await expect(diff.locator("diffs-container")).toContainText("original");
     await expect(diff.locator("diffs-container")).toContainText(word);
     await page.screenshot({ path: test.info().outputPath("live.png") });
     await button("Maximize terminal panel").click();
+    if (!live) {
+      const size = async () => Promise.all([chat, diff, aside].map(async pane => (await pane.boundingBox())!.width));
+      const [left, middle, right] = await size();
+      const divider = page.getByRole("separator", { name: "Resize chat and diff" });
+      const box = (await divider.boundingBox())!;
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x - 45, y, { steps: 5 });
+      await page.mouse.up();
+      const [narrower, wider] = await size();
+      expect(narrower).toBeLessThan(left - 25);
+      expect(wider).toBeGreaterThan(middle + 25);
+      const fileDivider = page.getByRole("separator", { name: "Resize diff and changed files" });
+      await fileDivider.press("ArrowLeft");
+      expect((await size())[2]).toBeGreaterThan(right);
+      await fileDivider.press("ArrowRight");
+      await diff.getByRole("button", { name: "File", exact: true }).click();
+      await expect(diff.locator(".monaco-editor .view-lines")).toContainText(word);
+      await diff.getByRole("button", { name: "Diff", exact: true }).click();
+      await aside.getByRole("button", { name: "Mark viewed" }).click();
+      await expect(aside.getByRole("button", { name: "Mark unseen" })).toBeVisible();
+      await aside.getByRole("searchbox").fill("new");
+      await expect(aside.getByRole("button", { name: /src\/note.txt/ })).toHaveCount(0);
+    }
     await aside.getByRole("button", { name: /new.txt/ }).click();
-    await expect(diff.locator("diffs-container")).toContainText("new.txt");
+    await aside.getByRole("searchbox").clear();
+    await expect(diff.getByText("new.txt", { exact: true })).toBeVisible();
     await expect(diff.locator("diffs-container")).toContainText(word);
     await page.screenshot({ path: test.info().outputPath("full.png") });
+    if (!live) {
+      const size = page.viewportSize()!;
+      const width = (await chat.boundingBox())!.width;
+      const divider = page.getByRole("separator", { name: "Resize diff and changed files" });
+      await page.setViewportSize({ width: 1024, height: size.height });
+      await expect(divider).toHaveAttribute("aria-orientation", "horizontal");
+      const height = (await diff.boundingBox())!.height;
+      await divider.press("ArrowUp");
+      expect((await diff.boundingBox())!.height).toBeLessThan(height);
+      await expect(diff.locator("diffs-container")).toContainText(word);
+      await page.screenshot({ path: test.info().outputPath("stacked.png") });
+      await page.setViewportSize(size);
+      await expect(divider).toHaveAttribute("aria-orientation", "vertical");
+      await expect.poll(async () => Math.abs((await chat.boundingBox())!.width - width)).toBeLessThan(2);
+    }
     await diff.getByRole("button", { name: "Follow up" }).click();
     await expect(dialog.getByLabel("Agent session").locator("option:checked")).toContainText("demo");
     await dialog.getByRole("button", { name: /^Remove .*new.txt/ }).click();
@@ -218,7 +265,15 @@ echo '{"type":"turn.completed"}'
     await expect(aside).toContainText("new.txt");
     await expect(task.locator("[data-program-state]")).toHaveText("Done", { timeout: live ? 90000 : 20000 });
     await expect(chat.getByRole("button", { name: "Copy response" }).last()).toBeVisible();
-    if (!live) await expect(chat.getByText("both files", { exact: true })).toBeVisible();
+    if (!live) {
+      await expect(chat.getByText("both files", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: /^Agent runs\b/ }).click();
+      await button("Review changes for demo").click();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(diff.locator("diffs-container")).toContainText(word);
+      await expect(chat.getByText("both files", { exact: true })).toBeVisible();
+      await button("Close agent diff").click();
+    }
     await page.screenshot({ path: test.info().outputPath("chat-done.png") });
     await button("Terminal output").click();
     await expect(chat).toBeHidden();
@@ -226,7 +281,19 @@ echo '{"type":"turn.completed"}'
     await button("Show chat").click();
     await chat.getByRole("button", { name: "Ask a follow-up…" }).click();
     await expect(dialog.getByLabel("Agent session").locator("option:checked")).toContainText("demo");
-    await button("Hide agent composer").click();
+    const reply = dialog.getByLabel("Agent task");
+    await expect(reply).toBeFocused();
+    if (live) {
+      // The second prompt omits the proof so only the resumed session knows it.
+      await reply.fill("Without using tools, reply with only the eight characters you wrote to both files.");
+      await reply.press("Enter");
+      await expect(chat.locator("article")).toHaveCount(2);
+      await expect(chat.locator("article").last()).toContainText(word, { timeout: 90000 });
+      await expect(chat.getByRole("button", { name: "Ask a follow-up…" })).toBeVisible({ timeout: 90000 });
+      await page.screenshot({ path: test.info().outputPath("chat-resumed.png") });
+    } else {
+      await button("Hide agent composer").click();
+    }
     const checkout = readdirSync(root).find(dir => dir.startsWith("project-crab-demo-"))!;
     for (const file of ["new.txt", "src/note.txt"]) expect(readFileSync(path.join(root, checkout, file), "utf8")).toBe(word + "\n");
     expect(git("status", "--porcelain")).toBe("M local.txt");

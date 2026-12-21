@@ -8,34 +8,44 @@ import { Input } from "./ui/input";
 
 type Review = Awaited<ReturnType<typeof runChanges>>;
 type Selection = { path: string; committed: boolean };
+export type ReviewFile = Selection & {
+  code: string; added?: number; deleted?: number; revision?: string;
+  pointer?: string; warning?: string; recent?: boolean; prior?: boolean;
+};
 
-export function AgentReviewFiles({ result, selection, select, split, onSplit, viewed, setViewed }: {
+function captureFiles(result: Review): ReviewFile[] {
+  const stats = new Map(result.lineStats?.map(row => [row.path, row]));
+  const { working, committed, warnings, pointers } = result.changes;
+  return [
+    ...working.map(({ path, code }) => ({ path, code, committed: false })),
+    ...committed.map(({ path, status }) => ({ path, code: status, committed: true, ...stats.get(path) })),
+  ].map(row => ({
+    ...row,
+    pointer: pointers.find(p => p.path === row.path && !!p.rev === row.committed)?.kind,
+    warning: warnings.find(w => w.path === row.path && w.committed === row.committed)?.message,
+  }));
+}
+
+export function AgentReviewFiles({ source, selection, select, split, onSplit, viewed, setViewed }: {
   viewed: Set<string>; setViewed: (files: Set<string>) => void;
-  result: Review; selection: Selection; select: (file: Selection) => void;
+  source: Review | ReviewFile[]; selection?: Selection; select: (file: Selection) => void;
   split: boolean; onSplit: () => void;
 }) {
-  const key = (file: Selection) => (file.committed ? "commit:" : "local:") + file.path;
+  const key = (file: ReviewFile) => JSON.stringify([file.committed, file.path, file.revision]);
   const [query, setQuery] = useState("");
   const list = useRef<HTMLDivElement>(null);
   const files = useMemo(() => {
-    const stats = new Map(result.lineStats?.map(row => [row.path, row]));
-    const { working, committed, warnings, pointers } = result.changes;
-    const rows = [
-      ...working.map(({ path, code }) => ({ path, code, committed: false })),
-      ...committed.map(({ path, status }) => ({ path, code: status, committed: true })),
-    ];
+    const rows = Array.isArray(source) ? source : captureFiles(source);
     return rows.map(row => {
       const slash = row.path.lastIndexOf("/");
-      const pointer = pointers.find(p => p.path === row.path && !!p.rev === row.committed);
-      const warning = warnings.find(w => w.path === row.path && w.committed === row.committed);
-      return { ...row, name: row.path.slice(slash + 1), folder: row.path.slice(0, slash + 1),
-        stats: row.committed ? stats.get(row.path) : undefined, pointer, warning };
+      return { ...row, name: row.path.slice(slash + 1), folder: row.path.slice(0, slash + 1) };
     }).sort((a, b) => Number(a.committed) - Number(b.committed) ||
       a.folder.localeCompare(b.folder) || a.name.localeCompare(b.name));
-  }, [result]);
+  }, [source]);
+  const selected = files.find(file => file.path === selection?.path && file.committed === selection.committed);
   const filter = query.trim().toLowerCase();
   const visible = files.filter(file => file.path.toLowerCase().includes(filter));
-  const index = visible.findIndex(file => file.path === selection.path && file.committed === selection.committed);
+  const index = visible.findIndex(file => file === selected);
   function move(next: number) {
     const file = visible[next];
     if (!file) return;
@@ -46,34 +56,36 @@ export function AgentReviewFiles({ result, selection, select, split, onSplit, vi
     button?.scrollIntoView({ block: "nearest" });
   }
   function row(file: typeof files[number]) {
-    const { path, name, committed, stats, pointer, warning } = file;
+    const { path, name, pointer, warning } = file;
     const code = file.code.trim();
     return <Button key={path} size="xs" variant="ghost" onClick={() => select(file)}
-      aria-label={path} aria-pressed={selection.path === path && selection.committed === committed}
-      title={warning ? path + " · " + warning.message : path}
+      aria-label={path} aria-pressed={selected === file}
+      title={warning ? path + " · " + warning : path}
       className="w-full justify-start gap-1.5 px-2 font-normal aria-pressed:bg-accent">
       {viewed.has(key(file)) ? <Check className="text-success" aria-label="Viewed" /> :
         <FileIcon path={path} kind={pointer ? "pointer" : "file"} />}
       <span className="min-w-0 flex-1 truncate text-left">{name}</span>
-      {warning && <CircleAlert className="text-warning" aria-label={warning.message} />}
-      {pointer && <span className="text-muted-foreground">{pointer.kind === "lfs" ? "LFS" : "Xet"}</span>}
-      {stats && <span className="font-mono text-[11px] tabular-nums">
-        <span className="text-success">+{stats.added}</span>{" "}<span className="text-destructive">−{stats.deleted}</span>
+      {file.prior && <span className="text-[10px] text-muted-foreground">Pre-existing</span>}
+      {file.recent && <span className="size-1.5 shrink-0 rounded-full bg-info" title="Recent change" />}
+      {warning && <CircleAlert className="text-warning" aria-label={warning} />}
+      {pointer && <span className="text-muted-foreground">{pointer === "lfs" ? "LFS" : "Xet"}</span>}
+      {file.added !== undefined && <span className="font-mono text-[11px] tabular-nums">
+        <span className="text-success">+{file.added}</span>{" "}<span className="text-destructive">−{file.deleted}</span>
       </span>}
       <span className={cn("min-w-3 text-right font-mono text-[11px]", code === "??" || code === "A" ? "text-success" :
         code === "D" ? "text-destructive" : "text-muted-foreground")}>{code === "??" ? "New" : code}</span>
     </Button>;
   }
-  return <aside aria-label="Changed files" className="flex w-[25%] min-w-48 max-w-80 shrink-0 flex-col border-l border-border bg-card text-xs">
-    <div className="flex items-center gap-0.5 border-b border-border px-2 py-1">
+  return <div className="flex min-h-36 flex-1 flex-col text-xs">
+    {selected && <div className="flex flex-wrap items-center gap-0.5 border-b border-border px-2 py-1">
       <span className="mr-auto px-1 tabular-nums text-muted-foreground">
         {index < 0 ? visible.length + " matches" : (index + 1) + " of " + visible.length}
       </span>
-      <Button size="icon-xs" variant="ghost" title={viewed.has(key(selection)) ? "Mark unseen" : "Mark viewed"}
-        aria-pressed={viewed.has(key(selection))} className="aria-pressed:bg-accent aria-pressed:text-success"
+      <Button size="icon-xs" variant="ghost" title={viewed.has(key(selected)) ? "Mark unseen" : "Mark viewed"}
+        aria-pressed={viewed.has(key(selected))} className="aria-pressed:bg-accent aria-pressed:text-success"
         onClick={() => {
           const next = new Set(viewed);
-          if (!next.delete(key(selection))) next.add(key(selection));
+          if (!next.delete(key(selected))) next.add(key(selected));
           setViewed(next);
         }}><Check /></Button>
       <Button size="icon-xs" variant="ghost" title="Previous file" disabled={index <= 0} onClick={() => move(index - 1)}><ChevronUp /></Button>
@@ -81,10 +93,10 @@ export function AgentReviewFiles({ result, selection, select, split, onSplit, vi
       <Button size="icon-xs" variant="ghost" title={split ? "Show unified diff" : "Show split diff"} onClick={onSplit}>
         {split ? <Rows2 /> : <Columns2 />}
       </Button>
-    </div>
+    </div>}
     <div className="relative p-2">
       <Search size={13} className="pointer-events-none absolute left-4 top-4 text-muted-foreground" />
-      <Input className="h-7 bg-background pl-7 text-xs" type="search" aria-label="Filter changed files" placeholder="Filter files…"
+      <Input className="h-7 w-full bg-background pl-7 text-xs" type="search" aria-label="Filter changed files" placeholder="Filter files…"
         value={query} onChange={event => setQuery(event.target.value)}
         onKeyDown={event => { if (event.key === "Enter") move(0); }} />
     </div>
@@ -115,5 +127,5 @@ export function AgentReviewFiles({ result, selection, select, split, onSplit, vi
         </section>;
       })}
     </div>
-  </aside>;
+  </div>;
 }

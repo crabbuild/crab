@@ -38,13 +38,18 @@ export function AgentReceipt({ store, run, receipt }: {
 }
 
 export function SessionInfo({ run, repoId }: { run: Destination; repoId: string }) {
-  const [files, setFiles] = useState<string[]>();
+  const [files, setFiles] = useState<string[] | null>();
+  const [expanded, setExpanded] = useState(false);
+  const load = expanded || run.state === "running";
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
+    // A completed run already has a Changes panel. Avoid reopening the
+    // auxiliary worktree just to put the cursor in the reply field.
+    if (!load) return;
     const update = async () => {
       if (!document.hidden) {
-        const changes = await checkoutChanges(repoId, run, false, false).catch(() => undefined);
+        const changes = await checkoutChanges(repoId, run, false, false).catch(() => null);
         if (!active) return;
         setFiles(changes && [...new Set([...changes.changes.working, ...changes.changes.committed].map(f => f.path))]);
       }
@@ -52,14 +57,17 @@ export function SessionInfo({ run, repoId }: { run: Destination; repoId: string 
     };
     void update();
     return () => { active = false; clearTimeout(timer); };
-  }, [repoId, run.runId, run.startedAt, run.state]);
-  return <div className="grid gap-1 text-muted-foreground">
-    <span className="flex items-center gap-1"><GitBranch size={12} />{run.branch || "Shared checkout"} · {run.model || providers[run.agent].name}{run.effort && " · " + run.effort + " effort"}</span>
-    <span className="break-all font-mono">{run.cwd}</span>
-    {files ? files.length ? <details><summary className="cursor-pointer">{files.length} changed files</summary>
-      <div className="max-h-20 overflow-auto break-all font-mono">{files.map(file => <div key={file}>{file}</div>)}</div>
-    </details> : "No changed files" : "Changes unavailable"}
-  </div>;
+  }, [repoId, run.runId, run.startedAt, run.state, load]);
+  return <details className="min-w-0 text-muted-foreground" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary className="cursor-pointer truncate hover:text-foreground" title={"Folder and changed files · " + run.cwd}>
+      <GitBranch className="inline-block" size={12} /> {run.branch || "Shared checkout"} · {run.model || providers[run.agent].name}{run.effort && " · " + run.effort + " effort"}
+    </summary>
+    <div className="mt-1 break-all font-mono">{run.cwd}</div>
+    <div className="mt-1 max-h-20 overflow-auto break-all">
+      {files === undefined ? "Loading changes…" : files === null ? "Changes unavailable" :
+        files.length ? <>{files.length} changed files{files.map(file => <div key={file} className="font-mono">{file}</div>)}</> : "No changed files"}
+    </div>
+  </details>;
 }
 
 function TaskResult({ repoId, run }: { repoId: string; run: Destination }) {
