@@ -114,20 +114,41 @@ def running_jobs(count):
     raise TimeoutError("running sandbox command")
 
 
-def wait_stopped(children):
+def wait_stopped(children, *, deadline=None):
     # All original children must stop within one shared deadline,
     # before a replacement process can reconcile their reservations.
-    deadline = time.monotonic() + 10
+    if deadline is None:
+        deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         running = subprocess.check_output([
             *DOCKER, "ps", "--no-trunc", "-q", "--filter", "label=cellar.class=ActionSandbox",
         ], text=True, timeout=5)
-        if set(children).isdisjoint(running.splitlines()):
+        if set(children).isdisjoint(running.splitlines()) and time.monotonic() <= deadline:
             break
         time.sleep(0.25)
     else:
-        raise TimeoutError("sandbox still running after server exit")
-    print("Stopped before restart", len(children), "sandboxes", flush=True)
+        raise TimeoutError("sandbox did not stop by the deadline")
+    print("Stopped", len(children), "sandboxes", flush=True)
+
+
+def partition_jobs(link, children, cancel):
+    import qualify_api
+    # Both first steps write their start time before sleeping for 80 seconds.
+    # Verify the file is populated without reading workflow-controlled bytes.
+    for child in children:
+        subprocess.run([*DOCKER, "exec", child, "/bin/sh", "-c", "test -s /tmp/job/crab-*/output-0"],
+                       check=True, timeout=5)
+    with qualify_api.paused(link):
+        cut = time.monotonic()
+        print("Private peer link paused", flush=True)
+        assert cancel() == 202
+        print("Cancellation accepted during peer partition", flush=True)
+        # A renewal committed just before the cut can cover at most 60s.
+        # Allow five seconds for local engine signalling and observation.
+        wait_stopped(children, deadline=cut + 65)
+        print("Partitioned jobs stopped after", round(time.monotonic() - cut, 1), "seconds", flush=True)
+        time.sleep(max(0, cut + 70 - time.monotonic()))
+    print("Private peer link restored", flush=True)
 
 
 def boot_id():
@@ -340,12 +361,12 @@ def qualify(args, root, log):
             raise RuntimeError(f"expected server exit {expected}, got {code}")
 
     @contextmanager
-    def serve(*, initial=False, crash=False, partition=False, cold=False):
+    def serve(*, initial=False, crash=False, partition=False, cold=False, separate=False):
         command = [*server, "serve"]
         if args.api_host:
             import qualify_api
             tunnel = qualify_api.connection(args.api_host, public, private, runner_port,
-                                            int(endpoint.rsplit(":", 1)[1]))
+                                            int(endpoint.rsplit(":", 1)[1]), separate=separate)
             service_context = qualify_api.controller(
                 tunnel, binary, root, storage, log, initial=initial, cold=cold,
             )
@@ -504,8 +525,9 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         assert accepted["execution_enabled"]
         return body, accepted, ACTIONS + "/runs/" + accepted["run"]["key"]["run"]
 
+    expected = {"build[0]", "check[0]"} if args.parallel else {"build[0]"}
+
     def active_jobs(detail):
-        expected = {"build[0]", "check[0]"} if args.parallel else {"build[0]"}
         try:
             children = running_jobs(len(expected))
         except TimeoutError:
@@ -634,7 +656,12 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             assert not storage_online(endpoint)
             wait_storage(endpoint, True)
 
-    with serve() as current, ExitStack() as peers:
+    with ExitStack() as services, ExitStack() as peers:
+        separate = args.split == "partition"
+        if separate:
+            import qualify_api
+            link = services.enter_context(qualify_api.peer_link(args.api_host, private, runner_port, log))
+        current = services.enter_context(serve(separate=separate))
         assert current == repo
         if interrupted or resuming:
             # Separate the outage and startup from the actual recovery
@@ -650,27 +677,29 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         start = time.monotonic()
         with disk_pressure() if args.startup_pressure else nullcontext():
             body, accepted, detail = dispatch()
-            if args.parallel:
+            if args.parallel and not args.split:
                 active_jobs(detail)
                 print("Two sandbox commands running concurrently", flush=True)
         if interrupted or resuming:
             assert detail != previous
         if args.runtime_outage or args.split:
-            while request(detail).get("executor_jobs") != ["build[0]"]:
+            while set(request(detail).get("executor_jobs", [])) != expected:
                 if time.monotonic() - start > 30:
                     raise TimeoutError("executor claim")
                 time.sleep(1)
             # Span multiple dispatch alarms with the same lease and no provider.
             time.sleep(8)
-            assert request(detail)["executor_jobs"] == ["build[0]"]
+            assert set(request(detail)["executor_jobs"]) == expected
             assert not inventory()[0]
         if args.split:
             assert not verified_starts(since)
             print("Controller held the original claim without an engine", flush=True)
             start_runner(peers, crash=args.split == "restart")
-            if args.split in ("cancel", "restart"):
+            if args.split in ("cancel", "restart", "partition"):
                 lost_children = active_jobs(detail)
-                if args.split == "cancel":
+                if separate:
+                    partition_jobs(link, lost_children, lambda: request(detail + "/cancel", repo, {}))
+                elif args.split == "cancel":
                     assert request(detail + "/cancel", repo, {}) == 202
                 else:
                     # Only the runner dies. The API and its claim survive.
@@ -693,8 +722,8 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                     assert time.monotonic() - start >= 60
                 print("Claim released during outage", args.runtime_outage, flush=True)
             wait_runtime(True)
-        if args.runtime_outage in ("expire", "cancel") or args.split in ("cancel", "restart"):
-            # A fresh submission must be able to use the one released slot.
+        if args.runtime_outage in ("expire", "cancel") or args.split in ("cancel", "restart", "partition"):
+            # The replacement must be able to use every released slot.
             assert request(WORKFLOW + "/dispatch", repo, body) == accepted
             previous = detail
             body, accepted, detail = dispatch()
@@ -865,7 +894,7 @@ def options(argv):
     fault = parser.add_mutually_exclusive_group()
     fault.add_argument("--runtime-outage", choices=("recover", "cancel", "expire"),
                        help="coordinate a live runsc registration outage on a disposable host")
-    fault.add_argument("--split", choices=("late", "cancel", "restart"),
+    fault.add_argument("--split", choices=("late", "cancel", "restart", "partition"),
                        help="serve without the Docker socket and run a private runner (local API requires mount namespaces)")
     parser.add_argument("--api-host", help="run the split HTTP service on a separate disposable host via pinned SSH")
     parser.add_argument("--rerun", action="store_true",
@@ -905,8 +934,13 @@ def options(argv):
         parser.error("--rerun and --cold-replay require clean shutdown with combined execution or --split late")
     if args.startup_pressure and not args.parallel:
         parser.error("--startup-pressure requires --parallel")
-    if args.parallel and any((args.runtime_outage, args.split, args.host_loss, args.resume_host, args.replace_host)):
-        parser.error("--parallel supports combined execution, worker loss, storage partition and cold replay")
+    if args.split == "partition" and not (args.api_host and args.parallel):
+        parser.error("--split partition requires --api-host and --parallel")
+    if args.parallel and any((args.runtime_outage, args.split not in (None, "partition"),
+                              args.host_loss, args.resume_host, args.replace_host)):
+        parser.error("--parallel requires combined execution or --split partition")
+    if args.startup_pressure and args.split:
+        parser.error("--startup-pressure requires combined execution")
     if not __debug__ or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", args.bucket):
         parser.error("enable Python assertions and use a simple local bucket name")
     return args

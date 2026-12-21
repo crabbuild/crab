@@ -3,6 +3,7 @@
 import hashlib
 import io
 import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,7 +11,8 @@ from unittest.mock import patch
 
 import qualify_api
 from qualify_process import (
-    check_rerun, ingress_failures, main, object_status, options, peer_config, running_jobs, terminal, verified_starts,
+    check_rerun, ingress_failures, main, object_status, options, partition_jobs, peer_config,
+    running_jobs, terminal, verified_starts, wait_stopped,
 )
 
 
@@ -41,6 +43,39 @@ class ProcessEvidence(unittest.TestCase):
         for flags in [["--api-host", "api"]] + [split + ["--api-host", name] for name in invalid]:
             with self.subTest(flags=flags), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
                 options(self.base + flags)
+
+    def test_partition_requires_two_running_slots_and_an_independent_api(self):
+        flags = ["--split", "partition"]
+        required = ["--parallel", "--api-host", "api"]
+        self.assertEqual(options(self.base + flags + required).split, "partition")
+        for extra in ([], ["--parallel"], ["--api-host", "api"], required + ["--startup-pressure"]):
+            with self.subTest(extra=extra), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                options(self.base + flags + extra)
+
+    def test_partition_separates_both_peer_directions_from_http_and_storage(self):
+        controller = qualify_api.connection("api", 1, 2, 3, 4, separate=True)
+        with patch("qualify_api.transport") as transport:
+            with qualify_api.peer_link("api", 2, 3, None):
+                peers = transport.call_args.args[0]
+        for command, forwards in ((controller, [("-L", 1), ("-R", 4)]), (peers, [("-L", 2), ("-R", 3)])):
+            self.assertEqual([(arg, command[i + 1]) for i, arg in enumerate(command) if arg in ("-L", "-R")],
+                             [(direction, f"127.0.0.1:{port}:127.0.0.1:{port}") for direction, port in forwards])
+            self.assertEqual(command[command.index("-S") + 1], "none")
+
+    def test_failed_cancellation_resumes_the_private_link(self):
+        command = [sys.executable, "-I", "-u", qualify_api.__file__]
+        with qualify_api.transport(command, None, None) as link:
+            with patch("qualify_process.subprocess.run"), patch("sys.stdout", new=io.StringIO()):
+                with self.assertRaises(AssertionError):
+                    partition_jobs(link, ["a", "b"], lambda: 503)
+            link.stdin.close()
+            self.assertEqual(link.wait(timeout=3), 0)
+
+    def test_late_stop_sample_cannot_qualify_a_partition(self):
+        with patch("qualify_process.subprocess.check_output", return_value=""), \
+                patch("qualify_process.time.monotonic", side_effect=[64, 66, 66]), patch("qualify_process.time.sleep"):
+            with self.assertRaisesRegex(TimeoutError, "deadline"):
+                wait_stopped(["a", "b"], deadline=65)
 
     def test_remote_api_forwards_only_loopback_with_pinned_host_keys(self):
         command = qualify_api.connection("api", 1, 2, 3, 4)

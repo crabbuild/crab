@@ -2944,7 +2944,9 @@ Use two trusted, disposable Linux hosts with Python 3.11 or newer.
    the API's SSH port to runner loopback before starting the probe.
 3. Use a fresh bucket per test. Run `--split cancel`, then
    `--split late --rerun --cold-replay`, then `--split restart`.
-   Inspect both hosts before destroying them and their test buckets.
+4. With two slots on the runner, run `--api-host qual-api --split partition --parallel`.
+   Allow two SSH connections to the same pinned helper. Check both
+   hosts before destroying them and their test buckets.
 
 The runner host creates the repository and signs the plan. The API
 handles Git HTTP, dispatch, cancellation and replay. The helper checks
@@ -2953,6 +2955,21 @@ socket. It receives disposable storage credentials and the peer identity
 over SSH. Only enrolled launches receive the executor key and approval.
 The CA and issuer private keys stay on the runner. Cold replay rotates
 both peers' local Cellar directories after clean shutdown.
+
+The partition trial starts both 80-second commands from
+[parallel.yml](../../../crates/crab-server/tests/actions/parallel.yml).
+It checks both commands wrote their start markers and suspends only
+the SSH process carrying the two private peer routes for 70 seconds.
+HTTP, storage and both servers stay up. No firewall changes are needed
+to interrupt the link.
+
+Require HTTP 202 during the interruption and both containers stopped
+within 65 seconds of the cut, including five seconds for signaling and
+observation after the maximum lease. On restoration, require cancellation,
+empty claims, no artifact and no remaining container. Replay the original
+submission and run a fresh workflow through both slots. After restart,
+verify the ZIP and all eight log pages. Count exactly five distinct
+container starts, including the two interrupted jobs.
 
 On 2026-12-21 two Linux ARM64 VMs on one Mac ran the same binary
 at `1d39c32172c` with Cellar 0.2.4, test-signed media, separate

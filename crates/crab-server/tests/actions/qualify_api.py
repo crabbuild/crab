@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import select
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,16 +32,46 @@ def deployment(root):
     return {name: base64.b64encode((root / name).read_bytes()).decode() for name in files}
 
 
-def connection(host, public, private, runner, storage):
+def ssh(host, forwards):
     command = [
         "ssh", "-T", "-S", "none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
         "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=10", "-o", "ForwardAgent=no",
     ]
-    # Only the API and management listeners are visible from the runner.
-    # The controller needs the reverse mTLS route and the same storage tunnel.
-    for direction, port in (("-L", public), ("-L", private), ("-R", runner), ("-R", storage)):
+    for direction, port in forwards:
         command.extend((direction, f"127.0.0.1:{port}:127.0.0.1:{port}"))
     return [*command, "--", host, shlex.join(["python3", "-I", "-u", str(Path(__file__).resolve())])]
+
+
+def connection(host, public, private, runner, storage, *, separate=False):
+    forwards = [("-L", public), ("-R", storage)]
+    if not separate:
+        forwards[1:1] = [("-L", private), ("-R", runner)]
+    return ssh(host, forwards)
+
+
+def peer_link(host, private, runner, log):
+    # Isolate the two mTLS directions from public HTTP, S3 and the SSH
+    # stream supervising the API. Only this forwarding process may pause.
+    command = ssh(host, [("-L", private), ("-R", runner)])
+    return transport(command, log, None)
+
+
+@contextmanager
+def paused(link):
+    link.send_signal(signal.SIGSTOP)
+    _, status = os.waitpid(link.pid, os.WUNTRACED)
+    if not os.WIFSTOPPED(status):
+        # waitpid already reaped this process. Never signal a reused PID.
+        link.returncode = os.waitstatus_to_exitcode(status)
+        raise RuntimeError("private peer forwarding exited before the cut")
+    try:
+        if os.WSTOPSIG(status) != signal.SIGSTOP:
+            raise RuntimeError("private peer forwarding did not pause")
+        yield
+    finally:
+        link.send_signal(signal.SIGCONT)
+    if link.poll() is not None:
+        raise RuntimeError("lost private peer forwarding")
 
 
 @contextmanager
@@ -49,26 +80,34 @@ def controller(command, binary, root, storage, log, *, initial, cold):
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     request = dict(root=str(root), binary=str(binary), digest=digest, boot=BOOT.read_text().strip(),
                    files=deployment(root), initial=initial, cold=cold, storage=storage)
-    # The SSH stream owns this server lifetime. No secrets in process arguments.
+    with transport(command, log, request) as process:
+        print("Separate API host verified without Docker socket", flush=True)
+        yield process
+
+
+@contextmanager
+def transport(command, log, request):
+    # EOF stops either the remote API or its separate peer forwarder.
+    # Credentials travel on stdin and never enter process arguments.
+    role = "controller" if request else "peer link"
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                           env={"PATH": os.environ["PATH"]}) as process:
         try:
             process.stdin.write(json.dumps(request).encode() + b"\n")
             process.stdin.flush()
             if not select.select([process.stdout], [], [], 60)[0] or process.stdout.readline() != b"ready\n":
-                raise RuntimeError("remote controller setup failed")
-            print("Separate API host verified without Docker socket", flush=True)
+                raise RuntimeError(f"remote {role} setup failed")
             yield process
         finally:
             process.stdin.close()
             try:
-                code = process.wait(timeout=155)
+                code = process.wait(timeout=155 if request else 15)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
                 raise
         if code:
-            raise RuntimeError(f"remote controller exited with {code}")
+            raise RuntimeError(f"remote {role} exited with {code}")
 
 
 def serve(request):
@@ -125,4 +164,10 @@ def serve(request):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    serve(json.loads(sys.stdin.buffer.readline(65536)))
+    request = json.loads(sys.stdin.buffer.readline(65536))
+    if request is None:
+        # Use the same forced SSH command for the peer-only connection.
+        print("ready", flush=True)
+        sys.stdin.buffer.read(1)
+    else:
+        serve(request)
