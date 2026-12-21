@@ -1,3 +1,5 @@
+import { ContextActions } from "../AgentComposer";
+import { ReplyActions, threadSnapshot } from "./ReplyActions";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -39,6 +41,7 @@ import type {
 // ── Types ────────────────────────────────────────────────────────────
 
 export interface ReviewThreadProps {
+  prNumber?: number;
   thread: ReviewThreadType | OptimisticReviewThread;
   /** Current user login for isMine checks */
   currentUser: string;
@@ -89,6 +92,7 @@ function formatRelativeDate(iso: string): string {
  * - Outdated styling (reduced opacity, strikethrough on anchor)
  */
 export function ReviewThreadComponent({
+  prNumber,
   thread,
   currentUser,
   hasWriteAccess: _hasWriteAccess,
@@ -290,19 +294,21 @@ export function ReviewThreadComponent({
             return <PendingCommentItem key={comment.id} comment={optimistic} />;
           }
           return (
-            <CommentItem
-              key={comment.id}
-              comment={comment}
-              currentUser={currentUser}
-              onEdit={onEditComment}
-              onDelete={onDeleteComment}
-            />
+            <div key={comment.id}>
+              <CommentItem comment={comment} currentUser={currentUser}
+                onEdit={onEditComment} onDelete={onDeleteComment} />
+              {prNumber && <ContextActions label="Ask about comment"
+                source={() => threadSnapshot(prNumber, { ...thread, comments: [comment] })} />}
+            </div>
           );
         })}
       </div>
 
       {/* Reply input */}
       <div className="border-t border-border/50 px-3 py-2">
+        {prNumber && <ReplyActions context={threadSnapshot(prNumber, thread)}
+          replyKey={"thread-" + prNumber + "-" + thread.threadId}
+          insert={text => { setReplyBody(prev => [prev, text].filter(Boolean).join("\n")); replyRef.current?.focus(); }} />}
         <Textarea
           ref={replyRef}
           className="w-full resize-y rounded border border-border bg-background p-2 text-[11px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:border-primary focus-visible:outline-none"

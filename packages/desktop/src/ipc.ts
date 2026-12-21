@@ -717,6 +717,7 @@ declare global {
       termRunHistory: (key: string) => Promise<{ agentRuns?: unknown }>;
       termWorktrees: (id: string) => ReturnType<typeof import("../services/terminal-worktrees").worktreeStates>;
       termStorage: typeof import("../services/terminal-worktrees").compareStorage;
+      termAttachments: (id: string, contents: string) => Promise<string>;
       termPatch: typeof import("../services/terminal-worktrees").selectedPatch;
       termIntegration: typeof import("../services/terminal-worktrees").previewIntegration;
       termLiveChanges: typeof import("../services/terminal-worktrees").liveChanges;
@@ -1874,6 +1875,9 @@ export const rpc = {
 
   forgeListPrs: (repo_id: string) =>
     call<{ prs: PullRequestEntry[] }>("forge_list_prs", { repo_id }),
+
+  forgeUnresolvedThreads: (repo_id: string, pr_number: number) =>
+    call<{ head: string; threads: unknown[] }>("forge_unresolved_threads", { repo_id, pr_number }),
 
   forgePrDetail: (repo_id: string, pr_number: number) =>
     call<PullRequestDetail>("forge_pr_detail", { repo_id, pr_number }),

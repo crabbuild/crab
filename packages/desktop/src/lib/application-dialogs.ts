@@ -10,7 +10,7 @@ export interface ApplicationDialog {
   preview?: GitPreview;
   launch?: {
     title: string; task: string; destination: string; cwd: string; permissions: string;
-    branch?: string; revision?: string; requester?: string; patch?: string;
+    branch?: string; revision?: string; requester?: string; patch?: string; attachments?: string;
   };
   integration?: Awaited<ReturnType<typeof window.crab.termIntegration>>;
   resolve: (result: DialogResult) => void;

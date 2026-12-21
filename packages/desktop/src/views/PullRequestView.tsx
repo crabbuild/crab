@@ -1,3 +1,6 @@
+import { ContextActions } from "../components/AgentComposer";
+import { diffSnapshot } from "../lib/agent-diff";
+import { ReplyActions } from "../components/review/ReplyActions";
 import { AskAgent } from "../components/PresetDropdown";
 import { rememberSelection, rememberPr } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
@@ -274,8 +277,18 @@ function PullRequestViewInner({ repo, prNumber, detail, onClose, onRefresh }: {
                 #{detail.number}
               </span>
             </h1>
-            <div className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
               <PrStatusBadge status={detail.status} />
+              {(threads.length > 0 || repo.forge_provider === "github") && <ContextActions label="Address unresolved comments"
+                instruction="Address the unresolved review comments. Check for outdated lines and report what changed. Do not publish or resolve threads."
+                source={async () => {
+                  const review = detail.threads ? { head: detail.head_sha, threads: threads.filter(thread => !thread.resolved) }
+                    : await rpc.forgeUnresolvedThreads(repo.repo_id, detail.number);
+                  if (!review.head || review.head !== detail.head_sha) throw new Error("PR head changed. Refresh before sharing.");
+                  if (!review.threads.length) throw new Error("No unresolved review threads");
+                  return { label: "PR #" + detail.number + " · " + review.threads.length + " unresolved", reviewHead: review.head,
+                    text: JSON.stringify(review.threads, null, 2) };
+                }} />}
               <AskAgent task="pr" prepare={() => rememberPr(repo.repo_id, detail)} />
               <span>
                 <span className="font-medium text-foreground">
@@ -603,12 +616,21 @@ function ConversationTab({ detail, timeline, repo, prNumber, onRefresh, onOpenSu
     <div className="space-y-4">
       {/* PR body as first "comment" */}
       {detail.body && (
-        <CommentCard author={detail.author} createdAt={detail.created_at} body={detail.body} isOp />
+        <>
+          <CommentCard author={detail.author} createdAt={detail.created_at} body={detail.body} isOp />
+          <ContextActions source={() => ({ label: "PR #" + prNumber + " · " + detail.title,
+            revision: detail.head_sha, text: detail.body ?? "" })} />
+        </>
       )}
 
       {/* PR body as first "comment" */}
       {timeline.map((event) => (
-        <TimelineEventCard key={event.id} event={event} />
+        <div key={event.id}>
+          <TimelineEventCard event={event} />
+          {event.body && (event.kind === "comment" || event.kind === "review") && <ReplyActions
+            context={{ label: "PR #" + prNumber + " · " + event.author, text: event.body, revision: detail.head_sha }}
+            replyKey={"pr-" + prNumber + "-" + event.id} insert={text => setCommentBody(prev => [prev, text].filter(Boolean).join("\n"))} />}
+        </div>
       ))}
 
       {/* PR body as first "comment" */}
@@ -1102,6 +1124,7 @@ function FilesTabInner({ files, repo, inlineComments, prNumber, onRefresh, baseB
     if (meta.type === "thread") {
       return (
         <ReviewThreadComponent
+          prNumber={prNumber}
           thread={meta.thread}
           currentUser={currentUser}
           hasWriteAccess={hasWriteAccess}
@@ -1207,7 +1230,15 @@ function FilesTabInner({ files, repo, inlineComments, prNumber, onRefresh, baseB
           </span>
           <DiffBar additions={totalAdditions} deletions={totalDeletions} />
         </div>
-        {activeFile && <AskAgent task="diff" prepare={() => rememberSelection(repo.repo_id, { diff: {
+        {activeFile && <ContextActions source={() => {
+          const path = composerState?.path ?? activeFile;
+          const file = files.find(file => file.path === path);
+          if (!file?.patch) throw new Error("No text patch available for " + path);
+          const range = composerState && { start: composerState.line, end: composerState.endLine ?? composerState.line,
+            side: composerState.side === "LEFT" ? "deletions" as const : "additions" as const };
+          return diffSnapshot(path, normalizePrPatch(file.patch, path, file.status), "PR #" + prNumber, range);
+        }} />}
+        {activeFile && <AskAgent compact task="diff" prepare={() => rememberSelection(repo.repo_id, { diff: {
           comparison: "pull-request", pr: prNumber, base: baseBranch, head: headBranch,
           path: composerState?.path ?? activeFile, start: composerState?.line, end: composerState?.endLine ?? composerState?.line,
           side: composerState?.side,

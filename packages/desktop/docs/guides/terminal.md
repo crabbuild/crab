@@ -12,10 +12,22 @@ panes, and deep integration with the Crab workflow.
 
 ### Run an agent while editing
 
-1. Choose **New Agent** in Terminal. To include context, right-click a file in Explorer or selected code in the editor and choose **Ask Agent**.
-2. Choose an installed provider, enter a task and select **Review launch**. Check the exact instruction and destination before confirming. The new worktree starts at HEAD. Unsaved and uncommitted edits stay in the original checkout. Selected text is optional and counts toward the 600-character task limit.
-3. Watch **Changes** alongside the terminal. Select a file to compare working edits against HEAD or commits against the starting revision. Recent edits are highlighted. Line counts can be unavailable for binary or large files. Choose **Review** for the full report.
-4. Use **Agent runs** to switch tasks. A regular shell starts without a task. Interactive agent presets use the shared checkout and show paths that were already dirty as **Pre-existing**. Other processes can also change those files during the session.
+1. Open a local repository. Choose the robot icon in the title bar or **New Agent** in Terminal. In the editor, select text and press Cmd+L (Ctrl+L on Windows and Linux) to ask about it. With an empty selection the editor shares the current buffer, including unsaved edits.
+2. Type `@` to find files, symbols or changes. Choose another open local repository to include a reference from it. Drag in a text file or an Explorer row. Select a chip to preview it or use its × to remove it.
+3. Enter up to 600 characters per task. Attachments have a separate combined limit of 32 items and 512 KiB including JSON. The token count estimates one token per four characters. Choose **Review launch** and check the instruction, destination and snapshots before confirming.
+4. Watch **Changes** alongside the terminal. Select a file to see the diff, then choose **Follow up** to target the same run. Use **Agent runs** to switch tasks.
+
+New sessions start in a sibling worktree at HEAD. Uncommitted edits stay in the original checkout. **Parallel task** shares the same snapshots with up to eight independently approved tasks, each with its own worktree. Select a running session to queue a message. **Retrieved** means the agent checked its inbox. Pi also supports immediate steering. For a finished task, resume the recorded CLI session or continue in its worktree with a fresh session.
+
+### Choose what to share
+
+- Use **Ask Agent** to attach and focus the task, or the paperclip to **Add to Agent Context**. Both commands are available from the command palette (Cmd/Ctrl+Shift+P). Add several commits from History, individual hunks from Changes, search results or the last 100 workflow log entries.
+- Right-click code for diagnostics. Right-click in Terminal for selected text or the most recent command output. Command output requires shell integration.
+- In a pull request, attach a comment or thread. **Address unresolved comments** checks GitHub for resolution status. New tasks for these threads start at the PR head, which must be available locally. **Draft reply** prepares a suggestion. Choose **Insert agent draft**, review the text and submit it yourself.
+
+Hide the composer to keep a draft while switching repositories. Under **Context → Collections**, save a named set of snapshots for reuse. Drafts and collections stay in memory until that repository closes. A snapshot does not track subsequent edits.
+
+Check for secrets in files, diffs and logs before confirming. Desktop writes the approved snapshots to a private JSON file outside the checkout. It removes copies older than 24 hours on startup and hourly while running. The selected CLI uses its own file permissions and provider retention rules.
 
 ## Features
 
@@ -69,7 +81,7 @@ saved locally in plain text. Keep credentials in the CLI's own credential store.
 2. Leave that tab selected. The prompt asks the CLI to review staged and unstaged changes, including Crab/Xet and LFS tracking, without editing or publishing. The CLI controls permissions and what it sends to its provider.
 3. When the CLI requests **Changes**, inspect the diff in Desktop. Press Ctrl+Backtick to return to its terminal.
 
-For a narrower review, choose **Ask agent** on a commit, worktree comparison, pull request or file diff. Select lines first to focus the question. Desktop passes the selection as repository metadata. The CLI can read local files with its own permissions.
+For a preset review, open the agent dropdown on a commit, worktree comparison, pull request or file diff. Select lines first to focus the question. Desktop passes the selection as repository metadata. The CLI can read local files with its own permissions.
 
 Choose **Ask agent → Work in isolated worktree** to start a background task at the selected revision. Fetch a missing PR head first. Review the exact patch before sharing uncommitted changes. A staged review copies only staged changes. A working file review includes the file’s changes since HEAD. Stage new files first. Only tracked text patches up to 64 KiB can be copied.
 

@@ -1,3 +1,4 @@
+import { ContextActions } from "@/components/AgentComposer";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
@@ -522,6 +523,9 @@ export function SearchView({ repo, onOpenFile, entryByPath }: Props) {
             file
             {totalFiles !== 1 ? "s" : ""}
             {truncated && " (truncated)"}
+            {matches.length > 0 && <ContextActions label="Ask about results" source={() => ({
+              label: "Search · " + query + (truncated ? " · partial" : ""), text: JSON.stringify(matches, null, 2),
+            })} />}
           </div>
         )}
 
@@ -533,6 +537,11 @@ export function SearchView({ repo, onOpenFile, entryByPath }: Props) {
             {workspaceResults.groups.filter((g) => g.matches.length > 0).length}{" "}
             repo
             {workspaceResults.groups.filter((g) => g.matches.length > 0).length !== 1 ? "s" : ""}
+            {workspaceResults.totalMatches > 0 && <ContextActions label="Ask about results" source={() =>
+              workspaceResults.groups.filter(group => group.matches.length).map(group => ({
+                repository: group.relativePath || group.repoName, label: "Search · " + query + (group.truncated ? " · partial" : ""),
+                text: JSON.stringify(group.matches, null, 2),
+              }))} />}
           </div>
         )}
 

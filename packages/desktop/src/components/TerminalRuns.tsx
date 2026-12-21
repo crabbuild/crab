@@ -609,7 +609,7 @@ function RunReview({ repo, run, runs, report, onReturn, integrate, onCheck, onHa
           </TabsContent>
           {selection && <TabsContent value="changes" className="mt-0 flex h-[72vh] min-h-0 border-t border-border">
             <div className="min-w-0 flex-1">
-              <DiffView annotations={annotations} key={JSON.stringify([selection.committed, selection.path])}
+              <DiffView agentTarget={task?.interactiveTab ? undefined : run.runId} onCompose={onReturn} annotations={annotations} key={JSON.stringify([selection.committed, selection.path])}
                 diffStyle={split ? "split" : "unified"} repo={target} contextRepoId={repo.repo_id} path={selection.path}
                 base={selection.committed ? result.changes.base : undefined} head={selection.committed ? result.changes.head : undefined} />
             </div>

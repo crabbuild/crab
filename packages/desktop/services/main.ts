@@ -1,6 +1,7 @@
 import { app,BrowserWindow,dialog,ipcMain,shell,safeStorage,startServices } from "./host";
 import * as path from "node:path";
 import * as fs from "node:fs";
+import { attachmentStore } from "./agent-attachments";
 import * as os from "node:os";
 import { execFile } from "node:child_process";
 
@@ -447,6 +448,11 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
   ipcMain.handle("crab:term-integration", async (_, repoId: string, target: string, source: string, pick: boolean) =>
     previewIntegration(await checkout(repoId), target, source, pick));
   ipcMain.handle("crab:term-storage", async (_, repoId: string, file: string) => compareStorage(await checkout(repoId), file));
+  const shareAttachments = attachmentStore(app.getPath("userData"));
+  ipcMain.handle("crab:term-attachments", async (_, repoId: string, contents: string) => {
+    await checkout(repoId);
+    return shareAttachments(contents);
+  });
   ipcMain.handle("crab:term-patch", async (_, repoId: string, selection: Parameters<typeof selectedPatch>[1], apply?: Parameters<typeof selectedPatch>[2]) =>
     selectedPatch(await checkout(repoId), selection, apply));
   ipcMain.handle("crab:term-live-changes", async (_, repoId: string, base?: string) =>

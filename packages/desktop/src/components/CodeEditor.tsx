@@ -1,5 +1,6 @@
-import { EditorTerminal } from "./EditorTerminal";
-import { useContext, useEffect, useId, useRef } from "react";
+import { useAgent, type Snapshot } from "../lib/agent-composer";
+import { ContextActions } from "./AgentComposer";
+import { useState, useEffect, useId, useRef } from "react";
 import * as monaco from "monaco-editor";
 import { languageForPath } from "../lib/language";
 import { useSettings } from "../settings";
@@ -80,7 +81,18 @@ function forceTokenizeVisible(editor: monaco.editor.IStandaloneCodeEditor) {
  * 5. Shiki loads in background; once ready, Monaco auto-retokenizes
  */
 export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onChange, onSave, onBlur, repoRoot }: Props) {
-  const openTerminal = useContext(EditorTerminal)?.open;
+  const agent = useAgent();
+  const [selected, setSelected] = useState(false);
+  function capture(): Snapshot {
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    const range = editor?.getSelection();
+    if (!model) throw new Error("No active editor");
+    if (!range || range.isEmpty()) return { path, label: path + " · editor", text: model.getValue() };
+    const start = range.startLineNumber;
+    const end = range.endLineNumber;
+    return { path, start, end, label: path + " · L" + start + "–" + end, text: model.getValueInRange(range) };
+  }
   const { settings } = useSettings();
   const effective = useEffectiveTheme();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -186,20 +198,44 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
 
   useEffect(() => {
     const editor = editorRef.current;
-    if (!editor || !openTerminal || !repoRoot) return;
-    const action = editor.addAction({
-      id: "crab.askAgent", label: "Ask Agent", contextMenuGroupId: "navigation", contextMenuOrder: 1,
-      run: current => {
-        const range = current.getSelection();
-        const model = current.getModel();
-        const selection = range && !range.isEmpty() && model ? {
-          start: range.startLineNumber, end: range.endLineNumber, text: model.getValueInRange(range),
-        } : undefined;
-        openTerminal({ source: { path, selection } });
-      },
-    });
-    return () => action.dispose();
-  }, [openTerminal, repoRoot, path]);
+    if (!editor || !agent || !repoRoot) return;
+    const diagnostics = () => {
+      const resource = editor.getModel()?.uri;
+      if (!resource) return [];
+      const messages = monaco.editor.getModelMarkers({ resource }).map(m =>
+        [m.startLineNumber, m.startColumn, m.source, monaco.MarkerSeverity[m.severity], m.message].join(" "));
+      return messages.length ? [{ path, label: "Diagnostics · " + path, text: messages.join("\n") }] : [];
+    };
+    const symbols = () => {
+      const lines = editor.getModel()?.getLinesContent() ?? [];
+      return lines.flatMap((text, i) => {
+        const name = text.match(/(?:^|\s)(?:function|class|interface|type|const|def|fn|struct|enum|trait|func)\s+(\w+)/)?.[1];
+        return name ? [{ path, label: name + " · " + path + ":" + (i + 1), start: i + 1, end: i + 1, text }] : [];
+      });
+    };
+    const activate = () => {
+      agent.editor = capture;
+      agent.symbols = symbols;
+    };
+    activate();
+    const bindings = [
+      editor.onDidFocusEditorText(activate),
+      editor.onDidChangeCursorSelection(e => setSelected(!e.selection.isEmpty())),
+      editor.addAction({ id: "crab.askAgent", label: "Ask Agent", contextMenuGroupId: "navigation",
+        contextMenuOrder: 1, run: () => agent.open(capture) }),
+      editor.addAction({ id: "crab.addContext", label: "Add to Agent Context", contextMenuGroupId: "navigation",
+        contextMenuOrder: 2, run: () => agent.open(capture, false) }),
+      editor.addAction({ id: "crab.diagnostics", label: "Ask Agent about Diagnostics", contextMenuGroupId: "navigation",
+        contextMenuOrder: 3, run: () => agent.open(diagnostics, true, "Explain these diagnostics and suggest fixes.") }),
+    ];
+    return () => {
+      bindings.forEach(binding => binding.dispose());
+      if (agent.editor === capture) {
+        agent.editor = undefined;
+        agent.symbols = undefined;
+      }
+    };
+  }, [agent, repoRoot, path]);
 
   // Swap model when path/value changes (the fast path — no remount).
   useEffect(() => {
@@ -390,7 +426,11 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
     };
   }, [lspClient, fileUri, settings.lspFormatOnSave]);
 
-  return <div ref={containerRef} className="h-full w-full" />;
+  return <div className="relative h-full w-full">
+    <div ref={containerRef} className="h-full w-full" />
+    {selected && repoRoot && agent && <div className="absolute right-5 top-2 z-10 rounded-md border bg-card shadow-sm"
+      onMouseDown={e => e.preventDefault()}><ContextActions source={capture} /></div>}
+  </div>;
 }
 
 // ─── Model cache ────────────────────────────────────────────────────

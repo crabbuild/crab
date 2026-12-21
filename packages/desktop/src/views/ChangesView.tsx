@@ -1,3 +1,5 @@
+import { ContextActions } from "@/components/AgentComposer";
+import { diffSnapshot } from "../lib/agent-diff";
 import type { SelectedLineRange } from "@pierre/diffs";
 import { rememberSelection } from "../lib/terminal-context";
 import { AskAgent } from "../components/PresetDropdown";
@@ -1431,7 +1433,9 @@ function PatchPane({
         <span className="min-w-0 flex-1 truncate font-mono text-foreground" title={selectedPath ?? undefined}>
           {selectedPath ?? "No file selected"}
         </span>
-        {selectedPath && <AskAgent task="diff" prepare={() => rememberSelection(repoId, {
+        {selectedPath && patch && !loading && !error && <ContextActions source={() =>
+          diffSnapshot(selectedPath, patch, stagedOnly ? "Staged" : "Unstaged", range.current)} />}
+        {selectedPath && <AskAgent compact task="diff" prepare={() => rememberSelection(repoId, {
           diff: { path: selectedPath, comparison: stagedOnly ? "staged" : "unstaged",
             start: range.current?.start, end: range.current?.end, side: range.current?.side, endSide: range.current?.endSide },
         })} />}

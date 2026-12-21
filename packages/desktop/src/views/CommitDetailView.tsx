@@ -1,3 +1,4 @@
+import { ContextActions } from "@/components/AgentComposer";
 import { AskAgent } from "../components/PresetDropdown";
 import { rememberSelection } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
@@ -242,7 +243,9 @@ export function CommitDetailView({
             </div>
           </div>
           <div className="flex shrink-0 gap-1">
-            <AskAgent task="commit" prepare={() => rememberSelection(repo.repo_id, {
+            <ContextActions source={() => ({ label: "Commit " + selectedSha.slice(0, 10),
+              revision: selectedSha, text: JSON.stringify(changes, null, 2) })} />
+            <AskAgent compact task="commit" prepare={() => rememberSelection(repo.repo_id, {
               commit: selectedSha, diff: { comparison: "commit", base: changes.commit.parents[0] ?? null, head: selectedSha },
             })} />
             <Button variant="outline"

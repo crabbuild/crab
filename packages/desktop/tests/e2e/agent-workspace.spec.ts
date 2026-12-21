@@ -110,7 +110,16 @@ echo '{"type":"turn.completed"}'
     await expect(terminal).toBeVisible();
     await row("src/note.txt").click({ button: "right" });
     await button("Ask Agent").click();
-    await expect(page.getByRole("dialog")).toContainText("src/note.txt");
+    const draft = page.getByRole("dialog", { name: "Ask Agent" });
+    await expect(draft).toHaveAttribute("aria-modal", "false");
+    await expect(draft).toContainText("src/note.txt");
+    await draft.getByRole("button", { name: "src/note.txt", exact: true }).click();
+    await expect(draft).toContainText("original");
+    await page.keyboard.press("Escape");
+    await button("Open agent composer").click();
+    await expect(draft).toContainText("src/note.txt");
+    await draft.getByRole("button", { name: /^Remove / }).first().click();
+    await expect(draft).toBeHidden();
     await page.keyboard.press("Escape");
     await button("New Agent").click();
     await expect(page.getByRole("dialog", { name: "New Agent" })).toBeVisible();
@@ -119,16 +128,27 @@ echo '{"type":"turn.completed"}'
     await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
     await editor.click({ button: "right", position: { x: 10, y: 8 } });
     // Monaco delays activating the mouseup handler to avoid accidental clicks.
-    await page.getByRole("menuitem", { name: "Ask Agent" }).click({ delay: 400 });
+    await page.getByRole("menuitem", { name: "Ask Agent", exact: true }).click({ delay: 400 });
     const dialog = page.getByRole("dialog", { name: "Ask Agent" });
+    await dialog.getByRole("button", { name: /^src\/note.txt · L/ }).click();
     await expect(dialog).toContainText("original");
+    // The proof only exists in a dropped snapshot, beyond the task limit.
+    const extra = "reference ".repeat(85) + "proof=" + word;
+    await dialog.evaluate((el, text) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File([text], "reference.txt", { type: "text/plain" }));
+      el.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer }));
+    }, extra);
+    await expect(dialog).toContainText("reference.txt");
     await button("Codex").click();
+    await dialog.getByText("Run options").click();
     await dialog.getByLabel("Run name").fill("demo");
-    await dialog.getByLabel("Agent task").fill("Replace the contents of src/note.txt and create new.txt in the repo root, both containing just " + word +
-      " followed by a newline. Then run sleep 10 to allow live review before reporting success. Do not commit.");
+    await dialog.getByLabel("Agent task").fill("Read the attached reference.txt snapshot. Replace the contents of src/note.txt and create new.txt in the repo root, both containing just the eight characters following proof= in that snapshot." +
+      " Include one trailing newline. Then run sleep 10 to allow live review before reporting success. Do not commit.");
     await button("Review launch").click();
     const approval = page.getByRole("alertdialog");
     await expect(approval).toContainText("original");
+    await expect(approval).toContainText(extra);
     await approval.getByRole("button", { name: "Confirm" }).click();
     const aside = page.getByRole("complementary", { name: "Agent changes" });
     await expect(aside).toBeVisible({ timeout: 30000 });
@@ -146,6 +166,10 @@ echo '{"type":"turn.completed"}'
     await expect(diff.locator("diffs-container")).toContainText("new.txt");
     await expect(diff.locator("diffs-container")).toContainText(word);
     await page.screenshot({ path: test.info().outputPath("full.png") });
+    await diff.getByRole("button", { name: "Follow up" }).click();
+    await expect(dialog.getByLabel("Agent session").locator("option:checked")).toContainText("demo");
+    await dialog.getByRole("button", { name: /^Remove .*new.txt/ }).click();
+    await button("Hide agent composer").click();
     await button("Close agent diff").click();
     await button("Hide agent changes").click();
     await expect(aside).toBeHidden();

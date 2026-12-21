@@ -56,7 +56,7 @@ const requests = {
   storage: "Run crab agent storage changes. Use storage inspect and storage estimate on the selected pointer if available. Explain Git LFS or Crab/Xet tracking and hydration costs.",
 };
 
-export function AskAgent({ task, prepare }: { task: keyof typeof requests; prepare?: () => void }) {
+export function AskAgent({ task, prepare, compact }: { compact?: boolean; task: keyof typeof requests; prepare?: () => void }) {
   const launch = useContext(AgentLaunch);
   const [agents, setAgents] = useState<StartupCommand[]>();
   if (!launch) return null;
@@ -80,7 +80,8 @@ export function AskAgent({ task, prepare }: { task: keyof typeof requests; prepa
       publishToast({ kind: "error", title: "Cannot detect agent CLIs", body: String(error) });
     });
   }}>
-    <DropdownMenuTrigger asChild><Button size="compact" variant="outline">Ask agent</Button></DropdownMenuTrigger>
+    <DropdownMenuTrigger asChild><Button size={compact ? "icon-xs" : "compact"} variant="outline"
+      aria-label="Ask agent" title="Agent presets">{compact ? <ChevronDown /> : "Ask agent"}</Button></DropdownMenuTrigger>
     <DropdownMenuContent>
       <DropdownMenuLabel>{!agents ? "Checking CLIs…" : agents.length ? "Review in Terminal" : "No agent CLIs available"}</DropdownMenuLabel>
       {agents?.map(agent => <DropdownMenuItem key={agent.id} onSelect={() => void ask(agent)}>{agent.name}</DropdownMenuItem>)}

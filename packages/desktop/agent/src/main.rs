@@ -60,6 +60,9 @@ pub enum AgentError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("Unable to fetch review threads from the forge")]
+    ForgeRequest(#[from] reqwest::Error),
+
     #[error("JSON decode error: {0}")]
     Decode(#[from] serde_json::Error),
 

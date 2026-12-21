@@ -8,7 +8,11 @@ import path from "node:path";
 import { desktopApp } from "./native-app";
 import { call, packagedExecutable } from "./packaged-app";
 
-test("terminal opens a pull request and Ask agent passes only its review metadata", async () => {
+test("terminal opens a pull request and Ask agent passes only its review metadata", async () => exercisePR(false));
+
+test("agent drafts a reply without posting and shares only unresolved threads", async () => exercisePR(true));
+
+async function exercisePR(compose: boolean) {
   test.skip(process.platform === "win32", "The fixture CLI uses a POSIX script");
   test.setTimeout(90000);
   const root = mkdtempSync(path.join(tmpdir(), "crab-terminal-pr-"));
@@ -22,11 +26,24 @@ test("terminal opens a pull request and Ask agent passes only its review metadat
     html_url: "https://example.invalid/pull/7", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
     head: { ref: "topic", sha: head }, base: { ref: "main", sha: head }, user: { login: "reviewer" } };
   const methods = new Set<string>();
-  const forge = createServer((request, response) => {
+  const comment = { id: 12, user: pr.user, created_at: pr.created_at, path: "model.bin", line: 1, body: "Explain the pointer" };
+  const queries: string[] = [];
+  const forge = createServer(async (request, response) => {
     methods.add(request.method ?? "");
     const route = request.url?.split("?")[0] ?? "";
-    const data = route.endsWith("/pulls/7") ? pr : route.endsWith("/pulls") ? [pr]
-      : route.endsWith("/files") ? [{ filename: "model.bin", status: "modified", additions: 1, deletions: 1, patch: "private patch" }]
+    if (compose && route === "/graphql" && request.method === "POST") {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      queries.push(JSON.parse(body).query);
+      const nodes = [false, true].map(isResolved => ({ isResolved, path: comment.path, line: 1,
+        comments: { pageInfo: { hasNextPage: false }, nodes: [{ body: isResolved ? "already resolved" : "still open" }] } }));
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ data: { repository: { pullRequest: { headRefOid: head,
+        reviewThreads: { pageInfo: { hasNextPage: false }, nodes } } } } }));
+      return;
+    }
+    const data = compose && route.endsWith("/comments") ? [comment] : route.endsWith("/pulls/7") ? pr : route.endsWith("/pulls") ? [pr]
+      : route.endsWith("/files") ? [{ filename: "model.bin", status: "modified", additions: 1, deletions: 1, patch: compose ? "@@ -1 +1 @@\n-old\n+new\n" : "private patch" }]
       : route.endsWith("/check-runs") ? { check_runs: [] } : [];
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify(data));
@@ -75,6 +92,29 @@ fi
       const result = (name: string) => existsSync(path.join(root, name)) && readFileSync(path.join(root, name), "utf8");
       await expect.poll(() => result("show"), { timeout: 15000 }).toContain("requested");
       await expect(page.getByRole("heading", { name: /Review pointer rules/ })).toBeVisible();
+      if (compose) {
+        const composer = page.locator("[data-agent-composer]");
+        await button("Address unresolved comments").click();
+        await expect(composer).toContainText("1 unresolved");
+        await button("PR #7 · 1 unresolved").click();
+        await expect(composer).toContainText("still open");
+        await expect(composer).not.toContainText("already resolved");
+        await button("Remove PR #7 · 1 unresolved").click();
+        await composer.getByLabel("Agent task").fill("");
+        await button("Hide agent composer").click();
+        await button("Draft reply").first().click();
+        await button("Codex").click();
+        await button("Review launch").click();
+        await expect(page.getByRole("alertdialog")).toContainText(comment.body);
+        await button("Confirm").click();
+        await expect.poll(() => result("isolated-head"), { timeout: 15000 }).toContain(head);
+        await button("Insert agent draft").first().click({ timeout: 15000 });
+        await expect(page.getByPlaceholder("Leave a comment…")).toHaveValue("checked");
+        expect(queries).toHaveLength(1);
+        expect(queries[0]).toMatch(/^query.*reviewThreads/s);
+        expect([...methods]).toEqual(["GET", "POST"]);
+        return;
+      }
       await button("Ask agent").click();
       await page.getByRole("menuitem", { name: /Codex/ }).click();
       await expect.poll(() => result("review-context"), { timeout: 15000 }).toContain("model.bin");
@@ -170,4 +210,4 @@ fi
     forge.close();
     rmSync(root, { recursive: true, force: true });
   }
-});
+}

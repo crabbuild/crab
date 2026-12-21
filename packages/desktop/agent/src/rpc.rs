@@ -229,6 +229,7 @@ impl From<crate::AgentError> for RpcError {
             | E::Cache(_)
             | E::Utf8(_)
             | E::ParsedUrl(_)
+            | E::ForgeRequest(_)
             | E::Url(_)
             | E::Auth(_)
             | E::Config(_)

@@ -1,3 +1,5 @@
+import { AgentWorkspace, useComposerStore } from "./lib/agent-composer";
+import { AgentComposer } from "./components/AgentComposer";
 import { DockResizeHandle, EditorTerminal, useTerminalDock } from "./components/EditorTerminal";
 import { currentSelection } from "./lib/terminal-context";
 import { AgentLaunch } from "./components/PresetDropdown";
@@ -172,6 +174,7 @@ function Shell() {
   const sessionManager = useSession();
   const wsSessionManager = useWorkspaceSession();
   const activeRepoPath = useActiveRepoKey();
+  const composer = useComposerStore(active, state.repos);
   const dock = useTerminalDock(active?.path && !active.is_remote ? activeRepoPath : null);
   const prevRepoPathRef = useRef<string | null>(null);
 
@@ -619,6 +622,7 @@ function Shell() {
         {repoSidebarOpen && !launcher.quick && (
           <Sidebar onCollapse={() => setRepoSidebarOpen(false)} onOpenSettings={() => handleNavigate({ view: "settings" })} />
         )}
+        <AgentWorkspace.Provider value={composer}>
         <EditorTerminal.Provider value={active?.path && !active.is_remote && !fullPage ? dock : null}>
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
           {active ? (
@@ -668,8 +672,11 @@ function Shell() {
               />
             )}
           </section>
+          {composer && <AgentComposer key={composer.repo.repo_id} store={composer}
+            activate={() => { if (!terminalActive) dock.open(); }} />}
         </main>
         </EditorTerminal.Provider>
+        </AgentWorkspace.Provider>
       </div>
       {launcher.worktree && active && (
         <AgentWorktree key={active.repo_id} repo={active} onClose={launcher.closeWorktree}

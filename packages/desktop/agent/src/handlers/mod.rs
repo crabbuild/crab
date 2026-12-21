@@ -604,6 +604,11 @@ async fn handle_request(state: &State, req: Request, out: SharedStdout) -> Resul
             let work_dir = state.get_work_dir(&p.repo_id).await?;
             crate::forge::handlers::forge_create_pr(&work_dir, p).await
         },
+        "forge_unresolved_threads" => {
+            let p: crate::forge::handlers::ForgePrDetailParams = decode(&method, params)?;
+            let work_dir = state.get_work_dir(&p.repo_id).await?;
+            crate::forge::handlers::forge_unresolved_threads(&work_dir, p).await
+        },
         "forge_pr_detail" => {
             let p: crate::forge::handlers::ForgePrDetailParams = decode(&method, params)?;
             let work_dir = state.get_work_dir(&p.repo_id).await?;

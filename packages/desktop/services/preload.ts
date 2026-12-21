@@ -122,6 +122,7 @@ const api = {
   termRunHistory: (key: string) => ipcRenderer.invoke("crab:term-restore-state", key, true),
   termWorktrees: (id: string) => ipcRenderer.invoke("crab:term-worktrees", id),
   termStorage: (id: string, file: string) => ipcRenderer.invoke("crab:term-storage", id, file),
+  termAttachments: (id: string, contents: string) => ipcRenderer.invoke("crab:term-attachments", id, contents),
   termPatch: (id: string, selection: unknown, apply?: unknown) => ipcRenderer.invoke("crab:term-patch", id, selection, apply),
   termIntegration: (id: string, target: string, source: string, pick: boolean) => ipcRenderer.invoke("crab:term-integration", id, target, source, pick),
   termLiveChanges: (id: string, base?: string) => ipcRenderer.invoke("crab:term-live-changes", id, base),

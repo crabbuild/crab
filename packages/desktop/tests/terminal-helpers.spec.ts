@@ -13,6 +13,8 @@ afterEach(() => {
 
 function setup() {
   const crab = {
+    termAgentSteer: vi.fn(async () => ({ accepted: true })),
+    termAttachments: vi.fn(async () => "/profile/context.json"),
     termReview: vi.fn(async () => ({ snapshot: { head: "0".repeat(40), branch: "main",
       files: [{ path: "user.txt", code: " M" }], truncated: false } })),
     termAgentList: async () => [{ binary: "claude", available: true }],
@@ -78,6 +80,30 @@ it("declining a launch creates neither a worktree nor a process", async () => {
   vi.mocked(requestConfirmation).mockResolvedValue(false);
   await expect(launch()).rejects.toThrow("declined");
   expect([crab.rpc, crab.termSpawn].map(fn => fn.mock.calls.length)).toEqual([0, 0]);
+});
+
+it("shows snapshots before launch and keeps declined context out of storage", async () => {
+  const { helpers, owner, crab } = setup();
+  vi.mocked(requestConfirmation).mockResolvedValue(false);
+  const attachments = JSON.stringify([{ label: "local", text: "private material" }]);
+  await expect(helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "inspect"],
+    { ...owner, controller: new AbortController(), attachments })).rejects.toThrow("declined");
+  expect(vi.mocked(requestConfirmation).mock.calls[0][0]).toMatchObject({ attachments });
+  expect(crab.termAttachments).not.toHaveBeenCalled();
+});
+
+it("waits for Pi acceptance and shares approved context separately when steering", async () => {
+  const { helpers, owner, crab, command } = setup();
+  crab.termAgentList = async () => [{ binary: "pi", available: true }];
+  await command("one", "run", "--bg", "--name", "worker", "pi", "inspect");
+  vi.mocked(requestConfirmation).mockClear();
+  const attachments = JSON.stringify([{ label: "notes", text: "private material" }]);
+  const steer = helpers.handle("one", ["steer", "worker", "check"], { ...owner, controller: new AbortController(), attachments });
+  await expect(steer).resolves.toEqual({ accepted: true });
+  expect(requestConfirmation).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(requestConfirmation).mock.calls[0][0]).toContain("private material");
+  expect(crab.termAgentSteer).toHaveBeenCalledWith("child", "/repo", expect.stringContaining("/profile/context.json"));
+  expect(JSON.stringify(crab.termAgentSteer.mock.calls)).not.toContain("private material");
 });
 
 it("cancels pending approval when a parent disappears", async () => {
