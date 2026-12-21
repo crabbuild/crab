@@ -198,8 +198,7 @@ interface Props {
   /**
    * Whether this terminal view is currently visible. When false, the
    * container is hidden via `display: none` by the parent (e.g.
-   * TerminalKeepAlive). On transition from false → true, all vt
-   * instances are re-fitted to account for container resize while hidden.
+   * TerminalKeepAlive). Each visible pane refits its selected tab on reveal.
    * Defaults to `true` for backward compatibility.
    */
   visible?: boolean;
@@ -807,35 +806,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const theme = useEffectiveTheme();
   const tabCounter = useRef(0);
 
-  // Track previous visibility state to detect false → true transitions.
   const prevVisibleRef = useRef(visible);
-  useEffect(() => {
-    const wasHidden = !prevVisibleRef.current;
-    prevVisibleRef.current = visible;
-
-    if (wasHidden && visible) {
-      // Container may have resized while hidden — refit all vt instances.
-      requestAnimationFrame(() => {
-        for (const [id, inst] of terminalsRef.current.entries()) {
-          const wrapper = inst.vt.element;
-          if (!wrapper || wrapper.offsetWidth <= 0 || wrapper.offsetHeight <= 0) continue;
-          fitTerminal(inst);
-          replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, inst.vt);
-          const pending = pendingDataRef.current.get(id);
-          if (pending && pending.length > 0) {
-            inst.vt.write(pending.join(""));
-            pendingDataRef.current.delete(id);
-          }
-        }
-      });
-    }
-
-    // Pause/resume cursor blink based on visibility to save CPU.
-    // A blinking cursor in a hidden terminal is pure waste.
-    for (const inst of terminalsRef.current.values()) {
-      inst.vt.options.cursorBlink = visible;
-    }
-  }, [visible]);
+  useEffect(() => { prevVisibleRef.current = visible; }, [visible]);
 
   useEffect(() => {
     for (const term of terminalsRef.current.values()) term.setScrollbar(scrollbarMode);
@@ -2115,7 +2087,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     const t = terminalsRef.current.get(termId);
     if (t) {
       t.vt.scrollToBottom();
-      setShowScrollBtn((prev) => { const m = new Map(prev); m.set(termId, false); return m; });
+      t.vt.textarea?.focus();
     }
   }
 
@@ -3264,7 +3236,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 scrollbarMode={scrollbarMode}
                 onScrollLockToggle={(locked) => { const id = leaf.activeTab; if (id) setScrollLocked((prev) => { const m = new Map(prev); m.set(id, locked); return m; }); }}
                 onScrollToBottom={() => { if (leaf.activeTab) scrollToBottom(leaf.activeTab); }}
-                onSetShowScrollBtn={(show) => { const id = leaf.activeTab; if (id) setShowScrollBtn((prev) => { const m = new Map(prev); m.set(id, show); return m; }); }}
+                onSetShowScrollBtn={(id, show) => setShowScrollBtn(prev =>
+                  (prev.get(id) ?? false) === show ? prev : new Map(prev).set(id, show))}
                 onActivate={() => setActivePaneId(leaf.id)}
                 onSpawnTab={(shell, profile) => spawnTab(leaf.id, shell, profile)}
                 onKillTab={(tabId) => closeTabFromTabStrip(leaf.id, tabId)}
@@ -3463,7 +3436,7 @@ interface TerminalPaneProps {
   scrollbarMode: ScrollbarMode;
   onScrollLockToggle: (locked: boolean) => void;
   onScrollToBottom: () => void;
-  onSetShowScrollBtn: (show: boolean) => void;
+  onSetShowScrollBtn: (id: string, show: boolean) => void;
   onActivate: () => void; onSpawnTab: (shell?: string, profile?: TermProfile) => void;
   onKillTab: (tabId: string) => void; onSplitRight: () => void; onSplitDown: () => void;
   onClose?: () => void; onSetActiveTab: (tabId: string) => void;
@@ -3531,11 +3504,9 @@ function TerminalPane({
   const broadcastRef = useRef(broadcastMode);
   const allTermIdsRef = useRef(allTermIds);
   const onPasteRef = useRef(onPaste);
-  const visibleRef = useRef(visible);
   useEffect(() => { broadcastRef.current = broadcastMode; }, [broadcastMode]);
   useEffect(() => { allTermIdsRef.current = allTermIds; }, [allTermIds]);
   useEffect(() => { onPasteRef.current = onPaste; }, [onPaste]);
-  useEffect(() => { visibleRef.current = visible; }, [visible]);
 
   useEffect(() => { if (containerRef.current) containerRefs.current.set(pane.id, containerRef.current); return () => { containerRefs.current.delete(pane.id); }; }, [pane.id, containerRefs]);
   useEffect(() => { if (renamingTab && pane.tabs.some((t) => t.id === renamingTab)) setTimeout(() => renameInputRef.current?.focus(), 50); }, [renamingTab, pane.tabs]);
@@ -3553,38 +3524,16 @@ function TerminalPane({
       }
     };
 
-    // Hide ALL vt instances in this pane's container, then show only
-    // the active one. This ensures the old terminal is hidden even when
-    // switching to a tab that hasn't been mounted yet.
-    let reattached = false;
+    // A split can remount a pane without recreating its terminals. Keep every
+    // visible split live, including unfocused ones. Paused tabs still parse
+    // output and send terminal replies, but skip drawing until shown again.
     for (const tab of pane.tabs) {
-      const t = terminalsRef.current.get(tab.id);
-      if (t) {
-        const el = t.vt.element;
-        if (el) {
-          // Re-attach orphaned wrappers: if the wrapper isn't inside the
-          // current container (e.g., after a split restructured the tree
-          // and React remounted this pane), move it back.
-          if (!container.contains(el)) {
-            container.appendChild(el);
-            reattached = true;
-          }
-          el.style.display = tab.id === pane.activeTab ? "block" : "none";
-        }
-      }
-    }
-
-    // After re-attaching orphaned terminals, refit to match new container size.
-    if (reattached) {
-      const inst = terminalsRef.current.get(pane.activeTab);
-      if (inst) {
-        requestAnimationFrame(() => {
-          if (container.offsetWidth > 0 && container.offsetHeight > 0) {
-            fitTerminal(inst);
-            replayRestoreThenBufferedData(pane.activeTab!, inst.vt);
-          }
-        });
-      }
+      const vt = terminalsRef.current.get(tab.id)?.vt;
+      const el = vt?.element;
+      if (!vt || !el) continue;
+      if (!container.contains(el)) container.appendChild(el);
+      el.style.display = tab.id === pane.activeTab ? "block" : "none";
+      vt.setPaused(!visible || tab.id !== pane.activeTab);
     }
 
     // Parse background output even before the first selection so the
@@ -3626,6 +3575,7 @@ function TerminalPane({
       wrapper.style.left = "0";
       container.appendChild(wrapper);
       vt.open(wrapper);
+      vt.setPaused(!visible || id !== pane.activeTab);
       vt.registerLinkProvider({
         provideLinks: (bufferLineNumber, callback) => {
           const line = vt.buffer.active.getLine(bufferLineNumber)?.translateToString() ?? "";
@@ -3750,7 +3700,7 @@ function TerminalPane({
       // Scroll tracking for scroll-lock and scroll-to-bottom button.
       vt.onScroll(() => {
         const atBottom = vt.buffer.active.viewportY >= vt.buffer.active.baseY;
-        onSetShowScrollBtn(!atBottom);
+        onSetShowScrollBtn(id, !atBottom);
       });
 
       const setScrollbar = attachScrollbar(vt, wrapper);
@@ -3826,40 +3776,42 @@ function TerminalPane({
     // Without this, the previously focused vt's hidden textarea still
     // captures input even when its wrapper is display:none.
     const activeInst = terminalsRef.current.get(pane.activeTab);
+    if (!visible || !activeInst) return;
     let focusTimer: ReturnType<typeof setTimeout> | undefined;
-    if (activeInst) {
-      // Blur all other terminals first to ensure clean focus transfer.
-      if (isActive && visible) {
-        for (const [tid, t] of terminalsRef.current.entries()) {
-          if (tid !== pane.activeTab) t.vt.textarea?.blur();
-        }
-        focusTimer = setTimeout(() => activeInst.vt.textarea?.focus(), 0);
+    if (isActive) {
+      for (const [tid, t] of terminalsRef.current.entries()) {
+        if (tid !== pane.activeTab) t.vt.textarea?.blur();
       }
-      requestAnimationFrame(() => {
-        if (!visibleRef.current) return;
-        if (container.offsetWidth <= 0 || container.offsetHeight <= 0) return;
-        fitTerminal(activeInst);
-        replayRestoreThenBufferedData(pane.activeTab!, activeInst.vt);
-      });
+      focusTimer = setTimeout(() => activeInst.vt.textarea?.focus(), 0);
     }
 
-    const obs = new ResizeObserver(() => {
-      if (!visibleRef.current || !pane.activeTab) return;
-      const terminal = terminalsRef.current.get(pane.activeTab);
-      if (terminal) fitTerminal(terminal);
+    // The first observation also covers tab switches, reattachment and
+    // reopening a hidden dock. Restore only once the grid has a real size.
+    const obs = new ResizeObserver(([entry]) => {
+      if (!entry.contentRect.width || !entry.contentRect.height) return;
+      fitTerminal(activeInst);
+      replayRestoreThenBufferedData(pane.activeTab!, activeInst.vt);
     });
     obs.observe(container);
     return () => { obs.disconnect(); clearTimeout(focusTimer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pane.activeTab, pane.tabs.length, theme, isActive, visible]);
 
+  // Ghostty anchors scrollback during output but normally jumps to the
+  // prompt on input. Keep that behavior independent for each tab.
+  useEffect(() => {
+    const active = pane.activeTab && terminalsRef.current.get(pane.activeTab);
+    if (active) active.vt.options.scrollOnUserInput = !scrollLocked;
+  }, [scrollLocked, pane.activeTab, terminalsRef]);
+
   // Reapply the chosen scheme whenever the user switches it or the app's
   // light/dark mode flips. vt merges whatever keys we pass, so we hand
   // over the full ITheme to avoid stale colours leaking through.
   useEffect(() => {
     const palette = resolveTheme(schemeId, theme);
-    for (const inst of terminalsRef.current.values()) {
-      inst.vt.options.theme = palette;
+    for (const tab of pane.tabs) {
+      const inst = terminalsRef.current.get(tab.id);
+      if (inst) inst.vt.options.theme = palette;
     }
   }, [schemeId, theme]);
 
@@ -3980,7 +3932,9 @@ function TerminalPane({
             size="icon-xs"
             pressed={scrollLocked}
             onPressedChange={onScrollLockToggle}
-            title={scrollLocked ? "Unlock scrolling" : "Lock scrolling"}
+            disabled={!pane.activeTab}
+            aria-label="Scroll lock"
+            title={scrollLocked ? "Jump to the prompt when typing" : "Keep scroll position when typing"}
           >
             {scrollLocked ? <Lock /> : <Unlock />}
           </Toggle>
@@ -4277,7 +4231,6 @@ function TerminalPane({
             </div>
           </div>
         )}
-        {/* Scroll to bottom button */}
         {dragOver && (
           <div className="absolute inset-0 z-30 flex items-center justify-center bg-primary/5 pointer-events-none">
             <span className="rounded-lg border-2 border-dashed border-primary/40 px-4 py-2 text-[12px] text-primary">
@@ -4287,7 +4240,6 @@ function TerminalPane({
         )}
       </div>
 
-      {/* Scroll to bottom button */}
       <TerminalStatusBar
         presetName={pane.tabs.find(tab => tab.id === pane.activeTab)?.presetName}
         shellName={pane.tabs.find((t) => t.id === pane.activeTab)?.shell?.split("/").pop() ?? "zsh"}
@@ -4317,9 +4269,9 @@ function TerminalPane({
           type="button"
           onClick={onScrollToBottom}
           className="absolute bottom-8 right-4 z-20 flex items-center gap-1 rounded-full bg-card border border-border px-2 py-1 text-[10px] text-muted-foreground shadow-lg hover:text-foreground hover:bg-accent transition"
-          title="Scroll to bottom"
+          title="Scroll to bottom and focus terminal"
         >
-          <ArrowDownToLine size={12} /> Bottom
+          <ArrowDownToLine size={12} /> Jump to latest
         </Button>
       )}
     </div>

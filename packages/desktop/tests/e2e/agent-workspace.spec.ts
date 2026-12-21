@@ -98,9 +98,28 @@ echo '{"type":"turn.completed"}'
     await page.mouse.up();
     await expect.poll(async () => (await canvas.boundingBox())!.height).toBe(initialCanvasHeight);
     expect((await panel.boundingBox())!.height).toBe(initialPanelHeight);
+    const id = await viewport.getAttribute("data-terminal");
     await page.keyboard.press("Control+Backquote");
     await expect(panel).toBeHidden();
+    // A hidden dock must keep processing output, including the last log
+    // burst. Reopening it must expose that scrollback without a new shell.
+    await page.evaluate(id => window.crab.termWrite(id!, "n=0; while [ $n -lt 150 ]; do n=$((n+1)); echo line-$n; done\r"), id);
+    await expect.poll(() => page.evaluate(async id => (await window.crab.termLogRead(id!)).content, id)).toContain("line-150");
     await page.keyboard.press("Control+Backquote");
+    const lock = button("Scroll lock");
+    await lock.click();
+    await expect(lock).toHaveAttribute("aria-pressed", "true");
+    await canvas.hover();
+    await page.mouse.wheel(0, -600);
+    const latest = button("Jump to latest");
+    await expect(latest).toBeVisible();
+    await terminal.press("Space");
+    await terminal.press("Backspace");
+    await expect(latest).toBeVisible();
+    await latest.click();
+    await expect(terminal).toBeFocused();
+    await expect(latest).toBeHidden();
+    await lock.click();
     await shell();
     await expect.poll(() => readFileSync(proof, "utf8").trim().split("\n")).toHaveLength(2);
     expect(new Set(readFileSync(proof, "utf8").trim().split("\n")).size).toBe(1);

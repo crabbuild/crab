@@ -129,6 +129,8 @@ echo '{"type":"turn.completed"}'
       await expect(button("Review launch")).toBeDisabled();
       await composer.getByRole("checkbox", { name: /reviewed the potentially sensitive/ }).click();
       await expect(button("Review launch")).toBeEnabled();
+      await task.fill("API_KEY=updated-example");
+      await expect(button("Review launch")).toBeDisabled();
       await task.fill("");
       await task.press("@");
       await expect(composer.locator("#context-option-1")).toBeVisible();

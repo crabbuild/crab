@@ -4,7 +4,7 @@ import { fileBufferKey } from "../hooks/useFileBuffer";
 import { useFileWatcher, useFileWatcherRoot } from "../hooks/useFileWatcher";
 import { fileBuffers } from "../lib/file-buffer-store";
 import { combineSnapshots, fileSnapshot, origin, type AgentComposerStore, type Snapshot } from "../lib/agent-composer";
-import { selectedText, sensitive } from "../lib/agent-context";
+import { selectedText } from "../lib/agent-context";
 import type { OpenRepo } from "../state";
 import { changeSnapshot } from "./AgentContextPicker";
 import { Button } from "./ui/button";
@@ -18,15 +18,14 @@ async function currentSnapshot(repo: OpenRepo, item: Snapshot) {
   return { ...item, text: selectedText(file.text, item.start, item.end, source.columns) };
 }
 
-export function AgentAttachment({ item, label, store, repo, expanded, preview }: {
-  item: Snapshot; label: string; store: AgentComposerStore; repo?: OpenRepo;
+export function AgentAttachment({ item, warn, label, store, repo, expanded, preview }: {
+  item: Snapshot; warn: boolean; label: string; store: AgentComposerStore; repo?: OpenRepo;
   expanded: boolean; preview: (open: boolean) => void;
 }) {
   const source = item[origin];
   const watch = item.path && (source?.file || source?.staged !== undefined) ? repo : undefined;
   const [version, update] = useState(0);
   const [status, setStatus] = useState("");
-  const warn = sensitive(item);
   useFileWatcherRoot(watch && watch.repo_id !== store.repo.repo_id ? watch.path : undefined);
   useFileWatcher(watch?.path, () => update(v => v + 1), 600);
   useEffect(() => {

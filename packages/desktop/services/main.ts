@@ -30,6 +30,7 @@ import { registerDiagnosticsUiIpc } from "./daemon/diagnostics-ui-ipc";
 import { createInProcessBridge } from "./in-process-bridge";
 import { TermRouter } from "./term-router";
 import { readResult, forgetResult } from "./terminal-checkpoints";
+import { bufferTerminalLogs } from "./terminal-log-buffer";
 import { registerTerminalPersistence } from "./terminal-persistence";
 import { registerKeychainHandlers } from "./keychain";
 import { serverCommand } from "./server-account";
@@ -894,7 +895,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
   }
 
   /** Write data to a session log, handling rotation and errors. */
-  function writeSessionLog(sessionId: string, data: string): void {
+  function appendSessionLog(sessionId: string, data: string): void {
     const writer = getLogWriter(sessionId);
     if (writer.disabled) return;
     if (!ensureLogsDir()) {
@@ -930,13 +931,15 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     }
   }
 
-  // Hook into terminal data to write logs
-  // (This is done after terminal spawn — see the onData handler above)
+  // Log reads must include the last burst, even if the timer has not run.
+  const terminalLogs = bufferTerminalLogs(appendSessionLog);
+  process.once("exit", terminalLogs.flush);
 
   // ---- Terminal log path IPC ----
   ipcMain.handle(
     "crab:term-log-path",
     async (_evt, sessionId: string) => {
+      terminalLogs.flush();
       if (!ensureLogsDir()) {
         return { path: "", exists: false, sizeBytes: 0 };
       }
@@ -957,6 +960,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
   ipcMain.handle(
     "crab:term-log-read",
     async (_evt, sessionId: string) => {
+      terminalLogs.flush();
       const logPath = path.join(termLogsDir, `${sessionId}.log`);
       try {
         if (!fs.existsSync(logPath)) {
@@ -972,6 +976,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
 
   // ---- Terminal log list IPC (for Log Viewer browsing) ----
   ipcMain.handle("crab:term-log-list", async () => {
+    terminalLogs.flush();
     if (!ensureLogsDir()) return [];
     try {
       const entries = fs.readdirSync(termLogsDir);
@@ -1006,7 +1011,8 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
         if (fs.existsSync(scrollbackPath)) fs.unlinkSync(scrollbackPath);
       } catch { /* ignore */ }
 
-      // Delete log file
+      // A pending flush must never recreate a cleared log.
+      terminalLogs.discard(sessionId);
       const logPath = path.join(termLogsDir, `${sessionId}.log`);
       try {
         if (fs.existsSync(logPath)) fs.unlinkSync(logPath);
@@ -1514,7 +1520,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     return { ok: !hasErrors, results };
   });
 
-  return { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog, startTerminal };
+  return { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog: terminalLogs.write, startTerminal };
 }
 
 // The private stdout pipe carries only the bootstrap URL.

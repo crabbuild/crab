@@ -53,7 +53,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
     : catalog?.find(row => row.id === model)?.levels ?? defaults;
   const invalidModel = model !== undefined && !modelName.test(model);
   const invalidEffort = effort !== undefined && !levels.includes(effort);
-  const [approved, approve] = useState<string>();
+  const [approved, approve] = useState<{ contents?: string; request: string }>();
   const [literal, setLiteral] = useState<{ index: number; start: number; end: number }>();
   const [options, setOptions] = useState(false);
   const [picker, setPicker] = useState(false);
@@ -62,8 +62,13 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
   const receipt = draft.receipts.find(r => !target || r.runId === target);
   const shared = useMemo(() => sources(items, store.repo.path!, store.repo.label), [items, store]);
   const contents = useMemo(() => shared.length ? JSON.stringify(shared) : undefined, [shared]);
-  const warning = useMemo(() => items.some(sensitive) || instructions.some(text => sensitive({ label: "", text })), [items, instructions]);
-  const confirmation = warning ? JSON.stringify([target, agent, model, effort, contents, instructions]) : undefined;
+  const size = useMemo(() => contents ? bytes(contents) : 0, [contents]);
+  const warnings = useMemo(() => items.map(sensitive), [items]);
+  const warning = warnings.includes(true) || instructions.some(text => sensitive({ label: "", text }));
+  // Compare the serialized attachment snapshot separately so typing never
+  // copies the whole payload, even when approval is required.
+  const request = JSON.stringify([target, agent, model, effort, instructions]);
+  const confirmed = approved?.request === request && approved.contents === contents;
   const minimize = () => store.set({ open: false, tray: true });
   const closePicker = () => {
     setPicker(false);
@@ -135,9 +140,8 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
   if (!open && !draft.tray) return null;
   const reviewHead = items.find(item => item.reviewHead)?.reviewHead;
   const replyTo = draft.reply?.key;
-  const size = contents ? bytes(contents) : 0;
   const tasks = instructions.map(text => text.trim().replace(/\s+/g, " "));
-  const valid = !invalidModel && !invalidEffort && (!warning || confirmation === approved) && size <= maxContext &&
+  const valid = !invalidModel && !invalidEffort && (!warning || confirmed) && size <= maxContext &&
     !(target && (tasks.length > 1 || replyTo || reviewHead)) && !(replyTo && tasks.length > 1) && tasks.every(text => text && text.length <= 600 && !/[\p{Cc}\p{Bidi_Control}]/u.test(text));
   const title = items.length ? "Ask Agent" : "New Agent";
   const parallel = tasks.length > 1;
@@ -217,7 +221,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
             const root = item[origin]?.root;
             const name = shared[i].repository;
             const label = (name && name !== store.repo.label ? name + " / " : "") + item.label;
-            return <AgentAttachment item={item} store={store} label={label} key={i} expanded={preview === i}
+            return <AgentAttachment item={item} warn={warnings[i]} store={store} label={label} key={i} expanded={preview === i}
               repo={repos.find(repo => repo.path === root && repo.repo_id === item[origin]?.id)}
               preview={show => setPreview(show ? i : undefined)} />;
           })}
@@ -277,7 +281,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
           run={targets.find(row => row.runId === receipt.runId)} />}
         <CompareTasks batch={draft.batch} targets={targets} repoId={store.repo.repo_id} />
         {warning && <label className="flex items-center gap-2 rounded border border-warning p-2 text-warning">
-          <Checkbox checked={confirmation === approved} onCheckedChange={value => approve(value === true ? confirmation : undefined)} />
+          <Checkbox checked={confirmed} onCheckedChange={value => approve(value === true ? { request, contents } : undefined)} />
           I reviewed the potentially sensitive content and want to share it.
         </label>}
         {size > maxContext && <p role="alert" className="text-destructive">Context exceeds 512 KiB including repository labels. Remove an attachment.</p>}

@@ -103,12 +103,19 @@ export class AgentOutput {
   read() { return this.finalizing ?? this.result; }
 
   feed(chunk: string) {
-    const lines = (this.partial + chunk).split("\n");
-    this.partial = lines.pop() ?? "";
+    // Tool events span many PTY reads. Scan each fragment only once and
+    // discard an oversized event through its newline, never just its prefix.
+    const limit = 1024 * 1024;
+    const lines = chunk.split("\n");
+    const tail = lines.pop() ?? "";
+    if (lines.length) {
+      lines[0] = this.partial + lines[0];
+      this.partial = "";
+    }
     let output = "";
     let display = "";
     for (const line of lines) {
-      if (!this.oversized && line.length <= 1024 * 1024) {
+      if (!this.oversized && line.length <= limit) {
         const entry = this.line(stripVTControlCharacters(line).replace(/\r/g, ""));
         const raw = typeof entry === "string" ? entry : entry.text;
         if (!raw) continue;
@@ -136,11 +143,12 @@ export class AgentOutput {
       }
       this.oversized = false;
     }
-    if (this.partial.length > 1024 * 1024) {
+    if (!this.oversized) this.partial += tail;
+    if (this.partial.length > limit) {
       this.partial = "";
       this.oversized = true;
     }
-    this.result.output = (this.result.output + output).slice(-65536);
+    if (output) this.result.output = (this.result.output + output).slice(-65536);
     return display;
   }
 
