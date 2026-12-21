@@ -108,7 +108,8 @@ test("SQL uses selected SQLite, WAL, LFS and Crab sources and joins cancellation
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const handle = await call(page, "open_local", { repo_id: "file-query", path: source });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
-    const revision = page.getByRole("combobox").filter({ hasText: /HEAD \(default\)|query-before/ });
+    await page.getByRole("button", { name: "Show revision and filters" }).click();
+    const revision = page.getByRole("combobox", { name: "Revision" });
     await chooseSelect(revision, { label: "query-before" });
     const open = (file: string) => page.locator(`[role="treeitem"][data-item-path="${file}"]`).click();
     const editor = page.getByRole("textbox", { name: "SQL query", exact: true });

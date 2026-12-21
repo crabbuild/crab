@@ -1,0 +1,70 @@
+import { expect, test } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { chooseSelect } from "../helpers/select";
+import { desktopApp } from "./native-app";
+import { call, packagedExecutable } from "./packaged-app";
+
+test("Explorer keeps the selected revision and file filters when the controls are hidden", async () => {
+  test.setTimeout(60_000);
+  const root = mkdtempSync(path.join(tmpdir(), "crab-explorer-"));
+  const repo = path.join(root, "project");
+  const home = path.join(root, "home");
+  mkdirSync(repo);
+  mkdirSync(home);
+  const env = { ...process.env, HOME: home, USERPROFILE: home, CRAB_CACHE_DIR: path.join(root, "cache") };
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, env });
+  let app: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
+  try {
+    git("init", "-q", "--initial-branch=main");
+    writeFileSync(path.join(repo, "notes.txt"), "one");
+    writeFileSync(path.join(repo, "README.md"), "two");
+    git("add", ".");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Initial");
+    git("tag", "preview");
+    writeFileSync(path.join(repo, "notes-draft.txt"), "three");
+    app = await desktopApp.launch({ executablePath: packagedExecutable(), args: ["--user-data-dir=" + path.join(root, "profile")], env });
+    const page = await app.firstWindow();
+    await page.getByRole("button", { name: "Skip", exact: true }).click();
+    await page.getByRole("button", { name: "No thanks", exact: true }).click();
+    const handle = await call(page, "open_local", { repo_id: "explorer", path: repo });
+    await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
+
+    const files = page.getByRole("navigation", { name: "Files", exact: true });
+    const toggle = files.getByRole("button", { name: /revision and filters/ });
+    const revision = page.getByRole("combobox", { name: "Revision" });
+    const filter = page.getByRole("textbox", { name: "Filter files" });
+    const row = (file: string) => page.locator(`[role="treeitem"][data-item-path="${file}"]`);
+    await expect(row("notes-draft.txt")).toBeVisible();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(revision).toBeHidden();
+    await expect(filter).toBeHidden();
+    await expect(toggle).toBeInViewport();
+    await page.screenshot({ path: test.info().outputPath("explorer-collapsed.png") });
+    await toggle.press("Enter");
+    await expect(page.getByRole("button", { name: "New File", exact: true })).toBeEnabled();
+    await chooseSelect(revision, { label: "preview" });
+    await filter.fill("notes");
+    const tracked = page.getByRole("button", { name: "Tracked", exact: true });
+    await tracked.click();
+    await toggle.click();
+    await expect(filter).toBeHidden();
+    await expect(row("notes.txt")).toBeVisible();
+    await expect(row("README.md")).toBeHidden();
+    await expect(row("notes-draft.txt")).toBeHidden();
+    await expect(toggle).toHaveAccessibleDescription(/preview.*notes.*tracked/);
+    await page.screenshot({ path: test.info().outputPath("explorer-filtered.png") });
+    await toggle.click();
+    await expect(revision).toHaveText("preview");
+    await expect(filter).toHaveValue("notes");
+    await expect(tracked).toHaveAttribute("aria-pressed", "true");
+    await page.screenshot({ path: test.info().outputPath("explorer-expanded.png") });
+    await files.getByRole("button", { name: "Search", exact: true }).click();
+    await expect(toggle).toHaveCount(0);
+  } finally {
+    await app?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
