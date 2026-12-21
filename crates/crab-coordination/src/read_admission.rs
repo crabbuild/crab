@@ -80,7 +80,22 @@ impl FixedSlotAdmissionTicket {
 
         let slot = slot_offset(&self.holder, self.attempt, self.capacity);
         self.attempt = self.attempt.saturating_add(1);
+        self.try_admit_slot(slot).await
+    }
+
+    /// Attempt a caller-selected slot in this ticket's fixed inventory.
+    /// The store still arbitrates every claim across competing replicas.
+    pub async fn try_admit_slot(&mut self, slot: usize) -> Result<bool> {
+        if slot >= self.capacity {
+            return Err(CoordinationError::Configuration {
+                key: slot.to_string(),
+                origin: "admission slot outside fixed capacity".to_owned(),
+            });
+        }
         let resource = format!("{}-{slot}", self.resource_prefix);
+        if let Some(lock) = &self.lock {
+            return Ok(lock.path() == internal_lock_path(&self.prefix, &resource)?);
+        }
         match self
             .acquire_context
             .try_acquire_internal(&self.prefix, &resource, self.lease_ttl)

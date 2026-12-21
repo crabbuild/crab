@@ -6,7 +6,9 @@ use std::{
 use crab_coordination::{CoordinationError, FixedSlotAdmissionTicket};
 use crab_storage::Store;
 use tokio::{
-    sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, oneshot},
+    sync::{
+        Mutex as AsyncMutex, Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, oneshot,
+    },
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -35,7 +37,7 @@ pub(crate) struct TransferAdmission {
     store: Store,
     prefix: String,
     resource_prefix: &'static str,
-    capacity: usize,
+    slots: Vec<Arc<AsyncMutex<()>>>,
     local_capacity: usize,
     lease_ttl: Duration,
     pub(crate) local: Arc<Semaphore>,
@@ -63,7 +65,7 @@ impl TransferAdmission {
             store,
             prefix,
             resource_prefix: RESOURCE_PREFIX,
-            capacity,
+            slots: (0..capacity).map(|_| Arc::default()).collect(),
             local_capacity: capacity,
             lease_ttl,
             local: Arc::new(Semaphore::new(capacity)),
@@ -80,7 +82,9 @@ impl TransferAdmission {
             store: self.store.clone(),
             prefix: self.prefix.clone(),
             resource_prefix: DATASET_PROJECTION_RESOURCE_PREFIX,
-            capacity: DATASET_PROJECTION_CAPACITY,
+            slots: (0..DATASET_PROJECTION_CAPACITY)
+                .map(|_| Arc::default())
+                .collect(),
             local_capacity,
             lease_ttl: self.lease_ttl,
             local: Arc::new(Semaphore::new(local_capacity)),
@@ -220,18 +224,28 @@ impl TransferAdmission {
             self.store.inner(),
             &self.prefix,
             self.resource_prefix,
-            self.capacity,
+            self.slots.len(),
             self.lease_ttl,
         )?;
-        for _ in 0..self.capacity {
+        // Spread probes across replicas. Locally reserve each candidate before
+        // its CAS and keep it through handoff and the remote release.
+        let start = rand::random_range(0..self.slots.len());
+        for slot in (start..self.slots.len()).chain(0..start) {
+            let Ok(reservation) = self.slots[slot].clone().try_lock_owned() else {
+                continue;
+            };
             let issued = Instant::now();
             let admitted = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(Error::Cancelled),
-                result = ticket.try_admit() => result?,
+                result = ticket.try_admit_slot(slot) => result?,
             };
             if admitted {
-                let lease = Lease { ticket, issued };
+                let lease = Lease {
+                    ticket,
+                    issued,
+                    _reservation: reservation,
+                };
                 return Ok(TransferPermit::start(
                     local,
                     lease,
@@ -264,6 +278,7 @@ impl TransferAdmission {
 }
 
 struct Lease {
+    _reservation: OwnedMutexGuard<()>,
     ticket: FixedSlotAdmissionTicket,
     issued: Instant,
 }

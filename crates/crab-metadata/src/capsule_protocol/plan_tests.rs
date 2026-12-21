@@ -132,3 +132,45 @@ async fn uncommitted_plans_remain_indeterminate_without_writes() {
         assert_eq!((recovered, after), (None, before), "{status:?}");
     }
 }
+
+#[tokio::test]
+async fn receipt_resolution_writes_only_missing_commit_evidence() {
+    for immutable in [true, false] {
+        let (store, layout, intent) = fixture().await;
+        let record = CapsuleTransactionRecord::preparing(
+            intent.activation_id().to_owned(),
+            intent.transaction().id().unwrap(),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        let path = if immutable {
+            layout.capsule_committed_transaction_path(record.activation_id())
+        } else {
+            layout.capsule_transaction_path(record.activation_id())
+        };
+        store
+            .put_overwrite(&path, record.encode().unwrap())
+            .await
+            .unwrap();
+        let counter = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+            store.inner().clone(),
+        ));
+        let metered = Store::new(counter.clone());
+        for terminal in [false, true] {
+            counter.reset();
+            let receipt = resolve_capsule_plan_receipt(&metered, &layout, intent.plan_id())
+                .await
+                .unwrap();
+            assert_eq!(receipt.as_ref(), Some(&intent));
+            // A terminal hit reads just the receipt and marker. A missing
+            // marker needs a verified repair before the terminal PUT.
+            let expected = match (terminal, immutable) {
+                (true, _) => (2, 0),
+                (false, true) => (4, 1),
+                (false, false) => (7, 2),
+            };
+            assert_eq!((counter.request_count(), counter.put_requests()), expected);
+        }
+    }
+}

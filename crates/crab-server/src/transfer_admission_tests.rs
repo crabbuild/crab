@@ -294,3 +294,27 @@ async fn lost_lease_cancels_the_owned_transfer() {
     admission.close();
     admission.wait().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_transfers_claim_each_local_slot_with_one_conditional_put() {
+    use crab_storage::test_support::CountingObjectStore;
+
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
+    let admission = TransferAdmission::new(Store::new(counter.clone()), "shared".into(), 4);
+    let cancel = CancellationToken::new();
+    for _ in 0..3 {
+        counter.reset();
+        let permits = futures_util::future::try_join_all(
+            (0..4).map(|_| admission.wait_for_capacity(&cancel)),
+        )
+        .await
+        .unwrap();
+        assert_eq!((counter.request_count(), counter.put_requests()), (4, 4));
+        for permit in permits {
+            permit.release().await;
+        }
+        assert_eq!((counter.request_count(), counter.put_requests()), (8, 8));
+    }
+    admission.close();
+    admission.wait().await;
+}

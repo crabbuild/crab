@@ -129,3 +129,18 @@ async fn concurrent_readers_never_exceed_capacity() {
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert_eq!(peak.load(Ordering::SeqCst), CAPACITY);
 }
+
+#[tokio::test]
+async fn explicit_probe_cannot_expand_capacity_or_switch_a_held_slot() {
+    let store = memory_store();
+    let ttl = Duration::from_secs(60);
+    let mut ticket = FixedSlotAdmissionTicket::new(&store, "root", "transfers", 2, ttl).unwrap();
+    assert!(matches!(
+        ticket.try_admit_slot(2).await,
+        Err(CoordinationError::Configuration { .. })
+    ));
+    assert!(ticket.try_admit_slot(1).await.unwrap());
+    assert!(!ticket.try_admit_slot(0).await.unwrap());
+    assert!(ticket.try_admit_slot(1).await.unwrap());
+    ticket.release().await.unwrap();
+}

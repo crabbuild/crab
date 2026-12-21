@@ -424,10 +424,12 @@ The HTTP worker owns the request after admission. A disconnected handler cannot 
 | Report | Invalidate local probes and request maintenance, then return Git `report-status`. |
 
 All replicas contend for the same fixed slots beneath the deployment root at
-`.crab/http-server/v1/admission`. Each five-minute slot lease renews every
-third of its lifetime. Response-body or worker completion releases it;
-renewal failure cancels the owned transfer; an abrupt process loss makes the
-slot reusable after its lease expires.
+`.crab/http-server/v1/admission`. [Transfer admission](src/transfer_admission.rs)
+reserves a candidate locally before the provider CAS. Neighboring workers
+skip it through negotiation handoff and release. Only a successful provider
+claim grants capacity. Each five-minute slot lease renews every third of
+its lifetime. Renewal failure cancels the transfer. A crash leaves the
+slot reclaimable after expiry.
 
 This covers Git fetch and push, LFS
 upload and download, archives, and release assets without repository-specific
@@ -780,6 +782,12 @@ owners cannot authorize new decisions. After recovery the owner sweep can
 reap orphaned pairs from older epochs. A failed upload cleanup can block
 GC and handoff until the owner epoch changes.
 
+[Webhook reservation](src/server/webhooks.rs) checks for active local
+subscriptions in the Repository Cell before queuing public ref events.
+A fork's upstream reservations remain independent. Discovery checks for
+due deliveries before issuing a durable claim. The claim still rechecks
+delivery state and current subscriptions. An empty queue needs no write.
+
 ### Group independent Git pushes
 
 After immutable upload, [the receive queue](src/git/receive/batch.rs) can group
@@ -809,7 +817,10 @@ requests keep their individual publication turns.
    A reader of one branch checks that binding without loading sibling refs.
 4. The server waits for the shared immutable marker and verifies the ref epoch.
    Each intent plus that marker proves the individual push. Receipt resolution
-   can persist a terminal copy later. One Cellar command records
+   can persist a terminal copy later. [Receipt recovery](../crab-metadata/src/capsule_protocol/plan.rs)
+   repairs a missing marker only from a matching committed coordinator.
+   A verified immutable marker needs no second conditional create.
+   One Cellar command records
    the activation and a cleanup token and clears the pending decision.
    Only then can the server delete the decision pins, repository first.
    The next completion must acknowledge that exact token. A cold owner
@@ -998,7 +1009,9 @@ attempts a readiness reopen after changing symbolic HEAD.
 For moves of one existing personal branch, the first request can start
 maintenance immediately. Subsequent moves share a rebuild scheduled up to
 30 seconds later per repository. Further pushes do not extend that timer.
-A waiting job holds no admission permit and opens its view when it runs.
+Background polls respect the same deadline. They continue outbox recovery
+but skip source probes while a rebuild is queued or running. A waiting job
+holds no admission permit and opens its view when it runs.
 Explicit repair and shutdown wake the timer. Branch creation and deletion,
 tags, multi-ref updates and organization repositories keep normal scheduling.
 Active builds still finish under the existing worker and sweep rules.
