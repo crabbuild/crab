@@ -196,7 +196,8 @@ enum Recovery {
     DeferReadiness,
 }
 
-struct PublishAttempt {
+struct PublishAttempt<'a> {
+    batch: Option<super::batch::Candidate<'a>>,
     fence: Option<Fence>,
     directory: Arc<crate::local_disk::StagingDirectory>,
     plan_id: Option<String>,
@@ -204,7 +205,7 @@ struct PublishAttempt {
     native_deletions: Option<crate::api::stacked_pulls::native::Deletions>,
 }
 
-impl PublishAttempt {
+impl PublishAttempt<'_> {
     fn stacks(&self) -> impl Iterator<Item = &crate::api::stacked_pulls::Stack> {
         self.stack.iter().chain(
             self.native_deletions
@@ -617,7 +618,19 @@ async fn run_request(
             attempt: uuid::Uuid::now_v7(),
         }
     });
+    // Plan and ref claims can outlast the leader's shared lease acquisition.
+    // Register interest now. Only a validated ref holder can enter the queue.
+    let batch = (input.wire
+        && plan_id.is_some()
+        && matches!(input.publication, Publication::NativePush)
+        && fence.is_some()
+        && principal.import_grant().is_none()
+        && entry.owning_organization().is_none()
+        && matches!(request.updates.as_slice(), [update] if update.name.starts_with("refs/heads/")
+            && update.old.is_some() && update.new.is_some()))
+    .then(|| entry.git_batches.prepare());
     let attempt = PublishAttempt {
+        batch,
         fence,
         directory,
         plan_id: plan_id.clone(),
@@ -1005,7 +1018,7 @@ async fn publish_attempt(
     entry: &Repository,
     request: &receive_wire::ReceiveRequest,
     input: ReceiveInput,
-    attempt: PublishAttempt,
+    attempt: PublishAttempt<'_>,
     writers: &GcWriters,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
@@ -1204,18 +1217,6 @@ async fn publish_attempt(
         linear_history: None,
         rewritten_refs: Default::default(),
     };
-    // Branch moves already hold exclusive ref leases. Namespace changes,
-    // imports and billing reservations require their own ordering.
-    let batch = (input.wire
-        && attempt.plan_id.is_some()
-        && matches!(input.publication, Publication::NativePush)
-        && mutation.fence.is_some()
-        && mutation.initial_head.is_none()
-        && principal.import_grant().is_none()
-        && entry.owning_organization().is_none()
-        && matches!(mutation.updates, [update] if update.name.starts_with("refs/heads/")
-            && update.old.is_some() && update.new.is_some()))
-    .then(|| entry.git_batches.prepare());
     let policy = if defer_readiness {
         settings::import_ref_policy(server, entry).await?
     } else if let Some(fence) = &mut mutation.fence
@@ -1437,7 +1438,10 @@ async fn publish_attempt(
     }
     .map_err(validate::map_error)?;
     let plan = attempt.plan_id.as_deref();
-    let outcome = if let Some(candidate) = batch.filter(|_| !changed_path_hashes.is_empty()) {
+    let outcome = if let Some(candidate) = attempt
+        .batch
+        .filter(|_| mutation.initial_head.is_none() && !changed_path_hashes.is_empty())
+    {
         Box::pin(
             candidate.run(server, entry, cancel, move |ticket, locks, scoped| {
                 Box::pin(async move {

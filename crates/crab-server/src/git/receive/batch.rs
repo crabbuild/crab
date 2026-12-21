@@ -30,15 +30,16 @@ pub(crate) struct Queue {
 pub(super) struct Candidate<'a> {
     queue: &'a Queue,
     preparing: watch::Receiver<()>,
+    started: Instant,
 }
 
 impl Queue {
-    // Track only contenders already holding distinct ref leases. Dropping
-    // a rejected validation releases its interest without an async cleanup.
+    // Rejection or cancellation drops interest without an async cleanup.
     pub(super) fn prepare(&self) -> Candidate<'_> {
         Candidate {
             queue: self,
             preparing: self.preparing.subscribe(),
+            started: Instant::now(),
         }
     }
 
@@ -46,12 +47,12 @@ impl Queue {
         if self.preparing.is_closed() {
             return;
         }
-        // Pay at most the observed cost of acquiring the shared leases.
+        // Allow one preparation interval, excluding time queued for the turn.
         // A slow pack or another wave cannot extend this one deadline.
         tokio::select! {
             () = self.preparing.closed() => {},
             () = scope.cancelled() => {},
-            () = tokio::time::sleep(budget.min(Duration::from_millis(750))) => {},
+            () = tokio::time::sleep(budget.min(Duration::from_secs(2))) => {},
         }
     }
 }
@@ -216,6 +217,7 @@ impl Candidate<'_> {
         };
         let (sender, mut receiver) = oneshot::channel();
         let batches = self.queue;
+        let budget = self.started.elapsed();
         {
             let mut queue = batches.ready.lock().await;
             queue.retain(|sender| !sender.is_closed());
@@ -236,7 +238,6 @@ impl Candidate<'_> {
             turn = publication_turn(repo, cancel) => turn?,
         };
         receiver.close();
-        let started = Instant::now();
         // The group owns these leases. Each member still owns its plan, ref
         // and GC leases, and must finish before the shared leases are released.
         crab_remote::publication::with_internal_lease(
@@ -253,7 +254,6 @@ impl Candidate<'_> {
                             let mut pending = vec![proposal];
                             let mut proposals = Vec::new();
                             let mut drains = Vec::new();
-                            let budget = started.elapsed();
                             for wave in 0..2 {
                                 if wave == 1 {
                                     batches.wait_for_preparation(budget, &scope).await;
@@ -322,10 +322,10 @@ mod tests {
         let queue = Queue::default();
         let _pending = queue.prepare();
         let scope = CancellationToken::new();
-        for (lease_ms, expected_ms) in [(50, 50), (2000, 750)] {
+        for (preparation_ms, expected_ms) in [(50, 50), (5000, 2000)] {
             let start = Instant::now();
             queue
-                .wait_for_preparation(Duration::from_millis(lease_ms), &scope)
+                .wait_for_preparation(Duration::from_millis(preparation_ms), &scope)
                 .await;
             assert_eq!(start.elapsed(), Duration::from_millis(expected_ms));
         }
