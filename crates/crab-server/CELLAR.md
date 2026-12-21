@@ -506,8 +506,9 @@ cover a reboot with intact disks and loss of the storage connection
 on one host. A [separate trial](../../crab/docs/architecture/crab-actions-runner.md#restore-a-completed-run-from-object-storage)
 restores completed jobs, log pages and artifact downloads into an empty
 Cellar directory. [Replacement after disk loss](../../crab/docs/architecture/crab-actions-runner.md#replacement-after-disk-loss)
-requires external fencing and the same logical peer address. Automatic
-takeover by another peer remains unqualified.
+requires external fencing. The probe can preserve the peer address or
+change it with `--new-peer` while retaining the same signed executor
+approval. Automatic takeover remains unqualified.
 
 [Job logs](docs/checks.md#execution-logs) stream one page when either
 pipe reaches 256 complete lines. The final page includes both remaining

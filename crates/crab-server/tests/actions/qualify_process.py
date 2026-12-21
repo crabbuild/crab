@@ -41,6 +41,17 @@ def ports():
         return [listener.getsockname()[1] for listener in listeners]
 
 
+def peer_config(text, original, replacement):
+    # Only these two addresses identify the local Cellar peer. Preserve
+    # public ingress, signed enrollment and the original storage selection.
+    for key, scheme in (("management_listen", ""), ("peer_advertise", "https://")):
+        before = f'{key} = "{scheme}127.0.0.1:{original}"'
+        after = f'{key} = "{scheme}127.0.0.1:{replacement}"'
+        assert before != after and text.count(before) == 1
+        text = text.replace(before, after)
+    return text
+
+
 def wait_runtime(available):
     # The test never reconfigures a daemon. An operator controls the
     # outage on the dedicated host and the probe checks the live result.
@@ -243,12 +254,19 @@ def qualify(args, root, log):
         assert state["config"] == hashlib.sha256(config.read_bytes()).hexdigest()
         assert state["binary"] == binary_digest
         if args.replace_host:
-            # A new machine can assume this peer address only after external
-            # fencing. Require independently provisioned Docker and Cellar state.
+            # External fencing is required even when the replacement
+            # advertises a different address. Both hosts have the same grant.
             assert daemon_id() != state["daemon"]
             assert networks.isdisjoint(state["retained"])
             assert not subprocess.check_output([*DOCKER, "volume", "ls", "-q"], timeout=5)
             assert str(root) == state["root"]
+            if args.new_peer:
+                port = next(p for p in ports() if p not in (state["port"], state["private"]))
+                updated = peer_config(config.read_text(), state["private"], port)
+                config = root / "replacement.toml"
+                with config.open("x") as replacement:
+                    replacement.write(updated)
+                print("Replacing lost host with a distinct Cellar peer", flush=True)
             (root / "cells").mkdir()
         else:
             assert daemon_id() == state["daemon"]
@@ -435,7 +453,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         # needs only its own peer address and local data directory.
         runner_cells = root / "runner-cells"
         runner_cells.mkdir()
-        runner = config.read_text().replace(f"127.0.0.1:{private}", f"127.0.0.1:{runner_port}")
+        runner = peer_config(config.read_text(), private, runner_port)
         (root / "runner.toml").write_text(runner.replace(json.dumps(str(root / "cells")), json.dumps(str(runner_cells))))
         with config.open("a") as file:
             file.write('placement = "remote"\n')
@@ -570,7 +588,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 assert networks < retained and len(retained - networks) == 2
                 await_power_cut(root, dict(
                     boot=boot_id(), daemon=daemon_id(), bridge=default_bridge(), root=str(root),
-                    repo=repo, child=child, port=public, since=since,
+                    repo=repo, child=child, port=public, private=private, since=since,
                     submission=[lost_body, lost, previous], networks=sorted(networks), retained=sorted(retained),
                     bucket=args.bucket, receipt=receipt, binary=binary_digest,
                     config=hashlib.sha256(config.read_bytes()).hexdigest(),
@@ -840,7 +858,14 @@ def options(argv):
     fault.add_argument("--resume-host", metavar="TRIAL", help="resume the printed trial after reboot")
     fault.add_argument("--replace-host", metavar="TRIAL",
                        help="resume on a clean replacement after externally fencing the lost host")
+    parser.add_argument("--new-peer", action="store_true",
+                        help="give the fenced host's replacement a different Cellar address")
     args = parser.parse_args(argv)
+    if args.new_peer and not args.replace_host:
+        parser.error("--new-peer requires --replace-host")
+    for trial in (args.resume_host, args.replace_host):
+        if trial is not None and not re.fullmatch(r"tmp[a-z0-9_]+", trial):
+            parser.error("expected the trial name printed by --host-loss")
     if args.wait_for_expiry and not (args.rerun and args.cold_replay):
         parser.error("--wait-for-expiry requires --rerun --cold-replay")
     if args.rerun and args.parallel:
@@ -865,11 +890,9 @@ def main():
     scratch = Path(os.environ["TMPDIR"]).resolve()
     trial = args.resume_host if args.resume_host is not None else args.replace_host
     if trial is not None:
-        if not re.fullmatch(r"tmp[a-z0-9_]+", trial):
-            parser.error("expected the trial name printed by --host-loss")
         root = scratch / trial
-        if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
-            parser.error("expected a private trial directory")
+        if root.is_symlink() or not root.is_dir() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+            raise SystemExit("expected a private trial directory")
     else:
         root = Path(tempfile.mkdtemp(dir=scratch))
     try:

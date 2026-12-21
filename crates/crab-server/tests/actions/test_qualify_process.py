@@ -1,22 +1,57 @@
 """Check the public summary of private process evidence."""
 
 import io
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from qualify_process import check_rerun, ingress_failures, object_status, options, running_jobs, verified_starts
+from qualify_process import (
+    check_rerun, ingress_failures, main, object_status, options, peer_config, running_jobs, verified_starts,
+)
 
 
 class ProcessEvidence(unittest.TestCase):
+    base = ["--binary", "server", "--media", "media", "--key", "key",
+            "--source", "source", "--bucket", "trial"]
+
+    def test_new_peer_keeps_ingress_and_enrollment(self):
+        config = ('listen = "127.0.0.1:12001"\nmanagement_listen = "127.0.0.1:1200"\n'
+                  '[cells]\npeer_advertise = "https://127.0.0.1:1200"\n'
+                  '[cells.actions_executor]\npolicy = "127.0.0.1:1200"\n')
+        updated = peer_config(config, 1200, 3400)
+        self.assertEqual(updated, config.replace(':1200"', ':3400"', 2))
+        for port in (1200, 12001):
+            with self.assertRaises(AssertionError):
+                peer_config(config, port, 1200)
+
+    def test_new_peer_requires_a_fenced_replacement(self):
+        self.assertTrue(options(self.base + ["--replace-host", "tmpabc", "--new-peer"]).new_peer)
+        for flags in (["--new-peer"], ["--resume-host", "tmpabc", "--new-peer"],
+                      ["--replace-host", "../tmpabc"], ["--resume-host", ""]):
+            with self.subTest(flags=flags), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
+                options(self.base + flags)
+            self.assertEqual(error.exception.code, 2)
+
+    def test_recovery_rejects_shared_state_before_opening_a_log(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, TMPDIR=scratch):
+            trial = Path(scratch, "tmpabc")
+            trial.mkdir()
+            trial.chmod(0o750)
+            argv = ["probe", *self.base, "--replace-host", trial.name, "--new-peer"]
+            with patch("sys.argv", argv), patch("os.umask"), self.assertRaisesRegex(SystemExit, "private trial"):
+                main()
+            self.assertFalse((trial / "events.log").exists())
+
     def test_cold_replay_requires_clean_shutdown_of_both_roles(self):
-        base = ["--binary", "server", "--media", "media", "--key", "key",
-                "--source", "source", "--bucket", "trial", "--cold-replay"]
+        base = self.base + ["--cold-replay"]
         args = options(base + ["--split", "late", "--rerun", "--wait-for-expiry"])
         self.assertEqual(args.split, "late")
         self.assertTrue(options(base + ["--parallel"]).parallel)
         for conflict in (["--split", "restart"], ["--split", "cancel"], ["--worker-loss"],
                          ["--runtime-outage", "recover"], ["--storage-partition"],
-                         ["--host-loss"], ["--resume-host", "trial"], ["--replace-host", "trial"],
+                         ["--host-loss"], ["--resume-host", "tmpabc"], ["--replace-host", "tmpabc"],
                          ["--rerun", "--parallel"], ["--wait-for-expiry"]):
             with self.subTest(flags=conflict), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
                 options(base + conflict)

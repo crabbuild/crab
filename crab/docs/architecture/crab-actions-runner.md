@@ -3219,7 +3219,10 @@ the same logical node identity could run work concurrently.
 1. Prepare two disposable VMs with separate disks and Docker daemons.
    Install the same signed media and binary on both. Use identical
    absolute paths and a different private volume at each `TMPDIR`.
-   Keep RustFS outside both VMs.
+   Keep RustFS outside both VMs. Before the cut, verify the server
+   user can open every ancestor of each scratch directory for reading
+   and traversal. Cellar syncs these directories at startup. Keep
+   the scratch directory and its trial subdirectory at mode 0700.
 2. Start the [power loss trial](#power-loss-and-storage-isolation).
    On `Power off disposable host TRIAL`, transfer only the files below
    over a private channel to a new mode-0700 directory named `TRIAL`
@@ -3228,10 +3231,11 @@ the same logical node identity could run work concurrently.
 3. Cut power to the first VM and destroy its disposable disks. Verify
    disposal externally and wait at least 65 seconds from the power cut.
 4. Restore the same storage tunnel on the second VM. Run the original
-   command with `--replace-host TRIAL` in place of `--host-loss`. Keep
-   the advertised peer address unchanged. The probe requires a new boot
-   and daemon, disjoint network IDs, no containers or volumes and a
-   previously absent Cellar directory.
+   command with `--replace-host TRIAL` in place of `--host-loss`. This
+   preserves the advertised address. Add `--new-peer` to test recovery
+   under a different logical peer. Both modes require a new boot and
+   daemon, disjoint network IDs, no containers or volumes and a previously
+   absent Cellar directory.
 5. Expect the original cancelled run without an artifact or a claim.
    A fresh submission must complete both jobs and replay the ZIP after
    restart. Dispose of both private trial directories and the bucket.
@@ -3242,15 +3246,71 @@ the same logical node identity could run work concurrently.
 | `policy.json`, `policy.sig`, `executor.der` | Signed approval and test executor key |
 | `interrupted.json` | Pre-cut inventory, receipt and original replay request |
 
+The [server](../../../crates/crab-server/src/server/mod.rs) derives
+the Cellar node name from the advertised address. After verifying
+the original configuration digest, `--new-peer` changes the management
+port and advertised address together in a separate file. It preserves
+public ingress, storage, TLS and the test executor approval. Observe
+the serving lease PUTs under `.crab/cellar/nodes/`. With `--new-peer`, expect a
+different `crab-<digest>.json` on the replacement. Compute the BLAKE3 digest
+over the parsed URL including the trailing slash, without a newline.
+Exclude the `crab-maintenance-` lease written by repository creation.
+
 On 2026-12-20 two Linux ARM64 VMs on one Mac ran the same
 `96b45d810a4` debug binary with Cellar 0.2.4, gVisor and the 6,400 MiB
 server cgroup. The source VM and disks were gone at 38.3 seconds.
 The replacement started at 102.1 seconds and released the claim at
 115.2 seconds. Docker recorded exactly two new starts. The probe
-verified the 300,206-byte ZIP after restart at 161.6 seconds. One dispatch reported a Cell
-operation failure during recovery. This trial used external fencing
-and the same logical peer and executor. Automatic failover, adoption
-by a different peer and physical failure domains remain open.
+verified the 300,206-byte ZIP after restart at 161.6 seconds. One
+dispatch reported a Cell operation failure during recovery. This
+trial used external fencing
+and the same logical peer and executor.
+
+On 2026-12-21 two externally fenced trials used distinct serving
+peers on Linux ARM64 VMs on one Mac. Both ran the `ed3274d7a96` debug
+binary with Cellar 0.2.4, test-signed media, gVisor and a 6,400 MiB
+service cgroup. The API and executor ran together on each VM.
+
+| Milestone in seconds from launch | First | Repeat |
+| --- | ---: | ---: |
+| Source VM and disks gone | 32.9 | 32.3 |
+| Replacement peer startup | 104.6 | 109.3 |
+| Original run cancelled and claim released | 109.9 | 113.8 |
+| Eight log pages restored after restart | 158.2 | 162.8 |
+| Two fresh jobs and 300,206-byte ZIP verified | 159.1 | 163.6 |
+
+The replayed submission returned the original receipt. Neither
+replacement restarted the lost job or published an artifact for it.
+Each started exactly two fresh sandboxes. The first lease comparison
+used raw addresses. Rechecking with normalized URLs matched both
+serving keys. The repeat checked both keys during the trial.
+
+A separate `--split cancel` trial on the second replacement VM
+used an API process without the Docker socket. The private runner
+joined after dispatch. HTTP cancellation released the claim at 44.7
+seconds. A fresh run and restart passed at 100.2 seconds. An external
+observer saw two serving lease names, three gVisor starts including
+the cancelled job, and no remaining containers or job cgroups.
+
+The table counts requests through the RustFS tunnel, including setup,
+retries and replay. GET includes the range subset in parentheses. Bytes
+exclude headers, SSH transfers, bucket creation and direct host probes.
+Two setup failures lacked read access to the mount directory. An early
+observer stopped before the cut because it included the maintenance
+lease.
+
+| Trial | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Source permissions | 1 (0) | 0 | 0 | 1 | 0 | 0 | 86 | 127 |
+| Observer stopped | 622 (16) | 16 | 146 | 344 | 29 | 4 | 570,480 | 472,197 |
+| New peer | 1,805 (64) | 32 | 293 | 940 | 114 | 9 | 1,866,749 | 2,671,884 |
+| Replacement permissions | 622 (16) | 16 | 146 | 342 | 29 | 4 | 569,899 | 472,458 |
+| New peer repeat | 1,851 (67) | 33 | 300 | 960 | 115 | 9 | 1,891,194 | 2,716,369 |
+| Split cancellation | 2,357 (60) | 33 | 299 | 1,001 | 115 | 9 | 2,030,024 | 2,568,219 |
+
+Automatic takeover, replacement with a new executor grant, loss of
+a separate runner host and independent physical failure domains
+remain open.
 
 #### Restore a completed run from object storage
 
