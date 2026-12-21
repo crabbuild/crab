@@ -2990,6 +2990,67 @@ attempt and deadline in Unix milliseconds. Never adjust a shared host.
 The peer certificate covers four days. The short job approval expires
 before either restart.
 
+The [output worker](../../../crates/crab-server/src/cells/action_output.rs)
+issues one storage operation per exact key. A provider can retry within
+that operation. The [ActionRun alarm](../../../crates/crab-server/src/cells/application/action_recovery.rs)
+waits up to ten seconds per acknowledgment and schedules another wake
+in 60 seconds or sooner if other work is due. A missing reply can repeat
+a deletion. The worker accepts an absent key and releases any storage
+reservation before acknowledging the target.
+
+To exercise recovery, put a recording proxy in front of the disposable
+store. Track the exact two ZIP keys from successful PUTs. Match the key
+inside a multi-object delete request as well as single-key DELETEs. Never
+inject a fault into a mixed batch.
+
+- For an outage, return HTTP 503 for the first ZIP's deletes for 18 seconds.
+  Check that the download is already hidden while the object still exists.
+  Require a later successful delete before the second deadline.
+- For a lost reply, forward the first delete, verify store success and
+  return 503 instead. Keep refusing retries until the second shutdown.
+  Verify the object is absent before restart and require a new delete of
+  that same key afterward. Both cases must preserve the second ZIP until
+  its deadline.
+
+The initial test on Linux ARM64 with Cellar 0.2.4, RustFS 1.0.3 and
+test-signed media at `f6cee33d92c` missed the fault because the proxy
+watched only DELETE. After matching batch POSTs, an 18-second outage
+produced 43 failed requests. The first ZIP was deleted after 19 seconds,
+past the acknowledgment window. The next restart deleted it again.
+Removing the extra storage retry loop at `784d5a815f2` reduced failures
+to 11 in the repeat. The next alarm deleted the ZIP after 60 seconds.
+Total traffic increased during the longer wait, including 21 more HEAD
+requests from the examiner.
+
+With a lost acknowledgment, RustFS committed the first delete. A HEAD
+returned 404 before shutdown. After cold recovery Crab repeated the same
+key and also deleted the second ZIP. Each of the three final trials
+recovered 16 log pages and both job histories. The four jobs per trial
+used the [same sandbox limits](#retained-checkout-across-process-restart).
+No job container or observed cgroup remained.
+
+Each row includes repository setup, branch replacement, two attempts,
+all restarts, polling and direct ZIP probes through a loopback proxy.
+GET includes ranges. Batch deletes count HTTP requests including 503s.
+Bytes are request and response bodies. Bucket setup is excluded. The
+two deadlines used an accelerated guest clock.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initial, missed fault | 130.8 | 3,073 (116) | 42 | 505 | 1,398 | 179 | 12 | 3,298,876 | 6,793,745 |
+| Outage before fix | 148.6 | 3,129 (119) | 57 | 522 | 1,421 | 180 | 56 | 3,326,072 | 6,850,293 |
+| Outage after fix | 191.1 | 3,214 (119) | 78 | 554 | 1,468 | 188 | 23 | 3,387,190 | 6,955,012 |
+| Lost reply | 133.0 | 3,075 (114) | 42 | 508 | 1,403 | 180 | 23 | 3,301,568 | 6,788,210 |
+| Control | 148.9 | 3,114 (114) | 42 | 514 | 1,451 | 184 | 12 | 3,336,557 | 6,842,076 |
+
+Each earlier run recorded one blocked DNS packet. A RustFS-only startup
+reproduced it. Using file-only hostname resolution for RustFS alone,
+the final three runs recorded zero unexpected DNS, forwarding or other
+drops. The first repository creation on **each** fresh VM still timed
+out on the initial conditional PUT after a GET miss. Neither failure
+started a job. The rows above use new buckets after those failures.
+Cold fleet bootstrap remains a separate release gate.
+
 #### Runtime outage and worker loss
 
 Use the same process test on a dedicated disposable VM. The runtime
@@ -3809,8 +3870,8 @@ The [alarm tests](../../../crates/crab-server/src/cells/application/action_outpu
 advance the transaction clock to check retries and independent deadlines.
 The [storage tests](../../../crates/crab-server/src/cells/application/artifact_transfer_tests.rs)
 verify exact-key deletion and owner fencing. Cellar reported missing
-wake sources during shutdown. Exercise lost replies, billing and ownership
-transfer before widening the limits or enabling this for untrusted jobs.
+wake sources during shutdown. Exercise billing and ownership transfer
+before widening the limits or enabling this for untrusted jobs.
 
 The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
 checks out the original commit after branch movement. Each attempt produces
@@ -3843,8 +3904,9 @@ The original and run identity fixtures passed on the same binary in
 68.50 and 68.40 seconds. All 12 observed sandboxes ran as 65534:65534
 on internal networks with two CPUs, 4 GiB memory, zero swap and 1,024
 PIDs. Each trial restored the original container and network inventory
-and removed the observed cgroups. These single-host results do not cover
-a catalog rotation, expiry during a restart or sustained heavy pressure.
+and removed the observed cgroups. See [artifact expiry after
+restart](#artifact-expiry-after-restart) for the separate storage trial.
+Catalog rotation and sustained heavy pressure remain open.
 
 The [run identity fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
 combines the common corpus inputs. The ActionRun binds decimal run and
