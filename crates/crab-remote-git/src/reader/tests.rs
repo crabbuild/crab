@@ -1813,25 +1813,39 @@ async fn packed_batch_resolves_selected_ofs_base_without_reloading_index() {
         )
         .unwrap(),
     );
-    let budget = OperationBudget::new(
-        crate::OperationLimits {
-            max_storage_requests: 1,
-            ..Default::default()
-        },
-        runtime.clone(),
-    );
-    let result = reader
-        .read_packed_many_with_session_and_locators(
-            &[target_oid, base_oid],
-            &[locators[1], locators[0]],
-            1,
-            &budget,
-            &CancellationToken::new(),
-        )
-        .await;
+    for order in [[1, 0], [0, 1]] {
+        let budget = OperationBudget::new(
+            crate::OperationLimits {
+                max_storage_requests: 1,
+                ..Default::default()
+            },
+            runtime.clone(),
+        );
+        let oids = order.map(|i| [base_oid, target_oid][i]);
+        let entries = reader
+            .read_packed_many_with_session_and_locators(
+                &oids,
+                &order.map(|i| locators[i]),
+                1,
+                &budget,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("one body read resolves the selected delta base");
+        assert_eq!(
+            entries.iter().map(|entry| entry.oid).collect::<Vec<_>>(),
+            oids
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.oid == target_oid)
+                .unwrap()
+                .base_oid,
+            Some(base_oid)
+        );
+    }
     runtime.shutdown().await;
-    let entries = result.expect("one body read resolves the selected delta base");
-    assert_eq!(entries[0].base_oid, Some(base_oid));
 }
 
 async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {

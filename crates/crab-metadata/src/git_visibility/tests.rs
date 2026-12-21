@@ -554,6 +554,42 @@ fn ref_edit_normalizes_exact_delta_objects() {
 }
 
 #[test]
+fn checkpoint_skips_reintroduced_objects_only_from_the_same_ref() {
+    let name = "refs/heads/main";
+    let oid = |n: u32| format!("{n:040x}");
+    let mut index = GitVisibilityIndex::new(
+        4,
+        "a".repeat(64),
+        "b".repeat(64),
+        BTreeMap::from([
+            (name.to_owned(), vec![oid(1), oid(2)]),
+            ("refs/heads/side".to_owned(), vec![oid(3)]),
+        ]),
+    )
+    .unwrap();
+    // The pack repeats a blob from main and introduces a blob known only
+    // on side. A client at the previous main tip still needs the latter.
+    for (old, new) in [(1, 4), (4, 5)] {
+        let edit = GitVisibilityEdit::from_delta_objects(
+            Some(oid(old)),
+            oid(new),
+            vec![oid(2), oid(3), oid(new)],
+            Vec::new(),
+        );
+        index.apply_ref_edit(name.to_owned(), &edit).unwrap();
+    }
+    let history = index.recent_checkpoint_history();
+    assert_eq!(history[name][0].objects, [oid(3), oid(4)]);
+    assert_eq!(history[name][1].objects, [oid(5)]);
+    let binary = |n| decode_oid(&oid(n)).unwrap();
+    assert_eq!(
+        index.incremental_objects(name, &binary(5), &[binary(1)]),
+        Some(vec![binary(3), binary(4), binary(5)])
+    );
+    assert!(index.contains_in_ref(name, &binary(2)));
+}
+
+#[test]
 fn fast_forward_transitions_compose_and_rewrites_invalidate_them() {
     let mut index = GitVisibilityIndex::new(
         4,

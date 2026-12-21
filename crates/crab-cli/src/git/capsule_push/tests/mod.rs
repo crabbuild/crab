@@ -644,13 +644,56 @@ fn direct_parent_proves_fast_forward() {
 
     // This side branch forked before the excluded child. Its parent must
     // not be packed as newly introduced history.
-    assert!(direct_commit_range(&objects, &merge, &child, &mut Vec::new()).is_none());
+    let commits = direct_commit_range(&objects, &merge, &child, &mut Vec::new()).unwrap();
+    assert_eq!(
+        commits.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [merge.clone(), second_parent.clone()]
+    );
     assert!(has_direct_parent(&objects, &child, &merge));
     assert!(has_direct_parent(&objects, &second_parent, &merge));
     assert_eq!(
         is_ancestor(&git_dir, &objects, &second_parent, &merge).unwrap(),
         Some(true)
     );
+}
+
+#[test]
+fn merge_range_excludes_history_reached_through_an_older_second_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Writer"]);
+    git(repo, &["config", "user.email", "writer@example.invalid"]);
+    let root = commit(repo, "root");
+    let tree = git(repo, &["rev-parse", "HEAD^{tree}"]);
+    let child =
+        |first: &str, name: &str| git(repo, &["commit-tree", &tree, "-p", first, "-m", name]);
+    let merge = |first: &str, side: &str| {
+        git(
+            repo,
+            &["commit-tree", &tree, "-p", first, "-p", side, "-m", "merge"],
+        )
+    };
+    let shared = child(&root, "once");
+    let old = merge(&child(&root, "main"), &shared);
+    let tip = merge(&old, &child(&shared, "twice"));
+    let database = local_objects(&repo.join(".git")).unwrap();
+    let range = |to: &str, from: &str| direct_commit_range(&database, to, from, &mut Vec::new());
+    let expected = git(repo, &["rev-list", &tip, &format!("^{old}")]);
+    assert_eq!(
+        range(&tip, &old)
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        expected.lines().collect::<Vec<_>>()
+    );
+    // A merge on the incoming side must be walked by Git. A first-parent
+    // shortcut here would silently omit the nested second parent's objects.
+    let nested = merge(&shared, &child(&root, "nested"));
+    assert!(range(&merge(&old, &nested), &old).is_none());
+    let distant = (0..17).fold(old, |base, _| child(&base, "next"));
+    assert!(range(&merge(&distant, &shared), &distant).is_none());
 }
 
 #[test]

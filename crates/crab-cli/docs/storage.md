@@ -71,8 +71,10 @@ the compressed pack are limited to 4 MiB. At 2 MiB of input and above,
 up to four groups can compress independently, each with a 4 MiB output
 limit. Crab reconstructs the ordered pack and checks every object against
 the local walk before uploading it.
-For merges, Git lists all incoming commits including side branches. Shallow
-history, Xet or LFS pointers and over-budget updates use the full Git path.
+For short merge branches, Crab checks both parents of prior merges to
+identify the exact incoming commits. If the bounded walk cannot prove
+the fork, Git lists the full incoming range. Shallow history, Xet or LFS
+pointers and over-budget updates use the full Git path.
 After a sweep or handoff the writer registers again.
 
 To stop creating grants, unset the setting in each writer. Existing grants
@@ -162,7 +164,9 @@ repack, and reads before publication still traverse pending history.
 
 When a checkpoint covers every advertised ref, Git protocol v2 fetches can
 reuse verified local ranges without rewriting the history cache. New pushes
-resume history caching until the next checkpoint.
+resume history caching until the next checkpoint. When recording a new
+fast-forward, the checkpoint skips objects already reachable from the
+previous tip of that branch. Cold clones still receive the full history.
 
 Automatic repack does not run GC. To disable it for this checkout, run
 `git config --local crab.autoMaintenance false`. Use
