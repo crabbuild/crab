@@ -162,7 +162,9 @@ repack, and reads before publication still traverse pending history.
 
 When a checkpoint covers every advertised ref, Git protocol v2 fetches can
 reuse verified local ranges without rewriting the history cache. New pushes
-resume history caching until the next checkpoint.
+resume history caching until the next checkpoint. When recording a new
+fast-forward, the checkpoint skips objects already reachable from the
+previous tip of that branch. Cold clones still receive the full history.
 
 Automatic repack does not run GC. To disable it for this checkout, run
 `git config --local crab.autoMaintenance false`. Use
