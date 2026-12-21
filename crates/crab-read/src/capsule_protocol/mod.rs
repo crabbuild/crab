@@ -5064,15 +5064,33 @@ async fn assemble_layered_control_view(
             .iter()
             .map(|pointer| (pointer.size(), pointer.transaction_ids().len())),
     );
+    // Reuse small leaf suffixes already read for counts. Bound decoded
+    // placement independently so it cannot displace visibility read-ahead.
+    let headroom = limits.max_frontier_bytes - frontier_bytes;
+    let mut remaining = headroom.min(8 << 20);
+    let mut placement_bytes = (headroom - remaining).min(4 << 20);
     let loaded = futures_util::stream::iter(pointers.iter().cloned().zip(inline).map(
-        |(pointer, inline)| async move {
-            if inline {
-                let run = load_run(router, &pointer).await?;
-                let (control, capsules) = run.verified_controls()?;
-                Ok::<_, ReadError>((control, capsules, Some(run.bytes().clone())))
-            } else {
-                let (control, capsules) =
-                    if matches!(read, ControlRead::Git | ControlRead::TipBoundFetch) {
+        |(pointer, inline)| {
+            let placement = matches!(read, ControlRead::TipBoundFetch)
+                && expected_refs.len() == 1
+                && pointer.level() == 0
+                && pointer.control_size() <= placement_bytes.min(16 << 10);
+            if placement {
+                placement_bytes -= pointer.control_size();
+            }
+            async move {
+                if inline {
+                    let run = load_run(router, &pointer).await?;
+                    let (control, capsules) = run.verified_controls()?;
+                    Ok::<_, ReadError>((control, capsules, Some(run.bytes().clone())))
+                } else {
+                    let (control, capsules) = if placement {
+                        crab_metadata::capsule_protocol::load_capsule_run_fetch_control(
+                            router, &pointer,
+                        )
+                        .await
+                        .map_err(metadata_control_error)?
+                    } else if matches!(read, ControlRead::Git | ControlRead::TipBoundFetch) {
                         crab_metadata::capsule_protocol::load_capsule_run_git_control(
                             router, &pointer,
                         )
@@ -5081,7 +5099,8 @@ async fn assemble_layered_control_view(
                     } else {
                         load_run_control(router, &pointer).await?
                     };
-                Ok((control, capsules, None))
+                    Ok((control, capsules, None))
+                }
             }
         },
     ))
@@ -5092,7 +5111,6 @@ async fn assemble_layered_control_view(
     let mut capsule_run_bytes = BTreeMap::new();
     // A single advertised branch selects its own transitions. Multiple refs
     // keep exact reads so a fetch never preloads other branches' object sets.
-    let mut remaining = (limits.max_frontier_bytes - frontier_bytes).min(8 << 20);
     for (control, mut capsules, bytes) in loaded {
         if matches!(read, ControlRead::TipBoundFetch)
             && expected_refs.len() == 1

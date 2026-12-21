@@ -490,6 +490,7 @@ async fn retired_index_flight_reuses_only_cache_within_the_source_limit() {
         .load_pack_index_singleflight(
             key.clone(),
             128,
+            false,
             &cancel,
             &crate::budget::OperationBudget::new(
                 crate::OperationLimits::default(),
@@ -508,6 +509,7 @@ async fn retired_index_flight_reuses_only_cache_within_the_source_limit() {
         .load_pack_index_singleflight(
             key,
             64,
+            false,
             &cancel,
             &crate::budget::OperationBudget::new(
                 crate::OperationLimits::default(),

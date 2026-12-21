@@ -204,6 +204,8 @@ struct PackedFlightKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PackIndexFlightKey {
     index: PackIndexCacheKey,
+    // An index-only participant must never pay for a response's wider range.
+    with_pack: bool,
     max_source_bytes: u64,
 }
 
@@ -1075,6 +1077,7 @@ impl RemoteGitRuntime {
         self: &Arc<Self>,
         key: PackIndexCacheKey,
         max_source_bytes: u64,
+        with_pack: bool,
         cancellation: &CancellationToken,
         budget: &crate::budget::OperationBudget,
         work: F,
@@ -1085,6 +1088,7 @@ impl RemoteGitRuntime {
     {
         let flight_key = PackIndexFlightKey {
             index: key.clone(),
+            with_pack,
             max_source_bytes,
         };
         let runtime = self.clone();
