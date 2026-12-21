@@ -35,7 +35,7 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const MAX_FILES: usize = 128;
 const MAX_NAMES: usize = 16 << 10;
-// Cellar ChildExecutor limits decoded exec_output to 64 KiB.
+// Cellar 0.2.4 ChildExecutor limits decoded exec_output to 64 KiB.
 // Larger delivery chunks use argv and cannot be used for reading stdout.
 const READ_BYTES: usize = 64 * 1024;
 const INVALID: Error = Error::Invalid("Invalid Actions artifact");
