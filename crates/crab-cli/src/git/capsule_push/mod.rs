@@ -2126,21 +2126,20 @@ fn inspect_generated_part(
 #[error("local Git object exceeds the native candidate probe bound")]
 struct OversizedProbeObject;
 
-// A merge can bypass rev-list only when the entire side chain ends at
-// the exact excluded commit. A fork further back needs Git's full exclusion
-// walk, even when the merge tree hides every change from the side branch.
+// Only a fully verified cut of the prior history can replace rev-list.
+// Speculative reads stay bounded even when a merge has many parents.
 fn direct_commit_range(
     database: &gix_odb::Handle,
     tip: &str,
     excluded: &str,
     buffer: &mut Vec<u8>,
 ) -> Option<Vec<gix_hash::ObjectId>> {
-    let mut oid = gix_hash::ObjectId::from_hex(tip.as_bytes()).ok()?;
-    let base = gix_hash::ObjectId::from_hex(excluded.as_bytes()).ok()?;
-    let mut commits = Vec::new();
-    // Bound speculative work on a long or divergent side branch.
-    for step in 0..=4 {
-        if step > 0 && database.try_header(&oid).ok()??.size > 64 * 1024 {
+    use gix_hash::ObjectId;
+
+    let tip = ObjectId::from_hex(tip.as_bytes()).ok()?;
+    let base = ObjectId::from_hex(excluded.as_bytes()).ok()?;
+    let mut parents = |oid: ObjectId| {
+        if oid != tip && database.try_header(&oid).ok()??.size > 64 * 1024 {
             return None;
         }
         let object = database.try_find(&oid, buffer).ok()??;
@@ -2150,18 +2149,63 @@ fn direct_commit_range(
         let commit = gix_object::CommitRef::from_bytes(object.data, gix_hash::Kind::Sha1).ok()?;
         let mut parents = commit.parents();
         let first = parents.next()?;
-        let next = match parents.next() {
-            None => first,
-            Some(side) if commits.is_empty() && first == base && parents.next().is_none() => side,
-            _ => return None,
+        let second = parents.next();
+        parents.next().is_none().then_some((first, second))
+    };
+    let (first, side) = parents(tip)?;
+    if side.is_some() && first != base {
+        return None;
+    }
+    let mut commits = vec![tip];
+    let mut next = side.unwrap_or(first);
+    if next == base {
+        return Some(commits);
+    }
+    // Everything before the first merge on this spine has just one parent.
+    // Older first parents can prove exclusions, but cannot enter the result.
+    let mut linear = true;
+    let mut spine = Vec::new();
+    for _ in 0..16 {
+        spine.push(next);
+        let Some((parent, other)) = parents(next) else {
+            break;
         };
-        commits.push(oid);
-        if next == base {
+        linear &= other.is_none();
+        if linear {
+            commits.push(next);
+        }
+        next = parent;
+        if next == base && linear {
             return Some(commits);
         }
-        oid = next;
+        if !linear && side.is_none() {
+            return None;
+        }
     }
-    None
+    side?;
+    // Follow BOTH parents of every old merge until every path meets the
+    // spine. An earlier intersection can exclude a previously merged side tip.
+    // Any unproven edge or a fork past the linear prefix requires Git.
+    let mut pending = vec![base];
+    let mut seen = BTreeSet::new();
+    let mut fork = spine.len();
+    while let Some(oid) = pending.pop() {
+        if let Some(position) = spine.iter().position(|id| *id == oid) {
+            fork = fork.min(position);
+        } else if seen.insert(oid) {
+            if seen.len() > 16 {
+                return None;
+            }
+            let (parent, other) = parents(oid)?;
+            pending.push(parent);
+            pending.extend(other);
+        }
+    }
+    if fork >= commits.len() {
+        return None;
+    }
+    commits.truncate(fork + 1);
+    Some(commits)
 }
 
 // Literal evidence classifies native-pointer-shaped blobs. A pack bounded by

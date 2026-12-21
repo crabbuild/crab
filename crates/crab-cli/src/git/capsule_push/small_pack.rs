@@ -19,24 +19,29 @@ const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACK_BYTES: u64 = 4 * 1024 * 1024;
 
 // Ancestry, exclusion and pointer checks reuse the same physical commits
-// and root trees. Keep only this push's first four small graph objects.
+// and trees. Bound the per-push cache by both payload and entry count.
 const MAX_BRANCH_OBJECT_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
-struct BranchCache(Vec<(ObjectId, Kind, Vec<u8>)>);
+struct BranchCache {
+    objects: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+    bytes: usize,
+}
 
 impl gix_pack::cache::Object for BranchCache {
     fn put(&mut self, id: ObjectId, kind: Kind, data: &[u8]) {
-        if self.0.len() < 4
+        if self.objects.len() < 64
+            && data.len() <= 4 * MAX_BRANCH_OBJECT_BYTES - self.bytes
             && data.len() <= MAX_BRANCH_OBJECT_BYTES
             && matches!(kind, Kind::Commit | Kind::Tree)
         {
-            self.0.push((id, kind, data.to_vec()));
+            self.bytes += data.len();
+            self.objects.insert(id, (kind, data.to_vec()));
         }
     }
 
     fn get(&mut self, id: &ObjectId, out: &mut Vec<u8>) -> Option<Kind> {
-        let (_, kind, data) = self.0.iter().find(|(oid, _, _)| oid == id)?;
+        let (kind, data) = self.objects.get(id)?;
         out.clear();
         out.extend_from_slice(data);
         Some(*kind)
