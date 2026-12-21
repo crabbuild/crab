@@ -444,6 +444,11 @@ pub async fn run_add(args: &AddArgs, cancel: &CancellationToken, json: bool) -> 
     let created_path = created_worktree_path(&args.path)?;
     if let Some(policy) = hydration_policy {
         let ctx = WorktreeContext::resolve_from_path(&created_path)?;
+        // Plain Git checkouts never ran crab init. Keep their other .crab files visible.
+        crate::cmd::init::ensure_crab_exclude(
+            &ctx.common_git_dir.join("info/exclude"),
+            &format!("/.crab/worktrees/*/{HYDRATION_POLICY_FILENAME}"),
+        )?;
         write_hydration_policy(&ctx, &policy)?;
         report_add_hydration_policy(&ctx, &policy);
         if policy.prefetch && !should_run_post_create_hydration(&policy) {

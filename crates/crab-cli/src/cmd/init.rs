@@ -599,24 +599,33 @@ pub(crate) fn ensure_crab_dir_excluded(root: &Path) -> Result<()> {
             origin: "git returned an empty exclude path".into(),
         });
     }
-    let exclude_path = resolve_git_path(root, &raw_path);
+    ensure_crab_exclude(&resolve_git_path(root, &raw_path), ".crab/")
+}
 
+pub(crate) fn ensure_crab_exclude(exclude_path: &Path, pattern: &str) -> Result<()> {
     if let Some(parent) = exclude_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
-    if existing.lines().any(|line| line.trim() == ".crab/") {
+    let existing = match std::fs::read(exclude_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if existing.split(|&byte| byte == b'\n').any(|line| {
+        let line = line.trim_ascii_end();
+        line == b".crab/" || line == pattern.as_bytes()
+    }) {
         return Ok(());
     }
 
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&exclude_path)?;
-    if !existing.is_empty() && !existing.ends_with('\n') {
+        .open(exclude_path)?;
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
         writeln!(file)?;
     }
-    writeln!(file, ".crab/")?;
+    writeln!(file, "{pattern}")?;
     Ok(())
 }
 

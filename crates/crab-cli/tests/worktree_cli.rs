@@ -1597,6 +1597,30 @@ fn worktree_add_lazy_with_prefetch_stays_cache_only() {
 }
 
 #[test]
+fn worktree_policies_stay_local_in_plain_git_repositories() {
+    let tmp = repo_fixture().expect("git repository");
+    let repo = tmp.path().join("repo");
+    let exclude = repo.join(".git/info/exclude");
+    std::fs::write(&exclude, b"local.notes").unwrap();
+    for name in ["one", "two"] {
+        let worktree = tmp.path().join(name);
+        let output = Command::new(crab_bin())
+            .args(["worktree", "add", "--detach", "--hydrate=pointer-only"])
+            .arg(&worktree)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(hydration_policy_path(&worktree).is_file());
+    }
+    std::fs::write(repo.join("local.notes"), "").unwrap();
+    std::fs::write(repo.join(".crab/user.txt"), "").unwrap();
+    let status = run_git(&repo, ["status", "--porcelain", "-uall"]).unwrap();
+    assert_eq!(status.stdout, b"?? .crab/user.txt\n");
+    assert_eq!(std::fs::read_to_string(exclude).unwrap().lines().count(), 2);
+}
+
+#[test]
 fn worktree_add_lazy_and_pointer_only_disable_filters_and_persist_policy() {
     for policy_name in ["lazy", "pointer-only"] {
         let Some(tmp) = repo_fixture() else {
