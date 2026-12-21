@@ -377,9 +377,11 @@ impl Transfer<'_> {
             storage.sync().await.map_err(Error::sdk)?;
             reserved
         };
+        // The unqualified download route follows the latest attempt. A link
+        // emitted by a step must keep naming its own upload after a rerun.
         let url = format!(
-            "/api/repos/{}/{}/actions/runs/{}/artifacts/{}",
-            repo.config.owner, repo.config.name, key.run, saved.id
+            "/api/repos/{}/{}/actions/runs/{}/artifacts/{}?attempt={}",
+            repo.config.owner, repo.config.name, key.run, saved.id, key.attempt
         );
         Ok(json!({"id":saved.id,"sha256":saved.sha256,"url":url}))
     }

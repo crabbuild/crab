@@ -1,0 +1,31 @@
+on: workflow_dispatch
+permissions: {contents: read}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        id: source
+      - run: |
+          test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
+          test "$(cat message)" = captured
+          test "$GITHUB_RUN_ATTEMPT" = "${{ github.run_attempt }}"
+          mkdir -p dist/sub
+          printf '%s-%s' "$(cat message)" "$GITHUB_RUN_ATTEMPT" > dist/sub/note
+          head -c 300000 /dev/zero > dist/data
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with: {name: bundle, path: dist, if-no-files-found: error}
+      - run: |
+          link="${{ steps.upload.outputs.artifact-url }}"
+          test "${link##*/}" = "${{ steps.upload.outputs.artifact-id }}?attempt=$GITHUB_RUN_ATTEMPT"
+  check:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: bundle, path: out}
+      - run: |
+          test ! -e dist
+          test "$(cat out/sub/note)" = "captured-$GITHUB_RUN_ATTEMPT"
+          head -c 300000 /dev/zero | cmp - out/data

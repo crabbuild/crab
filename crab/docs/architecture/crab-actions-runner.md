@@ -3168,6 +3168,9 @@ cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::artifact_context_uses_the_admitted_attempt_and_fresh_runner_temp \
   --test-threads=1 --nocapture
 cargo test --locked -p crab-server --lib -- \
+  --ignored --exact api::actions::tests::signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_separate \
+  --test-threads=1 --nocapture
+cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::signed_http_dispatch_streams_a_large_checkout \
   --test-threads=1 --nocapture
 cargo test --locked -p crab-server --lib -- --ignored --exact \
@@ -3689,6 +3692,13 @@ advance the transaction clock to exercise cleanup scheduling. Cellar
 reported missing wake sources during shutdown. Exercise lost replies,
 expiry through a restart, billing and ownership transfer before widening
 the limits or enabling this for untrusted jobs.
+
+The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+checks out the original commit after branch movement. Each attempt produces
+a ZIP named `bundle` with an attempt-specific note. The second job checks
+the restored note. The upload step returns a link pinned to the producing
+attempt. After both runs complete, download both ZIPs and check that
+swapping their attempt numbers returns 404 before reading either object.
 
 The [run identity fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
 combines the common corpus inputs. The ActionRun binds decimal run and

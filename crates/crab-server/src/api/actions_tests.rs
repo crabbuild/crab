@@ -875,9 +875,11 @@ jobs:
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
 async fn artifact_moves_between_isolated_jobs_and_downloads_as_an_authorized_zip() {
-    exercise_artifact_transfer(include_str!("../../tests/actions/artifacts.yml"), |_| {
-        "bundle".into()
-    })
+    exercise_artifact_transfer(
+        include_str!("../../tests/actions/artifacts.yml"),
+        |_| "bundle".into(),
+        &["artifact"],
+    )
     .await;
 }
 
@@ -888,12 +890,29 @@ async fn artifact_context_uses_the_admitted_attempt_and_fresh_runner_temp() {
     exercise_artifact_transfer(
         include_str!("../../tests/actions/artifact-context.yml"),
         |id| format!("bundle-{}-1", id.as_u128()),
+        &["artifact"],
     )
     .await;
 }
 
 #[cfg(target_os = "linux")]
-async fn exercise_artifact_transfer(source: &str, expected: fn(uuid::Uuid) -> String) {
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_separate() {
+    exercise_artifact_transfer(
+        include_str!("../../tests/actions/artifact-rerun.yml"),
+        |_| "bundle".into(),
+        &["captured-1", "captured-2"],
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_artifact_transfer(
+    source: &str,
+    expected: fn(uuid::Uuid) -> String,
+    notes: &[&str],
+) {
     use crate::tests::actions::{image, signed};
     use ed25519_dalek::SigningKey;
     use sha2::{Digest, Sha256};
@@ -913,6 +932,9 @@ async fn exercise_artifact_transfer(source: &str, expected: fn(uuid::Uuid) -> St
     .await;
     std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
     std::fs::write(path.join(".github/workflows/ci.yml"), source).unwrap();
+    if notes.len() > 1 {
+        std::fs::write(path.join("message"), "captured").unwrap();
+    }
     git::success(path, &["add", "."]).await;
     git::success(path, &["commit", "-m", "build"]).await;
     let commit = git::success(path, &["rev-parse", "HEAD"]).await;
@@ -948,72 +970,132 @@ async fn exercise_artifact_transfer(source: &str, expected: fn(uuid::Uuid) -> St
         .unwrap();
     let id = accepted["run"]["key"]["run"].as_str().unwrap();
     let detail = format!("{RUNS}/{id}");
-    let view = tokio::time::timeout(Duration::from_secs(360), async {
-        loop {
-            let view = h.json(&detail, &alice).await;
-            if view["executor_jobs"] == json!([]) && view["status"] != "queued" {
-                break view;
-            }
-            tokio::time::sleep(Duration::from_secs(3)).await;
-        }
-    })
-    .await;
-    let view = match view {
-        Ok(view) if view["status"] == "success" => view,
-        other => {
-            h.close().await;
-            panic!(
-                "artifact run failed: {:?}",
-                other.map(|v| v["status"].clone())
-            );
-        }
-    };
-    assert_eq!(view["artifacts"].as_array().unwrap().len(), 1);
-    let record = &view["artifacts"][0];
-    assert_eq!(record["name"], expected(id.parse().unwrap()));
-    let url = format!(
-        "{}{detail}/artifacts/{}",
-        h.origin,
-        record["id"].as_str().unwrap()
-    );
+    assert_eq!(accepted["execution_enabled"], true);
     let requests = || std::mem::take(&mut *origin.requests.lock().unwrap());
-    requests();
-    let denied = h.http.get(&url).send().await.unwrap();
-    assert!(!denied.status().is_success());
-    assert!(requests().read_bytes < 300_000);
-    let response = h
-        .http
-        .get(&url)
-        .header(header::COOKIE, &alice)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
-    let body = response.bytes().await.unwrap();
-    let costs = requests();
-    eprintln!("Actions artifact HTTP download {costs:?}");
+    let mut records = Vec::new();
+    for attempt in 1..=notes.len() {
+        if attempt > 1 {
+            // Never let a rerun succeed by fetching the new tip or reusing
+            // the previous workspace. Both attempts export the same name.
+            std::fs::write(path.join("message"), "moved").unwrap();
+            git::success(path, &["commit", "-am", "move main"]).await;
+            assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+            let request =
+                json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":attempt-1});
+            let url = format!("{detail}/rerun");
+            let again = async || {
+                h.write(Method::POST, &url, &alice, request.clone())
+                    .await
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            };
+            let next = again().await;
+            assert_eq!(next["execution_enabled"], true);
+            assert_eq!(next["run"]["key"]["attempt"], attempt);
+            assert_eq!(next["run"]["key"]["run"], id);
+            assert_eq!(next["run"]["commit"], commit);
+            assert_eq!(next["run"]["plan_digest"], accepted["run"]["plan_digest"]);
+            assert_eq!(again().await, next);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(360), async {
+            loop {
+                let view = h.json(&detail, &alice).await;
+                if view["executor_jobs"] == json!([]) && view["status"] != "queued" {
+                    break view;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        })
+        .await;
+        let view = match result {
+            Ok(view) if view["status"] == "success" => view,
+            other => {
+                h.close().await;
+                panic!(
+                    "artifact attempt {attempt} failed: {:?}",
+                    other.map(|v| v["status"].clone())
+                );
+            }
+        };
+        assert_eq!(view["run"]["key"]["attempt"], attempt);
+        assert_eq!(view["run"]["commit"], commit);
+        assert_eq!(
+            view["run"]["source_expires_ms"],
+            accepted["run"]["source_expires_ms"]
+        );
+        assert_eq!(view["artifacts"].as_array().unwrap().len(), 1);
+        let record = &view["artifacts"][0];
+        assert_eq!(record["name"], expected(id.parse().unwrap()));
+        records.push(record.clone());
+    }
+    // Download only after the final success so stale URLs, namespace reuse
+    // and overwrite of a prior attempt are observable through HTTP.
+    for (i, (record, expected_note)) in records.iter().zip(notes).enumerate() {
+        let attempt = i + 1;
+        let base = format!(
+            "{}{detail}/artifacts/{}",
+            h.origin,
+            record["id"].as_str().unwrap()
+        );
+        let url = if notes.len() == 1 {
+            base
+        } else {
+            let wrong = if attempt == 1 { 2 } else { 1 };
+            requests();
+            let rejected = h
+                .http
+                .get(format!("{base}?attempt={wrong}"))
+                .header(header::COOKIE, &alice)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+            assert!(requests().read_bytes < 300_000);
+            let archived = h.json(&format!("{detail}?attempt={attempt}"), &alice).await;
+            assert_eq!(archived["artifacts"][0], *record);
+            format!("{base}?attempt={attempt}")
+        };
+        requests();
+        let denied = h.http.get(&url).send().await.unwrap();
+        assert!(!denied.status().is_success());
+        assert!(requests().read_bytes < 300_000);
+        let response = h
+            .http
+            .get(&url)
+            .header(header::COOKIE, &alice)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+        let body = response.bytes().await.unwrap();
+        let costs = requests();
+        eprintln!("Actions artifact HTTP download {costs:?}");
+        assert_eq!(record["sha256"], format!("{:x}", Sha256::digest(&body)));
+        assert_eq!(record["bytes"], body.len());
+        let mut archive = zip::ZipArchive::new(Cursor::new(body)).unwrap();
+        assert_eq!(archive.len(), 2);
+        let mut note = String::new();
+        archive
+            .by_name("sub/note")
+            .unwrap()
+            .read_to_string(&mut note)
+            .unwrap();
+        assert_eq!(note, *expected_note);
+        let mut data = Vec::new();
+        archive
+            .by_name("data")
+            .unwrap()
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(data, vec![0u8; 300_000]);
+        assert!(costs.read_bytes >= 300_000 && costs.read_bytes < 600_000);
+    }
     h.close().await;
-    assert_eq!(record["sha256"], format!("{:x}", Sha256::digest(&body)));
-    assert_eq!(record["bytes"], body.len());
-    let mut archive = zip::ZipArchive::new(Cursor::new(body)).unwrap();
-    assert_eq!(archive.len(), 2);
-    let mut note = String::new();
-    archive
-        .by_name("sub/note")
-        .unwrap()
-        .read_to_string(&mut note)
-        .unwrap();
-    assert_eq!(note, "artifact");
-    let mut data = Vec::new();
-    archive
-        .by_name("data")
-        .unwrap()
-        .read_to_end(&mut data)
-        .unwrap();
-    assert_eq!(data, vec![0u8; 300_000]);
-    assert!(costs.read_bytes >= 300_000 && costs.read_bytes < 600_000);
 }
 
 #[cfg(target_os = "linux")]

@@ -836,7 +836,12 @@ returns 204. Unknown runs and runs from a previous ownership epoch return
 Open a run in **Actions** and choose **Download** beside a named artifact.
 Check the ZIP against the displayed SHA-256. Repository readers can fetch
 the same bytes with
-`GET /api/repos/{owner}/{name}/actions/runs/{run}/artifacts/{artifact}`.
+`GET /api/repos/{owner}/{name}/actions/runs/{run}/artifacts/{artifact}?attempt=N`.
+The server-relative `artifact-url` output includes the producing attempt.
+Keep the query string when sharing a link. After a rerun, an unqualified
+request searches only the latest attempt. A mismatched artifact ID and
+attempt return 404 even if the new upload has the same name.
+
 Access is checked again after reading the object. Expired uploads disappear
 from the run. Artifacts contain the original files without log redaction.
 Keep credentials and other private data out of the upload path.
