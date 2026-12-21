@@ -2174,8 +2174,13 @@ async fn install_git_pack_payloads(
                 maximum: max_input_bytes,
             });
         }
+        // One private directory per batch. Each immutable inode needs a unique
+        // name because installed packs can remain hard-linked after staging.
+        let staging = tempfile::Builder::new()
+            .prefix(".crab-capsule-pack-")
+            .tempdir_in(&pack_dir)?;
         let mut installed = Vec::new();
-        for GitPackPayload {
+        for (slot, GitPackPayload {
             pack,
             index,
             reverse_index,
@@ -2185,7 +2190,7 @@ async fn install_git_pack_payloads(
             git_checksum,
             object_count,
             external_delta_bases,
-        } in payloads
+        }) in payloads.into_iter().enumerate()
         {
             let final_pack = pack_dir.join(format!("pack-{content_hash}.pack"));
             let final_index = pack_dir.join(format!("pack-{content_hash}.idx"));
@@ -2203,22 +2208,19 @@ async fn install_git_pack_payloads(
                 pack
             };
             let needs_install = pack.is_some();
-            let (_temporary, pack_path, index_path, reverse_path) = if let Some(pack) = &pack {
-                let temporary = tempfile::Builder::new()
-                    .prefix(".crab-capsule-pack-")
-                    .tempdir_in(&pack_dir)?;
-                let pack_path = pack.materialize(temporary.path())?;
+            let (pack_path, index_path, reverse_path) = if let Some(pack) = &pack {
+                let staged = staging.path().join(slot.to_string());
+                let pack_path = pack.materialize(staged.with_extension("pack"))?;
                 if native_repository && !external_delta_bases.is_empty()
                     && crab_git::pack::verify_pack_file_sha1(&pack_path)? != git_checksum
                 {
                     return Err(corrupt_path("capsule Git pack", "thin pack checksum does not match its descriptor"));
                 }
-                let index_path = temporary.path().join("pack.idx");
-                let reverse_path = temporary.path().join("pack.rev");
+                let index_path = staged.with_extension("idx");
+                let reverse_path = staged.with_extension("rev");
                 std::fs::write(&index_path, &index)?;
                 std::fs::write(&reverse_path, &reverse_index)?;
                 (
-                    Some(temporary),
                     Some(pack_path),
                     Some(index_path),
                     Some(reverse_path),
@@ -2254,7 +2256,7 @@ async fn install_git_pack_payloads(
                             "local checkpoint sidecar does not match its authenticated section",
                         ));
                     }
-                    (None, None, None, None)
+                    (None, None, None)
                 };
             let index_for_validation = index_path.as_deref().unwrap_or(&final_index);
             let reverse_for_validation = reverse_path.as_deref().unwrap_or(&final_reverse);
@@ -2328,16 +2330,22 @@ async fn install_git_pack_payloads(
                         "pack installation destination already exists with different contents",
                     ));
                 }
-                crab_git::pack::install_pack_files_from_paths_with_identity(
-                    &pack_dir,
-                    pack_path,
-                    index_path,
-                    reverse_path,
-                    &content_hash,
-                    max_input_bytes,
-                    object_count,
-                    verified_identity,
-                )
+                // The same private sidecars passed PackLocationIter::open above.
+                // Resident capsule bodies still need the full installer check.
+                if let Some(identity) = verified_identity {
+                    if identity.git_sha1.as_slice() != locations.pack_checksum().as_bytes() {
+                        return Err(corrupt_path("capsule Git locator", "verified body differs from the pack index"));
+                    }
+                    crab_git::pack::install_pack_files_from_paths_with_verified_sidecars(
+                        &pack_dir, pack_path, index_path, reverse_path,
+                        &content_hash, max_input_bytes, object_count, identity,
+                    )
+                } else {
+                    crab_git::pack::install_pack_files_from_paths(
+                        &pack_dir, pack_path, index_path, reverse_path,
+                        &content_hash, max_input_bytes, object_count,
+                    )
+                }
             }
             .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
             if result.git_sha1 != git_checksum {

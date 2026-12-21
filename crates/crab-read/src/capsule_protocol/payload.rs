@@ -20,10 +20,9 @@ impl GitPackBody {
         }
     }
 
-    pub(super) fn materialize(&self, directory: &Path) -> Result<PathBuf> {
+    pub(super) fn materialize(&self, path: PathBuf) -> Result<PathBuf> {
         match self {
             Self::Resident(bytes) => {
-                let path = directory.join("pack.pack");
                 std::fs::write(&path, bytes)?;
                 Ok(path)
             }

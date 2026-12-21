@@ -91,7 +91,7 @@ async fn layered_payload_cdn_verifies_the_window_before_returning_staged_files()
             let path = output
                 .pack(0)
                 .unwrap()
-                .materialize(directory.path())
+                .materialize(directory.path().join("pack.pack"))
                 .unwrap();
             assert_eq!(std::fs::read(path).unwrap(), b"pack");
         } else {
@@ -145,7 +145,7 @@ async fn retained_pack_window_rechecks_size_and_section_hash_without_a_second_ge
                 .unwrap()
                 .pack(0)
                 .unwrap()
-                .materialize(directory.path())
+                .materialize(directory.path().join("pack.pack"))
                 .unwrap();
             assert_eq!(std::fs::read(pack).unwrap(), b"pack");
         } else {
