@@ -58,6 +58,7 @@ def main():
             "crates/cellar/tests/support/html.rs",
             "crates/cellar/tests/support/container_engine.rs",
             "crates/cellar/tests/support/container_files.rs",
+            "crates/cellar/tests/support/store_outage.rs",
             "tools/qualification/provider_contract.rs",
         ):
             target = Path(temporary) / path

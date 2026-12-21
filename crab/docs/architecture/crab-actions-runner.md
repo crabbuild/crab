@@ -1240,13 +1240,21 @@ and does not qualify Crab's own CI.
 Crab's lockfile resolves the same 0.3.0 SDK artifact as the published
 adapter's test lock. The [qualification script](../../../crates/crab-server/tests/actions/qualify_cellar.py)
 runs the adapter's original `child_execution` and `named_allocations` suites.
-Five support files live outside the published packages. The script reads
+Six support files live outside the published packages. The script reads
 their committed bytes from a local Cellar checkout using the revision recorded
 by both crates. It leaves the checkout and registry untouched.
 
 On macOS the published 0.2.4 adapter passed all seven child execution
 tests and the named allocation recovery test. The adapter and Crab
 resolved the same SDK checksum.
+
+On macOS ARM64, the published 0.3.0 pair passed seven of nine child
+tests on the first complete run and eight on the next. Both passed the
+named allocation test. Both failed inspection after a capacity refusal
+with `CapacityExhausted`. The first also lost a shared sample refresh
+race in the replacement fixture. An interrupted run passed both split
+cases before it stopped. Keep these failures open until repeated
+qualification succeeds under load.
 
 From the repository root, use Python 3.11 or newer and a short scratch path
 for the Unix socket. Set `cellar` to a local checkout containing the release
@@ -3024,6 +3032,31 @@ DNS, other output and forwarding counters stayed at zero on both VMs.
 The firewall counted blocked clock traffic separately. The trials
 share hardware and storage. They cannot qualify physical host failure
 or production signing.
+
+#### Private peer interruption and recovery
+
+On 2026-12-21 two Linux ARM64 VMs on one Mac shared local RustFS.
+The runner used four CPUs, 14 GiB of RAM and an 11,520 MiB service
+limit. The API used two CPUs, 8 GiB and a 6,400 MiB limit. Only the
+runner had an engine. Both used test keys and blocked outbound traffic.
+
+With Cellar 0.2.4 at Crab `baa356e2b78`, cancellation returned HTTP 202
+one second after the cut. Both sandboxes stopped after 39.3 seconds.
+The API released both claims 21.2 seconds after reconnection. The next
+three jobs passed. A clean restart restored the 300,206-byte ZIP and
+eight log pages. Five distinct starts left no containers or observed
+job cgroups. The combined log recorded two Cell ingress failures. The meter saw
+five 502 and nine 503 responses during concurrent builds. An earlier
+bucket creation failed before any workflow ran.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.2.4 partition | 520.0 | 5,923 (60) | 34 | 606 | 1,903 | 215 | 11 | 3,017,474 | 4,142,928 |
+
+Counts use the same meter as the independent VM tests. This cut
+isolates peer traffic while both hosts and storage remain available.
+Test a separate storage outage and independent physical hosts before
+production rollout.
 
 #### Retained checkout across process restart
 
