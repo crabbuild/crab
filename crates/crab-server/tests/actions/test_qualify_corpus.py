@@ -102,7 +102,7 @@ jobs:
           name: private-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/private-build/*.zip
-            private-build/log
+            ${{ github.workspace }}/private-build/${{ github.sha }}/log
       - uses: actions/download-artifact@v4
         with: {pattern: 'private-build*', github-token: private-value}
       - uses: example/upload-artifact@v4
@@ -113,6 +113,7 @@ jobs:
         self.assertCountEqual(upload["review"], [
             "artifact revision outside v4 tag", "artifact input expression",
             "artifact input mentions github.run_id", "artifact input mentions github.run_attempt",
+            "artifact input mentions github.workspace", "artifact input mentions github.sha",
             "artifact input mentions runner.temp",
             "multiline artifact path", "artifact path pattern",
         ])

@@ -1174,6 +1174,13 @@ files. The remaining 13 workflows with artifacts used 38 upload steps and
 mentioned `runner.temp`. Twenty upload paths used pattern characters and
 14 had multiple lines. These groups overlap.
 
+At `1d39c32172c` the 53 artifact steps included one input mentioning
+`github.workspace` and none mentioning `github.sha`. Across all 20 files
+a literal text search found 26 uses of `github.workspace`, 12 of
+`github.sha` and 11 of `GITHUB_SHA`. Fourteen of 17 scanned workflows
+still require actions or revisions outside the catalog. Three files
+failed inventory.
+
 The scan never evaluates expressions, executes steps or downloads dependencies.
 Production admission must still check call depth, permissions and inputs,
 evaluate actual matrix assignments and verify the signed catalog.
@@ -3090,6 +3097,62 @@ including the probes and another minute of background work.
 No unexpected DNS, forwarding or other drops were recorded. No job
 containers or observed cgroups remained. Clean shutdown leaves
 [recovery after runner loss](#private-runner-qualification) open.
+
+#### Commit and workspace across attempts
+
+The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+at `1d39c32172c` checks the admitted commit against `git rev-parse HEAD`,
+`github.sha` and `GITHUB_SHA` before and after replacing the branch.
+Both attempts resolve `github.workspace` in an environment value, a
+step directory, a job default and an upload path. The second job checks
+its own job ID and restored files. The [planner](../../../crates/crab-server/src/actions/plan/runtime.rs)
+adds a fixed list of job defaults to the first instruction, even if
+the first step is skipped. This adds no storage lookup.
+
+On 2026-12-21 two fresh Linux ARM64 VMs on one Mac used Cellar 0.2.4,
+a 6,400 MiB service cgroup, local RustFS and test-signed media. Run the
+[signed process trial](#signed-media-through-process-restart) with
+`--rerun --cold-replay`. For separate processes add `--split late`.
+Local Cellar directories started empty before the rerun and final
+replay. Each trial verified four gVisor starts, both 300,208-byte ZIPs,
+16 log pages and removal of every observed container and job cgroup.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Split | 150.0 | 3,999 (99) | 37 | 454 | 1,365 | 162 | 10 | 3,018,184 | 6,162,166 |
+| Combined | 134.5 | 2,648 (81) | 37 | 401 | 1,251 | 155 | 10 | 2,861,272 | 5,455,918 |
+
+Counts cover the RustFS tunnel from repository creation through replay,
+including retries and background work. GET includes ranges. Bytes
+exclude headers, bucket setup and transfers of test media.
+
+The split VM installed gVisor helpers before isolation. The combined VM
+started with Docker, Git, Python and OpenSSL. On a disposable VM only,
+apply the [offline rules](#measure-offline-installation-and-execution)
+before registering gVisor. Install the verified runtime, shim and matching `gvisor-bin/` together.
+For `release-20261207.4`, register the runtime with downloads disabled.
+
+```sh
+sudo runsc install --download-sidecars=NEVER --require-sidecars=ALWAYS \
+  -- --overlay2=root:self,size=134217728
+sudo systemctl restart docker
+```
+
+The combined trial verified the installer signature, unpacked `media.tar`
+and installed both images under the firewall. The image and manifest
+digests matched the independent receipt. The DNS, other output and
+forwarded counters stayed at zero. Clock service traffic was blocked
+and counted separately. The split row covers execution only.
+
+| Guest phase | SSH replies | Clock DNS | Clock sync | IPv4 membership | IPv6 control |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Split | 7,768 | 160 | 0 | 4 | 43 |
+| Install | 75,835 | 20 | 0 | 0 | 1 |
+| Stage binary and fixtures | 103,080 | 20 | 0 | 0 | 1 |
+| Combined | 6,255 | 120 | 0 | 4 | 43 |
+
+Provisioning the base VM, production signing, public distribution and
+independent physical hosts remain outside these trials.
 
 #### Runtime outage and worker loss
 

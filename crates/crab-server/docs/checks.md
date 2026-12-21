@@ -506,12 +506,18 @@ Runtime outputs remain unknown until their producer settles.
   and step order. After failure, steps without an explicit status check
   are skipped. Preparing a step grants no launch authority.
 
-- After admission, `github.run_id` and `github.run_attempt` are strings
-  available in environment values, steps and job outputs. The shell gets
-  the same values as `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`. The run ID
-  is the decimal form of the run UUID. Keep it as text to preserve every
-  digit. Use the UUID for HTTP routes. Attempts start at `1`. Job conditions
-  and concurrency groups cannot depend on these runtime values.
+- After admission, environment values, steps and job outputs can use
+  `github.sha`, `github.workspace`, `github.run_id` and `github.run_attempt`.
+  Job conditions and concurrency groups cannot depend on these values.
+  The shell receives `GITHUB_SHA`, `GITHUB_WORKSPACE`, `GITHUB_RUN_ID` and
+  `GITHUB_RUN_ATTEMPT`. A rerun keeps the original commit, even if the
+  branch moved. Pull request and merge group jobs receive the tested
+  merge or candidate commit. Attempts start at `1`. Keep the decimal run
+  ID as text to preserve every digit. Use the UUID for HTTP routes.
+- The runner sets `GITHUB_EVENT_NAME`, `GITHUB_REF`, `GITHUB_REF_NAME`,
+  `GITHUB_WORKFLOW`, `GITHUB_JOB`, `RUNNER_OS`, `RUNNER_ARCH` and
+  `RUNNER_ENVIRONMENT` for each command. A step cannot replace these
+  defaults through its environment.
 - `runner.temp` and `RUNNER_TEMP` point to a fresh directory shared by
   steps in one job. Checkout and `hashFiles` use the workspace.
 - All events expose the top-level `github.workflow` name or file path.
@@ -561,14 +567,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {path: project, persist-credentials: false}
-      - run: git rev-parse HEAD
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: test -d project
-        working-directory: .
+        working-directory: ${{ github.workspace }}
 ```
 
 The checkout must come first. Only checkout creates its destination.
-Shell steps require an existing directory. Paths are relative to
-`GITHUB_WORKSPACE` and allow up to 16 components of at most 255 bytes
+Shell steps require an existing directory. Use a relative path or
+prefix it with `${{ github.workspace }}` in a job default or step.
+The relative part allows up to 16 components of at most 255 bytes
 each, with 512 bytes total. Avoid symlinks and the reserved components
 listed above. A step can use an earlier step output for its directory.
 Crab validates the expanded value before launching the command.
@@ -891,7 +898,7 @@ locally on an approved executor.
 | `actions/upload-artifact@v4` | One or more file, directory or pattern lines in `path`, optional `name` (default `artifact`) | `artifact-id`, server-relative `artifact-url`, `artifact-digest` |
 | `actions/download-artifact@v4` | One `name` from this attempt, optional destination `path` (default workspace) | `download-path` |
 
-Use paths relative to the workspace or under `${{ runner.temp }}`.
+Use relative paths or paths under `${{ github.workspace }}` or `${{ runner.temp }}`.
 The [temporary directory example](../tests/actions/artifact-context.yml)
 names the upload with its run ID and attempt and passes that name to
 the next job through a job output. Crab checks names and paths again

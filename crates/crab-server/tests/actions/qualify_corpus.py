@@ -66,7 +66,7 @@ def artifact_review(action, revision, args):
     if expressions:
         review.append("artifact input expression")
         # Limit the report to known context names. Do not echo expression text.
-        for field in ("github.run_id", "github.run_attempt", "runner.temp"):
+        for field in ("github.run_id", "github.run_attempt", "github.sha", "github.workspace", "runner.temp"):
             if any(re.search(rf"\b{re.escape(field)}\b", value, re.I) for value in expressions):
                 review.append(f"artifact input mentions {field}")
     if "\n" in path.strip():
