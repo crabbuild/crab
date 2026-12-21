@@ -153,7 +153,7 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
   useEffect(() => {
     if (open && focus) input.current?.focus();
   }, [open, focus]);
-  if (!open && !draft.tray) return null;
+  if ((!open && !draft.tray) || pending?.launch && pending.instructions.length === 1) return null;
   const reviewHead = items.find(item => item.reviewHead)?.reviewHead;
   const replyTo = draft.reply?.key;
   const tasks = instructions.map(text => text.trim().replace(/\s+/g, " "));
@@ -174,8 +174,7 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
     const submission: Submission = { reply: store.parent ? store : undefined, agent: provider, model, effort, durable, contents, instructions: tasks,
       replyTo, reviewHead,
       name: draft.name || provider + "-" + crypto.randomUUID().slice(0, 6), target: selected, steer: steer && selected?.agent === "pi" };
-    store.set({ error: undefined, status: undefined, pending: submission });
-    store.parent?.set({ pending: submission });
+    store.submit(submission);
     activate?.();
   };
   const context = picker && <>
@@ -328,7 +327,7 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
           onCheckedChange={v => store.set({ steer: v === true })} />Steer Pi immediately</label>}
         {selected && !inline && <SessionInfo key={selected.runId} run={selected} repoId={store.repo.repo_id} />}
         {running && !steer && <p>Delivery requires the agent to check its inbox.</p>}
-        {receipt && <AgentReceipt key={receipt.delivery ?? receipt.contextId ?? receipt.startedAt} receipt={receipt} store={store.parent ?? store}
+        {receipt && !draft.error && <AgentReceipt key={receipt.delivery ?? receipt.contextId ?? receipt.startedAt} receipt={receipt} store={store.parent ?? store}
           run={inline ?? targets.find(row => row.runId === receipt.runId)} />}
         <CompareTasks batch={draft.batch} targets={targets} repoId={store.repo.repo_id} />
         {warning && <label className="flex items-center gap-2 rounded border border-warning p-2 text-warning">

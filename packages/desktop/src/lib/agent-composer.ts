@@ -24,7 +24,13 @@ export interface Snapshot {
 
 export type ContextSource = () => Snapshot | Snapshot[] | Promise<Snapshot | Snapshot[]>;
 export type Destination = ReturnType<TerminalHelpers["runs"]>[number];
+export type LaunchPhase = "checking" | "review" | "worktree" | "starting" | "cancelling";
+
 export interface Submission extends ModelChoice {
+  launch?: {
+    controller: AbortController;
+    revision: Promise<{ sha: string } | { error: unknown }>;
+  };
   reply?: AgentComposerStore;
   agent: Provider;
   name: string;
@@ -121,6 +127,7 @@ interface Draft {
   error?: string;
   loading: number;
   pending?: Submission;
+  phase?: LaunchPhase;
   targets: Destination[];
   collections: Record<string, Snapshot[]>;
   replies: Record<string, string>;
@@ -203,6 +210,29 @@ export class AgentComposerStore {
   receipt?: (target: Destination) => ReturnType<TerminalHelpers["delivery"]>;
   snapshot = () => this.draft;
   pending = () => this.draft.pending;
+  submit(submission: Submission) {
+    if (this.pending() || this.parent?.pending()) return;
+    // Resolve the exact starting commit while the dock restores its shells.
+    // Capture failures immediately, even if the terminal hasn't mounted yet.
+    if (!submission.target) {
+      submission.launch = {
+        controller: new AbortController(),
+        revision: rpc.resolveRef(this.repo.repo_id, submission.reviewHead ?? "HEAD").catch((error: unknown) => ({ error })),
+      };
+    }
+    this.set({ error: undefined, status: undefined, phase: undefined, pending: submission });
+    this.parent?.set({ pending: submission });
+  }
+
+  cancelLaunch() {
+    const { pending, phase, focus } = this.draft;
+    if (!pending?.launch || phase === "starting") return;
+    pending.launch.controller.abort();
+    // Before handoff no launch effect owns the draft. Afterwards let it
+    // unwind and report any worktree created while cancellation was pending.
+    if (!phase) this.set({ pending: undefined, focus: focus + 1 });
+    else this.set({ phase: "cancelling" });
+  }
   subscribe = (listen: () => void) => {
     this.listeners.add(listen);
     return () => { this.listeners.delete(listen); };

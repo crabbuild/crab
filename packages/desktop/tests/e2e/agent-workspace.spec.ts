@@ -7,7 +7,10 @@ import path from "node:path";
 import { desktopApp } from "./native-app";
 import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
 
-test("editor and managed agent share a terminal with live isolated changes", async () => {
+test("editor and managed agent share a terminal with live isolated changes", () => agentWorkspace(false));
+test("first launch from Explorer shows chat before the checkout finishes", () => agentWorkspace(true));
+
+async function agentWorkspace(cold: boolean) {
   test.skip(process.platform === "win32", "Requires a POSIX shell");
   const live = process.env.CRAB_LIVE_CODEX === "1";
   test.setTimeout(live ? 300_000 : 120_000);
@@ -65,6 +68,68 @@ echo '{"type":"turn.completed"}'
     await button("No thanks").click();
     const handle = await call(page, "open_local", { repo_id: "panel", path: repo });
     await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
+    if (cold) {
+      await row("src/").click();
+      await row("src/note.txt").click();
+      await expect(page.locator(".monaco-editor .view-lines")).toContainText("original");
+      await row("src/note.txt").click({ button: "right" });
+      await button("Ask Agent").click();
+      const composer = page.locator("[data-agent-composer]");
+      await button("Agent provider").click();
+      await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+      if (live && process.env.CRAB_TEST_CODEX_MODEL) {
+        await button("Model").click();
+        await page.getByRole("menuitemradio", { name: "Custom…" }).click();
+        await composer.getByLabel("Custom model").fill(process.env.CRAB_TEST_CODEX_MODEL);
+      }
+      await button("Run options").click();
+      await composer.getByRole("checkbox", { name: /Skip confirmation/ }).check();
+      const instruction = "Read the attached src/note.txt snapshot and reply with its single word. Do not edit files.";
+      await composer.getByLabel("Agent task").fill(instruction);
+      // Hold a real checkout so the intermediate view and its controls are
+      // observable independently of machine speed.
+      const release = path.join(root, "release-checkout");
+      writeFileSync(path.join(repo, ".git/hooks/post-checkout"), `#!/bin/sh
+for i in $(seq 1 200); do
+  test -f "${release}" && exit 0
+  sleep 0.1
+done
+exit 1
+`, { mode: 0o755 });
+      await button("Launch").click();
+      const chat = page.getByRole("region", { name: "Agent conversation" });
+      await expect(chat.getByLabel("You")).toHaveText(instruction);
+      await expect(chat.getByRole("status")).toHaveText("Creating isolated worktree…");
+      await expect(button("Cancel launch")).toBeEnabled();
+      await expect(composer).toBeHidden();
+      await expect(page.locator("[data-terminal]")).toHaveCount(0);
+      await page.screenshot({ path: test.info().outputPath("launching.png") });
+      writeFileSync(release, "");
+      await expect(chat.getByLabel("Agent reply")).toBeVisible({ timeout: 30000 });
+      await expect(chat.getByLabel("You")).toHaveCount(1);
+      await expect(chat.getByText(live ? /original/i : "the reference").last()).toBeVisible({ timeout: live ? 90000 : 15000 });
+      await expect(page.locator("[data-terminal]")).toHaveCount(0);
+      await page.screenshot({ path: test.info().outputPath("running.png") });
+      await button("Terminal output").click();
+      await expect(page.locator("[data-terminal] canvas").first()).toBeVisible();
+      await button("Show chat").click();
+      await expect(chat.getByLabel("Agent reply")).toBeVisible();
+      if (!live) {
+        rmSync(release);
+        await button("New Agent").click();
+        const draft = composer.getByLabel("Agent task");
+        await draft.fill("Do not spawn this task");
+        await button("Launch").click();
+        await expect(chat.getByRole("status")).toHaveText("Creating isolated worktree…");
+        await button("Cancel launch").click();
+        await expect(chat.getByRole("status")).toHaveText("Cancelling launch…");
+        writeFileSync(release, "");
+        await expect(draft).toHaveValue("Do not spawn this task");
+        await expect(draft).toBeFocused();
+        await expect(composer.getByRole("alert")).toHaveText(/^Launch cancelled\. Worktree retained at /);
+      }
+      return;
+    }
     await row("src/").click({ button: "right" });
     await button("Open Terminal Here").click();
     const panel = page.getByRole("region", { name: "Terminal page" });
@@ -370,4 +435,4 @@ echo '{"type":"turn.completed"}'
     await closeFixtureDaemon(profile);
     rmSync(root, { recursive: true, force: true });
   }
-});
+}

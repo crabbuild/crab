@@ -8,7 +8,7 @@ import { requestConfirmation } from "./application-dialogs";
 import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
 import type { DetectedAgent } from "../../services/terminal-agent-command";
-import type { AgentComposerStore } from "./agent-composer";
+import type { AgentComposerStore, LaunchPhase } from "./agent-composer";
 import type { AgentMessage, AgentResult } from "../../services/terminal-agent-output";
 import { roles, reviewTask, parseFindings, type Finding, fingerprint, currentFindings, reviewEvidence, integrateRun, isCommit, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
@@ -64,6 +64,7 @@ interface Owner {
   append: (tab: LeafTab) => void;
   parentLabel?: string;
   choice?: ModelChoice;
+  progress?: (phase: LaunchPhase) => void;
   composer?: Pick<AgentComposerStore, "directLaunch" | "setDirectLaunch">;
   attachments?: string;
   contextId?: string;
@@ -858,6 +859,7 @@ export class TerminalHelpers {
     if (effort !== undefined && !efforts[agent].includes(effort)) throw new Error("Unsupported effort for " + providers[agent].name);
     if (!shared && !retained) branch ??= agent + "/" + suffix;
     const check = () => {
+      if (owner.controller.signal.aborted && owner.progress) throw new LaunchDeclined("Launch cancelled");
       if (owner.controller.signal.aborted || !owner.foreground()) throw new Error("Parent terminal no longer active");
     };
     const source = owner.isolated;
@@ -867,10 +869,10 @@ export class TerminalHelpers {
     const composer = branch && !keepReport && !retry && !source?.source && !source?.delegator && !source?.patch
       ? owner.composer : undefined;
     const direct = composer?.directLaunch(agent);
-    // A resumed task creates no worktree. Spawn resolves the selected CLI,
-    // so composer follow-ups can skip probing every installed provider.
+    // The composer already checked availability. Spawn resolves the chosen
+    // executable again, so only other entry points need a provider scan.
     const [agents, capabilities, verifiedHead] = await Promise.all([
-      composer && retained ? undefined : window.crab.termAgentList(),
+      composer ? undefined : window.crab.termAgentList(),
       branch ? window.crab.getCapabilities(owner.repoId) : undefined,
       direct && retained ? verifyRun(owner.repoId, retained) : undefined,
     ]);
@@ -895,6 +897,7 @@ export class TerminalHelpers {
         label: "Skip confirmation for future " + providers[agent].name + " tasks and follow-ups in this repository",
         changed: (value: boolean) => { remember = value; },
       };
+      owner.progress?.("review");
       const approved = await requestConfirmation({
         name, provider: label,
         requester: source?.delegator ? source.source?.name : undefined,
@@ -918,6 +921,7 @@ export class TerminalHelpers {
     if (retained) {
       taskBase = retry ? await this.verifyRetry(owner.repoId, retry) : verifiedHead ?? await verifyRun(owner.repoId, retained);
     } else if (branch) {
+      owner.progress?.("worktree");
       const result = await rpc.gitWorktreeAdd(owner.repoId, {
         path: cwd, branch, create_branch: true, start_point: source?.head ?? "HEAD", hydration: "pointers_only",
       });
@@ -934,6 +938,7 @@ export class TerminalHelpers {
       }
       const baseline = shared ? (await window.crab.termReview(owner.repoId)).snapshot : undefined;
       check();
+      owner.progress?.("starting");
       const context = owner.attachments ? await attachmentInstruction(owner.repoId, owner.attachments, owner.contextId) : "";
       check();
       const { id } = await window.crab.termSpawn({
@@ -963,7 +968,8 @@ export class TerminalHelpers {
       return this.describe(job);
     } catch (error) {
       if (!branch) throw error;
-      throw new Error(String(error) + ". Worktree retained at " + cwd);
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(message + ". Worktree retained at " + cwd, { cause: error });
     }
   }
 
