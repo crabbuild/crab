@@ -2063,6 +2063,44 @@ fn inspect_generated_part(
 #[error("local Git object exceeds the native candidate probe bound")]
 struct OversizedProbeObject;
 
+// A merge can bypass rev-list only when the entire side chain ends at
+// the exact excluded commit. A fork further back needs Git's full exclusion
+// walk, even when the merge tree hides every change from the side branch.
+fn direct_commit_range(
+    database: &gix_odb::Handle,
+    tip: &str,
+    excluded: &str,
+    buffer: &mut Vec<u8>,
+) -> Option<Vec<gix_hash::ObjectId>> {
+    let mut oid = gix_hash::ObjectId::from_hex(tip.as_bytes()).ok()?;
+    let base = gix_hash::ObjectId::from_hex(excluded.as_bytes()).ok()?;
+    let mut commits = Vec::new();
+    // Bound speculative work on a long or divergent side branch.
+    for step in 0..=4 {
+        if step > 0 && database.try_header(&oid).ok()??.size > 64 * 1024 {
+            return None;
+        }
+        let object = database.try_find(&oid, buffer).ok()??;
+        if object.kind != gix_object::Kind::Commit || object.verify_checksum(&oid).is_err() {
+            return None;
+        }
+        let commit = gix_object::CommitRef::from_bytes(object.data, gix_hash::Kind::Sha1).ok()?;
+        let mut parents = commit.parents();
+        let first = parents.next()?;
+        let next = match parents.next() {
+            None => first,
+            Some(side) if commits.is_empty() && first == base && parents.next().is_none() => side,
+            _ => return None,
+        };
+        commits.push(oid);
+        if next == base {
+            return Some(commits);
+        }
+        oid = next;
+    }
+    None
+}
+
 // Literal evidence classifies native-pointer-shaped blobs. A pack bounded by
 // `excluded` carries only blobs at occurrences its new commits introduce, so
 // their absence skips catalog capture. Larger or incomplete histories still use
@@ -2091,18 +2129,10 @@ fn incoming_native_candidates(
     {
         *objects = None;
     }
-    // A physical commit with exactly the excluded parent is the entire
-    // incoming range. Merges still need rev-list to include their side history.
     let commits = if let ([update], [excluded]) = (updates, excluded)
-        && let Ok(oid) = gix_hash::ObjectId::from_hex(update.new_sha.as_bytes())
-        && let Ok(parent) = gix_hash::ObjectId::from_hex(excluded.as_bytes())
-        && let Ok(Some(child)) = database.try_find(&oid, &mut buffer)
-        && child.kind == gix_object::Kind::Commit
-        && child.verify_checksum(&oid).is_ok()
-        && let Ok(commit) = gix_object::CommitRef::from_bytes(child.data, gix_hash::Kind::Sha1)
-        && commit.parents().eq([parent])
+        && let Some(commits) = direct_commit_range(database, &update.new_sha, excluded, &mut buffer)
     {
-        vec![oid]
+        commits
     } else {
         // Walk every incoming commit, including side parents. First-parent
         // differences alone at the merge tip can omit entire side trees.

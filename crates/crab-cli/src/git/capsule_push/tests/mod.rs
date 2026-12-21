@@ -617,6 +617,9 @@ fn direct_parent_proves_fast_forward() {
     git(source.path(), &["merge", "--no-ff", "--no-edit", "side"]);
     let merge = git(source.path(), &["rev-parse", "HEAD"]);
 
+    // This side branch forked before the excluded child. Its parent must
+    // not be packed as newly introduced history.
+    assert!(direct_commit_range(&objects, &merge, &child, &mut Vec::new()).is_none());
     assert!(has_direct_parent(&objects, &child, &merge));
     assert!(has_direct_parent(&objects, &second_parent, &merge));
     assert_eq!(
@@ -2690,6 +2693,19 @@ fn small_pack_includes_merge_side_history_and_declines_hidden_pointers() {
         git(repo, &["checkout", "-B", "main", &first]);
         git(repo, &["merge", "--no-ff", "-m", "merge", label]);
         let tip = git(repo, &["rev-parse", "HEAD"]);
+        let range = direct_commit_range(
+            &local_objects(&repo.join(".git")).unwrap(),
+            &tip,
+            &first,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            range.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            git(repo, &["rev-list", &tip, &format!("^{first}")])
+                .lines()
+                .collect::<Vec<_>>()
+        );
         let mut objects = Some(small_pack::Objects::default());
         let cancel = CancellationToken::new();
         let pointers = incoming_native_candidates(
