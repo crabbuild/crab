@@ -588,6 +588,31 @@ fn missing_remote_tip_requests_refresh_instead_of_internal_failure() {
 }
 
 #[test]
+fn branch_prefetch_preserves_annotated_tag_peeling() {
+    let source = tempfile::tempdir().unwrap();
+    let repo = source.path();
+    git(repo, &["init", "--initial-branch=main"]);
+    git(repo, &["config", "user.name", "Crab Test"]);
+    git(repo, &["config", "user.email", "crab@example.invalid"]);
+    let parent = commit(repo, "parent");
+    let tip = commit(repo, "tip");
+    git(repo, &["tag", "-a", "release", "-m", "release"]);
+    let open = |src: &str| {
+        let spec = PushSpec {
+            force: false,
+            src: src.to_owned(),
+            dst: "refs/heads/main".to_owned(),
+        };
+        LocalSources::open(Some(repo.join(".git")), &[spec], true).unwrap()
+    };
+    let branch = open(&tip);
+    assert!(branch.peeled.is_empty());
+    assert!(has_direct_parent(&branch.database, &parent, &tip));
+    let tag = "refs/tags/release";
+    assert_eq!(open(tag).peeled[tag], tip);
+}
+
+#[test]
 fn direct_parent_proves_fast_forward() {
     let source = tempfile::tempdir().expect("source repository");
     git(source.path(), &["init", "--initial-branch=main"]);

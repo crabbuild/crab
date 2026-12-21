@@ -231,7 +231,7 @@ async fn push_in_batches(
                 let git_dir = config.git_dir.clone();
                 let spec = specs[0].clone();
                 let local =
-                    tokio::task::spawn_blocking(move || LocalSources::open(git_dir, &[spec]));
+                    tokio::task::spawn_blocking(move || LocalSources::open(git_dir, &[spec], true));
                 let (remote, local) = tokio::join!(resume_branch(&layout, name), local);
                 let resumed = remote?;
                 sources = Some(local.map_err(std::io::Error::other)??);
@@ -502,7 +502,7 @@ struct LocalSources {
 }
 
 impl LocalSources {
-    fn open(git_dir: Option<PathBuf>, specs: &[PushSpec]) -> Result<Self> {
+    fn open(git_dir: Option<PathBuf>, specs: &[PushSpec], prefetch: bool) -> Result<Self> {
         let git_dir = git_dir.map_or_else(super::discover::discover_git_dir, Ok)?;
         let common_git_dir = super::discover::resolve_common_dir(&git_dir);
         let source_names = specs
@@ -512,15 +512,24 @@ impl LocalSources {
             .collect::<Vec<_>>();
         // Keep the physical pack indexes open across ancestry, exclusion and
         // pointer checks within one push. Never carry this handle across updates.
-        let database = local_objects(&common_git_dir)?;
+        let mut database = local_objects(&common_git_dir)?;
         let source_oids = crab_git::ref_resolve::resolve_refs_batch_at(&git_dir, &source_names)?;
-        let peeled = crab_git::tag::peeled_revision_targets_at(
-            &common_git_dir,
-            &source_oids
-                .iter()
-                .map(|(name, oid)| (name.clone(), oid.clone()))
-                .collect(),
-        )?;
+        let peeled = if prefetch
+            && let [spec] = specs
+            && let Some(source) = source_oids.get(&spec.src)
+            && let Ok(oid) = gix_hash::ObjectId::from_hex(source.as_bytes())
+            && small_pack::prime_branch(&mut database, oid)
+        {
+            BTreeMap::new()
+        } else {
+            crab_git::tag::peeled_revision_targets_at(
+                &common_git_dir,
+                &source_oids
+                    .iter()
+                    .map(|(name, oid)| (name.clone(), oid.clone()))
+                    .collect(),
+            )?
+        };
         Ok(Self {
             git_dir,
             common_git_dir,
@@ -600,7 +609,7 @@ async fn run_inner(
         peeled,
     } = match sources {
         Some(sources) => sources,
-        None => LocalSources::open(config.git_dir.clone(), specs)?,
+        None => LocalSources::open(config.git_dir.clone(), specs, false)?,
     };
     let hidden = hidden_ref_matcher(hidden_ref_patterns)?;
     let root = base.record().root();

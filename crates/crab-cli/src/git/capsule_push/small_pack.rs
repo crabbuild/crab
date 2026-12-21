@@ -6,6 +6,7 @@ use crab_git::pack_stream::{
     PackResolver, PackScanner, ResolvedObject, StreamLimits, WindowedSource,
 };
 use gix_hash::ObjectId;
+use gix_object::{Find, FindHeader, Kind};
 use std::collections::BTreeMap;
 use std::io::Error;
 use tokio_util::sync::CancellationToken;
@@ -16,6 +17,64 @@ const MAX_OBJECTS: u32 = 1024;
 const MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACK_BYTES: u64 = 4 * 1024 * 1024;
+
+// Ancestry, exclusion and pointer checks reuse the same physical commits
+// and root trees. Keep only this push's first four small graph objects.
+const MAX_BRANCH_OBJECT_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct BranchCache(Vec<(ObjectId, Kind, Vec<u8>)>);
+
+impl gix_pack::cache::Object for BranchCache {
+    fn put(&mut self, id: ObjectId, kind: Kind, data: &[u8]) {
+        if self.0.len() < 4
+            && data.len() <= MAX_BRANCH_OBJECT_BYTES
+            && matches!(kind, Kind::Commit | Kind::Tree)
+        {
+            self.0.push((id, kind, data.to_vec()));
+        }
+    }
+
+    fn get(&mut self, id: &ObjectId, out: &mut Vec<u8>) -> Option<Kind> {
+        let (_, kind, data) = self.0.iter().find(|(oid, _, _)| oid == id)?;
+        out.clear();
+        out.extend_from_slice(data);
+        Some(*kind)
+    }
+}
+
+pub(super) fn prime_branch(database: &mut gix_odb::Handle, tip: ObjectId) -> bool {
+    database.set_object_cache(|| Box::<BranchCache>::default());
+    let mut buf = Vec::new();
+    let Ok(Some(object)) = database.try_find(&tip, &mut buf) else {
+        return false;
+    };
+    if object.kind != Kind::Commit || object.verify_checksum(&tip).is_err() {
+        return false;
+    }
+    // A verified commit cannot peel as a tag. Its first parent is only a
+    // prefetch hint while the grant is in flight. All checks below still
+    // use the authenticated remote tip and verify the bytes they consume.
+    let decode = |data: &[u8]| {
+        let commit = gix_object::CommitRef::from_bytes(data, gix_hash::Kind::Sha1).ok()?;
+        Some((commit.tree(), commit.parents().next()))
+    };
+    let small = |oid: &ObjectId| matches!(database.try_header(oid), Ok(Some(header)) if header.size <= MAX_BRANCH_OBJECT_BYTES as u64);
+    if let Some((tree, Some(parent))) = decode(object.data)
+        && small(&parent)
+        && let Ok(Some(previous)) = database.try_find(&parent, &mut buf)
+        && previous.kind == Kind::Commit
+        && previous.verify_checksum(&parent).is_ok()
+        && let Some((old, _)) = decode(previous.data)
+        && old != tree
+        && small(&tree)
+        && small(&old)
+    {
+        let _ = database.try_find(&tree, &mut buf);
+        let _ = database.try_find(&old, &mut buf);
+    }
+    true
+}
 
 #[derive(Default)]
 pub(super) struct Objects {
