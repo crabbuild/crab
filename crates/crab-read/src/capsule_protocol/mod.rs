@@ -2897,17 +2897,21 @@ pub async fn install_layered_git_packs_from_store_sources_selected(
     cancel: &CancellationToken,
 ) -> Result<Vec<PathBuf>> {
     let selection = LayeredInstallSelection::Maintenance(selected);
-    // Publishing a consolidation requires source bytes from the selected bucket.
-    let origin = StoreLayout::with_global_prefix(
-        router.store().clone().without_cdn_route(),
-        router.repo_prefix().to_owned(),
-        router.global_prefix().to_owned(),
-    );
+    // Consolidation accepts only the selected bucket. Direct readers can
+    // reuse whole runs verified there during this capture. Routed readers
+    // must discard the edge and its retention before opening any window.
+    let origin = router.store().cdn_binding().is_some().then(|| {
+        StoreLayout::with_global_prefix(
+            router.store().clone().without_cdn_route(),
+            router.repo_prefix().to_owned(),
+            router.global_prefix().to_owned(),
+        )
+    });
     install_layered_git_packs_from_store_selected_with_sources(
         sources,
         additional_sources,
         capsules,
-        &origin,
+        origin.as_ref().unwrap_or(router),
         git_dir,
         max_input_bytes,
         selection,

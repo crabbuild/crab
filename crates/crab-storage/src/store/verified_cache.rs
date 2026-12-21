@@ -45,6 +45,7 @@ struct Key {
 enum Unit {
     Range(Range<u64>),
     Listed([u8; 32]),
+    Capsule,
 }
 
 #[derive(Clone)]
@@ -136,7 +137,116 @@ impl VerifiedReadCache {
     }
 }
 
+// A shared leaf can be reached concurrently through several ref histories.
+// Reserve once per key, including failed attempts, to bound sparse read-ahead.
+pub(super) struct CapsuleReads {
+    remaining: usize,
+    bodies: HashMap<Key, (u64, Arc<tokio::sync::OnceCell<Bytes>>)>,
+}
+
+impl crate::StoreLayout<Store> {
+    /// Coalesce history, admission, index and payload reads for small immutable runs.
+    /// The caller still validates each requested section against its descriptor.
+    pub fn retain_capsule<'a>(
+        &'a self,
+        hash: &'a str,
+        size: u64,
+    ) -> BoxFuture<'a, crate::Result<()>> {
+        // This path is nested inside buffered ref walks on the push stack.
+        Box::pin(async move {
+            let store = self.store();
+            let Some(cache) = &store.capsule_reads else {
+                return Ok(());
+            };
+            if size > 256 * 1024 {
+                return Ok(());
+            }
+            let path = self.capsule_path(hash);
+            let Some(key) = store.capsule_key(&path) else {
+                return Ok(());
+            };
+            store.check_cached_read(&path).await?;
+            let cell = {
+                let Ok(mut cache) = cache.lock() else {
+                    return Ok(());
+                };
+                if let Some((expected, cell)) = cache.bodies.get(&key) {
+                    if *expected != size {
+                        return Err(StorageError::CorruptObject {
+                            path: path.to_string(),
+                            reason: "conflicting lengths for the same immutable capsule".into(),
+                        });
+                    }
+                    Arc::clone(cell)
+                } else {
+                    let Some(remaining) =
+                        cache
+                            .remaining
+                            .checked_sub(weight(&key, size as usize, None))
+                    else {
+                        return Ok(());
+                    };
+                    cache.remaining = remaining;
+                    let cell = Arc::new(tokio::sync::OnceCell::new());
+                    cache.bodies.insert(key, (size, Arc::clone(&cell)));
+                    cell
+                }
+            };
+            // A cancelled or failed initializer leaves the cell empty. Never
+            // publish a slice of a rejected body to another reader.
+            cell.get_or_try_init(|| async {
+                let (bytes, _) = store.get_with_etag_bounded(&path, size).await?;
+                if bytes.len() as u64 != size || blake3::hash(&bytes).to_hex().as_str() != hash {
+                    return Err(StorageError::CorruptObject {
+                        path: path.to_string(),
+                        reason: "capsule body does not match its immutable pointer".into(),
+                    });
+                }
+                Ok(Bytes::copy_from_slice(&bytes))
+            })
+            .await?;
+            Ok(())
+        })
+    }
+}
+
 impl Store {
+    /// Retain small hash-verified runs for one fetch or maintenance operation.
+    #[must_use]
+    pub fn with_capsule_read_ahead(mut self) -> Self {
+        self.capsule_reads = Some(Arc::new(Mutex::new(CapsuleReads {
+            remaining: 64 * 1024 * 1024,
+            bodies: HashMap::new(),
+        })));
+        self
+    }
+
+    fn capsule_key(&self, path: &Path) -> Option<Key> {
+        if self.cdn.is_some() {
+            return None;
+        }
+        self.transport_key(path, Unit::Capsule)
+    }
+
+    /// Return a hash-verified body retained by this operation after checking current authority.
+    /// Consumers must still validate their own source size and section descriptors.
+    pub async fn retained_capsule(&self, path: &Path) -> crate::Result<Option<Bytes>> {
+        let Some(cache) = &self.capsule_reads else {
+            return Ok(None);
+        };
+        let Some(key) = self.capsule_key(path) else {
+            return Ok(None);
+        };
+        let bytes = cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.bodies.get(&key)?.1.get().cloned());
+        if bytes.is_some() {
+            self.check_cached_read(path).await?;
+        }
+        Ok(bytes)
+    }
+
     /// Retain small verified ranges and identity-bound bodies from this store and its clones.
     ///
     /// Only reads with a bound transport target are retained. CDN routes keep
@@ -333,16 +443,17 @@ impl Store {
 
     fn cache_key(&self, path: &Path, unit: Unit) -> Option<(&VerifiedReadCache, Key)> {
         let cache = self.verified_reads.as_ref()?;
+        Some((cache, self.transport_key(path, unit)?))
+    }
+
+    fn transport_key(&self, path: &Path, unit: Unit) -> Option<Key> {
         // Routed and staged prefixes carry no transport proof.
         let target = self.read_prefix_target_identity(path)?;
-        Some((
-            cache,
-            Key {
-                transport: (self.immutable_cache_identity, *target),
-                path: path.clone(),
-                unit,
-            },
-        ))
+        Some(Key {
+            transport: (self.immutable_cache_identity, *target),
+            path: path.clone(),
+            unit,
+        })
     }
 }
 

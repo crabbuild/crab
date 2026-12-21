@@ -100,7 +100,24 @@ pub async fn initialize(
     repository_id: &str,
     head: &str,
 ) -> Result<RootSnapshot> {
-    let record = RootRecord::encode(RepositoryRoot::initial(repository_id, head)?)?;
+    initialize_root(router, RepositoryRoot::initial(repository_id, head)?).await
+}
+
+/// Create a linked-ref root or return the existing winner without converting it.
+/// Callers requesting a specific format must check the winning root.
+pub async fn initialize_linked(
+    router: &StoreLayout<Store>,
+    repository_id: &str,
+    head: &str,
+) -> Result<RootSnapshot> {
+    initialize_root(router, RepositoryRoot::initial_linked(repository_id, head)?).await
+}
+
+async fn initialize_root(
+    router: &StoreLayout<Store>,
+    root: RepositoryRoot,
+) -> Result<RootSnapshot> {
+    let record = RootRecord::encode(root)?;
     match load_root(router).await {
         Ok(existing) => return Ok(existing),
         Err(crab_metadata::error::MetadataError::Storage {
@@ -677,14 +694,16 @@ async fn prepare_leaf(
     let root = base.record().root();
     let snapshots = futures_util::stream::iter(transaction.edits().iter().cloned().map(|edit| {
         let captured = push_ref_head_bases.get(edit.ref_name()).cloned();
-        async move {
+        // A head may rebase across linked history and load a whole run. Keep
+        // that future off the buffered publisher's stack even for inline refs.
+        Box::pin(async move {
             match captured {
                 Some(captured) => {
                     read_ref_head_from_capture(router, root, edit.ref_name(), captured).await
                 }
                 None => read_ref_head(router, root, edit.ref_name()).await,
             }
-        }
+        })
     }))
     .buffered(REF_PREPARATION_CONCURRENCY)
     .try_collect::<Vec<_>>()

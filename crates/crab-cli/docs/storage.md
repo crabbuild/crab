@@ -83,8 +83,8 @@ the upgraded tools for other control format changes as well.
 
 Experimental root format 3 keeps each new ref head within 4 KiB. It moves
 Git packing of historical runs and catalog checkpointing to `crab repack`.
-It needs no background service. Cold reads follow one additional history
-page per three older updates until the last checkpoint.
+It needs no background service. Readers follow one history page per three
+older updates until the last checkpoint.
 
 In an existing checkout, protocol v2 can list tips and finish an unchanged
 fetch without reading these pages. A fetch or pull that needs objects uses
@@ -94,9 +94,30 @@ the evidence on reuse. For a single advertised ref, small visibility
 sections can share one read across header and full-section verification.
 Read admission and mutable discovery still contact storage.
 
-**Older clients cannot open format 3.** Use a standalone test repository
-with format 2 and a complete backup. Keep managed, protected and active-active
+In addition to that range cache, direct fetches and applied repacks can
+reuse an authenticated capsule for
+history, Git metadata and pack data. Each operation admits up to 64 MiB of
+read-ahead, including cache overhead, for capsules up to 256 KiB each. This
+reduces requests on long runs of small pushes. A selective read can transfer
+extra bytes. Larger capsules retain range reads. The cache expires with the
+operation and never supplies mutable refs or credentials.
+
+**Older clients cannot open format 3.** Keep managed, protected and replicated
 repositories on format 2. There is no in-place downgrade.
+
+For a new standalone test remote, run the following from a Git checkout,
+replacing the bucket and prefix with an unused location.
+
+```sh
+crab init --linked-refs crab://bucket/new-repository
+crab recover history upgrade-format --linked-refs --json
+```
+
+The preview reports format 3. Initialization writes the linked root directly.
+An existing remote in a different format fails the explicit request without
+changing its root. Run `crab repack` separately between batches.
+
+For an existing format 2 test repository, take a complete backup first.
 
 1. Follow the [offline upgrade precautions](../../../crab/docs/guides/repository-recovery.md#offline-storage-format-upgrade).
    Stop every writer and upgrade all readers and maintenance tools.

@@ -180,6 +180,7 @@ pub struct Store {
     cdn: Option<Arc<crate::cdn::CdnRoute>>,
     capsule_control_cache: Option<Arc<dyn crate::cdn::CapsuleControlCache>>,
     verified_reads: Option<VerifiedReadCache>,
+    capsule_reads: Option<Arc<Mutex<verified_cache::CapsuleReads>>>,
     pub(crate) read_authorization: Option<crate::read_authorization::BoundReadAuthorization>,
     direct_read_admissions: Vec<Arc<dyn crate::ReadAdmission>>,
     read_byte_observer: Option<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -247,6 +248,7 @@ impl Store {
             cdn: None,
             capsule_control_cache: None,
             verified_reads: None,
+            capsule_reads: None,
             read_authorization: None,
             direct_read_admissions: Vec::new(),
             read_byte_observer: None,
@@ -301,6 +303,7 @@ impl Store {
             cdn: None,
             capsule_control_cache: None,
             verified_reads: None,
+            capsule_reads: None,
             read_authorization: None,
             direct_read_admissions: Vec::new(),
             read_byte_observer: None,
@@ -1778,6 +1781,12 @@ impl Store {
     /// Returns [`StorageError::NotFound`] if `path` does not exist, or
     /// the backend's error if the range is unsatisfiable.
     pub async fn range_get(&self, path: &Path, range: Range<u64>) -> Result<Bytes> {
+        if let Some(body) = self.retained_capsule(path).await?
+            && range.start < range.end
+            && range.end <= body.len() as u64
+        {
+            return Ok(body.slice(range.start as usize..range.end as usize));
+        }
         let large_range = range
             .end
             .checked_sub(range.start)

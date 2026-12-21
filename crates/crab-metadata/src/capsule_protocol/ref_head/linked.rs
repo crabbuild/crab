@@ -88,6 +88,7 @@ async fn page(
     name: &str,
     leaf: &CapsulePointer,
 ) -> Result<Vec<CapsulePointer>> {
+    layout.retain_capsule(leaf.hash(), leaf.size()).await?;
     let path = layout.capsule_path(leaf.hash());
     let limit = super::super::run::MAX_RUN_FOOTER_BYTES as u64 + CapsuleRunControl::trailer_bytes();
     let start = leaf.control_offset().max(leaf.size().saturating_sub(limit));

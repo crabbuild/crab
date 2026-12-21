@@ -846,23 +846,25 @@ async fn run_inner(
             result = capture => result?,
         }
     };
-    let intent_git_dir = common_git_dir.clone();
-    let intent_updates = updates.clone();
-    let intent_literals = literals.clone();
-    let intent_cancel = cancel.clone();
-    let intent_maximum = config.receive_max_input_size;
-    tokio::task::spawn_blocking(move || {
-        verify_literal_intent(
-            &intent_git_dir,
-            &intent_updates,
-            &intent_literals,
-            &admitted,
-            intent_maximum,
-            &intent_cancel,
-        )
-    })
-    .await
-    .map_err(std::io::Error::other)??;
+    if !literals.is_empty() {
+        let intent_git_dir = common_git_dir.clone();
+        let intent_updates = updates.clone();
+        let intent_literals = literals.clone();
+        let intent_cancel = cancel.clone();
+        let intent_maximum = config.receive_max_input_size;
+        tokio::task::spawn_blocking(move || {
+            verify_literal_intent(
+                &intent_git_dir,
+                &intent_updates,
+                &intent_literals,
+                &admitted,
+                intent_maximum,
+                &intent_cancel,
+            )
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+    }
     let prepared = if let Some(pack) = small_pack {
         pack
     } else {
@@ -1672,6 +1674,15 @@ fn local_objects(git_dir: &Path) -> std::io::Result<gix_odb::Handle> {
             ..Default::default()
         },
     )
+    // Reuse decoded delta bases across adjacent merge trees on the same
+    // bounded handle. Every candidate still passes its checksum.
+    .map(|objects| {
+        objects.with_pack_cache(|| {
+            Box::new(gix_pack::cache::lru::MemoryCappedHashmap::new(
+                GENERATED_INSPECTION_CACHE_BYTES,
+            ))
+        })
+    })
 }
 
 fn is_ancestor(

@@ -2749,7 +2749,10 @@ async fn linked_refs_recover_across_checkpoint_races_and_gc() {
     git(repo, &["init", "-b", "main"]);
     git(repo, &["config", "user.name", "Writer"]);
     git(repo, &["config", "user.email", "writer@example.invalid"]);
-    let store = crate::storage::store::Store::new(Arc::new(InMemory::new()));
+    let backend = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+    ));
+    let store = crate::storage::store::Store::new(backend.clone());
     let router = crate::storage::StoreLayout::new(store.clone(), "repos/history".into());
     let layout =
         crab_storage::StoreLayout::new(store.as_storage().clone(), router.repo_prefix().into());
@@ -2831,6 +2834,41 @@ async fn linked_refs_recover_across_checkpoint_races_and_gc() {
     assert_eq!(current.refs()[dst], tip);
     assert_eq!(current.capsule_count().unwrap(), 8);
     assert_eq!(frozen.capsule_count().unwrap(), 5);
+    // Crossing history pages must not reopen a leaf for each admission section.
+    let reader = crab_storage::StoreLayout::new(
+        layout
+            .store()
+            .clone()
+            .with_target_identity([3; 32])
+            .with_capsule_read_ahead(),
+        layout.repo_prefix().to_owned(),
+    );
+    backend.reset();
+    let capture = Box::pin(
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::from_root(
+            reader,
+            crab_metadata::capsule_protocol::load_root(&layout)
+                .await
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let view = Box::pin(capture.tip_bound_control_view(limits))
+        .await
+        .unwrap();
+    Box::pin(view.tip_bound_transitions(&[dst.to_owned()]))
+        .await
+        .unwrap();
+    let reads = backend.requests();
+    for pointer in current.capsule_run_pointers() {
+        let path = layout.capsule_path(pointer.hash());
+        assert_eq!(
+            reads.iter().filter(|r| r.location == path.as_ref()).count(),
+            1,
+            "{path}"
+        );
+    }
     let snapshot = current.git_snapshot().unwrap();
     // Age all objects beyond grace so only genuine reachability protects them.
     let scan = repository_gc::plan(

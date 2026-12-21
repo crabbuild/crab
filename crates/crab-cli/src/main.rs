@@ -123,6 +123,9 @@ enum Cmd {
         /// Bucket-GC listing policy configured locally for this operator.
         #[arg(long, value_name = "PROFILE", value_parser = ["adaptive", "cost", "latency"])]
         gc_list_profile: Option<String>,
+        /// Create a standalone format 3 remote with linked refs and separate repacking.
+        #[arg(long, requires = "url", conflicts_with = "mirror")]
+        linked_refs: bool,
         /// Enable mirror mode: sync large files to Crab transparently on push.
         /// Value is the name of the existing git remote (typically "origin").
         #[arg(long)]
@@ -3360,6 +3363,7 @@ async fn run_cli_stub(
             url,
             storage_provider,
             gc_list_profile,
+            linked_refs,
             mirror,
             json,
             jsonl,
@@ -3392,6 +3396,7 @@ async fn run_cli_stub(
                                 mode,
                                 storage_provider.clone(),
                                 gc_list_profile,
+                                linked_refs,
                             )
                             .await?;
                             // Sync .gitattributes with [track] patterns from crab.toml
@@ -3461,6 +3466,7 @@ async fn run_cli_stub(
                 mode,
                 storage_provider,
                 gc_list_profile,
+                linked_refs,
             )
             .await?;
 

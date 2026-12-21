@@ -483,6 +483,9 @@ async fn load_run_suffix(
     pointer: &super::CapsulePointer,
 ) -> Result<CapsuleRunControl> {
     super::root::validate_capsule_pointer(pointer)?;
+    router
+        .retain_capsule(pointer.hash(), pointer.size())
+        .await?;
     let path = router.capsule_path(pointer.hash());
     router
         .store()
@@ -568,6 +571,9 @@ pub(super) async fn load_run_git_control(
     read_ahead: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<(CapsuleRunControl, Vec<CapsuleControl>)> {
     super::root::validate_capsule_pointer(pointer)?;
+    router
+        .retain_capsule(pointer.hash(), pointer.size())
+        .await?;
     let path = router.capsule_path(pointer.hash());
     // A publication leaf can share one control read with its small admission
     // pages. Compacted histories retain selected-member paging.

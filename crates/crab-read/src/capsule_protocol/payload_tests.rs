@@ -104,3 +104,53 @@ async fn layered_payload_cdn_verifies_the_window_before_returning_staged_files()
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn retained_pack_window_rechecks_size_and_section_hash_without_a_second_get() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_target_identity([1; 32])
+        .with_read_request_observer(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }))
+        .with_capsule_read_ahead();
+    let layout = StoreLayout::new(store, "repo".to_owned());
+    let bytes = Bytes::from_static(b"prefix-pack-tail");
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    let path = layout.capsule_path(&hash);
+    layout.store().create_strict(&path, bytes).await.unwrap();
+    layout.retain_capsule(&hash, 16).await.unwrap();
+    let directory = Arc::new(tempfile::tempdir().unwrap());
+    let cancel = CancellationToken::new();
+    for (size, expected, valid) in [
+        (16, b"pack", true),
+        (15, b"pack", false),
+        (16, b"fake", false),
+    ] {
+        let window = Window {
+            path: path.clone(),
+            range: 7..11,
+            source_size: size,
+            sections: vec![Section {
+                member: 0,
+                kind: SectionKind::Pack,
+                range: PackRange::new(7, expected).unwrap(),
+            }],
+        };
+        let result = read_origin_window(layout.store(), &window, &directory, &cancel).await;
+        if valid {
+            let pack = result
+                .unwrap()
+                .pack(0)
+                .unwrap()
+                .materialize(directory.path())
+                .unwrap();
+            assert_eq!(std::fs::read(pack).unwrap(), b"pack");
+        } else {
+            assert!(matches!(result, Err(ReadError::CorruptObject { .. })));
+        }
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+}

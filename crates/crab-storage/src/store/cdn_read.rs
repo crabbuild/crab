@@ -172,6 +172,7 @@ impl Store {
         self.cdn = None;
         self.capsule_control_cache = None;
         self.verified_reads = None;
+        self.capsule_reads = None;
         self
     }
 

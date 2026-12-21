@@ -239,14 +239,31 @@ async fn read_origin_window(
     if cancel.is_cancelled() {
         return Err(ReadError::Cancelled);
     }
-    let (meta, actual, body) = store
-        .get_parallel_range_stream(&window.path, window.range.clone(), None, cancel)
-        .await
-        .map_err(|error| match error {
-            crab_storage::StorageError::Cancelled => ReadError::Cancelled,
-            other => other.into(),
-        })?;
-    if actual != window.range || meta.size != window.source_size {
+    // Retained runs already passed the whole-object hash. Feed the exact
+    // window through the same section validation and cancellation path.
+    let (size, actual, body) = if let Some(bytes) = store.retained_capsule(&window.path).await? {
+        let range = &window.range;
+        if range.start >= range.end || range.end > bytes.len() as u64 {
+            return Err(corrupt_path(
+                window.path.to_string(),
+                "invalid retained capsule range",
+            ));
+        }
+        let chunk = bytes.slice(range.start as usize..range.end as usize);
+        let body: crab_storage::store::StorageByteStream =
+            Box::pin(futures_util::stream::once(async move { Ok(chunk) }));
+        (bytes.len() as u64, range.clone(), body)
+    } else {
+        let (meta, actual, body) = store
+            .get_parallel_range_stream(&window.path, window.range.clone(), None, cancel)
+            .await
+            .map_err(|error| match error {
+                crab_storage::StorageError::Cancelled => ReadError::Cancelled,
+                other => other.into(),
+            })?;
+        (meta.size, actual, body)
+    };
+    if actual != window.range || size != window.source_size {
         return Err(corrupt_path(
             window.path.to_string(),
             "layered source size or range differs from its descriptor",

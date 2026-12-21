@@ -892,6 +892,11 @@ where
                         &cache.config().cache,
                         selected.router.repo_prefix(),
                     );
+                    let stateless_store = if selected.capsule_root.record().root().linked_refs() {
+                        stateless_store.with_capsule_read_ahead()
+                    } else {
+                        stateless_store
+                    };
                     let result = crate::git::upload_pack_wire::serve(
                         &mut reader,
                         &mut writer,
@@ -2684,11 +2689,12 @@ async fn capsule_read_capture<'a>(
     cache_max_bytes: Option<u64>,
 ) -> Result<&'a crab_read::capsule_protocol::CapsuleRepositoryCapture> {
     if captured.is_none() {
+        let mut store = router.store().as_storage().clone();
+        if root.record().root().linked_refs() {
+            store = store.with_capsule_read_ahead();
+        }
         let layout = crab_storage::StoreLayout::with_global_prefix(
-            crab_cache_store::cache_capsule_controls(
-                router.store().as_storage().clone(),
-                cache_max_bytes,
-            ),
+            crab_cache_store::cache_capsule_controls(store, cache_max_bytes),
             router.repo_prefix().to_owned(),
             router.global_prefix().to_owned(),
         );
@@ -2931,9 +2937,12 @@ async fn fetch_capsule_packs(
     // legacy fetch future's worker stack. Classic shallow fetches do not need
     // the layered path, but the compiler otherwise gives both paths the same
     // large async frame and can overflow Tokio's default test worker stack.
+    // The captured transport also holds the verified runs used by admission.
+    let captured_store =
+        crate::storage::store::Store::from_storage(capture.layout().store().clone());
     return Box::pin(fetch_capsule_incremental_packs(
         &view,
-        store,
+        &captured_store,
         router,
         entries,
         config,

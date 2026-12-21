@@ -77,8 +77,12 @@ pub async fn run_repack_from_root(
     let started = Instant::now();
     check_cancelled(cancel)?;
     let router = StoreLayout::new(store.clone(), prefix.to_owned());
+    let mut origin = store.as_storage().clone();
+    if !dry_run && root.record().root().linked_refs() {
+        origin = origin.with_capsule_read_ahead();
+    }
     let layout = crab_storage::StoreLayout::with_global_prefix(
-        store.as_storage().clone(),
+        origin,
         router.repo_prefix().to_owned(),
         router.global_prefix().to_owned(),
     );
