@@ -19,7 +19,9 @@ export default defineConfig({
     rolldownOptions: {
       output: {
         codeSplitting: {
-          groups: [{ name: "monaco", test: /[\\/]node_modules[\\/]monaco-editor[\\/]/ }],
+          // Keep Vite's shared preload helper out of the editor chunk.
+          // Otherwise every dynamic import pulls Monaco into startup.
+          groups: [{ name: "monaco", includeDependenciesRecursively: false, test: /[\\/]node_modules[\\/]monaco-editor[\\/]/ }],
         },
       },
     },

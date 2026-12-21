@@ -1,3 +1,4 @@
+import "../lib/monaco-env";
 import { declarationEnd } from "../lib/agent-context";
 import { fetchLspDocumentSymbols } from "../lib/lsp-document-symbols";
 import { origin, snapshotOrigin, useAgent, type Snapshot } from "../lib/agent-composer";
@@ -7,7 +8,7 @@ import * as monaco from "monaco-editor";
 import { languageForPath } from "../lib/language";
 import { useSettings } from "../settings";
 import { useEffectiveTheme } from "../hooks/useEffectiveTheme";
-import { isShikiWired, initShikiMonaco, loadTheme } from "../lib/shiki-monaco";
+import { isShikiWired, initShikiMonaco } from "../lib/shiki-monaco";
 import { useLspClient } from "../lib/lsp-registry";
 import { deriveEditorOptions } from "../lib/lsp-editor-options";
 
@@ -304,40 +305,15 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
     });
   }, [line, path]);
 
-  // Theme changes.
+  // The first editor can mount before Shiki. Do not apply a stale theme
+  // if the user switches appearance while the grammars are loading.
   useEffect(() => {
-    if (!editorRef.current) return;
-    const themeId = effective === "light" ? editorThemeLight : editorThemeDark;
-    // Load the theme if not already loaded, then apply.
-    if (isShikiWired()) {
-      loadTheme(themeId).then((id) => {
-        monaco.editor.setTheme(id);
-      });
-    } else {
-      monaco.editor.setTheme(themeFor(effective, editorThemeDark, editorThemeLight));
-    }
-  }, [effective, editorThemeDark, editorThemeLight]);
-
-  // Once Shiki finishes loading, switch to its theme and re-tokenize.
-  useEffect(() => {
-    if (isShikiWired()) {
-      if (editorRef.current) {
-        const themeId = effective === "light" ? editorThemeLight : editorThemeDark;
-        loadTheme(themeId).then((id) => {
-          monaco.editor.setTheme(id);
-        });
-      }
-      return;
-    }
-    initShikiMonaco().then(() => {
-      if (editorRef.current) {
-        const themeId = effective === "light" ? editorThemeLight : editorThemeDark;
-        loadTheme(themeId).then((id) => {
-          monaco.editor.setTheme(id);
-        });
-      }
+    let active = true;
+    void initShikiMonaco().then(() => {
+      if (active && editorRef.current) monaco.editor.setTheme(effective === "light" ? editorThemeLight : editorThemeDark);
     });
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => { active = false; };
+  }, [effective, editorThemeDark, editorThemeLight]);
 
   // Editor options that can change at runtime.
   useEffect(() => {

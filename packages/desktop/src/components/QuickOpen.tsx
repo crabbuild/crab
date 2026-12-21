@@ -37,11 +37,11 @@ export function QuickOpen({ entries, open, onClose, onPick }: Props) {
   }, [open]);
 
   const matches = useMemo(() => {
-    if (!entries) return [];
+    if (!open || !entries) return [];
     const pool = entries.filter((e) => e.kind !== "dir" && e.kind !== "submodule");
     if (!query.trim()) return pool.slice(0, 40);
     return fuzzyRank(pool, query.trim().toLowerCase()).slice(0, 40);
-  }, [entries, query]);
+  }, [open, entries, query]);
 
   if (!open) return null;
 

@@ -15,7 +15,7 @@ import { ExplorerToolbar } from "../components/WorkspaceShell";
 import { FileTree } from "../components/FileTree";
 import { TransferDropZone } from "../components/ssh/TransferDropZone";
 import { useFileTransfers } from "../hooks/useFileTransfers";
-import { getWatchPath, useFileWatcher } from "../hooks/useFileWatcher";
+import type { useRepositoryListing } from "../hooks/useRepositoryListing";
 import { useRepoCapabilities } from "../hooks/useRepoCapabilities";
 import { DirEntry, HydrationEntry, mainProcess, RefEntry, rpc } from "../ipc";
 import { useActiveRepoKey, useSession } from "../lib/session-context";
@@ -24,6 +24,7 @@ import { OpenRepo } from "../state";
 interface Props {
   repo: OpenRepo;
   rev: string | null;
+  listing: ReturnType<typeof useRepositoryListing>;
   onChangeRev: (rev: string | null) => void;
   onOpenFile: (path: string, entry: DirEntry) => void;
   activePath: string | null;
@@ -47,6 +48,7 @@ interface Props {
 export const ExplorerView = memo(function ExplorerView({
   repo,
   rev,
+  listing: { entries, loading, error, refresh: refreshListing },
   onChangeRev,
   onOpenFile,
   gitStatus,
@@ -56,26 +58,24 @@ export const ExplorerView = memo(function ExplorerView({
   const sessionManager = useSession();
   const repoPath = useActiveRepoKey();
 
-  const [refs, setRefs] = useState<RefEntry[] | null>(null);
-  const selection = useMemo(() => ({
-    repoId: repo.repo_id,
-    sessionId: repo.native_session_id,
-    rev,
-  }), [repo.repo_id, repo.native_session_id, rev]);
-  const [listing, setListing] = useState<{
-    selection: typeof selection;
-    entries: DirEntry[] | null;
-    loading: boolean;
-    error: string | null;
-  } | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
-  // Retained paths belong to one repository/session/revision; never display
-  // another selection's list while its request or effect cleanup is pending.
-  const currentListing = listing?.selection === selection ? listing : null;
-  const entries = currentListing?.entries ?? null;
-  const loading = currentListing?.loading ?? Boolean(selection.sessionId);
-  const error = currentListing?.error ?? null;
+  const session = repo.native_session_id;
+  const [catalog, setCatalog] = useState<{ session: string; refs: RefEntry[] }>();
+  const refs = catalog?.session === session ? catalog.refs : undefined;
   const filtersId = useId();
+  // Warm the editor after the tree paints so the first file click can
+  // reuse it without delaying startup or terminal-only sessions.
+  const hasFiles = !!entries?.length;
+  useEffect(() => {
+    if (!hasFiles) return;
+    const warm = () => { void import("../components/CodeEditor").catch(error => console.warn("Editor preload failed", error)); };
+    if (typeof requestIdleCallback === "function") {
+      const idle = requestIdleCallback(warm);
+      return () => cancelIdleCallback(idle);
+    }
+    const frame = requestAnimationFrame(warm);
+    return () => cancelAnimationFrame(frame);
+  }, [hasFiles]);
+
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [trackFilter, setTrackFilter] = useState<"all" | "tracked" | "untracked">("all");
@@ -194,59 +194,14 @@ export const ExplorerView = memo(function ExplorerView({
   }, [repoPath]);
 
   useEffect(() => {
+    if (!filtersOpen || !session || refs) return;
     let cancelled = false;
-    setRefs(null);
-    if (!repo.native_session_id) return;
     rpc
-      .listRefs(repo.repo_id)
-      .then((r) => { if (!cancelled) setRefs(r.refs); })
-      .catch(() => { if (!cancelled) setRefs([]); });
+      .listRefs(repo.repo_id, { kinds: ["branch", "tag"] })
+      .then(({ refs }) => { if (!cancelled) setCatalog({ session, refs }); })
+      .catch(() => { /* Leave HEAD available and retry when reopened. */ });
     return () => { cancelled = true; };
-  }, [repo.repo_id, repo.native_session_id]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setListing((previous) => ({
-      selection,
-      entries: previous?.selection === selection ? previous.entries : null,
-      error: previous?.selection === selection ? previous.error : null,
-      loading: Boolean(selection.sessionId),
-    }));
-    if (!selection.sessionId) return;
-
-    (async () => {
-      // Peel annotated tags to a commit before listing: the SDK's
-      // tree walk fails on a tag object sha. For branches / HEAD the
-      // peel is a no-op. We keep the user-facing dropdown value as
-      // the ref name so the UI reads "v3.7.1" rather than a sha.
-      let pinned: string | undefined;
-      if (selection.rev) {
-        try {
-          const r = await rpc.resolveRef(selection.repoId, selection.rev);
-          pinned = r.sha;
-        } catch {
-          pinned = selection.rev; // URL-opened repos; let SDK error surface below
-        }
-      }
-      if (cancelled) return;
-
-      try {
-        const res = await rpc.list(selection.repoId, pinned ? { rev: pinned } : {});
-        if (!cancelled) setListing({ selection, entries: res.entries, error: null, loading: false });
-      } catch (e) {
-        if (!cancelled) setListing((previous) => ({
-          selection,
-          entries: previous?.selection === selection ? previous.entries : null,
-          error: e instanceof Error ? e.message : String(e),
-          loading: false,
-        }));
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [selection, refreshKey]);
+  }, [filtersOpen, repo.repo_id, session, refs]);
 
   const branches = useMemo(() => refs?.filter((r) => r.kind === "branch") ?? [], [refs]);
   const tags = useMemo(() => refs?.filter((r) => r.kind === "tag") ?? [], [refs]);
@@ -307,14 +262,10 @@ export const ExplorerView = memo(function ExplorerView({
   }, [entries, filter, trackFilter, gitStatus]);
 
   const refresh = useCallback(() => {
-    setRefreshKey((key) => key + 1);
+    refreshListing();
     // Also refresh git status so newly created/deleted files appear.
     onRefreshGitStatus?.();
-  }, [onRefreshGitStatus]);
-
-  // Auto-refresh file tree when files change on disk. Uses a moderate
-  // debounce since listing the full tree is a non-trivial RPC.
-  useFileWatcher(getWatchPath(repo), refresh, 400);
+  }, [onRefreshGitStatus, refreshListing]);
 
   const activeFilters = [
     rev?.replace(/^refs\/(heads|tags)\//, ""),
