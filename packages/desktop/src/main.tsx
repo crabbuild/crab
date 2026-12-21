@@ -1,5 +1,4 @@
 import { Button } from "@/components/ui/button";
-import "@xyflow/react/dist/style.css";
 import React, { Component, type ReactNode } from "react";
 import ReactDOM from "react-dom/client";
 import "./index.css";

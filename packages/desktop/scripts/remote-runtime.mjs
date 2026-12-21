@@ -24,6 +24,21 @@ export function verifyLinuxAbi(file) {
   if (/NEEDED.*lib(?:ssl|crypto)\.so/.test(libraries)) throw new Error(`Linux runtime requires external OpenSSL: ${file}`);
 }
 
+export async function fileDigest(file) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file, { highWaterMark: 1024 * 1024 })) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+export async function stageRustBinary(source, destination) {
+  if (process.platform === "linux") verifyLinuxAbi(source);
+  await copyFile(source, destination);
+  // Cargo can leave local symbols in Mach-O releases. Keep exports and hash
+  // the staged bytes shared by the desktop and SSH release manifests.
+  if (process.platform === "darwin") execFileSync("/usr/bin/strip", ["-x", destination]);
+  return fileDigest(destination);
+}
+
 export async function stageRemoteRuntime(directory, output) {
   const runtime = JSON.parse(await readFile(path.join(directory, "runtime.json"), "utf8"));
   if (!versionPattern.test(runtime.version) || !targets.has(`${runtime.platform}-${runtime.arch}`)) throw new Error("Unsupported remote runtime identity");
@@ -32,9 +47,7 @@ export async function stageRemoteRuntime(directory, output) {
   for (const name of ["crab", "crab-desktop-agent"]) {
     const file = path.join(directory, name); const stat = await lstat(file);
     if (!stat.isFile() || stat.size === 0 || stat.size > 512 * 1024 * 1024) throw new Error(`Invalid remote runtime binary: ${name}`);
-    const hash = createHash("sha256");
-    for await (const chunk of createReadStream(file)) hash.update(chunk);
-    hashes[name] = hash.digest("hex");
+    hashes[name] = await fileDigest(file);
     if (hashes[name] !== runtime.hashes?.[name]) throw new Error(`Remote runtime checksum mismatch: ${name}`);
   }
   await mkdir(output, { recursive: true });
