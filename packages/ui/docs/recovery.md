@@ -43,6 +43,13 @@ Credential issuance has [separate rules](#credentials).
   Ignore stale navigation, session refresh and secret display. Ignoring a
   response cannot undo a server effect.
 
+## Actions
+
+After closing a tab, open **Actions** with the same account and browser
+profile. **Check submission** uses the saved ID to find the accepted run.
+Only the original tab keeps the inputs for **Retry submission**.
+See [manual workflows](../../../crates/crab-server/docs/checks.md#browse-native-runs).
+
 ## Issues and pull requests
 
 Open **Saved discussion drafts and submissions** above repository content,

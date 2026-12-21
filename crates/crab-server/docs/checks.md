@@ -699,8 +699,9 @@ any field clears the previous preview.
 
 Only writers can dispatch. Keep secrets out of workflow inputs. This tab
 saves the submitted JSON, commit, workflow path and submission ID in
-session storage before sending the request. If storage fails, the browser
-does not send the request.
+session storage. It also saves the submission ID under a hash of the
+account and repository in local storage. The workflow path, commit and
+inputs stay in the tab. Both saves must succeed before dispatch.
 
 After a lost reply, return to **Actions** in the same tab and account.
 Check run history and review the saved JSON. Use **Retry submission**
@@ -708,11 +709,26 @@ to send the original request. Reloading never starts a run. Even if the
 file disappeared, Crab can return a run it already accepted. A confirmed
 run opens its detail page and clears the saved request.
 
-**Forget submission** removes the saved request without cancelling a run.
-Closing the tab can also lose this record. Check history before submitting
-again to avoid starting a duplicate.
+If you closed the tab, open **Actions** in the same browser profile with
+the original account. Choose **Check submission** to find an accepted
+run. This reads a receipt without resending inputs or starting another run.
+If the receipt is missing, the original request may still finish. Check
+again before starting another run.
 
-Open a run to inspect its jobs, prerequisites and assigned executors.
+**Forget submission** clears the saved request and ID. **Forget ID**
+clears only the cross-tab reminder. Neither cancels a run. If you clear
+all browser storage, check run history before submitting again.
+
+API clients can look up a dispatch or rerun with
+`GET /api/repos/{owner}/{name}/actions/submissions/{submission_id}`.
+HTTP 200 returns `submission_id` and the original `key` with `repository`,
+`run` and `attempt`. The original writer needs current write access.
+A missing receipt, another actor or a previous ownership epoch returns
+404. A 404 does not prove rejection.
+
+Open a run and select a job. Follow **Needs** to inspect a prerequisite
+or **Needed by** to see which jobs depend on it. Each selection opens the
+job in the displayed attempt.
 Writers can page through redacted output and request cancellation.
 A queued run without approval cannot start. Dispatch does not enable
 automatic push or pull request execution or publish a required check.

@@ -194,10 +194,10 @@ impl Binding {
     fn pending(&self) -> String {
         format!("actions/v1/captures/{}", self.submission)
     }
+}
 
-    fn key(&self) -> String {
-        format!("actions/v1/submissions/{}", self.submission)
-    }
+fn submission_key(id: Uuid) -> String {
+    format!("actions/v1/submissions/{id}")
 }
 
 #[derive(Deserialize, Serialize)]
@@ -344,6 +344,40 @@ pub(crate) enum Decision {
     Unprepared,
 }
 
+// A lookup can confirm a committed receipt without the input body. Never
+// use it for replay, which also requires the exact request fingerprint.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Receipt {
+    pub repository: Uuid,
+    pub owner_epoch: u32,
+    pub actor: IdentityKey,
+    pub submission: Uuid,
+}
+
+impl Read for Receipt {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6118;
+    type Input = Self;
+    type Output = Option<Key>;
+
+    fn execute(ctx: &mut Transaction<'_>, request: Self) -> Result<Self::Output> {
+        request.actor.validate()?;
+        let saved = ctx.document::<Saved>(&submission_key(request.submission))?;
+        Ok(saved
+            .filter(|saved| {
+                let binding = &saved.binding;
+                binding.actor == request.actor
+                    && binding.repository == request.repository
+                    && binding.owner_epoch == request.owner_epoch
+                    && binding.submission == request.submission
+                    && saved.run.key.repository == request.repository
+                    && saved.run.owner_epoch == request.owner_epoch
+                    && !saved.run.automatic()
+            })
+            .map(|saved| saved.run.key))
+    }
+}
+
 pub(crate) struct Submission;
 
 impl Read for Submission {
@@ -375,13 +409,15 @@ impl Read for Submission {
                 Decision::Conflict
             }));
         }
-        Ok(ctx.document::<Saved>(&binding.key())?.map(|saved| {
-            if saved.binding == binding {
-                Decision::Accepted(Box::new(saved.run))
-            } else {
-                Decision::Conflict
-            }
-        }))
+        Ok(ctx
+            .document::<Saved>(&submission_key(binding.submission))?
+            .map(|saved| {
+                if saved.binding == binding {
+                    Decision::Accepted(Box::new(saved.run))
+                } else {
+                    Decision::Conflict
+                }
+            }))
     }
 }
 
@@ -718,7 +754,7 @@ impl Admit {
         let receipt = if run.automatic() {
             automatic_receipt(binding.submission)
         } else {
-            binding.key()
+            submission_key(binding.submission)
         };
         ctx.put_document(
             &receipt,

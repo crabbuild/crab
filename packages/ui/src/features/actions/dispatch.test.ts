@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { confirmedRun, dispatchJournal, retainedRerun } from "./dispatch";
+import {
+  confirmedRun,
+  dispatchJournal,
+  recoveredRun,
+  retainedRerun,
+} from "./dispatch";
 
 const request = {
   path: ".github/workflows/build.yml",
@@ -13,6 +18,18 @@ const journal = dispatchJournal("alice", "project");
 let records: Map<string, string>;
 beforeEach(() => {
   records = new Map();
+  const persistent: Record<string, string> = {};
+  vi.stubGlobal(
+    "localStorage",
+    Object.assign(persistent, {
+      setItem: (key: string, value: string) => {
+        persistent[key] = value;
+      },
+      removeItem: (key: string) => {
+        delete persistent[key];
+      },
+    }),
+  );
   vi.stubGlobal("sessionStorage", {
     getItem: (key: string) => records.get(key) ?? null,
     setItem: (key: string, value: string) => records.set(key, value),
@@ -45,6 +62,35 @@ it("recovers only the exact workflow request for this account and repository", (
   journal.change(request, "remove");
   expect(records.size).toBe(0);
   expect(() => journal.change(request, "retry")).toThrow();
+});
+
+it("retains only scoped IDs when two tabs lose their workflow bodies", () => {
+  journal.change(request, "save");
+  records.clear();
+  const id = crypto.randomUUID();
+  journal.change(
+    { ...request, body: { ...request.body, submission_id: id } },
+    "save",
+  );
+  records.clear();
+  expect(dispatchJournal("bob", "project").receipts()).toEqual([]);
+  expect(dispatchJournal("alice", "other").receipts()).toEqual([]);
+  expect(journal.receipts()).toEqual([request.body.submission_id, id]);
+  expect(JSON.stringify(localStorage)).not.toMatch(
+    /alice|project|build.yml|lint|aaaaaaa/,
+  );
+  journal.forget(request.body.submission_id);
+  expect(journal.receipts()).toEqual([id]);
+});
+
+it("keeps the tab editable if persistent storage is unavailable", () => {
+  vi.stubGlobal("localStorage", {
+    setItem() {
+      throw new Error("Storage unavailable");
+    },
+  });
+  expect(() => journal.change(request, "save")).toThrow("Storage unavailable");
+  expect(journal.read()).toEqual([]);
 });
 
 it.each([
@@ -83,6 +129,21 @@ it("rejects a receipt for a different repository, run format, submission, file o
     path: request.path,
     commit: request.body.expected_commit,
   };
+  const receipt = { key, submission_id: request.body.submission_id };
+  expect(recoveredRun(receipt, "project", request.body.submission_id)).toBe(
+    key.run,
+  );
+  expect(recoveredRun(receipt, "project", key.run)).toBeUndefined();
+  expect(
+    recoveredRun(receipt, "other", request.body.submission_id),
+  ).toBeUndefined();
+  expect(
+    recoveredRun(
+      { ...receipt, key: { ...key, attempt: 2 } },
+      "project",
+      request.body.submission_id,
+    ),
+  ).toBeUndefined();
   expect(confirmedRun({ run }, "project", request)).toBe(key.run);
   for (const change of [
     { key: { ...key, repository: "other" } },

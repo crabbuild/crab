@@ -1,3 +1,6 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+
 export interface Submission {
   path: string;
   body: {
@@ -44,6 +47,22 @@ function valid(value: unknown): value is Submission {
 export function dispatchJournal(account: string | null, repository: string) {
   const scope = JSON.stringify([account, repository]);
   const key = "crab.actions.submissions.v1:" + scope;
+  // Each tab owns its body. Persist only opaque IDs under a hashed account
+  // scope, one key per request so concurrent tabs cannot overwrite each other.
+  const prefix =
+    "crab.actions.receipt.v1:" +
+    bytesToHex(sha256(new TextEncoder().encode(scope))) +
+    ":";
+  function receipts() {
+    if (!account) throw new Error("Missing account");
+    return Object.keys(localStorage)
+      .filter((name) => name.startsWith(prefix))
+      .map((name) => name.slice(prefix.length))
+      .filter(uuid);
+  }
+  function forget(id: string) {
+    localStorage.removeItem(prefix + id);
+  }
   function read(): Submission[] {
     if (!account) throw new Error("Missing account");
     const raw = sessionStorage.getItem(key);
@@ -76,15 +95,39 @@ export function dispatchJournal(account: string | null, repository: string) {
     } else {
       if (JSON.stringify(entries[index]) !== JSON.stringify(submission))
         throw new Error("Workflow request changed");
-      if (operation === "retry") return entries;
-      entries.splice(index, 1);
+      if (operation === "remove") entries.splice(index, 1);
     }
-    if (entries.length)
-      sessionStorage.setItem(key, JSON.stringify({ scope, entries }));
-    else sessionStorage.removeItem(key);
+    const id = submission.body.submission_id;
+    if (operation === "remove") forget(id);
+    else localStorage.setItem(prefix + id, "");
+    if (operation === "retry") return entries;
+    try {
+      if (entries.length)
+        sessionStorage.setItem(key, JSON.stringify({ scope, entries }));
+      else sessionStorage.removeItem(key);
+    } catch (error) {
+      if (operation === "save") forget(id);
+      throw error;
+    }
     return entries;
   }
-  return { read, change };
+  return { read, change, receipts, forget };
+}
+
+export function recoveredRun(
+  result: unknown,
+  repository: string,
+  submission: string,
+) {
+  if (
+    object(result) &&
+    result.submission_id === submission &&
+    object(result.key) &&
+    result.key.repository === repository &&
+    result.key.attempt === 1 &&
+    uuid(result.key.run)
+  )
+    return result.key.run;
 }
 
 export function confirmedRun(

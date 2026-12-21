@@ -1139,6 +1139,8 @@ test("native Actions retries the same submission and shows job logs and cancella
   );
   await page.route(base + "/runs/" + id + "/jobs/*/logs?*", (route) => {
     const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/test/logs"))
+      return route.fulfill({ status: 404 });
     expect(decodeURIComponent(url.pathname)).toContain("/build[0]/logs");
     const cursor = Number(url.searchParams.get("cursor"));
     if (cursor === 2)
@@ -1241,6 +1243,16 @@ test("native Actions retries the same submission and shows job logs and cancella
     submissions[0],
   ]);
   await expect(page.getByText("Needs build[0]")).toBeVisible();
+  const graph = page.getByRole("navigation", { name: "Job dependencies" });
+  await graph.getByRole("button", { name: "test", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "test · ubuntu-latest" }),
+  ).toBeFocused();
+  await expect(page.getByText("[redacted]")).toHaveCount(0);
+  await graph.getByRole("button", { name: "build[0]", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "build[0] · ubuntu-24.04" }),
+  ).toBeFocused();
   await expect(page.getByText("[redacted]")).toBeVisible();
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(page.getByText("build ready")).toBeVisible();
@@ -1303,6 +1315,89 @@ test("native Actions retries the same submission and shows job logs and cancella
   ).toBeVisible();
   await expect(page.getByText("refs/pull/7/merge")).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel run" })).toHaveCount(0);
+});
+
+test("native Actions checks a lost submission without sending the workflow again", async ({
+  page,
+}) => {
+  const base = "**/api/repos/team/project/actions";
+  const path = ".github/workflows/build.yml";
+  const key = {
+    repository: "00000000-0000-4000-8000-000000000099",
+    run: "01941d40-a8b2-74ee-b639-8d0671d97033",
+    attempt: 1,
+  };
+  const posts: string[] = [];
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({
+      json: posts.length
+        ? { workflows: [], dispatch_forms: {} }
+        : {
+            commit: oid,
+            workflows: [{ path, diagnostic: null }],
+            dispatch_forms: { [path]: { inputs: {} } },
+          },
+    }),
+  );
+  await page.route(base + "/runs?*", (route) =>
+    route.fulfill({ json: { runs: [], next: null } }),
+  );
+  await page.route(base + "/workflows/build.yml/dispatch?*", (route) => {
+    posts.push(route.request().postDataJSON().submission_id);
+    return route.abort();
+  });
+  await page.goto("/team/project/actions");
+  await page.locator("summary").filter({ hasText: "build.yml" }).click();
+  await page.getByRole("button", { name: "Run workflow" }).click();
+  await expect(page.getByRole("alert")).toContainText("Submission unconfirmed");
+  const check = page.getByRole("button", { name: "Check submission" });
+  await expect(check).toHaveCount(0);
+  let checks = 0;
+  await page.route(base + "/submissions/" + posts[0] + "?*", (route) => {
+    expect(route.request().method()).toBe("GET");
+    checks++;
+    if (checks === 1) return route.fulfill({ status: 404 });
+    return route.fulfill({
+      json: { submission_id: checks === 2 ? key.run : posts[0], key },
+    });
+  });
+  await page.route(base + "/runs/" + key.run + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          key,
+          path,
+          reference: "refs/heads/main",
+          commit: oid,
+          queued_ms: 1730000000000,
+        },
+        status: "success",
+        execution_enabled: false,
+      },
+    }),
+  );
+  await page.evaluate(() => sessionStorage.clear());
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.reload();
+  await expect(check).toBeVisible();
+  expect(checks).toBe(0);
+  await check.click();
+  await expect(page.getByRole("alert")).toContainText("No receipt yet");
+  await check.click();
+  await expect(page.getByRole("alert")).toContainText("Could not verify");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  await page.reload();
+  await check.click();
+  await expect(page).toHaveURL("/team/project/actions/runs/" + key.run);
+  await page.getByRole("link", { name: "All workflow runs" }).click();
+  await expect(
+    page.getByText("Add a YAML workflow", { exact: false }),
+  ).toBeVisible();
+  await expect(check).toHaveCount(0);
+  expect(checks).toBe(3);
+  expect(posts).toHaveLength(1);
 });
 
 test("native Actions requires a saved request and explicit confirmation to forget an uncertain reply", async ({

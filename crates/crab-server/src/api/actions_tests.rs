@@ -253,6 +253,10 @@ jobs:
     if: inputs.label == 'Test' && inputs.copies == 3 && !inputs.lint
     runs-on: ${{ inputs.runner }}
     steps: [{run: echo build}]
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps: [{run: echo publish}]
 "#,
     )
     .unwrap();
@@ -276,33 +280,44 @@ jobs:
     browser
         .run(&["select", "select[name=runner]", "ubuntu-24.04"])
         .await;
-    browser
-        .run(&[
-            "find",
-            "role",
-            "button",
-            "click",
-            "--name",
-            "Preview jobs",
-            "--exact",
-        ])
-        .await;
+    let click = async |label: &str| {
+        browser.run(&["wait", "--text", label]).await;
+        browser
+            .run(&[
+                "find", "role", "button", "click", "--name", label, "--exact",
+            ])
+            .await;
+    };
+    click("Preview jobs").await;
     browser
         .run(&["wait", "--text", "Preview only. No run was submitted."])
         .await;
     browser.run(&["wait", "--text", "ubuntu-24.04"]).await;
     assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]));
+    // Lose the reply only after the real server accepts the dispatch, then
+    // discard the tab's inputs. Recovery must never issue a second POST.
     browser
         .run(&[
-            "find",
-            "role",
-            "button",
-            "click",
-            "--name",
-            "Run workflow",
-            "--exact",
+            "eval",
+            r#"{
+      const send = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await send(...args);
+        if (response.status === 202 && new URL(response.url).pathname.endsWith('/dispatch')) {
+          throw new TypeError('lost dispatch response');
+        }
+        return response;
+      };
+    }"#,
         ])
         .await;
+    click("Run workflow").await;
+    browser
+        .run(&["wait", "--text", "Submission unconfirmed"])
+        .await;
+    browser.run(&["eval", "sessionStorage.clear()"]).await;
+    browser.run(&["reload"]).await;
+    click("Check submission").await;
     browser.run(&["wait", "--text", "All workflow runs"]).await;
     browser.run(&["wait", "--text", "ubuntu-24.04"]).await;
     browser.run(&["reload"]).await;
@@ -315,14 +330,14 @@ jobs:
     let detail = h.json(&format!("{RUNS}/{id}"), &alice).await;
     assert_eq!(detail["jobs"][0]["runner"], "ubuntu-24.04");
     assert_eq!(detail["jobs"][0]["state"], "queued");
-    let click = async |label: &str| {
-        browser.run(&["wait", "--text", label]).await;
-        browser
-            .run(&[
-                "find", "role", "button", "click", "--name", label, "--exact",
-            ])
-            .await;
-    };
+    click("publish[0]").await;
+    browser
+        .run(&["wait", "--text", "publish[0] · ubuntu-latest"])
+        .await;
+    click("build[0]").await;
+    browser
+        .run(&["wait", "--text", "build[0] · ubuntu-24.04"])
+        .await;
     click("Cancel run").await;
     click("Re-run jobs").await;
     browser.run(&["wait", "--text", "Attempt 2"]).await;
@@ -2832,6 +2847,8 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
     }
     assert_eq!(accepted["run"]["key"]["attempt"], 2);
     assert_eq!(accepted["run"]["key"]["run"], id);
+    wait("queued").await;
+    check_submission_receipts(&h, &alice, [(&body, &first), (&replay, &accepted)], calls).await;
     assert_eq!(again(replay).await.json::<Value>().await.unwrap(), accepted);
     assert_eq!(
         h.write(Method::POST, &dispatch, &alice, body)
@@ -2868,4 +2885,68 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
     );
     wait("cancelled").await;
     h.close().await;
+}
+
+async fn check_submission_receipts(
+    h: &Harness,
+    alice: &str,
+    attempts: [(&Value, &Value); 2],
+    calls: impl Fn() -> crate::tests::auth_state::Requests,
+) {
+    let receipt = |id: &str| format!("/api/repos/team/private/actions/submissions/{id}");
+    let _ = calls();
+    for (request, accepted) in attempts {
+        let id = request["submission_id"].as_str().unwrap();
+        assert_eq!(
+            h.json(&receipt(id), alice).await,
+            json!({"submission_id":id, "key":accepted["run"]["key"]})
+        );
+    }
+    let cost = calls();
+    eprintln!("Actions dispatch and rerun receipt reads {cost:?}");
+    assert!(cost.gets + cost.heads <= 32 && cost.ranges == 0 && cost.lists <= 2);
+    assert!(cost.puts <= 8 && cost.deletes <= 4);
+    assert!(cost.read_bytes <= 512 * 1024 && cost.written_bytes <= 128 * 1024);
+    let fetch = async |id: &str, cookie: &str| {
+        h.http
+            .get(format!("{}{}", h.origin, receipt(id)))
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(
+        fetch(&uuid::Uuid::now_v7().to_string(), alice).await,
+        StatusCode::NOT_FOUND
+    );
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let id = attempts[0].0["submission_id"].as_str().unwrap();
+    assert_eq!(fetch(id, &bob).await, StatusCode::FORBIDDEN);
+
+    let repo = h.server.repositories.values()[0].clone();
+    let cell = h.server.cells().unwrap().repository(repo.id).unwrap();
+    for (subject, epoch, visible) in [
+        ("alice-id", repo.ownership_epoch, true),
+        ("bob-id", repo.ownership_epoch, false),
+        ("alice-id", repo.ownership_epoch + 1, false),
+    ] {
+        let query = super::queue::Receipt {
+            actor: super::IdentityKey {
+                issuer: h.provider.issuer.clone(),
+                subject: subject.into(),
+            },
+            repository: repo.id,
+            owner_epoch: epoch,
+            submission: id.parse().unwrap(),
+        };
+        let key = cell
+            .client
+            .query::<super::queue::Receipt>(repo.id, None, query)
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(key.is_some(), visible, "{subject} at {epoch}");
+    }
 }

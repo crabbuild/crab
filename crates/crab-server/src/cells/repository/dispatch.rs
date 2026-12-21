@@ -758,6 +758,7 @@ pub(in crate::cells) fn dispatch_read(
         }
         actions::gate::Available::ID => invoke_read::<actions::gate::Available>(context, input),
         actions::GetState::ID => invoke_read::<actions::GetState>(context, input),
+        actions::Receipt::ID => invoke_read::<actions::Receipt>(context, input),
         actions::Submission::ID => invoke_read::<actions::Submission>(context, input),
         actions::History::ID => invoke_read::<actions::History>(context, input),
         actions::rerun::Attempt::ID => invoke_read::<actions::rerun::Attempt>(context, input),

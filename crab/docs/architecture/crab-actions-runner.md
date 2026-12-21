@@ -2974,8 +2974,15 @@ seconds before runner startup and recorded no Cell ingress failures.
   the API's epoch 2 sandbox database showed `ready`, then `deleting`.
   The record remained in `deleting` after shutdown. No container
   or observed job cgroup remained. [Cellar #442](https://github.com/crabbuild/cellar/pull/442)
-  landed after v0.2.6. Require a passing repeat on a release containing
-  that fix.
+  landed after v0.2.6.
+
+The [Cellar v0.3.0 tag](https://github.com/crabbuild/cellar/blob/v0.3.0/.github/releases/v0.3.0.md)
+includes placement recovery, slow fleet refresh, lost sandbox and peer key
+create replies, and SQLite shutdown fixes. Qualify the published SDK and
+adapter together. Repeat the independent VM restart test, including
+a delayed fleet refresh. Require terminal cancellation, proof of deletion,
+zero held claims and a successful subsequent dispatch. The tag alone
+does not qualify runner loss or recovery after a network partition.
 
 | Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -4279,9 +4286,11 @@ cargo nextest run -p crab-server --lib --locked --run-ignored only \
 
 The [browser test](../../../crates/crab-server/src/api/actions_tests.rs)
 pushes a private workflow, signs in and previews all four input types.
-Preview must leave history empty. Dispatch and reload must show one
-queued job at the pushed commit. Cancel and rerun must show a second attempt
-at that commit and preserve the first result. Execution remains disabled in
+Preview must leave history empty. The browser drops the accepted response,
+clears session storage and reloads. Checking the saved ID must open the
+one queued run at the pushed commit. Follow **Needed by** to the blocked
+job and **Needs** back to its prerequisite. Cancel and rerun must show a
+second attempt at that commit and preserve the first result. Execution remains disabled in
 this test.
 
 [Manual reruns](../../../crates/crab-server/docs/checks.md#rerun-or-cancel-a-manual-workflow)
@@ -4310,6 +4319,22 @@ explicit retry sends one dispatch with current credentials and the original
 submission ID. The browser checks repository, event, path, commit and run
 ID before accepting a receipt. A refusal on retry leaves the request intact.
 
+Cross-tab recovery persists only the submission UUID under a hash of the
+account and repository. Separate keys keep simultaneous submissions from
+overwriting one another. **Check submission** makes one authenticated
+[receipt lookup](../../../crates/crab-server/src/api/actions.rs) for the
+original writer. It reads one keyed Repository document at any repository
+size. It adds no Git reads, scans, writes or idle requests. A reservation
+has no receipt until admission commits. A missing or mismatched response
+leaves the ID in place. Only the original tab can resend the body.
+
+On 2026-12-21 the embedded browser passed the lost-response trial on
+macOS with local OIDC and native Cells. The HTTP test read the original
+dispatch and rerun receipts after a branch move. Together the two lookups
+cost six GETs, four HEADs and 2,392 bytes read, including authorization.
+There were no ranges, LISTs, PUTs or DELETEs. This is a warm local
+measurement. Repeat it against fleet storage before sizing production.
+
 History reads up to 21 ledger records
 in one Repository operation. Terminal status travels with the existing
 retirement receipt. No new object-store requests or per-run lookups are
@@ -4318,6 +4343,11 @@ seconds and active detail or an empty live log page every three seconds.
 Before the first flush, repeated 404 responses use the same polling
 interval. Discovery is independent of polling. Run IDs and pagination use the
 existing UUIDv7 admission index. See the [API](../../../crates/crab-server/docs/checks.md#browse-native-runs).
+
+The job details let users follow the dependency graph in either direction.
+The browser derives the direct edges from the displayed attempt’s job list.
+Changing jobs resets the log cursor and focuses the selected job heading.
+There is no separate graph request.
 
 The [log viewer](../../../packages/ui/src/features/actions/logs.tsx)
 lets a writer follow the selected job. It reads each next cursor in order,
@@ -4573,8 +4603,7 @@ output readers on this profile still need qualification.
   publication across host loss. Preserve the separate candidate proof
   through final Git publication and qualify concurrent required workflows.
 - Extend reruns to automatic checks and queue candidates with fresh
-  eligibility and result selection. Add graph navigation and
-  submission recovery after losing the browser session. Qualify downloads
+  eligibility and result selection. Qualify downloads
   from the live browser through expiration and access revocation.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.

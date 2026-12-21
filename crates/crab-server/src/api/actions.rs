@@ -199,6 +199,46 @@ fn decision(result: Decision) -> Result<Response> {
     }
 }
 
+async fn writer(server: &Server, principal: &Principal, repo: &Repository) -> Result<IdentityKey> {
+    let member = app::membership(server, principal, repo).await?;
+    if !member.principal.can_write(repo.id) {
+        return Err(Error::Forbidden);
+    }
+    let actor = app::actor(&member.principal)?;
+    Ok(IdentityKey {
+        issuer: actor.issuer,
+        subject: actor.subject,
+    })
+}
+
+pub(super) async fn receipt(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, submission)): Path<(String, String, Uuid)>,
+) -> Result<Json<Value>> {
+    let path = (owner, name);
+    let repo = app::repository(&server, &principal, &path)?;
+    let actor = writer(&server, &principal, &repo).await?;
+    let request = queue::Receipt {
+        repository: repo.id,
+        owner_epoch: repo.ownership_epoch,
+        actor,
+        submission,
+    };
+    let cell = app::repository_cell(&server, &repo)?;
+    let key = app::query_output(
+        cell.client
+            .query::<queue::Receipt>(repo.id, None, request)
+            .await,
+    )?
+    .ok_or(Error::NotFound)?;
+    let current = app::repository(&server, &principal, &path)?;
+    if current.id != repo.id || current.ownership_epoch != repo.ownership_epoch {
+        return Err(Error::NotFound);
+    }
+    Ok(Json(json!({"submission_id":submission,"key":key})))
+}
+
 pub(super) async fn dispatch(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -206,11 +246,7 @@ pub(super) async fn dispatch(
     Json(request): Json<Dispatch>,
 ) -> Result<Response> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let member = app::membership(&server, &principal, &repo).await?;
-    if !member.principal.can_write(repo.id) {
-        return Err(Error::Forbidden);
-    }
-    let actor = app::actor(&member.principal)?;
+    let actor = writer(&server, &principal, &repo).await?;
     if request.submission_id.is_nil() || !actions::workflow_filename(&filename) {
         return Err(Error::Invalid("Invalid workflow or submission ID"));
     }
@@ -221,10 +257,7 @@ pub(super) async fn dispatch(
     let binding = queue::Binding {
         repository: repo.id,
         owner_epoch: repo.ownership_epoch,
-        actor: IdentityKey {
-            issuer: actor.issuer,
-            subject: actor.subject,
-        },
+        actor,
         submission: request.submission_id,
         fingerprint: blake3::hash(&payload).to_string(),
     };
@@ -530,11 +563,7 @@ pub(super) async fn rerun(
     Json(request): Json<Rerun>,
 ) -> Result<Response> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let member = app::membership(&server, &principal, &repo).await?;
-    if !member.principal.can_write(repo.id) {
-        return Err(Error::Forbidden);
-    }
-    let actor = app::actor(&member.principal)?;
+    let actor = writer(&server, &principal, &repo).await?;
     if request.submission_id.is_nil() || request.expected_attempt == 0 {
         return Err(Error::Invalid("Invalid submission or run attempt"));
     }
@@ -546,10 +575,7 @@ pub(super) async fn rerun(
     let binding = queue::Binding {
         repository: repo.id,
         owner_epoch: repo.ownership_epoch,
-        actor: IdentityKey {
-            issuer: actor.issuer,
-            subject: actor.subject,
-        },
+        actor,
         submission: request.submission_id,
         fingerprint: blake3::hash(format!("rerun:{id}:{}", previous.attempt).as_bytes())
             .to_string(),
@@ -619,11 +645,7 @@ pub(super) async fn cancel(
     axum::extract::Query(query): axum::extract::Query<AttemptQuery>,
 ) -> Result<StatusCode> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let member = app::membership(&server, &principal, &repo).await?;
-    if !member.principal.can_write(repo.id) {
-        return Err(Error::Forbidden);
-    }
-    app::actor(&member.principal)?;
+    writer(&server, &principal, &repo).await?;
     let request = queue::CancelRun {
         attempt: query.attempt.unwrap_or(1),
         repository: repo.id,

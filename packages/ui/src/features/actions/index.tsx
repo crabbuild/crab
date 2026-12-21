@@ -5,9 +5,10 @@ import {
   dispatchJournal,
   fitsDispatchLimit,
   retainedRerun,
+  recoveredRun,
   type Submission,
 } from "./dispatch";
-import { useContext, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   CircleDashed,
@@ -263,7 +264,7 @@ function WorkflowForm({
         change(request, submission ? "retry" : "save");
       } catch {
         setError(
-          "No request sent. Check tab storage and reload before trying again.",
+          "No request sent. Check browser storage and reload before trying again.",
         );
         return;
       }
@@ -513,6 +514,96 @@ function WorkflowForm({
   );
 }
 
+function MissingSubmission({
+  repo,
+  id,
+  forget,
+}: {
+  repo: Repository;
+  id: string;
+  forget: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    route: true,
+    reset: () => setBusy(false),
+  });
+  async function check() {
+    const lifetime = capture();
+    setBusy(true);
+    setError(undefined);
+    try {
+      const response = await lifetime.fetch(
+        endpoint(repo, `actions/submissions/${id}`),
+        { cache: "no-store" },
+      );
+      if (response.status === 404) {
+        setError(
+          "No receipt yet. The run may still be starting. Check again before submitting another run.",
+        );
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const run = recoveredRun(
+        await lifetime.read(() => response.json()),
+        repo.id,
+        id,
+      );
+      if (!run) throw new Error();
+      forget();
+      navigate(repoHref(repo, { view: "actions", run }));
+    } catch {
+      if (lifetime.current())
+        setError(
+          "Could not verify this submission. Check your access and try again.",
+        );
+    } finally {
+      if (lifetime.current()) setBusy(false);
+    }
+  }
+  return (
+    <div className="grid min-w-0 gap-2 rounded-lg border p-3 text-sm">
+      <p>
+        A workflow submission is unconfirmed. Check its status before starting a
+        new run.
+      </p>
+      <code className="break-all text-xs text-muted-foreground">{id}</code>
+      {error && (
+        <p role="alert" className="text-destructive">
+          {error}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" disabled={busy} onClick={check}>
+          {busy ? "Checking…" : "Check submission"}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => {
+            if (
+              !window.confirm(
+                "Forget this submission ID? A run may still start. This cannot cancel it.",
+              )
+            )
+              return;
+            try {
+              forget();
+            } catch {
+              setError("Could not remove this ID. Check browser storage.");
+            }
+          }}
+        >
+          Forget ID
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function Overview({ repo, csrf, before }: Props & { before?: string }) {
   const files = useRequest<Discovery>(
     endpoint(repo, "actions/workflows"),
@@ -529,6 +620,22 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
   );
   const account = useContext(RequestIdentity);
   const journal = dispatchJournal(account, repo.id);
+  function readReceipts() {
+    try {
+      return journal.receipts();
+    } catch {
+      return null;
+    }
+  }
+  const [receipts, setReceipts] = useState(readReceipts);
+  useEffect(() => {
+    function refresh(event: StorageEvent) {
+      if (!event.key || event.key.startsWith("crab.actions.receipt."))
+        setReceipts(readReceipts());
+    }
+    window.addEventListener("storage", refresh);
+    return () => window.removeEventListener("storage", refresh);
+  }, [account, repo.id]);
   const [records, setRecords] = useState(() => {
     try {
       return journal.read();
@@ -538,6 +645,7 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
   });
   const change: typeof journal.change = (request, operation) => {
     const next = journal.change(request, operation);
+    if (operation === "remove") setReceipts(readReceipts());
     setRecords(next);
     return next;
   };
@@ -560,10 +668,24 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
     <div className="grid items-start gap-6 md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
       <section className="grid min-w-0 gap-3">
         <h2 className="font-semibold">Workflows</h2>
-        {writer && !records && (
+        {writer &&
+          receipts?.map((id) =>
+            records?.some((entry) => entry.body.submission_id === id) ? null : (
+              <MissingSubmission
+                key={id}
+                repo={repo}
+                id={id}
+                forget={() => {
+                  journal.forget(id);
+                  setReceipts(readReceipts());
+                }}
+              />
+            ),
+          )}
+        {writer && (!records || !receipts) && (
           <p role="alert" className="text-sm">
-            Could not read saved submissions. Check tab storage and run history
-            before dispatching again.
+            Could not read saved submissions. Check browser storage and run
+            history before dispatching again.
           </p>
         )}
         <Result state={files}>
@@ -704,8 +826,52 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
   );
 }
 
+function JobConnections({
+  jobs,
+  selected,
+  select,
+}: {
+  jobs: Job[];
+  selected: Job;
+  select: (id: string) => void;
+}) {
+  const needs = jobs.filter((job) => selected.needs.includes(job.id));
+  const downstream = jobs.filter((job) => job.needs.includes(selected.id));
+  if (!needs.length && !downstream.length) return null;
+  return (
+    <nav aria-label="Job dependencies" className="grid gap-2 text-sm">
+      {Object.entries({ Needs: needs, "Needed by": downstream }).map(
+        ([label, related]) =>
+          related.length > 0 && (
+            <div
+              key={label}
+              className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1"
+            >
+              <span className="text-muted-foreground">{label}</span>
+              {related.map((job) => (
+                <button
+                  type="button"
+                  key={job.id}
+                  className="min-w-0 cursor-pointer wrap-anywhere text-left text-link underline focus-visible:outline-2"
+                  onClick={() => select(job.id)}
+                >
+                  {job.id}
+                </button>
+              ))}
+            </div>
+          ),
+      )}
+    </nav>
+  );
+}
+
 function Run({ repo, csrf, id }: Props & { id: string }) {
   const [job, setJob] = useState<string>();
+  const title = useRef<HTMLHeadingElement>(null);
+  function selectJob(id: string) {
+    setJob(id);
+    requestAnimationFrame(() => title.current?.focus());
+  }
   const [historical, selectAttempt] = useState<number>();
   const account = useContext(RequestIdentity);
   const [downloading, setDownloading] = useState<string>();
@@ -1026,7 +1192,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                         key={j.id}
                         className="grid min-w-0 cursor-pointer gap-1 rounded-md border p-3 text-left text-sm hover:bg-muted aria-pressed:bg-secondary"
                         aria-pressed={selected.id === j.id}
-                        onClick={() => setJob(j.id)}
+                        onClick={() => selectJob(j.id)}
                       >
                         <strong className="wrap-anywhere">{j.id}</strong>
                         <Status
@@ -1045,9 +1211,18 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                     ))}
                   </section>
                   <section className="grid min-w-0 gap-3">
-                    <h2 className="wrap-anywhere font-semibold">
+                    <h2
+                      tabIndex={-1}
+                      ref={title}
+                      className="scroll-mt-24 wrap-anywhere font-semibold"
+                    >
                       {selected.id} · {selected.runner}
                     </h2>
+                    <JobConnections
+                      jobs={data.jobs ?? []}
+                      selected={selected}
+                      select={selectJob}
+                    />
                     {!write ? (
                       <p>Viewing job logs requires write access.</p>
                     ) : !data.execution_enabled ? (
