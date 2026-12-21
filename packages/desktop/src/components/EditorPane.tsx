@@ -1,3 +1,4 @@
+import { EditorTerminalButton } from "./EditorTerminal";
 import { Button } from "@/components/ui/button";
 import { tabVariants } from "@/components/ui/tabs";
 import {
@@ -126,7 +127,7 @@ export function EditorPane({
   const allKeys = [...tabs.map((t) => t.key), ...diffTabs.map((t) => t.key)];
 
   if (totalTabs === 0) {
-    return <div className="h-full bg-background" />;
+    return <div className="flex h-full items-start bg-background p-1"><EditorTerminalButton /></div>;
   }
 
   return (
@@ -180,6 +181,7 @@ export function EditorPane({
             repoPath={repo.is_remote ? null : repo.path ?? null}
           />
         ))}
+        <EditorTerminalButton />
       </div>
       <div className="min-h-0 flex-1 overflow-hidden">
         {activeEditor && (

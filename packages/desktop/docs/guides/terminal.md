@@ -6,9 +6,16 @@ panes, and deep integration with the Crab workflow.
 
 ## Accessing the Terminal
 
-- Click the **Terminal** icon in the activity bar
-- Keyboard shortcut: `` Ctrl+` `` (backtick)
-- Quick terminal: `Cmd+Shift+T` opens a floating terminal panel
+- Choose **Terminal** in the activity bar for the full page.
+- In a local editor, use the terminal icon on the tab strip or press Ctrl+Backtick to toggle the bottom panel. Drag its top edge or focus the separator and press the arrow keys to resize it. Maximize, restore or hide the panel without restarting the shell.
+- In the local Explorer, right-click a folder or file and choose **Open Terminal Here**. A new tab starts in that folder or the file’s containing folder.
+
+### Run an agent while editing
+
+1. Choose **New Agent** in Terminal. To include context, right-click a file in Explorer or selected code in the editor and choose **Ask Agent**.
+2. Choose an installed provider, enter a task and select **Review launch**. Check the exact instruction and destination before confirming. The new worktree starts at HEAD. Unsaved and uncommitted edits stay in the original checkout. Selected text is optional and counts toward the 600-character task limit.
+3. Watch **Changes** alongside the terminal. Select a file to compare working edits against HEAD or commits against the starting revision. Recent edits are highlighted. Line counts can be unavailable for binary or large files. Choose **Review** for the full report.
+4. Use **Agent runs** to switch tasks. A regular shell starts without a task. Interactive agent presets use the shared checkout and show paths that were already dirty as **Pre-existing**. Other processes can also change those files during the session.
 
 ## Features
 
@@ -429,7 +436,7 @@ Shows:
 
 | Shortcut | Action |
 |----------|--------|
-| `` Ctrl+` `` | Toggle terminal view |
+| `` Ctrl+` `` | Toggle the local editor panel or switch terminal views |
 | `Cmd+Shift+T` | New terminal |
 | `Cmd+\` | Split horizontal |
 | `Cmd+Shift+\` | Split vertical |

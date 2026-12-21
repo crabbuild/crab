@@ -48,7 +48,7 @@ interface Owner {
   parentLabel?: string;
   navigate?: (action: "focus" | "peek" | "worktree", id: string) => Promise<void>;
   review?: (run: AgentRun) => void;
-  isolated?: { delegator?: string; head: string; file?: string; source?: AgentRun; sourceRepoId?: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
+  isolated?: { focus?: boolean; delegator?: string; head: string; file?: string; source?: AgentRun; sourceRepoId?: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
 }
 
 function record({ role, delegatedBy, reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
@@ -828,6 +828,8 @@ export class TerminalHelpers {
         await window.crab.termPatch(source.sourceRepoId ?? owner.repoId, source.patch.selection, { cwd, branch, patch: source.patch.text });
         check();
       }
+      const baseline = shared ? (await window.crab.termReview(owner.repoId)).snapshot : undefined;
+      check();
       const { id } = await window.crab.termSpawn({
         cwd, ownerPath: owner.ownerPath, sessionType: durable ? "daemon" : "in-process",
         helper: { agent, task, model, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
@@ -845,7 +847,7 @@ export class TerminalHelpers {
       this.remember(job);
       this.children.set(id, job);
       this.track(id, job);
-      owner.append(helperTab(id, job));
+      owner.append({ ...helperTab(id, job), baseline });
       return this.describe(job);
     } catch (error) {
       if (!branch) throw error;

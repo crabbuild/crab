@@ -124,6 +124,7 @@ const api = {
   termStorage: (id: string, file: string) => ipcRenderer.invoke("crab:term-storage", id, file),
   termPatch: (id: string, selection: unknown, apply?: unknown) => ipcRenderer.invoke("crab:term-patch", id, selection, apply),
   termIntegration: (id: string, target: string, source: string, pick: boolean) => ipcRenderer.invoke("crab:term-integration", id, target, source, pick),
+  termLiveChanges: (id: string, base?: string) => ipcRenderer.invoke("crab:term-live-changes", id, base),
   termReview: (id: string, base?: string, head?: string) => ipcRenderer.invoke("crab:term-review", id, base, head),
   termAgentMessage: (id: string, owner: string, text?: string, questionId?: string) => ipcRenderer.invoke("crab:term-agent-message", id, owner, text, questionId),
   termAgentAck: (id: string, owner: string) => ipcRenderer.invoke("crab:term-agent-ack", id, owner),

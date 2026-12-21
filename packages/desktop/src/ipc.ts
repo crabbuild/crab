@@ -719,6 +719,7 @@ declare global {
       termStorage: typeof import("../services/terminal-worktrees").compareStorage;
       termPatch: typeof import("../services/terminal-worktrees").selectedPatch;
       termIntegration: typeof import("../services/terminal-worktrees").previewIntegration;
+      termLiveChanges: typeof import("../services/terminal-worktrees").liveChanges;
       termReview: typeof import("../services/terminal-worktrees").reviewCheckout;
       termAgentMessage: (id: string, owner: string, text?: string, questionId?: string) => Promise<import("../services/terminal-delivery").DeliveryQueue["status"]>;
       termAgentAck: (id: string, owner: string) => Promise<void>;

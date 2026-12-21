@@ -42,7 +42,12 @@ async function fingerprint(cwd: string, files: CheckoutSnapshot["files"], workin
         if ((await handle.read(buffer)).bytesRead !== stat.size) continue;
         const after = await handle.stat();
         if (after.size !== stat.size || after.ctimeMs !== stat.ctimeMs) continue;
-        if (working) working.push({ path: file.path, ...workingSize(buffer) });
+        if (working) {
+          const lines = file.code === "??" && !buffer.includes(0)
+            ? buffer.reduce((count, byte) => count + Number(byte === 10), Number(buffer.length > 0 && buffer.at(-1) !== 10))
+            : undefined;
+          working.push({ path: file.path, ...workingSize(buffer), lines });
+        }
         if (!indexed) file.fingerprint = hash.update(buffer).digest("hex");
         delete file.partial;
       } finally { await handle.close(); }
@@ -52,7 +57,7 @@ async function fingerprint(cwd: string, files: CheckoutSnapshot["files"], workin
 
 // The SDK stat defaults to the committed version. Reuse bounded local
 // reads during review for modified or newly staged pointer files.
-export type WorkingFile = { path: string; kind: "git" | "crab" | "lfs" | "content"; size: number; hash?: string; malformed?: boolean };
+export type WorkingFile = { path: string; lines?: number; kind: "git" | "crab" | "lfs" | "content"; size: number; hash?: string; malformed?: boolean };
 export function pointerMetadata(data: Buffer) {
   if (data.length <= 4096) {
     const lines = data.toString("utf8").split(/\r?\n/);
