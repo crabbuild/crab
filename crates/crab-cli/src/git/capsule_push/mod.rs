@@ -1122,7 +1122,9 @@ async fn run_inner(
                             transaction.edits(),
                         )
                         .await?;
-                        publish_capsule(
+                        // Namespace changes nest publication inside both lease futures.
+                        // Keep the full publication state out of each enclosing frame.
+                        Box::pin(publish_capsule(
                             config,
                             &commit_layout,
                             base,
@@ -1132,7 +1134,7 @@ async fn run_inner(
                             &commit_push_ref_head_bases,
                             None,
                             &scoped,
-                        )
+                        ))
                         .await
                     },
                 )
@@ -1207,12 +1209,14 @@ async fn run_inner(
             config.lock_ttl,
             cancel,
             async {
-                crab_remote::checkpoint::publish_capsule_checkpoint(
+                // Keep the checkpoint capture out of the generation owner's
+                // stack while it acquires and renews the writer fences.
+                Box::pin(crab_remote::checkpoint::publish_capsule_checkpoint(
                     &layout,
                     CATALOG_CHECKPOINT_THRESHOLD as u32,
                     crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
                     cancel,
-                )
+                ))
                 .await?;
                 Ok(())
             },

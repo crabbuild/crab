@@ -1552,6 +1552,9 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         max_capsule_bytes: 16 * 1024 * 1024,
         max_frontier_bytes: 16 * 1024 * 1024,
     };
+    // Each cold read must capture a fresh view. Share the construction site
+    // so debug builds don't reserve a large future per read on the test stack.
+    let open_view = || Box::pin(crab_read::capsule_protocol::open_view(&layout, limits));
     let initial_view = crab_read::capsule_protocol::open_view_from_root(&layout, root, limits)
         .await
         .expect("open initial view");
@@ -1607,16 +1610,12 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         first_requests <= 20,
         "first push used {first_requests} requests"
     );
-    let committed = crab_read::capsule_protocol::open_view(&layout, limits)
-        .await
-        .expect("open committed first push");
+    let committed = open_view().await.expect("open committed first push");
     assert_eq!(committed.refs()["refs/heads/main"], first);
 
     let destination = tempfile::tempdir().expect("destination repository");
     git(destination.path(), &["init", "--bare"]);
-    let view = crab_read::capsule_protocol::open_view(&layout, limits)
-        .await
-        .expect("open first generation");
+    let view = open_view().await.expect("open first generation");
     crab_read::capsule_protocol::install_git_packs(&view, destination.path(), 16 * 1024 * 1024)
         .await
         .expect("install first pack");
@@ -1649,20 +1648,20 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
     // Count below the storage facade so direct admission, cleanup and any
     // clock probes cannot silently escape the ordinary push budget.
     assert_eq!(backend.request_count(), 8, "{:?}", backend.requests());
-    let committed = crab_read::capsule_protocol::open_view(&layout, limits)
-        .await
-        .expect("open committed second push");
+    let committed = open_view().await.expect("open committed second push");
     assert_eq!(committed.refs()["refs/heads/main"], second);
     assert_eq!(committed.capsules().len(), 2);
 
     let before_repack = observer.count();
-    let repack = crate::cmd::repack::run_repack_from_root(
+    // Repack and GC each capture a full repository view. Keep their futures
+    // off the push fixture's stack on native debug test runners.
+    let repack = Box::pin(crate::cmd::repack::run_repack_from_root(
         &store,
         "repos/test",
         committed.root_snapshot().clone(),
         false,
         &CancellationToken::new(),
-    )
+    ))
     .await
     .expect("checkpoint repack");
     assert_eq!(repack.packs_before, 2);
@@ -1720,9 +1719,7 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
 
     let fresh = tempfile::tempdir().expect("fresh clone target");
     git(fresh.path(), &["init", "--bare"]);
-    let view = crab_read::capsule_protocol::open_view(&layout, limits)
-        .await
-        .expect("open checkpoint and delta");
+    let view = open_view().await.expect("open checkpoint and delta");
     assert!(view.layered_checkpoint().is_some());
     assert_eq!(view.capsules().len(), 1);
     crab_read::capsule_protocol::install_git_packs_from_store(
@@ -1745,7 +1742,7 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         .put(&orphan, Bytes::from_static(b"unreachable capsule"))
         .await
         .expect("write GC orphan");
-    let gc = crate::cmd::gc::run_repo_remote_gc(
+    let gc = Box::pin(crate::cmd::gc::run_repo_remote_gc(
         &crate::cmd::gc::GcArgs {
             force: true,
             yes: true,
@@ -1757,7 +1754,7 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         &CancellationToken::new(),
         std::time::Duration::ZERO,
         None,
-    )
+    ))
     .await
     .expect("capsule-protocol GC");
     assert_eq!(gc.packs_deleted, 0);
@@ -1769,15 +1766,9 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         .await
         .expect("root after GC");
     assert!(root.record().root().gc_fence().is_none());
-    crab_read::capsule_protocol::open_view(
-        &layout,
-        crab_read::capsule_protocol::CapsuleReadLimits {
-            max_capsule_bytes: 16 * 1024 * 1024,
-            max_frontier_bytes: 16 * 1024 * 1024,
-        },
-    )
-    .await
-    .expect("GC preserves every referenced checkpoint and capsule");
+    open_view()
+        .await
+        .expect("GC preserves every referenced checkpoint and capsule");
     assert!(
         repack_requests <= 12,
         "repack used {repack_requests} requests: {repack_operations:?}"
@@ -1815,8 +1806,7 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
         dst: "refs/heads/main".to_owned(),
     };
     let cancel = CancellationToken::new();
-    for index in 0..32 {
-        commit(source.path(), &format!("version {index}"));
+    let push = async |staging: Option<&Arc<StagingAreaReadOnly>>| {
         let (result, _) = run(
             &config,
             std::slice::from_ref(&spec),
@@ -1824,7 +1814,7 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
             &router,
             None,
             &[],
-            None,
+            staging,
             None,
             None,
             &cancel,
@@ -1832,52 +1822,46 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
         .await
         .unwrap();
         assert!(result.all_ok());
+    };
+    let stage = async |bytes: &[u8], message: &str| {
+        let staging_root = source.path().join(".crab/staging");
+        let staging = crab_staging::StagingArea::open(staging_root.clone())
+            .await
+            .unwrap();
+        let staged = stage_reader_streaming(
+            &mut std::io::Cursor::new(bytes),
+            Path::new("model.bin"),
+            &staging,
+            StreamStageProgress::default(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        staging
+            .delegate_publication(&[(&staged.batch_id, Path::new("model.bin"))])
+            .unwrap();
+        let pointer = crab_types::pointer::Pointer {
+            file_hash: staged.file_hash,
+            size: staged.size,
+            shard_hint: None,
+        };
+        std::fs::write(source.path().join("model.bin"), pointer.serialize()).unwrap();
+        git(source.path(), &["add", "model.bin"]);
+        git(source.path(), &["commit", "-m", message]);
+        staging.close().await.unwrap();
+        let staging = Arc::new(StagingAreaReadOnly::open(staging_root).await.unwrap());
+        (pointer, staging)
+    };
+    for index in 0..32 {
+        commit(source.path(), &format!("version {index}"));
+        push(None).await;
     }
     let before = crab_metadata::capsule_protocol::load_root(&layout)
         .await
         .unwrap();
     assert!(before.record().root().checkpoint().is_none());
-    let staging_root = source.path().join(".crab/staging");
-    let staging = crab_staging::StagingArea::open(staging_root.clone())
-        .await
-        .unwrap();
-    let staged = stage_reader_streaming(
-        &mut std::io::Cursor::new(b"checkpoint payload"),
-        Path::new("model.bin"),
-        &staging,
-        StreamStageProgress::default(),
-        &cancel,
-    )
-    .await
-    .unwrap();
-    staging
-        .delegate_publication(&[(&staged.batch_id, Path::new("model.bin"))])
-        .unwrap();
-    let pointer = crab_types::pointer::Pointer {
-        file_hash: staged.file_hash,
-        size: staged.size,
-        shard_hint: None,
-    };
-    std::fs::write(source.path().join("model.bin"), pointer.serialize()).unwrap();
-    git(source.path(), &["add", "model.bin"]);
-    git(source.path(), &["commit", "-m", "managed payload"]);
-    staging.close().await.unwrap();
-    let staging = Arc::new(StagingAreaReadOnly::open(staging_root).await.unwrap());
-    let (result, _) = run(
-        &config,
-        std::slice::from_ref(&spec),
-        &store,
-        &router,
-        None,
-        &[],
-        Some(&staging),
-        None,
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap();
-    assert!(result.all_ok());
+    let (pointer, staging) = Box::pin(stage(b"checkpoint payload", "managed payload")).await;
+    push(Some(&staging)).await;
     assert!(
         crab_metadata::capsule_protocol::load_root(&layout)
             .await
@@ -1890,71 +1874,19 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
     );
     for index in 33..128 {
         commit(source.path(), &format!("version {index}"));
-        let (result, _) = run(
-            &config,
-            std::slice::from_ref(&spec),
-            &store,
-            &router,
-            None,
-            &[],
-            None,
-            None,
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap();
-        assert!(result.all_ok());
+        push(None).await;
     }
     drop(staging);
-    let staging_root = source.path().join(".crab/staging");
-    let staging = crab_staging::StagingArea::open(staging_root.clone())
-        .await
-        .unwrap();
-    let staged = stage_reader_streaming(
-        &mut std::io::Cursor::new(b"later checkpoint payload"),
-        Path::new("model.bin"),
-        &staging,
-        StreamStageProgress::default(),
-        &cancel,
-    )
-    .await
-    .unwrap();
-    staging
-        .delegate_publication(&[(&staged.batch_id, Path::new("model.bin"))])
-        .unwrap();
-    let later_pointer = crab_types::pointer::Pointer {
-        file_hash: staged.file_hash,
-        size: staged.size,
-        shard_hint: None,
-    };
-    std::fs::write(source.path().join("model.bin"), later_pointer.serialize()).unwrap();
-    git(source.path(), &["add", "model.bin"]);
-    git(
-        source.path(),
-        &["commit", "-m", "managed payload after four tiers"],
-    );
+    let (_, staging) = Box::pin(stage(
+        b"later checkpoint payload",
+        "managed payload after four tiers",
+    ))
+    .await;
     let tip = git(source.path(), &["rev-parse", "HEAD"]);
-    staging.close().await.unwrap();
-    let staging = Arc::new(StagingAreaReadOnly::open(staging_root).await.unwrap());
-    let (result, _) = run(
-        &config,
-        std::slice::from_ref(&spec),
-        &store,
-        &router,
-        None,
-        &[],
-        Some(&staging),
-        None,
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap();
+    push(Some(&staging)).await;
     let after = crab_metadata::capsule_protocol::load_root(&layout)
         .await
         .unwrap();
-    assert!(result.all_ok());
     assert!(after.record().root().checkpoint().is_some());
     let visible = crab_read::capsule_protocol::read_visible_refs(&layout)
         .await
@@ -1964,21 +1896,7 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
     // A later head rebases onto that checkpoint; Xet discovery needs current
     // catalog authority rather than replaying it through the older Git base.
     commit(source.path(), "after checkpoint");
-    let (result, _) = run(
-        &config,
-        &[spec],
-        &store,
-        &router,
-        None,
-        &[],
-        None,
-        None,
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap();
-    assert!(result.all_ok());
+    push(None).await;
     let admission = crate::maintenance::GcWriterLeases::acquire(
         &store,
         layout.global_prefix(),
@@ -1987,26 +1905,25 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
     )
     .await
     .unwrap();
-    admission
-        .run(async {
-            let (delta, _) = super::super::xet_publication::prepare_delta(
-                &layout,
-                &before,
-                &[pointer],
-                None,
-                None,
-                None,
-                4,
-                true,
-                None,
-                &cancel,
-            )
-            .await?;
-            assert!(delta.is_empty());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    Box::pin(admission.run(async {
+        let (delta, _) = super::super::xet_publication::prepare_delta(
+            &layout,
+            &before,
+            &[pointer],
+            None,
+            None,
+            None,
+            4,
+            true,
+            None,
+            &cancel,
+        )
+        .await?;
+        assert!(delta.is_empty());
+        Ok(())
+    }))
+    .await
+    .unwrap();
     for domain in [layout.global_prefix(), layout.repo_prefix()] {
         let sweep = crab_coordination::GcFenceLease::acquire_sweep(
             layout.store().inner(),
