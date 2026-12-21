@@ -1,8 +1,8 @@
 //! Native v4 artifact steps. Only the parent receives repository storage access.
 use super::{
-    Address, Error, Read, Request, Result, Transaction,
+    Address, Error, Result, Transaction,
     action_dispatch::{authority, deliver_lease, report},
-    command_from_alarm, fetch_cell,
+    command_from_alarm,
 };
 use crate::{
     actions::plan::{artifact, artifact_path, cache as inputs},
@@ -36,7 +36,7 @@ use std::{
 use uuid::Uuid;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-const MAX_FILES: usize = 128;
+const MAX_FILES: usize = 1024;
 const MAX_NAMES: usize = 16 << 10;
 // Cellar 0.2.4 ChildExecutor limits decoded exec_output to 64 KiB.
 // Larger delivery chunks use argv and cannot be used for reading stdout.
@@ -229,14 +229,14 @@ impl Transfer<'_> {
             return Ok(None);
         }
         let base = upload.base.to_owned();
-        let temp = upload.temp;
+        let root = upload.root;
         // Select names before requesting any file bytes. A large, unrelated
         // sibling must not consume the selected payload or file budget.
         let raw = self
-            .inspect(json!({"path":base,"temp":temp,"hidden":hidden,"limit":READ_BYTES}))
+            .inspect(json!({"path":base,"root":root,"hidden":hidden,"limit":READ_BYTES}))
             .await?;
         let mut names: Vec<String> = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
-        if names.len() > 1024 || names.iter().any(|s| s.len() > 512) {
+        if names.len() > 2048 || names.iter().any(|s| s.len() > 512) {
             return Err(INVALID);
         }
         names.retain(|s| upload.matches(s));
@@ -250,13 +250,23 @@ impl Transfer<'_> {
             return Err(INVALID);
         }
         names.sort();
-        self.check(false).await?;
-        let raw = self
-            .inspect(json!({"selected":names,"temp":temp,"limit":MAX_CONTENT}))
-            .await?;
-        let files: Vec<File> = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
-        if files.iter().map(|f| &f.path).ne(&names) {
-            return Err(INVALID);
+        // SHA-256 metadata for a full selection exceeds one Cellar response.
+        // Each batch shares the original byte budget and exact path order.
+        let mut files = Vec::with_capacity(names.len());
+        let mut left = MAX_CONTENT;
+        for batch in names.chunks(128) {
+            self.check(!files.is_empty()).await?;
+            let raw = self
+                .inspect(json!({"selected":batch,"root":root,"limit":left}))
+                .await?;
+            let part: Vec<File> = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
+            if part.iter().map(|f| &f.path).ne(batch) {
+                return Err(INVALID);
+            }
+            for file in part {
+                left = left.checked_sub(file.size).ok_or(INVALID)?;
+                files.push(file);
+            }
         }
         let size = selection(&files, &base, hidden)?;
         let mut data = Vec::with_capacity(size);
@@ -274,7 +284,7 @@ impl Transfer<'_> {
                         self.check(!data.is_empty()).await?;
                     }
                     let block = self
-                        .inspect(json!({"ranges":ranges,"limit":offset,"temp":temp}))
+                        .inspect(json!({"ranges":ranges,"limit":offset,"root":root}))
                         .await?;
                     if block.len() != offset {
                         return Err(INVALID);
@@ -299,7 +309,7 @@ impl Transfer<'_> {
         repo: &Repository,
         key: crate::cells::actions::Key,
         found: &Artifact,
-        temp: bool,
+        root: artifact::Root,
         destination: &str,
     ) -> Result<Value> {
         let body = found.read(repo, key).await?;
@@ -307,6 +317,22 @@ impl Transfer<'_> {
         let files = tokio::task::spawn_blocking(move || offsets(bytes))
             .await
             .map_err(Error::sdk)??;
+        // Large offset tables would crowd out step inputs in the 64 KiB
+        // resume frame. Bind the separately staged table to this instruction.
+        let files = if files.as_array().is_some_and(|entries| entries.len() > 128) {
+            let index = serde_json::to_vec(&files)?;
+            if index.len() > READ_BYTES {
+                return Err(INVALID);
+            }
+            let path = format!("/tmp/job/artifact-{}-index", self.index);
+            self.check(false).await?;
+            executor::publish(self.context, self.child, &path, &index)
+                .await
+                .map_err(Error::sdk)?;
+            json!({"sha256":format!("{:x}",Sha256::digest(index))})
+        } else {
+            files
+        };
         for (i, block) in body.chunks(PACK_CHUNK_BYTES).enumerate() {
             if i.is_multiple_of(8) {
                 self.check(i != 0).await?;
@@ -317,7 +343,7 @@ impl Transfer<'_> {
                 .map_err(Error::sdk)?;
         }
         Ok(
-            json!({"files":files,"sha256":found.sha256,"chunks":body.len().div_ceil(PACK_CHUNK_BYTES),"temp":temp,"destination":destination}),
+            json!({"files":files,"sha256":found.sha256,"chunks":body.len().div_ceil(PACK_CHUNK_BYTES),"root":root,"destination":destination}),
         )
     }
 
@@ -352,11 +378,11 @@ impl Transfer<'_> {
             .map_err(Error::sdk)?;
         let prior = ledger.into_iter().find(|a| !a.cache && a.name == name);
         if download {
-            let (temp, destination) = artifact::destination(path).map_err(|_| INVALID)?;
+            let (root, destination) = artifact::destination(path).map_err(|_| INVALID)?;
             let Some(found) = prior.filter(|a| a.sealed && a.expires_ms > now) else {
                 return Ok(json!({"error":"artifact unavailable"}));
             };
-            return self.download(repo, key, &found, temp, destination).await;
+            return self.download(repo, key, &found, root, destination).await;
         }
         // Only an omitted input selects the default implicitly. A malformed
         // step output must fail before capture, even for an empty selection.
@@ -481,7 +507,7 @@ impl Transfer<'_> {
         }
         let enabled = |name: &str| args[name] == true || args[name] == "true";
         let path = args["path"].as_str().ok_or(INVALID)?;
-        let upload = artifact::Upload::parse(path).map_err(|_| INVALID)?;
+        let upload = artifact::Upload::cache(path).map_err(|_| INVALID)?;
         let key = args["key"].as_str().ok_or(INVALID)?.trim();
         let restore = args["restore-keys"].as_str().unwrap_or_default();
         let version = format!("zip-v1/{}/{path}", std::env::consts::ARCH);
@@ -493,33 +519,31 @@ impl Transfer<'_> {
         let assignment = &self.permit.assignment;
         let storage = self.context.storage().map_err(Error::sdk)?;
         let slot = format!("{}{}", cache_prefix(assignment.job), self.index);
-        let selection: Selection = if let Some(saved) =
-            storage.get_json(&slot).map_err(Error::sdk)?
-        {
-            serde_json::from_value(saved)?
-        } else {
-            let request = Request {
-                target: Address::Repository(assignment.run.key.repository),
-                operation: cache::Find::ID,
-                mutation: None,
-                minimum: None,
-                input: serde_json::to_value((assignment, &query))?,
+        let selection: Selection =
+            if let Some(saved) = storage.get_json(&slot).map_err(Error::sdk)? {
+                serde_json::from_value(saved)?
+            } else {
+                let target = Address::Repository(assignment.run.key.repository);
+                let matched = command_from_alarm::<cache::Find>(
+                    self.context,
+                    target,
+                    (assignment.clone(), query.clone()),
+                )
+                .await?;
+                let saved = Selection {
+                    query: query.clone(),
+                    path: path.to_owned(),
+                    matched,
+                    required: enabled("fail-on-cache-miss"),
+                };
+                storage
+                    .transaction_sync(|s| {
+                        Ok(Transaction::alarm(s, unix_now_ms()?).put_document(&slot, &saved)?)
+                    })
+                    .map_err(Error::sdk)?;
+                storage.sync().await.map_err(Error::sdk)?;
+                saved
             };
-            let matched = serde_json::from_value(fetch_cell(self.context, request).await?.output)?;
-            let saved = Selection {
-                query: query.clone(),
-                path: path.to_owned(),
-                matched,
-                required: enabled("fail-on-cache-miss"),
-            };
-            storage
-                .transaction_sync(|s| {
-                    Ok(Transaction::alarm(s, unix_now_ms()?).put_document(&slot, &saved)?)
-                })
-                .map_err(Error::sdk)?;
-            storage.sync().await.map_err(Error::sdk)?;
-            saved
-        };
         if selection.query != query || selection.path != path {
             return Err(Error::RequestConflict);
         }
@@ -533,7 +557,7 @@ impl Transfer<'_> {
         let mut value = if enabled("lookup-only") {
             json!({})
         } else {
-            self.download(repo, found.source, &found.archive, upload.temp, ".")
+            self.download(repo, found.source, &found.archive, upload.root, ".")
                 .await?
         };
         value["hit"] = json!(found.key == key);
@@ -565,7 +589,7 @@ impl Transfer<'_> {
             return Ok(Some(saved.id));
         }
         self.check(false).await?;
-        let upload = artifact::Upload::parse(&selection.path).map_err(|_| INVALID)?;
+        let upload = artifact::Upload::cache(&selection.path).map_err(|_| INVALID)?;
         let Some(body) = self.capture(upload, true, true).await? else {
             return Ok(None);
         };

@@ -664,7 +664,7 @@ fn build(
                     "Use a relative workspace directory up to 512 bytes and 16 components. Avoid empty, .. or .git components and names over 255 bytes."
                 }
                 "missing cache path or key" | "invalid cache path" => {
-                    "Set key and path. Use workspace or runner.temp paths under one root, without .. or .git."
+                    "Set key and path. Use one workspace, runner.temp or ~/ root without .. or .git."
                 }
                 "invalid cache key" | "invalid cache restore keys" => {
                     "Use a nonempty key and up to nine restore prefixes, one per line. Each allows 512 bytes without commas or control characters."
@@ -1126,15 +1126,16 @@ mod tests {
         assert!(plan.supports_executor());
         assert!(plan.matches_catalog());
         for (from, to) in [
-            ("path: .deps", "path: ../outside"),
-            ("path: .deps", "path: .git/refs"),
-            ("path: .deps", "path: ~/.npm"),
+            ("path: ~/.npm", "path: ../outside"),
+            ("path: ~/.npm", "path: .git/refs"),
+            ("path: ~/.npm", "path: ~/../lease"),
             ("key: build-Linux-v1", "key: 'bad,key'"),
             ("key: build-Linux-v1", "unknown: no"),
             ("lookup-only: true", "lookup-only: maybe"),
             ("lookup-only: true", "save-always: true"),
             ("cache@v4", "cache@ea165f8d65b6e75b540449e92b4886f43607fa02"),
         ] {
+            assert!(source.contains(from), "missing fixture input {from}");
             assert!(fixture(&source.replace(from, to)).is_err(), "{to}");
         }
     }

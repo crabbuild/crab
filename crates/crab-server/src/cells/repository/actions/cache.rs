@@ -1,4 +1,4 @@
-//! Repository quota and immutable publication. ActionRun owns exact-key cleanup.
+//! Repository-owned reservations, immutable publication, restore holds and collection.
 use super::*;
 use crate::{
     actions::plan::cache::{prefixes, valid_key},
@@ -6,10 +6,27 @@ use crate::{
 };
 use permits::{Assignment, Authority, Evidence};
 
-const INDEX: &str = "actions/v1/cache";
-// Keep the whole repository index below the 128 KiB document boundary,
-// including quoted UTF-8 keys. No object-store listing on lookup or expiry.
-const LIMIT: usize = 96;
+use crate::cells::repository::{integer, result_blob, result_u64_from_row};
+use SqlValue::{Blob, Integer, Text};
+
+const INSTALLED: &str = "actions/v1/cache-installed";
+const WAKE: &str = "actions/v1/cache-wake";
+const MAX_ENTRIES: u64 = 512;
+const MAX_BYTES: u64 = 5 << 30;
+// Leave room for the two enrolled jobs to finish all eight steps while
+// storage deletes drain. The hard limits continue to include each delete.
+const HEADROOM: u64 = (JOB_LIMIT * 8) as u64;
+#[cfg(not(test))]
+const RETRY_MS: i64 = 60_000;
+#[cfg(test)]
+const RETRY_MS: i64 = 5_000;
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+pub(in crate::cells::repository) use tests::Exercise;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub(in crate::cells) struct Query {
@@ -47,12 +64,7 @@ pub(in crate::cells) struct Entry {
     pub archive: Artifact,
     pub key: String,
     scope: String,
-}
-
-fn entries(ctx: &Transaction<'_>) -> Result<Vec<Entry>> {
-    let mut entries: Vec<Entry> = ctx.document(INDEX)?.unwrap_or_default();
-    entries.retain(|e| e.archive.expires_ms > ctx.now_ms());
-    Ok(entries)
+    epoch: u32,
 }
 
 fn authorize(ctx: &mut Transaction<'_>, assignment: Assignment) -> Result<()> {
@@ -64,35 +76,93 @@ fn authorize(ctx: &mut Transaction<'_>, assignment: Assignment) -> Result<()> {
     Ok(())
 }
 
-fn select(mut entries: Vec<Entry>, scope: &str, query: &Query) -> Option<Entry> {
-    entries.retain(|e| e.archive.sealed && e.scope == scope);
-    if let Some(i) = entries.iter().position(|e| e.key == query.key) {
-        return Some(entries.swap_remove(i));
-    }
-    for prefix in prefixes(&query.restore) {
-        if let Some(i) = entries.iter().rposition(|e| e.key.starts_with(prefix)) {
-            return Some(entries.swap_remove(i));
-        }
-    }
-    None
+fn installed(ctx: &Transaction<'_>) -> Result<bool> {
+    Ok(ctx.document(INSTALLED)?.unwrap_or(false))
+}
+
+fn install(ctx: &Transaction<'_>) -> Result<()> {
+    // Repositories that never save a cache need no table or periodic work.
+    ctx.install_schema(
+        "CREATE TABLE actions_cache (
+        id BLOB PRIMARY KEY, source TEXT NOT NULL, job INTEGER NOT NULL, epoch INTEGER NOT NULL,
+        scope TEXT NOT NULL, cache_key TEXT NOT NULL, bytes INTEGER NOT NULL,
+        expires INTEGER NOT NULL, entry BLOB NOT NULL, published INTEGER,
+        accessed INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0,
+        retired INTEGER NOT NULL DEFAULT 0, retry INTEGER
+    );
+    CREATE INDEX actions_cache_match ON actions_cache(scope,cache_key,published);
+    CREATE INDEX actions_cache_source ON actions_cache(source);",
+    )?;
+    ctx.put_document(INSTALLED, &true)
+}
+
+fn object(id: Uuid) -> SqlValue {
+    Blob(id.as_bytes().to_vec())
+}
+
+fn decode(row: &[SqlValue]) -> Result<Entry> {
+    Ok(serde_json::from_slice(result_blob(row, 0)?)?)
 }
 
 pub(in crate::cells) struct Find;
 
-impl Read for Find {
+impl Mutation for Find {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6119;
+    const ID: u32 = 6120;
     type Input = (Assignment, Query);
     type Output = Option<Entry>;
 
     fn execute(
         ctx: &mut Transaction<'_>,
         (assignment, query): Self::Input,
-    ) -> Result<Self::Output> {
+    ) -> Result<MutationResult<Self::Output>> {
         let scope = query.scope(&assignment.run)?;
+        let until = assignment.run.queue_deadline_ms;
         authorize(ctx, assignment)?;
-        Ok(select(entries(ctx)?, &scope, &query))
+        Ok(MutationResult::Success(find(ctx, &scope, &query, until)?))
     }
+}
+
+fn find(ctx: &Transaction<'_>, scope: &str, query: &Query, until: i64) -> Result<Option<Entry>> {
+    if !installed(ctx)? {
+        return Ok(None);
+    }
+    for (i, key) in std::iter::once(query.key.as_str())
+        .chain(prefixes(&query.restore))
+        .enumerate()
+    {
+        // Literal prefixes, including SQLite wildcard characters. Publication
+        // order chooses a restore candidate independently of eviction order.
+        let found = ctx.query(
+            "SELECT entry FROM actions_cache WHERE scope=?1
+            AND published IS NOT NULL AND retry IS NULL AND expires>?2
+            AND ((?3=0 AND cache_key=?4) OR (?3=1 AND substr(cache_key,1,length(?4))=?4))
+            ORDER BY published DESC LIMIT 1",
+            &[
+                Text(scope.into()),
+                Integer(ctx.now_ms()),
+                Integer(i64::from(i != 0)),
+                Text(key.into()),
+            ],
+        )?;
+        if let Some(row) = found.rows.first() {
+            let mut entry = decode(row)?;
+            entry.archive.sealed = true;
+            // A resumed step reopens the frozen object. Hold it through the
+            // latest time this run can dispatch, even if the producer retires.
+            ctx.query(
+                "UPDATE actions_cache SET held=max(held,?),accessed=? WHERE id=?",
+                &[
+                    Integer(until),
+                    Integer(ctx.now_ms()),
+                    object(entry.archive.id),
+                ],
+            )?;
+            rearm(ctx)?;
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
 }
 
 pub(in crate::cells) struct Reserve;
@@ -123,122 +193,177 @@ impl Mutation for Reserve {
             archive,
             scope: query.scope(run)?,
             key: query.key,
+            epoch: run.owner_epoch,
         };
         authorize(ctx, assignment)?;
-        let mut all = entries(ctx)?;
-        if let Some(old) = all.iter().find(|e| {
-            e.archive.id == entry.archive.id
-                || (e.archive.sealed && e.scope == entry.scope && e.key == entry.key)
-        }) {
-            return Ok(MutationResult::Success(old == &entry));
-        }
-        if all.len() >= LIMIT
-            || all.iter().fold(entry.archive.bytes, |n, e| {
-                n.saturating_add(e.archive.bytes)
-            }) > 5 << 30
-        {
-            return Ok(MutationResult::Success(false));
-        }
-        all.push(entry);
-        if serde_json::to_vec(&all)?.len() > crate::cells::application::MAX_DOCUMENT_BYTES {
-            return Ok(MutationResult::Success(false));
-        }
-        ctx.put_document(INDEX, &all)?;
-        Ok(MutationResult::Success(true))
+        Ok(MutationResult::Success(reserve(ctx, &entry)?))
     }
 }
 
-// Called inside the signed success transaction. Failed or expired attempts
-// can leave a charged reservation, but never a restorable entry.
-pub(super) fn publish(ctx: &Transaction<'_>, source: Key, job: usize, ids: &[Uuid]) -> Result<()> {
-    let mut all = entries(ctx)?;
-    promote(&mut all, source, job, ids)?;
-    ctx.put_document(INDEX, &all)
+fn reserve(ctx: &Transaction<'_>, entry: &Entry) -> Result<bool> {
+    if !installed(ctx)? {
+        install(ctx)?;
+    }
+    let archive = &entry.archive;
+    let prior = ctx.query(
+        "SELECT entry FROM actions_cache WHERE id=?",
+        &[object(archive.id)],
+    )?;
+    if let Some(row) = prior.rows.first() {
+        return Ok(decode(row)? == *entry);
+    }
+    // Count failed and in-flight deletes until the provider and billing
+    // both confirm cleanup. Do not refund space on an uncertain reply.
+    let inserted = ctx.query(
+        "INSERT INTO actions_cache
+        (id,source,job,scope,cache_key,bytes,expires,entry,accessed,epoch)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?12 WHERE
+        (SELECT count(*) FROM actions_cache) < ?10 AND
+        (SELECT coalesce(sum(bytes),0) FROM actions_cache) <= ?11 AND
+        NOT EXISTS (SELECT 1 FROM actions_cache WHERE scope=?4 AND cache_key=?5
+            AND published IS NOT NULL AND retry IS NULL AND expires>?9)",
+        &[
+            object(archive.id),
+            Text(entry.source.name()),
+            integer(archive.job as u64)?,
+            Text(entry.scope.clone()),
+            Text(entry.key.clone()),
+            integer(archive.bytes)?,
+            Integer(archive.expires_ms),
+            Blob(serde_json::to_vec(entry)?),
+            Integer(ctx.now_ms()),
+            integer(MAX_ENTRIES)?,
+            integer(MAX_BYTES - archive.bytes)?,
+            Integer(i64::from(entry.epoch)),
+        ],
+    )?;
+    if inserted.rows_affected == 0 {
+        return Ok(false);
+    }
+    rearm(ctx)?;
+    Ok(true)
 }
 
-fn promote(all: &mut Vec<Entry>, source: Key, job: usize, ids: &[Uuid]) -> Result<()> {
+// The first signed success wins. A competing or interrupted reservation
+// remains invisible and becomes collectible when its own attempt retires.
+pub(super) fn publish(ctx: &Transaction<'_>, source: Key, job: usize, ids: &[Uuid]) -> Result<()> {
     for &id in ids {
-        let i = all
-            .iter()
-            .position(|e| {
-                e.source == source
-                    && e.archive.job == job
-                    && e.archive.id == id
-                    && !e.archive.sealed
-            })
-            .ok_or(Error::RequestConflict)?;
-        // A lost worker must not lock a key for the full retention window.
-        // Competing reservations count against quota. First success wins.
-        let entry = &all[i];
-        if !all
-            .iter()
-            .any(|e| e.archive.sealed && e.key == entry.key && e.scope == entry.scope)
-        {
-            let mut entry = all.remove(i);
-            entry.archive.sealed = true;
-            all.push(entry);
+        let updated = ctx.query(
+            "UPDATE actions_cache SET accessed=?1,
+            published=CASE WHEN NOT EXISTS (SELECT 1 FROM actions_cache AS winner
+                WHERE winner.scope=actions_cache.scope AND winner.cache_key=actions_cache.cache_key
+                AND winner.published IS NOT NULL AND winner.retry IS NULL AND winner.expires>?1)
+                THEN (SELECT coalesce(max(published),0)+1 FROM actions_cache) END
+            WHERE id=?2 AND source=?3 AND job=?4 AND retired=0
+            AND published IS NULL AND expires>?1",
+            &[
+                Integer(ctx.now_ms()),
+                object(id),
+                Text(source.name()),
+                integer(job as u64)?,
+            ],
+        )?;
+        if updated.rows_affected != 1 {
+            return Err(Error::RequestConflict);
         }
     }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entry(key: &str, scope: &str) -> Entry {
-        let mut archive = Artifact::new(0, 1, String::new(), 7, b"payload").unwrap();
-        archive.cache = true;
-        Entry {
-            source: Key {
-                repository: Uuid::now_v7(),
-                run: Uuid::now_v7(),
-                attempt: 1,
-            },
-            archive,
-            key: key.to_owned(),
-            scope: scope.to_owned(),
-        }
+pub(super) fn retire(ctx: &Transaction<'_>, source: Key) -> Result<()> {
+    if installed(ctx)?
+        && ctx
+            .query(
+                "UPDATE actions_cache SET retired=1 WHERE source=?",
+                &[Text(source.name())],
+            )?
+            .rows_affected
+            > 0
+    {
+        rearm(ctx)?;
     }
+    Ok(())
+}
 
-    #[test]
-    fn pending_and_cross_scope_entries_cannot_displace_the_first_success() {
-        let first = entry("deps", "main");
-        let second = entry("deps", "main");
-        let mut all = vec![first.clone(), second.clone()];
-        let query = Query {
-            key: "deps".into(),
-            version: "a".repeat(64),
-            restore: String::new(),
-        };
-        assert!(select(all.clone(), "main", &query).is_none());
-        assert!(promote(&mut all, first.source, 1, &[first.archive.id]).is_err());
-        assert!(promote(&mut all, second.source, 0, &[first.archive.id]).is_err());
-        for item in [&second, &first] {
-            promote(&mut all, item.source, 0, &[item.archive.id]).unwrap();
-        }
-        assert!(select(all.clone(), "pull", &query).is_none());
-        assert_eq!(
-            select(all, "main", &query).unwrap().archive.id,
-            second.archive.id
-        );
+pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
+    ctx.document(WAKE)
+}
+
+fn rearm(ctx: &Transaction<'_>) -> Result<()> {
+    // Pressure can select only retired, unheld entries. Exclude scheduled
+    // deletes from the pressure calculation so retries cannot empty a cache.
+    let pending = ctx.query(
+        "SELECT count(*), coalesce(sum(bytes),0) FROM actions_cache WHERE retry IS NULL",
+        &[],
+    )?;
+    let row = pending.rows.first().ok_or(Error::RequestConflict)?;
+    let pressure = result_u64_from_row(row, 0)? > MAX_ENTRIES - HEADROOM
+        || result_u64_from_row(row, 1)? > MAX_BYTES - HEADROOM * MAX_ARCHIVE;
+    let next = ctx.query(
+        "SELECT id,coalesce(retry,max(held,CASE WHEN published IS NULL THEN 0
+            WHEN ?1 THEN min(expires,?2) ELSE expires END)) AS due
+        FROM actions_cache WHERE retired=1 ORDER BY due,accessed,id LIMIT 1",
+        &[Integer(i64::from(pressure)), Integer(ctx.now_ms())],
+    )?;
+    if let Some([SqlValue::Blob(bytes), SqlValue::Integer(at)]) =
+        next.rows.first().map(Vec::as_slice)
+    {
+        let id = Uuid::from_slice(bytes).map_err(Error::sdk)?;
+        ctx.put_document(WAKE, &((*at).max(ctx.now_ms()), id))?;
+    } else if next.rows.is_empty() {
+        ctx.delete_document(WAKE)?;
+    } else {
+        return Err(Error::RequestConflict);
     }
+    schedule(ctx)
+}
 
-    #[test]
-    fn exact_then_ordered_prefixes_choose_newest_success_in_scope() {
-        let mut rows = Vec::new();
-        for key in ["linux-1", "linux-2", "other-1"] {
-            let mut item = entry(key, "main");
-            item.archive.sealed = true;
-            rows.push(item);
+#[derive(Serialize, Deserialize, Clone, Copy)]
+pub(crate) struct Collect {
+    pub source: Key,
+    pub epoch: u32,
+    pub id: Uuid,
+}
+
+pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<Collect>> {
+    let Some((_, id)) = next(ctx)?.filter(|(at, _)| *at <= ctx.now_ms()) else {
+        return Ok(None);
+    };
+    let saved = ctx.query(
+        "SELECT entry FROM actions_cache WHERE id=? AND retired=1 AND held<=?",
+        &[object(id), Integer(ctx.now_ms())],
+    )?;
+    let entry = decode(saved.rows.first().ok_or(Error::RequestConflict)?)?;
+    ctx.query(
+        "UPDATE actions_cache SET retry=? WHERE id=?",
+        &[Integer(ctx.now_ms().saturating_add(RETRY_MS)), object(id)],
+    )?;
+    rearm(ctx)?;
+    Ok(Some(Collect {
+        source: entry.source,
+        epoch: entry.epoch,
+        id,
+    }))
+}
+
+impl Mutation for Collect {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6121;
+    type Input = Self;
+    type Output = ();
+
+    fn execute(ctx: &mut Transaction<'_>, receipt: Self) -> Result<MutationResult<()>> {
+        let removed = ctx.query(
+            "DELETE FROM actions_cache WHERE id=? AND source=? AND epoch=? AND retry IS NOT NULL",
+            &[
+                object(receipt.id),
+                Text(receipt.source.name()),
+                Integer(i64::from(receipt.epoch)),
+            ],
+        )?;
+        if removed.rows_affected == 1 {
+            rearm(ctx)?;
         }
-        let mut query = Query {
-            key: "linux-1".into(),
-            version: "a".repeat(64),
-            restore: "missing-\nlinux-\nother-".into(),
-        };
-        assert_eq!(select(rows.clone(), "main", &query).unwrap().key, "linux-1");
-        query.key = "linux-3".into();
-        assert_eq!(select(rows, "main", &query).unwrap().key, "linux-2");
+        Ok(MutationResult::Success(()))
     }
 }

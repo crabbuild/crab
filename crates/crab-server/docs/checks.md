@@ -972,16 +972,20 @@ An expired ZIP returns 404 even while deletion is pending. Job logs and
 other attempts keep their own deadlines.
 
 Names are immutable within an attempt and limited to 128 bytes. Each
-upload accepts up to 128 regular files and 16 MiB of content. Each attempt
-allows 64 reservations and 1 GiB of ZIPs. Restoring can replace regular
+upload accepts up to 1,024 regular files, 16 KiB of selected path names
+and 16 MiB of content. Keep the search root narrow. The runner visits at
+most 2,048 entries and returns up to 64 KiB of encoded inventory.
+Each attempt allows 64 reservations and 1 GiB of ZIPs. Restoring can replace regular
 files in the destination. Character classes, `?`, links, `.git`, SHA-pinned
 artifact actions and cross-run downloads are outside this profile.
 
 #### Dependency caches
 
 The [two-job workflow](../tests/actions/cache.yml) uses `actions/cache@v4`
-without contacting GitHub. Choose a workspace or `runner.temp` path and
-a nonempty key of up to 512 bytes. Keys cannot contain commas or control
+without contacting GitHub. Choose paths under one root, either the
+workspace, `runner.temp` or the private job home. Use `~/` for paths
+such as `~/.npm`. This root stays fixed even if a step changes `HOME`.
+Use a nonempty key of up to 512 bytes. Keys cannot contain commas or control
 characters. List up to nine prefixes under `restore-keys`, one per line.
 
 | Match | `cache-hit` | After a successful job |
@@ -1003,14 +1007,20 @@ jobs cannot save entries. There is no default-branch fallback.
 Cache only disposable regular files. Hidden files are included. Never
 cache credentials. The artifact path patterns, file limits and attempt
 quota above apply. Crab restores the original relative paths with mode
-`0644`. Home paths, links, executable modes and cross-OS archives are
+`0644`. Links, executable modes and cross-OS archives are
 unsupported. Caches stay out of artifact lists and downloads.
 
-Entries expire seven days after reservation. The bounded repository index
-allows 96 reservations, 128 KiB of metadata and 5 GiB of archives, whichever
-limit comes first. Pending and competing reservations count until expiry.
-The per-entry cap of 16 MiB of content makes the count limit stricter in
-this profile. A hit does not extend retention.
+Entries expire seven days after reservation. A hit updates recency without
+extending expiry. Each repository can reserve 512 entries or 5 GiB of ZIPs,
+whichever comes first. To leave space for two eight-step jobs, Crab starts
+evicting least recently used entries when fewer than 16 slots or 16
+maximum-size ZIPs remain available.
+
+Cleanup waits for the producing attempt to retire and for current restore
+holds to end. Abandoned saves and losing writers become eligible immediately
+after retirement. Deletion closes the entry to new readers. Quota remains
+charged through retries until storage deletion and billing cleanup succeed.
+If no entry is safe to evict, a new save may be skipped at the hard limit.
 
 #### Execution logs
 

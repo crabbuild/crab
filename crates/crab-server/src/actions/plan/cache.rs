@@ -22,7 +22,7 @@ pub(crate) fn validate(name: &str, value: &Value) -> Check<()> {
             Ok(())
         }
         "restore-keys" => Err("invalid cache restore keys"),
-        "path" => artifact::Upload::parse(text)
+        "path" => artifact::Upload::cache(text)
             .map(|_| ())
             .map_err(|_| "invalid cache path"),
         "fail-on-cache-miss" | "lookup-only"

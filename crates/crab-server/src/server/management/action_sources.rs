@@ -2,6 +2,7 @@ use crate::{
     app::{self, Error, Result},
     cells::repository::actions::{
         Lookup,
+        cache::Collect,
         push::{Outcome, Pending, Resolve, Work},
         retention::{Expire, Source},
     },
@@ -49,6 +50,12 @@ pub(crate) async fn run(
                 }
                 continue;
             }
+            Work::DeleteCache(receipt) => {
+                if let Err(error) = collect_cache(&server, receipt).await {
+                    tracing::warn!(run=%receipt.source.run,%error,"Actions cache collection pending");
+                }
+                continue;
+            }
             Work::Expire(key) => key,
             Work::Refresh(page) => {
                 let event = page.sweep.id;
@@ -85,6 +92,29 @@ pub(crate) async fn run(
             tracing::warn!(run=%key.run, %error, "Actions source expiration pending");
         }
     }
+}
+
+async fn collect_cache(server: &Arc<Server>, receipt: Collect) -> Result<()> {
+    use crate::cells::action_output::{Target, remove};
+    let repo = server
+        .repositories
+        .by_id(receipt.source.repository)
+        .filter(|r| r.ownership_epoch == receipt.epoch)
+        .ok_or(Error::NotFound)?;
+    let cell = app::repository_cell(server, &repo)?;
+    remove(
+        server,
+        receipt.source,
+        receipt.epoch,
+        Target::Artifact(receipt.id),
+    )
+    .await
+    .map_err(Error::Cell)?;
+    let output = cell
+        .client
+        .command::<Collect>(repo.id, app::mutation_identity()?, receipt)
+        .await;
+    app::command_output(output)
 }
 
 async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result<StatusCode> {

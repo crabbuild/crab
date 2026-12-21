@@ -100,7 +100,7 @@ async fn artifact_alarm_retries_the_same_key_and_preserves_log_expiry() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cache_objects_remain_private_until_exact_key_collection() {
+async fn attempt_alarms_never_delete_repository_owned_cache_objects() {
     with_storage(Arc::new(|storage| {
         Box::pin(async move {
             storage.transaction_sync(|s| {
@@ -112,10 +112,10 @@ async fn cache_objects_remain_private_until_exact_key_collection() {
                 cache.seal(&ctx)?;
                 assert!(action_artifacts::visible(&ctx)?.is_empty());
                 assert_eq!(action_artifacts::schedule(&ctx, None)?, None);
-                assert_eq!(s.get_alarm()?, Some(cache.expires_ms));
+                assert_eq!(s.get_alarm()?, None);
                 let expired = Transaction::alarm(s, cache.expires_ms);
-                assert_eq!(action_artifacts::schedule(&expired, None)?, Some(cache.id));
-                action_artifacts::collected(&expired, cache.id)?;
+                assert_eq!(action_artifacts::schedule(&expired, None)?, None);
+                action_artifacts::release_caches(&expired)?;
                 assert!(action_artifacts::ledger(&expired)?.is_empty());
                 s.rollback()?;
                 Ok(())

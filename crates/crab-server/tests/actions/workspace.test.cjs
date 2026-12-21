@@ -109,7 +109,7 @@ test("artifact reads verify file boundaries, omit hidden files and refuse links"
         fs.writeFileSync(join(folder, "note"), "visible");
         fs.writeFileSync(join(folder, ".secret"), "hidden");
         const inspect = args => spawnSync(process.execPath, ["-e", artifactReader,
-            JSON.stringify({ limit: 4096, path: "dist", ...args })],
+            JSON.stringify({ limit: 4096, path: "dist", root: "workspace", ...args })],
             { env: { TMPDIR: dir }, encoding: "utf8", timeout: 5000 });
         assert.deepEqual(JSON.parse(inspect({}).stdout), ["dist/note"]);
         assert.deepEqual(JSON.parse(inspect({ selected: ["dist/note"] }).stdout), [{ path: "dist/note", size: 7,
@@ -145,7 +145,7 @@ test("cache distinguishes misses, prefix restores, exact lookups and required mi
     const sha256 = createHash("sha256").update("bytes").digest("hex");
     const result = collect({ run: 'printf bytes > "$TMPDIR/artifact-2-0"' }, 60000, [
         { id: "cold", step, artifact: {} },
-        { id: "prefix", step, artifact: { hit: false, files: [[".deps/data", 0, 5]], chunks: 1, sha256, destination: "." } },
+        { id: "prefix", step, artifact: { hit: false, files: [[".deps/data", 0, 5]], chunks: 1, sha256, destination: ".", root: "workspace" } },
         { id: "exact", step, artifact: { hit: true } },
         { id: "verify", step: { run: 'test "$(cat .deps/data)" = bytes' } },
         { id: "required", step, artifact: { error: "cache miss" } },
@@ -160,12 +160,30 @@ test("cache distinguishes misses, prefix restores, exact lookups and required mi
     assert.equal(final.failed, true);
 });
 
+test("home cache restores only through the verified offset table", () => {
+    const step = { uses: "actions/cache@v4" };
+    const sha256 = createHash("sha256").update("data").digest("hex");
+    const table = JSON.stringify([[".npm/item", 0, 4]]);
+    const digest = createHash("sha256").update(table).digest("hex");
+    const attempt = (root, hash) => collect({
+        run: "printf data > \"$TMPDIR/artifact-1-0\"; printf '%s' '" + table + "' > \"$TMPDIR/artifact-1-index\"",
+    }, 60000, [
+        { step, artifact: { hit: true, files: { sha256: hash }, chunks: 1, sha256, destination: ".", root } },
+        { step: { run: 'test "$(cat "$HOME/.npm/item")" = data && test ! -e .npm && test ! -e "$TMPDIR/.npm"' } },
+    ]);
+    const valid = attempt("home", digest);
+    assert.equal(valid.status, 0, valid.stderr);
+    assert.equal(JSON.parse(valid.stdout.trim().split("\n").at(-1)).failed, false);
+    assert.notEqual(attempt("home", "0".repeat(64)).status, 0);
+    assert.notEqual(attempt("..", digest).status, 0);
+});
+
 test("download rejects changed bytes, path escapes and reserved directories", () => {
     const step = { uses: "actions/download-artifact@v4", with: { name: "site" } };
     const digest = createHash("sha256").update("bytes").digest("hex");
     const attempt = (name, sha256 = digest) => collect(
         { run: 'printf bytes > "$TMPDIR/artifact-1-0"' }, 60000, [
-            { step, artifact: { files: [[name, 0, 5]], chunks: 1, sha256, destination: "." } },
+            { step, artifact: { files: [[name, 0, 5]], chunks: 1, sha256, destination: ".", root: "workspace" } },
             { step: { run: 'test "$(cat out/file)" = bytes' } },
         ]);
     const ok = attempt("out/file");
@@ -429,10 +447,10 @@ for (const mode of ["renewed", "disconnected", "other allocation", "late"]) {
             let output = "";
             child.stdout.on("data", bytes => { output += bytes; });
             if (mode !== "late") {
-                for (let i = 0; i < 100 && !fs.existsSync(join(dir, "started")); i++) {
+                for (let i = 0; i < 100 && !fs.existsSync(join(dir, "home", "started")); i++) {
                     await new Promise(resolve => setTimeout(resolve, 10));
                 }
-                assert.ok(fs.existsSync(join(dir, "started")));
+                assert.ok(fs.existsSync(join(dir, "home", "started")));
                 if (mode !== "disconnected") fs.writeFileSync(join(dir, "lease"), ticket);
             }
             const [status] = await exited;
@@ -442,7 +460,7 @@ for (const mode of ["renewed", "disconnected", "other allocation", "late"]) {
                 assert.equal(output, "");
                 if (mode !== "late") await new Promise(resolve => setTimeout(resolve, 2100));
             }
-            assert.equal(fs.existsSync(join(dir, "done")), success);
+            assert.equal(fs.existsSync(join(dir, "home", "done")), success);
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }

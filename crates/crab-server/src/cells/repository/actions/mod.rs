@@ -1,5 +1,5 @@
 //! Repository-owned manual intent, quota and durable delivery to ActionRun.
-pub(in crate::cells) mod cache;
+pub(crate) mod cache;
 pub(crate) mod gate;
 pub(crate) mod permits;
 pub(crate) mod publication;
@@ -823,6 +823,7 @@ fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
 pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
     Ok(next(ctx)?
         .into_iter()
+        .chain(cache::next(ctx)?)
         .chain(retention::next(ctx)?)
         .chain(push::next(ctx)?)
         .chain(pull::next(ctx)?)
@@ -1178,6 +1179,9 @@ impl Mutation for Finish {
                 };
                 native::publish(ctx, &run, number, native::Phase::Finished(conclusion))?;
             }
+            // Cache objects can outlive the producer and active readers.
+            // Only retirement-confirmed attempts may enter collection.
+            cache::retire(ctx, run.key)?;
             entry.status = status;
             let expires = entry.run.source_expires_ms;
             entry.schedule_source(ctx, Some(expires))?;

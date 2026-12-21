@@ -7,27 +7,29 @@ jobs:
       - uses: actions/cache@v4
         id: deps
         with:
-          path: .deps
+          path: ~/.npm
           key: build-${{ runner.os }}-v1
       - run: |
           if [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
             test -z "${{ steps.deps.outputs.cache-hit }}"
-            test ! -e .deps
+            test ! -e "$HOME/.npm"
           else
             test "${{ steps.deps.outputs.cache-hit }}" = true
-            test "$(cat .deps/.marker)" = first
+            test "$(cat "$HOME"/.npm/.marker)" = first
           fi
-          mkdir -p .deps dist/sub
+          mkdir -p "$HOME/.npm" dist/sub
           printf artifact > dist/sub/note
           head -c 300000 /dev/zero > dist/data
       - uses: actions/upload-artifact@v4
         with: {name: bundle, path: dist}
       - run: |
-          cp dist/data .deps/data
+          test "$HOME" = "$TMPDIR/home"
+          for n in {1..1022}; do printf '%s' "$n" > "$HOME/.npm/k$n"; done
+          cp dist/data "$HOME"/.npm/data
           if [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
-            printf first > .deps/.marker
+            printf first > "$HOME"/.npm/.marker
           else
-            printf overwritten > .deps/.marker
+            printf overwritten > "$HOME"/.npm/.marker
           fi
   check:
     needs: build
@@ -35,10 +37,10 @@ jobs:
     steps:
       - uses: actions/cache@v4
         id: probe
-        with: {path: .deps, key: build-Linux-v1, lookup-only: true, fail-on-cache-miss: true}
+        with: {path: ~/.npm, key: build-Linux-v1, lookup-only: true, fail-on-cache-miss: true}
       - run: |
           test "${{ steps.probe.outputs.cache-hit }}" = true
-          test ! -e .deps
+          test ! -e "$HOME/.npm"
       - uses: actions/cache@v4
         id: missing
         continue-on-error: true
@@ -46,7 +48,7 @@ jobs:
       - uses: actions/cache@v4
         id: restored
         with:
-          path: .deps
+          path: ~/.npm
           key: other-${{ github.run_attempt }}
           restore-keys: |
             absent-
@@ -54,5 +56,11 @@ jobs:
       - run: |
           test "${{ steps.missing.outcome }}" = failure
           test "${{ steps.restored.outputs.cache-hit }}" = false
-          test "$(cat .deps/.marker)" = first
-          head -c 300000 /dev/zero | cmp - .deps/data
+          test "$(cat "$HOME"/.npm/.marker)" = first
+          test ! -e .npm
+          test "$(find "$HOME/.npm" -type f | wc -l)" -eq 1024
+          for n in {1..1022}; do
+            value=$(< "$HOME/.npm/k$n")
+            test "$value" = "$n"
+          done
+          head -c 300000 /dev/zero | cmp - "$HOME"/.npm/data

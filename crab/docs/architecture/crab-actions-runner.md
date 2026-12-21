@@ -3873,14 +3873,17 @@ images already loaded and a fresh scratch directory on the data disk.
 mkdir pressure
 TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile push-filter
 TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile rerun
+TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile cache
 ```
 
 The `push-filter` profile runs `paths` and `paths-ignore` in fresh servers.
 The `rerun` profile runs two attempts on one server, moves the branch
-between them and checks both artifact downloads. Each profile allows
-300 seconds total. The 10-second serving lease stays unchanged. Require a
-passing test, completed syncs, measured I/O stalls and the original Docker
-inventory. Preserve a failed trial before cleaning up or repeating it.
+between them and checks both artifact downloads. The `cache` profile
+transfers 1,024 files between jobs and reuses the original cache on rerun.
+Each profile allows 300 seconds total. The 10-second serving lease stays
+unchanged. Require a passing test, completed syncs, measured I/O stalls
+and unchanged Docker container, network and volume inventories.
+Preserve a failed trial before cleaning up or repeating it.
 
 An ARM64 run without the pressure writer returned HTTP 503 after 82.12
 seconds. Cellar 0.2.4 reported nine ambiguous renewals, fenced the node
@@ -4378,9 +4381,26 @@ and [success-only post step](https://raw.githubusercontent.com/actions/cache/v4/
 The parent freezes the hit or miss in ActionRun storage before delivery.
 The [repository index](../../../crates/crab-server/src/cells/repository/actions/cache.rs)
 charges concurrent reservations before PUT. Only the signed successful
-job transaction can publish a cache ID. The attempt's artifact alarm
-collects hidden objects. The index filters expired metadata on reads
-and drops it on the next write.
+job transaction can publish a cache ID. The repository records recency
+and protects each selected object through the reader's dispatch deadline.
+The attempt releases its local quota records after retirement delivery.
+Only the repository can collect caches across attempts.
+
+The first reservation creates a bounded SQLite index. The shared alarm
+selects expired, abandoned or least recently used eligible entries and
+commits a retry before crossing the storage boundary. The
+[output worker](../../../crates/crab-server/src/server/management/action_sources.rs)
+rechecks the repository and owner epoch, deletes the exact key and releases
+billing before acknowledging collection. An uncertain reply retains quota
+and reschedules the same key after 60 seconds. Pending deletes count against
+hard limits, but do not trigger extra evictions.
+
+The parent reads metadata in batches of 128 files, sharing the entry byte
+budget. For more than 128 files it stages an offset table in the sandbox
+and includes the table's SHA-256 in the step instruction. This keeps the
+resume frame bounded and lets the runner verify paths before extraction.
+The private home for `~/` cache paths is a sibling of the workspace and
+temporary directory, separate from the lease and step files.
 
 Cache payload budget per step, excluding Cellar metadata and retries:
 a miss or lookup needs no object requests. A restore reads one verified
@@ -4393,15 +4413,28 @@ and one GET to restore it. Both paths issued zero LIST and HEAD requests.
 
 The ignored Linux test
 `api::actions::tests::cache_saves_after_success_and_restores_across_jobs_and_attempts`
-ran in 144 seconds on ARM64 with Cellar 0.3.0 and gVisor
+passed in 154.29 seconds on ARM64 with Cellar 0.3.0 and gVisor
 `release-20261207.4`. A signed HTTP dispatch and retained rerun each ran
-two isolated jobs. They checked an initial miss, an exact lookup without
-extraction, a required miss for a different path, a prefix restore of
-300,000 bytes and a hidden marker, and immutable reuse on rerun.
-Only the named artifact appeared in each attempt. Container, network
-and volume inventories returned to baseline. Capacity eviction,
-package-manager home paths, executable metadata and production-scale
-caches remain open.
+two isolated jobs. The consumer verified 1,024 files in `~/.npm`, including
+a hidden marker and 300,000 binary bytes. It checked an exact lookup
+without extraction, a required miss for a different path, prefix restore
+and immutable reuse on rerun. Only the named artifact appeared in each
+attempt. Three [disk pressure trials](#http-dispatch-through-a-linux-sandbox)
+passed. Container, network and volume inventories returned to baseline
+after every run.
+
+| Test seconds | Completed syncs | I/O PSI some |
+| --- | --- | --- |
+| 162.22 | 4,553 | 13.0% |
+| 162.99 | 3,229 | 25.9% |
+| 172.03 | 3,618 | 27.3% |
+
+The [repository tests](../../../crates/crab-server/src/cells/repository/actions/cache_tests.rs)
+fill both quota limits using metadata. The lost-reply test issues two
+DELETEs and zero LISTs, preserves the same ID in a different attempt and
+keeps the reservation charged until the second response. Its retry delay
+is five seconds. Executable metadata, larger payloads and sustained
+production-scale eviction remain open.
 
 The [native artifact fixture](../../../crates/crab-server/tests/actions/artifacts.yml)
 uses v4 upload and download tags across two isolated jobs. The

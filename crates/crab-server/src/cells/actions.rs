@@ -654,6 +654,7 @@ pub(super) fn delivered(ctx: &Transaction<'_>) -> Result<()> {
     let mut result = ctx
         .document::<Terminal>(RESULT)?
         .ok_or(Error::NotInitialized)?;
+    super::action_artifacts::release_caches(ctx)?;
     result.delivered = true;
     ctx.delete_document(RETIRING)?;
     ctx.put_document(RESULT, &result)?;

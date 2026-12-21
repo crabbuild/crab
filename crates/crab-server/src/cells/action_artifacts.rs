@@ -29,7 +29,7 @@ pub(crate) struct Artifact {
     pub sha256: String,
     pub expires_ms: i64,
     pub sealed: bool,
-    // A cache shares this attempt's upload and collection ledger. Never
+    // A cache shares this attempt's upload quota. Never
     // expose it through a named download or the repository artifacts API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(in crate::cells) cache: bool,
@@ -177,9 +177,21 @@ impl Artifact {
     }
 }
 
+// Finish has committed retirement in the Repository. Only that Cell can
+// see cross-run restore holds. An attempt alarm must never delete a cache.
+pub(super) fn release_caches(ctx: &Transaction<'_>) -> Result<()> {
+    let mut entries = ledger(ctx)?;
+    if entries.iter().any(|a| a.cache) {
+        entries.retain(|a| !a.cache);
+        ctx.put_document(LEDGER, &entries)?;
+    }
+    Ok(())
+}
+
 pub(super) fn schedule(ctx: &Transaction<'_>, logs: Option<i64>) -> Result<Option<Uuid>> {
     let next = ledger(ctx)?
         .into_iter()
+        .filter(|a| !a.cache)
         .min_by_key(|a| if a.sealed { a.expires_ms } else { 0 });
     let Some(entry) = next else {
         ctx.set_alarm(logs)?;

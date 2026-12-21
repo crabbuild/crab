@@ -17,6 +17,9 @@ const workspace = join(process.env.TMPDIR, "workspace");
 // Keep workflow temporary files away from lease tickets, file commands
 // and staged chunks. Both roots live only for this sandbox generation.
 const runnerTemp = join(process.env.TMPDIR, "temp");
+const home = join(process.env.TMPDIR, "home");
+fs.mkdirSync(home, { mode: 0o700 });
+process.env.HOME = home;
 fs.mkdirSync(runnerTemp);
 fs.mkdirSync(workspace);
 const workspaceRoot = fs.realpathSync.native(workspace);
@@ -294,10 +297,19 @@ function installPack({ chunks, sha256 }) {
 }
 
 function restore(artifact, index) {
-    const { chunks, sha256, files, destination, temp } = artifact;
-    const base = temp ? runnerTemp : workspace;
+    const { chunks, sha256, destination } = artifact;
+    requireValid(["temp", "home", "workspace"].includes(artifact.root));
+    const base = join(process.env.TMPDIR, artifact.root);
+    let files = artifact.files;
+    if (!Array.isArray(files)) {
+        const path = join(process.env.TMPDIR, "artifact-" + index + "-index");
+        const table = read(path, 65536);
+        fs.unlinkSync(path);
+        requireValid(createHash("sha256").update(table).digest("hex") === files.sha256);
+        files = JSON.parse(table);
+    }
     requireValid(Number.isInteger(chunks) && chunks > 0 && chunks <= 129);
-    requireValid(Array.isArray(files) && files.length > 0 && files.length <= 128);
+    requireValid(Array.isArray(files) && files.length > 0 && files.length <= 1024);
     const blocks = [];
     for (let i = 0; i < chunks; i++) {
         remaining();
