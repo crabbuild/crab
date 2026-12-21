@@ -2167,14 +2167,20 @@ fn incoming_native_candidates(
             max_read_bytes: read_budget,
         },
         &mut |oid| {
-            let Some(header) = database.try_header(oid)? else {
-                return Ok(None);
-            };
-            if header.size > LOCAL_OBJECT_ALLOCATION_BYTES as u64 {
-                return Err(Box::new(OversizedProbeObject));
-            }
-            let Some(object) = database.try_find(oid, &mut buffer)? else {
-                return Ok(None);
+            // local_objects bounds both loose and packed decoding. Walking
+            // the delta chain for a header first duplicates work on every hit.
+            // Only classify oversized objects for catalog fallback on failure.
+            let object = match database.try_find(oid, &mut buffer) {
+                Ok(Some(object)) => object,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    if let Ok(Some(header)) = database.try_header(oid)
+                        && header.size > LOCAL_OBJECT_ALLOCATION_BYTES as u64
+                    {
+                        return Err(Box::new(OversizedProbeObject));
+                    }
+                    return Err(error);
+                }
             };
             // A header alone cannot prove absence: corrupt trees can hide a
             // retained literal, and corrupt blobs can fake a large size.
