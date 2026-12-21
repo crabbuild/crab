@@ -761,8 +761,17 @@ The response excludes prior ownership epochs. Each summary includes
 the trigger (`push`, `pull_request`, `merge_group` or `workflow_dispatch`),
 workflow path, ref, exact commit, admission time, finish time when available,
 attempt, status and execution eligibility. New runs include the commit
-title and Git author name. The initials represent the Git author and
-do not establish who triggered the run. `executing` means the executor holds a claim.
+title and Git author name. For signed-in viewers, Crab looks up the account
+recorded at admission. A pull request can show the pull author. The public
+handle and photo are independent of the unverified Git author. When a
+profile is unavailable, Crab shows the author’s initials.
+
+Under **Public profile**, choose **Edit Actions photo** to upload, preview
+or remove a picture. The browser converts a PNG, JPEG or WebP of at most
+5 MiB to a 40 × 40 square. Only the RGB pixels are saved. Changes appear
+on prior runs after refresh. Without a photo, Crab uses the profile avatar.
+
+`executing` means the executor holds a claim.
 A terminal outcome appears in history after the Repository accepts the
 retirement receipt, which can follow the job detail update.
 
@@ -1009,11 +1018,18 @@ artifact actions and cross-run downloads are outside this profile.
 Open a run in **Actions** to see its summary, job graph and artifacts.
 Use the plus and minus buttons to zoom and the percentage to reset.
 Job durations measure the time from executor claim through release.
-**Annotations** lists job failures. Choose **View logs** to select a job.
+**Annotations** links each failed job to its workflow definition at the
+run commit when the source position is available. Choose **View logs** to
+inspect a job. For repository writers, approved error commands such as
+`::error file=src/lib.rs,line=12,col=4::Unexpected value` link to the
+reported source line in the same revision. Only a repository-relative
+path and a positive line number produce a link. A reported location is
+a claim by the workflow. Crab does not fetch the file until you open it.
 
 Expand a step to inspect its output. **Jump to failure** opens a page
-with a nonzero exit code. The UTC timestamp is when Crab recorded the
-page. Search and **Download page** cover
+with a nonzero exit code. UTC timestamps mark when the runner received
+each complete line, including redacted lines. Older pages can instead
+show a single page recording time. Search and **Download page** cover
 the displayed page of redacted output. Select another step to jump to
 its first page. Writers can choose **Follow
 output** once the first page arrives. The viewer keeps the last page
@@ -1030,7 +1046,10 @@ For example, `build[0]` becomes `build%5B0%5D`. Continue with the returned
 contains pairs of zero-based step index and first page cursor.
 `labels` provides static step names, action references or step IDs when
 available. `failures` maps a step index to the page cursor and exit code.
-`step.recorded_ms` can be absent or null on earlier runs.
+Each stream’s `times_ms` contains one Unix millisecond timestamp per line,
+or null on earlier pages. `step.recorded_ms` is the separate page time.
+The `annotations` map records the first page cursor for each observed
+approved error command. Redaction still applies before indexing.
 
 A step can span multiple pages. Group them by the zero-based `step.index`
 and append each stream in `step.part` order. A full group of 256 lines

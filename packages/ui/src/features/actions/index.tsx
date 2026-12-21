@@ -1,4 +1,11 @@
+import { FieldSelect } from "@/components/ui/field-select";
+import { Field, FieldLabel, FieldSet } from "@/components/ui/field";
+import { Disclosure } from "@/components/ui/collapsible";
 import { RelativeTime } from "@/components/discussion/time";
+import type { ActorSummary } from "@/lib/contracts";
+import { UserAvatar } from "@/components/ui/user-avatar";
+import { ProfilePhoto } from "../profile/photo";
+import { encodePath } from "@/lib/api";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import {
   Popover,
@@ -20,6 +27,8 @@ import {
 import { useContext, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
+  RefreshCw,
+  List,
   Clock,
   CircleAlert,
   FileCode2,
@@ -66,12 +75,15 @@ interface Source {
   commit: string;
   queued_ms: number;
 }
+type Actor = { profile: ActorSummary; rgb?: string | null } | null;
 interface CommitInfo {
+  job_lines?: number[];
   title: string;
   author: string;
 }
 interface Summary extends Source {
   revision?: CommitInfo;
+  actor?: Actor;
   finished_ms?: number;
   attempt?: number;
   id: string;
@@ -92,6 +104,7 @@ interface Artifact {
 }
 interface Detail {
   revision?: CommitInfo;
+  actor?: Actor;
   timings?: Timings;
   source?: "retained" | "deleting" | { expired: { transaction: string } };
   run: Source & {
@@ -125,14 +138,34 @@ function active(status: string) {
 
 function Status({ status }: { status: string }) {
   return (
-    <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+    <span className="inline-flex items-center gap-1.5 text-xs font-medium capitalize">
       <StatusIcon state={status} />
       {status === "executing" ? "In progress" : status.replaceAll("_", " ")}
     </span>
   );
 }
 
-function Author({ author }: { author?: string }) {
+function Author({ author, actor }: { author?: string; actor?: Actor }) {
+  if (actor) {
+    const { profile, rgb } = actor;
+    return (
+      <span
+        className="inline-flex min-w-0 max-w-full items-center gap-1.5"
+        title={profile.name + " · Run account"}
+      >
+        {rgb ? (
+          <span className="size-6 shrink-0">
+            <ProfilePhoto name={profile.name} rgb={rgb} />
+          </span>
+        ) : (
+          <UserAvatar name={profile.handle} avatar={profile.avatar} size={24} />
+        )}
+        <bdi className="max-w-36 truncate font-medium text-foreground">
+          @{profile.handle}
+        </bdi>
+      </span>
+    );
+  }
   if (!author) return null;
   const initials = author
     .split(/\s+/)
@@ -169,10 +202,23 @@ function Elapsed({ start, end }: { start: number; end?: number }) {
   );
 }
 
-function Revision({ source, author }: { source: Source; author?: string }) {
+function Revision({
+  source,
+  author,
+  actor,
+}: {
+  source: Source;
+  author?: string;
+  actor?: Actor;
+}) {
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-      <Author author={author} />
+      <Author author={author} actor={actor} />
+      {actor && author && (
+        <span className="max-w-full truncate" title={"Git author: " + author}>
+          Commit by <bdi>{author}</bdi>
+        </span>
+      )}
       <span className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-info/10 px-2 py-0.5 font-mono text-info">
         <GitBranch size={14} aria-hidden="true" />
         <span className="truncate">
@@ -246,6 +292,10 @@ function WorkflowForm({
     route: true,
     reset: () => setPending(undefined),
   });
+  function resetPreview() {
+    setPreview(undefined);
+    setError(undefined);
+  }
   function clear(request: Submission) {
     try {
       change(request, "remove");
@@ -395,65 +445,83 @@ function WorkflowForm({
     }
   }
   return (
-    <div className="grid min-w-0 gap-3 p-4">
-      <fieldset
-        className="grid min-w-0 gap-3 text-sm"
+    <div className="grid min-w-0 gap-4 p-4">
+      <FieldSet
+        className="min-w-0 gap-3.5 text-sm"
         disabled={!!submission || !!pending}
-        onChange={() => {
-          setPreview(undefined);
-          setError(undefined);
-        }}
+        onChange={resetPreview}
       >
-        <label className="grid gap-1">
-          Workflow event
-          <select
-            className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2"
+        <Field className="gap-1.5">
+          <FieldLabel htmlFor="workflow-event">Workflow event</FieldLabel>
+          <FieldSelect
+            id="workflow-event"
+            className="w-full"
             value={event}
-            onChange={(e) => setEvent(e.target.value)}
-          >
-            {(submission || (defaultForm && "inputs" in defaultForm)) && (
-              <option value="workflow_dispatch">Manual dispatch</option>
-            )}
-            <option value="push">Push preview</option>
-            <option value="pull_request">Pull request preview</option>
-            <option value="merge_group">Merge queue preview</option>
-          </select>
-        </label>
+            onValueChange={(v) => {
+              if (v) {
+                resetPreview();
+                setEvent(v);
+              }
+            }}
+            options={{
+              ...(submission || (defaultForm && "inputs" in defaultForm)
+                ? { workflow_dispatch: "Manual dispatch" }
+                : {}),
+              push: "Push preview",
+              pull_request: "Pull request preview",
+              merge_group: "Merge queue preview",
+            }}
+          />
+        </Field>
         {manual && !submission && (
-          <label className="grid gap-1 font-medium">
-            Use workflow from
-            <select
-              aria-label="Use workflow from branch"
-              className="h-9 w-full min-w-0 rounded-md border border-input bg-background px-2"
-              value={ref}
-              onChange={(e) => {
-                setRef(e.target.value);
+          <Field className="gap-1.5">
+            <FieldLabel htmlFor="workflow-branch">Use workflow from</FieldLabel>
+            <FieldSelect
+              label="Use workflow from branch"
+              id="workflow-branch"
+              className="w-full"
+              value={ref || "default"}
+              onValueChange={(v) => {
+                if (!v) return;
+                resetPreview();
+                setRef(v === "default" ? "" : v);
                 setEdits(new Map());
               }}
-            >
-              <option value="">
-                {refs.data?.head?.name.replace(/^refs\/heads\//, "") ??
-                  "Default branch"}{" "}
-                (default)
-              </option>
-              {refs.data?.refs
-                .filter(
-                  (r) =>
-                    r.name.startsWith("refs/heads/") &&
-                    r.name !== refs.data?.head?.name,
-                )
-                .map((r) => (
-                  <option key={r.name} value={r.name}>
-                    {r.name.slice(11)}
-                  </option>
-                ))}
-            </select>
+              options={[
+                {
+                  value: "default",
+                  label: (
+                    <span className="flex items-center gap-1.5">
+                      <GitBranch aria-hidden />
+                      {refs.data?.head?.name.replace(/^refs\/heads\//, "") ??
+                        "Default branch"}{" "}
+                      (default)
+                    </span>
+                  ),
+                },
+                ...(refs.data?.refs ?? [])
+                  .filter(
+                    (r) =>
+                      r.name.startsWith("refs/heads/") &&
+                      r.name !== refs.data?.head?.name,
+                  )
+                  .map((r) => ({
+                    value: r.name,
+                    label: (
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <GitBranch aria-hidden />
+                        <span className="truncate">{r.name.slice(11)}</span>
+                      </span>
+                    ),
+                  })),
+              ]}
+            />
             {refs.error && (
               <span className="text-xs text-destructive">
                 Branch list unavailable. Refresh to retry.
               </span>
             )}
-          </label>
+          </Field>
         )}
         <p className="text-xs leading-5 text-muted-foreground">
           {submission
@@ -479,7 +547,14 @@ function WorkflowForm({
           selected.loading && ref ? (
             <p role="status">Loading workflow…</p>
           ) : specs && commit && !(ref && selected.error) ? (
-            <InputFields specs={specs} edits={edits} change={setEdits} />
+            <InputFields
+              specs={specs}
+              edits={edits}
+              change={(next) => {
+                resetPreview();
+                setEdits(next);
+              }}
+            />
           ) : (
             <p role="alert">
               Cannot load a dispatchable workflow on this branch. Choose another
@@ -504,18 +579,27 @@ function WorkflowForm({
               />
             </label>
             {event === "pull_request" && (
-              <label className="grid gap-1">
-                Pull request activity
-                <select
-                  className="h-8 rounded-md border border-input bg-background px-2"
+              <Field className="gap-1.5">
+                <FieldLabel htmlFor="workflow-activity">
+                  Pull request activity
+                </FieldLabel>
+                <FieldSelect
+                  id="workflow-activity"
+                  className="w-full"
                   value={activity}
-                  onChange={(e) => setActivity(e.target.value)}
-                >
-                  <option value="opened">Opened</option>
-                  <option value="reopened">Reopened</option>
-                  <option value="synchronize">New commits</option>
-                </select>
-              </label>
+                  options={{
+                    opened: "Opened",
+                    reopened: "Reopened",
+                    synchronize: "New commits",
+                  }}
+                  onValueChange={(v) => {
+                    if (v) {
+                      resetPreview();
+                      setActivity(v);
+                    }
+                  }}
+                />
+              </Field>
             )}
             {event !== "merge_group" && (
               <label className="grid gap-1">
@@ -534,7 +618,7 @@ function WorkflowForm({
             )}
           </>
         )}
-      </fieldset>
+      </FieldSet>
       {submission && !pending && !error && (
         <p role="status" className="text-sm">
           Submission unconfirmed. Retry uses the original commit and inputs.
@@ -621,12 +705,11 @@ function WorkflowForm({
             </ul>
           )}
           {preview.plan_digest && (
-            <details>
-              <summary className="cursor-pointer">Plan digest</summary>
+            <Disclosure summary="Plan digest">
               <code className="mt-1 block break-all select-all">
                 {preview.plan_digest}
               </code>
-            </details>
+            </Disclosure>
           )}
         </section>
       )}
@@ -797,9 +880,9 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
         <Link
           href={filters.href({ workflow: undefined })}
           aria-current={selectedPath ? undefined : "page"}
-          className="rounded-md border-l-3 border-transparent px-2.5 py-2 text-sm font-medium hover:bg-muted aria-current:border-info aria-current:bg-secondary"
+          className="flex items-center gap-2 rounded-md border-l-3 border-transparent px-2.5 py-2 text-sm font-medium hover:bg-muted aria-[current=page]:border-info aria-[current=page]:bg-secondary aria-[current=page]:text-foreground"
         >
-          All workflows
+          <List className="size-4" aria-hidden /> All workflows
         </Link>
         {writer &&
           receipts?.map((id) =>
@@ -837,11 +920,12 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
         </Result>
         <nav aria-label="Workflow files" className="grid min-w-0 gap-1">
           {Array.from(workflows.keys(), (path) => (
-            <button
+            <Button
+              variant="ghost"
               key={path}
               type="button"
               aria-pressed={selected === path}
-              className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md border-l-3 border-transparent px-2.5 py-2 text-left text-sm hover:bg-muted aria-pressed:border-info aria-pressed:bg-secondary aria-pressed:font-semibold"
+              className="h-auto w-full min-w-0 justify-start gap-2 border-l-3 border-transparent px-2.5 py-2 text-left text-sm hover:bg-muted aria-pressed:border-l-info aria-pressed:bg-secondary aria-pressed:font-semibold"
               onClick={() =>
                 navigate(
                   filters.href({
@@ -859,7 +943,7 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
               {saved.has(path) && (
                 <span className="text-xs text-info">Unconfirmed</span>
               )}
-            </button>
+            </Button>
           ))}
         </nav>
       </section>
@@ -878,7 +962,7 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
               files.retry();
             }}
           >
-            Refresh
+            <RefreshCw data-icon="inline-start" /> Refresh
           </Button>
         </div>
         {selected &&
@@ -978,11 +1062,15 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                                 }
                               </span>
                             </div>
-                            <Revision source={r} author={r.revision?.author} />
+                            <Revision
+                              actor={r.actor}
+                              source={r}
+                              author={r.revision?.author}
+                            />
                           </div>
                         </div>
                         <div className="grid justify-items-end gap-1 text-foreground">
-                          <span className="text-xs font-medium">
+                          <span className="text-xs font-medium capitalize">
                             {r.status === "executing"
                               ? "In progress"
                               : r.status.replaceAll("_", " ")}
@@ -1233,7 +1321,11 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                       "Manual dispatch"
                     )}
                   </span>
-                  <Revision source={data.run} author={data.revision?.author} />
+                  <Revision
+                    actor={data.actor}
+                    source={data.run}
+                    author={data.revision?.author}
+                  />
                   <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                     Attempt {attempt}
                     <Elapsed
@@ -1241,24 +1333,26 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                       end={data.finished_ms}
                     />
                     {attempt > 1 && (
-                      <button
-                        type="button"
-                        className="cursor-pointer underline"
+                      <Button
+                        variant="link"
+                        size="xs"
+                        className="px-0"
                         disabled={busy || !!downloading}
                         onClick={() => showAttempt(attempt - 1)}
                       >
                         Previous attempt
-                      </button>
+                      </Button>
                     )}
                     {historical !== undefined && (
-                      <button
-                        type="button"
-                        className="cursor-pointer underline"
+                      <Button
+                        variant="link"
+                        size="xs"
+                        className="px-0"
                         disabled={busy || !!downloading}
                         onClick={() => showAttempt()}
                       >
                         Latest attempt
-                      </button>
+                      </Button>
                     )}
                   </div>
                 </div>
@@ -1390,36 +1484,57 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                     </span>
                   </h2>
                   <ul className="divide-y overflow-hidden rounded-lg border">
-                    {failedJobs.map((j) => (
-                      <li
-                        key={j.id}
-                        className="flex min-w-0 flex-wrap items-center gap-2 border-l-3 border-l-destructive px-4 py-3 text-sm"
-                      >
-                        <CircleAlert
-                          aria-hidden
-                          size={17}
-                          className="text-destructive"
-                        />
-                        <strong className="wrap-anywhere">{j.id}</strong>
-                        <span>
-                          {j.state === "timed_out"
-                            ? "Job timed out"
-                            : j.state === "invalid_workflow"
-                              ? "Invalid workflow"
-                              : "Job failed"}
-                        </span>
-                        <Button
-                          size="sm"
-                          variant="link"
-                          className="ml-auto"
-                          onClick={() => selectJob(j.id)}
+                    {failedJobs.map((j) => {
+                      const workflow = j.workflow ?? data.run.path;
+                      const line =
+                        data.revision?.job_lines?.[data.jobs?.indexOf(j) ?? -1];
+                      return (
+                        <li
+                          key={j.id}
+                          className="flex min-w-0 flex-wrap items-center gap-2 border-l-3 border-l-destructive px-4 py-3 text-sm"
                         >
-                          {write && data.execution_enabled
-                            ? "View logs"
-                            : "View job"}
-                        </Button>
-                      </li>
-                    ))}
+                          <CircleAlert
+                            aria-hidden
+                            size={17}
+                            className="text-destructive"
+                          />
+                          <strong className="wrap-anywhere">{j.id}</strong>
+                          <span>
+                            {j.state === "timed_out"
+                              ? "Job timed out"
+                              : j.state === "invalid_workflow"
+                                ? "Invalid workflow"
+                                : "Job failed"}
+                          </span>
+                          {!!line && (
+                            <Link
+                              className="min-w-0 truncate font-mono text-xs"
+                              href={
+                                repoHref(repo, {
+                                  rev: data.run.commit,
+                                  path: encodePath(workflow),
+                                  kind: "Blob",
+                                }) +
+                                "#L" +
+                                line
+                              }
+                            >
+                              {workflow}:{line}
+                            </Link>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="link"
+                            className="ml-auto"
+                            onClick={() => selectJob(j.id)}
+                          >
+                            {write && data.execution_enabled
+                              ? "View logs"
+                              : "View job"}
+                          </Button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </section>
               )}
@@ -1438,10 +1553,10 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                     {data.artifacts.map((artifact) => (
                       <li key={artifact.id} className="grid gap-1 p-3 text-sm">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <button
-                            type="button"
+                          <Button
+                            variant="link"
                             disabled={!!downloading}
-                            className="inline-flex min-w-0 cursor-pointer items-center gap-2 text-left font-medium text-link hover:underline disabled:opacity-60"
+                            className="h-auto min-w-0 justify-start gap-2 p-0 text-left whitespace-normal"
                             onClick={() => download(artifact, attempt)}
                           >
                             <Download className="size-4 shrink-0" aria-hidden />
@@ -1451,7 +1566,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                                 : "Download "}
                               {artifact.name}.zip
                             </span>
-                          </button>
+                          </Button>
                           <span className="text-xs text-muted-foreground">
                             {formatBytes(artifact.bytes)} · Expires{" "}
                             {date(artifact.expires_ms / 1000)}
@@ -1470,9 +1585,10 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   <section className="grid min-w-0 gap-2">
                     <h2 className="font-semibold">Jobs</h2>
                     {data.jobs?.map((j) => (
-                      <button
+                      <Button
+                        variant="ghost"
                         key={j.id}
-                        className="grid min-w-0 cursor-pointer gap-1 rounded-md border p-3 text-left text-sm hover:bg-muted aria-pressed:bg-secondary"
+                        className="grid h-auto w-full min-w-0 justify-start gap-1 border-border p-3 text-left whitespace-normal hover:bg-muted aria-pressed:border-info aria-pressed:bg-info/5"
                         aria-pressed={selected.id === j.id}
                         onClick={() => selectJob(j.id)}
                       >
@@ -1489,7 +1605,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                             Needs {j.needs.join(", ")}
                           </span>
                         )}
-                      </button>
+                      </Button>
                     ))}
                   </section>
                   <section className="grid min-w-0 gap-3">
@@ -1511,6 +1627,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                       <p>Execution was disabled for this run.</p>
                     ) : (
                       <Logs
+                        commit={data.run.commit}
                         key={`${attempt}:${selected.id}`}
                         attempt={origin ?? attempt}
                         repo={repo}

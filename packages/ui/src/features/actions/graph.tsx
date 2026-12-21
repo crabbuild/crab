@@ -69,6 +69,7 @@ function duration(timing: Timings[string] | undefined) {
 }
 
 export interface Job {
+  workflow?: string;
   id: string;
   state: string;
   runner: string;
@@ -219,26 +220,26 @@ export function JobGraph({
               time +
               (job.needs.length ? " · Needs " + job.needs.join(", ") : "");
             return (
-              <button
-                type="button"
+              <Button
+                variant="outline"
                 key={job.id}
                 aria-label={job.id}
                 aria-description={label}
                 aria-pressed={selected.id === job.id}
                 title={job.id + " · " + label}
-                className="absolute flex cursor-pointer items-center gap-2 rounded-lg border bg-background px-3 text-left text-sm shadow-xs hover:border-info focus-visible:outline-2 aria-pressed:border-info aria-pressed:ring-1 aria-pressed:ring-info"
+                className="absolute justify-start items-center gap-2 rounded-lg border bg-background px-3 text-left text-sm shadow-xs hover:border-info focus-visible:outline-2 aria-pressed:border-info aria-pressed:ring-1 aria-pressed:ring-info"
                 style={{ left: point.x, top: point.y, width, height }}
                 onClick={() => select(job.id)}
               >
                 <StatusIcon state={state} size={18} />
                 <span className="grid min-w-0">
                   <strong className="truncate">{job.id}</strong>
-                  <span className="text-xs text-muted-foreground">
+                  <span className="text-xs text-muted-foreground capitalize">
                     {state.replaceAll("_", " ")}
                     {time}
                   </span>
                 </span>
-              </button>
+              </Button>
             );
           })}
         </div>

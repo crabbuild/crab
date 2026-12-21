@@ -297,8 +297,8 @@ async fn plan_merge(
         .filter(|p| !p.jobs.is_empty() && p.matches_definitions(&trusted))
         .map(|plan| {
             Box::new(actions::Planned {
+                revision: Some(revision.with_jobs(&plan)),
                 plan,
-                revision: Some(revision),
             })
         }))
 }

@@ -214,6 +214,7 @@ pub(crate) struct JobTiming {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Entry {
+    pub actor: Option<IdentityKey>,
     pub run: Run,
     pub revision: Option<crate::actions::RevisionInfo>,
     #[serde(default)]
@@ -480,7 +481,8 @@ impl Read for History {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6111;
     type Input = Self;
-    type Output = serde_json::Value;
+    // Keep authentication keys separate from the HTTP payload.
+    type Output = (serde_json::Value, Vec<Option<IdentityKey>>);
 
     fn execute(ctx: &mut Transaction<'_>, request: Self) -> Result<Self::Output> {
         if !(1..=20).contains(&request.limit) {
@@ -491,6 +493,7 @@ impl Read for History {
         let before = request.before.map(index);
         let entries = ctx.documents::<Entry>(RUNS, before.as_deref(), request.limit + 1)?;
         let mut runs = Vec::new();
+        let mut actors = Vec::new();
         let mut next = None;
         let mut last = None;
         let search = request
@@ -539,6 +542,7 @@ impl Read for History {
             {
                 continue;
             }
+            actors.push(entry.actor.clone());
             runs.push(serde_json::json!({
                 "id":run.key.run, "attempt":run.key.attempt, "path":run.path,
                 "trigger":run.trigger(), "revision":entry.revision,
@@ -546,7 +550,7 @@ impl Read for History {
                 "finished_ms":entry.finished_ms, "status":entry.phase(), "execution_enabled":run.enrollment.is_some()
             }));
         }
-        Ok(serde_json::json!({"runs":runs,"next":next}))
+        Ok((serde_json::json!({"runs":runs,"next":next}), actors))
     }
 }
 
@@ -795,6 +799,7 @@ impl Admit {
             }
         }
         let mut entry = Entry {
+            actor: Some(binding.actor.clone()),
             revision,
             timings: BTreeMap::new(),
             run: run.clone(),

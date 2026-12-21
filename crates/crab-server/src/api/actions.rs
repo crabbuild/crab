@@ -405,7 +405,7 @@ pub(super) async fn dispatch(
         reference: selected.to_owned(),
         path,
         commit: request.expected_commit,
-        revision: Some(actions::RevisionInfo::from_commit(&revision)),
+        revision: Some(actions::RevisionInfo::from_commit(&revision).with_jobs(&plan)),
         plan,
     };
     let head = head.clone();
@@ -843,6 +843,50 @@ pub(super) struct HistoryPage {
     q: Option<String>,
 }
 
+// Author names in Git are unverified. Only the admission identity may select
+// a Crab profile. Directory outages must not hide cancellation controls.
+async fn portraits(
+    server: &Server,
+    principal: &Principal,
+    actors: &[Option<IdentityKey>],
+) -> Vec<Value> {
+    use crate::cells::directory::avatar::Portraits;
+    let mut keys = Vec::new();
+    let positions: Vec<_> = actors
+        .iter()
+        .map(|actor| {
+            actor.as_ref().map(|actor| {
+                keys.iter().position(|key| key == actor).unwrap_or_else(|| {
+                    keys.push(actor.clone());
+                    keys.len() - 1
+                })
+            })
+        })
+        .collect();
+    let missing = || vec![Value::Null; actors.len()];
+    if keys.is_empty() || app::account(principal).is_err() {
+        return missing();
+    }
+    let Some(cells) = server.cells() else {
+        return missing();
+    };
+    let count = keys.len();
+    let Ok(reply) = cells
+        .query::<Portraits>(Address::Directory, None, keys)
+        .await
+    else {
+        tracing::warn!("Actions profile lookup unavailable");
+        return missing();
+    };
+    if reply.output.len() != count {
+        return missing();
+    }
+    positions
+        .into_iter()
+        .map(|pos| pos.map_or(Value::Null, |i| json!(reply.output[i])))
+        .collect()
+}
+
 pub(super) async fn history(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -866,11 +910,22 @@ pub(super) async fn history(
         branch: page.branch,
         q: page.q,
     };
-    let value = app::query_output(
+    let (mut value, actors) = app::query_output(
         cell.client
             .query::<queue::History>(repo.id, None, request)
             .await,
     )?;
+    if let Some(runs) = value["runs"]
+        .as_array_mut()
+        .filter(|r| r.len() == actors.len())
+    {
+        for (run, portrait) in runs
+            .iter_mut()
+            .zip(portraits(&server, &principal, &actors).await)
+        {
+            run["actor"] = portrait;
+        }
+    }
     let current = app::repository(&server, &principal, &path)?;
     if current.id != repo.id || current.ownership_epoch != repo.ownership_epoch {
         return Err(Error::NotFound);
@@ -897,21 +952,24 @@ pub(super) async fn run(
     };
     let cell = app::repository_cell(&server, &repo)?;
     let entry = load_attempt(&cell, &repo, id, query.attempt).await?;
+    let actor = portraits(&server, &principal, &[entry.actor.clone()])
+        .await
+        .pop();
     check_owner()?;
     if entry.phase() == "check_limit" {
         return Ok(Json(json!({
-            "run":entry.run, "status":entry.phase(), "source":entry.source, "execution_enabled":false
+            "actor":actor, "revision":entry.revision, "run":entry.run, "status":entry.phase(), "source":entry.source, "execution_enabled":false
         })));
     }
     let superseded_by = entry.superseded_by();
     if entry.cancelling() {
         return Ok(Json(
-            json!({"run":entry.run,"status":"cancelling","superseded_by":superseded_by,"execution_enabled":false}),
+            json!({"actor":actor,"revision":entry.revision,"run":entry.run,"status":"cancelling","superseded_by":superseded_by,"execution_enabled":false}),
         ));
     }
     if entry.pending {
         return Ok(Json(
-            json!({"run":entry.run,"status":"pending","execution_enabled":entry.run.enrollment.is_some()}),
+            json!({"actor":actor,"revision":entry.revision,"run":entry.run,"status":"pending","execution_enabled":entry.run.enrollment.is_some()}),
         ));
     }
     let target = Address::ActionRun(entry.run.key);
@@ -933,7 +991,7 @@ pub(super) async fn run(
         .collect();
     let pending = view.status == "queued" && !entry.permitted.is_subset(&view.permits);
     Ok(Json(json!({
-        "run":view.run, "status":view.status, "superseded_by":superseded_by,
+        "actor":actor, "run":view.run, "status":view.status, "superseded_by":superseded_by,
         "jobs":view.jobs, "timings":entry.timings, "revision":entry.revision, "reused_jobs":view.reused_jobs,"finished_ms":entry.finished_ms,"artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
         "executor_jobs":executor_jobs, "source":entry.source,
         "execution_enabled":view.run.enrollment.is_some()

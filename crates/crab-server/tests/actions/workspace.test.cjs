@@ -38,6 +38,38 @@ function collect(step, ttl = 60000, following = [], source, file_suffixes) {
     }
 }
 
+function decode(text) {
+    const page = JSON.parse(text);
+    const log = page.chunk ?? page.log;
+    for (const stream of [log.stdout, log.stderr]) {
+        if (Array.isArray(stream.lines)) {
+            assert.deepEqual(stream.lines, []);
+            continue;
+        }
+        const { epoch, data } = stream.lines;
+        assert.ok(epoch > 0 && epoch <= Date.now());
+        const bytes = Buffer.from(data, "base64");
+        assert.equal(bytes.length % 5, 0);
+        stream.lines = [];
+        let last = 0;
+        for (let offset = 0; offset < bytes.length; offset += 5) {
+            const tick = bytes.readUInt32LE(offset + 1);
+            assert.ok(tick >= last);
+            last = tick;
+            stream.lines.push(bytes[offset] === 255 ? null : bytes[offset]);
+        }
+    }
+    return page;
+}
+
+test("complete lines carry independent times across reads", () => {
+    const result = collect({run: "echo approved; sleep 0.1; echo hidden"});
+    const data = Buffer.from(JSON.parse(result.stdout).log.stdout.lines.data, "base64");
+    assert.equal(data.length, 10);
+    assert.ok(data.readUInt32LE(6) - data.readUInt32LE(1) >= 50);
+    assert.deepEqual(decode(result.stdout).log.stdout.lines, [0, null]);
+});
+
 test("a tolerated failure preserves outcome and excludes command logs", () => {
     const result = collect({
         id: "build", "continue-on-error": true,
@@ -45,7 +77,7 @@ test("a tolerated failure preserves outcome and excludes command logs", () => {
     });
     assert.equal(result.status, 0);
     assert.equal(result.stderr, "");
-    assert.deepEqual(JSON.parse(result.stdout), {
+    assert.deepEqual(decode(result.stdout), {
         failed: false, env: {}, files: {}, runner: { os: "Linux" },
         log: { part: 0, exit: 23, stdout: {bytes: 11, lines: [null]}, stderr: {bytes: 4, lines: [null]} },
         steps: { build: { outcome: "failure", conclusion: "success", outputs: { name: "value" } } },
@@ -55,7 +87,7 @@ test("a tolerated failure preserves outcome and excludes command logs", () => {
 test("only exact approved lines survive split writes, long lines and partial final lines", () => {
     const result = collect({run: 'printf appro; sleep 0.1; printf "ved\\n"; printf "approved%0200d\\n" 1; printf private >&2'});
     assert.equal(result.status, 0);
-    const { log } = JSON.parse(result.stdout);
+    const { log } = decode(result.stdout);
     assert.deepEqual(log.stdout.lines, [0, null]);
     assert.deepEqual(log.stderr.lines, [null]);
     assert.ok(!result.stdout.includes("private"));
@@ -64,7 +96,7 @@ test("only exact approved lines survive split writes, long lines and partial fin
 test("full pages precede the terminal observation and keep split streams separate", () => {
     const result = collect({run: 'printf secret >&2; for i in {1..600}; do echo approved; done; head -c 2097152 /dev/zero'});
     assert.equal(result.status, 0, result.stderr);
-    const [a, b, end] = result.stdout.trim().split("\n").map(JSON.parse);
+    const [a, b, end] = result.stdout.trim().split("\n").map(decode);
     for (const [part, item] of [a, b].entries()) {
         assert.equal(item.chunk.part, part);
         assert.deepEqual(item.chunk.stdout.lines, Array(256).fill(0));
@@ -81,7 +113,7 @@ test("full pages precede the terminal observation and keep split streams separat
 test("overflow stops collection without publishing a terminal result", () => {
     const result = collect({run: 'for i in {1..2048}; do echo private; done'});
     assert.equal(result.status, 1);
-    const pages = result.stdout.trim().split("\n").map(JSON.parse);
+    const pages = result.stdout.trim().split("\n").map(decode);
     assert.equal(pages.length, 7);
     assert.ok(pages.every(page => page.chunk && !page.log));
     assert.ok(!result.stdout.includes("private"));
@@ -91,7 +123,7 @@ test("the job output budget spans streams and step boundaries", () => {
     const step = {run: "head -c 4194304 /dev/zero; head -c 4194304 /dev/zero >&2"};
     const result = collect(step, 60000, [{step}, {step:{run:"printf x >&2"}}]);
     assert.equal(result.status, 1);
-    const pages = result.stdout.trim().split("\n").map(JSON.parse);
+    const pages = result.stdout.trim().split("\n").map(decode);
     assert.equal(pages.length, 2);
     for (const page of pages) {
         assert.equal(page.log.stdout.bytes, 4194304);
@@ -208,7 +240,7 @@ test("shell path additions take effect in later steps, newest first, without ent
         { step: { env: {PATH: "/bin"}, run: 'test "$PATH" = "$RUNNER_TEMP/one:$HOME/.local/bin:/bin"' } },
     ]);
     assert.equal(result.status, 0, result.stderr);
-    const pages = result.stdout.trim().split("\n").map(JSON.parse);
+    const pages = result.stdout.trim().split("\n").map(decode);
     assert.equal(pages.length, 4);
     assert.deepEqual(pages[2].log.stdout.lines, [0]);
     assert.equal(pages.at(-1).failed, false);

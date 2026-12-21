@@ -313,8 +313,8 @@ async fn plan_push(
     }
     match result {
         Ok(plan) if !plan.jobs.is_empty() => Ok(Some(Box::new(crate::actions::Planned {
+            revision: Some(revision.with_jobs(&plan)),
             plan,
-            revision: Some(revision),
         }))),
         Ok(_) => Ok(None),
         Err(_) => {

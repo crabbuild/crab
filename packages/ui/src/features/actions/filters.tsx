@@ -1,5 +1,18 @@
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import {
+  InputGroup,
+  InputGroupInput,
+  InputGroupAddon,
+} from "@/components/ui/input-group";
+import { useState } from "react";
+import { Search, GitBranch, ChevronDown, ListFilter } from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+} from "@/components/ui/dropdown-menu";
 import { navigate, useLocation } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 
@@ -22,16 +35,53 @@ export function useFilters(repo: Parameters<typeof repoHref>[0]) {
   };
 }
 
+function FilterMenu({
+  label,
+  value,
+  options,
+  change,
+}: {
+  label: string;
+  value: string;
+  options: Record<string, string>;
+  change: (v: string) => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant={value ? "secondary" : "outline"} aria-label={label}>
+          {options[value] ?? options[""]}
+          <ChevronDown data-icon="inline-end" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-44">
+        <DropdownMenuRadioGroup value={value} onValueChange={change}>
+          {Object.entries(options).map(([id, name]) => (
+            <DropdownMenuRadioItem key={id} value={id}>
+              {name}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
 export function RunFilters({
   filters,
 }: {
   filters: ReturnType<typeof useFilters>;
 }) {
+  return <FilterForm filters={filters} key={filters.href()} />;
+}
+
+function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
   const { values, href, active, clear } = filters;
+  const [event, setEvent] = useState(values.event ?? "");
+  const [status, setStatus] = useState(values.status ?? "");
   return (
     <form
       aria-label="Filter workflow runs"
-      key={href()}
       className="flex min-w-0 flex-wrap items-center gap-2"
       onSubmit={(e) => {
         e.preventDefault();
@@ -40,69 +90,70 @@ export function RunFilters({
           String(data.get(name) ?? "").trim() || undefined;
         navigate(
           href({
-            event: field("event"),
-            status: field("status"),
+            event: event || undefined,
+            status: status || undefined,
             branch: field("branch"),
             q: field("q"),
           }),
         );
       }}
     >
-      <Input
-        type="search"
-        aria-label="Search workflow runs"
-        name="q"
-        defaultValue={values.q}
-        maxLength={120}
-        placeholder="Workflow, title or commit"
-        className="min-w-36 flex-1"
+      <InputGroup className="min-w-40 flex-1">
+        <InputGroupInput
+          type="search"
+          aria-label="Search workflow runs"
+          name="q"
+          defaultValue={values.q}
+          maxLength={120}
+          placeholder="Find a workflow, title or commit"
+        />
+        <InputGroupAddon>
+          <Search />
+        </InputGroupAddon>
+      </InputGroup>
+      <InputGroup className="w-36 max-w-full">
+        <InputGroupInput
+          name="branch"
+          aria-label="Filter by branch"
+          defaultValue={values.branch}
+          placeholder="Branch"
+        />
+        <InputGroupAddon>
+          <GitBranch />
+        </InputGroupAddon>
+      </InputGroup>
+      <FilterMenu
+        label="Filter by event"
+        value={event}
+        change={setEvent}
+        options={{
+          "": "All events",
+          push: "Push",
+          pull_request: "Pull request",
+          merge_group: "Merge queue",
+          workflow_dispatch: "Manual dispatch",
+        }}
       />
-      <Input
-        name="branch"
-        aria-label="Filter by branch"
-        defaultValue={values.branch}
-        placeholder="Branch"
-        className="w-36 max-w-full"
+      <FilterMenu
+        label="Filter by status"
+        value={status}
+        change={setStatus}
+        options={{
+          "": "All statuses",
+          pending: "Pending",
+          queued: "Queued",
+          executing: "In progress",
+          success: "Success",
+          failure: "Failure",
+          cancelled: "Cancelled",
+          cancelling: "Cancelling",
+          timed_out: "Timed out",
+          invalid_workflow: "Invalid workflow",
+          check_limit: "Check limit",
+        }}
       />
-      <select
-        aria-label="Filter by event"
-        name="event"
-        defaultValue={values.event}
-        className="h-8 rounded-md border bg-background px-2 text-sm"
-      >
-        <option value="">All events</option>
-        <option value="push">Push events</option>
-        <option value="pull_request">Pull requests</option>
-        <option value="merge_group">Merge queue events</option>
-        <option value="workflow_dispatch">Manual runs</option>
-      </select>
-      <select
-        aria-label="Filter by status"
-        name="status"
-        defaultValue={values.status}
-        className="h-8 rounded-md border bg-background px-2 text-sm"
-      >
-        <option value="">All statuses</option>
-        {[
-          "pending",
-          "queued",
-          "executing",
-          "success",
-          "failure",
-          "cancelled",
-          "cancelling",
-          "timed_out",
-          "invalid_workflow",
-          "check_limit",
-        ].map((s) => (
-          <option key={s} value={s}>
-            {s === "executing"
-              ? "In progress"
-              : s[0].toUpperCase() + s.slice(1).replaceAll("_", " ")}
-          </option>
-        ))}
-      </select>
-      <Button size="sm" variant="outline" type="submit">
+      <Button variant="secondary" type="submit">
+        <ListFilter data-icon="inline-start" />
         Filter
       </Button>
       {active && (

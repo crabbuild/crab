@@ -20,7 +20,10 @@ use crate::{
             self, ActorProfile, CreateProfile, CreateProfileInput, EditProfile, EditProfileInput,
             GetActor, GetActorByHandle, GetOwnProfile, IdentityKey, LookupIdentities,
             ProfileOutcome,
-            avatar::{AvatarConfig, GetOwnAvatar, SetAvatarInput, SetOwnAvatar},
+            avatar::{
+                AvatarConfig, GetOwnAvatar, Photo, Portraits, SetAvatarInput, SetOwnAvatar,
+                SetPhoto,
+            },
         },
     },
     server::Server,
@@ -66,6 +69,12 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             get(review_availability::get).put(review_availability::put),
         )
         .layer(axum::extract::DefaultBodyLimit::max(2048))
+        .route(
+            "/api/profile/photo",
+            get(get_photo)
+                .put(put_photo)
+                .layer(axum::extract::DefaultBodyLimit::max(7 * 1024)),
+        )
         .route("/api/profile/saved-replies", get(saved_replies::list))
         .route(
             "/api/profile/saved-replies/{id}",
@@ -112,6 +121,44 @@ async fn own(
         avatar,
         suggested_handle,
     }))
+}
+
+async fn get_photo(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Photo>> {
+    let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
+    let mut portraits = app::query_output(
+        cells
+            .query::<Portraits>(Address::Directory, None, vec![app::account(&principal)?])
+            .await,
+    )?;
+    app::account(&principal)?;
+    Ok(Json(Photo {
+        rgb: portraits.pop().flatten().and_then(|p| p.rgb),
+    }))
+}
+
+async fn put_photo(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    input: std::result::Result<Json<Photo>, JsonRejection>,
+) -> Result<Json<Photo>> {
+    let identity = app::account(&principal)?;
+    let Json(photo) = input.map_err(app::Error::Body)?;
+    photo.validate().map_err(app::Error::Invalid)?;
+    let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
+    let result = app::command_output(
+        cells
+            .command::<SetPhoto>(
+                Address::Directory,
+                app::mutation_identity()?,
+                (identity, photo),
+            )
+            .await,
+    )?;
+    app::account(&principal)?;
+    Ok(Json(result))
 }
 
 async fn get_avatar(

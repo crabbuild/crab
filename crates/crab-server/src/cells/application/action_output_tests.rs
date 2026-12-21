@@ -184,7 +184,12 @@ fn check_logs(
             ctx.put_document("actions/v1/permits", &[0])?;
             Ok(())
         })?;
-        let approved = ["build ready".to_owned()];
+        let diagnostic = "::error file=src/lib.rs,line=12,col=4::Invalid field";
+        let approved = [
+            "build ready".to_owned(),
+            diagnostic.to_owned(),
+            "::error file=hidden,line=3::Unobserved".to_owned(),
+        ];
         let record = |index, partial| Record {
             run: &run,
             job: 0,
@@ -214,7 +219,7 @@ fn check_logs(
             let lines = if partial {
                 vec![None; 256]
             } else {
-                vec![Some(0), None]
+                vec![Some(0), None, Some(1)]
             };
             let value = json!({
                 "part":cursor%8, "exit":if cursor == 7 { Some(2) } else { None },
@@ -258,13 +263,14 @@ fn check_logs(
         }
         calls();
         let response = page(7, now)?.unwrap().read(&repo, key).await?;
+        assert_eq!(response["annotations"], json!({(diagnostic):7}));
         assert_eq!(response["steps"], json!([[0, 0]]));
         assert_eq!(response["labels"], json!(["Build project"]));
         assert_eq!(response["failures"], json!({"0":[7,2]}));
         assert_eq!(response["step"]["recorded_ms"], now);
         assert_eq!(
             response["step"]["stdout"]["lines"],
-            json!(["build ready", "[redacted]"])
+            json!(["build ready", "[redacted]", diagnostic])
         );
         assert!(page(8, now)?.unwrap().read(&repo, key).await?["step"].is_null());
         let read = calls();

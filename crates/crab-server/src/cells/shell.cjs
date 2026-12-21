@@ -158,7 +158,12 @@ function emit(value) {
 }
 
 function emptyStream() {
-    return { bytes: 0, lines: [] };
+    // One byte for the approved index (255 means redacted) plus elapsed
+    // milliseconds. Even two 255-line streams fit the 4 KiB page together.
+    return { bytes: 0, lines: [], toJSON() {
+        if (!this.lines.length) return { bytes: this.bytes, lines: [] };
+        return { bytes: this.bytes, lines: { epoch, data: Buffer.concat(this.lines).toString("base64") } };
+    } };
 }
 // Compare complete lines, including partial writes across pipe reads. Only
 // allowlisted indices and redaction markers enter the managed output spool.
@@ -171,7 +176,10 @@ function capture(stream, name, reject) {
         channel.bytes += length;
         length = 0;
         const index = oversized ? -1 : (first.log_lines ?? []).findIndex(line => pending.equals(Buffer.from(line)));
-        channel.lines.push(index < 0 ? null : index);
+        const line = Buffer.alloc(5);
+        line[0] = index < 0 ? 255 : index;
+        line.writeUInt32LE(Math.floor(performance.now() - started), 1);
+        channel.lines.push(line);
         // Flush one full stream only. The other pipe can still hold an
         // incomplete line, which must not be matched or counted twice.
         if (channel.lines.length === 256) {

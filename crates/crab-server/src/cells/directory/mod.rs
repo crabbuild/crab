@@ -284,6 +284,7 @@ pub(in crate::cells) fn dispatch_read(
         review_availability::GetAvailability::ID => {
             invoke_read::<review_availability::GetAvailability>(context, input)
         }
+        avatar::Portraits::ID => invoke_read::<avatar::Portraits>(context, input),
         avatar::GetOwnAvatar::ID => invoke_read::<avatar::GetOwnAvatar>(context, input),
         #[cfg(test)]
         migration::InspectSource::ID => invoke_read::<migration::InspectSource>(context, input),
@@ -359,6 +360,7 @@ pub(in crate::cells) fn dispatch_mutation(
         review_availability::SetAvailability::ID => {
             invoke_mutation::<review_availability::SetAvailability>(context, input)
         }
+        avatar::SetPhoto::ID => invoke_mutation::<avatar::SetPhoto>(context, input),
         avatar::SetOwnAvatar::ID => invoke_mutation::<avatar::SetOwnAvatar>(context, input),
         notifications::Deliver::ID => invoke_mutation::<notifications::Deliver>(context, input),
         notifications::filters::UpdateFilters::ID => {

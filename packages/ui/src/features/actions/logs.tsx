@@ -1,8 +1,14 @@
+import { CircleAlert, ChevronRight, Download, Clock } from "lucide-react";
+import { Link } from "@/components/navigation/link";
+import { repoHref } from "@/lib/repository-route";
+import { Disclosure } from "@/components/ui/collapsible";
+import { sourceError } from "./annotation";
 import { useEffect, useState } from "react";
 import { Result } from "@/components/request/result";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import {
+  encodePath,
   endpoint,
   request,
   RequestFailure,
@@ -12,11 +18,13 @@ import {
 
 interface Stream {
   lines: string[];
+  times_ms?: number[] | null;
   bytes: number;
 }
 interface LogPage {
   expired?: boolean;
   steps?: [number, number][];
+  annotations?: Record<string, number>;
   labels?: (string | null)[];
   failures?: Record<number, [number, number]>;
   cursor: number;
@@ -55,12 +63,14 @@ async function firstPage(...args: Parameters<typeof request<LogPage>>) {
 
 export function Logs({
   repo,
+  commit,
   id,
   job,
   attempt,
   live,
 }: {
   repo: Repository;
+  commit: string;
   id: string;
   job: string;
   attempt: number;
@@ -111,6 +121,52 @@ export function Logs({
           <p>These logs have expired.</p>
         ) : (
           <>
+            {Object.entries(page.annotations ?? {}).map(([command, offset]) => {
+              const error = sourceError(command);
+              if (!error) return null;
+              const href =
+                repoHref(repo, {
+                  rev: commit,
+                  kind: "Blob",
+                  path: encodePath(error.file),
+                }) +
+                "#L" +
+                error.line;
+              return (
+                <div
+                  key={command}
+                  className="grid min-w-0 gap-1 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CircleAlert
+                      className="size-4 shrink-0 text-destructive"
+                      aria-hidden
+                    />
+                    <strong>{error.title || "Error"}</strong>
+                    <Link
+                      className="min-w-0 font-mono text-xs wrap-anywhere"
+                      href={href}
+                    >
+                      {error.file}:{error.line}
+                      {error.col && ":" + error.col}
+                    </Link>
+                    {offset !== page.cursor && (
+                      <Button
+                        className="ml-auto"
+                        size="xs"
+                        variant="link"
+                        onClick={() => seek({ cursor: offset })}
+                      >
+                        Show log page
+                      </Button>
+                    )}
+                  </div>
+                  <p className="whitespace-pre-line wrap-anywhere">
+                    {error.message}
+                  </p>
+                </div>
+              );
+            })}
             {page.step ? (
               <StepLog
                 key={page.step.index}
@@ -181,19 +237,33 @@ function StepLog({
   jump: (cursor: number) => void;
 }) {
   const [search, setSearch] = useState("");
-  const lines = [
-    ...step.stdout.lines,
-    ...step.stderr.lines.map((line) => "stderr  " + line),
-  ];
+  const [timestamps, setTimestamps] = useState(true);
+  const lines = [step.stdout, step.stderr].flatMap((stream, err) =>
+    stream.lines.map((text, index) => ({
+      line: (err ? "stderr  " : "") + text,
+      error: !!err || !!sourceError(text),
+      at: stream.times_ms?.[index],
+    })),
+  );
+  if (lines.every((l) => l.at != null)) lines.sort((a, b) => a.at! - b.at!);
   const failure = Object.values(page.failures ?? {}).find(
     ([cursor]) => cursor !== page.cursor,
   );
   const matches = lines
-    .map((line, i) => ({ line, i }))
+    .map((entry, i) => ({ ...entry, i }))
     .filter(({ line }) => line.toLowerCase().includes(search.toLowerCase()));
   function download() {
     const href = URL.createObjectURL(
-      new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" }),
+      new Blob(
+        [
+          lines
+            .map(({ line, at }) =>
+              at == null ? line : new Date(at).toISOString() + " " + line,
+            )
+            .join("\n") + "\n",
+        ],
+        { type: "text/plain;charset=utf-8" },
+      ),
     );
     const link = document.createElement("a");
     link.href = href;
@@ -205,24 +275,27 @@ function StepLog({
     <div className="min-w-0 divide-y divide-[#30363d] overflow-hidden rounded-lg border border-[#30363d] bg-[#0d1117] text-sm text-[#f0f6fc] [color-scheme:dark]">
       {(page.steps ?? [[step.index, page.cursor]]).map(([index, cursor]) =>
         index === step.index ? (
-          <details open key={index}>
-            <summary
-              aria-live="polite"
-              className={
-                "cursor-pointer px-4 py-3 font-medium " +
-                (step.exit ? "bg-[#402028] text-[#ffb4ae]" : "bg-[#212830]")
-              }
-            >
-              {page.labels?.[index] && (
-                <span className="mr-2">{page.labels[index]}</span>
-              )}
-              <span className="text-xs">
-                Step {step.index + 1} · Part {step.part + 1}
-                {step.exit != null && ` · Exit ${step.exit}`}
-              </span>
-            </summary>
+          <Disclosure
+            expanded
+            key={index}
+            summaryClassName={
+              "w-full flex-wrap rounded-none px-4 py-3 font-medium wrap-anywhere [&>svg]:text-current " +
+              (step.exit ? "bg-[#402028] text-[#ffb4ae]" : "bg-[#212830]")
+            }
+            summary={
+              <>
+                {page.labels?.[index] && (
+                  <span className="mr-2">{page.labels[index]}</span>
+                )}
+                <span className="text-xs">
+                  Step {step.index + 1} · Part {step.part + 1}
+                  {step.exit != null && ` · Exit ${step.exit}`}
+                </span>
+              </>
+            }
+          >
             <div className="flex flex-wrap items-center gap-2 px-3 py-2">
-              {step.recorded_ms != null && (
+              {step.recorded_ms != null && !lines.some((l) => l.at != null) && (
                 <time
                   className="font-mono text-xs text-[#a4afbc]"
                   title="Log page recorded at"
@@ -231,6 +304,18 @@ function StepLog({
                   Recorded{" "}
                   {new Date(step.recorded_ms).toISOString().slice(11, 19)} UTC
                 </time>
+              )}
+              {lines.some((l) => l.at != null) && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label="Show line timestamps"
+                  aria-pressed={timestamps}
+                  className="font-mono text-[#a4afbc] aria-pressed:bg-[#212830] aria-pressed:text-[#f0f6fc] hover:bg-[#30363d] hover:text-white"
+                  onClick={() => setTimestamps((v) => !v)}
+                >
+                  <Clock data-icon="inline-start" /> UTC
+                </Button>
               )}
               {failure && (
                 <Button
@@ -248,7 +333,7 @@ function StepLog({
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                className="min-w-32 flex-1 border-[#484f58] bg-[#151b23] text-[#f0f6fc] placeholder:text-[#a4afbc]"
+                className="min-w-32 flex-1 border-[#484f58] bg-[#151b23] text-[#f0f6fc] placeholder:text-[#a4afbc] placeholder:opacity-100"
               />
               <Button
                 size="sm"
@@ -256,17 +341,17 @@ function StepLog({
                 className="text-[#f0f6fc] hover:bg-[#30363d] hover:text-white"
                 onClick={download}
               >
-                Download page
+                <Download data-icon="inline-start" /> Download page
               </Button>
             </div>
             <div className="max-h-96 min-w-0 overflow-auto py-3 font-mono text-xs leading-6">
               {matches.length
-                ? matches.map(({ line, i }) => (
+                ? matches.map(({ line, i, error, at }) => (
                     <div
                       key={i}
                       className={
-                        "flex gap-3 px-3 " +
-                        (i >= step.stdout.lines.length
+                        "flex flex-wrap items-start gap-x-2 px-2 sm:gap-x-3 sm:px-3 " +
+                        (error
                           ? "bg-[#3a2027] text-[#ffb4ae]"
                           : "hover:bg-[#151b23]")
                       }
@@ -277,7 +362,16 @@ function StepLog({
                       >
                         {i + 1}
                       </span>
-                      <pre className="min-w-0 whitespace-pre-wrap wrap-anywhere bg-transparent text-inherit">
+                      {timestamps && at != null && (
+                        <time
+                          className="shrink-0 tabular-nums text-[#a4afbc]"
+                          dateTime={new Date(at).toISOString()}
+                          title={new Date(at).toISOString()}
+                        >
+                          {new Date(at).toISOString().slice(11, 23)}
+                        </time>
+                      )}
+                      <pre className="min-w-0 flex-1 basis-24 whitespace-pre-wrap wrap-anywhere bg-transparent text-inherit">
                         {line}
                       </pre>
                     </div>
@@ -291,22 +385,24 @@ function StepLog({
                 Process exited with code {step.exit}.
               </p>
             )}
-          </details>
+          </Disclosure>
         ) : (
-          <button
+          <Button
+            variant="ghost"
             key={index}
             aria-expanded={false}
-            className="block w-full cursor-pointer px-4 py-3 text-left hover:bg-[#212830]"
+            className="h-auto w-full justify-start rounded-none px-4 py-3 text-left whitespace-normal text-[#f0f6fc] hover:bg-[#212830] hover:text-white"
             onClick={() => jump(cursor)}
           >
-            ▸ {page.labels?.[index]}{" "}
+            <ChevronRight className="text-[#a4afbc]" aria-hidden />
+            {page.labels?.[index]}{" "}
             <span className="text-xs text-[#a4afbc]">Step {index + 1}</span>
             {page.failures?.[index] && (
               <span className="ml-2 text-xs text-[#ffb4ae]">
                 Exit {page.failures[index][1]}
               </span>
             )}
-          </button>
+          </Button>
         ),
       )}
     </div>

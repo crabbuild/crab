@@ -959,14 +959,14 @@ test("native Actions previews typed inputs, preserves defaults and rejects missi
   const preview = page.getByRole("button", { name: "Preview jobs" });
   await expect(page.getByLabel("label", { exact: true })).toHaveValue("Draft");
   await expect(page.getByText("Name for this build")).toBeVisible();
-  await expect(page.getByLabel("lint", { exact: true })).toHaveValue("true");
+  await expect(page.getByLabel("lint", { exact: true })).toHaveText("true");
   await expect(page.getByLabel("copies", { exact: true })).toHaveValue("1");
   await expect(page.getByLabel("use_default")).toHaveValue("9007199254740993");
   await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText(
     "Enter a value for runner",
   );
-  await page.getByLabel(/^runner/).selectOption("ubuntu-24.04");
+  await chooseSelectOption(page.getByLabel(/^runner/), "ubuntu-24.04");
   for (const invalid of ["9007199254740993", "1e-400"]) {
     await page.getByLabel("copies", { exact: true }).fill(invalid);
     await preview.click();
@@ -976,7 +976,7 @@ test("native Actions previews typed inputs, preserves defaults and rejects missi
   }
   expect(bodies).toEqual([]);
   await page.getByLabel("copies", { exact: true }).fill("-1.5");
-  await page.getByLabel("lint", { exact: true }).selectOption("false");
+  await chooseSelectOption(page.getByLabel("lint", { exact: true }), "false");
   await page.getByLabel("label", { exact: true }).fill("  release  ");
   await preview.click();
   await expect(page.getByRole("region", { name: "Job preview" })).toBeVisible();
@@ -1176,7 +1176,7 @@ test("native Actions retries the same submission and shows job logs and cancella
   await expect(page.getByRole("link", { name: /build.yml/ })).toBeVisible();
   await page.getByRole("button", { name: "build.yml", exact: true }).click();
   await page.getByRole("button", { name: "Run workflow options" }).click();
-  await page.getByLabel("lint", { exact: true }).selectOption("true");
+  await chooseSelectOption(page.getByLabel("lint", { exact: true }), "true");
   await expect(page.getByText("Push", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Preview jobs" }).click();
   const preview = page.getByRole("region", { name: "Job preview" });
@@ -1186,11 +1186,11 @@ test("native Actions retries the same submission and shows job logs and cancella
   await expect(preview.getByText("Needs build[0]")).toBeVisible();
   await preview.getByText("Plan digest").click();
   await expect(preview.getByText("a".repeat(64))).toBeVisible();
-  await page.getByLabel("lint", { exact: true }).selectOption("false");
+  await chooseSelectOption(page.getByLabel("lint", { exact: true }), "false");
   await expect(preview).toHaveCount(0);
   const event = page.getByLabel("Workflow event");
   await page.setViewportSize({ width: 320, height: 800 });
-  await event.selectOption("push");
+  await chooseSelectOption(event, "push");
   await expect(
     page.getByRole("button", { name: "Run workflow", exact: true }),
   ).toHaveCount(0);
@@ -1208,23 +1208,26 @@ test("native Actions retries the same submission and shows job logs and cancella
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     320,
   );
-  await event.selectOption("pull_request");
+  await chooseSelectOption(event, "pull_request");
   await expect(preview).toHaveCount(0);
   await page.getByLabel("Base branch").fill("main");
-  await page.getByLabel("Pull request activity").selectOption("synchronize");
+  await chooseSelectOption(
+    page.getByLabel("Pull request activity"),
+    "synchronize",
+  );
   await page.getByLabel("Changed paths").fill("src/main.rs");
   await page.getByRole("button", { name: "Preview jobs" }).click();
   await expect(preview.getByText("Needs build[0]")).toBeVisible();
-  await event.selectOption("merge_group");
+  await chooseSelectOption(event, "merge_group");
   await expect(preview).toHaveCount(0);
   await expect(page.getByLabel("Changed paths")).toHaveCount(0);
   await page.getByRole("button", { name: "Preview jobs" }).click();
   await expect(preview.getByText("Plan digest")).toBeVisible();
   await page.setViewportSize({ width: 1280, height: 720 });
-  await event.selectOption("workflow_dispatch");
+  await chooseSelectOption(event, "workflow_dispatch");
   await expect(preview).toHaveCount(0);
   expect(submissions).toHaveLength(0);
-  await page.getByLabel("lint", { exact: true }).selectOption("true");
+  await chooseSelectOption(page.getByLabel("lint", { exact: true }), "true");
   await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await expect(event).toBeDisabled();
   await expect(
@@ -11682,8 +11685,12 @@ test("native Actions keeps filters when paging through sparse workflow history",
   });
   await page.goto("/team/project/actions");
   await page.getByRole("button", { name: "build.yaml", exact: true }).click();
-  await page.getByLabel("Filter by event").selectOption("push");
-  await page.getByLabel("Filter by status").selectOption("failure");
+  await page.getByLabel("Filter by event").click();
+  await page.getByRole("menuitemradio", { name: "Push", exact: true }).click();
+  await page.getByLabel("Filter by status").click();
+  await page
+    .getByRole("menuitemradio", { name: "Failure", exact: true })
+    .click();
   await page.getByLabel("Filter by branch").fill("feat/ui");
   await page.getByLabel("Search workflow runs").fill("abc123");
   await page.getByRole("button", { name: "Filter", exact: true }).click();
@@ -11715,7 +11722,15 @@ test("native Actions re-runs failures and navigates original logs through the jo
           source_expires_ms: Date.now() + 60000,
         },
         status: attempt === 1 ? "failure" : "queued",
-        revision: { title: "Fix branch selection", author: "Jo Example" },
+        revision: {
+          title: "Fix branch selection",
+          author: "Jo Example",
+          job_lines: [4, 14, 21],
+        },
+        actor: {
+          profile: { name: "Lee Parker", handle: "lee" },
+          rgb: "AAEC".repeat(1600),
+        },
         timings:
           attempt === 1 ? { 0: { started_ms: 1000, finished_ms: 19000 } } : {},
         execution_enabled: true,
@@ -11726,6 +11741,7 @@ test("native Actions re-runs failures and navigates original logs through the jo
           {
             id: "test",
             state: attempt === 1 ? "failure" : "queued",
+            workflow: ".github/workflows/reused.yml",
             runner: "ubuntu-latest",
             needs: ["build"],
           },
@@ -11777,6 +11793,12 @@ test("native Actions re-runs failures and navigates original logs through the jo
         complete: true,
         eof: cursor === 1,
         labels: ["Install dependencies", "Run tests"],
+        annotations:
+          job === "test" && attempt === 1
+            ? {
+                "::error file=src/test.ts,line=41,col=3::Unexpected return value": 1,
+              }
+            : {},
         failures: job === "test" && attempt === 1 ? { 1: [1, 1] } : {},
         steps: [
           [0, 0],
@@ -11787,7 +11809,10 @@ test("native Actions re-runs failures and navigates original logs through the jo
           recorded_ms: 1000,
           part: 0,
           partial: false,
-          stdout: { lines: [text, "[redacted]"] },
+          stdout: {
+            lines: [text, "[redacted]"],
+            times_ms: cursor === 1 ? [1023, 1426] : undefined,
+          },
           stderr: { lines: [] },
           exit: job === "test" && attempt === 1 && cursor === 1 ? 1 : 0,
         },
@@ -11800,6 +11825,16 @@ test("native Actions re-runs failures and navigates original logs through the jo
     page.getByRole("heading", { name: "Fix branch selection" }),
   ).toBeVisible();
   await expect(page.getByText("Jo Example")).toBeVisible();
+  await expect(
+    page.getByRole("img", { name: "Lee Parker profile photo" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: ".github/workflows/reused.yml:14" }),
+  ).toHaveAttribute(
+    "href",
+    "/team/project/blob/" + oid + "/.github/workflows/reused.yml#L14",
+  );
+  await expect(page.getByText("Recorded 00:00:01 UTC")).toBeVisible();
   await expect(page.getByRole("region", { name: "Run summary" })).toContainText(
     "1 / 3",
   );
@@ -11820,7 +11855,16 @@ test("native Actions re-runs failures and navigates original logs through the jo
     .click();
   await page.getByRole("button", { name: "Jump to failure" }).click();
   await expect(page.getByText("Process exited with code 1.")).toBeVisible();
-  await expect(page.getByText("Recorded 00:00:01 UTC")).toBeVisible();
+  await expect(page.getByText("00:00:01.023")).toBeVisible();
+  await expect(page.getByText("00:00:01.426")).toBeVisible();
+  const toggle = page.getByRole("button", { name: "Show line timestamps" });
+  await toggle.click();
+  await expect(page.getByText("00:00:01.426")).toBeHidden();
+  await toggle.click();
+  await expect(page.getByText("00:00:01.426")).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "src/test.ts:41:3" }),
+  ).toHaveAttribute("href", "/team/project/blob/" + oid + "/src/test.ts#L41");
   await expect(page.getByText("Run tests", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Re-run failed jobs" }).click();
   await expect(page.getByText("Reused from attempt 1")).toBeVisible();
@@ -11831,7 +11875,7 @@ test("native Actions re-runs failures and navigates original logs through the jo
     "none",
   );
   await expect(page.getByText("test attempt 2 step 1")).toBeVisible();
-  const step = page.locator("summary").filter({ hasText: "Step 1" });
+  const step = page.getByRole("button", { name: /Step 1/ });
   await step.click();
   await expect(page.getByText("test attempt 2 step 1")).toBeHidden();
   await page.getByRole("button", { name: /Step 2/ }).click();
@@ -11922,8 +11966,9 @@ test("native Actions dispatch uses the selected branch definition and pins its r
   await page.getByRole("button", { name: "Run workflow options" }).click();
   await expect(page.getByLabel("label", { exact: true })).toHaveValue("stable");
   const branch = page.getByLabel("Use workflow from branch");
-  await expect(branch.locator("option")).toHaveCount(2);
-  await branch.selectOption(ref);
+  await branch.click();
+  await expect(page.getByRole("option")).toHaveCount(2);
+  await page.getByRole("option", { name: "release/candidate" }).click();
   await expect(page.getByLabel("label", { exact: true })).toHaveValue(
     "candidate",
   );

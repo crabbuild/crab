@@ -344,10 +344,16 @@ jobs:
         .await;
     browser.run(&["fill", "textarea[name=label]", "Test"]).await;
     browser.run(&["fill", "input[name=copies]", "3"]).await;
-    browser.run(&["select", "select[name=lint]", "false"]).await;
-    browser
-        .run(&["select", "select[name=runner]", "ubuntu-24.04"])
-        .await;
+    for (name, value) in [("lint", "false"), ("runner", "ubuntu-24.04")] {
+        browser
+            .run(&["find", "role", "combobox", "click", "--name", name])
+            .await;
+        browser
+            .run(&[
+                "find", "role", "option", "click", "--name", value, "--exact",
+            ])
+            .await;
+    }
     let click = async |label: &str| {
         browser.run(&["wait", "--text", label]).await;
         browser
@@ -724,7 +730,28 @@ jobs:
         .unwrap();
     };
     wait_finished(id).await;
+    h.initialize_directory().await;
+    h.choose_username(&alice, "runner-alice").await;
+    let rgb = "AAEC".repeat(1600);
+    h.write(
+        Method::PUT,
+        "/api/profile/photo",
+        &alice,
+        json!({"rgb":rgb}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
     let page = h.json(&format!("{RUNS}?limit=2"), &alice).await;
+    let portrait = &page["runs"][0]["actor"];
+    assert_eq!(portrait["profile"]["handle"], "runner-alice");
+    assert_eq!(portrait["rgb"], rgb);
+    assert!(!page.to_string().contains("\"issuer\""));
+    assert_eq!(
+        h.json(&format!("{RUNS}/{}", id.as_str().unwrap()), &alice)
+            .await["actor"],
+        *portrait
+    );
     assert_eq!(page["runs"][0]["id"], *id);
     assert_eq!(page["runs"][0]["status"], "invalid_workflow");
     assert_eq!(page["runs"][0]["commit"], skipped_commit);
@@ -785,7 +812,8 @@ jobs:
             )
             .await
             .unwrap()
-            .output,
+            .output
+            .0,
         json!({"runs":[],"next":null})
     );
     assert_eq!(cancel(id).await, StatusCode::NO_CONTENT);
