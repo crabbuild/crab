@@ -29,6 +29,36 @@ async fn admit_fixed(ticket: &mut FixedSlotAdmissionTicket, capacity: usize) -> 
 }
 
 #[tokio::test]
+async fn contention_hint_observes_only_held_slots_in_the_same_repository() {
+    let store = memory_store();
+    let mut reader = ReadAdmissionTicket::new(
+        &store,
+        "org/repo",
+        DEFAULT_READ_ADMISSION_CAPACITY,
+        DEFAULT_READ_ADMISSION_TTL,
+    )
+    .unwrap();
+    assert!(reader.try_admit().await.unwrap());
+    assert!(
+        ReadAdmissionTicket::readers_active(&store, "org/repo")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !ReadAdmissionTicket::readers_active(&store, "org/other")
+            .await
+            .unwrap()
+    );
+    reader.renew().await.unwrap();
+    reader.release().await.unwrap();
+    assert!(
+        !ReadAdmissionTicket::readers_active(&store, "org/repo")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn capacity_is_bounded_and_reusable() {
     let store = memory_store();
     let ttl = Duration::from_secs(60);

@@ -82,7 +82,7 @@ the upgraded tools for other control format changes as well.
 ### Defer compaction on a standalone test remote
 
 Experimental root format 3 keeps each new ref head within 4 KiB. It moves
-Git packing of historical runs and catalog checkpointing to `crab repack`.
+Git packing of historical runs and catalog checkpointing to maintenance.
 It needs no background service. Readers follow one history page per three
 older updates until the last checkpoint.
 
@@ -115,7 +115,7 @@ crab recover history upgrade-format --linked-refs --json
 
 The preview reports format 3. Initialization writes the linked root directly.
 An existing remote in a different format fails the explicit request without
-changing its root. Run `crab repack` separately between batches.
+changing its root.
 
 For an existing format 2 test repository, take a complete backup first.
 
@@ -134,15 +134,44 @@ For an existing format 2 test repository, take a complete backup first.
    crab recover history upgrade-format --linked-refs --apply --json
    ```
 
-4. Resume compatible writers. Run `crab repack` separately between batches.
+4. Resume compatible writers.
    Check `git ls-remote origin` and verify a cold clone after maintenance.
    The per-ref safety limit is 32,768 uncheckpointed leaves. Repack well
    before that limit to bound read time and checkpoint work.
 
+### Automatic repack after a push
+
+On a standalone Format 3 checkout, `crab push` and `git push` through the
+Crab helper can schedule a one-shot repack. When the largest updated ref
+reaches a multiple of 128 pending updates, a successful CLI session can
+start one worker as it exits. A `--stdin` stream hands off on completion.
+Push acknowledgment never waits for a checkpoint.
+
+The worker waits for 12 quiet seconds in the local audit log, for up to
+two minutes. Overlapping pushes share a worker in the same checkout.
+It reopens the configured remote and checks the storage target, prefix
+and root digest before applying the maintenance policy with two expected
+readers. Keep the checkout and its credentials available after the push.
+
+Before taking ownership of a due repack, the worker checks up to 16 reader
+leases. If it finds an active reader, it waits eight seconds and checks
+once more. A second busy result defers the pass. These checks cost up to
+32 background GETs before retries. Explicit maintenance skips this delay.
+Lease checks are advisory. Readers that arrive later can still overlap the
+repack, and reads before publication still traverse pending history.
+
+When a checkpoint covers every advertised ref, Git protocol v2 fetches can
+reuse verified local ranges without rewriting the history cache. New pushes
+resume history caching until the next checkpoint.
+
+Automatic repack does not run GC. To disable it for this checkout, run
+`git config --local crab.autoMaintenance false`. Use
+`git config --local --unset crab.autoMaintenance` to restore the default.
+
 ### Schedule one Format 3 maintenance pass
 
 Run from a standalone checkout after a batch of writes and before independent
-readers fetch or pull. No daemon runs and pushes never invoke the planner.
+readers fetch or pull when you need an explicit checkpoint decision.
 
 ```sh
 crab maintenance plan --expected-readers 2 --json

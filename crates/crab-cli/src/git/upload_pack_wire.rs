@@ -365,10 +365,8 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let started = std::time::Instant::now();
-    let read_admission = acquire_read_admission(store.inner(), prefix, cancellation).await?;
-    let result = serve_with_read_admission(
-        read_admission,
+    serve_with_history(
+        None,
         reader,
         writer,
         store,
@@ -380,13 +378,7 @@ where
         runtime,
         cancellation,
     )
-    .await;
-    tracing::debug!(
-        result = result.is_ok(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "protocol-v2 upload-pack session completed"
-    );
-    result
+    .await
 }
 
 async fn acquire_read_admission(
@@ -547,8 +539,8 @@ fn read_admission_retry_delay(attempt: usize, retry_after: Option<Duration>) -> 
         ))
 }
 
-async fn serve_with_read_admission<R, W>(
-    read_admission: crab_coordination::ReadAdmissionTicket,
+pub(super) async fn serve_with_history<R, W>(
+    mut history: Option<Arc<crab_cache_store::CapsuleHistory>>,
     reader: &mut R,
     writer: &mut W,
     store: &crab_storage::Store,
@@ -564,6 +556,8 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let started = std::time::Instant::now();
+    let read_admission = acquire_read_admission(store.inner(), prefix, cancellation).await?;
     let admission = Arc::new(tokio::sync::Mutex::new(Some(read_admission)));
     let renewal_interval = (admission.lock().await.as_ref().map_or(
         Duration::from_secs(1),
@@ -572,7 +566,8 @@ where
         .max(Duration::from_secs(1));
     let mut ticker = tokio::time::interval(renewal_interval);
     ticker.tick().await;
-    let operation = serve_admitted(
+    let mut operation = Box::pin(serve_admitted(
+        &mut history,
         reader,
         writer,
         store,
@@ -584,8 +579,7 @@ where
         &admission,
         runtime,
         cancellation,
-    );
-    tokio::pin!(operation);
+    ));
     let mut renewal_error = None;
     let result = loop {
         tokio::select! {
@@ -613,6 +607,7 @@ where
             }
         }
     };
+    drop(operation);
     let release_started = std::time::Instant::now();
     let release = release_read_admission(&admission).await;
     tracing::debug!(
@@ -620,8 +615,18 @@ where
         elapsed_ms = release_started.elapsed().as_millis() as u64,
         "upload-pack read admission released"
     );
+    tracing::debug!(
+        result = result.is_ok() && release.is_ok(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "protocol-v2 upload-pack session completed"
+    );
     match (result, release) {
-        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Ok(())) => {
+            if let Some(history) = history {
+                history.finish().await;
+            }
+            Ok(())
+        }
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(error), Err(release_error)) => {
             tracing::warn!(
@@ -644,6 +649,7 @@ async fn release_read_admission(
 }
 
 async fn serve_admitted<R, W>(
+    history: &mut Option<Arc<crab_cache_store::CapsuleHistory>>,
     reader: &mut R,
     writer: &mut W,
     store: &crab_storage::Store,
@@ -670,6 +676,17 @@ where
         capsule_root,
     )
     .await?;
+    // Only pending history needs a new disk batch. A fully checkpointed
+    // advertisement can still read verified hits without replacing the cache
+    // with incidental pack ranges and paying a catalog sync on the Git pipe.
+    let root = view.root_snapshot().record().root();
+    if root.linked_refs()
+        && root.checkpoint().is_some()
+        && root.capsule_frontier().is_empty()
+        && view.visible_ref_transactions() == root.compacted_ref_transactions()
+    {
+        *history = None;
+    }
     let refs = RepositoryRefs::from_maps(view.head(), view.refs(), view.peeled_refs())
         .map_err(CrabError::from)?;
     drop(view);

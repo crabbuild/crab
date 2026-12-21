@@ -53,6 +53,7 @@ pub mod mount;
 pub mod optimize;
 pub mod params;
 pub mod plan_apply;
+pub mod post_push;
 pub mod prune;
 pub mod pull;
 pub mod push;

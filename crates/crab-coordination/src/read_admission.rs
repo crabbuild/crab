@@ -127,6 +127,20 @@ impl FixedSlotAdmissionTicket {
 pub struct ReadAdmissionTicket(FixedSlotAdmissionTicket);
 
 impl ReadAdmissionTicket {
+    /// Check default upload-pack slots for contention before optional background work.
+    ///
+    /// This is a scheduling hint only. Clocks can differ and readers can arrive
+    /// between probes. Never use it to authorize publication or deletion.
+    pub async fn readers_active(store: &Arc<dyn ObjectStore>, prefix: &str) -> Result<bool> {
+        for slot in 0..DEFAULT_READ_ADMISSION_CAPACITY {
+            let resource = format!("{READ_ADMISSION_RESOURCE_PREFIX}-{slot}");
+            if PushLock::internal_lease_is_active(store, prefix, &resource).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Creates a reader for one repository's fixed admission slots.
     pub fn new(
         store: &Arc<dyn ObjectStore>,

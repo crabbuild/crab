@@ -2625,6 +2625,7 @@ async fn linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state
         .publish(&first, capsule(&first), &Default::default(), &cancel)
         .await
         .unwrap();
+    assert_eq!(installer.linked_backlog(), 1);
     installer.release().await.unwrap();
     let mut ids = vec![first.id().unwrap()];
     for i in 2..=501 {
@@ -2643,7 +2644,9 @@ async fn linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state
             pin.publish(&change, capsule(&change), &captured, &cancel)
                 .await
                 .unwrap();
+            assert_eq!(pin.linked_backlog(), ids.len() as u64 + 1);
             let (head, etag) = pin.take_receipt().unwrap();
+            assert_eq!(pin.linked_backlog(), 0);
             let body = head.encode().unwrap();
             assert!(body.len() <= 4096);
             captured.insert(name.to_owned(), Some((body, etag)));

@@ -15,9 +15,16 @@ fn candidate_selection_uses_its_explicit_root() {
         shard_hint: None,
     };
     std::fs::write(root.path().join("model.bin"), pointer.serialize()).unwrap();
+    let mut oversized = pointer.serialize();
+    oversized.resize(crab_types::pointer::MAX_POINTER_SIZE + 1, b' ');
+    std::fs::write(root.path().join("source.txt"), oversized).unwrap();
     let paths = find_hydration_candidates(
         root.path(),
-        &["model.bin".to_owned(), "deleted.bin".to_owned()],
+        &[
+            "model.bin".to_owned(),
+            "deleted.bin".to_owned(),
+            "source.txt".to_owned(),
+        ],
         None,
         &CancellationToken::new(),
     )
