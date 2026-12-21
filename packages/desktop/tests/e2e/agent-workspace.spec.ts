@@ -26,10 +26,18 @@ test("editor and managed agent share a terminal with live isolated changes", asy
   git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Initial");
   writeFileSync(path.join(repo, "local.txt"), "dirty");
 
+  const session = randomUUID();
   const fixture = path.join(root, "fixture-codex");
   writeFileSync(fixture, `#!/bin/sh
 set -eu
-echo '{"type":"thread.started","thread_id":"${randomUUID()}"}'
+echo '{"type":"thread.started","thread_id":"${session}"}'
+case " $* " in
+  *" resume "*)
+    printf '%s\\n' "$@" > "${root}/resumed-args"
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"Resumed with context"}}'
+    echo '{"type":"turn.completed"}'
+    exit 0 ;;
+esac
 echo '{"type":"item.started","item":{"type":"command_execution","command":"cat src/note.txt"}}'
 echo '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"internal command output"}}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"Checking **the reference** before updating both files."}}'
@@ -190,6 +198,9 @@ echo '{"type":"turn.completed"}'
     await expect(task.locator("[data-program-state]")).toHaveText("Working");
     const chat = page.getByRole("region", { name: "Agent conversation" });
     await expect(chat).toContainText("Read the attached reference.txt snapshot");
+    const reply = chat.getByRole("textbox", { name: "Agent reply" });
+    await expect(reply).toBeVisible();
+    await expect(chat.getByRole("button", { name: "Model" })).toHaveCount(0);
     if (!live) {
       await expect(chat.getByText("the reference", { exact: true })).toBeVisible();
       await chat.locator("summary").click();
@@ -255,9 +266,9 @@ echo '{"type":"turn.completed"}'
       await expect.poll(async () => Math.abs((await chat.boundingBox())!.width - width)).toBeLessThan(2);
     }
     await diff.getByRole("button", { name: "Follow up" }).click();
-    await expect(dialog.getByLabel("Agent session").locator("option:checked")).toContainText("demo");
-    await dialog.getByRole("button", { name: /^Remove .*new.txt/ }).click();
-    await button("Hide agent composer").click();
+    await expect(dialog).toBeHidden();
+    await expect(reply).toBeFocused();
+    await chat.getByRole("button", { name: /^Remove .*new.txt/ }).click();
     await button("Close agent diff").click();
     await button("Hide agent changes").click();
     await expect(aside).toBeHidden();
@@ -275,25 +286,59 @@ echo '{"type":"turn.completed"}'
       await button("Close agent diff").click();
     }
     await page.screenshot({ path: test.info().outputPath("chat-done.png") });
+    await reply.fill("Draft for this conversation");
     await button("Terminal output").click();
     await expect(chat).toBeHidden();
     await expect(terminal).toBeVisible();
     await button("Show chat").click();
-    await chat.getByRole("button", { name: "Ask a follow-up…" }).click();
-    await expect(dialog.getByLabel("Agent session").locator("option:checked")).toContainText("demo");
-    const reply = dialog.getByLabel("Agent task");
+    await expect(reply).toHaveValue("Draft for this conversation");
+    await reply.fill("");
     await expect(reply).toBeFocused();
+    await expect(dialog).toBeHidden();
+    if (!live) {
+      await chat.getByRole("button", { name: "Run options" }).click();
+      const direct = chat.getByRole("checkbox", { name: /Skip confirmation/ });
+      await direct.check();
+      await expect(chat.getByRole("button", { name: "Send follow-up" })).toBeVisible();
+      await direct.uncheck();
+      await chat.getByRole("button", { name: "Run options" }).click();
+      await reply.press("@");
+      const search = page.getByLabel("Find context");
+      await search.fill("note.txt");
+      await page.getByRole("dialog").filter({ has: search }).getByRole("button", { name: "src/note.txt", exact: true }).click();
+      await expect(chat.getByRole("button", { name: /^Remove src\/note.txt/ })).toBeVisible();
+      await chat.getByRole("button", { name: "Model" }).click();
+      await page.getByRole("menuitemradio", { name: "Custom…" }).click();
+      await chat.getByLabel("Custom model").fill("test-model");
+    }
+    await chat.getByRole("button", { name: "Effort" }).click();
+    await page.getByRole("menuitemradio", { name: "Medium", exact: true }).click();
     if (live) {
       // The second prompt omits the proof so only the resumed session knows it.
       await reply.fill("Without using tools, reply with only the eight characters you wrote to both files.");
       await reply.press("Enter");
       await expect(chat.locator("article")).toHaveCount(2);
       await expect(chat.locator("article").last()).toContainText(word, { timeout: 90000 });
-      await expect(chat.getByRole("button", { name: "Ask a follow-up…" })).toBeVisible({ timeout: 90000 });
-      await page.screenshot({ path: test.info().outputPath("chat-resumed.png") });
+      if (model) await expect(chat.locator("article").first()).toContainText(model + " · low");
     } else {
-      await button("Hide agent composer").click();
+      await reply.fill("Check this");
+      await reply.press("Shift+Enter");
+      await reply.pressSequentially("again");
+      await expect(reply).toHaveValue("Check this\nagain");
+      await reply.press("Enter");
+      await expect(approval).toContainText("test-model · medium effort");
+      await expect(approval).toContainText("original");
+      await approval.getByRole("button", { name: "Cancel" }).click();
+      await expect(reply).toHaveValue("Check this\nagain");
+      await chat.getByRole("button", { name: "Review follow-up" }).click();
+      await approval.getByRole("button", { name: "Confirm" }).click();
+      await expect(chat.locator("article").last()).toContainText("Resumed with context");
+      expect(readFileSync(path.join(root, "resumed-args"), "utf8")).toContain("--model\ntest-model\n-c\nmodel_reasoning_effort=medium\nexec\n--json\nresume\n" + session);
     }
+    await expect(chat.locator("article").last()).toContainText("medium");
+    await expect(chat.getByRole("button", { name: "Model" })).toBeVisible({ timeout: 90000 });
+    await expect(reply).toHaveValue("");
+    await page.screenshot({ path: test.info().outputPath("chat-resumed.png") });
     const checkout = readdirSync(root).find(dir => dir.startsWith("project-crab-demo-"))!;
     for (const file of ["new.txt", "src/note.txt"]) expect(readFileSync(path.join(root, checkout, file), "utf8")).toBe(word + "\n");
     expect(git("status", "--porcelain")).toBe("M local.txt");

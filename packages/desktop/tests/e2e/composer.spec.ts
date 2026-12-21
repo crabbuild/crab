@@ -246,8 +246,8 @@ echo '{"type":"turn.completed"}'
     await button("Remove secondary.ts").click();
     await button("sample · 4").click();
     await expect(composer).toContainText("secondary / secondary.ts");
-    const model = button("Model");
-    const effort = button("Effort");
+    const model = composer.getByRole("button", { name: "Model", exact: true });
+    const effort = composer.getByRole("button", { name: "Effort", exact: true });
     const pick = async (control: string, name: string) => {
       await button(control).click();
       await page.getByRole("menuitemradio", { name, exact: true }).click();
@@ -345,7 +345,7 @@ echo '{"type":"turn.completed"}'
     await expect(composer).toContainText("test-model · high effort");
     await expect(composer).toContainText("result.txt", { timeout: 15000 });
     await task.fill("hello first");
-    await button("Review message").click();
+    await composer.getByRole("button", { name: "Review message" }).click();
     await confirm();
     await expect(composer).toContainText("Last message · Queued");
     writeFileSync(path.join(root, "read-mail"), "");
@@ -354,14 +354,14 @@ echo '{"type":"turn.completed"}'
     expect(result("second-messages")).not.toContain("hello first");
     await expect(composer).toContainText("Last message · Retrieved", { timeout: 12000 });
     writeFileSync(path.join(root, "finish"), "");
-    await expect(button("Send follow-up")).toBeVisible({ timeout: 15000 });
-    await button("Run options").click();
+    await expect(composer.getByRole("button", { name: "Send follow-up" })).toBeVisible({ timeout: 15000 });
+    await composer.getByRole("button", { name: "Run options" }).click();
     const preference = composer.getByRole("checkbox", { name: /Skip confirmation/ });
     await expect(preference).toBeChecked();
     await preference.click();
-    await expect(button("Review follow-up")).toBeVisible();
+    await expect(composer.getByRole("button", { name: "Review follow-up" })).toBeVisible();
     await preference.click();
-    await button("Run options").click();
+    await composer.getByRole("button", { name: "Run options" }).click();
     await expect(composer).toContainText("Run completed", { timeout: 12000 });
     await button("Compare tasks").click();
     await expect(comparison.getByText("complete", { exact: true })).toHaveCount(2);

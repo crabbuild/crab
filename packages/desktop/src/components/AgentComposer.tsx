@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ArrowUpRight, Bot, ChevronDown, GitBranch, LayoutTemplate, Loader2, Paperclip, Plus, SlidersHorizontal, SquarePlus, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, Bot, ChevronDown, GitBranch, LayoutTemplate, Loader2, Paperclip, Plus, SlidersHorizontal, SquarePlus, X } from "lucide-react";
 import { preloadTerminal } from "./TerminalKeepAlive";
 import { AgentMenu } from "./AgentMenu";
 import { DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem } from "./ui/dropdown-menu";
@@ -10,9 +10,10 @@ import { AgentModelPicker } from "./AgentModelPicker";
 import { AgentAttachment } from "./AgentAttachment";
 import { AgentReceipt, CompareTasks, SessionInfo } from "./AgentSessions";
 import { applyTemplate, sensitive, sources, templates } from "../lib/agent-context";
-import { origin, bytes, contextDrag, fileSnapshot, maxContext, useAgent, type AgentComposerStore, type ContextSource } from "../lib/agent-composer";
+import { origin, bytes, contextDrag, fileSnapshot, maxContext, useAgent, type AgentComposerStore, type ContextSource, type Destination, type Submission } from "../lib/agent-composer";
 import { useStore } from "../state";
 import { AgentContextPicker } from "./AgentContextPicker";
+import { Popover, PopoverTrigger, PopoverContent } from "./ui/popover";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
 import { Input } from "./ui/input";
@@ -28,24 +29,32 @@ export function ContextActions({ source, instruction, target, onCompose, task, p
     <Button type="button" variant="ghost" size="xs" onClick={() => {
       prepare?.();
       const preset = task && { task, selection: currentSelection(store.repo.repo_id) };
-      void store.open(source, true, { instruction, target, preset });
+      const reply = target && !onCompose ? store.visibleReply(target) : undefined;
+      void (reply ?? store).open(source, true, { instruction, target, preset });
       onCompose?.();
     }}>
       <Bot />{label}
     </Button>
     <Button type="button" size="icon-xs" variant="ghost" title="Add to Agent Context" aria-label="Add to Agent Context"
-      onClick={() => { void store.open(source, false); }}><Paperclip /></Button>
+      onClick={() => {
+        const reply = target && !onCompose ? store.visibleReply(target) : undefined;
+        void (reply ?? store).open(source, false);
+      }}><Paperclip /></Button>
   </div>;
 }
 
-export function AgentComposer({ store, activate }: { store: AgentComposerStore; activate: () => void }) {
+export function AgentComposer({ store, activate, inline }: { store: AgentComposerStore } & (
+  { activate: () => void; inline?: undefined } | { inline: Destination; activate?: undefined }
+)) {
   const draft = useSyncExternalStore(store.subscribe, store.snapshot);
   const { open, focus, loading, items, instructions, target, pending, targets } = draft;
   const { state } = useStore();
   const repos = state.repos.filter(r => r.path && !r.is_remote && !r.deferred);
   const [available, setAvailable] = useState<Provider[]>();
   const { durable = false, steer = false, provider: agent } = draft;
-  const choice = !target && agent ? draft.choices[agent] : undefined;
+  const selected = inline ?? targets.find(run => run.runId === target);
+  const running = selected?.state === "running";
+  const choice = (!target || inline && !running) && agent ? draft.choices[agent] : undefined;
   const { model, effort } = choice ?? {};
   const catalog = choice?.models;
   const defaults = agent ? efforts[agent] : [];
@@ -86,12 +95,11 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
     area?.focus();
     requestAnimationFrame(() => area?.setSelectionRange(literal.start + 1, literal.start + 1));
   };
-  const selected = targets.find(run => run.runId === target);
-  const running = selected?.state === "running";
   const provider = target ? selected?.agent : agent;
   const canSkip = !target || (selected?.state === "exited" && !!selected.branch && !selected.keepReport);
   const direct = open && canSkip && provider && store.directLaunch(provider);
   useEffect(() => {
+    if (store.parent) return store.mountReply();
     const show = () => void store.open();
     const ask = () => void store.open(store.editor);
     const add = () => void store.open(store.editor, false);
@@ -104,7 +112,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
         else minimize();
       }
       if (event.code !== "KeyL" || !(event.metaKey || event.ctrlKey) || event.shiftKey ||
-          event.target instanceof Element && event.target.closest("[data-terminal-host], [data-agent-composer]")) return;
+          event.target instanceof Element && event.target.closest("[data-terminal-host], [data-agent-composer], [data-agent-reply]")) return;
       event.preventDefault();
       event.stopPropagation();
       if (event.altKey) add(); else ask();
@@ -158,16 +166,30 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
     : parallel ? "Review launches" : "Review launch";
   const destination = target ? selected?.name ?? "Unavailable" : reviewHead ? "PR " + reviewHead.slice(0, 10) : "Isolated · HEAD";
   const submit = () => {
+    if (store.parent?.pending()) {
+      store.set({ error: "Finish the pending request before sending another message." });
+      return;
+    }
     if (!provider || (!target && !available?.includes(provider)) || !valid || loading || pending || (target && !selected) || (parallel && target)) return;
-    store.set({ error: undefined, status: undefined, pending: { agent: provider, model, effort, durable, contents, instructions: tasks,
+    const submission: Submission = { reply: store.parent ? store : undefined, agent: provider, model, effort, durable, contents, instructions: tasks,
       replyTo, reviewHead,
-      name: draft.name || provider + "-" + crypto.randomUUID().slice(0, 6), target: selected, steer: steer && selected?.agent === "pi" } });
-    activate();
+      name: draft.name || provider + "-" + crypto.randomUUID().slice(0, 6), target: selected, steer: steer && selected?.agent === "pi" };
+    store.set({ error: undefined, status: undefined, pending: submission });
+    store.parent?.set({ pending: submission });
+    activate?.();
   };
-  return <aside data-agent-composer={open || undefined} data-agent-tray={!open || undefined}
-    role={open ? "dialog" : "region"} aria-label={open ? title : "Agent context tray"} aria-modal={open ? false : undefined}
-    className={"absolute bottom-8 right-3 z-30 max-h-[calc(100%-3rem)] max-w-[calc(100%-1.5rem)] overflow-auto rounded-lg border bg-card text-xs shadow-xl " +
-      (open ? "w-[28rem] " : "flex items-center gap-1 p-1 ") + (dragging ? "ring-2 ring-ring" : "")}
+  const context = picker && <>
+    {literal && <Button type="button" size="xs" variant="ghost" onClick={insertLiteral}>Insert literal @</Button>}
+    <AgentContextPicker store={store} repos={repos} close={closePicker} literal={literal ? insertLiteral : undefined} />
+  </>;
+  const settings = canSkip && <Button type="button" size="icon-xs" variant="ghost" title="Run options" aria-expanded={options}
+    className={options || durable || draft.name ? "bg-accent" : ""} onClick={() => setOptions(!options)}><SlidersHorizontal /></Button>;
+  const disabled = !!pending || !!loading || !valid || (target ? !selected : !agent || !available?.includes(agent));
+  const spinner = pending && <Loader2 aria-hidden className="motion-safe:animate-spin" />;
+  return <aside data-agent-reply={!!inline || undefined} data-agent-composer={(!inline && open) || undefined} data-agent-tray={!open || undefined}
+    role={inline ? "group" : open ? "dialog" : "region"} aria-label={inline ? "Chat reply" : open ? title : "Agent context tray"} aria-modal={open && !inline ? false : undefined}
+    className={(inline ? "min-h-0 overflow-auto px-1 pb-2 pt-1 text-xs " : "absolute bottom-8 right-3 z-30 max-h-[calc(100%-3rem)] max-w-[calc(100%-1.5rem)] overflow-auto rounded-lg border bg-card text-xs shadow-xl " +
+      (open ? "w-[28rem] " : "flex items-center gap-1 p-1 ")) + (dragging ? "ring-2 ring-ring" : "")}
     onDragOver={e => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; setDragging(true); }}
     onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
     onDrop={e => {
@@ -200,7 +222,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
       <CompareTasks batch={draft.batch} targets={targets} repoId={store.repo.repo_id} />
       <Button variant="ghost" size="icon-xs" aria-label="Dismiss context tray" onClick={() => store.set({ tray: false })}><X /></Button>
     </> : <>
-    <header className="flex items-center gap-1 px-2 py-1.5 text-muted-foreground">
+    {!inline && <header className="flex items-center gap-1 px-2 py-1.5 text-muted-foreground">
       <strong className="ml-1 shrink-0 text-foreground">{title}</strong>
       <span className="ml-1 truncate">{store.repo.label}</span>
       <label className="relative ml-auto flex min-w-0 max-w-[45%] items-center gap-1 rounded-md px-1.5 py-1 focus-within:ring-1 focus-within:ring-ring hover:bg-accent"
@@ -218,10 +240,14 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
       <Button type="button" title="New task" variant="ghost" size="icon-xs" disabled={!!loading || !!pending}
         onClick={() => store.newTask()}><Plus /></Button>
       <Button variant="ghost" size="icon-xs" title="Hide agent composer" onClick={minimize}><ChevronDown /></Button>
-    </header>
-    <form className="grid min-w-0 gap-2 px-2 pb-2" onSubmit={e => { e.preventDefault(); submit(); }}
+    </header>}
+    <form className={inline ? "" : "grid min-w-0 gap-2 px-2 pb-2"} onSubmit={e => { e.preventDefault(); submit(); }}
       onKeyDown={e => {
-        const quickReply = direct && target && e.target === input.current && !picker && !e.shiftKey && !e.altKey;
+        const quickReply = (inline || direct) && target && e.target === input.current && !picker && !e.shiftKey && !e.altKey;
+        if (inline && e.key === "Enter" && e.target instanceof HTMLInputElement) {
+          e.preventDefault();
+          return;
+        }
         if (e.key === "Enter" && !e.nativeEvent.isComposing && (quickReply || e.ctrlKey || e.metaKey)) {
           e.preventDefault(); e.stopPropagation(); e.currentTarget.requestSubmit();
         }
@@ -240,12 +266,12 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
         {preview !== undefined && items[preview] && <>
           <span className="break-all font-mono text-muted-foreground">{items[preview][origin]?.root}</span>
           <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2">{items[preview].text}</pre></>}
-        {picker && literal && <Button type="button" size="xs" variant="ghost" onClick={insertLiteral}>Insert literal @</Button>}
-        {picker && <AgentContextPicker store={store} repos={repos} close={closePicker} literal={literal ? insertLiteral : undefined} />}
+        {!inline && context}
         {instructions.map((instruction, i) => <div key={i} className="grid min-w-0 rounded-lg border bg-background focus-within:border-ring/70">
-          <Textarea ref={i ? undefined : input} required aria-label={i ? "Parallel task " + (i + 1) : "Agent task"}
-            className="w-full resize-y border-0 bg-transparent p-3 text-[13px] leading-5 focus-visible:ring-0"
-            placeholder={target ? direct ? "Reply… Enter to send, Shift+Enter for a new line" : "Reply or type @ for context…" : "Describe the task or type @ for context…"} rows={target ? 2 : parallel ? 3 : 4} value={instruction}
+          <Textarea ref={i ? undefined : input} required aria-label={inline ? "Agent reply" : i ? "Parallel task " + (i + 1) : "Agent task"}
+            className={"w-full border-0 bg-transparent px-3 text-[13px] leading-5 focus-visible:ring-0 " +
+              (inline ? "max-h-32 min-h-9 resize-none py-2 [field-sizing:content]" : "resize-y py-3")}
+            placeholder={inline ? running ? "Message agent…" : inline.session ? "Ask a follow-up… Type @ for context" : "Continue in worktree… Type @ for context" : target ? direct ? "Reply… Enter to send, Shift+Enter for a new line" : "Reply or type @ for context…" : "Describe the task or type @ for context…"} rows={inline ? 1 : target ? 2 : parallel ? 3 : 4} value={instruction}
             onKeyDown={e => { if (e.key === "@" && !e.nativeEvent.isComposing && !/\S$/.test(instruction.slice(0, e.currentTarget.selectionStart))) {
               e.preventDefault();
               setLiteral({ index: i, start: e.currentTarget.selectionStart, end: e.currentTarget.selectionEnd });
@@ -253,7 +279,11 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
             } }}
             onChange={e => store.set({ instructions: instructions.map((t,j) => j === i ? e.target.value : t) })} />
           <div className="flex flex-wrap items-center gap-0.5 px-1.5 pb-1 text-muted-foreground">
-            {!i && <Button type="button" size="icon-xs" variant="ghost" title="Context" aria-expanded={picker}
+            {inline ? <Popover open={picker} onOpenChange={value => value ? setPicker(true) : closePicker()}>
+              <PopoverTrigger asChild><Button type="button" size="icon-xs" variant="ghost" title="Attach context" aria-label="Attach context"><Paperclip /></Button></PopoverTrigger>
+              <PopoverContent side="top" align="start" collisionPadding={8} className="max-h-[70vh] w-[min(26rem,90vw)] overflow-auto p-2 text-xs"
+                onCloseAutoFocus={e => { e.preventDefault(); input.current?.focus(); }}>{context}</PopoverContent>
+            </Popover> : !i && <Button type="button" size="icon-xs" variant="ghost" title="Context" aria-expanded={picker}
               onClick={() => setPicker(!picker)}><Paperclip /></Button>}
             <AgentMenu label={i ? "Task template " + (i + 1) : "Task template"} icon={LayoutTemplate} onCloseAutoFocus={e => {
               e.preventDefault();
@@ -269,10 +299,14 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
               onClick={() => store.set({ instructions: instructions.filter((_,j) => j !== i) })}><X /></Button>
               : !target && !replyTo && instructions.length < 8 && <Button variant="ghost" type="button" title="Parallel task" size="icon-xs"
                   onClick={() => store.set({ instructions: [...instructions, ""] })}><SquarePlus /></Button>}
+            {inline && !running && <AgentModelPicker store={store} agent={inline.agent} levels={levels} />}
+            {inline && settings}
             <div className="ml-auto flex flex-wrap items-center gap-3 pr-1.5 text-[11px] tabular-nums">
-              {!i && !!size && <span title="Attachments">{size.toLocaleString()} B · ~{Math.ceil(contents!.length / 4).toLocaleString()} tokens</span>}
-              <span className={tasks[i].length > 600 ? "text-destructive" : ""}>{tasks[i].length}/600</span>
+              {!inline && !i && !!size && <span title="Attachments">{size.toLocaleString()} B · ~{Math.ceil(contents!.length / 4).toLocaleString()} tokens</span>}
+              {(!inline || tasks[i].length > 500) && <span className={tasks[i].length > 600 ? "text-destructive" : ""}>{tasks[i].length}/600</span>}
             </div>
+            {inline && <Button type="submit" variant="default" size="icon-xs" className="rounded-full" title={action} aria-label={action}
+              disabled={disabled} aria-busy={!!pending}>{spinner || <ArrowUp />}</Button>}
           </div>
         </div>)}
         {options && canSkip && <div className="grid gap-2 rounded-md border p-2">
@@ -292,23 +326,23 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
         </div>}
         {running && selected.agent === "pi" && <label className="flex items-center gap-2"><Checkbox checked={steer}
           onCheckedChange={v => store.set({ steer: v === true })} />Steer Pi immediately</label>}
-        {selected && <SessionInfo key={selected.runId} run={selected} repoId={store.repo.repo_id} />}
+        {selected && !inline && <SessionInfo key={selected.runId} run={selected} repoId={store.repo.repo_id} />}
         {running && !steer && <p>Delivery requires the agent to check its inbox.</p>}
-        {receipt && <AgentReceipt key={receipt.delivery ?? receipt.contextId ?? receipt.startedAt} receipt={receipt} store={store}
-          run={targets.find(row => row.runId === receipt.runId)} />}
+        {receipt && <AgentReceipt key={receipt.delivery ?? receipt.contextId ?? receipt.startedAt} receipt={receipt} store={store.parent ?? store}
+          run={inline ?? targets.find(row => row.runId === receipt.runId)} />}
         <CompareTasks batch={draft.batch} targets={targets} repoId={store.repo.repo_id} />
         {warning && <label className="flex items-center gap-2 rounded border border-warning p-2 text-warning">
           <Checkbox checked={confirmed} onCheckedChange={value => approve(value === true ? { request, contents } : undefined)} />
           I reviewed the potentially sensitive content and want to share it.
         </label>}
         {size > maxContext && <p role="alert" className="text-destructive">Context exceeds 512 KiB including repository labels. Remove an attachment.</p>}
-        {size > 0 && <p className="px-1 text-[11px] text-muted-foreground">Review attachments before sharing. Local copies expire after 24 hours.</p>}
+        {size > 0 && <p className="px-1 text-[11px] text-muted-foreground">{inline && size.toLocaleString() + " B · "}Review attachments before sharing. Local copies expire after 24 hours.</p>}
         {replyTo && parallel && <p role="alert">Remove parallel tasks to draft a review reply.</p>}
         {draft.error && <p role="alert" className="break-words text-destructive">{draft.error}</p>}
         {invalidModel && <p role="alert" className="text-destructive">Enter a model ID starting with a letter or number. Use letters, numbers, dots, underscores, slashes, colons or hyphens.</p>}
         {invalidEffort && <p role="alert" className="text-destructive">Choose an effort supported by this model.</p>}
         {(loading || ((!receipt || !target) && draft.status)) ? <span role="status">{loading ? "Reading context…" : draft.status}</span> : null}
-        <footer className="flex min-w-0 flex-wrap items-center gap-1">
+        {!inline && <footer className="flex min-w-0 flex-wrap items-center gap-1">
           {!target && <>
             {!available ? "Checking installed agents…" : !available.length ? "Install an agent CLI or configure it in Settings." : <>
               <AgentMenu label="Agent provider" icon={Bot} value={agent && providers[agent].name}>
@@ -325,14 +359,12 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
               {agent && <AgentModelPicker key={agent} store={store} agent={agent} levels={levels} />}
             </>}
           </>}
-          {canSkip && <Button type="button" size="icon-xs" variant="ghost" title="Run options" aria-expanded={options}
-            className={options || durable || draft.name ? "bg-accent" : ""} onClick={() => setOptions(!options)}><SlidersHorizontal /></Button>}
-          <Button className="ml-auto" variant="default" size="xs" type="submit" aria-busy={!!pending}
-            disabled={!!pending || !!loading || !valid || (target ? !selected : !agent || !available?.includes(agent))}>
+          {settings}
+          <Button className="ml-auto" variant="default" size="xs" type="submit" aria-busy={!!pending} disabled={disabled}>
             {pending && direct ? target ? "Sending…" : "Launching…" : action}
-            {pending ? <Loader2 aria-hidden className="motion-safe:animate-spin" /> : <ArrowUpRight />}
+            {spinner || <ArrowUpRight />}
           </Button>
-        </footer>
+        </footer>}
       </fieldset>
     </form>
     </>}

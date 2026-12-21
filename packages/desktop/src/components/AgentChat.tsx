@@ -1,10 +1,12 @@
-import { ArrowDown, Bot, Check, ChevronRight, Copy, Loader2, MessageSquarePlus, Terminal } from "lucide-react";
+import { ArrowDown, Bot, Check, ChevronRight, Copy, Loader2, Terminal } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Streamdown } from "streamdown";
 import type { AgentMessage } from "../../services/terminal-agent-output";
 import { providers } from "../../services/terminal-providers";
 import type { ChatTurn } from "@/lib/terminal-helpers";
 import type { OpenRun } from "./TerminalRuns";
+import { AgentComposer } from "./AgentComposer";
+import type { AgentComposerStore } from "../lib/agent-composer";
 import { Button } from "./ui/button";
 
 // A reply is untrusted text. Keep file references readable without loading
@@ -65,10 +67,10 @@ function Messages({ messages }: { messages: (AgentMessage | NonNullable<ChatTurn
   return rows;
 }
 
-export function AgentChat({ run, turns, owner, onReply }: {
-  run: OpenRun; turns: ChatTurn[]; owner: string; onReply?: () => void;
+export function AgentChat({ run, turns, owner, composer }: {
+  run: OpenRun; turns: ChatTurn[]; owner: string; composer?: AgentComposerStore | null;
 }) {
-  const { tabId, agent, model, effort } = run;
+  const { tabId, agent } = run;
   const running = run.state === "running";
   const [live, setLive] = useState<AgentMessage[]>([]);
   const [behind, setBehind] = useState(false);
@@ -119,7 +121,7 @@ export function AgentChat({ run, turns, owner, onReply }: {
         setBehind(!follow.current);
       }}>
       <div className="mx-auto max-w-3xl space-y-6 px-4 py-4 leading-5 [overflow-wrap:anywhere]">
-        {turns.map(({ prompt, messages, notes }, index) => {
+        {turns.map(({ prompt, messages, notes, model, effort }, index) => {
           const last = index === turns.length - 1;
           const items = last && running ? live : messages;
           return <article key={index} className="space-y-2">
@@ -138,11 +140,9 @@ export function AgentChat({ run, turns, owner, onReply }: {
         })}
       </div>
     </div>
-    <div className="mx-auto flex w-full max-w-3xl items-center gap-2 px-4 pb-2 pt-1">
-      {onReply && <Button className="min-w-0 flex-1 justify-start rounded-lg text-muted-foreground" onClick={onReply}>
-        <MessageSquarePlus />{running ? "Message agent…" : run.session ? "Ask a follow-up…" : "Continue in worktree…"}
-      </Button>}
-      {behind && <Button size="icon-xs" title="Latest message" className="ml-auto"
+    <div className="relative mx-auto flex max-h-[70%] w-full max-w-3xl flex-col px-3">
+      {composer && <AgentComposer store={composer.forChat(run)} inline={run} />}
+      {behind && <Button size="icon-xs" title="Latest message" className="absolute -top-7 left-1/2 -translate-x-1/2 rounded-full shadow"
         onClick={() => { if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; }}><ArrowDown /></Button>}
     </div>
   </section>;

@@ -325,6 +325,21 @@ it("retains only verified checkout metadata and requires a new task after interr
   }));
 });
 
+it("clears both model overrides when a chat reply selects CLI defaults", async () => {
+  const { launch, helpers, crab, owner } = setup();
+  await launch("--model", "sonnet", "--effort", "high");
+  const [run] = helpers.history;
+  helpers.close("child");
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: run.branch, head: "a".repeat(40) }] });
+  await helpers.handle("one", ["continue", run.runId, "new task"], {
+    ...owner, controller: new AbortController(), choice: {},
+    composer: { directLaunch: () => true, setDirectLaunch: vi.fn() },
+  });
+  expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
+    cwd: run.cwd, helper: { agent: "claude", model: undefined, effort: undefined, task: "new task" },
+  }));
+});
+
 it("refuses review data and continuation after a branch switch", async () => {
   const { launch, command, helpers, crab } = setup();
   await launch();

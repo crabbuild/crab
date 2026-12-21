@@ -89,6 +89,11 @@
   .agent-task button { @apply gap-1 px-1; }
 }
 
+[data-agent-reply] { container: reply / inline-size; }
+@container reply (max-width: 25rem) {
+  [data-agent-reply] button[aria-description] > span { @apply sr-only; }
+}
+
 /* Terminal drop indicator animation */
 .terminal-drop-active {
   animation: terminal-drop-pulse 1s ease-in-out infinite;

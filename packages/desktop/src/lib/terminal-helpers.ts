@@ -1,4 +1,4 @@
-import { efforts, installedProviders, isProvider, modelArgs, modelName, providers, resumeFlag, validSession } from "../../services/terminal-providers";
+import { type ModelChoice, efforts, installedProviders, isProvider, modelArgs, modelName, providers, resumeFlag, validSession } from "../../services/terminal-providers";
 import { attentionReason, priority } from "./terminal-attention";
 import { DeliveryQueue, type Question } from "../../services/terminal-delivery";
 import { checkResults, reviewReadiness, terminalCheck } from "./terminal-checks";
@@ -28,7 +28,7 @@ interface Activity {
   shown?: ProgramState | "quiet";
 }
 
-export interface ChatTurn {
+export interface ChatTurn extends ModelChoice {
   prompt: string;
   notes?: { at: number; kind: "inbox" | "steer"; text: string }[];
   messages: AgentMessage[];
@@ -63,6 +63,7 @@ interface Owner {
   foreground: () => boolean;
   append: (tab: LeafTab) => void;
   parentLabel?: string;
+  choice?: ModelChoice;
   composer?: Pick<AgentComposerStore, "directLaunch" | "setDirectLaunch">;
   attachments?: string;
   contextId?: string;
@@ -838,13 +839,14 @@ export class TerminalHelpers {
       branch = rest.splice(0, 2)[1];
       if (!validBranch(branch)) throw new Error("Invalid worktree branch");
     }
-    let model = retained?.model;
-    if (rest[0] === "--model") {
-      model = rest.splice(0, 2)[1];
-      if (!model || !modelName.test(model)) throw new Error("Invalid model name");
-    }
+    // A chat reply can explicitly return to CLI defaults. Only inherit
+    // the retained settings when the caller supplied no selection.
+    const choice = owner.choice ?? retained;
+    let model = choice?.model;
+    if (rest[0] === "--model") model = rest.splice(0, 2)[1] ?? "";
+    if (model !== undefined && !modelName.test(model)) throw new Error("Invalid model name");
     // A retry with a replacement model may not support the previous effort.
-    const effort = rest[0] === "--effort" ? rest.splice(0, 2)[1] : model === retained?.model ? retained?.effort : undefined;
+    const effort = rest[0] === "--effort" ? rest.splice(0, 2)[1] : model === choice?.model ? choice?.effort : undefined;
     const role = rest[0] === "--role" ? rest.splice(0, 2)[1] : undefined;
     if (role !== undefined && !Object.hasOwn(roles, role)) throw new Error("Choose a role from roles");
     const [agent, instruction] = rest;
@@ -951,7 +953,7 @@ export class TerminalHelpers {
         // The previous tab is removed after a successful follow-up. Carry
         // turns across that handoff, never into the persisted run ledger.
         const previous = retained && [...this.children.values()].find(child => child.runId === retained.runId);
-        job.conversation = [...previous?.conversation?.slice(-7) ?? [], { prompt: task, messages: [] }];
+        job.conversation = [...previous?.conversation?.slice(-7) ?? [], { prompt: task, model, effort, messages: [] }];
       }
       this.findings.delete(job.runId);
       this.remember(job);

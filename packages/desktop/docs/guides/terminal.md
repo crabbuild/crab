@@ -28,7 +28,9 @@ Filter by path and press Enter to open the first match. **Diff** compares workin
 
 ### Continue a conversation
 
-Choose **Message agent** during a run or **Ask a follow-up** after it finishes. With confirmation off, press Enter to send a follow-up or Shift+Enter for a new line. If the provider did not record a session, **Continue in worktree** starts a fresh conversation in that checkout.
+Type in the chat box below the conversation. Press **Enter** to review or send and **Shift+Enter** for a new line. Type **@** or choose **Attach context** for files, symbols, changes and saved collections. You can also drop a file into the box.
+
+During a run, messages go to the agent’s inbox unless you choose to steer Pi. After the run finishes, choose **Model** and **Effort** for the next turn. **CLI default** clears the corresponding override. The provider stays the same. Without a recorded session, **Continue in worktree** starts a fresh conversation in that checkout.
 
 **Terminal output** shows the task log. **Show chat** returns to the conversation. These controls do not restart the agent. To take over in the provider’s interactive terminal, use its resume action after the task finishes.
 

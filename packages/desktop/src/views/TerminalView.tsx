@@ -1,5 +1,5 @@
 import type { DetectedAgent } from "../../services/terminal-agent-command";
-import { providerFor, type Provider } from "../../services/terminal-providers";
+import { providerFor, type ModelChoice, type Provider } from "../../services/terminal-providers";
 import { detach, dragOut } from "../lib/detach";
 import { EditorTerminal, DockControls } from "../components/EditorTerminal";
 import { useAgent, type AgentComposerStore, type Receipt, type Submission } from "../lib/agent-composer";
@@ -1212,7 +1212,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const handleHelper = useCallback((id: string, args: string[], controller: AbortController,
     isolated?: Parameters<TerminalHelpers["handle"]>[2]["isolated"],
     review?: { run: AgentRun; agent: Provider; task: string; file?: string; committed: boolean; durable: boolean }, attachments?: string,
-    request?: { composer: AgentComposerStore; receipt: Pick<Receipt, "contextId" | "delivery">; activeTab?: string }) => {
+    request?: { composer: AgentComposerStore; choice?: ModelChoice; receipt: Pick<Receipt, "contextId" | "delivery">; activeTab?: string }) => {
     const root = repo.path;
     if (!root || repo.is_remote) return;
     const leaf = findLeafByTab(splitTreeRef.current, id);
@@ -1226,7 +1226,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     // the replacement tab in the pane where the user submitted the reply.
     const anchor = request?.activeTab ?? parentId;
     const owner: Parameters<TerminalHelpers["handle"]>[2] = {
-      review: setRunReview, isolated, attachments, composer: request?.composer, contextId: receipt?.contextId,
+      review: setRunReview, isolated, attachments, composer: request?.composer, choice: request?.choice, contextId: receipt?.contextId,
       onQueued: receipt ? id => { receipt.delivery = id; } : undefined, parentLabel: tab?.presetName || tab?.title,
       navigate: async (action, target) => {
         if (action === "focus") return focusOpenTab(target);
@@ -1283,6 +1283,12 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   useEffect(() => {
     if (!submission || !composer || !visible || !initialRestoreComplete || submitting.current) return;
     const { target, agent, name, instructions, contents, durable, steer, model, effort } = submission;
+    const origin = submission.reply ?? composer;
+    const choice = submission.reply && target?.state === "exited" ? { model, effort } : undefined;
+    const finish = (patch: Parameters<AgentComposerStore["set"]>[0]) => {
+      origin.set({ ...patch, pending: undefined });
+      if (submission.reply) composer.set({ pending: undefined });
+    };
     const parent = target && "ownerTabId" in target ? target.ownerTabId : reportOwner;
     // A composer reply from the active task stays on that tab. Its parent
     // still owns the launch and the exact task must remain in the foreground.
@@ -1297,7 +1303,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       if (spawningRef.current) return;
       spawningRef.current = true;
       void spawnTab(activePaneId, undefined, { name: repo.label, shell: "", cwd: repo.path }, "in-process")
-        .then(id => { if (!id) composer.set({ pending: undefined, error: "Cannot start a parent terminal" }); })
+        .then(id => { if (!id) finish({ error: "Cannot start a parent terminal" }); })
         .finally(() => { spawningRef.current = false; });
       return;
     }
@@ -1311,7 +1317,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       const controller = new AbortController();
       const attempt = () => ({ contextId: contents ? "context-" + crypto.randomUUID() : undefined });
       const send = async (args: string[], isolated?: { head: string; focus: boolean }, token = attempt()) => {
-        const pending = handleHelper(owner, args, controller, isolated, undefined, contents, { composer, receipt: token, activeTab });
+        const pending = handleHelper(owner, args, controller, isolated, undefined, contents, { composer: origin, choice, receipt: token, activeTab });
         if (!pending) throw new Error("Parent terminal unavailable");
         const result = await pending;
         const run = target?.state === "running" ? target :
@@ -1325,7 +1331,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           if ("finalAnswer" in run && run.state === "exited") composer.finishReply(runId, run.finalAnswer);
         }
         if (parallel) batch.push(receipt);
-        composer.set({ receipts: [receipt, ...composer.snapshot().receipts].slice(0, 32),
+        origin.set({ receipts: [receipt, ...origin.snapshot().receipts].slice(0, 32),
           ...(parallel && { batch: [...batch] }) });
       };
       if (target) {
@@ -1367,13 +1373,17 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         setShowChanges(true);
       }
       const running = target?.state === "running";
-      composer.set({ pending: undefined, open: running, tray: !running, reply: undefined, steer: false, durable: false, status: running ? steer ? "Pi accepted steering" : "Queued for retrieval" : undefined,
+      if (submission.reply) {
+        finish({ instructions: [""], items: [], steer: false, reset: origin.snapshot().reset + 1 });
+        return;
+      }
+      finish({ open: running, tray: !running && (parallel || composer.snapshot().batch.length > 1), reply: undefined, steer: false, durable: false, status: running ? steer ? "Pi accepted steering" : "Queued for retrieval" : undefined,
         instructions: [""], items: [], name: "", target: running ? target.runId : "" });
     })().catch(error => {
       const cancelled = error instanceof LaunchDeclined;
       const partial = started ? started + " started. Remaining tasks kept." : undefined;
-      composer.set({ pending: undefined, open: true, ...(started && { name: "", instructions: instructions.slice(started) }),
-        ...(cancelled ? { focus: composer.snapshot().focus + 1, status: partial } :
+      finish({ open: true, ...(started && { name: "", instructions: instructions.slice(started) }),
+        ...(cancelled ? { focus: origin.snapshot().focus + 1, status: partial } :
           { error: partial ? partial + " " + String(error) : String(error) }) });
     }).finally(() => { submitting.current = undefined; });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3283,8 +3293,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 onClose={getAllLeaves(splitTree).length > 1 ? () => removePane(leaf.id) : undefined}
                 onSetActiveTab={selectTab}
                 chat={task && turns && parent && <AgentChat key={task.tabId} run={task} turns={turns} owner={persistenceKey}
-                  onReply={composer && !task.interactiveTab && (task.branch || task.state === "running")
-                    ? () => void composer.open(undefined, true, { target: task.runId }) : undefined} />}
+                  composer={!task.interactiveTab && (task.branch || task.state === "running") ? composer : undefined} />}
                 taskBreadcrumb={task && parent && (toggle => <TaskBreadcrumb toggle={toggle} run={task} parent={parent} interactive={task.tabId !== leaf.activeTab} onInteractive={(run, other) => void openInteractive(run, leaf.id, other)}
                   onVisit={onVisitTask && visitTask} onFocus={focusOpenTab} onSelect={setRunReview} onReview={reviewOpenTask} />)}
                 onRenameTab={renameTab}

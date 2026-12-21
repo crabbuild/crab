@@ -1,5 +1,5 @@
 import { suggested } from "../lib/agent-context";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { rpc } from "../ipc";
 import { origin, snapshotOrigin, reusable, fileSnapshot, type AgentComposerStore, type ContextSource, type Snapshot } from "../lib/agent-composer";
 import type { OpenRepo } from "../state";
@@ -26,7 +26,9 @@ export function AgentContextPicker({ store, repos, close, literal }: {
   const [error, setError] = useState("");
   const [listing, setListing] = useState<{ id: string; paths: string[] }>();
   const [collection, setCollection] = useState("");
-  const { collections, items, loading } = store.snapshot();
+  const workspace = store.parent ?? store;
+  const { collections } = useSyncExternalStore(workspace.subscribe, workspace.snapshot);
+  const { items, loading } = store.snapshot();
   const first = items.find(item => item[origin]?.id === repo?.repo_id && item.path);
   const [index, setIndex] = useState(0);
   const results = useRef<HTMLDivElement>(null);
@@ -67,7 +69,7 @@ export function AgentContextPicker({ store, repos, close, literal }: {
       const matches = (path: string) => path.toLowerCase().includes(query.toLowerCase());
       if (tab === "Files") {
         const paths = listing?.id === repo.repo_id ? listing.paths : [];
-        const recent = repo.repo_id === store.repo.repo_id ? store.recentEdits : [];
+        const recent = repo.repo_id === store.repo.repo_id ? workspace.recentEdits : [];
         const relevant = query ? [] : suggested(paths, first, related?.callers ?? [], [...recent, ...(related?.edited ?? [])]);
         return [...relevant, ...paths.filter(path => matches(path) && !relevant.includes(path))].slice(0, 60)
           .map(path => ({ label: (relevant.includes(path) ? "Suggested · " : "") + path, source: () => fileSnapshot(repo, path) }));
@@ -79,7 +81,7 @@ export function AgentContextPicker({ store, repos, close, literal }: {
             .map(staged => ({ label: (staged ? "Staged · " : "Unstaged · ") + path, source: () => changeSnapshot(repo, path, staged) })));
       }
       if (tab === "Symbols") {
-        const local = repo.repo_id === store.repo.repo_id ? await store.symbols?.() ?? [] : [];
+        const local = repo.repo_id === store.repo.repo_id ? await workspace.symbols?.() ?? [] : [];
         const result: Choice[] = local.filter(item => matches(item.label)).map(item => ({ label: item.label, source: () => item }));
         const root = repo.path!.replaceAll("\\", "/").replace(/\/$/, "") + "/";
         const { searchWorkspaceSymbols } = await import("../lib/lsp-workspace-symbols");
@@ -105,7 +107,7 @@ export function AgentContextPicker({ store, repos, close, literal }: {
         .catch(error => { if (active) setError(String(error)); });
     }, tab === "Symbols" ? 160 : 0);
     return () => { active = false; clearTimeout(timer); };
-  }, [query, tab, repo, store, listing, first, related]);
+  }, [query, tab, repo, store, workspace, listing, first, related]);
   function attach(source: ContextSource) {
     void store.open(source);
     close();
@@ -123,13 +125,13 @@ export function AgentContextPicker({ store, repos, close, literal }: {
             if (event.key === "Enter") { event.preventDefault(); event.currentTarget.parentElement?.querySelector("button")?.click(); }
           }} />
         <Button type="button" size="xs" disabled={!!loading || !items.length || !collection.trim() || Object.hasOwn(collections, collection.trim())}
-          onClick={() => { store.set({ collections: { ...collections, [collection.trim()]: reusable(items) } }); setCollection(""); }}>Save context</Button>
+          onClick={() => { workspace.set({ collections: { ...collections, [collection.trim()]: reusable(items) } }); setCollection(""); }}>Save context</Button>
       </div>
       <span className="text-muted-foreground">Saved in memory until this repository closes.</span>
       {Object.entries(collections).map(([name, items]) => <div key={name} className="flex justify-between">
         <Button type="button" size="xs" variant="ghost" onClick={() => attach(() => items)}>{name} · {items.length}</Button>
         <Button type="button" size="xs" variant="ghost" onClick={() => {
-          const next = { ...collections }; delete next[name]; store.set({ collections: next });
+          const next = { ...collections }; delete next[name]; workspace.set({ collections: next });
         }}>Delete</Button>
       </div>)}
     </> : <>
