@@ -256,20 +256,33 @@ fn check_logs(
             storage
                 .transaction_sync(|s| Ok(action_logs::cleanup(&Transaction::alarm(s, at), &run)?))
         };
-        for (start, end) in [(0, 8), (8, 9)] {
-            let target = Target::Logs { job: 0, start, end };
-            assert_eq!(tick()?, (Some(at + 60_000), Some(target)));
-            assert_eq!(tick()?.1, Some(target));
+        let delete = async |target| {
             let (done, ack) = tokio::sync::oneshot::channel();
-            Delete {
+            let result = Delete {
                 key,
                 epoch: run.owner_epoch,
                 target,
                 done,
             }
             .collect(&server)
-            .await?;
-            ack.await?;
+            .await;
+            (result, ack.await)
+        };
+        // A lost reply in the middle of a batch must leave its cursor
+        // uncommitted. The next alarm replays even the already absent pages.
+        *origin.fail_delete_reply.lock().unwrap() = Some(action_logs::path(&repo, key, 0, 3));
+        let (result, ack) = delete(tick()?.1.unwrap()).await;
+        assert!(result.is_err() && ack.is_err());
+        let partial = calls();
+        assert_eq!((partial.deletes, partial.lists), (4, 0));
+        assert_eq!(page(0, at)?.unwrap().read(&repo, key).await?, expired);
+        for (start, end) in [(0, 8), (8, 9)] {
+            let target = Target::Logs { job: 0, start, end };
+            assert_eq!(tick()?, (Some(at + 60_000), Some(target)));
+            assert_eq!(tick()?.1, Some(target));
+            let (result, ack) = delete(target).await;
+            result?;
+            ack?;
             storage.transaction_sync(|s| Ok(target.collected(&Transaction::alarm(s, at))?))?;
         }
         let collected = calls();
