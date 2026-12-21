@@ -3,7 +3,7 @@ import { ArrowUp, ArrowUpRight, Bot, ChevronDown, GitBranch, LayoutTemplate, Loa
 import { preloadTerminal } from "./TerminalKeepAlive";
 import { AgentMenu } from "./AgentMenu";
 import { DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem } from "./ui/dropdown-menu";
-import { efforts, installedProviders, isProvider, modelName, providers, type Provider } from "../../services/terminal-providers";
+import { efforts, providerIds, isProvider, modelName, providers, type Provider } from "../../services/terminal-providers";
 import { currentSelection } from "../lib/terminal-context";
 import { AgentTerminalPresets, type TerminalPresetContext } from "./PresetDropdown";
 import { AgentModelPicker } from "./AgentModelPicker";
@@ -43,7 +43,9 @@ export function ContextActions({ source, instruction, target, onCompose, task, p
   </div>;
 }
 
-export function AgentComposer({ store, activate, inline }: { store: AgentComposerStore } & (
+export function AgentComposer({ store, activate, inline, session }: {
+  store: AgentComposerStore; session?: import("../../services/acp-chat").AcpChat;
+} & (
   { activate: () => void; inline?: undefined } | { inline: Destination; activate?: undefined }
 )) {
   const draft = useSyncExternalStore(store.subscribe, store.snapshot);
@@ -51,6 +53,7 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
   const { state } = useStore();
   const repos = state.repos.filter(r => r.path && !r.is_remote && !r.deferred);
   const [available, setAvailable] = useState<Provider[]>();
+  const [nativeOnly, setNativeOnly] = useState<Provider[]>([]);
   const { durable = false, steer = false, provider: agent } = draft;
   const selected = inline ?? targets.find(run => run.runId === target);
   const running = selected?.state === "running";
@@ -58,9 +61,9 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
   const { model, effort } = choice ?? {};
   const catalog = choice?.models;
   const defaults = agent ? efforts[agent] : [];
-  const levels = !model && agent === "codex" && catalog?.some(row => row.levels?.length)
+  const levels = session?.levels ?? (!model && agent === "codex" && catalog?.some(row => row.levels?.length)
     ? defaults.filter(level => catalog.some(row => row.levels?.includes(level)))
-    : catalog?.find(row => row.id === model)?.levels ?? defaults;
+    : catalog?.find(row => row.id === model)?.levels ?? defaults);
   const invalidModel = model !== undefined && !modelName.test(model);
   const invalidEffort = effort !== undefined && !levels.includes(effort);
   const [approved, approve] = useState<{ contents?: string; request: string }>();
@@ -142,7 +145,8 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
     if (target) return;
     void window.crab.termAgentList().then(list => {
       if (!active) return;
-      const installed = installedProviders(list);
+      const installed = providerIds.filter(id => list.some(a => a.type === providers[id].type && a.acp));
+      setNativeOnly(providerIds.filter(id => list.some(a => a.type === providers[id].type && a.available && !a.acp)));
       setAvailable(installed);
       if (installed.length) preloadTerminal();
       const saved = store.snapshot().provider ?? localStorage.getItem("crab.agent.provider");
@@ -173,7 +177,7 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
     if (!provider || (!target && !available?.includes(provider)) || !valid || loading || pending || (target && !selected) || (parallel && target)) return;
     const submission: Submission = { reply: store.parent ? store : undefined, agent: provider, model, effort, durable, contents, instructions: tasks,
       replyTo, reviewHead,
-      name: draft.name || provider + "-" + crypto.randomUUID().slice(0, 6), target: selected, steer: steer && selected?.agent === "pi" };
+      name: draft.name || provider + "-" + crypto.randomUUID().slice(0, 6), target: selected, steer: steer && selected?.agent === "pi" && running && !selected.managedChat };
     store.submit(submission);
     activate?.();
   };
@@ -233,7 +237,7 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
           onChange={e => { store.set({ steer: false, target: e.target.value, status: undefined }); }}>
           <option value="">New session · isolated at {reviewHead ? "PR " + reviewHead.slice(0, 10) : "HEAD"}</option>
           {target && !selected && <option value={target}>Session unavailable</option>}
-          {targets.map(run => <option key={run.runId} value={run.runId}>{providers[run.agent].name} · {run.name} · {run.state === "running" ? "Running" : run.session ? "Resume" : "Continue in worktree"}</option>)}
+          {targets.map(run => <option key={run.runId} value={run.runId}>{providers[run.agent].name} · {run.name} · {run.state === "running" ? "Running" : run.canResumeChat ? "Resume" : "Continue in worktree"}</option>)}
         </select>
       </label>
       <Button type="button" title="New task" variant="ghost" size="icon-xs" disabled={!!loading || !!pending}
@@ -270,7 +274,7 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
           <Textarea ref={i ? undefined : input} required aria-label={inline ? "Agent reply" : i ? "Parallel task " + (i + 1) : "Agent task"}
             className={"w-full border-0 bg-transparent px-3 text-[13px] leading-5 focus-visible:ring-0 " +
               (inline ? "max-h-32 min-h-9 resize-none py-2 [field-sizing:content]" : "resize-y py-3")}
-            placeholder={inline ? running ? "Message agent…" : inline.session ? "Ask a follow-up… Type @ for context" : "Continue in worktree… Type @ for context" : target ? direct ? "Reply… Enter to send, Shift+Enter for a new line" : "Reply or type @ for context…" : "Describe the task or type @ for context…"} rows={inline ? 1 : target ? 2 : parallel ? 3 : 4} value={instruction}
+            placeholder={inline ? running ? "Message agent…" : inline.canResumeChat ? "Ask a follow-up… Type @ for context" : "Continue in worktree… Type @ for context" : target ? direct ? "Reply… Enter to send, Shift+Enter for a new line" : "Reply or type @ for context…" : "Describe the task or type @ for context…"} rows={inline ? 1 : target ? 2 : parallel ? 3 : 4} value={instruction}
             onKeyDown={e => { if (e.key === "@" && !e.nativeEvent.isComposing && !/\S$/.test(instruction.slice(0, e.currentTarget.selectionStart))) {
               e.preventDefault();
               setLiteral({ index: i, start: e.currentTarget.selectionStart, end: e.currentTarget.selectionEnd });
@@ -298,7 +302,7 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
               onClick={() => store.set({ instructions: instructions.filter((_,j) => j !== i) })}><X /></Button>
               : !target && !replyTo && instructions.length < 8 && <Button variant="ghost" type="button" title="Parallel task" size="icon-xs"
                   onClick={() => store.set({ instructions: [...instructions, ""] })}><SquarePlus /></Button>}
-            {inline && !running && <AgentModelPicker store={store} agent={inline.agent} levels={levels} />}
+            {inline && !running && <AgentModelPicker store={store} agent={inline.agent} levels={levels} sessionModels={session?.models} />}
             {inline && settings}
             <div className="ml-auto flex flex-wrap items-center gap-3 pr-1.5 text-[11px] tabular-nums">
               {!inline && !i && !!size && <span title="Attachments">{size.toLocaleString()} B · ~{Math.ceil(contents!.length / 4).toLocaleString()} tokens</span>}
@@ -323,7 +327,7 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
             </>}
           </>}
         </div>}
-        {running && selected.agent === "pi" && <label className="flex items-center gap-2"><Checkbox checked={steer}
+        {running && !selected.managedChat && selected.agent === "pi" && <label className="flex items-center gap-2"><Checkbox checked={steer}
           onCheckedChange={v => store.set({ steer: v === true })} />Steer Pi immediately</label>}
         {selected && !inline && <SessionInfo key={selected.runId} run={selected} repoId={store.repo.repo_id} />}
         {running && !steer && <p>Delivery requires the agent to check its inbox.</p>}
@@ -343,7 +347,7 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
         {(loading || ((!receipt || !target) && draft.status)) ? <span role="status">{loading ? "Reading context…" : draft.status}</span> : null}
         {!inline && <footer className="flex min-w-0 flex-wrap items-center gap-1">
           {!target && <>
-            {!available ? "Checking installed agents…" : !available.length ? "Install an agent CLI or configure it in Settings." : <>
+            {!available ? "Checking installed agents…" : !available.length ? "Install an ACP adapter (codex-acp or claude-agent-acp), or open a native terminal preset." : <>
               <AgentMenu label="Agent provider" icon={Bot} value={agent && providers[agent].name}>
                 <DropdownMenuLabel>Agent provider</DropdownMenuLabel>
                 <DropdownMenuRadioGroup value={agent} onValueChange={id => {
@@ -353,6 +357,8 @@ export function AgentComposer({ store, activate, inline }: { store: AgentCompose
                 }}>
                   {available.map(id => <DropdownMenuRadioItem key={id} value={id}>{providers[id].name}</DropdownMenuRadioItem>)}
                 </DropdownMenuRadioGroup>
+                {nativeOnly.length > 0 && <DropdownMenuLabel>Terminal only · ACP adapter required</DropdownMenuLabel>}
+                {nativeOnly.map(id => <DropdownMenuItem disabled key={id}>{providers[id].name}</DropdownMenuItem>)}
               </AgentMenu>
               <span className="h-4 w-px bg-border" />
               {agent && <AgentModelPicker key={agent} store={store} agent={agent} levels={levels} />}

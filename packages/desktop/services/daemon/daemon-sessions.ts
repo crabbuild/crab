@@ -143,7 +143,7 @@ export class DaemonSessions implements DaemonApi {
     const client = sessionId ? this.owners.get(sessionId) ?? this.current : this.current;
     try {
       const result = await client.request<T>(type, payload, timeoutMs);
-      if (sessionId && (type === "createOrAttach" || type === "launchAgent")) this.owners.set(sessionId, client);
+      if (sessionId && (type === "createOrAttach" || type === "launchAgent" || type === "launchAcp")) this.owners.set(sessionId, client);
       return result;
     } catch (error) {
       // Only current-owner disconnects may trigger AutoRespawn. A previous

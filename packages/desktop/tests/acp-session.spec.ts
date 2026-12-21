@@ -1,0 +1,148 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import { spawnAcp } from "../services/acp-session";
+import { applyUpdate, type AcpMessage } from "../services/acp-chat";
+import { AgentOutput } from "../services/terminal-agent-output";
+
+it("merges partial ACP tool updates by ID across interleaved messages", () => {
+  const rows: AcpMessage[] = [];
+  applyUpdate({ messages: rows }, { sessionUpdate: "tool_call", toolCallId: "one", title: "Inspect", status: "pending", rawInput: "secret" });
+  applyUpdate({ messages: rows }, { sessionUpdate: "tool_call", toolCallId: "two", title: "Other" });
+  applyUpdate({ messages: rows }, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "secret" } });
+  for (const text of ["See ", "below."]) applyUpdate({ messages: rows }, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  applyUpdate({ messages: rows }, { sessionUpdate: "tool_call_update", toolCallId: "one", status: "completed", rawOutput: "secret",
+    content: [{ type: "diff", path: "notes", newText: "updated" }] });
+  expect(rows).toMatchObject([
+    { title: "Inspect", status: "completed", content: [{ type: "diff", path: "notes", newText: "updated" }] },
+    { title: "Other" }, { content: { text: "See below." } },
+  ]);
+  expect(JSON.stringify(rows)).not.toContain("secret");
+});
+
+it("bounds the live transcript independently of the terminal output", () => {
+  const rows: AcpMessage[] = [];
+  for (let i = 0; i < 100; i++) applyUpdate({ messages: rows }, { sessionUpdate: "tool_call", title: "Read", toolCallId: String(i) });
+  expect(rows).toHaveLength(64);
+  applyUpdate({ messages: rows }, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "a".repeat(40000) } });
+  applyUpdate({ messages: rows }, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ready" } });
+  expect(rows.at(-1)).toMatchObject({ content: { text: "a".repeat(32763) + "ready" } });
+});
+
+it("routes only matching permission choices to the stdio agent and ignores foreign sessions", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "crab-acp-"));
+  const script = path.join(cwd, "agent.cjs");
+  writeFileSync(script, `
+    const sessionId = "opaque/session";
+    const send = data => console.log(JSON.stringify({ jsonrpc: "2.0", ...data }));
+    const text = (sessionId, text) => send({ method: "session/update", params: {
+      sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } }
+    } });
+    let prompt;
+    require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+      const { id, method, result } = JSON.parse(line);
+      if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+      else if (method === "session/new") {
+        send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "read" } } });
+        text(sessionId, "replayed");
+        send({ id, result: { sessionId } });
+      }
+      else if (method === "session/prompt") {
+        prompt = id;
+        text("foreign", "untrusted");
+        for (const name of ["note", "file"]) send({ id: name, method: "session/request_permission", params: { sessionId,
+          toolCall: { toolCallId: name, title: "Read " + name }, options: [{ optionId: "deny", name: "Reject", kind: "reject_once" }] } });
+      } else if (id === "note") {
+        text(sessionId, result.outcome.optionId);
+      } else if (id === "file") {
+        if (result.outcome.outcome !== "cancelled") process.exit(2);
+        send({ id: prompt, result: { stopReason: "end_turn", usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } } });
+      }
+    });
+  `);
+  const output = new AgentOutput("codex");
+  const proc = spawnAcp(process.execPath, [script], cwd, {}, { prompt: "task" }, output.result);
+  proc.onData(() => {});
+  const exit = new Promise<number>(done => proc.onExit(done));
+  try {
+    await vi.waitFor(() => expect(output.result.acp?.permission?.title).toBe("Read note"), { timeout: 5000 });
+    const id = output.result.acp!.permission!.id;
+    proc.write("foreign:deny");
+    proc.write(id + ":unknown");
+    expect(output.result.acp?.permission?.id).toBe(id);
+    proc.write(id + ":deny");
+    await vi.waitFor(() => expect(output.result.acp?.permission?.title).toBe("Read file"));
+    proc.write(id + ":deny");
+    proc.write(output.result.acp!.permission!.id + ":");
+    output.finish(await exit);
+    expect(output.result).toMatchObject({ exitCode: 0, finalAnswer: "deny", acp: { session: "opaque/session", mode: "read", usage: { totalTokens: 5 } } });
+    expect(output.result.session).toBeUndefined();
+    expect(output.result.output).not.toMatch(/untrusted|replayed/);
+  } finally {
+    proc.kill();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("tracks named plans, child sessions, compactions and streamed session messages by ID", () => {
+  const chat = { messages: [] as AcpMessage[] };
+  const text = (text: string) => ({ type: "text" as const, text });
+  applyUpdate(chat, { sessionUpdate: "plan_update", plan: { type: "markdown", planId: "p", content: "Read" } });
+  applyUpdate(chat, { sessionUpdate: "plan_update", plan: { type: "file", planId: "b", uri: "file:///plan" } });
+  applyUpdate(chat, { sessionUpdate: "plan_removed", planId: "p" });
+  applyUpdate(chat, { sessionUpdate: "subagent_update", sessionId: "s", title: "Research", state: { state: "running" } });
+  applyUpdate(chat, { sessionUpdate: "compaction_summary_chunk", compactionId: "a", content: text("Done") });
+  applyUpdate(chat, { sessionUpdate: "session_message", messageId: "m", senderSessionId: "s", content: [text("Re")] });
+  applyUpdate(chat, { sessionUpdate: "session_message_chunk", messageId: "m", content: text("ady") });
+  applyUpdate(chat, { sessionUpdate: "subagent_update", sessionId: "s", state: { state: "idle" } });
+  applyUpdate(chat, { sessionUpdate: "compaction_update", compactionId: "a", status: "completed" });
+  expect(chat.messages).toMatchObject([
+    { plan: { planId: "b" } }, { title: "Research", state: { state: "idle" } },
+    { status: "completed", summary: [text("Done")] }, { senderSessionId: "s", content: [text("Ready")] },
+  ]);
+  applyUpdate(chat, { sessionUpdate: "compaction_update", compactionId: "a", status: "completed", summary: null });
+  applyUpdate(chat, { sessionUpdate: "session_message", messageId: "m", content: null });
+  expect(JSON.stringify(chat)).not.toMatch(/Done|Ready/);
+});
+
+it("isolates message IDs and strips hidden metadata, binary blobs and remote previews", () => {
+  const chat = { messages: [] as AcpMessage[] };
+  for (const messageId of ["a", "b"]) applyUpdate(chat, { sessionUpdate: "agent_message_chunk", messageId,
+    content: { type: "text", text: messageId, _meta: { key: "private" } } });
+  applyUpdate(chat, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "private" } });
+  applyUpdate(chat, { sessionUpdate: "agent_message_chunk", content: { type: "image", data: "AAAA", mimeType: "image/png", uri: "https://private" } });
+  applyUpdate(chat, { sessionUpdate: "agent_message_chunk", content: { type: "image", data: "private", mimeType: "image/svg+xml" } });
+  applyUpdate(chat, { sessionUpdate: "agent_message_chunk", content: { type: "audio", data: "AAAA", mimeType: "audio/wav" } });
+  applyUpdate(chat, { sessionUpdate: "agent_message_chunk", content: { type: "resource", resource: { uri: "file:///a", blob: "private" } } });
+  expect(chat.messages).toMatchObject([{ messageId: "a" }, { messageId: "b" }, { content: { type: "image" } },
+    { content: { text: "[image preview unavailable]" } }, { content: { type: "audio" } }, { content: { type: "resource_link" } }]);
+  expect(JSON.stringify(chat)).not.toContain("private");
+});
+
+it("retains displayable session state without the provider's raw configuration", () => {
+  const chat = { messages: [] };
+  applyUpdate(chat, { sessionUpdate: "session_info_update", title: "Explore" });
+  applyUpdate(chat, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "test", description: "Run tests" }] });
+  applyUpdate(chat, { sessionUpdate: "config_option_update", configOptions: [
+    { id: "fast", type: "boolean", currentValue: true, name: "Fast", _meta: { key: "private" } },
+  ] });
+  applyUpdate(chat, { sessionUpdate: "current_mode_update", currentModeId: "read" });
+  applyUpdate(chat, { sessionUpdate: "usage_update", used: 100, size: 500, cost: { amount: 0.05, currency: "USD" } });
+  expect(chat).toMatchObject({ title: "Explore", mode: "read", context: { used: 100, size: 500, cost: "0.05 USD" },
+    settings: [{ name: "Fast", value: "true" }], commands: [{ name: "test" }] });
+  expect(JSON.stringify(chat)).not.toContain("private");
+});
+
+it("replaces grouped model and thought level choices using ACP categories", () => {
+  const chat = { messages: [] };
+  applyUpdate(chat, { sessionUpdate: "config_option_update", configOptions: [
+    { id: "engine", category: "model", name: "Model", type: "select", currentValue: "one",
+      options: [{ group: "group", name: "Models", options: [{ value: "one", name: "One" }, { value: "--invalid", name: "Invalid" }] }] },
+    { id: "depth", category: "thought_level", name: "Effort", type: "select", currentValue: "deep",
+      options: [{ value: "deep", name: "Deep" }] },
+  ] });
+  expect(chat).toMatchObject({ models: [{ id: "one", label: "One" }], levels: ["deep"] });
+  applyUpdate(chat, { sessionUpdate: "config_option_update", configOptions: [] });
+  expect(chat).toMatchObject({ models: undefined, levels: undefined });
+});

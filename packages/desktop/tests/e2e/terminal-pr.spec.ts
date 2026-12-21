@@ -1,3 +1,4 @@
+import { acpFixture } from "./acp-fixture";
 import { expect, test } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -75,7 +76,11 @@ fi
 `, { mode: 0o755 });
     writeFileSync(path.join(root, ".zshrc"), "unset HISTFILE\n");
     const settings = path.join(root, "settings.json");
-    writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex: { binaryPath } } }));
+    const acpPath = acpFixture(root, "review", `
+      execFileSync(${JSON.stringify(binaryPath)}, ["exec"]);
+      text("checked");
+    `);
+    writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex: { binaryPath, acpPath } } }));
     const app = await desktopApp.launch({ executablePath: packagedExecutable(), args: ["--user-data-dir=" + path.join(root, "profile")],
       env: { ...process.env, HOME: root, USERPROFILE: root, CRAB_DESKTOP_SETTINGS_PATH: settings,
         CRAB_PTY_MODE: "in-process", CRAB_CACHE_DIR: path.join(root, "cache") } });

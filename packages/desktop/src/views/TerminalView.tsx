@@ -4,7 +4,6 @@ import { providerFor, type ModelChoice, type Provider } from "../../services/ter
 import { detach, dragOut } from "../lib/detach";
 import { EditorTerminal, DockControls } from "../components/EditorTerminal";
 import { useAgent, type AgentComposerStore, type LaunchPhase, type Receipt, type Submission } from "../lib/agent-composer";
-import { AgentChat } from "../components/AgentChat";
 import { ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { AgentChanges } from "../components/AgentChanges";
 import { Bot, FileDiff, ExternalLink } from "lucide-react";
@@ -87,7 +86,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { useSyncExternalStore, useContext, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useSyncExternalStore, useContext, useCallback, useEffect, useRef, useState } from "react";
 import type { StartupCommand } from "../lib/terminal-presets";
 import { PresetDropdown } from "../components/PresetDropdown";
 import { PasteConfirmDialog } from "../components/PasteConfirmDialog";
@@ -272,6 +271,8 @@ interface ColdRestoreRequest {
   envValues: Record<string, string>;
 }
 
+// The ACP renderer is only needed when a managed conversation is open.
+const AgentChat = lazy(() => import("../components/AgentChat"));
 const LS_PROFILES_KEY = "crab.termProfiles";
 const LS_HISTORY_KEY = "crab.termHistory";
 const MAX_HISTORY = 50;
@@ -1375,7 +1376,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
             helpers.note(current.tabId, task, steer);
             if (!activeTab) selectTab(current.tabId);
           }
-        } else await send([target.session ? "resume" : "continue", target.runId, instructions[0]]);
+        } else await send([target.canResumeChat ? "resume" : "continue", target.runId, instructions[0]]);
       } else {
         if (!launch) throw new Error("Missing launch request");
         progress?.("checking");
@@ -3311,8 +3312,10 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 onSplitDown={() => splitPane("vertical", leaf.id)}
                 onClose={getAllLeaves(splitTree).length > 1 ? () => removePane(leaf.id) : undefined}
                 onSetActiveTab={selectTab}
-                chat={task && turns && parent && <AgentChat key={task.tabId} run={task} turns={turns} owner={persistenceKey}
-                  composer={!task.interactiveTab && (task.branch || task.state === "running") ? composer : undefined} />}
+                chat={task && turns && parent && <Suspense fallback={<div role="status" className="p-4 text-muted-foreground">Opening conversation…</div>}>
+                  <AgentChat key={task.tabId} run={task} turns={turns} owner={persistenceKey}
+                    composer={!task.interactiveTab && (task.branch || task.state === "running") ? composer : undefined} />
+                </Suspense>}
                 taskBreadcrumb={task && parent && (toggle => <TaskBreadcrumb toggle={toggle} run={task} parent={parent} interactive={task.tabId !== leaf.activeTab} onInteractive={(run, other) => void openInteractive(run, leaf.id, other)}
                   onVisit={onVisitTask && visitTask} onFocus={focusOpenTab} onSelect={setRunReview} onReview={reviewOpenTask} />)}
                 onRenameTab={renameTab}

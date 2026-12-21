@@ -11,6 +11,7 @@
 
 import * as path from "node:path";
 import { openMailbox } from "./terminal-mailbox";
+import { spawnAcp } from "./acp-session";
 import { AgentOutput } from "./terminal-agent-output";
 import { helperLaunch } from "./terminal-agent-command";
 
@@ -194,7 +195,14 @@ export class InProcessBridge {
     }
     let term: IPty;
     try {
-      term = pty.spawn(cli?.file ?? requestedShell, shellArgs, {
+      if (cli?.acp && stream) {
+        const acp = spawnAcp(cli.file, shellArgs, requestedCwd, termEnv, cli.acp, stream.result);
+        term = {
+          ...acp,
+          onData(callback) { acp.onData(callback); return { dispose: acp.dispose }; },
+          onExit(callback) { acp.onExit(exitCode => callback({ exitCode })); return { dispose: acp.dispose }; },
+        };
+      } else term = pty.spawn(cli?.file ?? requestedShell, shellArgs, {
         name: "xterm-256color",
         cols: 120,
         rows: 30,
@@ -221,7 +229,7 @@ export class InProcessBridge {
     // Relay PTY output to the renderer.
     term.onData((data: string) => {
       if (!relayEnabled) return;
-      if (stream) {
+      if (stream && !cli?.acp) {
         data = stream.feed(data);
         if (!data) return;
       }

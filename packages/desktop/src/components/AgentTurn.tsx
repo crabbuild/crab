@@ -4,14 +4,15 @@ import { providers, type ModelChoice, type Provider } from "../../services/termi
 import type { AgentComposerStore } from "../lib/agent-composer";
 import { Button } from "./ui/button";
 
-export function AgentTurn({ agent, prompt, model, effort, children }: ModelChoice & {
-  agent: Provider; prompt: string; children: ReactNode;
+export function AgentTurn({ agent, prompt, model, effort, actions, children }: ModelChoice & {
+  agent: Provider; prompt: string; actions?: ReactNode; children: ReactNode;
 }) {
-  return <article className="space-y-2">
-    <p aria-label="You" className="ml-auto w-fit max-w-[88%] select-text rounded-xl rounded-br-sm bg-muted px-3 py-2">{prompt}</p>
-    <div className="flex items-center gap-2 text-xs">
-      <Bot size={15} /><strong className="font-medium">{providers[agent].name}</strong>
+  return <article className="min-w-0 space-y-1.5">
+    <p aria-label="You" className="mb-3 ml-auto w-fit max-w-[88%] select-text whitespace-pre-wrap rounded-xl rounded-br-sm bg-muted px-3 py-2">{prompt}</p>
+    <div className="flex min-h-7 items-center gap-2 text-xs">
+      <Bot aria-hidden size={16} /><strong className="font-medium">{providers[agent].name}</strong>
       <span className="truncate text-muted-foreground">{[model, effort].filter(Boolean).join(" · ")}</span>
+      {actions && <div className="ml-auto shrink-0">{actions}</div>}
     </div>
     {children}
   </article>;

@@ -1794,7 +1794,7 @@ startServices(async () => {
         await shellEnvPromise;
         const cli = payload.helper && await helperLaunch(payload.helper, true);
         const result = await daemonBridgeHandle.handleSpawn({
-          agent: cli && payload.helper ? { agent: payload.helper.agent, keepReport: payload.helper.keepReport, command: cli.file, args: cli.args } : undefined,
+          agent: cli && payload.helper ? { agent: payload.helper.agent, keepReport: payload.helper.keepReport, command: cli.file, args: cli.args, acp: cli.acp } : undefined,
           ...payload,
           shell: payload.shell || getDefaultShell(),
           env: buildTerminalEnv({ ...cli?.env, ...payload.env }),

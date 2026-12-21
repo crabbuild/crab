@@ -1,0 +1,55 @@
+/* Scope the external ACP components to the same tokens as their host pane.
+   CSS inheritance also follows workspace theme changes during a turn. */
+.agent-chat[data-acp-theme] {
+  --acp-font-sans: "Geist Variable", system-ui, sans-serif;
+  --acp-font-mono: "Geist Mono Variable", ui-monospace, monospace;
+  --acp-color-bg-primary: rgb(var(--background));
+  --acp-color-bg-secondary: rgb(var(--card));
+  --acp-color-bg-tertiary: rgb(var(--muted));
+  --acp-color-bg-hover: rgb(var(--accent));
+  --acp-color-bg-code: rgb(var(--card));
+  --acp-color-border: rgb(var(--input));
+  --acp-color-border-subtle: rgb(var(--border));
+  --acp-color-text-primary: rgb(var(--foreground));
+  --acp-color-text-secondary: rgb(var(--foreground));
+  --acp-color-text-muted: rgb(var(--muted-foreground));
+  --acp-color-success: rgb(var(--success));
+  --acp-color-success-bg: rgb(var(--success) / 0.1);
+  --acp-color-warning: rgb(var(--warning));
+  --acp-color-error: rgb(var(--destructive));
+  --acp-color-error-bg: rgb(var(--destructive) / 0.1);
+  --acp-color-accent-text: rgb(var(--info));
+  --acp-radius-md: calc(var(--radius) - 2px);
+  --acp-shadow-xs: none;
+}
+
+.agent-chat .acp-activity > div:first-child {
+  margin: 0;
+  background: rgb(var(--card));
+}
+.agent-chat .acp-activity button[aria-expanded],
+.agent-chat .acp-disclosure > summary {
+  min-height: 30px;
+  padding: 5px 9px;
+  gap: 8px;
+  cursor: pointer;
+  transition: background-color 120ms ease-out;
+}
+.agent-chat .acp-activity button[aria-expanded]:is(:hover, :focus-visible),
+.agent-chat .acp-disclosure > summary:is(:hover, :focus-visible) {
+  background: rgb(var(--accent));
+}
+.agent-chat :is(.acp-activity button, summary):focus-visible {
+  outline: 2px solid rgb(var(--ring));
+  outline-offset: -2px;
+}
+.agent-chat .acp-disclosure > summary::-webkit-details-marker { display: none; }
+.agent-chat .acp-disclosure[open] > summary > svg:last-child { transform: rotate(90deg); }
+.agent-chat .acp-disclosure[open] > summary { border-bottom: 1px solid rgb(var(--border)); }
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-chat *, .agent-chat *::before, .agent-chat *::after {
+    transition-duration: 0s !important;
+    animation: none !important;
+  }
+}

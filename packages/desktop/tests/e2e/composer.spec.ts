@@ -1,3 +1,4 @@
+import { acpFixture } from "./acp-fixture";
 import { expect, test } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -34,6 +35,10 @@ async function exercise(surfaces: boolean) {
   const secondary = repository("secondary");
   const primary = repository("primary");
   const script = path.join(root, "codex");
+  const acpPath = acpFixture(root, randomUUID(), `
+    execFileSync(${JSON.stringify(script)}, [prompt, JSON.stringify(calls)]);
+    text("complete");
+  `);
   writeFileSync(script, `#!/bin/sh
 set -eu
 case "$*" in
@@ -43,11 +48,10 @@ case "$*" in
   *"Task: direct"*) job=direct ;;
   *) exit 22 ;;
 esac
-echo '{"type":"thread.started","thread_id":"${randomUUID()}"}'
-printf '%s' "$*" > ../"$job"-arguments
-file=$(printf '%s' "$*" | sed -n 's/.*attached JSON at "\\([^"]*\\)".*/\\1/p')
+printf '%s' "$2" > ../"$job"-arguments
+file=$(printf '%s' "$1" | sed -n 's/.*attached JSON at "\\([^"]*\\)".*/\\1/p')
 cat "$file" > ../"$job"-received
-token=$(printf '%s' "$*" | sed -n 's/.*ack \\(context-[a-f0-9-]*\\)\\..*/\\1/p')
+token=$(printf '%s' "$1" | sed -n 's/.*ack \\(context-[a-f0-9-]*\\)\\..*/\\1/p')
 crab agent ack "$token"
 echo "$job" > result.txt
 pwd > ../"$job"-cwd
@@ -56,8 +60,6 @@ if [ "$job" != again ]; then
   crab agent receive > ../"$job"-messages
   while ! test -f ../finish; do sleep 0.1; done
 fi
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"complete"}}'
-echo '{"type":"turn.completed"}'
 `, { mode: 0o755 });
   const settings = path.join(root, "settings.json");
   writeFileSync(path.join(root, "models_cache.json"), JSON.stringify({ models: [
@@ -66,7 +68,7 @@ echo '{"type":"turn.completed"}'
   const pi = path.join(root, "fixture-pi");
   writeFileSync(pi, '#!/bin/sh\n[ "$1" = "--list-models" ] || exit 22\necho "local basic 8k 1k no no"\n', { mode: 0o755 });
   writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: {
-    codex: { binaryPath: script, env: { CODEX_HOME: root } }, "claude-code": { binaryPath: script }, pi: { binaryPath: pi },
+    codex: { acpPath, binaryPath: script, env: { CODEX_HOME: root } }, "claude-code": { acpPath, binaryPath: script }, pi: { acpPath, binaryPath: pi },
   } }));
   const app = await desktopApp.launch({
     executablePath: packagedExecutable(), args: ["--user-data-dir=" + profile],
@@ -324,7 +326,12 @@ echo '{"type":"turn.completed"}'
     for (const name of ["first","second"]) {
       await expect.poll(() => result(name + "-received"), { timeout: 30000 }).toContain("new primary");
       expect(result(name + "-received")).toContain("export const secondary");
-      expect(result(name + "-arguments")).toContain("--model test-model -c model_reasoning_effort=high");
+      expect(JSON.parse(result(name + "-arguments"))).toMatchObject([
+        { method: "initialize" }, { method: "session/new" },
+        { method: "session/set_config_option", params: { configId: "model", value: "test-model" } },
+        { method: "session/set_config_option", params: { configId: "thought_level", value: "high" } },
+        { method: "session/prompt" },
+      ]);
       expect(result(name + "-arguments")).not.toContain("export const secondary");
       await expect.poll(() => result(name + "-cwd")).toContain("primary-crab-audit");
     }
@@ -375,8 +382,12 @@ echo '{"type":"turn.completed"}'
     await task.press("Enter");
     await expect(approval).toBeHidden();
     await expect.poll(() => result("again-received"), { timeout: 15000 }).toBe(result("first-received"));
-    expect(result("again-arguments")).toContain("resume");
-    expect(result("again-arguments")).toContain("--model test-model -c model_reasoning_effort=high");
+    expect(JSON.parse(result("again-arguments"))).toMatchObject([
+      { method: "initialize" }, { method: "session/load" },
+      { method: "session/set_config_option", params: { configId: "model", value: "test-model" } },
+      { method: "session/set_config_option", params: { configId: "thought_level", value: "high" } },
+      { method: "session/prompt" },
+    ]);
     await expect.poll(() => result("again-cwd")).toBe(result("first-cwd"));
     const chat = page.getByRole("region", { name: "Agent conversation" });
     await expect(chat.getByText("first", { exact: true })).toBeVisible();

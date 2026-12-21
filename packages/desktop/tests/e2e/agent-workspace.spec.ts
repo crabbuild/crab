@@ -1,3 +1,4 @@
+import { acpFixture } from "./acp-fixture";
 import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -30,28 +31,31 @@ async function agentWorkspace(cold: boolean) {
   writeFileSync(path.join(repo, "local.txt"), "dirty");
 
   const session = randomUUID();
-  const fixture = path.join(root, "fixture-codex");
-  writeFileSync(fixture, `#!/bin/sh
-set -eu
-echo '{"type":"thread.started","thread_id":"${session}"}'
-case " $* " in
-  *" resume "*)
-    printf '%s\\n' "$@" > "${root}/resumed-args"
-    echo '{"type":"item.completed","item":{"type":"agent_message","text":"Resumed with context"}}'
-    echo '{"type":"turn.completed"}'
-    exit 0 ;;
-esac
-echo '{"type":"item.started","item":{"type":"command_execution","command":"cat src/note.txt"}}'
-echo '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"internal command output"}}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"Checking **the reference** before updating both files."}}'
-echo ${word} > src/note.txt
-echo ${word} > new.txt
-sleep 6
-printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Updated **both files** with ${word}.\\n\\n- [src/note.txt](/src/note.txt)\\n- [new.txt](/new.txt)"}}'
-echo '{"type":"turn.completed"}'
-`, { mode: 0o755 });
+  const fixture = acpFixture(root, session, `
+    if (resumed) {
+      writeFileSync(${JSON.stringify(path.join(root, "resumed-args"))}, JSON.stringify(calls));
+      text("Resumed with context");
+    } else {
+      update({ sessionUpdate: "tool_call", toolCallId: "call", title: "Read", kind: "read", status: "in_progress" });
+      if (${cold} && await requestPermission() !== "once") process.exit(5);
+      update({ sessionUpdate: "tool_call_update", toolCallId: "call", title: "cat src/note.txt", status: "completed",
+        locations: [{ path: "src/note.txt", line: 1 }], rawOutput: "internal command output" });
+      update({ sessionUpdate: "notice", severity: "info", title: "Ready to inspect" });
+      update({ sessionUpdate: "plan_update", plan: { type: "markdown", planId: "read", content: "Check snapshots" } });
+      update({ sessionUpdate: "usage_update", used: 24, size: 500 });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "resource_link", name: "Reference file", uri: "file:///note" } });
+      text("Checking **the ");
+      text("reference** before updating both files.");
+      writeFileSync("src/note.txt", "${word}\\n");
+      writeFileSync("new.txt", "${word}\\n");
+      execFileSync("sleep", ["6"]);
+      text("\\n\\nUpdated **both files** with ${word}.\\n\\n- [src/note.txt](/src/note.txt)\\n- [new.txt](/new.txt)");
+    }
+  `);
+  const native = path.join(root, "fixture-codex");
+  writeFileSync(native, "#!/bin/sh\necho native > new.txt\nsleep 6\n", { mode: 0o755 });
   const codex = live ? { binaryPath: execFileSync("which", ["codex"], { encoding: "utf8" }).trim(),
-    env: { HOME: homedir() }, extraArgs: ["--sandbox", "workspace-write"] } : { binaryPath: fixture };
+    env: { HOME: homedir() }, acpPath: execFileSync("which", ["codex-acp"], { encoding: "utf8" }).trim() } : { binaryPath: native, acpPath: fixture };
   writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex } }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CODEX_") || k === "CODEX_HOME"));
   const profile = path.join(root, "profile");
@@ -66,6 +70,15 @@ echo '{"type":"turn.completed"}'
   try {
     await button("Skip").click();
     await button("No thanks").click();
+    if (cold && !live) {
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.evaluate(() => {
+        const key = "crab.settings.v1";
+        localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key) || "{}"), theme: "light" }));
+      });
+      await page.reload();
+      await expect(page.locator("html")).toHaveClass(/theme-light/);
+    }
     const handle = await call(page, "open_local", { repo_id: "panel", path: repo });
     await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
     if (cold) {
@@ -107,8 +120,37 @@ exit 1
       writeFileSync(release, "");
       await expect(chat.getByLabel("Agent reply")).toBeVisible({ timeout: 30000 });
       await expect(chat.getByLabel("You")).toHaveCount(1);
-      await expect(chat.getByText(live ? /original/i : "the reference").last()).toBeVisible({ timeout: live ? 90000 : 15000 });
+      if (!live) {
+        const permission = chat.getByRole("group", { name: "Tool permission" });
+        await expect(permission).toContainText("Read src/note.txt");
+        await permission.getByRole("button", { name: "Allow once" }).click();
+        await expect(permission).toBeHidden();
+      }
+      // Adapter commands can contain the same words in their descriptions.
+      const response = live ? chat.getByRole("paragraph").filter({ hasText: /^original$/i }) : chat.getByText("the reference", { exact: true });
+      await expect(response).toBeVisible({ timeout: live ? 90000 : 15000 });
       await expect(page.locator("[data-terminal]")).toHaveCount(0);
+      if (!live) {
+        await expect(chat.getByRole("note")).toContainText("Ready to inspect");
+        await expect(chat.getByText("Check snapshots")).toBeVisible();
+        const details = chat.getByRole("button", { name: "Session details" });
+        await details.focus();
+        await details.press("Enter");
+        const popover = page.getByRole("dialog", { name: "Session details" });
+        await expect(popover).toContainText("24 / 500 context tokens");
+        await page.screenshot({ path: test.info().outputPath("session.png") });
+        await page.keyboard.press("Escape");
+        await expect(popover).toBeHidden();
+        await expect(details).toBeFocused();
+        const plan = chat.locator("summary").filter({ hasText: "Plan" });
+        await expect(plan).toHaveCSS("transition-duration", "0s");
+        await expect(chat).toHaveAttribute("data-acp-theme", "light");
+        await plan.press("Space");
+        await expect(chat.getByText("Check snapshots")).toBeHidden();
+        await plan.press("Enter");
+        await expect(chat.getByText("Check snapshots")).toBeVisible();
+        await expect(chat.getByText(/Reference file/)).toBeVisible();
+      }
       await page.screenshot({ path: test.info().outputPath("running.png") });
       await button("Terminal output").click();
       await expect(page.locator("[data-terminal] canvas").first()).toBeVisible();
@@ -268,7 +310,8 @@ exit 1
     await expect(chat.getByRole("button", { name: "Model" })).toHaveCount(0);
     if (!live) {
       await expect(chat.getByText("the reference", { exact: true })).toBeVisible();
-      await chat.locator("summary").click();
+      await chat.getByRole("button", { name: "cat src/note.txt" }).click();
+      await expect(chat).toContainText("note.txt:1");
       await expect(chat.getByText("cat src/note.txt")).toBeVisible();
       await expect(chat).not.toContainText("internal command output");
       await page.screenshot({ path: test.info().outputPath("chat-working.png") });
@@ -398,7 +441,13 @@ exit 1
       await chat.getByRole("button", { name: "Review follow-up" }).click();
       await approval.getByRole("button", { name: "Confirm" }).click();
       await expect(chat.locator("article").last()).toContainText("Resumed with context");
-      expect(readFileSync(path.join(root, "resumed-args"), "utf8")).toContain("--model\ntest-model\n-c\nmodel_reasoning_effort=medium\nexec\n--json\nresume\n" + session);
+      expect(JSON.parse(readFileSync(path.join(root, "resumed-args"), "utf8"))).toMatchObject([
+        { method: "initialize" }, { method: "session/load", params: { sessionId: session } },
+        { method: "session/set_config_option", params: { configId: "model", value: "test-model" } },
+        { method: "session/set_config_option", params: { configId: "thought_level", value: "medium" } },
+        { method: "session/prompt", params: { sessionId: session } },
+      ]);
+      await expect(chat).not.toContainText("do not duplicate history");
     }
     await expect(chat.locator("article").last()).toContainText("medium");
     await expect(chat.getByRole("button", { name: "Model" })).toBeVisible({ timeout: 90000 });

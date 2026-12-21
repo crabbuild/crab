@@ -9,6 +9,17 @@ Use the [current checks](README.md#checks) to verify the WebView, Node
 services and libghostty-vt terminal. Run the native window separately
 to verify platform integration. Evidence below predates the shell migration.
 
+## Managed chat
+
+Install the [ACP commands](docs/guides/terminal.md#set-up-managed-chat) and authenticate the agents first. From `packages/desktop`, run the following with Node 22. The live check uses the configured model and can incur charges for two short prompts per agent. Omit providers from the list to narrow the run.
+
+```sh
+npm test -- tests/acp-session.spec.ts tests/terminal-agent-command.spec.ts
+CRAB_LIVE_ACP=codex,claude,antigravity,pi,opencode npm test -- tests/acp-live.spec.ts
+```
+
+Each selected adapter must answer in a temporary directory and recall a random code after reconnecting by session ID. The test cancels tool permissions. For UI coverage, run the packaged `agent-workspace.spec.ts` smoke test with the standalone ACP fixture.
+
 ## Previous validation scope
 
 The desktop agent now belongs to the Rust workspace and uses the current v2

@@ -352,7 +352,7 @@ it("clears both model overrides when a chat reply selects CLI defaults", async (
     composer: { directLaunch: () => true, setDirectLaunch: vi.fn() },
   });
   expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
-    cwd: run.cwd, helper: { agent: "claude", model: undefined, effort: undefined, task: "new task" },
+    cwd: run.cwd, helper: { agent: "claude", acp: true, model: undefined, effort: undefined, task: "new task" },
   }));
 });
 
@@ -797,12 +797,29 @@ it("cancels a delegation if its requester exits during confirmation", async () =
   expect(crab.termSpawn).toHaveBeenCalledTimes(1);
 });
 
+it("resumes opaque ACP IDs only inside the original chat", async () => {
+  const { helpers, owner, crab, command } = setup();
+  const request = { ...owner, controller: new AbortController(), composer: { directLaunch: () => true, setDirectLaunch: vi.fn() } };
+  await helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "hello"], request);
+  helpers.exit("child", 0, { output: "", acp: { messages: [], session: "opaque/session" } });
+  const [run] = helpers.runs();
+  expect(run.canResumeChat).toBe(true);
+  expect(run.session).toBeUndefined();
+  expect(JSON.stringify(helpers.history)).not.toContain("opaque/session");
+  await expect(command("one", "resume", run.runId, "again")).rejects.toThrow("No CLI session");
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: run.branch, head: "a".repeat(40) }] });
+  await helpers.handle("one", ["resume", run.runId, "again"], request);
+  expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
+    helper: expect.objectContaining({ acp: true, session: "opaque/session" }),
+  }));
+});
+
 it("keeps composer turns local to their tab and out of CLI and saved run data", async () => {
   const { helpers, owner, command } = setup();
   await helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "private question"],
     { ...owner, controller: new AbortController(), composer: { directLaunch: () => false, setDirectLaunch: vi.fn() } });
-  helpers.exit("child", 0, { output: "", messages: [{ at: 1, kind: "assistant", text: "private reply" }] });
-  expect(helpers.conversation("child")).toMatchObject([{ prompt: "private question", messages: [{ text: "private reply" }] }]);
+  helpers.exit("child", 0, { output: "", acp: { messages: [{ at: 1, sessionUpdate: "agent_message_chunk", content: { type: "text", text: "private reply" } }] } });
+  expect(helpers.conversation("child")).toMatchObject([{ prompt: "private question", messages: [{ content: { text: "private reply" } }] }]);
   expect(JSON.stringify([helpers.history, await command("one", "list")])).not.toContain("private");
   helpers.close("child");
   expect(helpers.conversation("child")).toBeUndefined();
