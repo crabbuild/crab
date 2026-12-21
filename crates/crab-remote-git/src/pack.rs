@@ -3378,8 +3378,11 @@ impl PackWriter {
         cancellation: &CancellationToken,
     ) -> Result<(Self, PackAssemblyStats)> {
         let written = self.file.stream_position().map_err(io_error)?;
+        // Batch small entries below the hash and response-size checks. Flush
+        // each slice before the next slice measures the physical file position.
+        let mut output = io::BufWriter::with_capacity(256 * 1024, self.file.as_file_mut());
         let mut sink = HashingWriter {
-            file: self.file.as_file_mut(),
+            file: &mut output,
             hash: &mut self.hash,
             content_hash: &mut self.content_hash,
             written,
@@ -3422,6 +3425,8 @@ impl PackWriter {
                 invariant: "pack assembler did not consume every materialized object",
             });
         }
+        output.flush().map_err(io_error)?;
+        drop(output);
         Ok((self, stats))
     }
 
@@ -3514,7 +3519,7 @@ fn write_pack_header(writer: &mut impl Write, type_code: u8, size: u64) -> io::R
 }
 
 struct HashingWriter<'a> {
-    file: &'a mut std::fs::File,
+    file: &'a mut dyn Write,
     hash: &'a mut Sha1,
     content_hash: &'a mut blake3::Hasher,
     written: u64,
