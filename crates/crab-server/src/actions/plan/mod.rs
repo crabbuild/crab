@@ -416,6 +416,12 @@ fn steps(
                     // These inputs can depend on the admitted attempt or
                     // previous steps. The transfer revalidates expanded values.
                     match (name, key.as_str()) {
+                        ("upload-artifact", "retention-days") => {
+                            if let Some(value) = scope.template(&raw)? {
+                                artifact::retention_days(&value)?;
+                            }
+                            continue;
+                        }
                         ("upload-artifact" | "download-artifact", "name") => {
                             if let Some(value) = scope.template(&raw)?
                                 && !value.as_str().is_some_and(artifact::valid_name)
@@ -443,11 +449,6 @@ fn steps(
                             if matches!(value.as_str(), Some("ignore" | "warn" | "error")) => {}
                         ("upload-artifact", "include-hidden-files")
                             if value.is_boolean() || value == "true" || value == "false" => {}
-                        ("upload-artifact", "retention-days")
-                            if value
-                                .as_u64()
-                                .or_else(|| value.as_str()?.parse().ok())
-                                .is_some_and(|d| d <= 30) => {}
                         ("upload-artifact" | "download-artifact", _) => {
                             return Err("unsupported artifact input");
                         }
@@ -624,6 +625,9 @@ fn build(
                 }
                 "invalid artifact path" | "missing artifact path" => {
                     "Use a workspace or runner.temp path without .. or .git. Uploads allow up to 16 lines with *, ** and ! exclusions under one root. Downloads require a single directory."
+                }
+                "invalid artifact retention" => {
+                    "Use a whole number of days from 1 to 30, or 0 for the 30-day default."
                 }
                 "unsupported artifact input" => {
                     "Use name and path. Uploads also accept if-no-files-found, include-hidden-files and retention-days (0 to 30)."

@@ -59,6 +59,37 @@ fn run_identity_is_bound_after_admission_for_steps_and_dependent_outputs() {
 }
 
 #[test]
+fn artifact_retention_follows_the_admitted_attempt_and_rejects_invalid_expansions() {
+    let source = include_str!("../../../tests/actions/artifact-rerun.yml");
+    let mut plan = fixture(source).unwrap();
+    let mut key = crate::cells::actions::Key {
+        repository: uuid::Uuid::now_v7(),
+        run: uuid::Uuid::now_v7(),
+        attempt: 1,
+    };
+    for attempt in [1, 2, 30, 31] {
+        key.attempt = attempt;
+        plan.bind_identity(key);
+        let upload = plan
+            .prepare_step(&BTreeMap::new(), 0, 2, &Observation::default())
+            .unwrap()
+            .step
+            .unwrap();
+        let days = artifact::retention_days(&upload["with"]["retention-days"]);
+        assert_eq!(days.ok(), (attempt <= 30).then_some(i64::from(attempt)));
+    }
+    for bad in ["-1", "31", "true", "1.5", "'bad'", "''"] {
+        let problem = fixture(&source.replace(
+            "retention-days: ${{ github.run_attempt }}",
+            &format!("retention-days: {bad}"),
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(problem.reason, "invalid artifact retention", "{bad}");
+    }
+}
+
+#[test]
 fn matrix_templates_preserve_typed_values_and_runtime_references() {
     let plan = fixture(MATRIX).unwrap();
     assert_eq!(

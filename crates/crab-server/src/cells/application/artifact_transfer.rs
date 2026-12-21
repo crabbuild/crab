@@ -334,6 +334,12 @@ impl Transfer<'_> {
                 json!({"files":files,"sha256":found.sha256,"chunks":body.len().div_ceil(PACK_CHUNK_BYTES),"temp":temp,"destination":destination}),
             );
         }
+        // Only an omitted input selects the default implicitly. A malformed
+        // step output must fail before capture, even for an empty selection.
+        let days = match args.get("retention-days") {
+            Some(value) => artifact::retention_days(value).map_err(|_| INVALID)?,
+            None => 0,
+        };
         let upload = artifact::Upload::parse(path).map_err(|_| INVALID)?;
         if let Some(ref entry) = prior
             && (entry.job, entry.step) != (job, self.index)
@@ -350,10 +356,6 @@ impl Transfer<'_> {
                     _ => json!({"warning":"no files found"}),
                 });
             };
-            let days = args["retention-days"]
-                .as_i64()
-                .or_else(|| args["retention-days"].as_str()?.parse().ok())
-                .unwrap_or(0);
             let index = self.index;
             let data = body.clone();
             let label = name.to_owned();

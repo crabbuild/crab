@@ -1,10 +1,18 @@
 //! Plan and enforce the same artifact boundaries after template expansion.
 use super::{
-    Check, artifact_path,
+    Check, Value, artifact_path,
     event::{self, Pattern},
 };
 
 const INVALID: &str = "invalid artifact path";
+
+pub(crate) fn retention_days(value: &Value) -> Check<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|days| (0..=30).contains(days))
+        .ok_or("invalid artifact retention")
+}
 
 pub(crate) fn valid_name(name: &str) -> bool {
     name.len() <= 128 && name != "." && !name.contains('/') && artifact_path(name)
