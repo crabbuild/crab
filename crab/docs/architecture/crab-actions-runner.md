@@ -3211,10 +3211,12 @@ images already loaded and a fresh scratch directory on the data disk.
 ```sh
 mkdir pressure
 TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile push-filter
+TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile rerun
 ```
 
-This profile requires the exact opt-in push-filter test. It runs both
-`paths` and `paths-ignore` in fresh server instances on one VM, allowing
+The `push-filter` profile runs `paths` and `paths-ignore` in fresh servers.
+The `rerun` profile runs two attempts on one server, moves the branch
+between them and checks both artifact downloads. Each profile allows
 300 seconds total. The 10-second serving lease stays unchanged. Require a
 passing test, completed syncs, measured I/O stalls and the original Docker
 inventory. Preserve a failed trial before cleaning up or repeating it.
@@ -3657,11 +3659,12 @@ for 30 days after admission. A bounded worker and the private
 freeze a finished manual run with no outstanding charges, verify its
 original publication, and remove both refs in one fenced transaction.
 Retries recover the deletion receipt. The submission identity stays
-permanent. Cleanup targets one run because manual events have a single
-attempt and no checkout grants. The alarm schedules its next attempt before
-sending the work to the server. A dropped delivery can retry after one
-hour. Automatic recovery of unconfirmed captures, ownership transfers
-and accounting for shared roots remain open.
+permanent. Only the latest attempt owns cleanup of the shared Git roots.
+A rerun disarms the old alarm in the admission transaction. When that
+attempt finishes, it schedules cleanup at the original deadline. The
+worker records a retry before handing off deletion, so a dropped delivery
+can retry after one hour. Automatic recovery of unconfirmed captures,
+ownership transfers and accounting for shared roots remain open.
 
 A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
 publishes independent orphan histories for source and definition in one
@@ -3699,6 +3702,21 @@ a ZIP named `bundle` with an attempt-specific note. The second job checks
 the restored note. The upload step returns a link pinned to the producing
 attempt. After both runs complete, download both ZIPs and check that
 swapping their attempt numbers returns 404 before reading either object.
+
+On Linux ARM64 with Cellar 0.2.4 and gVisor, the signed rerun passed
+in 114.09 seconds. The pressure trial took 89.49 seconds with 3,121
+syncs (204,537,856 bytes) and 1.1% guest I/O stall time. Each trial
+used four fresh sandboxes and logged eight missing wake-source warnings.
+Each authorized ZIP download measured five GETs, three HEADs and three
+PUTs including concurrent metadata, with 301,495–301,508 bytes read and
+286 written. No range reads, LISTs or DELETEs were recorded.
+
+The original and run identity fixtures passed on the same binary in
+56.66 and 56.67 seconds. All 12 observed sandboxes ran as 65534:65534
+on internal networks with two CPUs, 4 GiB memory, zero swap and 1,024
+PIDs. Each trial restored the original container and network inventory
+and removed the observed cgroups. These single-host results do not cover
+a catalog rotation, expiry during a restart or sustained heavy pressure.
 
 The [run identity fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
 combines the common corpus inputs. The ActionRun binds decimal run and
