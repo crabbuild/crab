@@ -1,5 +1,5 @@
 import { modelName } from "./terminal-providers";
-import type { ContentBlock, PermissionOption, SessionConfigOption, SessionUpdate, ToolCall, Usage } from "@agentclientprotocol/sdk";
+import type { ContentBlock, PermissionOption, SessionConfigOption, SessionUpdate, ToolCall, ToolCallContent, ToolCallUpdate, Usage } from "@agentclientprotocol/sdk";
 
 type Row = Extract<SessionUpdate, { sessionUpdate:
   "agent_message_chunk" | "tool_call" | "plan" | "plan_update" | "notice" | "compaction_update" | "subagent_update" | "session_message"
@@ -8,7 +8,7 @@ export type AcpMessage = Row & { at: number };
 export interface AcpChat {
   messages: AcpMessage[];
   error?: string;
-  permission?: { id: string; title: string; options: PermissionOption[] };
+  permission?: ToolCall & { id: string; options: PermissionOption[] };
   session?: string;
   title?: string;
   mode?: string;
@@ -79,29 +79,57 @@ function entries(items: Extract<Row, { sessionUpdate: "plan" }>["entries"]) {
   return items.slice(0, 32).map(({ content, priority, status }) => ({ content: content.slice(0, 512), priority, status }));
 }
 
-function applyTool(messages: AcpMessage[], update: Extract<SessionUpdate, { sessionUpdate: "tool_call" | "tool_call_update" }>) {
-  if (update.toolCallId.length > 512) return "";
-  const index = messages.findIndex(row => row.sessionUpdate === "tool_call" && row.toolCallId === update.toolCallId);
-  const previous = messages[index];
-  const old: ToolCall | undefined = previous?.sessionUpdate === "tool_call" ? previous : undefined;
-  const title = (update.title ?? old?.title ?? update.kind ?? "Tool").slice(0, 512);
-  const row: AcpMessage = {
-    at: previous?.at ?? Date.now(), sessionUpdate: "tool_call", toolCallId: update.toolCallId, title,
-    kind: update.kind ?? old?.kind, status: update.status ?? old?.status,
-    locations: (update.locations ?? old?.locations)?.slice(0, 16).map(({ path, line }) => ({ path: path.slice(0, 1024), line })),
-    content: [],
+function toolOutput(parts: ToolCallContent[]) {
+  const result: ToolCallContent[] = [];
+  let remaining = 16384 - 9; // Array brackets and at most seven separators.
+  const text = (value: string): ToolCallContent => ({ type: "content", content: { type: "text", text: value } });
+  const bytes = (value: ToolCallContent) => Buffer.byteLength(JSON.stringify(value));
+  // Preserve the last diagnostic even if the adapter returns many blocks.
+  const visible = parts.length <= 8 ? parts :
+    [...parts.slice(0, 6), text("… " + (parts.length - 7) + " results omitted …"), parts[parts.length - 1]];
+  for (const item of visible) {
+    const limit = remaining - (visible.length - result.length - 1) * 256;
+    let part: ToolCallContent;
+    switch (item.type) {
+      case "diff": {
+        const { path, oldText, newText } = item;
+        // Never compare clipped files or serialize a potentially huge diff.
+        const omitted = text("Large diff omitted. Review in Changes.");
+        part = path.length + (oldText?.length ?? 0) + newText.length > limit ? omitted : { type: "diff", path, oldText, newText };
+        if (bytes(part) > limit) part = omitted;
+        break;
+      }
+      case "terminal": part = { type: "terminal", terminalId: item.terminalId.slice(0, 256) }; break;
+      case "content": {
+        part = { type: "content", content: block(item.content) };
+        if (item.content.type !== "text") break;
+        const value = item.content.text;
+        // JSON escaping varies by character. Bound both ends before measuring.
+        for (let keep = Math.floor((limit - 128) / 2); keep > 0 && bytes(part) > limit; keep = Math.floor(keep / 2)) {
+          part = text(value.slice(0, keep) + "\n… output shortened …\n" + value.slice(-keep));
+        }
+        break;
+      }
+    }
+    if (bytes(part) > limit) part = text("Large result omitted.");
+    remaining -= bytes(part);
+    result.push(part);
+  }
+  return result;
+}
+
+// Permission requests and session updates can each contain only a tool ID.
+// Reuse the last display fields without mutating the timeline for an approval.
+export function toolSnapshot(update: ToolCallUpdate, old?: ToolCall): ToolCall {
+  const name = (update.name ?? old?.name)?.slice(0, 256);
+  const kind = update.kind ?? old?.kind;
+  const title = update.title?.trim() || old?.title || name || kind || "Tool";
+  return {
+    toolCallId: update.toolCallId, name, kind, status: update.status ?? old?.status,
+    title: title.length > 4096 ? title.slice(0, 4095) + "…" : title,
+    locations: update.locations?.slice(0, 16).map(({ path, line }) => ({ path: path.slice(0, 1024), line })) ?? old?.locations,
+    content: update.content ? toolOutput(update.content) : old?.content,
   };
-  for (const item of (update.content ?? old?.content)?.slice(0, 8) ?? []) {
-    if (item.type === "diff") row.content?.push({ type: "diff", path: item.path, oldText: item.oldText, newText: item.newText });
-    if (item.type === "content") row.content?.push({ type: "content", content: block(item.content) });
-    if (item.type === "terminal") row.content?.push({ type: "terminal", terminalId: item.terminalId.slice(0, 256) });
-  }
-  if (JSON.stringify(row.content).length > 16384) {
-    row.content = [{ type: "content", content: { type: "text", text: "Large tool result omitted. Review edits in Changes." } }];
-  }
-  if (index < 0) messages.push(row);
-  else messages[index] = row;
-  return "\r\n› " + title + (row.status ? " · " + row.status : "") + "\r\n";
 }
 
 function reduce(chat: AcpChat, update: SessionUpdate) {
@@ -123,7 +151,16 @@ function reduce(chat: AcpChat, update: SessionUpdate) {
       return content.type === "text" ? content.text : "\r\n[" + content.type + "]\r\n";
     }
     case "tool_call":
-    case "tool_call_update": return applyTool(messages, update);
+    case "tool_call_update": {
+      if (update.toolCallId.length > 512) return "";
+      const index = messages.findIndex(row => row.sessionUpdate === "tool_call" && row.toolCallId === update.toolCallId);
+      const previous = messages[index];
+      const tool = toolSnapshot(update, previous?.sessionUpdate === "tool_call" ? previous : undefined);
+      const row: AcpMessage = { at: previous?.at ?? at, sessionUpdate: "tool_call", ...tool };
+      if (index < 0) messages.push(row);
+      else messages[index] = row;
+      return "\r\n› " + tool.title + (tool.status ? " · " + tool.status : "") + "\r\n";
+    }
     case "plan": {
       const index = messages.findIndex(row => row.sessionUpdate === "plan");
       const row = { at, sessionUpdate: update.sessionUpdate, entries: entries(update.entries) } as const;

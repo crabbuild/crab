@@ -1,14 +1,14 @@
 import {
-  ArrowDown, Bot, ChartPie, Check, ChevronsDownUp, ChevronRight, CircleAlert, CircleX, Copy,
-  FileText, Info, Link2, ListChecks, Loader2, MessagesSquare, ShieldCheck, ShieldQuestion, ShieldX,
-  SquareTerminal, TriangleAlert, X, type LucideIcon,
+  ArrowDown, Bot, ChartPie, ChevronsDownUp, CircleAlert, CircleX,
+  FolderSearch, Info, ListChecks, Loader2, MessagesSquare, ShieldCheck, ShieldQuestion, ShieldX,
+  SquareTerminal, TriangleAlert, X,
 } from "lucide-react";
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Streamdown } from "streamdown";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ToolCallCard, PlanView, PlatformContext, I18nProvider, type Platform } from "@hafbit/acp-components-react";
 import "@hafbit/acp-components-react/styles.css";
-import type { ContentBlock } from "@agentclientprotocol/sdk";
+import type { ToolCall, ToolKind } from "@agentclientprotocol/sdk";
 import type { AcpChat } from "../../services/acp-chat";
+import { Answer, Content, Disclosure, ToolDetails } from "./AgentContent";
 import { AgentTurn } from "./AgentTurn";
 import type { ChatTurn } from "@/lib/terminal-helpers";
 import type { OpenRun } from "./TerminalRuns";
@@ -19,34 +19,6 @@ import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { ControlTooltip } from "./ui/tooltip";
 import "./AgentChat.css";
 
-// A reply is untrusted text. Keep file references readable without loading
-// remote images or letting provider output navigate the desktop webview.
-const markdown = {
-  img: ({ alt }: { alt?: string }) => <span>{alt}</span>,
-  a: ({ children }: { children?: React.ReactNode }) => <code>{children}</code>,
-};
-
-const Answer = memo(function Answer({ text }: { text: string }) {
-  const [copy, setCopy] = useState<"Copied" | "Copy failed">();
-  useEffect(() => {
-    if (!copy) return;
-    const timer = setTimeout(() => setCopy(undefined), 1800);
-    return () => clearTimeout(timer);
-  }, [copy]);
-  return <div className="group/answer relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-1">
-    <Streamdown className="prose-review !text-[13px] select-text [overflow-wrap:anywhere] [&_li]:my-1 [&_p]:my-1"
-      mode="static" skipHtml rehypePlugins={[]} components={markdown}>
-      {text}
-    </Streamdown>
-    <Button variant="ghost" size="icon-xs" aria-label="Copy response" title={copy ?? "Copy response"}
-      className="text-muted-foreground opacity-50 transition-opacity group-hover/answer:opacity-100 hover:text-foreground focus-visible:opacity-100" onClick={() => void navigator.clipboard.writeText(text)
-        .then(() => setCopy("Copied"), () => setCopy("Copy failed"))}>
-      {copy === "Copied" ? <Check /> : <Copy />}
-    </Button>
-    {copy && <span role="status" className="col-span-2 text-right text-xs text-muted-foreground">{copy}</span>}
-  </div>;
-});
-
 // The ACP components only need locale storage. Keep filesystem, navigation
 // and process access in the desktop service, outside the WebView.
 const locale = {
@@ -55,20 +27,6 @@ const locale = {
   async removeItem(key: string) { localStorage.removeItem(key); },
 };
 const platform: Platform = { platform: "desktop", os: undefined, storage: () => locale };
-
-function Disclosure({ icon: Icon, label, detail, children, open }: {
-  icon: LucideIcon; label: string; detail?: string; children: React.ReactNode; open?: boolean;
-}) {
-  return <details open={open} className="acp-disclosure overflow-hidden rounded-md border bg-card text-xs">
-    <summary className="flex list-none items-center">
-      <Icon size={14} aria-hidden className="shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1 truncate font-medium" title={label}>{label}</span>
-      {detail && <span className="text-muted-foreground">{detail}</span>}
-      <ChevronRight size={14} aria-hidden className="shrink-0 text-muted-foreground motion-safe:transition-transform" />
-    </summary>
-    <div className="max-h-64 space-y-1 overflow-auto px-3 py-2 select-text">{children}</div>
-  </details>;
-}
 
 function Notice({ severity, title, description }: { severity: string; title: string; description?: string | null }) {
   const error = severity === "error";
@@ -79,23 +37,6 @@ function Notice({ severity, title, description }: { severity: string; title: str
       <span className="font-medium">{title}</span>{description && <p className="mt-1 text-muted-foreground">{description}</p>}
     </div>
   </div>;
-}
-
-function Content({ block }: { block: ContentBlock }) {
-  switch (block.type) {
-    case "text": return <Answer text={block.text} />;
-    case "image": return <img loading="lazy" className="max-h-72 max-w-full rounded" alt="Agent attachment"
-      src={"data:" + block.mimeType + ";base64," + block.data} />;
-    case "audio": return <audio className="max-w-full" controls preload="none" aria-label="Agent audio"
-      src={"data:" + block.mimeType + ";base64," + block.data} />;
-    case "resource_link": return <p className="flex items-center gap-2 select-text text-xs">
-      <Link2 size={14} aria-hidden className="shrink-0 text-muted-foreground" />{block.name}
-      <code className="truncate text-muted-foreground" title={block.uri}>{block.uri}</code>
-    </p>;
-    case "resource": return <Disclosure icon={FileText} label={block.resource.uri}>
-      {"text" in block.resource && <pre className="whitespace-pre-wrap">{block.resource.text}</pre>}
-    </Disclosure>;
-  }
 }
 
 function SessionDetails({ chat }: { chat: AcpChat }) {
@@ -140,24 +81,62 @@ function SessionDetails({ chat }: { chat: AcpChat }) {
   </Popover>;
 }
 
+const groupLabels = new Map<ToolKind, [string, string]>([
+  ["read", ["read", "reads"]], ["fetch", ["fetch", "fetches"]],
+  ["search", ["search", "searches"]], ["execute", ["command", "commands"]],
+]);
+
+function ToolActivity({ tool, session, running, approval, open, onOpen }: {
+  tool: ToolCall; session?: string; running: boolean; approval: boolean; open: boolean; onOpen: (open: boolean) => void;
+}) {
+  const { title, kind, status = "pending", content } = tool;
+  const unfinished = !running && (status === "pending" || status === "in_progress");
+  const label = approval ? "Approval" : unfinished ? "Unfinished" : { pending: "Queued", in_progress: "Running", completed: "Done", failed: "Failed" }[status];
+  const error = status === "failed" && !open && content?.slice().reverse().find(part => part.type === "content" && part.content.type === "text");
+  return <div className="acp-activity acp-tool overflow-hidden rounded-md border bg-card" role="group" aria-label={title + " · " + label}>
+    <ToolCallCard sessionId={session ?? null} toolCall={{ toolCallId: tool.toolCallId, title, kind: kind ?? "other",
+      status: approval ? "pending" : unfinished ? undefined : status }} expanded={open} onExpandedChange={onOpen} />
+    <span className={"pointer-events-none absolute right-8 top-0 flex h-[30px] items-center gap-1 text-[11px] " +
+      (status === "failed" ? "text-destructive" : unfinished ? "text-warning" : "text-muted-foreground")}>
+      {unfinished && <TriangleAlert size={12} aria-hidden />}{label}
+    </span>
+    {error && error.type === "content" && error.content.type === "text" &&
+      <p className="truncate px-3 pb-2 text-xs text-destructive select-text">{error.content.text}</p>}
+    {open && <ToolDetails tool={tool} />}
+  </div>;
+}
+
 function Messages({ chat, notes, running }: { chat: AcpChat; notes: ChatTurn["notes"]; running: boolean }) {
   const [expanded, setExpanded] = useState<string[]>([]);
   const rows = notes ? [...chat.messages, ...notes].sort((a, b) => a.at - b.at) : chat.messages;
+  const activity = (tool: ToolCall) => <ToolActivity key={"tool-" + tool.toolCallId} tool={tool} session={chat.session}
+    running={running} approval={running && chat.permission?.toolCallId === tool.toolCallId} open={expanded.includes(tool.toolCallId)}
+    onOpen={open => setExpanded(ids => open ? [...ids, tool.toolCallId] : ids.filter(id => id !== tool.toolCallId))} />;
+  let groupedUntil = 0;
   return <>{rows.map((item, i) => {
+    if (i < groupedUntil) return null;
     if (!("sessionUpdate" in item)) return <div key={i} className="ml-auto w-fit max-w-[88%] rounded-xl rounded-br-sm bg-muted px-3 py-2 select-text">
       <p className="text-xs text-muted-foreground">{item.kind === "steer" ? "Steering" : "Sent to inbox"}</p><p>{item.text}</p>
     </div>;
     switch (item.sessionUpdate) {
       case "tool_call": {
-        const id = item.toolCallId;
-        const open = expanded.includes(id);
-        return <div className="acp-activity" key={"tool-" + id}>
-          <ToolCallCard sessionId={chat.session ?? null} toolCall={item} expanded={open}
-            onExpandedChange={value => setExpanded(ids => value ? [...ids, id] : ids.filter(key => key !== id))} />
-          {open && item.content?.map((part, index) => part.type === "terminal" ?
-            <code key={index} className="flex items-center gap-2 py-1 text-xs"><SquareTerminal size={14} />{part.terminalId}</code> :
-            part.type === "content" && part.content.type !== "text" && <Content key={index} block={part.content} />)}
-        </div>;
+        // Never fold a failure, approval, edit or running call into a completed group.
+        const group: ToolCall[] = [];
+        const counts = new Map<[string, string], number>();
+        for (let j = i; j < rows.length; j++) {
+          const row = rows[j];
+          if (!("sessionUpdate" in row) || row.sessionUpdate !== "tool_call" || row.status !== "completed" ||
+            row.toolCallId === chat.permission?.toolCallId || row.content?.some(c => c.type === "diff")) break;
+          const labels = row.kind && groupLabels.get(row.kind);
+          if (!labels) break;
+          group.push(row);
+          counts.set(labels, (counts.get(labels) ?? 0) + 1);
+        }
+        if (group.length < 2) return activity(item);
+        groupedUntil = i + group.length;
+        const label = Array.from(counts, ([[one, many], n]) => n + " " + (n === 1 ? one : many)).join(" · ");
+        return <Disclosure key={"tools-" + item.toolCallId} icon={item.kind === "execute" ? SquareTerminal : FolderSearch} label={label}
+          open={group.some(tool => expanded.includes(tool.toolCallId)) || undefined}>{group.map(activity)}</Disclosure>;
       }
       case "plan": return <div className="acp-activity" key={i}><PlanView entries={item.entries} isStreaming={running} /></div>;
       case "plan_update": {
@@ -259,8 +238,8 @@ export default function AgentChat({ run, turns, owner, composer }: {
           const chat = last && running ? live : turn;
           return <AgentTurn key={index} agent={agent} prompt={prompt} model={model} effort={effort} actions={<SessionDetails chat={chat} />}>
             <Messages chat={chat} notes={notes} running={last && running} />
-            {last && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
-              {running ? <><Loader2 size={13} className="motion-safe:animate-spin" />{run.question && !run.question.answeredAt ? run.question.text : "Working…"}</> :
+            {last && <div role="status" className={permission ? "sr-only" : "flex items-center gap-2 text-xs text-muted-foreground"}>
+              {permission ? "Waiting for permission" : running ? <><Loader2 size={13} className="motion-safe:animate-spin" />{run.question && !run.question.answeredAt ? run.question.text : "Working…"}</> :
                 chat.error ? null : run.exitCode ? <><CircleX size={14} />Exited with code {run.exitCode}. See terminal output.</> :
                 !chat.messages.some(item => item.sessionUpdate === "agent_message_chunk") && "No reply recorded. See terminal output."}
             </div>}
@@ -269,20 +248,23 @@ export default function AgentChat({ run, turns, owner, composer }: {
       </div>
     </div>
     <div className="relative mx-auto flex max-h-[70%] w-full max-w-3xl flex-col px-3">
-      {permission && <div role="group" aria-label="Tool permission" className="mb-2 max-h-52 shrink-0 overflow-auto rounded-lg border bg-card p-3">
+      {permission && <div key={permission.id} role="group" aria-label="Tool permission" className="mb-2 max-h-72 overflow-auto rounded-lg border bg-card p-2.5">
         <p className="mb-1 flex items-center gap-2 text-xs font-medium"><ShieldQuestion size={14} className="text-warning" />Permission required</p>
-        <p className="mb-2 break-words">{permission.title}</p>
+        <div className="mb-2 select-text [overflow-wrap:anywhere]">
+          <p className="whitespace-pre-wrap">{permission.title}</p>
+          {!!(permission.locations?.length || permission.content?.length) && <ToolDetails tool={permission} />}
+        </div>
         <div className="flex flex-wrap gap-2">
           {permission.options.map(option => {
             const Icon = option.kind.startsWith("allow") ? ShieldCheck : ShieldX;
-            return <Button key={option.optionId} size="xs" variant="outline" className="h-auto min-h-7 whitespace-normal"
-              onClick={() => void answer(option.optionId)}><Icon />{option.name}</Button>;
+            return <Button key={option.optionId} size="xs" variant="outline" className="h-auto min-h-7 max-w-full whitespace-normal [overflow-wrap:anywhere]"
+              onClick={() => void answer(option.optionId)}><Icon />{option.name}{option.kind.endsWith("_always") && <span className="rounded bg-muted px-1 text-[11px] text-muted-foreground">Persistent</span>}</Button>;
           })}
           <Button size="xs" variant="ghost" onClick={() => void answer()}><X />Cancel</Button>
         </div>
       </div>}
-      {composer && <AgentComposer store={composer.forChat(run)} inline={run} session={turns.at(-1)} />}
-      {behind && <Button size="icon-xs" title="Latest message" className="absolute -top-8 left-1/2 -translate-x-1/2 rounded-full shadow motion-safe:hover:-translate-y-0.5"
+      {composer && !permission && <AgentComposer store={composer.forChat(run)} inline={run} session={turns.at(-1)} />}
+      {behind && !permission && <Button size="icon-xs" title="Latest message" className="absolute -top-8 left-1/2 -translate-x-1/2 rounded-full shadow motion-safe:hover:-translate-y-0.5"
         onClick={() => { if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; }}><ArrowDown /></Button>}
     </div>
   </section></I18nProvider></PlatformContext.Provider>;

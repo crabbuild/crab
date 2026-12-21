@@ -21,6 +21,50 @@ it("merges partial ACP tool updates by ID across interleaved messages", () => {
   expect(JSON.stringify(rows)).not.toContain("secret");
 });
 
+it("preserves omitted tool fields and clears explicitly replaced collections", () => {
+  const messages: AcpMessage[] = [];
+  const tool = { toolCallId: "late", sessionUpdate: "tool_call_update" } as const;
+  applyUpdate({ messages }, { ...tool, name: "inspect", kind: "read", locations: [{ path: "notes", line: 1 }],
+    content: [{ type: "terminal", terminalId: "term" }] });
+  applyUpdate({ messages }, { ...tool, name: null, title: null, status: "completed" });
+  expect(messages).toMatchObject([{ name: "inspect", title: "inspect", kind: "read", status: "completed",
+    locations: [{ path: "notes", line: 1 }], content: [{ type: "terminal", terminalId: "term" }] }]);
+  applyUpdate({ messages }, { ...tool, locations: [], content: [] });
+  expect(messages).toMatchObject([{ name: "inspect", locations: [], content: [] }]);
+});
+
+it("keeps diagnostics around oversized results without showing a partial diff", () => {
+  const messages: AcpMessage[] = [];
+  const output = (text: string) => ({ type: "content", content: { type: "text", text } } as const);
+  applyUpdate({ messages }, { toolCallId: "test", sessionUpdate: "tool_call", title: "Test", status: "failed",
+    content: [output("start" + "a".repeat(50000) + "end"), { type: "diff", path: "big", newText: "b".repeat(40000) },
+      ...Array.from({ length: 9 }, () => output("log")), output("missing fixture")] });
+  const row = messages[0];
+  if (row.sessionUpdate !== "tool_call") throw new Error("Missing tool");
+  expect(Buffer.byteLength(JSON.stringify(row.content))).toBeLessThanOrEqual(16384);
+  expect(row.content?.[0]).toMatchObject({ content: { text: expect.stringMatching(/^start.*shortened.*end$/s) } });
+  expect(row.content?.[1]).toMatchObject({ content: { text: expect.stringContaining("diff omitted") } });
+  expect(row.content?.at(-1)).toEqual(output("missing fixture"));
+});
+
+it("retains mixed ACP output in order without leaking raw media or metadata", () => {
+  const messages: AcpMessage[] = [];
+  applyUpdate({ messages }, { sessionUpdate: "tool_call", toolCallId: "result", title: "Analyze", rawOutput: "secret",
+    content: [
+      { type: "content", content: { type: "image", mimeType: "image/png", data: "AQ==", _meta: { key: "secret" } } },
+      { type: "content", content: { type: "audio", mimeType: "audio/wav", data: "Ag==" } },
+      { type: "content", content: { type: "image", mimeType: "image/svg+xml", data: "secret" } },
+      { type: "content", content: { type: "resource", resource: { uri: "file:///sample", blob: "secret" } } },
+      { type: "terminal", terminalId: "build", _meta: { key: "secret" } },
+    ] });
+  expect(messages).toMatchObject([{ content: [
+    { content: { type: "image", data: "AQ==" } }, { content: { type: "audio", data: "Ag==" } },
+    { content: { type: "text", text: "[image preview unavailable]" } },
+    { content: { type: "resource_link", uri: "file:///sample" } }, { terminalId: "build" },
+  ] }]);
+  expect(JSON.stringify(messages)).not.toContain("secret");
+});
+
 it("bounds the live transcript independently of the terminal output", () => {
   const rows: AcpMessage[] = [];
   for (let i = 0; i < 100; i++) applyUpdate({ messages: rows }, { sessionUpdate: "tool_call", title: "Read", toolCallId: String(i) });

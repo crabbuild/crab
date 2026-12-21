@@ -28,6 +28,10 @@ Choose **Session details** beside the agent name to inspect the mode, settings, 
 
 Desktop displays plans, notices, tool results, subagent activity and context compaction. Small inline images and audio can be previewed. Resource links stay inert. Desktop omits private thoughts, prompt echoes and raw tool payloads. The adapter manages its own filesystem and shell access. Desktop does not advertise ACP filesystem, terminal, sign-in or elicitation services.
 
+Expand a group of completed reads, searches, fetches or commands to inspect individual calls. Select a tool to see reported locations, copy text output or review an inline diff. A failed call shows a diagnostic when available. **Unfinished** means the run ended without a final tool status. Large results may be shortened. Use **Changes** to verify the actual checkout.
+
+While a tool waits for approval, its request replaces the reply box. Review the action and any reported paths before choosing an option. **Persistent** marks a decision the agent can reuse. **Cancel** dismisses the request without granting access.
+
 Without an adapter, use **Terminal presets** to launch the CLI interactively. The `crab agent` command family still uses the CLI directly.
 
 ### Run an agent while editing

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import type { NewSessionResponse, SetSessionConfigOptionResponse, RequestPermissionResponse } from "@agentclientprotocol/sdk";
-import { applyUpdate, type AcpChat } from "./acp-chat";
+import { applyUpdate, toolSnapshot, type AcpChat } from "./acp-chat";
 import type { SubprocessHandle } from "./daemon/types";
 import type { AgentResult } from "./terminal-agent-output";
 import type { ModelChoice } from "./terminal-providers";
@@ -76,16 +76,18 @@ export function spawnAcp(file: string, args: string[], cwd: string, env: Record<
         })
         .onRequest(methods.client.session.requestPermission, ({ params }) => {
           if (stopped || !active || active !== params.sessionId || permissions.length >= 8) return { outcome: { outcome: "cancelled" } };
-          const title = params.toolCall.title || "Tool permission";
-          if (title.length > 4096 || params.options.length > 16 ||
+          const { toolCall } = params;
+          if (toolCall.toolCallId.length > 512 || (toolCall.title?.length ?? 0) > 4096 || params.options.length > 16 ||
             new Set(params.options.map(o => o.optionId)).size !== params.options.length ||
             params.options.some(o => o.name.length > 256 || !o.optionId || o.optionId.length > 256)) return { outcome: { outcome: "cancelled" } };
           const options = params.options.map(({ optionId, name, kind }) => ({ optionId, name, kind }));
-          const request = { id: crypto.randomUUID(), title, options };
+          const previous = chat.messages.find(row => row.sessionUpdate === "tool_call" && row.toolCallId === toolCall.toolCallId);
+          const tool = toolSnapshot(toolCall, previous?.sessionUpdate === "tool_call" ? previous : undefined);
+          const request = { id: crypto.randomUUID(), ...tool, options };
           return new Promise<RequestPermissionResponse>(resolve => {
             permissions.push({ request, resolve });
             chat.permission = permissions[0].request;
-            publish("\r\nPermission required: " + title + "\r\n");
+            publish("\r\nPermission required: " + tool.title + "\r\n");
           });
         })
         .connectWith(transport, async ctx => {

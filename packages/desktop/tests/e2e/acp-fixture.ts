@@ -21,8 +21,9 @@ let resumed = false;
 let permission;
 function requestPermission() {
   send({ id: "choice", method: "session/request_permission", params: { sessionId,
-    toolCall: { toolCallId: "call", title: "Read src/note.txt" },
-    options: [{ optionId: "once", name: "Allow once", kind: "allow_once" }] } });
+    toolCall: { toolCallId: "call" },
+    options: [{ optionId: "once", name: "Allow once", kind: "allow_once" },
+      { optionId: "always", name: "Allow", kind: "allow_always" }] } });
   return new Promise(done => { permission = done; });
 }
 require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {

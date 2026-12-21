@@ -36,7 +36,8 @@ async function agentWorkspace(cold: boolean) {
       writeFileSync(${JSON.stringify(path.join(root, "resumed-args"))}, JSON.stringify(calls));
       text("Resumed with context");
     } else {
-      update({ sessionUpdate: "tool_call", toolCallId: "call", title: "Read", kind: "read", status: "in_progress" });
+      update({ sessionUpdate: "tool_call", toolCallId: "call", title: "Read src/note.txt", kind: "read",
+        locations: [{ path: "src/note.txt", line: 1 }], status: "in_progress" });
       if (${cold} && await requestPermission() !== "once") process.exit(5);
       update({ sessionUpdate: "tool_call_update", toolCallId: "call", title: "cat src/note.txt", status: "completed",
         locations: [{ path: "src/note.txt", line: 1 }], rawOutput: "internal command output" });
@@ -48,6 +49,21 @@ async function agentWorkspace(cold: boolean) {
       text("reference** before updating both files.");
       writeFileSync("src/note.txt", "${word}\\n");
       writeFileSync("new.txt", "${word}\\n");
+      if (!${cold}) {
+        const tool = (kind, title, status = "completed", content = []) =>
+          update({ sessionUpdate: "tool_call", toolCallId: kind, kind, title, status, content });
+        const output = text => ({ type: "content", content: { type: "text", text } });
+        update({ sessionUpdate: "tool_call", toolCallId: "ls", kind: "execute", title: "List files", status: "completed" });
+        update({ sessionUpdate: "tool_call", toolCallId: "pwd", kind: "execute", title: "Show directory", status: "completed" });
+        tool("search", "Find references");
+        tool("fetch", "Fetch docs");
+        tool("read", "Read reference");
+        tool("execute", "Check snapshot", "failed", [output("Check failed"), { type: "terminal", terminalId: "check-log" },
+          { type: "content", content: { type: "resource_link", name: "Check details", uri: "file:///check" } }]);
+        tool("edit", "Update note", "completed", [{ type: "diff", path: "src/note.txt", oldText: "original", newText: "${word}" }]);
+        for (const kind of ["move", "delete", "think", "switch_mode"]) tool(kind, "Example " + kind);
+        tool("other", "Waiting for index", "in_progress");
+      }
       execFileSync("sleep", ["6"]);
       text("\\n\\nUpdated **both files** with ${word}.\\n\\n- [src/note.txt](/src/note.txt)\\n- [new.txt](/new.txt)");
     }
@@ -118,13 +134,18 @@ exit 1
       await expect(page.locator("[data-terminal]")).toHaveCount(0);
       await page.screenshot({ path: test.info().outputPath("launching.png") });
       writeFileSync(release, "");
-      await expect(chat.getByLabel("Agent reply")).toBeVisible({ timeout: 30000 });
+      await expect(chat.getByLabel("Agent reply").or(chat.getByRole("group", { name: "Tool permission" }))).toBeVisible({ timeout: 30000 });
       await expect(chat.getByLabel("You")).toHaveCount(1);
       if (!live) {
         const permission = chat.getByRole("group", { name: "Tool permission" });
         await expect(permission).toContainText("Read src/note.txt");
+        await expect(permission.getByText("src/note.txt:1")).toBeInViewport();
+        await expect(chat.getByRole("status")).toHaveText("Waiting for permission");
+        await expect(permission.getByRole("button", { name: "Allow Persistent" })).toBeVisible();
+        await page.screenshot({ path: test.info().outputPath("permission.png") });
         await permission.getByRole("button", { name: "Allow once" }).click();
         await expect(permission).toBeHidden();
+        await expect(chat.getByLabel("Agent reply")).toBeVisible();
       }
       // Adapter commands can contain the same words in their descriptions.
       const response = live ? chat.getByRole("paragraph").filter({ hasText: /^original$/i }) : chat.getByText("the reference", { exact: true });
@@ -314,6 +335,7 @@ exit 1
       await expect(chat).toContainText("note.txt:1");
       await expect(chat.getByText("cat src/note.txt")).toBeVisible();
       await expect(chat).not.toContainText("internal command output");
+      await expect(chat.getByRole("group", { name: "Waiting for index · Running" })).toBeVisible();
       await page.screenshot({ path: test.info().outputPath("chat-working.png") });
     }
     await expect(aside).not.toContainText("local.txt");
@@ -386,6 +408,31 @@ exit 1
     await expect(chat.getByRole("button", { name: "Copy response" }).last()).toBeVisible();
     if (!live) {
       await expect(chat.getByText("both files", { exact: true })).toBeVisible();
+      const group = chat.locator("summary").filter({ hasText: "2 commands · 1 search · 1 fetch · 1 read" });
+      const search = chat.getByRole("button", { name: "Find references" });
+      await expect(search).toBeHidden();
+      await group.press("Enter");
+      await expect(search).toBeVisible();
+      await group.press("Enter");
+      for (const kind of ["move", "delete", "think", "switch_mode"]) {
+        await expect(chat.getByRole("button", { name: "Example " + kind })).toBeVisible();
+      }
+      await expect(chat.getByRole("group", { name: "Waiting for index · Unfinished" })).toBeVisible();
+      const failure = chat.getByRole("group", { name: "Check snapshot · Failed" });
+      await expect(failure).toContainText("Check failed");
+      await failure.getByRole("button", { name: "Check snapshot" }).press("Enter");
+      await expect(failure).toContainText("check-log");
+      await expect(failure).toContainText("Check details");
+      await expect(failure.locator("a")).toHaveCount(0);
+      await expect(failure.getByRole("button", { name: "Copy tool output" })).toBeVisible();
+      const edit = chat.getByRole("button", { name: "Update note" });
+      await expect(chat.locator("diffs-container")).toHaveCount(0);
+      await edit.click();
+      await expect(chat.locator("diffs-container")).toContainText("original");
+      await expect(chat.locator("diffs-container")).toContainText(word);
+      await edit.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: test.info().outputPath("tool-details.png") });
+      await edit.click();
       await page.getByRole("button", { name: /^Agent runs\b/ }).click();
       await button("Review changes for demo").click();
       await expect(page.getByRole("dialog")).toHaveCount(0);

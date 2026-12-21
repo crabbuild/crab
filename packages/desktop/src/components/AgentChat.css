@@ -53,3 +53,14 @@
     animation: none !important;
   }
 }
+
+.agent-chat .acp-tool { position: relative; }
+.agent-chat .acp-tool > div:first-child { border: 0; }
+.agent-chat .acp-tool button[aria-expanded] > span:nth-last-child(2) {
+  padding-right: 76px;
+  font-weight: 500;
+}
+.agent-chat .acp-tool button[aria-expanded="true"] > span:nth-last-child(2) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
