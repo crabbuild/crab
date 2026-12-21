@@ -22,6 +22,12 @@ S3 endpoint must return exactly one matching full-object checksum on
 that request to avoid readback. Missing or ambiguous evidence still
 requires full byte verification before ref publication.
 
+A verified direct create can skip local BLAKE3 passes over the upload.
+An occupied key still requires a content match. Staged writes still record
+their digest. For a custom S3 endpoint with static keys, the checksum and
+ref clients share one HTTP pool per store. Each request keeps its own
+signature and write condition. The ref update waits for verified creation.
+
 Uploads divide existing byte buffers into zero-copy 8 MiB HTTP frames so
 multi-GiB objects do not exceed macOS's vectored-write limit.
 

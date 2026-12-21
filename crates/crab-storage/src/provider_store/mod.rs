@@ -763,6 +763,25 @@ fn static_s3_builder(bucket: &str, region: Option<&str>) -> AmazonS3Builder {
     builder
 }
 
+// Clones of one static-key builder differ only in checksum/copy policy.
+// Never share this pool with SDK credential discovery (different HTTP options).
+#[derive(Debug, Default)]
+struct S3DataConnector(std::sync::OnceLock<object_store::client::HttpClient>);
+
+impl object_store::client::HttpConnector for S3DataConnector {
+    fn connect(
+        &self,
+        options: &object_store::ClientOptions,
+    ) -> object_store::Result<object_store::client::HttpClient> {
+        if let Some(client) = self.0.get() {
+            return Ok(client.clone());
+        }
+        let client =
+            crate::transport_read_admission::ReadAdmissionConnector::default().connect(options)?;
+        Ok(self.0.get_or_init(|| client).clone())
+    }
+}
+
 fn build_s3_object_store(
     bucket: &str,
     builder: AmazonS3Builder,
@@ -798,6 +817,16 @@ fn build_s3_object_store(
     let conditional_multipart = builder
         .get_config_value(&AmazonS3ConfigKey::ConditionalPut)
         .is_none_or(|value| value.trim() != "disabled");
+    let builder = if endpoint.is_some()
+        && builder
+            .get_config_value(&AmazonS3ConfigKey::AccessKeyId)
+            .is_some()
+    {
+        builder.with_http_connector(S3DataConnector::default())
+    } else {
+        builder
+            .with_http_connector(crate::transport_read_admission::ReadAdmissionConnector::default())
+    };
     // Custom endpoints may omit checksum support. Keep ordinary and multipart
     // traffic on the original client. Only opt-in leaf creates request proof.
     let checked = endpoint
@@ -805,9 +834,6 @@ fn build_s3_object_store(
             builder
                 .clone()
                 .with_checksum_algorithm(Checksum::SHA256)
-                .with_http_connector(
-                    crate::transport_read_admission::ReadAdmissionConnector::default(),
-                )
                 .build()
                 .map(Arc::new)
                 .map_err(|source| provider_config_error(StorageProviderKind::S3, bucket, source))
@@ -815,7 +841,6 @@ fn build_s3_object_store(
         .transpose()?;
     let s3 = builder
         .with_copy_if_not_exists(S3CopyIfNotExists::Multipart)
-        .with_http_connector(crate::transport_read_admission::ReadAdmissionConnector::default())
         .build()
         .map_err(|source| provider_config_error(StorageProviderKind::S3, bucket, source))?;
     let s3: Arc<AmazonS3> = Arc::new(s3);
