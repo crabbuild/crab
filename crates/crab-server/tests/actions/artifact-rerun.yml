@@ -10,6 +10,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
           test "$(cat message)" = captured
           test "$GITHUB_RUN_ATTEMPT" = "${{ github.run_attempt }}"
+          for i in {1..512}; do echo private; done
+          echo "attempt $GITHUB_RUN_ATTEMPT"
           mkdir -p dist/sub
           printf '%s-%s' "$(cat message)" "$GITHUB_RUN_ATTEMPT" > dist/sub/note
           head -c 300000 /dev/zero > dist/data

@@ -4,10 +4,26 @@ import io
 import unittest
 from unittest.mock import patch
 
-from qualify_process import ingress_failures, running_jobs, verified_starts
+from qualify_process import check_rerun, ingress_failures, running_jobs, verified_starts
 
 
 class ProcessEvidence(unittest.TestCase):
+    def test_rerun_rejects_replaced_authority_source_or_plan(self):
+        fields = ("event", "workflow", "commit", "source_transaction", "source_expires_ms",
+                  "plan_digest", "enrollment", "owner_epoch")
+        original = dict.fromkeys(fields, "original")
+        original["key"] = {"repository": "team", "run": "selected", "attempt": 1}
+        original.update(queued_ms=10, queue_deadline_ms=15, deadline_ms=18)
+        replay = dict(original, key=dict(original["key"], attempt=2),
+                      queued_ms=20, queue_deadline_ms=25, deadline_ms=28)
+        check_rerun(original, replay)
+        for field in fields:
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                check_rerun(original, {**replay, field: "replaced"})
+        for field in original["key"]:
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                check_rerun(original, dict(replay, key={**replay["key"], field: "replaced"}))
+
     def test_summary_retains_only_known_counts(self):
         events = io.BytesIO(
             b'event="cell_ingress_unavailable" class="Repository" replay=false retry_after=true\n'

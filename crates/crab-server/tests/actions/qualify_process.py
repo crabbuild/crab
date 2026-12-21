@@ -175,6 +175,16 @@ def verified_starts(since):
     return started
 
 
+def check_rerun(original, rerun):
+    assert original["key"]["attempt"] == 1
+    # Only the attempt number and scheduling window advance. In particular,
+    # the deadline for collecting the original Git roots must stay fixed.
+    expected = dict(original, key=dict(original["key"], attempt=2))
+    for field in ("queued_ms", "queue_deadline_ms", "deadline_ms"):
+        expected[field] = rerun[field]
+    assert rerun == expected
+
+
 def qualify(args, root, log):
     media = args.media.resolve()
     binary = args.binary.resolve()
@@ -245,8 +255,8 @@ def qualify(args, root, log):
     server = [binary, "--config", config]
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def request(path, repository=None, data=None, *, binary=False):
-        req = urllib.request.Request(origin + path)
+    def request(path, repository=None, data=None, *, binary=False, method=None):
+        req = urllib.request.Request(origin + path, method=method)
         if data is not None:
             req.add_header("Content-Type", "application/json")
             req.add_header("X-Crab-Repository-Id", repository)
@@ -366,11 +376,13 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
             workflow = root / "src/.github/workflows/check.yml"
             workflow.parent.mkdir(parents=True)
             fixture = "parallel.yml" if args.parallel else "artifact-context.yml"
+            if args.rerun:
+                fixture = "artifact-rerun.yml"
+                (root / "src/message").write_text("captured")
             workflow.write_bytes((HERE / fixture).read_bytes())
-            git = ["git", "-C", "src"]
+            git = ["git", "-C", "src", "-c", "user.name=operator", "-c", "user.email=operator@example.invalid"]
             execute(*git, "add", ".")
-            execute(*git, "-c", "user.name=operator", "-c", "user.email=operator@example.invalid",
-                    "commit", "-m", "build")
+            execute(*git, "commit", "-m", "build")
             commit = execute(*git, "rev-parse", "HEAD").decode().strip()
             execute(*git, "push", origin + "/git/team/project.git", "HEAD:refs/heads/main")
             plan = request(WORKFLOW + "/plan", repo, {"event": "workflow_dispatch"})
@@ -378,7 +390,8 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
 
         approval = {k: plan[k] for k in ("commit", "repository", "owner_epoch", "plan_digest")}
         approval.update({k: receipt[k] for k in ("image", "fence_image", "catalog_sha256")})
-        approval.update(profile="crab-steps-v6", executor=executor, log_lines=["build ready"],
+        approved = ["attempt 1", "attempt 2"] if args.rerun else ["build ready"]
+        approval.update(profile="crab-steps-v6", executor=executor, log_lines=approved,
                         expires_ms=int(time.time() + 900) * 1000)
         if args.parallel:
             approval["slots"] = 2
@@ -445,15 +458,20 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             time.sleep(3)
         raise TimeoutError("workflow execution")
 
-    def logs(detail, jobs):
+    def logs(detail, jobs, attempt):
         pages = {}
         assert {job["id"] for job in jobs} == expected_jobs
         deadline = time.monotonic() + 30
+        # The retained checkout precedes the step producing three pages.
+        index = 1 if args.rerun else 0
+        marker = f"attempt {attempt}" if args.rerun else "build ready"
         for job in jobs:
             name = urllib.parse.quote(job["id"], safe="")
             # Terminal delivery can precede acknowledgement of the retention deadline.
             for cursor in range(64):
                 url = f"{detail}/jobs/{name}/logs?cursor={cursor}"
+                if args.rerun:
+                    url += f"&attempt={attempt}"
                 page = request(url)
                 while page["expires_ms"] is None:
                     if time.monotonic() >= deadline:
@@ -462,11 +480,16 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                     page = request(url)
                 assert page["job"] == job["id"] and page["complete"] and page["step"] is not None
                 assert page["cursor"] == cursor and page["next"] == cursor + 1
-                if job["id"] == "build[0]" and cursor < 3:
+                if args.rerun and job["id"] == "build[0]" and cursor == 0:
+                    # Git index-pack prints the pack ID before the shell runs.
+                    assert page["step"]["index"] == 0
+                    assert page["step"]["stdout"]["lines"] == ["[redacted]"]
+                part = cursor - index
+                if job["id"] == "build[0]" and 0 <= part < 3:
                     step = page["step"]
-                    assert step["index"] == 0 and step["part"] == cursor
-                    assert step["partial"] == (cursor < 2)
-                    expected = ["[redacted]"] * 256 if cursor < 2 else ["build ready"]
+                    assert step["index"] == index and step["part"] == part
+                    assert step["partial"] == (part < 2)
+                    expected = ["[redacted]"] * 256 if part < 2 else [marker]
                     assert step["stdout"]["lines"] == expected
                 pages[url] = page
                 if page["eof"]:
@@ -475,6 +498,25 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 raise AssertionError("missing final job log page")
         assert len(pages) == 8
         return pages
+
+    def completed(detail, run):
+        attempt = run["key"]["attempt"]
+        view = terminal(detail, 360)
+        assert view["status"] == "success", view["status"]
+        assert view["run"] == run and run["commit"] == commit
+        assert [job["state"] for job in view["jobs"]] == ["success"] * len(expected_jobs)
+        artifact, = view["artifacts"]
+        path = detail + "/artifacts/" + str(artifact["id"])
+        if args.rerun:
+            assert artifact["name"] == "bundle"
+            path += f"?attempt={attempt}"
+        payload = request(path, binary=True)
+        assert hashlib.sha256(payload).hexdigest() == artifact["sha256"]
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            assert sorted(archive.namelist()) == ["data", "sub/note"]
+            note = f"captured-{attempt}".encode() if args.rerun else b"artifact"
+            assert archive.read("data") == bytes(300000) and archive.read("sub/note") == note
+        return view, path, payload, logs(detail, view["jobs"], attempt)
 
     since = state["since"] if resuming else int(time.time())
     lost_children = []
@@ -592,49 +634,97 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             previous = detail
             body, accepted, detail = dispatch()
             assert detail != previous
-        view = terminal(detail, 360)
-        assert view["status"] == "success", view["status"]
-        assert [job["state"] for job in view["jobs"]] == ["success"] * len(expected_jobs)
-        artifact, = view["artifacts"]
-        path = detail + "/artifacts/" + str(artifact["id"])
-        payload = request(path, binary=True)
-        assert hashlib.sha256(payload).hexdigest() == artifact["sha256"]
-        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            assert sorted(archive.namelist()) == ["data", "sub/note"]
-            assert archive.read("data") == bytes(300000) and archive.read("sub/note") == b"artifact"
-
-        pages = logs(detail, view["jobs"])
+        results = [completed(detail, accepted["run"])]
+        if args.rerun:
+            # Replace the sole branch with an unrelated root. A fast-forward
+            # would leave the approved commit reachable through normal history.
+            (root / "src/message").write_text("moved")
+            execute(*git, "add", "message")
+            tree = execute(*git, "write-tree").decode().strip()
+            moved = execute(*git, "commit-tree", tree, "-m", "replace main").decode().strip()
+            rule = dict(id=str(uuid.uuid4()), name="Allow fixture branch replacement",
+                        target="branch", enforcement="active", include=["main"], exclude=[],
+                        restrict_creations=False, restrict_deletions=False, require_pull_request=False,
+                        required_approvals=0, required_code_owner_reviews=False, required_checks=[],
+                        required_integrations=[], force_pushes="allow")
+            request("/api/repos/team/project/rulesets", repo,
+                    {"expected_version": 0, "rulesets": [rule]}, method="PUT")
+            remote = origin + "/git/team/project.git"
+            lease = f"--force-with-lease=refs/heads/main:{commit}"
+            execute(*git, "push", lease, remote, f"{moved}:refs/heads/main")
+            published = execute(*git, "ls-remote", "--heads", "--tags", remote).decode().split()
+            assert published == [moved, "refs/heads/main"] and moved != commit
 
     # Cellar retains both host bridges for restart. Never prune the daemon.
     containers, retained = inventory()
     assert not containers and networks < retained and len(retained - networks) == 2
     if args.resume_host:
         assert retained == resumed
-    if args.cold_replay:
-        # Only after clean shutdown. Preserve the original for diagnosis
-        # and keep the configured path (part of the Docker host identity).
-        cells = root / "cells"
-        cells.rename(root / "retired-cells")
-        cells.mkdir()
-    with serve() as current:
-        assert current == repo and request(WORKFLOW + "/dispatch", repo, body) == accepted
-        replay = request(detail)
-        assert replay["status"] == "success"
-        assert request(path, binary=True) == payload
-        assert replay["jobs"] == view["jobs"] and replay["artifacts"] == view["artifacts"]
-        assert logs(detail, replay["jobs"]) == pages
-        print("Restored completed jobs and", len(pages), "log pages after restart", flush=True)
-    assert inventory() == (set(), retained)
+
+    @contextmanager
+    def restarted_server():
+        if args.cold_replay:
+            # Only after clean shutdown. Keep the configured path because
+            # it participates in the Docker host identity.
+            cells = root / "cells"
+            cells.rename(root / f"retired-cells-{len(results)}")
+            cells.mkdir()
+        with serve() as current:
+            assert current == repo and request(WORKFLOW + "/dispatch", repo, body) == accepted
+            yield
+        assert inventory() == (set(), retained)
+
+    def rejected(status, path, data=None):
+        try:
+            request(path, repo, data, binary=True)
+        except urllib.error.HTTPError as error:
+            with error:
+                assert error.code == status, (path, error.code)
+        else:
+            raise AssertionError(f"expected HTTP {status} for {path}")
+
+    if args.rerun:
+        with restarted_server(), ExitStack() as peers:
+            if args.split:
+                start_runner(peers)
+            plan = request(WORKFLOW + "/plan", repo, {"event": "workflow_dispatch"})
+            assert plan["commit"] == moved
+            retry = {"expected_attempt": 1, "submission_id": str(uuid.uuid4())}
+            next_run = request(detail + "/rerun", repo, retry)
+            assert next_run["execution_enabled"] and request(detail + "/rerun", repo, retry) == next_run
+            check_rerun(accepted["run"], next_run["run"])
+            # A delayed cancellation from the original tab must never stop the new jobs.
+            rejected(409, detail + "/cancel", {})
+            results.append(completed(detail, next_run["run"]))
+            print("Verified retained checkout after branch movement", flush=True)
+
+    with restarted_server():
+        if args.rerun:
+            assert request(detail + "/rerun", repo, retry) == next_run
+            assert request(detail)["run"] == next_run["run"]
+        for attempt, (view, path, payload, pages) in enumerate(results, 1):
+            replay = request(f"{detail}?attempt={attempt}" if args.rerun else detail)
+            assert replay["status"] == "success" and replay["run"] == view["run"]
+            assert request(path, binary=True) == payload
+            if args.rerun:
+                wrong = 2 if attempt == 1 else 1
+                other = path.partition("?")[0] + f"?attempt={wrong}"
+                rejected(404, other)
+            assert replay["jobs"] == view["jobs"] and replay["artifacts"] == view["artifacts"]
+            assert logs(detail, replay["jobs"], attempt) == pages
+            print("Restored completed jobs and", len(pages), "log pages after restart", flush=True)
     starts = verified_starts(since)
     if resuming:
         assert state["child"] not in starts
-    assert len(starts) == len(set(starts)) == len(expected_jobs) + len(lost_children), starts
+    jobs = len(expected_jobs) * len(results)
+    assert len(starts) == len(set(starts)) == jobs + len(lost_children), starts
     assert set(starts[:len(lost_children)]) == set(lost_children)
     if interrupted or resuming:
         with (root / "events.log").open("rb") as events:
             events.seek(recovery_offset)
             print("Cell ingress failures after restart", ingress_failures(events), flush=True)
-    print("Verified", len(expected_jobs), "jobs, artifact replay and bridge reuse", len(payload), "ZIP bytes")
+    print("Verified", jobs, "jobs, artifact replay and bridge reuse",
+          sum(len(payload) for _, _, payload, _ in results), "ZIP bytes")
 
 
 def ingress_failures(events):
@@ -669,6 +759,8 @@ def main():
                        help="coordinate a live runsc registration outage on a disposable host")
     fault.add_argument("--split", choices=("late", "cancel", "restart"),
                        help="serve without the Docker socket and run a private runner (requires mount namespaces)")
+    parser.add_argument("--rerun", action="store_true",
+                        help="move the branch, rerun the retained commit and replay both attempts on restart")
     parser.add_argument("--parallel", action="store_true",
                         help="prove two signed slots overlap through lease renewal and a downstream job")
     parser.add_argument("--startup-pressure", action="store_true",
@@ -683,6 +775,10 @@ def main():
     fault.add_argument("--replace-host", metavar="TRIAL",
                        help="resume on a clean replacement after externally fencing the lost host")
     args = parser.parse_args()
+    if args.rerun and (args.split not in (None, "late") or any((
+            args.parallel, args.runtime_outage, args.worker_loss, args.storage_partition,
+            args.host_loss, args.resume_host, args.replace_host))):
+        parser.error("--rerun supports combined execution, cold replay or --split late")
     if args.startup_pressure and not args.parallel:
         parser.error("--startup-pressure requires --parallel")
     if args.parallel and any((args.runtime_outage, args.split, args.host_loss, args.resume_host, args.replace_host)):

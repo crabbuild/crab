@@ -2659,6 +2659,21 @@ bridges. Check two pages of 256 redactions followed by the approved
 trusted local operator path is exercised. Dispose of the VM and bucket
 after inspection. Failed runs retain private keys and logs under `TMPDIR`.
 
+For retained checkout, stage [artifact-rerun.yml](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+beside the script. Use a disposable repository. The test grants permission
+to replace its only branch and pushes an unrelated root with a lease
+on the original tip. Append `--rerun` alone, with `--split late` or with
+`--cold-replay`.
+
+1. After the first success, confirm that no branch or tag advertises
+   the original tip. Restart and preview the new tip.
+2. Rerun the original commit under the same approval. Only the attempt
+   number and scheduling window may change. An old cancellation must
+   return 409 and leave the new jobs running.
+3. Restart again. Replay both submissions and check for exactly four
+   sandbox starts. The two `bundle` ZIPs must contain `captured-1` and
+   `captured-2` respectively. Swapping attempts must return 404.
+
 For a two-slot host, repeat with `--parallel` on a fresh deployment.
 The [three-job workflow](../../../crates/crab-server/tests/actions/parallel.yml)
 starts two independent 80-second shell commands. The test observes
@@ -2891,6 +2906,62 @@ acquired the child at epoch 2 and retained its record in `deleting`
 without an Engine. A missing container cannot prove retirement. Keep
 split deployment closed until a qualified Cellar release routes recovery
 to eligible peers and the restart trial passes without replaying a start.
+
+#### Retained checkout across process restart
+
+Linux ARM64 debug build `e54148d9e26` used Cellar 0.2.4 and offline
+test-signed media. The API and private runner ran as separate processes on
+one four-CPU, 14 GiB VM with a 12 GiB trial limit. The combined cold trial
+replaced the local Cellar directory after each clean shutdown, before the
+rerun and before final replay. The Docker host stayed the same. Each rerun
+trial restored 16 log pages (6,482 bytes stored) and two 300,208-byte
+ZIPs. No extra sandbox started on replay.
+
+An earlier trial with a fast-forward passed HTTP replay in 154.4 seconds
+but failed the independent storage check. Git printed a pack ID, giving
+513 redacted lines per attempt. The repeat checked the checkout line
+separately from 512 private lines and the approved attempt marker. Neither private text
+nor the pack ID appeared in the returned lines.
+
+Each row covers a fresh RustFS bucket from repository creation through
+restart and replay, including retries and background work. GET includes
+ranges. Sent and received count payload bytes. The rerun scenarios add
+checkout, a ruleset change, a second push, another restart and two more
+jobs to the single-attempt control. The two-slot trial uses
+`--parallel --cold-replay` with one attempt and three jobs. The dependent job
+verified an overlap longer than the 60-second lease.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Split late | 90.8 | 2,059 (50) | 22 | 251 | 801 | 88 | 6 | 1,683,236 | 2,366,052 |
+| Split cancel then dispatch | 95.4 | 2,394 (60) | 34 | 297 | 997 | 113 | 9 | 2,012,104 | 2,608,010 |
+| Split rerun, network check failed | 167.6 | 3,690 (97) | 34 | 367 | 1,331 | 157 | 9 | 3,034,011 | 4,487,358 |
+| Split rerun repeat | 143.8 | 3,593 (97) | 37 | 370 | 1,317 | 158 | 10 | 3,036,029 | 4,460,453 |
+| Combined cold rerun | 126.9 | 2,642 (82) | 34 | 389 | 1,240 | 153 | 10 | 2,849,553 | 5,430,111 |
+| Two slots with cold replay | 163.8 | 2,125 (43) | 22 | 306 | 1,007 | 137 | 7 | 1,866,514 | 3,235,507 |
+
+All 20 observed sandboxes used `runsc`, UID and GID 65534, two CPUs,
+4 GiB, zero swap, 1,024 PIDs and an internal network. No containers or
+observed job cgroups remained. Each deployment retained its two host
+bridges. The guest counted no forwarding, clock sync packets or DNS
+outside the clock service. Other packet counters increased as follows.
+
+| Trial | SSH replies | Clock DNS | IPv4 membership | IPv6 control | Other drops |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Split late | 4,111 | 32 | 4 | 25 | 0 |
+| Split cancel then dispatch | 4,884 | 32 | 4 | 31 | 0 |
+| Split rerun | 7,401 | 60 | 4 | 43 | 1 |
+| Split rerun repeat | 7,046 | 50 | 4 | 42 | 0 |
+| Combined cold rerun | 6,089 | 50 | 4 | 41 | 0 |
+| Two slots with cold replay | 4,884 | 42 | 4 | 34 | 0 |
+
+The first split rerun with branch replacement passed workflow replay
+but failed the [offline traffic check](#measure-offline-installation-and-execution).
+The firewall blocked a 312-byte outbound packet near the VM's first DHCP
+renewal deadline. An idle renewal request did not reproduce the drop.
+Its source remains unknown. The repeat kept the same firewall rules
+and recorded zero unexpected drops. Cross-host recovery and production
+distribution remain open.
 
 #### Runtime outage and worker loss
 
@@ -4358,6 +4429,10 @@ The following gates remain open after the Phase 0 probes.
 | Source retention | Shared publication/GC owners: atomic capture roots, reserved namespace, reference accounting and full live dependency closure | No private source execution before Phase-3 proof |
 | Product bounds | Crab: enforce the specified parser/plan/output/control budgets, settings wire types and layout through existing owners | No unbounded or silently weakened first release |
 | Recovery and rollout | Crab/Cellar deployment: explicit preparation and a coordinated, drained upgrade; retain original executors/images for pending cleanup; qualify rollback with actual written formats | Mixed incompatible peers and rollback against new state remain unsupported |
+
+[Retained checkout across process restart](#retained-checkout-across-process-restart)
+passed with test keys on one host. The [private runner loss trial](#private-runner-qualification)
+still blocks split deployment on Cellar 0.2.4.
 
 Update this gate ledger with exact released dependencies and retained evidence as
 implementation lands. Phase acceptance remains incomplete until its stated
