@@ -14,13 +14,18 @@ pub(super) struct Requirements {
     pub(super) external_bases: BTreeSet<gix_hash::ObjectId>,
 }
 
-pub(super) fn requirements(sources: &[RepackSource]) -> Result<Requirements, RepackError> {
+pub(super) fn requirements(
+    sources: &[RepackSource],
+    mut inventory: Option<&mut Vec<gix_hash::ObjectId>>,
+) -> Result<Requirements, RepackError> {
     let mut selected = HashMap::new();
     let mut external_bases = BTreeSet::new();
     for source in sources {
-        let locations =
-            PackLocationIter::open(&source.index_path, &source.reverse_index_path, source.size)?;
+        let locations = source.locations()?;
         let source_objects = locations.sorted_object_ids().collect::<Vec<_>>();
+        if let Some(ids) = &mut inventory {
+            ids.extend_from_slice(&source_objects);
+        }
         let locations = locations.collect::<Result<Vec<_>, _>>()?;
         for entry in entry_headers(&source.canonical_id, &source.path, &locations)? {
             let (location, header) = entry?;

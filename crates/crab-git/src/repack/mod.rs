@@ -45,6 +45,22 @@ pub struct RepackSource {
     pub verified_identity: Option<VerifiedPackIdentity>,
 }
 
+impl RepackSource {
+    fn locations(&self) -> Result<PackLocationIter, RepackError> {
+        let locations =
+            PackLocationIter::open(&self.index_path, &self.reverse_index_path, self.size)?;
+        if self.verified_identity.is_some_and(|identity| {
+            locations.pack_checksum().as_bytes() != identity.git_sha1.as_slice()
+        }) {
+            return Err(RepackError::SourceIntegrity {
+                pack_id: self.canonical_id.clone(),
+                reason: "pack index checksum does not match the verified pack trailer".to_owned(),
+            });
+        }
+        Ok(locations)
+    }
+}
+
 /// One verified object required to resolve a selected pack's REF_DELTA entry.
 #[derive(Debug, Clone)]
 pub struct RepackDeltaBase {
@@ -590,8 +606,11 @@ fn consolidate_pack_suffix_with_options(
         }
     }
     if matches!(validation, ConsolidationValidation::Committed) {
-        let mut object_ids = source_pack_inventory_object_ids(sources)?;
-        if !deduplicate::requirements(sources)?.rewrite {
+        // The dependency walk opens and validates both indexes for every
+        // source. Capture their exact inventory there, before verifying the
+        // independent body/sidecar contract and the generated union below.
+        let mut object_ids = Vec::new();
+        if !deduplicate::requirements(sources, Some(&mut object_ids))?.rewrite {
             for source in sources {
                 let verification = source.verified_identity.map_or(
                     crate::pack::PackInstallVerification::Unverified,
@@ -609,6 +628,7 @@ fn consolidate_pack_suffix_with_options(
             }
             // Object admission is already committed. Revalidate the same body
             // and sidecar contracts without installing another scratch Git DB.
+            object_ids.sort_unstable();
             object_ids.dedup();
             return concatenate_verified_sources(sources, &object_ids);
         }
@@ -655,7 +675,7 @@ fn consolidate_pack_suffix_with_options(
     // outside this suffix. Such aliases need verified anchors and a rewrite.
     let source_objects_are_disjoint = !matches!(validation, ConsolidationValidation::Response)
         && !source_oids.windows(2).any(|pair| pair[0] == pair[1])
-        && !deduplicate::requirements(sources)?.rewrite;
+        && !deduplicate::requirements(sources, None)?.rewrite;
     source_oids.dedup();
     let expected_oids = source_oids
         .into_iter()
@@ -1227,17 +1247,7 @@ fn source_pack_inventory_object_ids(
 ) -> Result<Vec<gix_hash::ObjectId>, RepackError> {
     let mut source_oids = Vec::new();
     for source in sources {
-        let locations =
-            PackLocationIter::open(&source.index_path, &source.reverse_index_path, source.size)?;
-        if source.verified_identity.is_some_and(|identity| {
-            locations.pack_checksum().as_bytes() != identity.git_sha1.as_slice()
-        }) {
-            return Err(RepackError::SourceIntegrity {
-                pack_id: source.canonical_id.clone(),
-                reason: "pack index checksum does not match the verified pack trailer".to_owned(),
-            });
-        }
-        source_oids.extend(locations.sorted_object_ids());
+        source_oids.extend(source.locations()?.sorted_object_ids());
     }
     source_oids.sort_unstable();
     Ok(source_oids)
@@ -1250,7 +1260,7 @@ fn source_pack_inventory_object_ids(
 pub fn supports_compressed_committed_consolidation(
     sources: &[RepackSource],
 ) -> Result<bool, RepackError> {
-    Ok(!deduplicate::requirements(sources)?.rewrite)
+    Ok(!deduplicate::requirements(sources, None)?.rewrite)
 }
 
 /// Return REF_DELTA bases needed by native selected-pack consolidation.
@@ -1263,7 +1273,7 @@ pub fn supports_compressed_committed_consolidation(
 pub fn selected_pack_ref_delta_base_ids(
     sources: &[RepackSource],
 ) -> Result<Vec<gix_hash::ObjectId>, RepackError> {
-    let requirements = deduplicate::requirements(sources)?;
+    let requirements = deduplicate::requirements(sources, None)?;
     if !requirements.rewrite {
         return Ok(Vec::new());
     }
