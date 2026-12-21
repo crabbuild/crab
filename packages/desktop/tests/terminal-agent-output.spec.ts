@@ -20,6 +20,7 @@ it("keeps tool diagnostics available to read without flooding the task terminal"
   const event = (type: string, item: object) => stream.feed(JSON.stringify({ type, item: { type: "command_execution", ...item } }) + "\n");
   const start = event("item.started", { command: "cat manifest" });
   const output = event("item.completed", { aggregated_output: "first\nnext\nanother\nlast\u001b]0;injected\u0007" });
+  expect(stream.result.messages).toEqual([{ at: expect.any(Number), kind: "tool", text: "cat manifest" }]);
   expect(start).toContain("cat manifest");
   expect(output).toContain("last");
   expect(output).not.toMatch(/first|injected/);
@@ -40,6 +41,7 @@ it("displays Claude's answer once while retaining its final report", () => {
   const preview = stream.feed('{"type":"assistant","message":{"content":[{"type":"text","text":"ready"}]}}\n');
   const result = stream.feed('{"type":"result","result":"ready"}\n');
   stream.finish(0);
+  expect(stream.result.messages).toEqual([{ at: expect.any(Number), kind: "assistant", text: "ready" }]);
   expect([preview + result, stream.result.report]).toEqual(["ready\r\n", "ready"]);
 });
 
@@ -50,7 +52,9 @@ it("retains Claude's init ID on failure without delivering an error as an answer
   stream.feed('{"type":"assistant","message":{"content":[null,{"text":"partial"}]}}\n');
   stream.feed('{"type":"result","is_error":true,"result":"failed"}');
   stream.finish(1);
-  expect(stream.result).toEqual({ session, exitCode: 1, output: "Session started\r\npartial\r\nfailed\r\n" });
+  expect(stream.result).toEqual({ session, exitCode: 1, messages: [
+    { at: expect.any(Number), kind: "assistant", text: "partial" }, { at: expect.any(Number), kind: "error", text: "failed" },
+  ], output: "Session started\r\npartial\r\nfailed\r\n" });
 });
 
 it("bounds output and discards overlong envelopes without parsing their suffix", () => {
@@ -105,7 +109,7 @@ it("keeps Pi reasoning and tool results out of reports", () => {
   stream.feed(JSON.stringify({ type: "agent_end", messages: [{ role: "toolResult", content: [{ type: "text", text: "tool" }] },
     { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "private" }, { type: "text", text: "done" }] }] }));
   stream.finish(0);
-  expect(stream.result).toEqual({ output: "done\r\n", exitCode: 0, report: "done", finalAnswer: "done" });
+  expect(stream.result).toEqual({ messages: [{ at: expect.any(Number), kind: "assistant", text: "done" }], output: "done\r\n", exitCode: 0, report: "done", finalAnswer: "done" });
 });
 
 it.each([
@@ -128,4 +132,29 @@ it("discards the entire oversized event and parses the next fragmented event onc
   stream.feed(answer.slice(10) + '\r\n{"type":"turn.completed"}\n');
   stream.finish(0);
   expect(stream.result).toMatchObject({ output: "ready\r\n", finalAnswer: "ready" });
+});
+
+it("keeps Claude tool arguments, tool output and thinking out of chat", () => {
+  const stream = new AgentOutput("claude");
+  stream.feed(JSON.stringify({ type: "assistant", message: { content: [
+    { type: "thinking", thinking: "private" },
+    { type: "text", text: "Looking up the files" },
+    { type: "tool_use", id: "read", name: "Read", input: { path: "private.txt" } },
+  ] } }) + "\n");
+  stream.feed('{"type":"user","message":{"content":[{"type":"tool_result","content":"file contents"}]}}\n');
+  stream.feed('{"type":"result","result":"Done"}\n');
+  expect(stream.result.messages?.map(({ kind, text }) => [kind, text])).toEqual([
+    ["assistant", "Looking up the files"], ["tool", "Read"], ["assistant", "Done"],
+  ]);
+});
+
+it("bounds chat independently of the terminal buffer and keeps the latest reply", () => {
+  const stream = new AgentOutput("codex");
+  const feed = (text: string) => stream.feed(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
+  for (let i = 0; i < 100; i++) feed("update " + i);
+  expect(stream.result.messages).toHaveLength(64);
+  feed("x".repeat(40000));
+  expect(stream.result.messages?.map(m => m.text.length)).toEqual([32768]);
+  feed("ready");
+  expect(stream.result.messages?.map(m => m.text)).toEqual(["ready"]);
 });

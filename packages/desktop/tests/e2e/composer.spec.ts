@@ -279,7 +279,19 @@ echo '{"type":"turn.completed"}'
     await button("Review launch").click();
     const approval = page.getByRole("alertdialog");
     await expect(approval).toContainText("Claude Code (claude-fable-5-2)");
+    await expect(approval.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await page.screenshot({ path: test.info().outputPath("launch-review.png") });
+    const attachment = approval.getByText("secondary / secondary.ts", { exact: true });
+    await attachment.click();
+    await expect(approval.getByText("export const secondary = 42;", { exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(task).toBeFocused();
+    await expect(task).toHaveValue("Trace the request through the API and explain where it is validated.");
+    await expect(composer.getByRole("alert")).toHaveCount(0);
+    await button("Review launch").click();
     await approval.getByRole("button", { name: "Cancel" }).click();
+    await expect(task).toBeFocused();
+    await expect(composer.getByRole("alert")).toHaveCount(0);
     await model.click();
     await page.getByRole("menuitem", { name: "Provider aliases" }).press("ArrowRight");
     await page.getByRole("menuitemradio", { name: "opus", exact: true }).click();
@@ -351,6 +363,13 @@ echo '{"type":"turn.completed"}'
     expect(result("again-arguments")).toContain("resume");
     expect(result("again-arguments")).toContain("--model test-model -c model_reasoning_effort=high");
     await expect.poll(() => result("again-cwd")).toBe(result("first-cwd"));
+    const chat = page.getByRole("region", { name: "Agent conversation" });
+    await expect(chat.getByText("first", { exact: true })).toBeVisible();
+    await expect(chat.getByText("hello first", { exact: true })).toBeVisible();
+    await expect(chat.getByText("again", { exact: true })).toBeVisible();
+    await expect(chat.getByText("complete", { exact: true })).toHaveCount(2);
+    await expect(chat.getByText("second", { exact: true })).toHaveCount(0);
+    await page.screenshot({ path: test.info().outputPath("chat-follow-up.png") });
     await page.getByText("secondary", { exact: true }).first().click();
     await expect(task).toHaveValue("secondary only");
   } finally {

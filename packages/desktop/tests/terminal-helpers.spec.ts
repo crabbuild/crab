@@ -89,7 +89,7 @@ it("shows snapshots before launch and keeps declined context out of storage", as
   const attachments = JSON.stringify([{ label: "local", text: "private material" }]);
   await expect(helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "inspect"],
     { ...owner, controller: new AbortController(), attachments })).rejects.toThrow("declined");
-  expect(vi.mocked(requestConfirmation).mock.calls[0][0]).toMatchObject({ attachments });
+  expect(vi.mocked(requestConfirmation).mock.calls[0][0]).toMatchObject({ attachments: JSON.parse(attachments) });
   expect(crab.termAttachments).not.toHaveBeenCalled();
 });
 
@@ -233,7 +233,7 @@ it("includes a per-task model choice in the confirmation and CLI launch", async 
   const { launch, crab } = setup();
   await launch("--model", "test-model");
   expect(requestConfirmation).toHaveBeenCalledWith(expect.objectContaining({
-    title: "Run worker with Claude Code (test-model)?", task: "inspect",
+    name: "worker", provider: "Claude Code (test-model)", task: "inspect",
   }), expect.any(AbortSignal));
   expect(crab.termSpawn).toHaveBeenCalledWith(expect.objectContaining({
     helper: { agent: "claude", task: "inspect", model: "test-model" },
@@ -747,4 +747,15 @@ it("cancels a delegation if its requester exits during confirmation", async () =
   });
   await expect(command("child", "delegate", "checks", "claude", "inspect")).rejects.toThrow("no longer active");
   expect(crab.termSpawn).toHaveBeenCalledTimes(1);
+});
+
+it("keeps composer turns local to their tab and out of CLI and saved run data", async () => {
+  const { helpers, owner, command } = setup();
+  await helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "private question"],
+    { ...owner, controller: new AbortController(), composer: true });
+  helpers.exit("child", 0, { output: "", messages: [{ at: 1, kind: "assistant", text: "private reply" }] });
+  expect(helpers.conversation("child")).toMatchObject([{ prompt: "private question", messages: [{ text: "private reply" }] }]);
+  expect(JSON.stringify([helpers.history, await command("one", "list")])).not.toContain("private");
+  helpers.close("child");
+  expect(helpers.conversation("child")).toBeUndefined();
 });

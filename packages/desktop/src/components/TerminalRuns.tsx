@@ -117,8 +117,8 @@ function InteractiveAction({ run, onInteractive, catalog }: {
   </div>;
 }
 
-export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect, onInteractive, interactive }: Pick<Props, "onFocus" | "onVisit" | "onSelect" | "onInteractive"> & {
-  run: OpenRun; parent: LeafTab; interactive: boolean;
+export function TaskBreadcrumb({ toggle, run, parent, onFocus, onVisit, onSelect, onInteractive, interactive }: Pick<Props, "onFocus" | "onVisit" | "onSelect" | "onInteractive"> & {
+  toggle?: React.ReactNode; run: OpenRun; parent: LeafTab; interactive: boolean;
 }) {
   const catalog = useAvailableAgents(!interactive && run.state === "exited" && !run.interactiveTab ? run.runId : undefined);
   return (
@@ -134,6 +134,7 @@ export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect, onInte
       </Button>
       <Branch run={run} onVisit={onVisit} />
       <div className="ml-auto flex shrink-0 items-center gap-1">
+        {toggle}
         <Button variant="ghost" size="xs" onClick={() => onSelect(run)}><FileDiff />Changes</Button>
         {!interactive && <InteractiveAction run={run} onInteractive={onInteractive} catalog={catalog} />}
       </div>

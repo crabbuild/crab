@@ -30,10 +30,13 @@ test("editor and managed agent share a terminal with live isolated changes", asy
   writeFileSync(fixture, `#!/bin/sh
 set -eu
 echo '{"type":"thread.started","thread_id":"${randomUUID()}"}'
+echo '{"type":"item.started","item":{"type":"command_execution","command":"cat src/note.txt"}}'
+echo '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"internal command output"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Checking **the reference** before updating both files."}}'
 echo ${word} > src/note.txt
 echo ${word} > new.txt
 sleep 6
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"${word}"}}'
+printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Updated **both files** with ${word}.\\n\\n- [src/note.txt](/src/note.txt)\\n- [new.txt](/new.txt)"}}'
 echo '{"type":"turn.completed"}'
 `, { mode: 0o755 });
   const codex = live ? { binaryPath: execFileSync("which", ["codex"], { encoding: "utf8" }).trim(),
@@ -184,6 +187,15 @@ echo '{"type":"turn.completed"}'
     await expect(aside).toContainText("new.txt", { timeout: live ? 150000 : 20000 });
     const task = page.locator("[data-tab-id]").filter({ hasText: "demo" });
     await expect(task.locator("[data-program-state]")).toHaveText("Working");
+    const chat = page.getByRole("region", { name: "Agent conversation" });
+    await expect(chat).toContainText("Read the attached reference.txt snapshot");
+    if (!live) {
+      await expect(chat.getByText("the reference", { exact: true })).toBeVisible();
+      await chat.locator("summary").click();
+      await expect(chat.getByText("cat src/note.txt")).toBeVisible();
+      await expect(chat).not.toContainText("internal command output");
+      await page.screenshot({ path: test.info().outputPath("chat-working.png") });
+    }
     await expect(aside).not.toContainText("local.txt");
     await aside.getByRole("button", { name: /src\/note.txt/ }).click();
     const diff = page.getByRole("region", { name: "Agent diff" });
@@ -205,6 +217,16 @@ echo '{"type":"turn.completed"}'
     await button("Toggle agent changes").click();
     await expect(aside).toContainText("new.txt");
     await expect(task.locator("[data-program-state]")).toHaveText("Done", { timeout: live ? 90000 : 20000 });
+    await expect(chat.getByRole("button", { name: "Copy response" }).last()).toBeVisible();
+    if (!live) await expect(chat.getByText("both files", { exact: true })).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath("chat-done.png") });
+    await button("Terminal output").click();
+    await expect(chat).toBeHidden();
+    await expect(terminal).toBeVisible();
+    await button("Show chat").click();
+    await chat.getByRole("button", { name: "Ask a follow-up…" }).click();
+    await expect(dialog.getByLabel("Agent session").locator("option:checked")).toContainText("demo");
+    await button("Hide agent composer").click();
     const checkout = readdirSync(root).find(dir => dir.startsWith("project-crab-demo-"))!;
     for (const file of ["new.txt", "src/note.txt"]) expect(readFileSync(path.join(root, checkout, file), "utf8")).toBe(word + "\n");
     expect(git("status", "--porcelain")).toBe("M local.txt");

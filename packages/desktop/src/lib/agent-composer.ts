@@ -170,7 +170,14 @@ export class AgentComposerStore {
     if (this.draft.pending) return;
     this.set({ open: focus || this.draft.open, tray: !focus && !this.draft.open,
       error: undefined, status: undefined, focus: this.draft.focus + Number(focus) });
-    if (!source) return;
+    const hasDraft = () => this.draft.items.length || this.draft.instructions.some(text => text.trim()) || this.draft.instructions.length > 1;
+    if (!source) {
+      if (target && target !== this.draft.target) {
+        if (this.draft.loading || hasDraft()) this.set({ error: "Finish this draft or choose New task before switching sessions." });
+        else this.set({ target, steer: false });
+      }
+      return;
+    }
     this.set({ loading: this.draft.loading + 1 });
     try {
       const value = await source();
@@ -180,7 +187,7 @@ export class AgentComposerStore {
       const draft = this.draft;
       const items = combineSnapshots(draft.items, added);
       const destination = items.some(item => item.reviewHead) ? "" : target ?? draft.target;
-      const busy = draft.items.length || draft.instructions.length > 1 || draft.instructions.some(text => text.trim());
+      const busy = hasDraft();
       if (busy && (replyKey || (draft.reply && (instruction || target)) ||
           destination !== draft.target)) {
         throw new Error("This action needs a separate task. Finish this draft or choose New task, then try again.");

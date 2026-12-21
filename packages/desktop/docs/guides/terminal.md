@@ -16,7 +16,15 @@ panes, and deep integration with the Crab workflow.
 2. Type `@` for files, symbols or changes. Use the arrows and Enter to attach a result, Escape to cancel or `@@` for a literal `@`. You can also drag in a text file or Explorer row.
 3. Choose a template or enter up to 600 characters per task. Attach up to 32 items totaling 512 KiB including JSON. The token estimate assumes four characters per token.
 4. Choose **Review launch**. Check the task, destination and snapshots before confirming. New sessions start in a sibling worktree at HEAD. Uncommitted edits stay in the original checkout.
-5. Watch **Changes** alongside the terminal. Select a file to see the diff, then choose **Follow up** to target that run.
+5. Read the conversation beside **Changes**. Expand tool calls to inspect commands. Select a file to see its diff, then choose **Follow up** to attach it to the same run.
+
+### Continue a conversation
+
+Choose **Message agent** during a run or **Ask a follow-up** after it finishes. Review the destination before sending. If the provider did not record a session, **Continue in worktree** starts a fresh conversation in that checkout.
+
+**Terminal output** shows the task log. **Show chat** returns to the conversation. These controls do not restart the agent. To take over in the provider’s interactive terminal, use its resume action after the task finishes.
+
+The chat view keeps up to eight recent turns in memory while the task tab stays open. Long responses and tool lists are bounded. Closing the tab or restarting Desktop clears this view. Provider session history and saved reports follow their own retention settings.
 
 ### Choose a model and effort
 

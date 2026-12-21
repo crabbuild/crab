@@ -1,3 +1,4 @@
+import type { Snapshot } from "./agent-composer";
 import type { GitPreview } from "../../services/git-workspace";
 
 type DialogResult = string | boolean | null;
@@ -9,8 +10,8 @@ export interface ApplicationDialog {
   checkbox?: { label: string; changed: (checked: boolean) => void };
   preview?: GitPreview;
   launch?: {
-    title: string; task: string; destination: string; cwd: string; permissions: string;
-    branch?: string; revision?: string; requester?: string; patch?: string; attachments?: string;
+    name: string; provider: string; task: string; destination: string; cwd: string; permissions: string;
+    branch?: string; revision?: string; requester?: string; patch?: string; attachments?: Snapshot[];
   };
   integration?: Awaited<ReturnType<typeof window.crab.termIntegration>>;
   resolve: (result: DialogResult) => void;
@@ -82,7 +83,7 @@ export function requestConfirmation(message: string | NonNullable<ApplicationDia
       checkbox,
       preview,
       integration,
-      message: typeof message === "string" ? message : message.title,
+      message: typeof message === "string" ? message : "Launch agent",
       launch: typeof message === "string" ? undefined : message,
       initialValue: "",
       resolve: result => {

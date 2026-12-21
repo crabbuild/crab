@@ -8,7 +8,7 @@ import { requestConfirmation } from "./application-dialogs";
 import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
 import type { DetectedAgent } from "../../services/terminal-agent-command";
-import type { AgentResult } from "../../services/terminal-agent-output";
+import type { AgentMessage, AgentResult } from "../../services/terminal-agent-output";
 import { roles, reviewTask, parseFindings, type Finding, fingerprint, currentFindings, reviewEvidence, integrateRun, isCommit, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
 
@@ -27,7 +27,14 @@ interface Activity {
   shown?: ProgramState | "quiet";
 }
 
+export interface ChatTurn {
+  prompt: string;
+  notes?: { at: number; kind: "inbox" | "steer"; text: string }[];
+  messages: AgentMessage[];
+}
+
 interface Helper extends AgentRun, Activity {
+  conversation?: ChatTurn[];
   parent: string;
   delegatorTab?: string;
   specialistReport?: string;
@@ -55,6 +62,7 @@ interface Owner {
   foreground: () => boolean;
   append: (tab: LeafTab) => void;
   parentLabel?: string;
+  composer?: boolean;
   attachments?: string;
   contextId?: string;
   onQueued?: (id: string) => void;
@@ -66,6 +74,8 @@ interface Owner {
 function record({ role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
   return { role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode };
 }
+
+export class LaunchDeclined extends Error {}
 
 // One instance per mounted checkout. Addresses are relative to the caller,
 // never arbitrary terminal IDs, and messages never enter the PTY input stream.
@@ -216,6 +226,16 @@ export class TerminalHelpers {
     })) ?? [];
     const reply = this.inbox.get(parent)?.slice().reverse().find(item => item.runId === job.runId)?.text;
     return { deliveries, contextReads: mail?.contextReads, question: mail?.question, reply, repliedAt: job.lastRepliedAt };
+  }
+
+  conversation(id: string) { return this.children.get(id)?.conversation; }
+
+  note(id: string, text: string, steer: boolean) {
+    const turn = this.conversation(id)?.at(-1);
+    if (!turn) return;
+    const notes = turn.notes ??= [];
+    notes.push({ at: Date.now(), kind: steer ? "steer" : "inbox", text });
+    if (notes.length > 32) notes.shift();
   }
 
   reportOwner(id: string) { return this.children.get(id)?.parent ?? id; }
@@ -837,9 +857,12 @@ export class TerminalHelpers {
     const check = () => {
       if (owner.controller.signal.aborted || !owner.foreground()) throw new Error("Parent terminal no longer active");
     };
-    const agents = await window.crab.termAgentList();
+    const [agents, capabilities] = await Promise.all([
+      window.crab.termAgentList(),
+      branch ? window.crab.getCapabilities(owner.repoId) : undefined,
+    ]);
     if (!installedProviders(agents).includes(agent)) throw new Error(agent + " CLI unavailable");
-    if (branch && !(await window.crab.getCapabilities(owner.repoId)).canWorktree) throw new Error("Worktrees unavailable");
+    if (branch && !capabilities?.canWorktree) throw new Error("Worktrees unavailable");
     let base = retained?.base;
     let cwd = retained ? retained.cwd : shared ? owner.root : owner.root.replace(/[\\/]+$/, "") + "-crab-" + suffix;
     const destination = session ? "Existing worktree · resume session " + session :
@@ -856,14 +879,17 @@ export class TerminalHelpers {
     const retry = args[0] === "retry" ? retained : undefined;
     if (retry) await this.verifyRetry(owner.repoId, retry);
     check();
+    // Preview the frozen payload that will be shared, even if the editor
+    // changes while the launch waits in the approval queue.
     const approved = await requestConfirmation({
-      title: "Run " + name + " with " + label + "?",
+      name, provider: label,
       requester: source?.delegator ? source.source?.name : undefined,
       task, destination, branch, cwd, revision: source?.head,
-      permissions: permissions + retention, patch: source?.patch?.text, attachments: owner.attachments,
+      permissions: permissions + retention, patch: source?.patch?.text,
+      attachments: owner.attachments ? JSON.parse(owner.attachments) : undefined,
     }, owner.controller.signal);
-    if (!approved) throw new Error("Launch declined or expired");
     check();
+    if (!approved) throw new LaunchDeclined("Launch declined");
     if (source?.source && await verifyRun(owner.repoId, source.source) !== source.head) {
       throw new Error("Source task changed. Refresh the review.");
     }
@@ -907,6 +933,12 @@ export class TerminalHelpers {
         tasks: retained?.tasks, taskBase: taskBase ?? base, keepReport, ownerPath: owner.ownerPath,
         lastActivityAt: startedAt, parent, originalParentId: durable ? retained?.originalParentId ?? parent : undefined, parentLabel: owner.parentLabel?.slice(0, 100), name, cwd, branch, base, session, reported: false,
         ...(durable ? { durableId: id, parentId: parent } : {}) };
+      if (owner.composer) {
+        // The previous tab is removed after a successful follow-up. Carry
+        // turns across that handoff, never into the persisted run ledger.
+        const previous = retained && [...this.children.values()].find(child => child.runId === retained.runId);
+        job.conversation = [...previous?.conversation?.slice(-7) ?? [], { prompt: task, messages: [] }];
+      }
       this.findings.delete(job.runId);
       this.remember(job);
       this.children.set(id, job);
@@ -952,6 +984,8 @@ export class TerminalHelpers {
     job.exitCode = code;
     job.output = result?.output;
     job.finalAnswer = code === 0 ? result?.finalAnswer : undefined;
+    const turn = job.conversation?.at(-1);
+    if (turn) turn.messages = result?.messages ?? (job.finalAnswer ? [{ at: Date.now(), kind: "assistant", text: job.finalAnswer }] : []);
     job.session = result?.session ?? job.session;
     // A successful final answer cannot acknowledge an unread parent message
     // or undo a failed tool call. Keep the report available for review.

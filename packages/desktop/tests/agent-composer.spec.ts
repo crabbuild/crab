@@ -147,3 +147,12 @@ it("warns on sensitive paths, configuration entries and key material without fla
   expect(sensitive({ label: "log", text: "-----BEGIN PRIVATE KEY-----" })).toBe(true);
   expect(sensitive({ label: "a.ts", text: "export const x = 42" })).toBe(false);
 });
+
+it("opens a chat reply without redirecting an existing draft to another agent", async () => {
+  const store = new AgentComposerStore(repo);
+  await store.open(undefined, true, { target: "first" });
+  expect(store.snapshot().target).toBe("first");
+  store.set({ instructions: ["keep this"], open: false });
+  await store.open(undefined, true, { target: "second" });
+  expect(store.snapshot()).toMatchObject({ target: "first", instructions: ["keep this"], error: expect.stringContaining("draft") });
+});

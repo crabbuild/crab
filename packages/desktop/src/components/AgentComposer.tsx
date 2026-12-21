@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ArrowUpRight, Bot, ChevronDown, GitBranch, LayoutTemplate, Paperclip, Plus, SlidersHorizontal, SquarePlus, X } from "lucide-react";
+import { ArrowUpRight, Bot, ChevronDown, GitBranch, LayoutTemplate, Loader2, Paperclip, Plus, SlidersHorizontal, SquarePlus, X } from "lucide-react";
+import { preloadTerminal } from "./TerminalKeepAlive";
 import { AgentMenu } from "./AgentMenu";
 import { DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem } from "./ui/dropdown-menu";
 import { efforts, installedProviders, isProvider, modelName, providers, type Provider } from "../../services/terminal-providers";
@@ -129,6 +130,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
       if (!active) return;
       const installed = installedProviders(list);
       setAvailable(installed);
+      if (installed.length) preloadTerminal();
       const saved = store.snapshot().provider ?? localStorage.getItem("crab.agent.provider");
       store.set({ provider: isProvider(saved) && installed.includes(saved) ? saved : installed[0] });
     }).catch(err => { if (active) store.set({ error: String(err) }); });
@@ -143,7 +145,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
   const tasks = instructions.map(text => text.trim().replace(/\s+/g, " "));
   const valid = !invalidModel && !invalidEffort && (!warning || confirmed) && size <= maxContext &&
     !(target && (tasks.length > 1 || replyTo || reviewHead)) && !(replyTo && tasks.length > 1) && tasks.every(text => text && text.length <= 600 && !/[\p{Cc}\p{Bidi_Control}]/u.test(text));
-  const title = items.length ? "Ask Agent" : "New Agent";
+  const title = target || items.length ? "Ask Agent" : "New Agent";
   const parallel = tasks.length > 1;
   const destination = target ? selected?.name ?? "Unavailable" : reviewHead ? "PR " + reviewHead.slice(0, 10) : "Isolated · HEAD";
   const submit = () => {
@@ -234,7 +236,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
         {instructions.map((instruction, i) => <div key={i} className="grid min-w-0 rounded-lg border bg-background focus-within:border-ring/70">
           <Textarea ref={i ? undefined : input} required aria-label={i ? "Parallel task " + (i + 1) : "Agent task"}
             className="w-full resize-y border-0 bg-transparent p-3 text-[13px] leading-5 focus-visible:ring-0"
-            placeholder="Describe the task or type @ for context…" rows={parallel ? 3 : 4} value={instruction}
+            placeholder={target ? "Reply or type @ for context…" : "Describe the task or type @ for context…"} rows={target ? 2 : parallel ? 3 : 4} value={instruction}
             onKeyDown={e => { if (e.key === "@" && !e.nativeEvent.isComposing && !/\S$/.test(instruction.slice(0, e.currentTarget.selectionStart))) {
               e.preventDefault();
               setLiteral({ index: i, start: e.currentTarget.selectionStart, end: e.currentTarget.selectionEnd });
@@ -290,7 +292,7 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
         {draft.error && <p role="alert" className="break-words text-destructive">{draft.error}</p>}
         {invalidModel && <p role="alert" className="text-destructive">Enter a model ID starting with a letter or number. Use letters, numbers, dots, underscores, slashes, colons or hyphens.</p>}
         {invalidEffort && <p role="alert" className="text-destructive">Choose an effort supported by this model.</p>}
-        {(loading || pending || (!receipt && draft.status)) ? <span role="status">{loading ? "Reading context…" : pending ? "Preparing…" : draft.status}</span> : null}
+        {(loading || ((!receipt || !target) && draft.status)) ? <span role="status">{loading ? "Reading context…" : draft.status}</span> : null}
         <footer className="flex min-w-0 flex-wrap items-center gap-1">
           {!target && <>
             {!available ? "Checking installed agents…" : !available.length ? "Install an agent CLI or configure it in Settings." : <>
@@ -310,10 +312,10 @@ export function AgentComposer({ store, activate }: { store: AgentComposerStore; 
             <Button type="button" size="icon-xs" variant="ghost" title="Run options" aria-expanded={options}
               className={options || durable || draft.name ? "bg-accent" : ""} onClick={() => setOptions(!options)}><SlidersHorizontal /></Button>
           </>}
-          <Button className="ml-auto" variant="default" size="xs" type="submit"
+          <Button className="ml-auto" variant="default" size="xs" type="submit" aria-busy={!!pending}
             disabled={!!pending || !!loading || !valid || (target ? !selected : !agent || !available?.includes(agent))}>
             {running ? "Review message" : target ? "Review follow-up" : parallel ? "Review launches" : "Review launch"}
-            <ArrowUpRight />
+            {pending ? <Loader2 aria-hidden className="motion-safe:animate-spin" /> : <ArrowUpRight />}
           </Button>
         </footer>
       </fieldset>
