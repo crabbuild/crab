@@ -14,7 +14,7 @@ receipts. They do not establish remote-cloud or large-file transfer latency.
 | Redis | 2.0184 | 49.09 ms | 171.08 ms | 515.33 ms | 1,706 B |
 | Kubernetes | 2.0304 | 69.88 ms | 526.86 ms | 1,390.92 ms | 1,712 B |
 
-The latest build opened the existing [audit log](../../../crates/crab-cli/src/audit.rs)
+The continuous build opened the existing [audit log](../../../crates/crab-cli/src/audit.rs)
 for append on each update, creating the directory only if needed. Reopening
 keeps log rotation effective. The write still precedes acknowledgment.
 In 125 paired local 512-byte append probes this reduced p95 from 80.54
@@ -150,7 +150,7 @@ a 1 MiB inline limit measured 17.45 ms median and 61.96 ms p95 across
 An intermediate Kubernetes trial measured 307.07 ms p95 over its
 first 1,000 updates. It was stopped after 1,042 acknowledgments and
 excluded from the completed runs. The [verified Git pack builder](../../../crates/crab-cli/src/git/capsule_push/small_pack.rs)
-now retains at most 16 MiB of input, with separate 4 MiB limits for
+in that trial retained at most 16 MiB of input, with separate 4 MiB limits for
 one object and the compressed pack. The 1,024-object cap, full pack
 reconstruction and pointer inspection remain in place.
 
@@ -202,7 +202,148 @@ in the first continuous run. The 200 ms target allows only 250 such
 delays across the entire sample. Further work needs to reduce the cost
 of large merge preparation as well as local and storage waits.
 
-## Reproduction
+## Follow-up experiments
+
+These measurements isolate encoding and read costs. The full replays
+above predate this change. Kubernetes p95 remains an open gate.
+
+### Parallel encoding
+
+For each of the 5,000 Kubernetes updates, list the incoming objects with
+`git rev-list --objects --no-object-names <tip> ^<first-parent>`. Select
+ranges above 4 MiB and through 32 MiB, with at most 1,024 objects and
+no object above 4 MiB. Sort the IDs, load the objects and check each ID
+before starting the timer.
+
+Compare [serial and grouped encoding](../../../crates/crab-git/src/pack_writer.rs)
+in a release harness. Run each twice, reversing the order on the second
+pair and alternating the starting encoder by position. Use the mean time
+per encoder per range. All four outputs matched byte for byte in each
+[measured range](linked-refs-kubernetes-encoder.csv). The probe allowed
+64 MiB of output to observe sizes. All outputs fit the CLI's 4 MiB cap.
+
+| Aggregate input | Ranges | Serial median / p95 | Grouped median / p95 |
+| --- | ---: | ---: | ---: |
+| Above 4 through 16 MiB | 147 | 48.58 / 78.33 ms | 25.40 / 43.05 ms |
+| Above 16 through 32 MiB | 66 | 106.07 / 163.80 ms | 46.02 / 70.08 ms |
+| Combined | 213 | 61.83 / 139.81 ms | 28.57 / 56.07 ms |
+
+Grouped encoding was faster in 211 ranges. This excludes traversal,
+pointer inspection, reconstruction, sidecars and publication. The 66
+additional ranges pass the size screen only. Native Git can use deltas
+on these inputs, so switching to full entries can increase storage costs.
+
+### Local object access
+
+At positions 1, 11, …, 4,991, time the physical parent check, old-tip
+existence check and child commit read with checksum verification. Use
+the same alternating order as the encoding probe. Opening the database
+for each step took 10.01 ms median and 13.62 ms p95. Sharing the handle
+for those steps took 3.76 ms median and 5.97 ms p95, faster in 498 of
+500 samples. Each push still opens a fresh handle. The probe excludes
+the rest of the walk and audit append.
+
+### Protocol v2 discovery and pull
+
+Compare the continuous binary with follow-up release SHA-256
+`178baeddda91db32a1a1256213a188bff009febe29090e11c3c0f253228fbde1`.
+Use native RustFS 1.0.0-rc.1 on the shared volume. This setup differs
+from the VM used for the full replays.
+
+Use a new single-branch format 3 remote. Publish two empty-tree commits
+to initialize and register the branch. Build 21 synthetic merges with
+the previous tip and a new side commit as parents. The side tree contains
+the incoming Kubernetes blobs named by object ID. The merge tree is
+empty. From the ranges above 16 MiB select the first and every sixth
+thereafter. Repeat from above 6 through 16 MiB with stride 12. Append
+479 empty-tree commits and push sequentially without repacking.
+
+Start both readers at the registration commit with empty Crab caches.
+List refs, pull with `git pull --ff-only origin main`, then run
+`git fetch origin`. Both readers used the same remote published by the
+continuous build. Both matched the writer's tip and all 1,666 reachable
+object IDs and passed `git fsck --strict --full`.
+
+| Action | Requests before → after | GET | LIST | PUT | Response bytes before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| List refs | 174 → 7 | 170 → 3 | 2 → 2 | 2 → 2 | 925,437 → 2,482 |
+| Pull 500 updates | 2,682 → 2,013 | 2,678 → 2,009 | 2 → 2 | 2 → 2 | 29,401,818 → 28,201,214 |
+| Fetch unchanged | 176 → 7 | 171 → 3 | 2 → 2 | 3 → 2 | 925,690 → 2,482 |
+
+The original unchanged fetch included a conditional conflict and retry.
+A separate uncontended baseline took 174 requests. No action issued HEAD
+or DELETE. The pull eliminated 167 duplicate suffix reads and 502
+overlapping visibility reads. It still issued four ranges per new capsule
+and three per seed capsule. Ref discovery and read admission still apply.
+Single-run timings varied with disk load, so these are request counts
+and byte measurements only.
+
+### Paired merge pushes
+
+Publish the same 21 merges to two fresh remotes with the two binaries
+above. Alternate which writer publishes first at each position. Include
+both initial stream startups, renewals and all storage waits through
+the per-commit acknowledgment. Each writer used 11 four-request pushes
+and 10 two-request pushes.
+
+| Input group | Median wall time before → after | Request bodies before → after |
+| --- | ---: | ---: |
+| 11 larger merges | 1,826 → 1,123 ms | 14.03 → 26.17 MB |
+| 10 smaller merges | 1,161 → 1,167 ms | 10.83 → 10.83 MB |
+| All 21 | 1,607 → 1,123 ms | 24.87 → 37.00 MB |
+
+The larger merges gained the most and cost an additional 12.14 MB
+before maintenance. The new build was faster on 13 of 21 merges.
+Median time inside publication minus the proxy's recorded HTTP time
+fell from 636 to 183 ms. This approximation includes scheduling and
+local transport. The median fraction of wall time spent forwarding
+storage requests reached 77% with the new build. Builds and tests shared
+the disk. These synthetic pushes cannot establish repository-wide p95.
+
+### Consecutive 500-push checks
+
+In separate streams, publish the same 500 IDs to independent prefixes.
+Measure from submitting each ID to receiving the matching acknowledgment.
+These timings include startup and renewals, excluding shutdown. Shared
+disk load varied substantially. The later run was slower overall.
+
+| Binary | GET | PUT | Mean requests | Median / p95 | Request / response MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Continuous | 70 | 1,000 | 2.140 | 562 / 1,651 ms | 29.67 / 0.061 |
+| Follow-up | 98 | 1,000 | 2.196 | 773 / 2,838 ms | 41.81 / 0.085 |
+
+All follow-up updates used two or four requests. Across the 500 updates
+the median capsule PUT took 338 ms and the median ref PUT took 310 ms.
+The median share of each push spent on these two requests was 96.4%.
+Both PUTs are required for durable conditional publication.
+
+Fetching the resulting branch took 2,013 requests and 40.34 MB of
+response bodies. The baseline reader fetched 29.40 MB in 2,682 requests
+with the earlier build and its smaller delta packs. The same-origin
+comparison above isolates the read savings from the change in pack size.
+
+Both writers verified all 502 audit events. The follow-up incremental
+reader and an independent empty-cache clone passed strict Git fsck and
+matched the tip and all 1,666 object IDs. Remote Crab fsck passed with
+6,047 GETs and 11 LISTs, receiving 89.43 MB. The cold clone took 3,706
+requests including 3,688 GETs, four LISTs, seven PUTs and seven multipart
+operations. It sent 36.76 MB and received 44.27 MB. Neither operation is
+part of the push budget.
+
+### Repeated-tip safety check
+
+The subsequent restore guard used release SHA-256
+`5c1af3e5273f2727bc0295eaa890e95cb0e1ff464ceb2177b9a52a66d2b05e7f`.
+Changing the counting proxy endpoint invalidated grant reuse. The first
+streamed update at the changed endpoint took eight requests. Registering
+with a one-shot push at a fresh endpoint took nine. Keeping that endpoint
+fixed, submit three successors in the order A, A, B, C, C. Request counts
+were 4, 2, 4, 2, 2. Each repeated tip read the head and root without a
+write. The final tip, 59 audit events, remote fsck and a fresh clone with
+strict Git fsck all verified. This smoke check did not repeat the timing
+experiments.
+
+## Full replay reproduction
 
 Build from the working tree on `f775c396414` with
 `cargo build --release --locked -p crab-cli --bin crab`. Use the same

@@ -66,8 +66,11 @@ can cost more.
 
 For an explicit remote with a single unchanged URL, the CLI reads the
 effective Git configuration once. Eligible fast-forwards can build a pack in
-memory from up to 1,024 verified objects totaling 16 MiB. Each object and
-the compressed pack are limited to 4 MiB.
+memory from up to 1,024 verified objects totaling 32 MiB. Each object and
+the compressed pack are limited to 4 MiB. At 2 MiB of input and above,
+up to four groups can compress independently, each with a 4 MiB output
+limit. Crab reconstructs the ordered pack and checks every object against
+the local walk before uploading it.
 For merges, Git lists all incoming commits including side branches. Shallow
 history, Xet or LFS pointers and over-budget updates use the full Git path.
 After a sweep or handoff the writer registers again.
@@ -82,6 +85,14 @@ Experimental root format 3 keeps each new ref head within 4 KiB. It moves
 Git packing of historical runs and catalog checkpointing to `crab repack`.
 It needs no background service. Cold reads follow one additional history
 page per three older updates until the last checkpoint.
+
+In an existing checkout, protocol v2 can list tips and finish an unchanged
+fetch without reading these pages. A fetch or pull that needs objects uses
+the heads captured for that advertisement. Within one session, Crab can
+retain up to 8 MiB of verified reads of at most 64 KiB each and rechecks
+the evidence on reuse. For a single advertised ref, small visibility
+sections can share one read across header and full-section verification.
+Read admission and mutable discovery still contact storage.
 
 **Older clients cannot open format 3.** Use a standalone test repository
 with format 2 and a complete backup. Keep managed, protected and active-active
@@ -188,7 +199,9 @@ With local branch grants, the stream reads the root and ref together at
 startup and renewal. An existing grant and a verified upload allow four
 requests for that update. After acknowledgment, a successor can use
 just the capsule PUT and conditional head PUT. A stale receipt
-cannot overwrite another writer. Repeated tips require an origin read.
+cannot overwrite another writer. A resumed grant must reread the head
+and root before acknowledging a repeated tip. A changed head version or
+restore epoch stops that stream.
 Close stdin when done. The first failure stops the process. Earlier
 acknowledgments remain committed. If the connection breaks, check the
 remote tip before resuming.
