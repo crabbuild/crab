@@ -1,12 +1,17 @@
 on: workflow_dispatch
 permissions: {contents: read}
+defaults:
+  run:
+    working-directory: project/src
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         id: source
+        with: {path: project/src, persist-credentials: false}
       - run: |
+          test "$PWD" = "$GITHUB_WORKSPACE/project/src"
           test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
           test "$(cat message)" = captured
           test "$GITHUB_RUN_ATTEMPT" = "${{ github.run_attempt }}"
@@ -19,19 +24,26 @@ jobs:
         id: upload
         with:
           name: bundle
-          path: dist
+          path: project/src/dist
           if-no-files-found: error
           retention-days: ${{ github.run_attempt }}
-      - run: |
+      - working-directory: .
+        run: |
+          test "$PWD" = "$GITHUB_WORKSPACE"
+          test -n "${{ hashFiles('project/src/message') }}"
           link="${{ steps.upload.outputs.artifact-url }}"
           test "${link##*/}" = "${{ steps.upload.outputs.artifact-id }}?attempt=$GITHUB_RUN_ATTEMPT"
   check:
     needs: build
+    defaults:
+      run:
+        working-directory: out
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with: {name: bundle, path: out}
       - run: |
-          test ! -e dist
-          test "$(cat out/sub/note)" = "captured-$GITHUB_RUN_ATTEMPT"
-          head -c 300000 /dev/zero | cmp - out/data
+          test "$PWD" = "$GITHUB_WORKSPACE/out"
+          test ! -e "$GITHUB_WORKSPACE/project"
+          test "$(cat sub/note)" = "captured-$GITHUB_RUN_ATTEMPT"
+          head -c 300000 /dev/zero | cmp - data

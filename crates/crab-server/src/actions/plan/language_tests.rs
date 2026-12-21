@@ -598,8 +598,8 @@ fn executor_requires_initial_checkout_and_supported_directories() {
         ("[{run: echo ok}, {run: echo next}]", true),
         ("[{uses: actions/checkout@v4}]", true),
         ("[{run: echo first}, {uses: actions/checkout@v4}]", false),
-        ("[{uses: actions/checkout@v4, with: {path: nested}}]", false),
-        ("[{run: echo ok, working-directory: src}]", false),
+        ("[{uses: actions/checkout@v4, with: {path: nested}}]", true),
+        ("[{run: echo ok, working-directory: src}]", true),
     ] {
         let source = format!(
             "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: {steps}"
@@ -609,5 +609,69 @@ fn executor_requires_initial_checkout_and_supported_directories() {
             supported,
             "{steps}"
         );
+    }
+}
+
+#[test]
+fn run_directories_apply_per_step_after_matrix_and_output_expansion() {
+    let yaml = r#"on: workflow_dispatch
+defaults:
+  run:
+    working-directory: root
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {dir: [client, server]}}
+    defaults:
+      run:
+        working-directory: packages/${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: packages/${{ matrix.dir }}
+      - run: pwd
+      - run: pwd
+        working-directory: .
+      - id: choose
+        run: echo dir=build >> "$GITHUB_OUTPUT"
+      - run: pwd
+        working-directory: ${{ steps.choose.outputs.dir }}
+"#;
+    let plan = fixture(yaml).unwrap();
+    assert!(plan.supports_executor());
+    let prepare = |job, index, observed: &Observation| {
+        plan.prepare_step(&BTreeMap::new(), job, index, observed)
+            .map(|i| i.step.unwrap())
+    };
+    let mut observed = Observation::default();
+    for (job, dir) in ["packages/client", "packages/server"].iter().enumerate() {
+        let checkout = prepare(job, 0, &observed).unwrap();
+        assert_eq!(checkout["with"]["path"], *dir);
+        assert!(checkout.get("working-directory").is_none());
+        assert_eq!(
+            prepare(job, 1, &observed).unwrap()["working-directory"],
+            *dir
+        );
+        assert_eq!(
+            prepare(job, 2, &observed).unwrap()["working-directory"],
+            "."
+        );
+    }
+    for path in ["build", "../temp", "a/.GiT", "/tmp", "a//b", ""] {
+        observed.steps.insert(
+            "choose".into(),
+            runtime::Step {
+                outcome: "success".into(),
+                conclusion: "success".into(),
+                outputs: [("dir".into(), path.into())].into(),
+            },
+        );
+        match prepare(0, 4, &observed) {
+            Ok(step) => assert_eq!(step["working-directory"], "build"),
+            Err(error) => {
+                assert_ne!(path, "build");
+                assert_eq!(error, "invalid working directory");
+            }
+        }
     }
 }

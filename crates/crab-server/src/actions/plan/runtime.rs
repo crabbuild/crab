@@ -139,9 +139,6 @@ impl Plan {
             let Ok((doc, _)) = source::parse(source, &mut None) else {
                 return false;
             };
-            if !doc["defaults"]["run"]["working-directory"].is_null() {
-                return false;
-            }
             // Matrix legs have the same step definitions but can inherit
             // different permissions through reusable workflow calls.
             for group in self.groups.iter().filter(|g| !g.call) {
@@ -214,25 +211,23 @@ fn supported_job(job: &Value, read: bool) -> bool {
     let Some(steps) = job["steps"].as_array() else {
         return false;
     };
-    if !job["defaults"]["run"]["working-directory"].is_null() || !(1..=8).contains(&steps.len()) {
+    if !(1..=8).contains(&steps.len()) {
         return false;
     }
-    steps.iter().enumerate().all(|(index, step)| {
-        step["working-directory"].is_null()
-            && match step["uses"].as_str() {
-                None => step["run"].is_string(),
-                Some(name) if name.starts_with("actions/checkout@") => {
-                    read && index == 0 && step["with"]["path"].is_null()
-                }
-                Some(name) => {
-                    name.starts_with("actions/setup-node@")
-                        || matches!(
-                            name,
-                            "actions/upload-artifact@v4" | "actions/download-artifact@v4"
-                        )
-                }
+    steps
+        .iter()
+        .enumerate()
+        .all(|(index, step)| match step["uses"].as_str() {
+            None => step["run"].is_string(),
+            Some(name) if name.starts_with("actions/checkout@") => read && index == 0,
+            Some(name) => {
+                name.starts_with("actions/setup-node@")
+                    || matches!(
+                        name,
+                        "actions/upload-artifact@v4" | "actions/download-artifact@v4"
+                    )
             }
-    })
+        })
 }
 
 fn prepare(
@@ -316,6 +311,12 @@ fn prepare(
         for value in args.values_mut() {
             *value = context.resolve(value)?;
         }
+    }
+    // A previous step can supply the directory only after admission.
+    if let Some(path) = result.get("working-directory")
+        && !path.as_str().is_some_and(super::workspace_directory)
+    {
+        return Err("invalid working directory");
     }
     if let Some(cmd) = result.get_mut("run") {
         let script = condition::text(cmd)?;

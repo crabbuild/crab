@@ -256,7 +256,8 @@ fn run_options(options: &Fields, scope: &condition::Context<'_>) -> Check<()> {
         return Err("unsupported shell");
     }
     if let Some(v) = options.get("working-directory")
-        && !scope.resolve(v)?.as_str().is_some_and(checkout_path)
+        && let Some(path) = scope.template(v)?
+        && !path.as_str().is_some_and(workspace_directory)
     {
         return Err("invalid working directory");
     }
@@ -310,6 +311,13 @@ fn checkout_path(path: &str) -> bool {
         && path
             .split('/')
             .all(|part| !part.is_empty() && part != ".." && !part.eq_ignore_ascii_case(".git"))
+}
+
+fn workspace_directory(path: &str) -> bool {
+    checkout_path(path)
+        && path.len() <= 512
+        && path.split('/').count() <= 16
+        && path.split('/').all(|part| part.len() <= 255)
 }
 
 pub(crate) fn artifact_path(path: &str) -> bool {
@@ -458,7 +466,7 @@ fn steps(
                             }
                         }
                         ("checkout", "path") => {
-                            if !value.as_str().is_some_and(checkout_path) {
+                            if !value.as_str().is_some_and(workspace_directory) {
                                 return Err("invalid checkout path");
                             }
                         }
@@ -617,8 +625,8 @@ fn build(
                     "Select a revision in the installed action catalog."
                 }
                 "invalid persist-credentials" => "Set persist-credentials to true or false.",
-                "invalid checkout path" => {
-                    "Use a relative workspace path without empty, .. or .git components. Omit path for a root checkout."
+                "invalid checkout path" | "invalid working directory" => {
+                    "Use a relative workspace directory up to 512 bytes and 16 components. Avoid empty, .. or .git components and names over 255 bytes."
                 }
                 "missing artifact name" | "invalid artifact name" => {
                     "Use one artifact name of up to 128 bytes. Downloads require a name from this run."

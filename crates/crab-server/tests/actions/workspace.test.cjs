@@ -211,6 +211,48 @@ test("a failed step, a skip and cleanup share one workspace and preserve the fai
     assert.deepEqual(last.env, { V: "1" });
 });
 
+test("run directories are literal, step-local and relative to the shared workspace", () => {
+    const directory = "ui/app $(false)";
+    const result = collect({ run: "mkdir -p 'ui/app $(false)'" }, 60000, [
+        { id: "inside", step: { "working-directory": "./" + directory, shell: "sh",
+            run: "touch built" } },
+        { id: "outside", step: { run: "test -f 'ui/app $(false)/built'" } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const last = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    assert.equal(last.failed, false);
+    assert.deepEqual(Object.keys(last.files), [directory + "/built"]);
+});
+
+test("missing run directories fail that step without running at the root", () => {
+    const result = collect({ id: "missing", "working-directory": "absent",
+        "continue-on-error": true, run: "touch wrong" }, 60000, [
+        { id: "after", step: { run: "test ! -e wrong && test ! -d absent" } },
+    ]);
+    assert.equal(result.status, 0);
+    const last = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    assert.equal(last.steps.missing.outcome, "failure");
+    assert.equal(last.steps.after.outcome, "success");
+    assert.equal(last.failed, false);
+    assert.deepEqual(last.files, {});
+});
+
+test("only explicit bash enables pipefail", () => {
+    for (const shell of [undefined, "bash", "sh"]) {
+        const result = collect({ shell, run: "false | true" });
+        assert.equal(result.status, 0);
+        assert.equal(JSON.parse(result.stdout).failed, shell === "bash");
+    }
+});
+
+test("invalid run directories cannot launch commands or produce observations", () => {
+    for (const path of ["/", "../temp", "src/.Git", "a//b", "x".repeat(256), "d/".repeat(16) + "d"]) {
+        const result = collect({ "working-directory": path, run: "exit 0" });
+        assert.equal(result.status, 1);
+        assert.equal(result.stdout, "");
+    }
+});
+
 test("a hash filter cannot bypass workspace bounds", () => {
     for (const run of [
         "ln -s source link",
@@ -266,6 +308,15 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         assert.deepEqual(Object.keys(last.files), ["payload"]);
         assert.deepEqual(last.file_suffixes, ["payload"]);
         assert.deepEqual(last.files.payload, [...createHash("sha256").update(fs.readFileSync(join(cwd, "payload"))).digest()]);
+        const nested = collect({ ...checkout, with: { path: "./project/src" } }, 60000, [
+            { ...verify, step: { ...verify.step, "working-directory": "project/src" } },
+            { file_suffixes: ["payload"], step: { run: "test ! -e .git && test -d project/src/.git" } },
+        ], { commit, pack }, []);
+        assert.equal(nested.status, 0, nested.stderr);
+        const restored = JSON.parse(nested.stdout.trim().split("\n").at(-1));
+        assert.equal(restored.failed, false);
+        assert.equal(restored.steps.source.outputs.commit, commit);
+        assert.deepEqual(restored.files, { "project/src/payload": last.files.payload });
         const corrupt = collect(checkout, 60000, [], { commit, pack, sha256: "0".repeat(64) });
         assert.equal(corrupt.status, 1);
         assert.equal(corrupt.stdout, "");

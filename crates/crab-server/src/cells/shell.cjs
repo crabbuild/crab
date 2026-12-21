@@ -19,6 +19,7 @@ const workspace = join(process.env.TMPDIR, "workspace");
 const runnerTemp = join(process.env.TMPDIR, "temp");
 fs.mkdirSync(runnerTemp);
 fs.mkdirSync(workspace);
+const workspaceRoot = fs.realpathSync.native(workspace);
 function requireValid(condition) {
     if (!condition) throw new Error("incomplete Actions observation");
 }
@@ -70,7 +71,7 @@ function remaining() {
 }
 
 let files, count, hashed;
-let checkedOut = false;
+let gitDirectory;
 function inventory(dir, depth, suffixes) {
     requireValid(depth <= 16);
     const stream = fs.opendirSync(join(workspace, dir));
@@ -78,13 +79,13 @@ function inventory(dir, depth, suffixes) {
         let entry;
         while ((entry = stream.readSync())) {
             const file = join(dir, entry.name);
-            if (checkedOut && file === ".git" && entry.isDirectory()) continue;
-            requireValid(++count <= (checkedOut ? 8448 : 2304) && !/[\\:\x00-\x1f\ufffd]/.test(file) && entry.name.toLowerCase() !== ".git");
+            if (file === gitDirectory && entry.isDirectory()) continue;
+            requireValid(++count <= (gitDirectory ? 8448 : 2304) && !/[\\:\x00-\x1f\ufffd]/.test(file) && entry.name.toLowerCase() !== ".git");
             if (entry.isDirectory()) inventory(file, depth + 1, suffixes);
             else {
                 requireValid(entry.isFile());
                 const path = join(workspace, file);
-                const limit = (checkedOut ? 52 : 20) * 1024 * 1024 - bytes;
+                const limit = (gitDirectory ? 52 : 20) * 1024 * 1024 - bytes;
                 // Count every path and byte, even when the next expression
                 // cannot select this file. Never serialize a truncated match.
                 if (suffixes && !suffixes.some(s => file.endsWith(s))) {
@@ -182,12 +183,29 @@ function capture(stream, name, reject) {
     });
 }
 
-async function run(command, args, env) {
+function parts(path) {
+    requireValid(typeof path === "string" && path === path.trim() && Buffer.byteLength(path) <= 512);
+    const names = path.split("/");
+    requireValid(names.length <= 16 && names.every(s => s && Buffer.byteLength(s) <= 255 && s !== ".." &&
+        s.toLowerCase() !== ".git" && !/[\\:\x00-\x1f\x7f-\x9f]/.test(s)));
+    return names.filter(s => s !== ".");
+}
+
+async function run(command, args, env, directory = []) {
     remaining();
+    // Inherit the checked directory itself. Passing its name to spawn would
+    // resolve it again after a background process could replace a parent.
+    let cwd = workspaceRoot;
+    for (const part of [".", ...directory]) {
+        cwd = join(cwd, part);
+        if (!fs.lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return 1;
+    }
+    process.chdir(cwd);
+    requireValid(process.cwd() === cwd);
     // Give each command its own process group. If the parent or Repository
     // disappears, stop the group locally without waiting for a cancel RPC.
     const child = spawn(command, args, {
-        cwd: workspace, env, detached: true,
+        env, detached: true,
         stdio: ["ignore", "pipe", "pipe"],
     });
     const stop = () => {
@@ -244,7 +262,7 @@ function installPack({ chunks, sha256 }) {
     } finally {
         fs.closeSync(fd);
     }
-    const path = join(workspace, ".git/objects/pack", "pack-" + tail.toString("hex") + ".pack");
+    const path = join(workspace, gitDirectory, "objects/pack", "pack-" + tail.toString("hex") + ".pack");
     fs.renameSync(temp, path);
     return path;
 }
@@ -263,12 +281,6 @@ function restore(artifact, index) {
     }
     const archive = Buffer.concat(blocks);
     requireValid(createHash("sha256").update(archive).digest("hex") === sha256);
-    function parts(path) {
-        const names = path.split("/");
-        requireValid(names.length <= 16 && names.every(s => s && s !== ".." &&
-            s.toLowerCase() !== ".git" && !/[\\:\x00-\x1f]/.test(s)));
-        return names.filter(s => s !== ".");
-    }
     const prefix = parts(destination);
     // Check every parent before creating children. Never follow an existing
     // symlink or overwrite an existing file through a hard link.
@@ -323,15 +335,18 @@ async function execute(step, index, output, environment, artifact) {
         // Disable templates, local filters and network fallback.
         const { commit } = first.source;
         requireValid(index === 0 && /^[0-9a-f]{40}$/.test(commit));
+        const directory = parts(step.with?.path ?? ".");
+        // Checkout runs first in a new workspace, before any workflow code.
+        if (directory.length) fs.mkdirSync(join(workspace, ...directory), { recursive: true });
+        gitDirectory = join(...directory, ".git");
         const git = async args => requireValid(await run("/usr/bin/git", args, {
             ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
             GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0",
-        }) === 0);
+        }, directory) === 0);
         await git(["init", "--quiet", "--template=", "--object-format=sha1"]);
         await git(["index-pack", installPack(first.source)]);
-        fs.writeFileSync(join(workspace, ".git/shallow"), commit + "\n");
+        fs.writeFileSync(join(workspace, gitDirectory, "shallow"), commit + "\n");
         await git(["checkout", "--quiet", "--detach", commit]);
-        checkedOut = true;
         fs.writeFileSync(output, "commit=" + commit + "\n");
         return 0;
     }
@@ -361,8 +376,9 @@ async function execute(step, index, output, environment, artifact) {
     }
     const shell = step.shell || "bash";
     requireValid(typeof step.run === "string" && (shell === "bash" || shell === "sh"));
-    const args = shell === "bash" ? ["--noprofile", "--norc", "-eo", "pipefail"] : ["-e"];
-    return run("/bin/" + shell, [...args, "-c", step.run], env);
+    const args = step.shell === "bash" ? ["--noprofile", "--norc", "-eo", "pipefail"] : ["-e"];
+    const directory = parts(step["working-directory"] ?? ".");
+    return run("/bin/" + shell, [...args, "-c", step.run], env, directory);
 }
 
 async function collect() {
