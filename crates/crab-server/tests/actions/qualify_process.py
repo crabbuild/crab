@@ -75,7 +75,7 @@ def wait_for_exit(supervisor, original):
         children = serving_children(supervisor)
         if not children:
             return
-        assert children == {original}, "supervisor replaced the server without storage"
+        assert children == {original}, "supervisor replaced the server before observing its exit"
         time.sleep(0.25)
     raise TimeoutError("supervised server did not exit")
 
@@ -366,8 +366,8 @@ def qualify(args, root, log):
             return response.read() if binary else json.load(response)
 
     @contextmanager
-    def service(command, *, crash=False, partition=False):
-        process = subprocess.Popen(command, cwd=root, env=storage, stdout=log, stderr=log)
+    def service(command, *, crash=False, partition=False, env=storage):
+        process = subprocess.Popen(command, cwd=root, env=env, stdout=log, stderr=log)
         try:
             yield process
             if partition:
@@ -638,11 +638,21 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 
     since = state["since"] if resuming else int(time.time())
     lost_children = []
-    interrupted = args.worker_loss or args.storage_partition
-    with ExitStack() as services, ExitStack() as peers:
+    fenced = args.storage_partition or args.renewal_faults
+    interrupted = args.worker_loss or fenced
+    # Keep pressure active while both service generations drain. Release it
+    # before the independent clean restart used to verify retained results.
+    pressure = disk_pressure() if args.recovery_pressure else nullcontext()
+    with pressure, ExitStack() as services, ExitStack() as peers:
+        supervisor = None
         if interrupted or args.host_loss:
-            if args.supervise:
-                supervisor = services.enter_context(service([*server, "supervise"]))
+            if args.supervise or args.renewal_faults:
+                env = storage
+                if args.renewal_faults:
+                    import qualify_renewal
+                    renewal, proxy = services.enter_context(qualify_renewal.faults(endpoint))
+                    env = dict(storage, AWS_ENDPOINT_URL=proxy, AWS_ENDPOINT_URL_S3=proxy)
+                supervisor = services.enter_context(service([*server, "supervise"], env=env))
                 first = nullcontext(ready(supervisor))
                 original, = serving_children(supervisor)
             else:
@@ -652,8 +662,12 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 with disk_pressure() if args.startup_pressure else nullcontext():
                     lost_body, lost, previous = dispatch()
                     lost_children = active_jobs(previous)
-                if args.storage_partition:
+                if fenced:
                     offset = os.fstat(log.fileno()).st_size
+                if args.renewal_faults:
+                    cut = time.monotonic()
+                    renewal.interrupt()
+                if args.storage_partition:
                     wait_storage(endpoint, False)
                     cut = time.monotonic()
                     try:
@@ -679,8 +693,8 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                         bucket=args.bucket, receipt=receipt, binary=binary_digest, volumes=sorted(volumes),
                         config=hashlib.sha256(config.read_bytes()).hexdigest(),
                     ))
-            if args.storage_partition:
-                if args.supervise:
+            if fenced:
+                if supervisor:
                     wait_for_exit(supervisor, original)
                 with (root / "events.log").open("rb") as events:
                     events.seek(offset)
@@ -702,11 +716,13 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         if separate:
             import qualify_api
             link = services.enter_context(qualify_api.peer_link(args.api_host, private, runner_port, log))
-        if args.supervise:
+        if supervisor:
             current = ready(supervisor)
             replacement, = serving_children(supervisor)
             assert replacement != original
-            print("Supervisor restarted the serving process after storage recovery", flush=True)
+            print("Supervisor restarted the serving process", flush=True)
+            if args.renewal_faults:
+                renewal.deliver()
         else:
             current = services.enter_context(serve(separate=separate))
         assert current == repo
@@ -724,9 +740,13 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         start = time.monotonic()
         with disk_pressure() if args.startup_pressure else nullcontext():
             body, accepted, detail = dispatch()
-            if args.parallel and not args.split:
+            if (args.parallel and not args.split) or args.renewal_faults:
                 active_jobs(detail)
-                print("Two sandbox commands running concurrently", flush=True)
+                if args.parallel:
+                    print("Two sandbox commands running concurrently", flush=True)
+        if args.renewal_faults:
+            renewal.lose_reply()
+            assert serving_children(supervisor) == {replacement}
         if interrupted or resuming:
             assert detail != previous
         if args.runtime_outage or args.split:
@@ -950,13 +970,18 @@ def options(argv):
                         help="wait for both artifact deadlines with --rerun --cold-replay (two days)")
     parser.add_argument("--parallel", action="store_true",
                         help="prove two signed slots overlap through lease renewal and a downstream job")
-    parser.add_argument("--startup-pressure", action="store_true",
-                        help="run a bounded scratch writer during parallel dispatch until both commands start")
+    pressure = parser.add_mutually_exclusive_group()
+    pressure.add_argument("--startup-pressure", action="store_true",
+                          help="run a bounded scratch writer during parallel dispatch until both commands start")
+    pressure.add_argument("--recovery-pressure", action="store_true",
+                          help="keep the bounded scratch writer running across interruption, recovery and shutdown")
     parser.add_argument("--cold-replay", action="store_true",
                         help="restart completed jobs with empty local Cellar directories on both roles")
     fault.add_argument("--worker-loss", action="store_true", help="kill the serving process during the first job")
     fault.add_argument("--storage-partition", action="store_true",
                        help="coordinate withdrawal of a dedicated loopback storage tunnel")
+    fault.add_argument("--renewal-faults", action="store_true",
+                       help="delay a node renewal across supervised takeover, then lose a committed reply")
     parser.add_argument("--supervise", action="store_true",
                         help="require autonomous serving-process recovery during --storage-partition")
     fault.add_argument("--host-loss", action="store_true", help="wait for an external power cut during a job")
@@ -980,9 +1005,11 @@ def options(argv):
     if args.rerun and args.parallel:
         parser.error("--rerun and --parallel select different workflows")
     if (args.rerun or args.cold_replay) and (args.split not in (None, "late") or any((
-            args.runtime_outage, args.worker_loss, args.storage_partition,
+            args.runtime_outage, args.worker_loss, args.storage_partition, args.renewal_faults,
             args.host_loss, args.resume_host, args.replace_host))):
         parser.error("--rerun and --cold-replay require clean shutdown with combined execution or --split late")
+    if args.recovery_pressure and not (args.worker_loss or args.storage_partition or args.renewal_faults):
+        parser.error("--recovery-pressure requires --worker-loss, --storage-partition or --renewal-faults")
     if args.startup_pressure and not args.parallel:
         parser.error("--startup-pressure requires --parallel")
     if args.split == "partition" and not (args.api_host and args.parallel):

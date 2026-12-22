@@ -1,6 +1,7 @@
 """Check the public summary of private process evidence."""
 
 import hashlib
+from http.client import HTTPConnection, RemoteDisconnected
 import io
 import os
 import sys
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import qualify_api
+import qualify_renewal
 from qualify_process import (
     check_rerun, idle_networks, ingress_failures, main, object_status, options, partition_jobs, peer_config,
     running_jobs, terminal, verified_starts, wait_for_exit, wait_stopped,
@@ -36,6 +38,86 @@ class ProcessEvidence(unittest.TestCase):
             options(self.base + ["--supervise"])
         args = options(self.base + ["--supervise", "--storage-partition", "--parallel"])
         self.assertTrue(args.supervise)
+
+    def test_recovery_pressure_spans_one_interruption_with_one_writer(self):
+        flags = self.base + ["--recovery-pressure", "--parallel"]
+        for interruption in ("--worker-loss", "--storage-partition", "--renewal-faults"):
+            self.assertTrue(options(flags + [interruption]).recovery_pressure)
+        for extra in ([], ["--renewal-faults", "--startup-pressure"]):
+            with self.subTest(extra=extra), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                options(flags + extra)
+
+    def test_renewal_faults_cannot_share_another_fault_or_clean_replay(self):
+        flags = self.base + ["--renewal-faults", "--parallel"]
+        self.assertTrue(options(flags).renewal_faults)
+        for conflict in ("--cold-replay", "--storage-partition", "--worker-loss"):
+            with self.subTest(conflict=conflict), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                options(flags + [conflict])
+
+    def test_only_the_replaced_writers_original_conditional_put_reaches_storage_late(self):
+        node = "/bucket/nodes/crab-" + "a" * 64 + ".json"
+        original = b'{"generation":"old","expires_ms":1}'
+        retry = b'{"generation":"old","expires_ms":2}'
+        replacement = b'{"generation":"new"}'
+        with qualify_renewal.faults("http://127.0.0.1:1234") as (renewal, address), \
+                patch("qualify_renewal.HTTPConnection") as upstream:
+            remote = upstream.return_value
+            response = remote.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b""
+            response.getheaders.return_value = []
+
+            def send(method, path, body=None, version='"first"'):
+                client = HTTPConnection("127.0.0.1", int(address.split(":")[-1]), timeout=5)
+                try:
+                    client.request(method, path, body, {"If-Match": version})
+                    return client.getresponse().status
+                finally:
+                    client.close()
+
+            self.assertEqual(send("PUT", node, original), 200)
+            renewal.armed.set()
+            for body in (original, retry):
+                with self.assertRaises(RemoteDisconnected):
+                    send("PUT", node, body)
+            self.assertEqual(remote.request.call_count, 1)
+            self.assertEqual(send("GET", node), 200)
+            self.assertEqual(send("PUT", "/bucket/other", original), 200)
+            self.assertEqual(send("PUT", node, replacement, '"other"'), 200)
+            with self.assertRaisesRegex(AssertionError, "same lease"):
+                renewal.deliver()
+            self.assertEqual(send("PUT", node, replacement), 200)
+            with self.assertRaisesRegex(AssertionError, "HTTP 200"):
+                renewal.deliver()
+            response.status = 412
+            with patch("sys.stdout", io.StringIO()):
+                renewal.deliver()
+            method, path, body, headers = remote.request.call_args.args
+            self.assertEqual((method, path, body, headers["If-Match"]), ("PUT", node, original, '"first"'))
+
+    def test_lost_reply_requires_readback_and_a_successful_renewal_of_that_version(self):
+        node = "/nodes/crab-" + "1" * 64 + ".json"
+        renewal = qualify_renewal.Renewal(1234)
+        renewal.armed.set()
+        renewal.hold(node, {"If-Match": "old"}, b'{"generation":"original"}')
+        request = Mock(path=node, command="PUT", headers={"If-Match": "old"})
+        response = Mock(status=200)
+        response.getheader.return_value = "committed"
+        body = b'{"generation":"replacement"}'
+        self.assertFalse(renewal.suppress_reply(request, body, response, b""))
+        renewal.drop_reply.set()
+        request.headers["If-Match"] = "acquired"
+        self.assertTrue(renewal.suppress_reply(request, body, response, b""))
+        request.headers["If-Match"] = "committed"
+        read = Mock(path=node, command="GET")
+        renewal.suppress_reply(read, b"", response, b"other")
+        self.assertFalse(renewal.suppress_reply(request, body, response, b""))
+        self.assertFalse(renewal.renewed.is_set())
+        renewal.suppress_reply(read, b"", response, body)
+        renewal.suppress_reply(request, b'{"generation":"another"}', response, b"")
+        self.assertFalse(renewal.renewed.is_set())
+        renewal.suppress_reply(request, body, response, b"")
+        self.assertTrue(renewal.renewed.is_set())
 
     def test_partition_requires_the_original_child_to_exit_without_replacement(self):
         parent = Mock(pid=12)

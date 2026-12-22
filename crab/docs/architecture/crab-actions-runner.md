@@ -3612,9 +3612,9 @@ recovery, two new jobs and replay of the 300,206-byte ZIP.
 The first reboot attempt stopped at the inventory check because Docker
 changed the default bridge ID. The probe now identifies that bridge by
 name and requires unchanged IDs for all other networks. The storage
-trial exercises a refused connection. Delayed writes and asymmetric
-partitions remain open. The extra storage and Docker probes run only
-during qualification.
+trial exercises a refused connection. For late lease writes, use the
+[renewal trial](#delayed-renewal-and-lost-confirmation). The extra
+storage and Docker probes run only during qualification.
 
 A later reboot with the daemon identity check exceeded the controller's
 180-second boot deadline during a guest package refresh. RustFS restarted
@@ -3636,6 +3636,56 @@ status 75. After 65.6 s of isolation the probe recovered the claim,
 completed both new jobs and verified the same ZIP after restart. It
 counted 26 ingress failures overall and zero after restart. Neither
 trial simulates delayed writes or loss of the entire Docker host.
+
+#### Delayed renewal and lost confirmation
+
+Run the [signed process test](#signed-media-through-process-restart)
+with `--renewal-faults --parallel`, Linux `ps` and a fresh RustFS bucket.
+Keep the loopback tunnel open throughout. On a host without a checkout,
+include [qualify_renewal.py](../../../crates/crab-server/tests/actions/qualify_renewal.py)
+and [parallel.yml](../../../crates/crab-server/tests/actions/parallel.yml)
+beside the probe. Use disposable credentials. The local proxy holds a
+signed request in memory until takeover.
+
+1. After both commands start, the proxy delays a conditional node lease
+   PUT and drops retries from that generation. Reads and unrelated
+   writes continue. Expect the watchdog to fence the process and both
+   sandboxes to stop.
+2. The standalone supervisor starts another child. The proxy requires a
+   different generation to acquire the same lease object with the same
+   `If-Match` value. It then delivers the original request. Only HTTP 412
+   proves that RustFS refused the old renewal.
+3. The interrupted submission must replay as cancelled. During the next
+   run the proxy drops one successful lease PUT response. Require a GET
+   of the exact committed bytes, followed by a successful renewal using
+   that version's ETag in the same generation. The child PID must stay
+   unchanged. Verify completed jobs, logs, artifact replay and cleanup.
+
+Add `--recovery-pressure` to keep the [bounded scratch writer](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+active from the first service start through the replacement's shutdown.
+The clean replay runs after the writer stops. This option also supports
+`--worker-loss` and `--storage-partition`. Choose `--startup-pressure`
+instead for separate measurements ending at each pair of running jobs.
+
+On 2026-12-21 the ARM64 debug server at `ff519196a75` used Cellar 0.3.0,
+test-signed media, runsc and a 4-CPU, 14 GiB VM. RustFS ran outside
+the VM. In each trial, both original sandboxes stopped. RustFS rejected
+the stale renewal and the replacement recovered its lost reply. Three
+new jobs completed. The 300,206-byte ZIP replayed after restart. No
+containers, job cgroups or Docker volumes remained.
+
+| Scratch writer | Time to fence from arming | Whole trial | Cell ingress failures |
+| --- | ---: | ---: | ---: |
+| Off | 9.6 s | 323.6 s | 0 |
+| Both startups | 9.1 s | 353.5 s | 0 |
+| Across recovery | 9.7 s | 363.3 s | 1 |
+
+The continuous writer completed 6,316 syncs over 297.55 s with 15.5%
+I/O stall time. The one Repository ingress failure carried a retry
+hint. All three trials recorded zero ingress failures from recovery
+reads through replay. This covers one local storage provider and one
+runner host. Cross-host takeover, other providers and delayed mutations
+outside the node lease still need fault tests.
 
 #### Replacement after disk loss
 
