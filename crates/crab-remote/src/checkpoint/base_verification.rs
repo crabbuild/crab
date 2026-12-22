@@ -4,11 +4,14 @@ use crab_metadata::capsule_protocol::PackSourceKind;
 
 // Keep source verification independent of filesystem capacity and source size.
 const VERIFY_CHUNK_BYTES: u64 = 1024 * 1024;
+// Small merges may still verify a somewhat larger dependency.
+pub(super) const BASE_VERIFICATION_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A source/member join binds every base OID to bytes admitted at publication.
 /// Re-hashing those immutable bytes preserves that proof without reconstructing
 /// unused object bodies. Returns `None` when the checkpoint has no such join for
-/// a base. The caller then has to read the bases themselves.
+/// a base, or when hashing would read over `maximum_bytes`. The caller then has
+/// to read the bases themselves.
 pub(super) async fn verify_sources(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -76,9 +79,7 @@ pub(super) async fn verify_sources(
             .ok_or(CheckpointError::AccountingOverflow)
     })?;
     if total > maximum_bytes {
-        return Err(CheckpointError::OutputLimit {
-            maximum: maximum_bytes,
-        });
+        return Ok(None);
     }
     for index in source_indexes {
         let source = &checkpoint.sources()[index];

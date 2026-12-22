@@ -162,6 +162,7 @@ publication = {{ path = {receipt:?}, sha256 = {digest:?} }}
         &writer.layout,
         1,
         16 * 1024 * 1024,
+        u64::MAX,
         &cancellation,
     )
     .await

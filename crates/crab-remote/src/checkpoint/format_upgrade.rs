@@ -64,7 +64,7 @@ pub async fn upgrade_repository_format(
             .await?);
         }
         let catalog = prepare_catalog_from_view(layout, &view, maximum_bytes).await?;
-        let result = publish_layered_sources_with_policy(
+        let result = publish_layered_sources(
             layout,
             &view,
             sources,

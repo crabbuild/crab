@@ -665,3 +665,57 @@ async fn admission_resolves_deltas_against_a_large_pending_commit() {
     );
     verify_git_blobs(&layout, &after, &expected).await;
 }
+
+/// Pending commits that exceed one merge are split. Later groups then build on
+/// earlier ones, also where a group ends inside a branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_merges_keep_deltas_of_each_branch_readable() {
+    let (layout, _) = empty_fixture().await;
+    publish_blob(&layout, "checkpointed").await;
+    checkpoint(&layout).await;
+    let mut tips = Vec::new();
+    for (seed, name, commits) in [(0, "first", 30), (100, "second", 42)] {
+        let base = noise(seed, 512 * 1024);
+        let mut tip = base.clone();
+        let mut previous = advance_tag(&layout, name, None, blob_pack(&base)).await;
+        for ordinal in 1..commits {
+            // Large commits push later deltas away from the pack with their base.
+            let pack = if ordinal % 9 == 0 {
+                tip = noise(seed + ordinal, 512 * 1024);
+                blob_pack(&tip)
+            } else {
+                tip.clone_from(&base);
+                tip[ordinal as usize] ^= 0xa5;
+                dependent_blob_pack(&base, &tip)
+            };
+            previous = advance_tag(&layout, name, previous, pack).await;
+        }
+        tips.push((name, tip));
+    }
+    let blobs = tips
+        .iter()
+        .map(|(name, tip)| (*name, tip.as_slice()))
+        .collect::<Vec<_>>();
+    let before = view(&layout).await;
+    assert_eq!(before.capsule_run_sources().len(), 72);
+
+    let outcome = crab_remote::checkpoint::publish_capsule_checkpoint_from_view(
+        &layout,
+        &before,
+        0,
+        LIMIT / 2,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(outcome.published);
+    let after = view(&layout).await;
+    let groups = &after.layered_checkpoint().unwrap().sources()[1..];
+    let outside_bases = groups
+        .iter()
+        .map(|group| group.members()[0].external_delta_bases().len())
+        .collect::<Vec<_>>();
+    assert_eq!(outside_bases, [0, 1, 1, 1]);
+    verify_git_blobs(&layout, &after, &blobs).await;
+}

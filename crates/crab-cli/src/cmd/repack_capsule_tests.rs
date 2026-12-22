@@ -187,7 +187,7 @@ async fn layered_repack_reports_only_selected_body_io_and_zero_for_a_following_n
     let view = open_repack_view(&layout, root.clone(), LIMIT)
         .await
         .unwrap();
-    let selected = crab_remote::checkpoint::repack_input_bytes(&view).unwrap();
+    let selected = crab_remote::checkpoint::repack_input_bytes(&view, LIMIT).unwrap();
     let store = Store::from_storage(layout.store().clone());
     let outcome = run_repack_from_root(
         &store,

@@ -37,6 +37,35 @@ fn checkpoint_work_combines_independently_of_publication_and_rejects_overflow() 
     }
 }
 
+#[test]
+fn a_full_disk_is_out_of_capacity_wherever_it_was_met() {
+    use std::io::{Error, ErrorKind};
+
+    let read = |kind: ErrorKind| CheckpointError::Read(crab_read::ReadError::Io(Error::from(kind)));
+    let repack = |kind: ErrorKind| {
+        CheckpointError::Repack(crab_git::repack::RepackError::Io {
+            context: "write pack".to_owned(),
+            source: Error::from(kind),
+        })
+    };
+    for (error, expected) in [
+        (
+            CheckpointError::Capacity {
+                sources: 65,
+                maximum: 0,
+            },
+            true,
+        ),
+        (CheckpointError::Io(ErrorKind::StorageFull.into()), true),
+        (read(ErrorKind::StorageFull), true),
+        (repack(ErrorKind::QuotaExceeded), true),
+        (repack(ErrorKind::NotFound), false),
+        (CheckpointError::OutputLimit { maximum: 1 }, false),
+    ] {
+        assert_eq!(error.is_out_of_capacity(), expected, "{error:?}");
+    }
+}
+
 fn source(pack_length: usize) -> PackSourceDescriptor {
     let pack = CapsuleGitPack::new(
         Bytes::from(vec![b'p'; pack_length]),
@@ -206,30 +235,10 @@ fn large_member_admission_preserves_source_order_and_replacement() {
 }
 
 #[test]
-fn layered_suffix_uses_weighted_geometric_cut() {
-    let sources = [900, 700, 9, 9].into_iter().map(source).collect::<Vec<_>>();
-
-    assert_eq!(layered_suffix_start(&sources).expect("selection"), Some(2));
-}
-
-#[test]
-fn layered_suffix_keeps_already_geometric_inventory() {
-    let sources = [900, 9].into_iter().map(source).collect::<Vec<_>>();
-
-    assert_eq!(layered_suffix_start(&sources).expect("selection"), None);
-}
-
-#[test]
-fn layered_suffix_compacts_member_heavy_run_after_large_stable_source() {
+fn maintenance_merges_a_member_heavy_run_after_a_large_stable_source() {
     let sources = vec![source(100_000), capsule_run_source(500)];
 
-    assert_eq!(layered_suffix_start(&sources).expect("selection"), Some(1));
-}
-
-#[test]
-fn layered_member_suffix_stays_at_target_after_one_pack_replacement() {
-    assert_eq!(layered_member_suffix_start(&[1_usize; 8]), None);
-    assert_eq!(layered_member_suffix_start(&[1_usize; 9]), Some(7));
+    assert_eq!(maintenance_merge(&sources, u64::MAX).unwrap(), Some(1..2));
 }
 
 #[test]
@@ -303,68 +312,5 @@ fn footer_admission_keeps_minimal_suffix_when_expansion_exceeds_byte_budget() {
     assert_eq!(
         footer_admission_suffix_start(&sources, footer_bytes, 0).unwrap(),
         2
-    );
-}
-
-#[test]
-fn layered_suffix_defers_member_rollup_over_byte_budget() {
-    let weights = [100_000, LAYERED_SUFFIX_BYTE_BUDGET + 1];
-    let member_counts = [1, LAYERED_PACK_MEMBER_TARGET + 1];
-
-    assert_eq!(layered_member_suffix_start(&member_counts), Some(1));
-    assert_eq!(
-        layered_suffix_start_for_inventory(&weights, &member_counts),
-        None
-    );
-}
-
-#[test]
-fn layered_suffix_keeps_geometric_rollup_when_under_budget() {
-    let weights = vec![1; LAYERED_MAX_PHYSICAL_SOURCES + 1];
-
-    assert_eq!(layered_suffix_start_for_weights(&weights), Some(1));
-}
-
-#[test]
-fn source_admission_amortizes_repeated_rollups() {
-    let mut weights = Vec::new();
-    let mut admitted = 0_u64;
-    let mut copied = 0_u64;
-    for ordinal in 0..4096 {
-        let weight = 4096 + (ordinal % 7) * 512;
-        weights.push(weight);
-        admitted += weight;
-        if weights.len() <= LAYERED_MAX_PHYSICAL_SOURCES {
-            continue;
-        }
-        let start = layered_suffix_start_for_weights(&weights).unwrap();
-        let replacement = weights.drain(start..).sum::<u64>();
-        copied += replacement;
-        weights.push(replacement);
-    }
-
-    assert!(
-        copied < admitted * 8,
-        "rewrote {copied} of {admitted} bytes"
-    );
-}
-
-#[test]
-fn layered_suffix_defers_an_over_budget_geometric_rollup() {
-    let weights = vec![1, 1, LAYERED_SUFFIX_BYTE_BUDGET];
-
-    assert_eq!(layered_suffix_start_for_weights(&weights), None);
-}
-
-#[test]
-fn layered_suffix_budget_yields_to_source_bound() {
-    let weights = vec![1; LAYERED_MAX_PHYSICAL_SOURCES + 1];
-    let mut weights = weights;
-    let last = weights.len() - 1;
-    weights[last] = LAYERED_SUFFIX_BYTE_BUDGET;
-
-    assert_eq!(
-        layered_suffix_start_for_weights(&weights),
-        Some(LAYERED_MAX_PHYSICAL_SOURCES - 1)
     );
 }

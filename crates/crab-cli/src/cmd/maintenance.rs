@@ -216,7 +216,10 @@ async fn decide(
             decision.reason = "defer";
             return Ok::<_, CrabError>(());
         }
-        decision.selected_pack_bytes = crab_remote::checkpoint::repack_input_bytes(&view)?;
+        decision.selected_pack_bytes = crab_remote::checkpoint::repack_input_bytes(
+            &view,
+            super::repack::MAX_CHECKPOINT_BYTES,
+        )?;
         if decision.selected_pack_bytes > args.max_repack_bytes.get() {
             decision.reason = "over_budget";
         } else if dry_run {

@@ -79,6 +79,7 @@ async fn maintenance_reuses_committed_checkpoint_without_reloading_authority() {
         &layout,
         1,
         LIMIT,
+        u64::MAX,
         &CancellationToken::new(),
     )
     .await
@@ -109,6 +110,7 @@ async fn checkpoint_receipt_avoids_checkpoint_reload_under_the_same_scratch_limi
         &layout,
         1,
         LIMIT,
+        u64::MAX,
         &CancellationToken::new(),
     )
     .await
@@ -124,6 +126,10 @@ async fn checkpoint_receipt_avoids_checkpoint_reload_under_the_same_scratch_limi
     // Enough to enter maintenance, but too little for two source members. Both
     // paths must defer identical physical work without changing the root.
     let scratch = 32 * 1024 * 1024 + 1;
+    assert!(
+        !crab_remote::checkpoint::maintenance_is_due(&checkpoint, LIMIT, scratch).unwrap(),
+        "callers must not schedule work that cannot fit"
+    );
     observations.0.lock().unwrap().clear();
     let warm = crab_remote::checkpoint::repack_capsule_checkpoint_from_receipt_with_scratch_limit(
         &layout,
@@ -181,6 +187,7 @@ async fn checkpoint_receipt_rejects_another_root_before_storage_io() {
         &layout,
         1,
         LIMIT,
+        u64::MAX,
         &CancellationToken::new(),
     )
     .await
@@ -193,6 +200,7 @@ async fn checkpoint_receipt_rejects_another_root_before_storage_io() {
         &layout,
         1,
         LIMIT,
+        u64::MAX,
         &CancellationToken::new(),
     )
     .await
@@ -222,19 +230,22 @@ async fn retained_checkpoint_physical_publication_preserves_exact_refs_and_visib
         &layout,
         1,
         LIMIT,
+        u64::MAX,
         &CancellationToken::new(),
     )
     .await
     .unwrap()
     .committed
     .unwrap();
+    let scratch = 64 * 1024 * 1024;
+    assert!(crab_remote::checkpoint::maintenance_is_due(&checkpoint, LIMIT, scratch).unwrap());
     observations.0.lock().unwrap().clear();
     let work = crab_remote::checkpoint::repack_capsule_checkpoint_from_receipt_with_scratch_limit(
         &layout,
         root,
         checkpoint,
         LIMIT,
-        64 * 1024 * 1024,
+        scratch,
         &CancellationToken::new(),
     )
     .await
@@ -1475,13 +1486,16 @@ async fn cancelled_repack_leaves_the_logical_checkpoint_visible() {
 }
 
 #[tokio::test]
-async fn source_limit_rollup_preserves_geometric_tiers_and_ref_state() {
+async fn source_limit_merges_new_commits_and_keeps_checkpointed_packs() {
     let (layout, _) = fixture().await;
+    let checkpointed = checkpoint(&layout).await;
+    let existing = checkpointed.layered_checkpoint().unwrap().sources();
+    assert_eq!(existing.len(), 2);
     for ordinal in 2..65 {
         publish_blob(&layout, &format!("blob-{ordinal:02}")).await;
     }
     let before = view(&layout).await;
-    assert_eq!(before.capsule_run_sources().len(), 65);
+    assert_eq!(before.capsule_run_sources().len(), 63);
     let outcome = crab_remote::checkpoint::publish_capsule_checkpoint_from_view(
         &layout,
         &before,
@@ -1494,24 +1508,117 @@ async fn source_limit_rollup_preserves_geometric_tiers_and_ref_state() {
     assert!(outcome.published);
     let after = view(&layout).await;
     let sources = after.layered_checkpoint().unwrap().sources();
-    assert_eq!(sources.len(), 2);
-    assert_eq!(sources[0], before.capsule_run_sources()[0]);
+    assert_eq!(sources.len(), 3);
+    assert_eq!(&sources[..2], existing);
     assert_eq!(
         outcome.pack_bytes_read,
-        before.capsule_run_sources()[1..]
+        before
+            .capsule_run_sources()
             .iter()
             .map(|source| source.compressed_bytes().unwrap())
             .sum::<u64>()
     );
     assert_eq!(
         outcome.pack_bytes_written,
-        sources[1].compressed_bytes().unwrap()
+        sources[2].compressed_bytes().unwrap()
     );
     assert_eq!(after.refs(), before.refs());
     assert_eq!(
         after.git_visibility_index().await.unwrap().ref_closures(),
         before.git_visibility_index().await.unwrap().ref_closures()
     );
+}
+
+#[tokio::test]
+async fn source_limit_without_merge_capacity_changes_nothing_and_can_be_retried() {
+    let (layout, _) = fixture().await;
+    for ordinal in 2..65 {
+        publish_blob(&layout, &format!("blob-{ordinal:02}")).await;
+    }
+    let before = view(&layout).await;
+    let mib = 1024 * 1024;
+    for (scratch, fits) in [(32 * mib, false), (64 * mib, true)] {
+        let result = crab_remote::checkpoint::publish_capsule_checkpoint_with_receipt(
+            &layout,
+            1,
+            LIMIT,
+            scratch,
+            &CancellationToken::new(),
+        )
+        .await;
+        if fits {
+            assert!(result.unwrap().work.published);
+            continue;
+        }
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error,
+            crab_remote::checkpoint::CheckpointError::Capacity { sources: 65, .. }
+        ));
+        assert!(error.is_out_of_capacity());
+        assert_eq!(view(&layout).await.root().digest(), before.root().digest());
+    }
+}
+
+#[tokio::test]
+async fn source_limit_merge_between_older_packs_keeps_newer_copies() {
+    let (layout, _) = empty_fixture().await;
+    // Only two small neighbours are cheap to join. The blob they share is also
+    // in an older pack and in a newer one.
+    for ordinal in 0..64_u32 {
+        let name = format!("{ordinal:02}");
+        if [10, 30, 31, 50].contains(&ordinal) {
+            let shared = format!("{name}-shared");
+            let blobs: [(&str, &[u8]); 2] = [(&name, name.as_bytes()), (&shared, b"shared")];
+            publish_blobs_in_packs(&layout, &blobs, true).await;
+        } else {
+            publish_blobs(&layout, &[(&name, &noise(ordinal, 2048))]).await;
+        }
+    }
+    let before = checkpoint(&layout).await;
+    let older = before.layered_checkpoint().unwrap().sources();
+    assert_eq!(older.len(), 64);
+    publish_blob(&layout, "newest").await;
+    let after = checkpoint(&layout).await;
+    let merged = after.layered_checkpoint().unwrap();
+    let sources = merged.sources();
+    assert_eq!(sources.len(), 64);
+    assert_eq!(sources[..30], older[..30]);
+    assert_eq!(sources[30].object_count().unwrap(), 3);
+    assert_eq!(sources[31..63], older[32..]);
+    let oid = crab_remote::objects::object_id(gix_object::Kind::Blob, b"shared").unwrap();
+    let snapshot = merged.visibility_ordinal_snapshot().unwrap().unwrap();
+    let position = snapshot
+        .objects()
+        .binary_search(oid.as_bytes().try_into().unwrap())
+        .unwrap();
+    let admitted = &snapshot.member_admission().unwrap()[position];
+    assert_eq!(sources[usize::from(admitted.source_index())], older[50]);
+    assert_eq!(after.refs()["refs/tags/31-shared"], oid.to_string());
+    verify_git_blobs(
+        &layout,
+        &after,
+        &[("30", b"30"), ("31", b"31"), ("50-shared", b"shared")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn maintenance_checkpoints_without_merging_packs_that_exceed_scratch() {
+    let (layout, _) = fixture().await;
+    for (scratch, packs) in [(32 * 1024 * 1024, 2), (u64::MAX, 1)] {
+        let outcome = crab_remote::checkpoint::maintain_capsule_repository(
+            &layout,
+            1,
+            LIMIT,
+            scratch,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.published);
+        assert_eq!(view(&layout).await.git_pack_count(), packs);
+    }
 }
 
 #[tokio::test]

@@ -1490,6 +1490,12 @@ fn admission_and_read_limits_tell_clients_when_to_retry() {
         actual: 129,
         maximum: 128,
     };
+    let checkpoint = || {
+        mutation::Error::Checkpoint(crab_remote::checkpoint::CheckpointError::Capacity {
+            sources: 65,
+            maximum: 0,
+        })
+    };
     for error in [
         slow_down_error(),
         remote_error(limit()),
@@ -1497,6 +1503,8 @@ fn admission_and_read_limits_tell_clients_when_to_retry() {
         mutation_error(mutation::Error::Batch(Arc::new(mutation::Error::Remote(
             limit(),
         )))),
+        mutation_error(checkpoint()),
+        mutation_error(mutation::Error::Batch(Arc::new(checkpoint()))),
     ] {
         assert_eq!(
             (

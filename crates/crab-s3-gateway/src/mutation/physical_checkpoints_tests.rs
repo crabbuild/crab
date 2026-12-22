@@ -1,5 +1,6 @@
 use super::*;
 use crate::mutation::tests::{capsule_fixture, coordinated_put, read};
+use crab_metadata::capsule_protocol::RootRecord;
 
 #[derive(Default)]
 struct Operations(AtomicUsize);
@@ -241,6 +242,7 @@ async fn checkpoint(
         &repository.layout,
         1,
         MAX_CAPSULE_READ_BYTES,
+        u64::MAX,
         cancel,
     )
     .await
@@ -265,6 +267,7 @@ async fn retained_checkpoint_shares_the_existing_manifest_budget() {
         &repository.layout,
         1,
         MAX_CAPSULE_READ_BYTES,
+        u64::MAX,
         &cancel,
     )
     .await
@@ -363,6 +366,7 @@ async fn pinned_physical_checkpoint_preserves_newer_writes_and_cold_reads() {
         &repository.layout,
         1,
         MAX_CAPSULE_READ_BYTES,
+        u64::MAX,
         &cancel,
     )
     .await
@@ -467,5 +471,80 @@ async fn stale_physical_job_cannot_replace_a_newer_logical_checkpoint() {
         Bytes::from_static(b"retained")
     );
     coordinator.shutdown().await;
+    runtime.shutdown().await;
+}
+
+/// One checkpoint per write, so the second one lists two similar packs.
+async fn two_checkpoints(repository: &Repository, cancel: &CancellationToken) -> [RootRecord; 2] {
+    let runtime = Arc::new(crab_remote_git::RemoteGitRuntime::default());
+    let coordinator = Coordinator::new(
+        Arc::clone(&runtime),
+        Default::default(),
+        cancel.child_token(),
+        Metrics::new().unwrap(),
+    );
+    coordinated_put(&coordinator, repository, cancel, "first", b"data").await;
+    let first = checkpoint(repository, cancel).await;
+    coordinated_put(&coordinator, repository, cancel, "second", b"data").await;
+    let second = checkpoint(repository, cancel).await;
+    coordinator.shutdown().await;
+    runtime.shutdown().await;
+    [first, second].map(|root| root.record().clone())
+}
+
+fn unmeasurable_scratch() -> Metrics {
+    Metrics::new_with_scratch_path("missing-scratch".into()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn physical_work_is_due_only_with_packs_to_merge_and_measured_scratch() {
+    let (repository, runtime, cancel) = capsule_fixture().await;
+    let mut checkpoints = Vec::new();
+    for root in two_checkpoints(&repository, &cancel).await {
+        checkpoints.push(
+            crab_metadata::capsule_protocol::load_layered_checkpoint(
+                &repository.layout,
+                root.root().checkpoint().unwrap(),
+                MAX_CAPSULE_READ_BYTES,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let due = |metrics| {
+        let scheduler = CheckpointScheduler::new(cancel.child_token(), metrics);
+        checkpoints
+            .iter()
+            .map(|checkpoint| scheduler.physical_is_due(checkpoint))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(due(Metrics::new().unwrap()), [false, true]);
+    assert_eq!(due(unmeasurable_scratch()), [false, false]);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_maintenance_merges_packs_only_with_measured_scratch() {
+    let (repository, runtime, cancel) = capsule_fixture().await;
+    two_checkpoints(&repository, &cancel).await;
+    let packs_after_idle_pass = async |metrics| {
+        repository.maintenance.begin();
+        let (epoch, idle) = repository.maintenance.finish(&cancel).unwrap();
+        let tasks = TaskTracker::new();
+        tokio::time::pause();
+        crate::repository::schedule_readability(&repository, idle, epoch, &tasks, metrics);
+        // Let the pass start its idle delay, then skip that delay.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        tasks.close();
+        tasks.wait().await;
+        let root = crab_metadata::capsule_protocol::load_root(&repository.layout)
+            .await
+            .unwrap();
+        root.record().root().checkpoint().unwrap().pack_count()
+    };
+    assert_eq!(packs_after_idle_pass(unmeasurable_scratch()).await, 2);
+    assert_eq!(packs_after_idle_pass(Metrics::new().unwrap()).await, 1);
     runtime.shutdown().await;
 }
