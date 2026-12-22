@@ -18,13 +18,10 @@ async fn empty_linked_repository_never_takes_a_maintenance_fence() {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
     let router = StoreLayout::new(store.clone(), "repo".to_owned());
     let layout = crab_storage::StoreLayout::new(store.as_storage().clone(), "repo".to_owned());
-    let root = crab_write::capsule_protocol::initialize_linked(
-        &layout,
-        &"1".repeat(64),
-        "refs/heads/main",
-    )
-    .await
-    .unwrap();
+    let root =
+        crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), "refs/heads/main")
+            .await
+            .unwrap();
     for (minimum, reason) in [
         (None, "current"),
         (Some(NonZeroU64::MIN), "checkpoint_required"),
@@ -75,13 +72,18 @@ async fn preview_never_deletes_and_applied_gc_preserves_fresh_objects_and_checkp
         .unwrap();
     let oid = publish_blob(&layout, "visible").await;
     let cancel = CancellationToken::new();
-    let root = Box::pin(crab_remote::checkpoint::upgrade_linked_refs(
+    let checkpoint = Box::pin(crab_remote::checkpoint::publish_capsule_checkpoint(
         &layout,
+        1,
         8 * 1024 * 1024,
         &cancel,
     ))
     .await
     .unwrap();
+    assert!(checkpoint.published);
+    let root = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
     let expired = layout.capsule_path(&"a".repeat(64));
     let fresh = layout.capsule_path(&"b".repeat(64));
     for path in [&expired, &fresh] {

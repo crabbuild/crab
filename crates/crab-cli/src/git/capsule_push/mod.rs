@@ -28,9 +28,6 @@ mod shared_visibility;
 mod small_pack;
 
 const LOCAL_OBJECT_ALLOCATION_BYTES: usize = 64 * 1024 * 1024;
-// A global pass rereads all captured refs. Amortize it across four ordinary
-// per-ref tiers instead of repeating that work at each tier boundary.
-const CATALOG_CHECKPOINT_THRESHOLD: usize = 128;
 
 /// Publish one remote-helper push batch through per-ref capsule heads.
 ///
@@ -546,7 +543,7 @@ impl LocalSources {
 )]
 async fn run_inner(
     config: &PushConfig,
-    mut pin: Option<&mut PinnedGitRoot>,
+    pin: Option<&mut PinnedGitRoot>,
     sources: Option<LocalSources>,
     streaming: bool,
     specs: &[PushSpec],
@@ -613,14 +610,6 @@ async fn run_inner(
     };
     let hidden = hidden_ref_matcher(hidden_ref_patterns)?;
     let root = base.record().root();
-    let linked_refs = root.linked_refs();
-    if linked_refs
-        && (config.active_active_replication.is_some() || config.protected_push.is_some())
-    {
-        return Err(CrabError::Protocol(
-            "format 3 requires a standalone direct writer".into(),
-        ));
-    }
     let remote_refs = view.refs();
     let mut outcomes = HashMap::with_capacity(specs.len());
     let mut edits = Vec::with_capacity(specs.len());
@@ -971,11 +960,6 @@ async fn run_inner(
         pointers = prepared.pointers.len(),
         "prepared capsule-protocol Git payload"
     );
-    // A plain CLI invocation discovers the worktree here. Only explicit
-    // callers set config.git_dir. Streams already retain leaves in memory.
-    if !streaming && let Some(active) = pin.as_deref_mut() {
-        active.cache_leaves_in(&git_dir);
-    }
     // Only an exact, Git-only fast-forward can use repository-only admission.
     // Shared uploads still need renewable protection through hint publication.
     let pin = pin.as_deref().filter(|pin| {
@@ -1246,42 +1230,6 @@ async fn run_inner(
     } else {
         false
     };
-    // Linked refs defer even catalog checkpointing to standalone maintenance.
-    // Fold the format-2 catalog before its per-ref suffix grows without
-    // bound. Direct writers already retain GC admission; protected/replicated
-    // publication cannot advertise new checkpoint objects through this root CAS.
-    if publication.as_ref().is_ok_and(Option::is_some)
-        && !linked_refs
-        && gc_writer.is_some()
-        && config.active_active_replication.is_none()
-        && layout.store().staging_write_prefix().is_none()
-        && xet_stats.pending_catalog_capsules >= CATALOG_CHECKPOINT_THRESHOLD
-    {
-        let maintenance = crab_write::generation::with_generation_owner::<_, CrabError>(
-            layout.store(),
-            &layout,
-            config.lock_ttl,
-            cancel,
-            async {
-                // Keep the checkpoint capture out of the generation owner's
-                // stack while it acquires and renews the writer fences.
-                Box::pin(crab_remote::checkpoint::publish_capsule_checkpoint(
-                    &layout,
-                    CATALOG_CHECKPOINT_THRESHOLD as u32,
-                    crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
-                    cancel,
-                ))
-                .await?;
-                Ok(())
-            },
-        );
-        // This ref is already committed. Failed maintenance leaves its previous
-        // exact root intact and must not turn that acknowledgement into rejection.
-        if let Err(error) = Box::pin(maintenance).await {
-            tracing::warn!(%error, "capsule committed; catalog checkpoint maintenance failed");
-            rooted = false;
-        }
-    }
     let release = match gc_writer {
         // Only a fully rooted, uncancelled push may skip the probe that keeps
         // an expired, uncommitted claim quarantined against in-flight writes.
@@ -1434,8 +1382,7 @@ async fn publish_capsule(
         )
     });
     let Some(replication) = config.active_active_replication.as_ref() else {
-        let linked = base.record().root().linked_refs();
-        let digest = linked.then(|| base.record().digest().to_owned());
+        let digest = base.record().digest().to_owned();
         let publish = async {
             let finish_upload = || {
                 drop(upload);
@@ -1467,8 +1414,8 @@ async fn publish_capsule(
                 crab_write::capsule_protocol::publish_prepared(layout, prepared).await?;
                 backlog
             };
-            if let Some(digest) = digest
-                && config.mirror_plan_id.is_none()
+            if config.mirror_plan_id.is_none()
+                && config.protected_push.is_none()
                 && layout.store().staging_write_prefix().is_none()
             {
                 crate::cmd::post_push::committed(layout, &digest, backlog);

@@ -873,19 +873,19 @@ fn resolve_for_repo_uses_shared_config_for_no_checkout_linked_worktree() {
 }
 
 #[test]
-fn linked_ref_format_requires_a_direct_unreplicated_origin() {
+fn format_upgrade_requires_a_direct_unreplicated_origin() {
     let mut config = Config::default();
-    config.check_linked_ref_authority().unwrap();
+    config.check_format_upgrade_authority().unwrap();
     config.replication = Some(ReplicationConfig::default());
     assert!(matches!(
-        config.check_linked_ref_authority(),
-        Err(CrabError::Configuration { key, .. }) if key == "--linked-refs"
+        config.check_format_upgrade_authority(),
+        Err(CrabError::Configuration { key, .. }) if key == "upgrade-format"
     ));
     config.replication = None;
     config.auth.provider = AuthProvider::CrabAuth;
     assert!(matches!(
-        config.check_linked_ref_authority(),
-        Err(CrabError::Configuration { key, .. }) if key == "--linked-refs"
+        config.check_format_upgrade_authority(),
+        Err(CrabError::Configuration { key, .. }) if key == "upgrade-format"
     ));
 }
 

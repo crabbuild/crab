@@ -4584,12 +4584,20 @@ pub async fn open_view_from_committed_frontier(
     {
         return Err(ReadError::internal("invalid committed ref frontier"));
     }
+    // Persisted receipts contain only inline pointers. Follow their exact
+    // pages without rediscovering mutable heads at a later generation.
+    let mut heads = heads.to_vec();
+    let active = BTreeSet::new();
+    for head in &mut heads {
+        head.resolve_history(router, snapshot.record().root(), &active)
+            .await?;
+    }
     assemble_layered_control_view(
         router,
         snapshot,
         limits,
-        heads,
-        &BTreeSet::new(),
+        &heads,
+        &active,
         ControlRead::Complete,
     )
     .await

@@ -95,9 +95,8 @@ pub use pointer::{
 #[cfg(feature = "storage")]
 pub use read_capture::{RetainedReadCapture, store_read_capture};
 pub use ref_head::{
-    CAPSULE_REF_COMPACTION_FAN_IN, CAPSULE_REF_ROLLUP_WINDOW, CapsuleRefHead, CapsuleRefState,
-    MAX_CAPSULE_REF_FRONTIER, MAX_CAPSULE_REF_HEADS, RefHeadCache, RefHistory,
-    capsule_ref_name_from_key, capsule_ref_name_key,
+    CapsuleRefHead, CapsuleRefState, MAX_CAPSULE_REF_FRONTIER, MAX_CAPSULE_REF_HEADS, RefHeadCache,
+    RefHistory, capsule_ref_name_from_key, capsule_ref_name_key,
 };
 #[cfg(feature = "storage")]
 pub use ref_view::{

@@ -146,7 +146,7 @@ impl ObjectStore for AgedObjects {
     }
 }
 
-pub(crate) async fn publish_blob(layout: &StoreLayout<crab_storage::Store>, name: &str) -> String {
+fn blob_pack(name: &str) -> (String, CapsuleGitPack) {
     let payload = name.as_bytes();
     let oid = crab_remote::objects::object_id(gix_object::Kind::Blob, payload)
         .unwrap()
@@ -182,6 +182,11 @@ pub(crate) async fn publish_blob(layout: &StoreLayout<crab_storage::Store>, name
         1,
     )
     .unwrap();
+    (oid, pack)
+}
+
+pub(crate) async fn publish_blob(layout: &StoreLayout<crab_storage::Store>, name: &str) -> String {
+    let (oid, pack) = blob_pack(name);
     let root = crab_write::capsule_protocol::open_root(layout)
         .await
         .unwrap();
@@ -353,8 +358,7 @@ async fn gc_preserves_cold_captures_after_readiness_replacement() {
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_preserves_cold_catalog_sessions_without_browse_indexes() {
     use crab_metadata::capsule_protocol::{
-        CAPSULE_REF_COMPACTION_FAN_IN, FileCatalogEntry, PointerCatalog, ShardCatalogEntry,
-        XorbCatalogEntry, XorbChunkEntry,
+        FileCatalogEntry, PointerCatalog, ShardCatalogEntry, XorbCatalogEntry, XorbChunkEntry,
     };
     let backend = Arc::new(AgedObjects {
         inner: Arc::new(InMemory::new()),
@@ -394,8 +398,8 @@ async fn gc_preserves_cold_catalog_sessions_without_browse_indexes() {
     let mut previous = None;
     let mut session = None;
     let mut original = None;
-    for sequence in 0..=CAPSULE_REF_COMPACTION_FAN_IN {
-        let oid = format!("{:040x}", sequence + 1);
+    for sequence in 0..=32 {
+        let (oid, pack) = blob_pack(&sequence.to_string());
         let transaction = CapsuleTransaction::new(
             root.record().digest(),
             vec![CapsuleRefEdit::new(
@@ -425,7 +429,7 @@ async fn gc_preserves_cold_catalog_sessions_without_browse_indexes() {
                 catalog.encode_delta().unwrap(),
             ));
         }
-        let capsule = Capsule::build(&transaction, Vec::new(), sections).unwrap();
+        let capsule = Capsule::build(&transaction, vec![pack], sections).unwrap();
         crab_write::capsule_protocol::publish(&layout, root.clone(), &transaction, capsule)
             .await
             .unwrap();
@@ -447,6 +451,17 @@ async fn gc_preserves_cold_catalog_sessions_without_browse_indexes() {
             );
         }
     }
+    // Only maintenance replaces published sources. Hold the cold session
+    // across a real checkpoint and the subsequent sweep.
+    let checkpoint = Box::pin(crab_remote::checkpoint::publish_capsule_checkpoint(
+        &layout,
+        1,
+        64 * 1024 * 1024,
+        &CancellationToken::new(),
+    ))
+    .await
+    .unwrap();
+    assert!(checkpoint.published);
     let current = view(&layout).await;
     let original = original.unwrap();
     assert!(
@@ -483,7 +498,7 @@ async fn gc_preserves_cold_catalog_sessions_without_browse_indexes() {
     session.close().await.unwrap();
     assert!(
         matches!(result, Ok(ref values) if values == &[Some(shard_hash), Some(shard_hash)]),
-        "cold catalog capture lost after real run compaction and GC: {result:?}"
+        "cold catalog capture lost after checkpoint and GC: {result:?}"
     );
 }
 

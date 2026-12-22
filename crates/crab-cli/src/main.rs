@@ -123,9 +123,6 @@ enum Cmd {
         /// Bucket-GC listing policy configured locally for this operator.
         #[arg(long, value_name = "PROFILE", value_parser = ["adaptive", "cost", "latency"])]
         gc_list_profile: Option<String>,
-        /// Create a standalone format 3 remote with linked refs and separate repacking.
-        #[arg(long, requires = "url", conflicts_with = "mirror")]
-        linked_refs: bool,
         /// Enable mirror mode: sync large files to Crab transparently on push.
         /// Value is the name of the existing git remote (typically "origin").
         #[arg(long)]
@@ -445,7 +442,7 @@ enum Cmd {
         #[arg(long, default_value = "100MiB")]
         max_shard_size: String,
     },
-    /// Plan or run a bounded standalone Format 3 maintenance pass.
+    /// Plan or run a bounded standalone maintenance pass.
     Maintenance(crab::cmd::maintenance::Args),
     /// Consolidate remote Git pack files.
     Repack {
@@ -3274,10 +3271,8 @@ async fn run_cli_stub(
             let _span = tracing::info_span!("recover").entered();
             if let crab::cmd::recover::RecoverCmd::History { command } = &sub {
                 let config = Config::resolve_local()?;
-                if let crab::cmd::history_recovery::HistoryCmd::UpgradeFormat(args) = command
-                    && args.linked_refs
-                {
-                    config.check_linked_ref_authority()?;
+                if let crab::cmd::history_recovery::HistoryCmd::UpgradeFormat(_) = command {
+                    config.check_format_upgrade_authority()?;
                 }
                 if command.applies_restore() || command.applies_prune() || command.applies_upgrade()
                 {
@@ -3372,7 +3367,6 @@ async fn run_cli_stub(
             url,
             storage_provider,
             gc_list_profile,
-            linked_refs,
             mirror,
             json,
             jsonl,
@@ -3405,7 +3399,6 @@ async fn run_cli_stub(
                                 mode,
                                 storage_provider.clone(),
                                 gc_list_profile,
-                                linked_refs,
                             )
                             .await?;
                             // Sync .gitattributes with [track] patterns from crab.toml
@@ -3475,7 +3468,6 @@ async fn run_cli_stub(
                 mode,
                 storage_provider,
                 gc_list_profile,
-                linked_refs,
             )
             .await?;
 

@@ -37,13 +37,12 @@ const AGENT_INTEGRATION_LOCK_WAIT: Duration = Duration::from_secs(300);
 const DEFAULT_AGENT_REBASE_RETRY_LIMIT: u32 = 256;
 
 fn direct_ref_grants(repo_root: &Path) -> bool {
-    // Enabling the grant changes remotely stored records. Never let a
-    // global setting or an included file opt in unrelated repositories.
+    // Honor a local opt-out. Unreadable or malformed configuration fails closed.
     gix_config::File::from_path_no_includes(
         repo_root.join(".git/config"),
         gix_config::Source::Local,
     )
-    .is_ok_and(|git| matches!(git.boolean("crab.directRefGrants"), Some(Ok(true))))
+    .is_ok_and(|git| matches!(git.boolean("crab.directRefGrants"), None | Some(Ok(true))))
 }
 
 /// Arguments for `crab push`.

@@ -18,7 +18,9 @@ the repository root.
 python3 crab/scripts/e2e/run_linked_refs_rustfs.py target/debug/crab
 ```
 
-The test upgrades a populated standalone repository offline. It checks
+The test verifies that a new repository uses linked format 2. It checks
+that offline upgrade preserves the current ref epoch and refuses configured
+replicas before making storage requests. After a checkpoint, it checks
 128 consecutive one-shot pushes for two GETs, two PUTs and a ref body
 of at most 4 KiB each. This budget excludes registration, large files
 and maintenance. After the burst, a background checkpoint must clear
@@ -29,7 +31,7 @@ A competing push, repository GC and an in-place storage handoff each
 invalidate a paused ref update. After the reverse handoff, explicit repack
 and GC, a fresh clone must recover the final tip and exact Xet and LFS
 bytes. The handoff uses two storage roots in the same bucket. It does
-not qualify serving format 3 through Crab Server.
+not qualify serving linked repositories through Crab Server.
 
 ## December 21 release replays
 
@@ -354,7 +356,7 @@ Compare the continuous binary with follow-up release SHA-256
 Use native RustFS 1.0.0-rc.1 on the shared volume. This setup differs
 from the VM used for the full replays.
 
-Use a new single-branch format 3 remote. Publish two empty-tree commits
+Use a new single-branch linked format 2 remote. Publish two empty-tree commits
 to initialize and register the branch. Build 21 synthetic merges with
 the previous tip and a new side commit as parents. The side tree contains
 the incoming Kubernetes blobs named by object ID. The merge tree is
@@ -569,9 +571,8 @@ preconditions and storage durability settings unchanged.
 | Kubernetes | `26135216e7c82d1d30b5725582d8db5c45cfe281` | `eaef64acb64570986153721cfdac4a390432addc` |
 
 1. Create a disposable shared Git clone of the source without checking
-   out files. Use a new remote prefix, enable local `crab.directRefGrants`
-   and [upgrade the empty repository](../guides/repository-recovery.md)
-   to linked refs. Keep the original repository read-only.
+   out files. Initialize a new remote prefix with `crab init` and enable
+   local `crab.directRefGrants`. Keep the original repository read-only.
 2. Publish the 101st first-parent ancestor of the seed and repack.
    Register the branch with the next push, advance another 100 updates
    and repack at the seed. Clone into an empty client cache, check Git

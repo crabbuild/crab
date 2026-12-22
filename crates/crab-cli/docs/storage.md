@@ -49,19 +49,13 @@ Preview a large operation with `crab ship . --dry-run -m "Preview"`.
 
 ### Reduce requests for repeated branch pushes
 
-Upgrade all clients, servers and maintenance tools that read this repository
-before enabling [branch grants](../../crab-coordination/docs/leases.md#revocable-branch-grants).
-Older readers can reject the new control and ref records. Use a consistent
-object-store endpoint with conditional writes and full-object SHA-256 support.
-
-```sh
-git config --local crab.directRefGrants true
-crab push origin main
-```
+Standalone `crab push` enables [branch grants](../../crab-coordination/docs/leases.md#revocable-branch-grants)
+by default. Use a consistent object-store endpoint with conditional writes
+and full-object SHA-256 support.
 
 The first eligible fast-forward registers the branch. Later Git-only pushes
 can use two reads and two writes, including a verified capsule upload.
-Registration, compaction, shared files, retries and missing checksum receipts
+Registration, checkpoint changes, shared files, retries and missing checksum receipts
 can cost more.
 
 For an explicit remote with a single unchanged URL, the CLI reads the
@@ -77,14 +71,14 @@ the fork, Git lists the full incoming range. Shallow history, Xet or LFS
 pointers and over-budget updates use the full Git path.
 After a sweep or handoff the writer registers again.
 
-To stop creating grants, unset the setting in each writer. Existing grants
-remain until an upgraded exclusive sweep or handoff revokes them. Keep
-the upgraded tools for other control format changes as well.
+To stop creating grants, run `git config --local crab.directRefGrants false`
+in each writer. Existing grants remain until an exclusive sweep or handoff
+revokes them.
 
-### Defer compaction on a standalone test remote
+### Linked history in root format 2
 
-Experimental root format 3 keeps each new ref head within 4 KiB. It moves
-Git packing of historical runs and catalog checkpointing to maintenance.
+`crab init` creates a linked repository. Each ref head fits within 4 KiB.
+Crab moves Git packing of historical runs and catalog checkpointing to maintenance.
 It needs no background service. Readers follow one history page per three
 older updates until the last checkpoint.
 
@@ -104,47 +98,20 @@ reduces requests on long runs of small pushes. A selective read can transfer
 extra bytes. Larger capsules retain range reads. The cache expires with the
 operation and never supplies mutable refs or credentials.
 
-**Older clients cannot open format 3.** Keep managed, protected and replicated
-repositories on format 2. Initialization, upgrade preview and apply reject
-configured replication, including read replicas. There is no in-place downgrade.
+**Use matching tools on every writer and reader.** The root envelope
+`CRBROOT2` identifies linked format 2. The unreleased flat format 2 and
+experimental format 3 require a fresh prefix and republishing from verified
+source data. A tagged format-1 repository retains its
+[offline upgrade](../../../crab/docs/guides/repository-recovery.md).
+Upgrade preview and apply require direct origin access and reject configured
+replicas, including read-only replicas.
 
-For a new standalone test remote, run the following from a Git checkout,
-replacing the bucket and prefix with an unused location.
-
-```sh
-crab init --linked-refs crab://bucket/new-repository
-crab recover history upgrade-format --linked-refs --json
-```
-
-The preview reports format 3. Initialization writes the linked root directly.
-An existing remote in a different format fails the explicit request without
-changing its root.
-
-For an existing format 2 test repository, take a complete backup first.
-
-1. Follow the [offline upgrade precautions](../../../crab/docs/guides/repository-recovery.md#offline-storage-format-upgrade).
-   Stop every writer and upgrade all readers and maintenance tools.
-2. From the checkout, preview the change. Confirm the repository ID and target 3.
-
-   ```sh
-   crab recover history upgrade-format --linked-refs --json
-   ```
-
-3. Apply once. Check that the repository ID stayed the same, the epoch changed
-   and a fresh clone has the expected tips and file bytes.
-
-   ```sh
-   crab recover history upgrade-format --linked-refs --apply --json
-   ```
-
-4. Resume compatible writers.
-   Check `git ls-remote origin` and verify a cold clone after maintenance.
-   The per-ref safety limit is 32,768 uncheckpointed leaves. Repack well
-   before that limit to bound read time and checkpoint work.
+Each ref admits up to 32,768 uncheckpointed leaves. Use `crab repack`
+before that limit if automatic maintenance is disabled or cannot keep up.
 
 ### Automatic repack after a push
 
-On a standalone Format 3 checkout, `crab push` and `git push` through the
+On a standalone checkout, `crab push` and `git push` through the
 Crab helper can schedule a one-shot repack. When the largest updated ref
 reaches a multiple of 128 pending updates, a successful CLI session can
 start one worker as it exits. A `--stdin` stream hands off on completion.
@@ -173,7 +140,7 @@ Automatic repack does not run GC. To disable it for this checkout, run
 `git config --local crab.autoMaintenance false`. Use
 `git config --local --unset crab.autoMaintenance` to restore the default.
 
-### Schedule one Format 3 maintenance pass
+### Schedule one maintenance pass
 
 Run from a standalone checkout after a batch of writes and before independent
 readers fetch or pull when you need an explicit checkpoint decision.
@@ -269,12 +236,6 @@ for the recovery rules.
 Each `crab push origin main` reads the root and branch together after
 admission. The CLI still checks publication authority and releases the pin
 before exit. No background service is required.
-
-For format-2 Git-only fast-forwards, Crab keeps up to 15 small Git capsules in
-`crab-push-leaf-*` files in the worktree Git directory (960 KiB total).
-These files can contain committed content. Remove them to discard the
-cache. During compaction, missing or mismatched entries cause a verified
-read from storage. The cache never supplies remote tips or permissions.
 
 ### Stream consecutive Git updates
 

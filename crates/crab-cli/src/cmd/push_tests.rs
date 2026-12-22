@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn standalone_grants_default_on_and_honor_local_opt_out() {
+    let root = tempfile::tempdir().unwrap();
+    let git = root.path().join(".git");
+    std::fs::create_dir(&git).unwrap();
+    for (value, enabled) in [
+        ("", true),
+        ("false", false),
+        ("true", true),
+        ("invalid", false),
+    ] {
+        let config = if value.is_empty() {
+            String::new()
+        } else {
+            format!("[crab]\ndirectRefGrants = {value}\n")
+        };
+        std::fs::write(git.join("config"), config).unwrap();
+        assert_eq!(direct_ref_grants(root.path()), enabled, "{value}");
+    }
+}
+
+#[test]
 fn parse_refspec_simple() {
     let spec = parse_refspec("refs/heads/main:refs/heads/main", false).unwrap();
     assert_eq!(spec.src, "refs/heads/main");

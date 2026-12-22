@@ -208,7 +208,6 @@ def round_trip(root, env):
     try:
         upstream = env["AWS_ENDPOINT_URL"]
         env.update(AWS_ENDPOINT_URL=meter.url, AWS_ENDPOINT_URL_S3=meter.url)
-        run("git", "config", "--local", "crab.directRefGrants", "true", cwd=writer)
         # An effective push rewrite must force Git's complete URL check,
         # before a dry run can claim it would publish to the original URL.
         for key, value in (("remote.origin.pushurl", "crab://crab-test/other"),

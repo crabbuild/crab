@@ -1,4 +1,4 @@
-//! Format 3 stores a full page in the next leaf, keeping its lifetime identical
+//! Format 2 stores a full page in the next leaf, keeping its lifetime identical
 //! to that leaf's. A checkpoint cuts the chain at its exact transaction.
 use super::*;
 use std::collections::BTreeMap;
@@ -39,7 +39,7 @@ impl CapsuleRefState {
         Ok(())
     }
 
-    /// Whether this state belongs to a format-3 publication.
+    /// Whether this state belongs to a format-2 publication.
     pub fn is_linked(&self) -> bool {
         self.prior.is_some()
     }
@@ -63,13 +63,13 @@ impl CapsuleRefState {
         edit: &super::super::CapsuleRefEdit,
         transaction: &str,
         leaf: &CapsulePointer,
-        history: Option<&RefHistory>,
+        history: &RefHistory,
     ) -> Result<Self> {
         let mut state = self.clone();
         state.resolved = None;
         let prior = state.prior.get_or_insert(0);
         if state.frontier.len() == PAGE {
-            if history.and_then(|h| h.0.get(edit.ref_name())) != Some(&state.frontier) {
+            if history.0.get(edit.ref_name()) != Some(&state.frontier) {
                 return Err(contract_error("leaf does not bind the previous ref page"));
             }
             *prior += PAGE as u32;
@@ -132,12 +132,18 @@ async fn page(
 
 #[cfg(feature = "storage")]
 impl CapsuleRefState {
-    async fn suffix(
+    /// Recover the verified leaf suffix for exact physical byte accounting.
+    pub async fn suffix(
         &self,
         layout: &StoreLayout<Store>,
         name: &str,
         base: Option<&str>,
     ) -> Result<Vec<CapsulePointer>> {
+        if base.is_none() && self.checkpoint_transaction_id.is_some() {
+            return Err(contract_error(
+                "ref head names a checkpoint absent from the repository root",
+            ));
+        }
         let mut remaining = self.prior.unwrap_or_default() as usize;
         let mut runs = self.frontier.iter().rev().cloned().collect::<Vec<_>>();
         let mut ids = std::collections::BTreeSet::new();
@@ -192,7 +198,7 @@ impl CapsuleRefState {
     ) -> Result<Self> {
         let base = root.compacted_ref_transactions().get(name);
         if self.transaction_id.is_some() && self.prior.is_none() {
-            return Err(corrupt("format 3 requires a linked ref head"));
+            return Err(corrupt("format 2 requires a linked ref head"));
         }
         if self.transaction_id.is_some() && self.checkpoint_transaction_id.as_ref() != base {
             let suffix = self.suffix(layout, name, base.map(String::as_str)).await?;
@@ -214,7 +220,7 @@ impl CapsuleRefState {
 impl CapsuleRefHead {
     /// Expand only the visible version. Uncommitted and retired versions
     /// cannot keep a missing immutable page on the active read path.
-    pub(in crate::capsule_protocol) async fn resolve_history(
+    pub async fn resolve_history(
         &mut self,
         layout: &StoreLayout<Store>,
         root: &RepositoryRoot,

@@ -1,4 +1,4 @@
-"""Exercise opt-in linked heads and deferred compaction on a private RustFS."""
+"""Exercise format-2 linked heads and deferred compaction on a private RustFS."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -91,7 +91,7 @@ def exercise(root, prefix, meter, env):
     run("git", "add", "crab.toml", ".gitattributes")
     seed = publish_files("seed")
 
-    upgrade = ["crab", "recover", "history", "upgrade-format", "--linked-refs", "--json"]
+    upgrade = ["crab", "recover", "history", "upgrade-format", "--json"]
     # A read replica must not be stranded by a primary-only format change.
     project = writer / "crab.toml"
     original = project.read_text()
@@ -107,21 +107,23 @@ region = "us-west-2"
     before = meter.snapshot()["requests"]
     for flags in ([], ["--apply"]):
         error = json.loads(run(*upgrade, *flags, reject=True))["error"]
-        assert error["code"] == "CRAB-E0050" and "--linked-refs" in error["message"]
+        assert error["code"] == "CRAB-E0050" and "upgrade-format" in error["message"]
     assert meter.snapshot()["requests"] == before
     project.write_text(original)
     preview = json.loads(run(*upgrade))["data"]
-    assert (preview["format"], preview["target_format"]) == (2, 3)
+    assert (preview["format"], preview["target_format"]) == (2, 2)
     applied = json.loads(run(*upgrade, "--apply"))["data"]
-    assert applied["format"] == 3 and preview["repository_id"] == applied["repository_id"]
-    assert preview["ref_epoch"] != applied["ref_epoch"] and tip() == seed
-    print("Upgraded a populated standalone repository with Xet and LFS")
+    assert applied["format"] == 2 and preview["repository_id"] == applied["repository_id"]
+    assert preview["ref_epoch"] == applied["ref_epoch"] and tip() == seed
+    print("Verified format 2 and idempotent upgrade with Xet and LFS")
 
     generation = handoff()
     # Activation must catch up the large objects added after preparation.
     publish_files("during")
     edit("register")
     run(*push)
+    # Start the burst at the checkpoint boundary, after the grant and file uploads.
+    run("crab", "repack", "--json")
     sizes = []
     burst = meter.snapshot(include_paths=False)
     # Cross the old fold and frontier limits, then trigger a background pass.
