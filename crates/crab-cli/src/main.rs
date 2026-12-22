@@ -3274,6 +3274,11 @@ async fn run_cli_stub(
             let _span = tracing::info_span!("recover").entered();
             if let crab::cmd::recover::RecoverCmd::History { command } = &sub {
                 let config = Config::resolve_local()?;
+                if let crab::cmd::history_recovery::HistoryCmd::UpgradeFormat(args) = command
+                    && args.linked_refs
+                {
+                    config.check_linked_ref_authority()?;
+                }
                 if command.applies_restore() || command.applies_prune() || command.applies_upgrade()
                 {
                     crab::replication::ensure_active_active_maintenance_admitted(
