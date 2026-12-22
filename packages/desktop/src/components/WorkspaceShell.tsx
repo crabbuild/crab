@@ -2,7 +2,8 @@ import { Toggle } from "@/components/ui/toggle";
 import { tabVariants } from "@/components/ui/tabs";
 import { ResizableHandle } from "@/components/ui/resizable";
 import clsx from "clsx";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ImperativePanelHandle,
   Panel,
@@ -33,6 +34,13 @@ interface Props {
 const LS_WIDTH_KEY = "crab.sidebarPct";
 const LS_OPEN_KEY = "crab.sidebarOpen";
 
+const ExplorerActions = createContext<HTMLDivElement | null>(null);
+
+export function ExplorerToolbar({ children }: { children: React.ReactNode }) {
+  const target = useContext(ExplorerActions);
+  return target && createPortal(children, target);
+}
+
 /**
  * VS Code-style workspace shell:
  * - Activity bar (48 px) on the far left.
@@ -57,6 +65,7 @@ export function WorkspaceShell({
     SidebarView
   >);
   const group = navigationGroup(activeView);
+  const [explorerActions, setExplorerActions] = useState<HTMLDivElement | null>(null);
   if (group) lastGroupView.current[group] = activeView;
   const [open, setOpen] = useState<boolean>(() => {
     const saved = localStorage.getItem(LS_OPEN_KEY);
@@ -163,6 +172,9 @@ export function WorkspaceShell({
             {VIEW_LABELS[view]}
           </Toggle>
         ))}
+      {activeView === "explorer" && (
+        <div ref={setExplorerActions} className="sticky right-0 ml-auto flex shrink-0 items-center bg-card" />
+      )}
     </nav>
   );
 
@@ -212,7 +224,9 @@ export function WorkspaceShell({
               </div>
             )}
             <div className="flex min-h-0 flex-1 flex-col">
-              {activeContent}
+              <ExplorerActions.Provider value={explorerActions}>
+                {activeContent}
+              </ExplorerActions.Provider>
             </div>
           </Panel>
           <ResizableHandle aria-label="Resize workspace sidebar" className={!sidebarVisible ? "hidden" : undefined} />

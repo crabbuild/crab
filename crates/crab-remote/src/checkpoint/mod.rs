@@ -486,7 +486,17 @@ async fn checkpoint_publication_from_view(
             .map(Box::new),
     );
     checkpoint_phase("catalog", started);
-    publish_checkpoint(layout, view, catalog, maximum_bytes, cancel, observer).await
+    // A foreground push still holds its generation and GC leases. Pin the
+    // publication separately so their futures do not carry the entire root CAS.
+    Box::pin(publish_checkpoint(
+        layout,
+        view,
+        catalog,
+        maximum_bytes,
+        cancel,
+        observer,
+    ))
+    .await
 }
 
 /// Publish one checkpoint from a pinned view with a replacement pointer catalog.

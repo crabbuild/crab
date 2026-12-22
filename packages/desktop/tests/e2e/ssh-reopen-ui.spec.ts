@@ -119,6 +119,7 @@ for (const localNativeAvailable of [true, false]) test(`saved SSH repositories s
     [...fixture.commands][0].stdin.end();
     await page.getByRole("button", { name: "Retry reopening repository", exact: true }).click();
     await expect(page.getByRole("button", { name: "Hydrate to disk", exact: true })).toBeEnabled({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Show revision and filters" }).click();
     await expect(page.getByRole("button", { name: "New File", exact: true })).toBeEnabled();
     await page.getByRole("button", { name: "Hydrate to disk", exact: true }).click();
     await expect(page.getByText(/materialized on disk/)).toBeVisible();
@@ -129,6 +130,7 @@ for (const localNativeAvailable of [true, false]) test(`saved SSH repositories s
     await page.screenshot({ path: test.info().outputPath("ssh-healthy-sibling-recovered.png") });
     await page.getByLabel("Repository list", { exact: true }).getByRole("button", { name: "second-project", exact: true }).click();
     await expect(page.getByRole("button", { name: "Retry reopening repository", exact: true }).locator("..")).toContainText(/repo|git/i);
+    await page.getByRole("button", { name: "Show revision and filters" }).click();
     await expect(page.getByRole("button", { name: "New File", exact: true })).toBeDisabled();
     await page.screenshot({ path: test.info().outputPath("ssh-failed-sibling-retryable.png") });
     renameSync(path.join(second, ".git-offline"), path.join(second, ".git"));
