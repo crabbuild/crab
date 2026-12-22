@@ -69,7 +69,14 @@ export function CreationForm({
         <div className="min-w-0">
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="discussion-title">Title</FieldLabel>
+              <FieldLabel htmlFor="discussion-title" className="font-semibold">
+                <span>
+                  Title
+                  <span className="field-required" aria-hidden="true">
+                    *
+                  </span>
+                </span>
+              </FieldLabel>
               <Input
                 id="discussion-title"
                 autoFocus
