@@ -176,6 +176,37 @@ class ProcessEvidence(unittest.TestCase):
             with self.subTest(flags=flags), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
                 options(self.base + flags)
 
+    def test_external_api_requires_runner_disk_loss_with_same_peer(self):
+        flags = self.base + ["--parallel", "--external-api"]
+        for mode in (["--host-loss"], ["--replace-host", "tmpabc"]):
+            self.assertTrue(options(flags + mode).external_api)
+        for mode in ([], ["--split", "partition", "--api-host", "api"], ["--resume-host", "tmpabc"],
+                     ["--replace-host", "tmpabc", "--new-peer"]):
+            with self.subTest(mode=mode), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                options(flags + mode)
+
+    def test_external_api_must_survive_runner_replacement_and_confirm_shutdown(self):
+        original = "a" * 64
+        for identity, reply, message in (("b" * 64, "stopped", "restarted"), ("", "stopped", "digest"),
+                                         (original, "unknown", "shutdown")):
+            with self.subTest(message=message), patch("sys.stdout", io.StringIO()), \
+                    patch("sys.stdin", io.StringIO(f"{identity}\n{reply}\n")), \
+                    patch("qualify_api.select.select", return_value=([1], [], [])), \
+                    self.assertRaisesRegex(RuntimeError, message):
+                with qualify_api.external("tmpabc", (1, 2, 3), previous=original) as current:
+                    self.assertEqual(current, original)
+                    self.assertEqual(message, "shutdown")
+
+    def test_external_api_connects_to_same_process_before_stopping_it(self):
+        identity = "1" * 64
+        with patch("sys.stdin", io.StringIO(f"{identity}\nstopped\n")), patch("sys.stdout", io.StringIO()) as output, \
+                patch("qualify_api.select.select", return_value=([1], [], [])):
+            with qualify_api.external("tmpabc", (1, 2, 3), previous=identity) as current:
+                self.assertEqual(current, identity)
+                self.assertNotIn("Stop", output.getvalue())
+            self.assertEqual(output.getvalue().splitlines(),
+                             ["Attach external API tmpabc 1 2 3", "Stop external API tmpabc"])
+
     def test_partition_requires_two_running_slots_and_an_independent_api(self):
         flags = ["--split", "partition"]
         required = ["--parallel", "--api-host", "api"]

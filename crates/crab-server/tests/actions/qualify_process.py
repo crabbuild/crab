@@ -312,6 +312,8 @@ def qualify(args, root, log):
     ]))
     containers, networks, volumes = inventory()
     resuming = args.resume_host or args.replace_host
+    split = args.split or args.external_api
+    api_identity = None
     if args.host_loss or resuming:
         with binary.open("rb") as stream:
             binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -338,6 +340,10 @@ def qualify(args, root, log):
     if resuming:
         state = json.loads((root / "interrupted.json").read_bytes())
         previous_children = interrupted_children(state["children"], args.parallel)
+        if bool(state["api"]) != args.external_api:
+            raise ValueError("interrupted API placement does not match")
+        if args.external_api:
+            private, runner_port = state["private"], state["runner"]
         if state["boot"] == boot_id():
             raise RuntimeError("host has not rebooted")
         assert state["bucket"] == args.bucket and state["receipt"] == receipt
@@ -412,7 +418,15 @@ def qualify(args, root, log):
             raise RuntimeError(f"expected server exit {expected}, got {code}")
 
     @contextmanager
-    def serve(*, initial=False, crash=False, partition=False, cold=False, separate=False):
+    def serve(*, initial=False, crash=False, partition=False, cold=False, separate=False, attach=False):
+        nonlocal api_identity
+        if args.external_api:
+            import qualify_api
+            previous = state["api"] if attach else None
+            with qualify_api.external(root.name, (public, private, runner_port), previous=previous) as identity:
+                api_identity = identity
+                yield ready(None)
+            return
         command = [*server, "serve"]
         if args.api_host:
             import qualify_api
@@ -437,7 +451,7 @@ def qualify(args, root, log):
     def ready(process):
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
-            if process.poll() is not None:
+            if process is not None and process.poll() is not None:
                 raise RuntimeError("server startup failed")
             try:
                 listing = request("/api/repos?owner=team&name=project")
@@ -447,7 +461,7 @@ def qualify(args, root, log):
             except (http.client.RemoteDisconnected, ConnectionResetError):
                 # SSH accepts the local connection before the remote HTTP
                 # listener binds. A dropped direct connection still fails.
-                if not args.api_host:
+                if not (args.api_host or args.external_api):
                     raise
                 time.sleep(0.4)
             except urllib.error.URLError:
@@ -557,17 +571,24 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 """)
             if args.parallel:
                 file.write("slots = 2\n")
-    if args.split:
+    if split:
         # Keep the public address occupied by the controller. The runner
         # needs only its own peer address and local data directory.
         runner_cells = root / "runner-cells"
         runner_cells.mkdir()
+        placement = 'placement = "remote"\n'
         runner = peer_config(config.read_text(), private, runner_port)
+        if resuming:
+            # Only the API config survives disk loss. Its placement must
+            # stay remote while the regenerated runner owns the engine.
+            assert runner.endswith(placement)
+            runner = runner.removesuffix(placement)
+        else:
+            with config.open("a") as file:
+                file.write(placement)
         (root / "runner.toml").write_text(runner.replace(json.dumps(str(root / "cells")), json.dumps(str(runner_cells))))
-        with config.open("a") as file:
-            file.write('placement = "remote"\n')
     report = json.loads(execute(*server, "cells", "capacity", "--json", env=storage))
-    assert report["admission"]["actions_slots"] == (0 if args.split else 2 if args.parallel else 1)
+    assert report["admission"]["actions_slots"] == (0 if split else 2 if args.parallel else 1)
     expected_jobs = {"build[0]", "check[0]"}
     if args.parallel:
         expected_jobs.add("verify[0]")
@@ -684,6 +705,8 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 assert current == repo
                 with disk_pressure() if args.startup_pressure else nullcontext():
                     lost_body, lost, previous = dispatch()
+                    if args.external_api:
+                        start_runner(peers)
                     lost_children = active_jobs(previous)
                 if fenced:
                     offset = os.fstat(log.fileno()).st_size
@@ -712,6 +735,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                     await_power_cut(root, dict(
                         boot=boot_id(), daemon=daemon_id(), bridge=default_bridge(), root=str(root),
                         repo=repo, children=sorted(children), port=public, private=private, since=since,
+                        api=api_identity, runner=runner_port,
                         submission=[lost_body, lost, previous], networks=sorted(networks), retained=sorted(retained),
                         bucket=args.bucket, receipt=receipt, binary=binary_digest, volumes=sorted(volumes),
                         config=hashlib.sha256(config.read_bytes()).hexdigest(),
@@ -747,7 +771,11 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             if args.renewal_faults:
                 renewal.deliver()
         else:
-            current = services.enter_context(serve(separate=separate))
+            current = services.enter_context(serve(separate=separate, attach=args.external_api))
+            if args.external_api:
+                # The API retained the original claims. Let the replacement
+                # reconcile them before issuing any fresh dispatch.
+                start_runner(peers)
         assert current == repo
         if interrupted or resuming:
             # Separate the outage and startup from the actual recovery
@@ -1013,6 +1041,8 @@ def options(argv):
     fault.add_argument("--resume-host", metavar="TRIAL", help="resume the printed trial after reboot")
     fault.add_argument("--replace-host", metavar="TRIAL",
                        help="resume on a clean replacement after externally fencing the lost host")
+    parser.add_argument("--external-api", action="store_true",
+                        help="keep an independently supervised API live across runner disk loss")
     parser.add_argument("--new-peer", action="store_true",
                         help="give the fenced host's replacement a different Cellar address")
     args = parser.parse_args(argv)
@@ -1020,6 +1050,8 @@ def options(argv):
         parser.error("--api-host requires --split and a private SSH host alias")
     if args.supervise and not args.storage_partition:
         parser.error("--supervise requires --storage-partition")
+    if args.external_api and (not (args.host_loss or args.replace_host) or args.new_peer):
+        parser.error("--external-api requires --host-loss or --replace-host with the same peer")
     if args.new_peer and not args.replace_host:
         parser.error("--new-peer requires --replace-host")
     for trial in (args.resume_host, args.replace_host):

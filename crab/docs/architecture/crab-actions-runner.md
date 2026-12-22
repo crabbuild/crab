@@ -3833,9 +3833,80 @@ lease.
 | New peer repeat | 1,851 (67) | 33 | 300 | 960 | 115 | 9 | 1,891,194 | 2,716,369 |
 | Split cancellation | 2,357 (60) | 33 | 299 | 1,001 | 115 | 9 | 2,030,024 | 2,568,219 |
 
-Automatic takeover, replacement with a new executor grant, loss of
-a separate runner host and independent physical failure domains
-remain open.
+#### Runner disk loss with a surviving API
+
+Use three disposable Linux VMs. Place the API without a Docker socket on
+one VM. Use the other two as the original and replacement runners in
+[replacement after disk loss](#replacement-after-disk-loss). Install the
+[API helper](../../../crates/crab-server/tests/actions/qualify_api.py),
+server binary and signed catalog as in [independent API and runner VMs](#independent-api-and-runner-vms).
+
+Run the [process probe](../../../crates/crab-server/tests/actions/qualify_process.py)
+with `--external-api --parallel` on both runners, first with `--host-loss`
+and then with `--replace-host TRIAL`. The replacement uses the original
+runner address and grant. Keep the API's lifecycle and storage tunnel
+under an independent controller outside both runners. The usual
+`--api-host` SSH connection would exit with the first runner.
+
+Automate the following exchange over private pipes. Each start or
+attach line ends with the trial name and the public, API peer and runner
+peer ports, in that order. Keep all three ports on loopback. Forward
+the first two from the runner to the API and the third in reverse.
+Bound SSH keepalives on both runner connections. A virtual network
+can retain open sockets after the guest has stopped. Always verify
+power loss and disk disposal independently of SSH.
+
+1. On `Start external API`, send the helper a fresh controller request
+   over pinned SSH. Use the runner's `deployment(root)`, matching
+   absolute paths and verified binary digest, and the API's independent
+   storage endpoint. Set `initial` only for repository setup. Keep the
+   helper's stdin open until shutdown. After readiness, send the probe
+   one line with a lowercase SHA-256 digest. Hash the API boot ID and
+   a newline, then the server PID, a space, the start time in clock
+   ticks (field 22 of `/proc/PID/stat`) and a newline. Sample these
+   directly on the API VM.
+2. At the power-cut signal, follow the same fencing, file transfer and
+   wait requirements as the combined trial. Keep the API running.
+   Verify the process identity and read the original repository through
+   HTTP while neither runner is available.
+3. On `Attach external API`, reconnect the replacement to the **existing**
+   API and send a newly measured digest. A changed identity fails the
+   trial. Require the cancelled submission to release every claim before
+   fresh work starts.
+4. On each `Stop external API`, close the helper's stdin and confirm a
+   clean exit before replying `stopped` on its own line. Expect this
+   after initial setup, after fresh execution and after completed-run
+   replay. On failure the external controller owns shutdown and cleanup.
+
+On 2026-12-21 the first controller timed out waiting for SSH after
+power loss. A direct repository read still returned HTTP 200. Repeat
+testing used a fresh source VM and bucket, with two-second SSH
+keepalives and three missed replies allowed on the runner connections.
+
+Three Linux ARM64 VMs on one Mac ran the `ff519196a75` debug server
+with Cellar 0.3.0 and test keys. The API had two CPUs, 8 GiB of RAM
+and a 6,400 MiB service limit. Each runner had four CPUs, 14 GiB of RAM
+and an 11,520 MiB service limit.
+
+| Milestone | Seconds from launch |
+| --- | ---: |
+| Both gVisor sandbox IDs still active | 54.0 |
+| Power cut returned | 55.2 |
+| Source VM and disks absent | 64.5 |
+| Replacement attached to the original API process | 163.3 |
+| Private runner ready | 166.1 |
+| Original cancellation replayed with no claims or artifacts | 177.7 |
+| Two fresh commands running together | 202.0 |
+| Three completed jobs and eight log pages restored after restart | 350.4 |
+| 300,206-byte ZIP and bridge reuse verified | 351.7 |
+
+The same API process served eight repository reads without a runner.
+No sandbox started during recovery. Exactly three fresh sandboxes ran,
+leaving no job cgroups, containers or volumes. All 71 RustFS health
+samples passed through 353.1 seconds. The meter recorded one HTTP 502
+on a PUT among 7,124 requests. Neither role logged a Cell ingress
+failure. This covers external fencing with the same grant. Automatic
+failover, grant replacement and independent physical hosts remain open.
 
 #### Restore a completed run from object storage
 
@@ -5295,8 +5366,10 @@ The following gates remain open after the Phase 0 probes.
 The [retained checkout trial](#retained-checkout-across-process-restart)
 passed with test keys on one host and on [independent VMs](#independent-api-and-runner-vms).
 The [private runner loss trial](#private-peer-interruption-and-recovery)
-recovered on Cellar 0.3.0. Hold split deployment until the adapter
-tests pass under load and independent host failures are qualified.
+recovered on Cellar 0.3.0. A [separate runner disk loss](#runner-disk-loss-with-a-surviving-api)
+test kept the API live with external fencing. Hold split deployment
+until the adapter tests pass under load and independent physical
+host failures are qualified.
 
 Update this gate ledger with exact released dependencies and retained evidence as
 implementation lands. Phase acceptance remains incomplete until its stated
