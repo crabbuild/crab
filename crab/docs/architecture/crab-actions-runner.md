@@ -913,6 +913,8 @@ and uncertain-write contract.
 | `runs/{run}/cancel` POST | Persist versioned cancellation |
 | `runs/{run}/rerun` POST | New attempt for the retained original inputs |
 | `runs/{run}/jobs/{job}/logs` GET | Cursor-based verified output |
+| `caches` GET | Paged published cache entries and repository quota, for writers |
+| `caches/{cache}` DELETE | Expire one published entry so its key can be saved again |
 
 The browser sends the displayed attempt on every log page, artifact download
 and cancellation. Run detail and artifact requests default to the latest

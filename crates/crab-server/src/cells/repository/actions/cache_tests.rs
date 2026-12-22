@@ -3,9 +3,11 @@ use crate::{
     app,
     cells::action_artifacts,
     server::management::action_sources,
-    tests::{auth_state::DelayedAuth, http::Harness},
+    tests::{auth_state::DelayedAuth, git, http::Harness},
 };
+use axum::http::{Method, StatusCode, header};
 use bytes::Bytes;
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
 fn entry(repository: Uuid, key: &str) -> Entry {
@@ -127,10 +129,44 @@ fn capacity(ctx: &mut Transaction<'_>, repo: Uuid, bytes: u64) -> Result<()> {
     Ok(())
 }
 
+fn removal(ctx: &mut Transaction<'_>, repo: Uuid) -> Result<()> {
+    let request = query("linux-1");
+    let old = entry(repo, "linux-1");
+    let remove = |ctx: &mut Transaction<'_>, epoch| {
+        let id = old.archive.id;
+        caches::Remove::execute(ctx, caches::Remove { epoch, id })
+    };
+    assert!(matches!(remove(ctx, 1)?, MutationResult::Success(false)));
+    assert!(reserve(ctx, &old)?);
+    assert!(matches!(remove(ctx, 1)?, MutationResult::Success(false)));
+    publish(ctx, old.source, 0, &[old.archive.id])?;
+    assert!(find(ctx, "main", &request, ctx.now_ms() + 600_000)?.is_some());
+    retire(ctx, old.source)?;
+    assert!(matches!(remove(ctx, 2)?, MutationResult::Success(false)));
+    assert!(matches!(remove(ctx, 1)?, MutationResult::Success(true)));
+    assert!(matches!(remove(ctx, 1)?, MutationResult::Success(false)));
+    assert!(find(ctx, "main", &request, 0)?.is_none());
+    // The key is free at once, but an active restore keeps its object.
+    let new = entry(repo, "linux-1");
+    assert!(reserve(ctx, &new)?);
+    publish(ctx, new.source, 0, &[new.archive.id])?;
+    assert!(due(ctx)?.is_none());
+    ctx.query("UPDATE actions_cache SET held=0", &[])?;
+    rearm(ctx)?;
+    assert_eq!(due(ctx)?.unwrap().id, old.archive.id);
+    assert_eq!(
+        find(ctx, "main", &request, 0)?.unwrap().archive.id,
+        new.archive.id
+    );
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 pub(in crate::cells::repository) enum Exercise {
     Matching(Uuid),
     Capacity(Uuid, u64),
+    Removal(Uuid),
+    Save(Entry, bool),
     Abandon(Entry),
     Count,
 }
@@ -145,6 +181,13 @@ impl Mutation for Exercise {
         match input {
             Self::Matching(repo) => matching(ctx, repo)?,
             Self::Capacity(repo, bytes) => capacity(ctx, repo, bytes)?,
+            Self::Removal(repo) => removal(ctx, repo)?,
+            Self::Save(item, published) => {
+                assert!(reserve(ctx, &item)?);
+                if published {
+                    publish(ctx, item.source, 0, &[item.archive.id])?;
+                }
+            }
             Self::Abandon(item) => {
                 assert!(reserve(ctx, &item)?);
                 retire(ctx, item.source)?;
@@ -171,6 +214,123 @@ async fn cache_index_preserves_exact_matches_prefix_order_and_first_success() {
         .await;
     crate::tests::server::close(&server).await;
     assert_eq!(result.unwrap().output, 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removal_frees_the_key_and_waits_for_active_restores() {
+    let server = crate::tests::server::fixture().await;
+    let repo = server.repositories.values()[0].id;
+    let result = server
+        .cells()
+        .unwrap()
+        .command::<Exercise>(
+            repo,
+            app::mutation_identity().unwrap(),
+            Exercise::Removal(repo),
+        )
+        .await;
+    crate::tests::server::close(&server).await;
+    assert_eq!(result.unwrap().output, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writers_page_and_remove_caches_that_readers_cannot_see() {
+    const ROUTE: &str = "/api/repos/team/private/actions";
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let send = async |method, path: &str, cookie: &str, body| {
+        let response = h.write(method, path, cookie, body).await;
+        response.error_for_status().unwrap().json::<Value>().await
+    };
+    let rules = "/api/repos/team/private/settings/branch-protections";
+    let body = json!({"expected_version":0,"rules":[]});
+    send(Method::PUT, rules, &alice, body).await.unwrap();
+    let body = json!({"owner":"team","repository":"private","access":"write"});
+    let token = send(Method::POST, "/api/git-token", &alice, body).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git::success(path, &["init", "--initial-branch=main", "."]).await;
+    std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
+    let workflow =
+        "on: workflow_dispatch\njobs: {ci: {runs-on: ubuntu-latest, steps: [{run: make}]}}\n";
+    std::fs::write(path.join(".github/workflows/ci.yml"), workflow).unwrap();
+    git::success(path, &["add", "."]).await;
+    git::success(path, &["commit", "-m", "ci"]).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let token = token.unwrap()["token"].as_str().unwrap().to_owned();
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+    let commit = git::success(path, &["rev-parse", "HEAD"]).await;
+    let body = json!({"submission_id":Uuid::now_v7(),"expected_commit":commit});
+    let dispatch = format!("{ROUTE}/workflows/ci.yml/dispatch");
+    let accepted = send(Method::POST, &dispatch, &alice, body).await.unwrap();
+    let source: Key = serde_json::from_value(accepted["run"]["key"].clone()).unwrap();
+
+    let repo = h.server.repositories.values()[0].clone();
+    let cell = app::repository_cell(&h.server, &repo).unwrap();
+    let save = async |key, published| {
+        let mut item = entry(repo.id, key);
+        item.source = source;
+        item.epoch = repo.ownership_epoch;
+        let id = item.archive.id;
+        cell.client
+            .command::<Exercise>(
+                repo.id,
+                app::mutation_identity().unwrap(),
+                Exercise::Save(item, published),
+            )
+            .await
+            .unwrap();
+        id
+    };
+    save("npm-1", true).await;
+    let second = save("npm-2", true).await;
+    save("npm-3", true).await;
+    let hidden = save("npm-4", false).await;
+    let page = async |query: &str| h.json(&format!("{ROUTE}/caches{query}"), &alice).await;
+    let keys = |page: &Value| -> Vec<String> {
+        let caches = page["caches"].as_array().unwrap();
+        let key = |cache: &Value| cache["key"].as_str().unwrap().to_owned();
+        caches.iter().map(key).collect()
+    };
+    let first = page("?limit=2").await;
+    assert_eq!(keys(&first), ["npm-3", "npm-2"]);
+    assert_eq!(
+        first["caches"][0]["run"],
+        json!({"id":source.run,"attempt":1,"path":".github/workflows/ci.yml",
+            "event":"workflow_dispatch","reference":"refs/heads/main"})
+    );
+    let last = page(&format!("?limit=2&before={}", first["next"])).await;
+    assert_eq!(keys(&last), ["npm-1"]);
+    assert!(last["next"].is_null());
+    let remove = async |id: Uuid, cookie: &str| {
+        let path = format!("{ROUTE}/caches/{id}");
+        h.write(Method::DELETE, &path, cookie, json!({}))
+            .await
+            .status()
+    };
+    assert_eq!(remove(hidden, &alice).await, StatusCode::NOT_FOUND);
+    assert_eq!(remove(second, &alice).await, StatusCode::NO_CONTENT);
+    assert_eq!(remove(second, &alice).await, StatusCode::NOT_FOUND);
+    let rest = page("").await;
+    assert_eq!(keys(&rest), ["npm-3", "npm-1"]);
+    // The quota stays charged until storage confirms the delete.
+    assert_eq!(
+        rest["usage"],
+        json!({"entries":4,"bytes":28,"max_entries":512,"max_bytes":5_368_709_120_u64})
+    );
+
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let read = h
+        .http
+        .get(format!("{}{ROUTE}/caches", h.origin))
+        .header(header::COOKIE, &bob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::FORBIDDEN);
+    assert_eq!(remove(second, &bob).await, StatusCode::FORBIDDEN);
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

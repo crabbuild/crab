@@ -43,6 +43,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == actions::cache::Reserve::ID
         || id == actions::cache::Find::ID
         || id == actions::cache::Collect::ID
+        || id == actions::caches::Remove::ID
         || id == actions::reports::Report::ID
         || id == actions::retention::Expire::ID
         || id == actions::push::Resolve::ID
@@ -374,6 +375,7 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::cache::Find::ID => invoke_mutation::<actions::cache::Find>(context, input),
         actions::cache::Collect::ID => invoke_mutation::<actions::cache::Collect>(context, input),
         actions::cache::Reserve::ID => invoke_mutation::<actions::cache::Reserve>(context, input),
+        actions::caches::Remove::ID => invoke_mutation::<actions::caches::Remove>(context, input),
         actions::reports::Report::ID => invoke_mutation::<actions::reports::Report>(context, input),
         actions::permits::ExecutorPermit::ID => {
             invoke_mutation::<actions::permits::ExecutorPermit>(context, input)
@@ -777,6 +779,7 @@ pub(in crate::cells) fn dispatch_read(
         actions::Receipt::ID => invoke_read::<actions::Receipt>(context, input),
         actions::Submission::ID => invoke_read::<actions::Submission>(context, input),
         actions::History::ID => invoke_read::<actions::History>(context, input),
+        actions::caches::List::ID => invoke_read::<actions::caches::List>(context, input),
         actions::rerun::Attempt::ID => invoke_read::<actions::rerun::Attempt>(context, input),
         actions::Lookup::ID => invoke_read::<actions::Lookup>(context, input),
         actions::permits::Authority::ID => {

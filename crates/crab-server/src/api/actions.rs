@@ -766,6 +766,67 @@ pub(super) async fn logs(
     Ok(Json(value).into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CachePage {
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+// A key can carry step output that the logs redact. Show it only to writers.
+pub(super) async fn caches(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(path): Path<(String, String)>,
+    axum::extract::Query(page): axum::extract::Query<CachePage>,
+) -> Result<Json<Value>> {
+    let repo = app::repository(&server, &principal, &path)?;
+    writer(&server, &principal, &repo).await?;
+    let limit = page.limit.unwrap_or(20);
+    if !(1..=20).contains(&limit) {
+        return Err(Error::Invalid("Request 1 to 20 caches"));
+    }
+    let request = queue::caches::List {
+        epoch: repo.ownership_epoch,
+        before: page.before,
+        limit,
+    };
+    let cell = app::repository_cell(&server, &repo)?;
+    let value = app::query_output(
+        cell.client
+            .query::<queue::caches::List>(repo.id, None, request)
+            .await,
+    )?;
+    let member = reauthorize(&server, &principal, &path, &repo).await?;
+    if !member.principal.can_write(repo.id) {
+        return Err(Error::Forbidden);
+    }
+    Ok(Json(value))
+}
+
+pub(super) async fn remove_cache(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+) -> Result<StatusCode> {
+    let repo = app::repository(&server, &principal, &(owner, name))?;
+    authorize(&server, &principal, &repo).await?;
+    let request = queue::caches::Remove {
+        epoch: repo.ownership_epoch,
+        id,
+    };
+    let cell = app::repository_cell(&server, &repo)?;
+    let removed = app::command_output(
+        cell.client
+            .command::<queue::caches::Remove>(repo.id, app::mutation_identity()?, request)
+            .await,
+    )?;
+    if !removed {
+        return Err(Error::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(super) async fn artifact(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,

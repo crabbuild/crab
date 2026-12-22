@@ -983,8 +983,7 @@ Open **Actions → Artifacts** to browse each run's latest attempt, five runs
 per page. Filter the page by archive name, title, workflow path or commit.
 Sort by size or expiration, copy a SHA-256 digest, or download a ZIP.
 Open an individual run to browse earlier attempts. Archives expire on their
-original schedule. **Caches** reports that the native catalog currently
-has no `actions/cache` service.
+original schedule.
 Check the ZIP against the displayed SHA-256. Repository readers can fetch
 the same bytes with
 `GET /api/repos/{owner}/{name}/actions/runs/{run}/artifacts/{artifact}?attempt=N`.
@@ -1099,6 +1098,21 @@ holds to end. Abandoned saves and losing writers become eligible immediately
 after retirement. Deletion closes the entry to new readers. Quota remains
 charged through retries until storage deletion and billing cleanup succeed.
 If no entry is safe to evict, a new save may be skipped at the hard limit.
+
+Writers can list saved entries with
+`GET /api/repos/{owner}/{name}/actions/caches`. Each entry in `caches` has an
+`id`, `key`, ZIP `bytes`, `last_used_ms`, `expires_ms` and the `run` that saved
+it, or null if that run is gone. `usage` counts every reservation toward the
+limits, including unfinished saves and pending deletes. Entries are newest
+first. Pass a non-null `next` as `before` to continue. The optional `limit`
+accepts 1–20 and defaults to 20. Readers get 403, because a key can contain
+step output that logs redact.
+
+To save a key again before it expires, remove its entry with
+`DELETE /api/repos/{owner}/{name}/actions/caches/{id}`. HTTP 204 means later
+jobs miss and can save the key. Restores that already selected the entry
+finish normally. Repeating the request returns 404. The **Caches** page in the
+browser does not list entries yet.
 
 #### Execution logs
 

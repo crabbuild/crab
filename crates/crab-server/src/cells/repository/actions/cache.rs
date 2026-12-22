@@ -11,8 +11,8 @@ use SqlValue::{Blob, Integer, Text};
 
 const INSTALLED: &str = "actions/v1/cache-installed";
 const WAKE: &str = "actions/v1/cache-wake";
-const MAX_ENTRIES: u64 = 512;
-const MAX_BYTES: u64 = 5 << 30;
+pub(super) const MAX_ENTRIES: u64 = 512;
+pub(super) const MAX_BYTES: u64 = 5 << 30;
 // Leave room for the two enrolled jobs to finish all eight steps while
 // storage deletes drain. The hard limits continue to include each delete.
 const HEADROOM: u64 = (JOB_LIMIT * 8) as u64;
@@ -76,7 +76,7 @@ fn authorize(ctx: &mut Transaction<'_>, assignment: Assignment) -> Result<()> {
     Ok(())
 }
 
-fn installed(ctx: &Transaction<'_>) -> Result<bool> {
+pub(super) fn installed(ctx: &Transaction<'_>) -> Result<bool> {
     Ok(ctx.document(INSTALLED)?.unwrap_or(false))
 }
 
@@ -289,7 +289,7 @@ pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
     ctx.document(WAKE)
 }
 
-fn rearm(ctx: &Transaction<'_>) -> Result<()> {
+pub(super) fn rearm(ctx: &Transaction<'_>) -> Result<()> {
     // Pressure can select only retired, unheld entries. Exclude scheduled
     // deletes from the pressure calculation so retries cannot empty a cache.
     let pending = ctx.query(
