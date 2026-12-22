@@ -1,4 +1,4 @@
-//! A manual rerun advances one logical run and reuses its original source roots.
+//! A rerun advances one logical run and reuses its original source roots.
 use super::*;
 
 fn archive(key: Key) -> String {
@@ -44,6 +44,22 @@ impl Read for Attempt {
     }
 }
 
+// An event's run reports through a check that newer runs share. Repeat it only
+// while it still owns that check, so an old result cannot replace a newer one.
+fn selected(ctx: &Transaction<'_>, entry: &Entry) -> Result<bool> {
+    let run = &entry.run;
+    let Some(check) = entry.check else {
+        return Ok(!run.automatic());
+    };
+    if native::owned(ctx, run, check)?.is_none() {
+        return Ok(false);
+    }
+    match &run.pull {
+        Some(origin) => Ok(pull::subject(ctx, origin, run.event)?.is_some()),
+        None => Ok(true),
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Rerun {
     pub binding: Binding,
@@ -77,7 +93,6 @@ impl Mutation for Rerun {
         if run.key != previous
             || run.key.repository != binding.repository
             || run.owner_epoch != binding.owner_epoch
-            || run.automatic()
             || !prior.finished()
             || prior.pending
             || !prior.executing.is_empty()
@@ -88,6 +103,7 @@ impl Mutation for Rerun {
             || run.source_expires_ms <= now
             || !plan.matches_catalog()
             || plan.digest()? != run.plan_digest
+            || !selected(ctx, &prior)?
         {
             return conflict();
         }
@@ -125,6 +141,17 @@ impl Mutation for Rerun {
         ctx.put_document(&archive(previous), &prior)?;
         ledger.queued += 1;
         ctx.put_document(STATE, &ledger)?;
-        Admit::queue(ctx, binding, run, plan, prior.revision, replay)
+        let decision = Admit::queue(ctx, binding, run, plan, prior.revision, replay)?;
+        if let MutationResult::Success(Decision::Accepted(run)) = &decision
+            && run.automatic()
+        {
+            // The merge gate and queue cancellation find a run by its event.
+            // Keep the event's own binding and select the attempt it now names.
+            let key = automatic_receipt(run.event);
+            let mut saved = ctx.document::<Saved>(&key)?.ok_or(Error::RequestConflict)?;
+            saved.run = (**run).clone();
+            ctx.put_document(&key, &saved)?;
+        }
+        Ok(decision)
     }
 }

@@ -1,0 +1,603 @@
+//! Follow automatic runs through one native Repository Cell.
+use super::*;
+use crate::actions::{
+    Planned,
+    plan::{Event, Plan, fixture_event},
+};
+use crate::cells::{
+    application,
+    enrollment::Enrollment,
+    repository::{
+        CreatePull, CreatePullInput, CreatePullOutcome, MergeMethod, PullRecord, PullState,
+        RepositoryAuthor, UpdatePull, UpdatePullInput, UpdatePullOutcome, checks::required,
+        pull_auto_merge as merge_queue,
+    },
+    runtime, unix_now_ms,
+};
+use ed25519_dalek::SigningKey;
+use serde_json::json;
+use std::sync::Arc;
+
+const BRANCH: &str = "refs/heads/main";
+const TOPIC: &str = "refs/heads/topic";
+const PATH: &str = ".github/workflows/ci.yml";
+
+fn oid(digit: char) -> String {
+    digit.to_string().repeat(40)
+}
+
+fn transaction() -> String {
+    "d".repeat(64)
+}
+
+fn plan(event: Event) -> Plan {
+    let source = r#"on: [push, pull_request, merge_group]
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps: [{run: "echo ${{ github.event_name }}"}]
+"#;
+    fixture_event(source, event).unwrap()
+}
+
+fn push_plan() -> Plan {
+    plan(Event::Push {
+        branch: "main".into(),
+        changed_paths: None,
+    })
+}
+
+fn pull_plan() -> Plan {
+    plan(Event::PullRequest {
+        base: "main".into(),
+        activity: "opened".into(),
+        changed_paths: None,
+    })
+}
+
+fn group_plan() -> Plan {
+    plan(Event::MergeGroup {
+        base: "main".into(),
+    })
+}
+
+fn person(name: &str) -> RepositoryAuthor {
+    RepositoryAuthor {
+        issuer: "https://identity.test".into(),
+        subject: name.into(),
+        name: name.into(),
+    }
+}
+
+fn identity(name: &str) -> IdentityKey {
+    let RepositoryAuthor {
+        issuer, subject, ..
+    } = person(name);
+    IdentityKey { issuer, subject }
+}
+
+fn receipt(ctx: &Transaction<'_>, event: Uuid) -> Result<Saved> {
+    Ok(ctx.document(&automatic_receipt(event))?.unwrap())
+}
+
+// Settle the selected attempt in the order its ActionRun reports it.
+fn finish(ctx: &mut Transaction<'_>, event: Uuid, status: &str) -> Result<Run> {
+    let run = receipt(ctx, event)?.run;
+    let demand = Demand {
+        key: run.key,
+        ready: BTreeSet::new(),
+    };
+    acknowledged(ctx, demand, run.queued_ms, None)?;
+    let number = check(ctx, &run)?;
+    native::publish(ctx, &run, number, native::Phase::Running)?;
+    Finish::execute(ctx, (run.clone(), status.into()))?;
+    Ok(run)
+}
+
+fn check(ctx: &mut Transaction<'_>, run: &Run) -> Result<u64> {
+    let entry = Lookup::execute(ctx, run.key.run)?.unwrap();
+    Ok(entry.check.unwrap())
+}
+
+fn rerun(ctx: &mut Transaction<'_>, previous: &Run, plan: Plan) -> Result<Option<Run>> {
+    let submission = Uuid::now_v7();
+    let binding = Binding {
+        repository: previous.key.repository,
+        owner_epoch: previous.owner_epoch,
+        actor: identity("writer"),
+        submission,
+        fingerprint: "f".repeat(64),
+    };
+    let request = rerun::Rerun {
+        binding: binding.clone(),
+        previous: previous.key,
+        plan,
+        replay: Replay::default(),
+    };
+    let run = match rerun::Rerun::execute(ctx, request)? {
+        MutationResult::Success(Decision::Accepted(run)) => *run,
+        MutationResult::Rejected(Decision::Conflict) => return Ok(None),
+        _ => panic!("unexpected rerun decision"),
+    };
+    assert_eq!(run.key.run, previous.key.run);
+    assert_eq!(run.key.attempt, previous.key.attempt + 1);
+    // The writer's submission and the event both resolve to the new attempt.
+    let lookup = Receipt {
+        repository: binding.repository,
+        owner_epoch: binding.owner_epoch,
+        actor: binding.actor.clone(),
+        submission,
+    };
+    assert_eq!(Receipt::execute(ctx, lookup)?, Some(run.key));
+    let selected = receipt(ctx, run.event)?;
+    assert!(selected.run == run);
+    assert_eq!(selected.binding.submission, run.event);
+    assert_ne!(selected.binding.actor, binding.actor);
+    Ok(Some(run))
+}
+
+fn pushes(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let publish = |ctx: &mut Transaction<'_>| {
+        let submission = Uuid::now_v7();
+        let push = push::Push {
+            binding: Binding {
+                repository,
+                owner_epoch: 1,
+                actor: identity("pusher"),
+                submission,
+                fingerprint: ctx.executor.unwrap().automatic_policy().unwrap().enrollment,
+            },
+            origin: push::Origin {
+                plan: "e".repeat(64),
+                previous: None,
+                comparison: None,
+            },
+            reference: BRANCH.into(),
+            commit: oid('a'),
+            path: PATH.into(),
+        };
+        push::reserve(ctx, &push)?;
+        push::published(ctx, push, transaction())?;
+        let planned = Planned {
+            plan: push_plan(),
+            revision: None,
+        };
+        let resolve = push::Resolve {
+            event: submission,
+            transaction: transaction(),
+            outcome: push::Outcome::Planned(Some(Box::new(planned))),
+        };
+        push::Resolve::execute(ctx, resolve)?;
+        Ok::<_, Error>(submission)
+    };
+    let event = publish(ctx)?;
+    let queued = receipt(ctx, event)?.run;
+    assert!(rerun(ctx, &queued, push_plan())?.is_none());
+    let first = finish(ctx, event, "failure")?;
+    let number = check(ctx, &first)?;
+    let failed = native::owned(ctx, &first, number)?.unwrap();
+    assert_eq!((failed.status, failed.conclusion), (2, Some(2)));
+
+    let second = rerun(ctx, &first, push_plan())?.unwrap();
+    assert_eq!(check(ctx, &second)?, number);
+    let queued = native::owned(ctx, &second, number)?.unwrap();
+    assert_eq!((queued.status, queued.conclusion), (0, None));
+    assert!(queued.version > failed.version);
+    finish(ctx, event, "success")?;
+    let passed = native::owned(ctx, &second, number)?.unwrap();
+    assert_eq!(passed.conclusion, Some(native::SUCCESS));
+
+    // Publishing the same commit again gives its check to a new run.
+    let newer = publish(ctx)?;
+    assert!(rerun(ctx, &second, push_plan())?.is_none());
+    let newer = finish(ctx, newer, "failure")?;
+    assert_eq!(check(ctx, &newer)?, number);
+    assert!(rerun(ctx, &second, push_plan())?.is_none());
+    assert!(rerun(ctx, &newer, push_plan())?.is_some());
+    finish(ctx, newer.event, "success")?;
+    Ok(())
+}
+
+fn open(ctx: &mut Transaction<'_>) -> Result<PullRecord> {
+    let input = CreatePullInput {
+        metadata: Default::default(),
+        code_owner_requests: Default::default(),
+        draft: false,
+        submission_id: *Uuid::now_v7().as_bytes(),
+        author: person("author"),
+        title: "Change".into(),
+        body: String::new(),
+        base_ref: BRANCH.into(),
+        base_oid: oid('a'),
+        head_ref: TOPIC.into(),
+        head_repository: None,
+        head_oid: oid('b'),
+    };
+    let MutationResult::Success(CreatePullOutcome::Created(pull)) =
+        CreatePull::execute(ctx, input)?
+    else {
+        panic!("pull request was not created");
+    };
+    Ok(*pull)
+}
+
+fn edit(
+    ctx: &mut Transaction<'_>,
+    pull: &PullRecord,
+    title: Option<String>,
+    state: Option<PullState>,
+) -> Result<PullRecord> {
+    let input = UpdatePullInput {
+        number: pull.number,
+        actor: person("author"),
+        can_triage: true,
+        version: pull.version,
+        title,
+        body: None,
+        state,
+        reopen_comparison: None,
+        label_ids: None,
+        assignees: None,
+    };
+    let MutationResult::Success(UpdatePullOutcome::Updated(pull)) =
+        UpdatePull::execute(ctx, input)?
+    else {
+        panic!("pull request was not updated");
+    };
+    Ok(*pull)
+}
+
+fn admit(
+    ctx: &mut Transaction<'_>,
+    event: Uuid,
+    commit: String,
+    parents: Option<gate::Parents>,
+    plan: Plan,
+) -> Result<()> {
+    let prepare = pull::Step::Prepare(commit.clone());
+    let publish = pull::Step::Published {
+        commit,
+        transaction: transaction(),
+        parents,
+        plan: Some(Box::new(Planned {
+            plan,
+            revision: None,
+        })),
+    };
+    for (step, waiting) in [(prepare, true), (publish, false)] {
+        assert!(matches!(
+            pull::Resolve::execute(ctx, pull::Resolve { event, step })?,
+            MutationResult::Success(more) if more == waiting
+        ));
+    }
+    Ok(())
+}
+
+fn evidence(
+    ctx: &mut Transaction<'_>,
+    pull: &PullRecord,
+    workflow: Uuid,
+    parents: &gate::Parents,
+    queue: Option<queue::Publication>,
+) -> Result<gate::Evidence> {
+    let candidate = queue.as_ref().map(|queue| queue.commit.clone());
+    let queued = candidate.is_some();
+    let input = required::Input {
+        head: pull.head_oid.clone(),
+        pull: pull.number,
+        candidate,
+        contexts: Vec::new(),
+        workflows: vec![workflow],
+        comparison: Some(gate::Comparison {
+            epoch: 1,
+            version: pull.version,
+            base: pull.base_oid.clone(),
+            parents: parents.clone(),
+            queue,
+        }),
+        connections: Vec::new(),
+        pipelines: Vec::new(),
+    };
+    gate::select(ctx, &input, queued)
+}
+
+// Return the run and check that the merge gate selects for a pull request.
+fn gate(
+    ctx: &mut Transaction<'_>,
+    pull: &PullRecord,
+    workflow: Uuid,
+    parents: &gate::Parents,
+    queue: Option<queue::Publication>,
+) -> Result<(Uuid, Option<u8>)> {
+    match evidence(ctx, pull, workflow, parents, queue)? {
+        gate::Evidence::Current { run, check, .. } => Ok((run, check.conclusion)),
+        gate::Evidence::Blocked(reason) => panic!("{reason}"),
+        gate::Evidence::Needed(_) => panic!("the queue candidate has no run"),
+    }
+}
+
+fn parents() -> Result<gate::Parents> {
+    let transactions = json!({"base":"1".repeat(64),"head":"2".repeat(64)});
+    Ok(serde_json::from_value(transactions)?)
+}
+
+fn pulls(ctx: &mut Transaction<'_>, workflow: Uuid) -> Result<()> {
+    let parents = parents()?;
+    let opened = open(ctx)?;
+    let event = latest(ctx, &opened)?;
+    admit(ctx, event, oid('c'), Some(parents.clone()), pull_plan())?;
+    let first = finish(ctx, event, "failure")?;
+    let id = first.key.run;
+    assert_eq!(gate(ctx, &opened, workflow, &parents, None)?, (id, Some(2)));
+
+    // A title edit advances the pull request without changing its commits.
+    let current = edit(ctx, &opened, Some("Retitled".into()), None)?;
+    assert!(rerun(ctx, &first, pull_plan())?.is_some());
+    assert_eq!(gate(ctx, &current, workflow, &parents, None)?, (id, None));
+    let second = finish(ctx, event, "success")?;
+    let success = (id, Some(native::SUCCESS));
+    assert_eq!(gate(ctx, &current, workflow, &parents, None)?, success);
+
+    // The queue starts its candidate from the event's own receipt, so a rerun
+    // must leave that receipt usable.
+    let job = merge_queue::Job {
+        pull: current.number,
+        id: Uuid::now_v7(),
+        actor: person("author"),
+        base_ref: BRANCH.into(),
+        head_ref: TOPIC.into(),
+        head_repository: None,
+        head_oid: current.head_oid.clone(),
+        tracked_head: None,
+        initial_base_oid: current.base_oid.clone(),
+        initial_version: current.version,
+        generation: 0,
+        queue_method_revision: 0,
+        comparison_revision: None,
+        method: MergeMethod::MergeCommit,
+        message: String::new(),
+        when_ready: false,
+        queue: None,
+    };
+    let id = job.id;
+    let arm = merge_queue::Change::Arm {
+        version: current.version,
+        job: Box::new(job),
+        queue: true,
+        configured_queue_required: true,
+        ruleset_queue_required: true,
+    };
+    let test = merge_queue::Change::Test {
+        pull: current.number,
+        id,
+        attempt: merge_queue::QueueTest {
+            request_id: Uuid::now_v7(),
+            version: current.version,
+            base_oid: current.base_oid.clone(),
+            previous_oid: None,
+            order_revision: 0,
+        },
+        configured_queue_required: true,
+        ruleset_queue_required: true,
+    };
+    let disarm = merge_queue::Change::Disarm {
+        pull: current.number,
+        id,
+        reason: merge_queue::Stop::ChecksFailed,
+        front_revision: None,
+    };
+    let change = |ctx: &mut Transaction<'_>, change| {
+        assert!(matches!(
+            merge_queue::Edit::execute(ctx, change)?,
+            MutationResult::Success(merge_queue::Outcome::Saved)
+        ));
+        Ok::<_, Error>(())
+    };
+    change(ctx, arm)?;
+    change(ctx, test)?;
+    let publication = queue::Publication {
+        commit: oid('e'),
+        transaction: transaction(),
+        prefix: current.base_oid.clone(),
+    };
+    let select = |ctx: &mut Transaction<'_>| {
+        queue::select(
+            ctx,
+            current.number,
+            current.version,
+            workflow,
+            &current.head_oid,
+            &publication,
+        )
+    };
+    let queue::Selection::Needed(request) = select(ctx)? else {
+        panic!("the queue candidate needs a run");
+    };
+    queue::Request::execute(ctx, request)?;
+    let queue::Selection::Current(group, _) = select(ctx)? else {
+        panic!("the queue candidate was not reserved");
+    };
+    admit(
+        ctx,
+        group,
+        publication.commit.clone(),
+        Some(parents.clone()),
+        group_plan(),
+    )?;
+    let failed = finish(ctx, group, "failure")?;
+    assert!(rerun(ctx, &failed, group_plan())?.is_some());
+    let candidate = finish(ctx, group, "success")?;
+    let selected = gate(ctx, &current, workflow, &parents, Some(publication.clone()))?;
+    assert_eq!(selected, (candidate.key.run, Some(native::SUCCESS)));
+    assert_eq!(gate(ctx, &current, workflow, &parents, None)?, success);
+    change(ctx, disarm)?;
+    assert!(rerun(ctx, &candidate, group_plan())?.is_none());
+
+    // The head result outlives the queue entry, but not the open pull request.
+    let closed = edit(ctx, &current, None, Some(PullState::Closed))?;
+    assert!(rerun(ctx, &second, pull_plan())?.is_none());
+    assert_eq!(closed.state, PullState::Closed);
+    Ok(())
+}
+
+fn latest(ctx: &Transaction<'_>, pull: &PullRecord) -> Result<Uuid> {
+    let latest = ctx.document::<(Uuid, Option<Uuid>)>(&pull::latest(pull.number))?;
+    Ok(latest.unwrap().0)
+}
+
+fn capture(ctx: &Transaction<'_>, base: char, head: Option<char>) -> Result<Uuid> {
+    let push = Uuid::now_v7();
+    let changes = refresh::Changes {
+        enrollment: ctx.executor.unwrap().automatic_policy().unwrap().enrollment,
+        base: oid(base),
+        heads: head
+            .map(|head| (TOPIC.into(), oid(head)))
+            .into_iter()
+            .collect(),
+    };
+    refresh::capture(ctx, push, changes)?;
+    Ok(push)
+}
+
+// The base and head that the latest event is waiting to test.
+fn waiting(ctx: &Transaction<'_>, pull: &PullRecord) -> Result<(String, String)> {
+    let event = latest(ctx, pull)?;
+    let pending: pull::Pending = ctx.document(&pull::key(event))?.unwrap();
+    Ok((pending.origin.base_oid, pending.origin.head_oid))
+}
+
+fn page(ctx: &mut Transaction<'_>) -> Result<refresh::Page> {
+    let Some(push::Work::Refresh(page)) = refresh::due(ctx)? else {
+        panic!("the base push reserved no sweep");
+    };
+    Ok(*page)
+}
+
+fn advance(ctx: &mut Transaction<'_>, page: refresh::Page, head: char) -> Result<()> {
+    let refs = [(TOPIC.into(), oid(head))].into();
+    refresh::Advance::execute(ctx, page.resolve(Some(&refs)))?;
+    Ok(())
+}
+
+// Edit the pull request after each step that picks a comparison and before
+// the step that reserves or starts its run.
+fn edits(ctx: &mut Transaction<'_>) -> Result<()> {
+    let retitle = |ctx: &mut Transaction<'_>, pull: &PullRecord| {
+        edit(ctx, pull, Some(format!("Title {}", pull.version)), None)
+    };
+    let opened = open(ctx)?;
+    let event = latest(ctx, &opened)?;
+    let pull = retitle(ctx, &opened)?;
+    admit(ctx, event, oid('c'), None, pull_plan())?;
+
+    let push = capture(ctx, 'a', Some('e'))?;
+    let pull = retitle(ctx, &pull)?;
+    refresh::published(ctx, push, &transaction())?;
+    assert_eq!(waiting(ctx, &pull)?, (oid('a'), oid('e')));
+
+    let push = capture(ctx, 'f', None)?;
+    refresh::published(ctx, push, &transaction())?;
+    let page = page(ctx)?;
+    let pull = retitle(ctx, &pull)?;
+    advance(ctx, page, 'e')?;
+    assert_eq!(waiting(ctx, &pull)?, (oid('f'), oid('e')));
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+pub(in crate::cells::repository) enum Case {
+    Reruns,
+    Edits,
+}
+
+pub(in crate::cells::repository) struct Exercise;
+
+impl Mutation for Exercise {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 65_524;
+    type Input = (Uuid, Case);
+    type Output = ();
+
+    fn execute(
+        ctx: &mut Transaction<'_>,
+        (repository, case): Self::Input,
+    ) -> Result<MutationResult<()>> {
+        let workflow = Uuid::now_v7();
+        let mut ledger = state(ctx)?.unwrap();
+        ledger.registry = Some(Registry {
+            epoch: 1,
+            generation: 1,
+            head: Some((BRANCH.into(), oid('a'))),
+            workflows: [(PATH.into(), workflow)].into(),
+        });
+        ctx.put_document(STATE, &ledger)?;
+        match case {
+            Case::Reruns => {
+                pushes(ctx, repository)?;
+                pulls(ctx, workflow)?;
+                assert_eq!(state(ctx)?.unwrap().queued, 0);
+            }
+            Case::Edits => edits(ctx)?,
+        }
+        // Discard the runs before their alarm can deliver them.
+        Ok(MutationResult::Rejected(()))
+    }
+}
+
+async fn exercise(case: Case) {
+    let local = tempfile::tempdir().unwrap();
+    let repository = Uuid::now_v7();
+    let digest = |plan: Plan| plan.digest().unwrap();
+    let options = crate::tests::actions::signed(
+        local.path(),
+        &SigningKey::from_bytes(&[11; 32]),
+        &SigningKey::from_bytes(&[13; 32]),
+        json!({
+            "repository":repository,"owner_epoch":1,"plan_digest":digest(pull_plan()),
+            "trusted_branch":{"reference":BRANCH,"path":PATH,"on_push":true,"on_pull_request":true,
+                "include_updates":true,"push_plan_digest":digest(push_plan()),
+                "merge_group_plan_digest":digest(group_plan())},
+            "image":format!("sha256:{}","5".repeat(64)),
+            "fence_image":format!("sha256:{}","6".repeat(64)),
+            "expires_ms":unix_now_ms().unwrap()+120_000
+        }),
+    );
+    let host = application::RepositoryHost {
+        executor: Some(Arc::new(Enrollment::load(&options).await.unwrap())),
+        node: application::OwnerNode {
+            name: "runner".into(),
+            advertise: "localhost".into(),
+            generation: "1".into(),
+        },
+        source_work: tokio::sync::mpsc::channel(1).0,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cells = runtime::test_node_with_application(
+        local.path(),
+        listener.local_addr().unwrap(),
+        application::compiled(Some(Arc::new(host))).unwrap(),
+    )
+    .await;
+    cells.client.initialize(repository).await.unwrap();
+    let request = crate::app::mutation_identity().unwrap();
+    let result = cells
+        .client
+        .command::<Exercise>(repository, request, (repository, case))
+        .await;
+    let stopped = cells
+        .node
+        .shutdown(cellar::sdk::ShutdownMode::Preserve)
+        .await;
+    runtime::finish_shutdown(stopped.unwrap()).unwrap();
+    result.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_reruns_require_and_keep_the_current_result() {
+    exercise(Case::Reruns).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_a_pull_request_does_not_drop_its_next_run() {
+    exercise(Case::Edits).await;
+}

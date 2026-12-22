@@ -623,10 +623,7 @@ pub(super) async fn rerun(
     // An identical submission may have won after our first receipt read.
     // Load the exact attempt so the command can still resolve its receipt.
     let entry = load_attempt(&cell, &repo, id, Some(previous.attempt)).await?;
-    if !entry.finished()
-        || entry.run.automatic()
-        || (request.failed_only && entry.phase() != "failure")
-    {
+    if !entry.finished() || (request.failed_only && entry.phase() != "failure") {
         return Err(Error::Conflict);
     }
     let (plan, replay) = app::query_output(

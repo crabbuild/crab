@@ -31,7 +31,7 @@ pub(crate) struct Changes {
 #[derive(Serialize, Deserialize)]
 struct Candidate {
     number: u64,
-    version: u64,
+    head: String,
     oid: String,
 }
 
@@ -85,15 +85,15 @@ pub(in crate::cells::repository) fn capture(
         let mut hits = Vec::new();
         for (name, oid) in changes.heads {
             let rows = ctx.query(
-            "SELECT number,version FROM repository_pulls WHERE state=0 AND base_ref=? AND head_ref=? AND pending_merge IS NULL ORDER BY number LIMIT 100",
-                &[reference.clone(), SqlValue::Text(name)],
+            "SELECT number FROM repository_pulls WHERE state=0 AND base_ref=? AND head_ref=? AND pending_merge IS NULL ORDER BY number LIMIT 100",
+                &[reference.clone(), SqlValue::Text(name.clone())],
             )?.rows;
             for row in rows {
                 let number = result_u64_from_row(&row, 0)?;
                 if head_repository(ctx, number)?.is_none() {
                     hits.push(Candidate {
                         number,
-                        version: result_u64_from_row(&row, 1)?,
+                        head: name.clone(),
                         oid: oid.clone(),
                     });
                     if hits.len() == 100 {
@@ -221,9 +221,11 @@ fn reserve(
     transaction: Option<&str>,
 ) -> Result<()> {
     // Recheck the current route without loading titles, bodies or reviews.
+    // Editing those advances the version but reserves no event, so requiring
+    // the captured version would lose this update.
     let rows = ctx.query(
-            "SELECT author_issuer,author_subject,head_ref FROM repository_pulls WHERE number=? AND version=? AND base_ref=? AND state=0 AND pending_merge IS NULL",
-        &[integer(hit.number)?, integer(hit.version)?, SqlValue::Text(branch.reference.clone())],
+            "SELECT author_issuer,author_subject,version FROM repository_pulls WHERE number=? AND base_ref=? AND head_ref=? AND state=0 AND pending_merge IS NULL",
+        &[integer(hit.number)?, SqlValue::Text(branch.reference.clone()), SqlValue::Text(hit.head.clone())],
     )?.rows;
     let Some(row) = rows.first() else {
         return Ok(());
@@ -235,11 +237,11 @@ fn reserve(
     let origin = Origin {
         activity,
         number: hit.number,
-        version: hit.version,
+        version: result_u64_from_row(row, 2)?,
         transaction: transaction.map(str::to_owned),
         policy_revision: gate::revision(ctx)?,
         parents: None,
-        head_ref: result_text(row, 2)?,
+        head_ref: hit.head,
         head_oid: hit.oid,
         base_ref: branch.reference.clone(),
         base_oid: base.into(),
@@ -271,7 +273,7 @@ pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
 
 pub(crate) struct Page {
     pub sweep: Sweep,
-    pub heads: Vec<(u64, u64, String)>,
+    pub heads: Vec<(u64, String)>,
     pub last: u64,
 }
 
@@ -289,7 +291,7 @@ pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<push::Wo
         return Ok(None);
     };
     let rows = ctx.query(
-            "SELECT number,version,head_ref FROM repository_pulls WHERE state=0 AND base_ref=? AND number>? AND number<=? ORDER BY number LIMIT 16",
+            "SELECT number,head_ref FROM repository_pulls WHERE state=0 AND base_ref=? AND number>? AND number<=? ORDER BY number LIMIT 16",
         &[SqlValue::Text(sweep.reference.clone()), integer(sweep.cursor)?, integer(sweep.through)?],
     )?.rows;
     let mut heads = Vec::new();
@@ -297,7 +299,7 @@ pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<push::Wo
     for row in rows {
         last = result_u64_from_row(&row, 0)?;
         if !covered(ctx, sweep.id, last)? && head_repository(ctx, last)?.is_none() {
-            heads.push((last, result_u64_from_row(&row, 1)?, result_text(&row, 2)?));
+            heads.push((last, result_text(&row, 1)?));
         }
     }
     if heads.is_empty() {
@@ -333,12 +335,9 @@ impl Page {
         let hits = refs.map(|refs| {
             self.heads
                 .into_iter()
-                .filter_map(|(number, version, name)| {
-                    Some(Candidate {
-                        number,
-                        version,
-                        oid: refs.get(&name)?.clone(),
-                    })
+                .filter_map(|(number, head)| {
+                    let oid = refs.get(&head)?.clone();
+                    Some(Candidate { number, head, oid })
                 })
                 .collect()
         });

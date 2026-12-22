@@ -251,6 +251,26 @@ pub(crate) struct Resolve {
     pub step: Step,
 }
 
+// The open pull request an event still describes. Title, label and review
+// edits advance the version without changing what its run tests. They reserve
+// no event of their own, so comparing versions here would drop the only run.
+pub(super) fn subject(
+    ctx: &Transaction<'_>,
+    origin: &Origin,
+    event: Uuid,
+) -> Result<Option<PullRecord>> {
+    if !queue::current(ctx, origin, event)? {
+        return Ok(None);
+    }
+    Ok(load_pull(ctx, origin.number)?.filter(|p| {
+        p.state == PullState::Open
+            && p.merge_pending.is_none()
+            && p.head_repository.is_none()
+            && p.base_ref == origin.base_ref
+            && p.head_ref == origin.head_ref
+    }))
+}
+
 impl Pending {
     fn current(&self, ctx: &Transaction<'_>) -> Result<bool> {
         let origin = &self.origin;
@@ -265,15 +285,7 @@ impl Pending {
             })
             && origin.policy_revision == gate::revision(ctx)?
             && !super::super::settings::archived(ctx)?
-            && queue::current(ctx, origin, self.binding.submission)?
-            && load_pull(ctx, origin.number)?.is_some_and(|p| {
-                p.state == PullState::Open
-                    && p.version == origin.version
-                    && p.merge_pending.is_none()
-                    && p.head_repository.is_none()
-                    && p.base_ref == origin.base_ref
-                    && p.head_ref == origin.head_ref
-            }))
+            && subject(ctx, origin, self.binding.submission)?.is_some())
     }
 }
 

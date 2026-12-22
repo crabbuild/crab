@@ -1,5 +1,5 @@
 //! Prepare a private, receipt-bound test merge. Revalidate both tips under
-//! the publication leases and the pull version in the Repository transaction.
+//! the publication leases and the pull route in the Repository transaction.
 use crate::{
     actions::{self, plan},
     app::{self, Error, Result},
@@ -43,7 +43,7 @@ pub(super) async fn refresh(server: &Server, page: Page) -> Result<()> {
         .ok_or(Error::NotFound)?;
     let cell = app::repository_cell(server, &repo)?;
     let mut names = BTreeSet::from([sweep.reference.clone()]);
-    names.extend(page.heads.iter().map(|(_, _, name)| name.clone()));
+    names.extend(page.heads.iter().map(|(_, name)| name.clone()));
     let live = repo.ref_view_for_refs(&names).await?;
     let current = live.head() == sweep.reference
         && live.refs().get(&sweep.reference) == Some(&sweep.base)

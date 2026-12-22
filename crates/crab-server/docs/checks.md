@@ -645,13 +645,14 @@ The workflow's existing branch, activity and path filters still apply.
   if the proposal itself is unchanged. Target-only edits do not count
   toward the workflow's path filter.
 
-Crab records the PR version and both tips for each comparison. A worker
+Crab records both tips for each comparison. A worker
 builds a private two-parent merge and checks the current PR and branch
 tips before admission. Conflicts, stale comparisons and a changed
 workflow or called workflow cannot start a job. A full Actions queue
 skips admission without blocking PR creation. A run requires a matching
 signed plan. Path filters use the common ancestor and proposed head with
-the same 300-path limit as push filters.
+the same 300-path limit as push filters. Title, label and review edits
+do not cancel a waiting run.
 
 The checkout and `github.sha` use the tested merge commit. Step expressions
 also support `github.ref` (`refs/pull/<number>/merge`), `github.ref_name`,
@@ -918,7 +919,7 @@ steps:
     run: printf '%s\n' "$TARGETS"
 ```
 
-#### Rerun or cancel a manual workflow
+#### Rerun or cancel a workflow
 
 1. In **Actions**, open a completed manual run and choose **Re-run jobs**.
    Write access and retained source are required. A run with execution
@@ -946,7 +947,7 @@ For an API rerun, send a fresh UUID and the displayed attempt number to
 ```
 
 Add `"failed_only": true` for **Re-run failed jobs**, or `"job": "test[1]"`
-for **Re-run job** on a completed successful or failed manual run.
+for **Re-run job** on a completed successful or failed run.
 Use the exact expanded job ID. Crab reruns the selected job and its
 dependents, preserving independent failures, outputs and original logs.
 A skipped job or a job blocked by matrix fail-fast cannot run independently.
@@ -961,7 +962,25 @@ again. HTTP 429 means the repository queue is full.
 Crab reuses the captured inputs, workflow, action pins and commit even if
 the branch moved. It refuses a new attempt while cleanup is outstanding,
 after source expiry or if workflow identity, catalog or required executor
-approval changed. Push, pull request and merge group runs cannot be rerun.
+approval changed.
+
+Writers can rerun push, pull request and merge group runs through the same
+API. The run page offers its rerun buttons only for manual runs. The new
+attempt reports through the original check. Crab returns 409 once the run
+no longer owns that check, so an old result cannot replace a newer one.
+
+| Run | A rerun is refused after |
+| --- | --- |
+| Push | Another run of the same plan starts for that branch and commit |
+| Pull request | The pull request closes, a merge starts, its branches change or a newer event replaces the run |
+| Merge group | The candidate leaves the queue or is rebuilt |
+
+Title, review and draft edits do not matter. A run that ended with
+`check_limit` never owned a check and cannot be rerun.
+
+A failed candidate at the front of the merge queue leaves the queue at once.
+Queue the pull request again. A failed candidate further back can be rerun
+while it waits. The queue's check timeout still counts from the first attempt.
 
 Add `?attempt=N` to a run or artifact URL to read a specific attempt.
 Omit it for the latest. Send `attempt=N` on **every** log page and cancellation

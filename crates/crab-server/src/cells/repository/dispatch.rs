@@ -395,6 +395,8 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::push::Resolve::ID => invoke_mutation::<actions::push::Resolve>(context, input),
         actions::Prepare::ID => invoke_mutation::<actions::Prepare>(context, input),
         actions::Reserve::ID => invoke_mutation::<actions::Reserve>(context, input),
+        #[cfg(test)]
+        actions::tests::Exercise::ID => invoke_mutation::<actions::tests::Exercise>(context, input),
         actions::rerun::Rerun::ID => invoke_mutation::<actions::rerun::Rerun>(context, input),
         actions::Admit::ID => invoke_mutation::<actions::Admit>(context, input),
         actions::CancelRun::ID => invoke_mutation::<actions::CancelRun>(context, input),

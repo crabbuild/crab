@@ -1,4 +1,4 @@
-//! Repository-owned manual intent, quota and durable delivery to ActionRun.
+//! Repository-owned intent, quota and durable delivery to ActionRun.
 pub(crate) mod cache;
 pub(crate) mod caches;
 pub(crate) mod gate;
@@ -11,6 +11,8 @@ pub(crate) mod refresh;
 pub(crate) mod reports;
 pub(crate) mod rerun;
 pub(crate) mod retention;
+#[cfg(test)]
+pub(super) mod tests;
 
 use crate::actions::plan::Change;
 
@@ -385,7 +387,6 @@ impl Read for Receipt {
                     && binding.submission == request.submission
                     && saved.run.key.repository == request.repository
                     && saved.run.owner_epoch == request.owner_epoch
-                    && !saved.run.automatic()
             })
             .map(|saved| saved.run.key))
     }
@@ -822,7 +823,8 @@ impl Admit {
             stop: None,
             update: None,
         };
-        let receipt = if run.automatic() {
+        // An event names its first attempt. A writer submits every other one.
+        let receipt = if run.automatic() && run.key.attempt == 1 {
             automatic_receipt(binding.submission)
         } else {
             submission_key(binding.submission)

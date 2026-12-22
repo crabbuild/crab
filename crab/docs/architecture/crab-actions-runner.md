@@ -4803,7 +4803,7 @@ job and **Needs** back to its prerequisite. Cancel and rerun must show a
 second attempt at that commit and preserve the first result. Execution remains disabled in
 this test.
 
-[Manual reruns](../../../crates/crab-server/docs/checks.md#rerun-or-cancel-a-manual-workflow)
+[Reruns](../../../crates/crab-server/docs/checks.md#rerun-or-cancel-a-workflow)
 require the delivering ActionRun to acknowledge the terminal receipt.
 The [Repository mutation](../../../crates/crab-server/src/cells/repository/actions/rerun.rs)
 checks retirement, retained source, authority and the expected attempt
@@ -4819,6 +4819,15 @@ then submits one Repository command under the usual policy lease. It adds
 one archive row and one submission receipt per accepted attempt. Reading
 a previous attempt adds one keyed row lookup. Neither path scans Git files
 or adds idle polls. Execution and output storage are charged per attempt.
+
+A push, pull request or queue candidate run can repeat while it still owns
+its check. The command rereads the check slot and, for a pull request or
+candidate, the open pull and its selected event. It moves the event's receipt
+to the new attempt and keeps the original binding, so the merge gate and queue
+cancellation follow the new result. These are keyed Cell reads with no object
+requests. The [Cell tests](../../../crates/crab-server/src/cells/repository/actions/tests.rs)
+repeat all three kinds on a native Cell and check each refusal. They start no
+sandbox, so repeated automatic attempts still need a signed Linux trial.
 
 The [dispatch journal](../../../packages/ui/src/features/actions/dispatch.ts)
 keeps one unresolved request per account, repository ID and workflow path
@@ -4965,9 +4974,11 @@ can resolve the matching receipt after either branch moves. Publication
 retains private source and definition refs. Discovery reads both the
 merge and the target. Every workflow used by the plan must have identical
 bytes on the target and match the signed plan. A path filter adds a
-bounded three-dot comparison. Admission rechecks the open PR version,
-owner approval and default workflow identity. Refusal after capture
-records deletion intent before releasing the reservation through a
+bounded three-dot comparison. Admission rechecks that the PR is open with
+the same branches and no newer event, the owner approval and the default
+workflow identity. It does not compare the PR version. Title and review
+edits advance that version without reserving another event. Refusal after
+capture records deletion intent before releasing the reservation through a
 confirmed Git removal. Admitted runs follow ordinary source expiry.
 
 This policy trusts every same-repository branch writer. A check on the
@@ -5128,9 +5139,10 @@ output readers on this profile still need qualification.
 - Exercise native workflow revocation, policy sweeps and ambiguous
   publication across host loss. Preserve the separate candidate proof
   through final Git publication and qualify concurrent required workflows.
-- Extend reruns to automatic checks and queue candidates with fresh
-  eligibility and result selection. Qualify downloads
-  from the live browser through expiration and access revocation.
+- Qualify reruns of automatic checks and queue candidates in signed Linux
+  runs and offer them on the run page. List cache entries in the browser.
+  Qualify downloads from the live browser through expiration and access
+  revocation.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
 - Add settings mutation, policy/definition re-evaluation, expiration/collection
