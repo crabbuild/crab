@@ -67,6 +67,7 @@ mod cancellation {
                 &[],
                 &BTreeMap::new(),
                 None,
+                None,
                 &cancel,
             )
             .await;
@@ -314,6 +315,7 @@ async fn active_active_capsule_commit_materializes_local_ref_and_retains_repair_
         &[],
         &BTreeMap::new(),
         None,
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -385,6 +387,7 @@ async fn active_active_mirror_commit_publishes_receipt_and_replicates_intent() {
         capsule,
         &[],
         &BTreeMap::new(),
+        None,
         None,
         &CancellationToken::new(),
     )
