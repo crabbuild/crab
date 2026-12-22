@@ -7,18 +7,49 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import qualify_api
 from qualify_process import (
-    check_rerun, ingress_failures, main, object_status, options, partition_jobs, peer_config,
-    running_jobs, terminal, verified_starts, wait_stopped,
+    check_rerun, idle_networks, ingress_failures, main, object_status, options, partition_jobs, peer_config,
+    running_jobs, terminal, verified_starts, wait_for_exit, wait_stopped,
 )
 
 
 class ProcessEvidence(unittest.TestCase):
     base = ["--binary", "server", "--media", "media", "--key", "key",
             "--source", "source", "--bucket", "trial"]
+
+    def test_cleanup_preserves_only_original_volumes(self):
+        networks = {"bridge", "internal"}
+        volumes = {"preexisting"}
+        with patch("qualify_process.inventory") as inventory:
+            inventory.return_value = set(), networks, volumes
+            self.assertEqual(idle_networks(volumes), networks)
+            for changed in (set(), volumes | {"workspace"}):
+                inventory.return_value = set(), networks, changed
+                with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, "volumes"):
+                    idle_networks(volumes)
+
+    def test_supervision_requires_a_storage_partition(self):
+        with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            options(self.base + ["--supervise"])
+        args = options(self.base + ["--supervise", "--storage-partition", "--parallel"])
+        self.assertTrue(args.supervise)
+
+    def test_partition_requires_the_original_child_to_exit_without_replacement(self):
+        parent = Mock(pid=12)
+        parent.poll.return_value = None
+        with patch("qualify_process.subprocess.check_output") as ps, patch("qualify_process.time.sleep"):
+            ps.side_effect = ["12 17\n17 20", "1 12\n1 20"]
+            wait_for_exit(parent, 17)
+            ps.side_effect = ["12 18"]
+            with self.assertRaisesRegex(AssertionError, "replaced"):
+                wait_for_exit(parent, 17)
+            parent.poll.return_value = 75
+            ps.side_effect = ["1 20"]
+            with self.assertRaisesRegex(RuntimeError, "supervisor exited"):
+                wait_for_exit(parent, 17)
 
     def test_cancellation_waits_for_full_view_and_released_claims(self):
         released = {"status": "cancelled", "executor_jobs": []}

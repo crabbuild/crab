@@ -2802,12 +2802,13 @@ verifies the media again, pushes the [two-job fixture](../../../crates/crab-serv
 over Git HTTP, signs the returned plan with a disposable issuer and
 restarts with execution enabled. Expect two successful jobs, an exact
 ZIP digest and contents, the same dispatch response, download and nine
-log pages after another restart, no containers and the same two host
-bridges. Check two pages of 256 redactions followed by the approved
-`build ready` line. The extra page records setup-node. The parallel and
-rerun fixtures each retain their eight-page check. Only the trusted local
-operator path is exercised. Dispose of the VM and bucket
-after inspection. Failed runs retain private keys and logs under `TMPDIR`.
+log pages after another restart, no containers, unchanged Docker volumes
+and the same two host bridges. Check two pages of 256 redactions
+followed by the approved `build ready` line. The extra page records
+setup-node. The parallel and rerun fixtures each retain their eight-page
+check. Only the trusted local operator path is exercised. Dispose of the
+VM and bucket after inspection. Failed runs retain private keys and logs
+under `TMPDIR`.
 
 For retained checkout, stage [artifact-rerun.yml](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
 beside the script. Use a disposable repository. The test grants permission
@@ -3584,11 +3585,19 @@ For **storage isolation**, leave the VM and daemon running.
    requires the node lease watchdog event, server exit 75 and a stopped
    sandbox before recovery.
 
-In both trials, expect the original submission to replay as the same
+Repeat with `--storage-partition --supervise` and Linux `ps` installed.
+Keep the same tunnel procedure. The probe starts the standalone
+[supervisor](../../../crates/crab-server/deploy/operations.md#recover-a-standalone-unix-server-after-lease-fencing) before
+dispatch. It checks that the serving child exits, samples the parent for
+premature replacement during isolation and requires a different serving
+PID under that same parent after reconnect. The probe never starts a
+replacement itself during this recovery.
+
+In all trials, expect the original submission to replay as the same
 run, now cancelled without artifacts or a claim. A new run must launch
-just two jobs and replay the same ZIP after restart. Destroy the VM
-and bucket after inspection. The reboot trial retains private state
-even on success.
+two jobs (three with `--parallel`) and replay the same ZIP after restart.
+Destroy the VM and bucket after inspection. The reboot trial retains
+private state even on success.
 
 On 2026-12-20 the ARM64 debug server for `96b45d810a4` ran on a
 2-CPU, 8 GiB VM with a 6,400 MiB server cgroup and 27 resident slots.
@@ -3611,6 +3620,22 @@ A later reboot with the daemon identity check exceeded the controller's
 180-second boot deadline during a guest package refresh. RustFS restarted
 with the original bucket data and fresh test credentials. The interrupted
 trial passed 61 seconds after reconnection. This excludes boot time.
+
+On 2026-12-21, the ARM64 debug server for `ff519196a75` ran with
+test-signed media on a 4-CPU, 14 GiB VM. With `--parallel --supervise`,
+the node fenced after 8.9 s. Both sandboxes stopped. After 65.5 s offline,
+the same supervisor served HTTP through a new child 11.2 s after the
+restore prompt. The interrupted run replayed as cancelled. Three fresh
+jobs completed and the 300,206-byte ZIP replayed after a clean restart.
+The probe counted 27 Cell ingress failures over the full trial and zero
+from recovery reads through replay. Docker retained only the two expected
+Cellar bridges beyond its initial inventory.
+
+The single-slot manual restart fenced after 10.1 s and exited with
+status 75. After 65.6 s of isolation the probe recovered the claim,
+completed both new jobs and verified the same ZIP after restart. It
+counted 26 ingress failures overall and zero after restart. Neither
+trial simulates delayed writes or loss of the entire Docker host.
 
 #### Replacement after disk loss
 
