@@ -126,9 +126,7 @@ pub(super) fn policy(ctx: &Transaction<'_>) -> Result<Option<Policy>> {
         .rows
         == [vec![SqlValue::Blob(policy.repository.as_bytes().to_vec())]];
     // An approval names one owner. It reserves nothing for the next one.
-    let owned = state(ctx)?
-        .and_then(|s| s.registry)
-        .is_none_or(|registry| registry.epoch <= policy.epoch);
+    let owned = state(ctx)?.is_none_or(|ledger| ledger.epoch() <= policy.epoch);
     Ok((local && owned).then_some(policy))
 }
 

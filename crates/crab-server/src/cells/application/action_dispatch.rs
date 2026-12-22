@@ -191,7 +191,7 @@ pub(super) async fn drive(
     job: usize,
 ) -> Result<()> {
     let now = unix_now_ms()?;
-    if !host.authorizes(run, now) {
+    if !host.authorizes(run, now) || !host.installed(run) {
         return Err(Error::AccessDenied);
     }
     let arch = match std::env::consts::ARCH {

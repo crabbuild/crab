@@ -31,7 +31,7 @@ use crate::{
         },
     },
     repository::{access, settings},
-    server::Server,
+    server::{Server, management::action_sources},
 };
 
 pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
@@ -596,32 +596,14 @@ async fn decide(
     let (record, offer) = published.transfer(id).ok_or(Error::NotFound)?;
     let result = View::new(record, offer, now, source, !source);
     if offer.state == OfferState::Accepted {
-        let repository = record.id;
+        let owned = vec![(record.id, record.ownership_epoch)];
         server
             .install_catalog(published)
             .await
             .map_err(|error| Error::RepositorySetup(Box::new(error)))?;
-        // The transfer is committed. A failure here only delays the fence,
-        // because the next Git publication records the new epoch as well.
-        if let Err(error) = fence_workflows(&server, repository).await {
-            tracing::warn!(%repository, ?error, "Former workflow runs are not fenced yet");
-        }
+        action_sources::claim(&server, owned);
     }
     Ok(Json(result))
-}
-
-async fn fence_workflows(server: &Server, repository: Uuid) -> Result<()> {
-    use crate::cells::repository::actions::publication::Transferred;
-    let repo = server
-        .repositories
-        .by_id(repository)
-        .ok_or(Error::NotFound)?;
-    let cell = app::repository_cell(server, &repo)?;
-    app::command_output(
-        cell.client
-            .command::<Transferred>(repo.id, app::mutation_identity()?, repo.ownership_epoch)
-            .await,
-    )
 }
 
 async fn accept(

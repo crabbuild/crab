@@ -142,6 +142,21 @@ pub(crate) enum Work {
     Refresh(Box<refresh::Page>),
 }
 
+impl Work {
+    /// The repository that this work publishes to. Stored outputs expire
+    /// without a Git publication.
+    pub(crate) fn publishes_to(&self) -> Option<Uuid> {
+        match self {
+            Self::DeleteOutput(_) | Self::DeleteCache(_) => None,
+            Self::Expire(key) => Some(key.repository),
+            Self::Capture(pending) => Some(pending.binding.repository),
+            Self::Plan(pending) => Some(pending.push.binding.repository),
+            Self::Pull(pending) => Some(pending.binding.repository),
+            Self::Refresh(page) => Some(page.sweep.repository),
+        }
+    }
+}
+
 pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<Work>> {
     let Some((at, id)) = next(ctx)?.filter(|(at, _)| *at <= ctx.now_ms()) else {
         return Ok(None);

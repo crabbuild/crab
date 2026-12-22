@@ -48,6 +48,10 @@ struct State {
     enrolled: usize,
     waiters: VecDeque<Key>,
     registry: Option<Registry>,
+    // The epoch under which the catalog lists this repository as deleted. A
+    // restore keeps it, and moves the registry there as a transfer does.
+    #[serde(default)]
+    deleted: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,6 +114,7 @@ pub(super) fn initialize(ctx: &Transaction<'_>) -> Result<()> {
             enrolled: 0,
             waiters: VecDeque::new(),
             registry: None,
+            deleted: 0,
         },
     )
 }
@@ -830,18 +835,27 @@ fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
         .map(|(_, value)| value))
 }
 
+// This work ends with a Git publication, which a deleted repository refuses.
+// It waits for a restore instead of waking this Cell to retry.
+pub(in crate::cells) fn paused(ctx: &Transaction<'_>) -> Result<bool> {
+    Ok(state(ctx)?.is_some_and(|ledger| {
+        let registry = ledger.registry.as_ref();
+        registry.is_some_and(|registry| registry.epoch < ledger.deleted)
+    }))
+}
+
 pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
-    Ok(next(ctx)?
-        .into_iter()
-        .chain(cache::next(ctx)?)
-        .chain(retention::next(ctx)?)
-        .chain(captures::next(ctx)?)
-        .chain(push::next(ctx)?)
-        .chain(pull::next(ctx)?)
-        .chain(refresh::next(ctx)?)
-        .chain(reports::next(ctx)?)
-        .map(|(at, _)| at)
-        .min())
+    let mut wakes = vec![next(ctx)?, cache::next(ctx)?, reports::next(ctx)?];
+    if !paused(ctx)? {
+        wakes.extend([
+            retention::next(ctx)?,
+            captures::next(ctx)?,
+            push::next(ctx)?,
+            pull::next(ctx)?,
+            refresh::next(ctx)?,
+        ]);
+    }
+    Ok(wakes.into_iter().flatten().map(|(at, _)| at).min())
 }
 
 pub(in crate::cells) enum Delivery {
@@ -916,16 +930,20 @@ pub(in crate::cells) fn granted(
 }
 
 impl State {
+    // The newest ownership that this Cell knows about. Nobody owns the epoch
+    // of a deletion until the repository is restored.
+    fn epoch(&self) -> u32 {
+        let registry = self.registry.as_ref().map_or(0, |r| r.epoch);
+        registry.max(self.deleted)
+    }
+
     fn eligible(&self, row: &Entry, now: i64) -> bool {
         !row.finished()
             && row.stop.is_none()
             && row.update.is_none()
             && row.behind(None).is_none()
             && row.run.queue_deadline_ms > now
-            && self
-                .registry
-                .as_ref()
-                .is_some_and(|r| r.epoch == row.run.owner_epoch)
+            && self.epoch() == row.run.owner_epoch
     }
 
     fn release(&mut self, run: &Run, count: usize) -> Result<()> {

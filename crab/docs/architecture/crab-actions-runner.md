@@ -4578,6 +4578,14 @@ Events without a run give back their refs and queue slots. The worker removes
 expired sources, caches and outputs with the current owner's authority,
 because the transfer moved their storage claims as well.
 
+A deletion gives the repository a new epoch that nobody owns. Each executor
+host stops driving its jobs once its catalog lists the deletion, so their
+leases end. A deleted repository refuses Git publications, so its pending
+events, requests and source removals cannot finish. The worker reports the
+deletion once, and the Repository Cell stops waking for this work. A restore
+keeps the epoch and resumes the work as after a transfer. Logs, artifacts and
+caches need no publication and expire on schedule.
+
 A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
 publishes independent orphan histories for source and definition in one
 Capsule transaction with no user branch. It checks the exact ref edits
@@ -5168,9 +5176,9 @@ output readers on this profile still need qualification.
   revocation.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
-- Add settings mutation, policy/definition re-evaluation, expiration/collection
-  and repository deletion draining. A transfer fences the former owner's runs,
-  but queued ones hold their slots until the queue deadline.
+- Add settings mutation, policy/definition re-evaluation and
+  expiration/collection. A transfer or deletion fences the former owner's
+  runs, but queued ones hold their slots until the queue deadline.
 
 **First release gate:** pass every first-release case in section 10 on a fresh
 installation. Push the unchanged workflow, open a PR, watch logs and merge

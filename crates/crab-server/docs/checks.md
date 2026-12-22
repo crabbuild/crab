@@ -1061,6 +1061,22 @@ longer listed and cannot start another job.
 An executor approval names one ownership epoch. Sign a new one before the new
 owner's workflows can run.
 
+#### Runs of a deleted repository
+
+[Deleting a repository](repository-apis.md#delete-and-restore-an-organization-repository)
+stops its Actions work.
+
+| Work of the deleted repository | Result |
+| --- | --- |
+| Running job | Loses its lease and stops within about a minute |
+| Queued run | Starts no job and ends at its queue deadline |
+| Push, pull request or manual request without a run | Waits for a restore, then starts no run |
+| Private source refs | Stay until a restore, then are removed on their usual schedule |
+| Cache, log or artifact | Is removed on its usual schedule |
+
+A restore starts a new ownership epoch, as a transfer does. Runs from before
+the deletion are no longer listed, and executor approvals need a new signature.
+
 #### Workflow artifacts
 
 Open **Actions → Artifacts** to browse each run's latest attempt, five runs

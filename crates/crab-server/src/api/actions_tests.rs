@@ -3422,7 +3422,10 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
     let path = format!("{ROUTE}/ci.yml/dispatch");
     let sent = h.write(Method::POST, &path, &alice, body).await;
     assert_eq!(sent.status(), StatusCode::ACCEPTED);
-    ended(&h, &alice, 1).await;
+    let run = ended(&h, &alice, 1).await["run"].take();
+    let run: crate::cells::actions::Run = serde_json::from_value(run).unwrap();
+    let host = h.executor.clone().unwrap();
+    assert!(host.installed(&run));
     h.server.finish_maintenance().await.unwrap();
 
     let held = async |h: &Harness| {
@@ -3458,10 +3461,96 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
         h.server.repositories.by_id(id).unwrap().ownership_epoch,
         epoch
     );
+    // No host drives a job of the former owner, whatever the Cell knows yet.
+    assert!(!host.installed(&run));
     let worker = start_output_worker(&mut h);
     tokio::time::timeout(Duration::from_secs(90), async {
         while held(&h).await > 0 {
             tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    close_with_worker(h, worker).await;
+}
+
+// A deleted repository refuses the publication that removes the refs of an
+// ended run. Its Cell must not ask for it again until somebody restores it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_repository_removes_its_private_refs_once_it_is_restored() {
+    use crate::{server::management::action_sources, tests::http::organizations};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let store =
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let mut h = Harness::new_with_store_and_prefix(false, false, store, "deleted").await;
+    let mut requests = h.source_work.take().unwrap();
+    let (organization, ..) = organizations::bootstrap(&h).await;
+    let alice = h.login().await;
+    let repo = organizations::repository(&h, organization, &alice, "library").await;
+    let owner = &repo.config.owner;
+    let grant = json!({"owner":owner,"repository":"library","access":"write"});
+    let token = h.write(Method::POST, "/api/git-token", &alice, grant).await;
+    let token: Value = token.error_for_status().unwrap().json().await.unwrap();
+    let mut checkout = Checkout::new(&h, token["token"].as_str().unwrap().into()).await;
+    checkout.remote = format!("{}/git/{owner}/library.git", h.origin);
+    let workflow = "on: workflow_dispatch\npermissions: {}\njobs:\n  ci:\n    if: false\n    runs-on: ubuntu-latest\n    steps: [{run: exit}]\n";
+    let commit = checkout.commit(CI, workflow).await;
+    checkout.push("main").await;
+    let session = h.json("/api/session", &alice).await;
+    let path = format!("/api/repos/{owner}/library/actions/workflows/ci.yml/dispatch");
+    let sent = h
+        .http
+        .post(format!("{}{path}", h.origin))
+        .header(header::COOKIE, &alice)
+        .header(header::ORIGIN, &h.origin)
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .header("x-crab-repository-id", repo.id.to_string())
+        .json(
+            &json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit,
+            "inputs":{},"short_source":true}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::ACCEPTED);
+    let wait = Duration::from_secs(90);
+    let first = timeout(wait, requests.recv()).await.unwrap().unwrap();
+    let held = async || {
+        let view = repo.open_ref_view().await.unwrap();
+        let names = view.refs().keys();
+        names
+            .filter(|name| name.starts_with(crate::git::ACTIONS_EVENTS))
+            .count()
+    };
+    assert_ne!(held().await, 0);
+
+    let deletion = organizations::delete(&h, &alice, &repo).await;
+    let (forward, items) = tokio::sync::mpsc::channel(1);
+    let worker = tokio::spawn(action_sources::run(h.server.clone(), items));
+    forward.send(first).await.unwrap();
+    // A test source asks again after five seconds.
+    let quiet = async {
+        while let Ok(item) = timeout(Duration::from_secs(12), requests.recv()).await {
+            forward.send(item.unwrap()).await.unwrap();
+        }
+    };
+    timeout(wait, quiet).await.unwrap();
+    assert_ne!(held().await, 0);
+
+    let path = format!(
+        "/api/organizations/{organization}/deleted-repositories/{}",
+        repo.id
+    );
+    let restore = json!({"deletion_id":deletion});
+    let restored = h.write(Method::PUT, &path, &alice, restore).await;
+    restored.error_for_status().unwrap();
+    timeout(wait, async {
+        while held().await > 0 {
+            if let Ok(item) = timeout(Duration::from_millis(200), requests.recv()).await {
+                forward.send(item.unwrap()).await.unwrap();
+            }
         }
     })
     .await

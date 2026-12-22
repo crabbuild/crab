@@ -25,7 +25,7 @@ use crate::{
         deletion::{Delete, RESTORE_WINDOW_MS, Restore},
     },
     repository::settings::{self, RulesetScope},
-    server::Server,
+    server::{Server, management::action_sources},
 };
 
 pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
@@ -422,9 +422,17 @@ async fn restore(
         owner: restored.owner.clone(),
         name: restored.name.clone(),
     };
+    // Its private forks return with it.
+    let owned = updated
+        .repositories
+        .iter()
+        .filter(|record| record.id == repository || record.forked_from == Some(repository))
+        .map(|record| (record.id, record.ownership_epoch))
+        .collect();
     server
         .install_catalog(updated)
         .await
         .map_err(|error| Error::RepositorySetup(Box::new(error)))?;
+    action_sources::claim(&server, owned);
     Ok(Json(view))
 }

@@ -5,7 +5,11 @@ use crate::cells::unix_now_ms;
 pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>) -> Result<()> {
     let storage = context.storage().map_err(Error::sdk)?;
     let now = unix_now_ms()?;
-    if let Some(host) = host
+    let paused = storage
+        .transaction_sync(|s| Ok(queue::paused(&Transaction::alarm(s, now))?))
+        .map_err(Error::sdk)?;
+    let publisher = host.filter(|_| !paused);
+    if let Some(host) = publisher
         && let Some(event) = storage
             .transaction_sync(|s| {
                 let mut ctx = Transaction::alarm(s, now);
@@ -28,7 +32,7 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
             tracing::warn!("Actions event planning deferred");
         }
     }
-    if let Some(host) = host
+    if let Some(host) = publisher
         && let Some(key) = storage
             .transaction_sync(|s| Ok(queue::retention::due(&mut Transaction::alarm(s, now))?))
             .map_err(Error::sdk)?

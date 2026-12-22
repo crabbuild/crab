@@ -4,6 +4,7 @@ use crate::{
         Lookup,
         cache::Collect,
         captures::Unconfirmed,
+        publication::{Deleted, Owned},
         push::{Outcome, Pending, Resolve, Work},
         retention::{Expire, Source},
         skips::{self, Planning, Reason},
@@ -16,6 +17,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use futures_util::{StreamExt, stream};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -43,6 +45,14 @@ pub(crate) async fn run(
                 None => return Ok(()),
             }
         };
+        if let Some(id) = item.publishes_to()
+            && server.repositories.by_id(id).is_none()
+        {
+            if let Err(error) = pause(&server, id).await {
+                tracing::warn!(repository=%id, ?error, "Actions work of a missing repository pending");
+            }
+            continue;
+        }
         // The alarm conveys a hint, never repository authority. Resolve the
         // current catalog and accept only its original UUID. A former owner
         // leaves refs, objects and queue slots that only its successor removes.
@@ -111,6 +121,41 @@ pub(crate) async fn run(
     }
 }
 
+// A deleted repository refuses every publication. Without this, its Cell would
+// ask for the same work until a restore. A repository that is merely new to
+// this host has no deletion and keeps its retry.
+async fn pause(server: &Server, id: Uuid) -> Result<()> {
+    let deleted = server.deleted_repository(id).await?;
+    let epoch = deleted.ok_or(Error::NotFound)?.ownership_epoch;
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let identity = app::mutation_identity()?;
+    app::command_output(cells.command::<Deleted>(id, identity, epoch).await)
+}
+
+/// Tells these Repository Cells their ownership epoch after a transfer or a
+/// restore. The catalog has changed already and can name many private forks,
+/// so no request waits for this. A Cell that misses it learns the same epoch
+/// from its next Git publication.
+pub(crate) fn claim(server: &Server, owned: Vec<(Uuid, u32)>) {
+    let Some(cells) = server.cells() else {
+        return;
+    };
+    server.receives.spawn(async move {
+        let cells = &cells;
+        stream::iter(owned)
+            .for_each_concurrent(8, |(id, epoch)| async move {
+                let claimed = async {
+                    let identity = app::mutation_identity()?;
+                    app::command_output(cells.command::<Owned>(id, identity, epoch).await)
+                };
+                if let Err(error) = claimed.await {
+                    tracing::warn!(repository=%id, ?error, "Actions does not know the repository owner yet");
+                }
+            })
+            .await;
+    });
+}
+
 async fn settle_capture(server: &Server, pending: Unconfirmed) -> Result<()> {
     let _permit = server
         .maintenance_admission
@@ -126,19 +171,14 @@ async fn settle_capture(server: &Server, pending: Unconfirmed) -> Result<()> {
 
 async fn collect_cache(server: &Arc<Server>, receipt: Collect) -> Result<()> {
     use crate::cells::action_output::{Target, remove};
-    let repo = server
-        .repositories
-        .by_id(receipt.source.repository)
-        .ok_or(Error::NotFound)?;
-    let cell = app::repository_cell(server, &repo)?;
-    remove(server, receipt.source, Target::Artifact(receipt.id))
+    let source = receipt.source;
+    remove(server, source, Target::Artifact(receipt.id))
         .await
         .map_err(Error::Cell)?;
-    let output = cell
-        .client
-        .command::<Collect>(repo.id, app::mutation_identity()?, receipt)
-        .await;
-    app::command_output(output)
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let identity = app::mutation_identity()?;
+    let output = cells.command::<Collect>(source.repository, identity, receipt);
+    app::command_output(output.await)
 }
 
 async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result<StatusCode> {

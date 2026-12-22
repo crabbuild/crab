@@ -315,6 +315,17 @@ impl Enrollment {
             .is_some_and(|digest| run.enrollment.as_deref() == Some(digest))
     }
 
+    // The catalog records a deletion or transfer before the Repository Cell
+    // hears of it. A job that nobody drives loses its lease. Before the server
+    // is attached, the steps that need it refuse on their own.
+    pub fn installed(&self, run: &Run) -> bool {
+        let Some(server) = self.server.get().and_then(std::sync::Weak::upgrade) else {
+            return true;
+        };
+        let repo = server.repositories.by_id(run.key.repository);
+        repo.is_some_and(|repo| repo.ownership_epoch == run.owner_epoch)
+    }
+
     pub fn slots(&self) -> u8 {
         self.approval.slots
     }

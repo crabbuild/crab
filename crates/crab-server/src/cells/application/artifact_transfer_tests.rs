@@ -4,7 +4,10 @@ use crate::{
         action_output::{Delete, Target},
         actions::Key,
     },
-    tests::{auth_state::DelayedAuth, http::Harness},
+    tests::{
+        auth_state::DelayedAuth,
+        http::{Harness, organizations},
+    },
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -167,6 +170,35 @@ async fn artifact_storage_is_immutable_scoped_verified_and_collected_by_exact_ke
     let deletes = calls();
     assert_eq!(deletes.deletes, 2);
     assert_eq!(deletes.lists, 0);
+    assert!(upload.read(&repo, key).await.is_err());
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_artifact_expires_while_its_repository_is_deleted() {
+    let h = Harness::new(false).await;
+    let (organization, ..) = organizations::bootstrap(&h).await;
+    let alice = h.login().await;
+    let repo = organizations::repository(&h, organization, &alice, "library").await;
+    let key = Key {
+        repository: repo.id,
+        run: Uuid::now_v7(),
+        attempt: 1,
+    };
+    let body = Bytes::from_static(b"bundle");
+    let mut upload = Artifact::new(0, 0, "bundle".into(), 1, &body).unwrap();
+    upload
+        .store(&h.server, &repo, key, body.clone())
+        .await
+        .unwrap();
+    upload.sealed = true;
+    organizations::delete(&h, &alice, &repo).await;
+    assert_eq!(upload.read(&repo, key).await.unwrap(), body);
+    let (done, ack) = tokio::sync::oneshot::channel();
+    let target = Target::Artifact(upload.id);
+    let request = Delete { key, target, done };
+    request.collect(&h.server).await.unwrap();
+    ack.await.unwrap();
     assert!(upload.read(&repo, key).await.is_err());
     h.close().await;
 }

@@ -11,7 +11,7 @@ use crate::cells::{
         CreatePull, CreatePullInput, CreatePullOutcome, MergeMethod, PullMerge,
         PullMergeTransition, PullRecord, PullState, RepositoryAuthor, TransitionPullMerge,
         TransitionPullMergeInput, TransitionPullMergeOutcome, UpdatePull, UpdatePullInput,
-        UpdatePullOutcome, checks::required, pull_auto_merge as merge_queue,
+        UpdatePullOutcome, checks::required, git_publication, pull_auto_merge as merge_queue,
     },
     runtime, unix_now_ms,
 };
@@ -870,7 +870,7 @@ fn transferred(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     let event = publish(ctx, repository, oid('a'), push_plan())?;
     let run = receipt(ctx, event)?.run;
     for epoch in [2, 1] {
-        publication::Transferred::execute(ctx, epoch)?;
+        publication::Owned::execute(ctx, epoch)?;
         let registry = state(ctx)?.unwrap().registry.unwrap();
         assert_eq!((registry.epoch, registry.head), (2, None));
         assert!(registry.workflows.is_empty());
@@ -880,6 +880,48 @@ fn transferred(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     let pull = open(ctx)?;
     let reserved = ctx.document::<(Uuid, Option<Uuid>)>(&pull::latest(pull.number))?;
     assert!(reserved.is_none());
+    Ok(())
+}
+
+// A push and an ended run hold Git roots that a deleted repository cannot
+// remove. They wake its Cell again once somebody owns the repository.
+fn deleted(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let ended = publish(ctx, repository, oid('a'), push_plan())?;
+    finish(ctx, ended, "failure")?;
+    let event = publish(ctx, repository, oid('b'), push_plan())?;
+    let queued = receipt(ctx, event)?.run;
+    report(ctx, &queued, &[])?;
+    announce(ctx, repository, oid('c'))?;
+    let now = ctx.now_ms();
+    assert_eq!(deadline(ctx)?, Some(now));
+    for epoch in [2, 1] {
+        publication::Deleted::execute(ctx, epoch)?;
+        assert_eq!(state(ctx)?.unwrap().epoch(), 2);
+        assert!(paused(ctx)?);
+        assert_eq!(deadline(ctx)?, None);
+    }
+    report(ctx, &queued, &[0])?;
+    assert!(entry(ctx, &queued)?.permitted.is_empty());
+
+    // The report of a deletion can arrive after the restore that kept its
+    // epoch. Only another deletion pauses the repository again.
+    for (restored, late) in [(true, 2), (false, 3)] {
+        if restored {
+            publication::Owned::execute(ctx, late)?;
+        }
+        publication::Deleted::execute(ctx, late)?;
+        assert_eq!(paused(ctx)?, !restored);
+        assert_eq!(deadline(ctx)?, restored.then_some(now));
+    }
+    let attempt = decide(ctx)?;
+    let published = publication::Published {
+        attempt,
+        epoch: 3,
+        snapshot: None,
+    };
+    publication::Published::execute(ctx, published)?;
+    assert_eq!(deadline(ctx)?, Some(now));
+    assert!(entry(ctx, &queued)?.permitted.is_empty());
     Ok(())
 }
 
@@ -1054,23 +1096,11 @@ fn recovered(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     Ok(())
 }
 
-// Each check waits as long as the request has. An accepted decision can still
-// publish a capture that has no receipt, so the request keeps its place.
-fn released(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
-    use crate::cells::repository::git_publication::{self as git, Decide, Head, Update};
+fn decide(ctx: &mut Transaction<'_>) -> Result<Uuid> {
+    use git_publication::{Decide, Decision, Head, Update};
 
-    let binding = request(ctx, repository)?;
-    let id = binding.submission;
-    let now = ctx.now_ms();
-    assert_eq!(captures::next(ctx)?, Some((now + 60_000, id)));
-    assert!(captures::due(ctx)?.is_none());
-    for (age, wait) in [(600_000, 600_000), (QUEUE_MS, 3_600_000)] {
-        captures::age(ctx, id, age)?;
-        check_due(ctx)?;
-        assert_eq!(captures::next(ctx)?, Some((now + wait, id)));
-    }
     let attempt = Uuid::now_v7();
-    let decision = git::Decision {
+    let decision = Decision {
         attempt,
         epoch: ctx.owner_epoch()?,
         placement: 1,
@@ -1088,13 +1118,32 @@ fn released(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
         billing_activation: None,
     };
     Decide::execute(ctx, (decision, None))?;
+    Ok(attempt)
+}
+
+// Each check waits as long as the request has. An accepted decision can still
+// publish a capture that has no receipt, so the request keeps its place.
+fn released(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    use git_publication::{Completion, Finish};
+
+    let binding = request(ctx, repository)?;
+    let id = binding.submission;
+    let now = ctx.now_ms();
+    assert_eq!(captures::next(ctx)?, Some((now + 60_000, id)));
+    assert!(captures::due(ctx)?.is_none());
+    for (age, wait) in [(600_000, 600_000), (QUEUE_MS, 3_600_000)] {
+        captures::age(ctx, id, age)?;
+        check_due(ctx)?;
+        assert_eq!(captures::next(ctx)?, Some((now + wait, id)));
+    }
+    let attempt = decide(ctx)?;
     assert!(!settle(ctx, &binding, false)?);
     assert_eq!(state(ctx)?.unwrap().queued, 1);
     for completion in [
-        git::Completion::Materialized(attempt),
-        git::Completion::PinsRetired(attempt),
+        Completion::Materialized(attempt),
+        Completion::PinsRetired(attempt),
     ] {
-        git::Finish::execute(ctx, completion)?;
+        Finish::execute(ctx, completion)?;
     }
     // A lost reply repeats the command.
     for _ in 0..2 {
@@ -1121,6 +1170,7 @@ pub(in crate::cells::repository) enum Case {
     Recovered,
     Released,
     Transferred,
+    Deleted,
 }
 
 impl Case {
@@ -1172,6 +1222,7 @@ impl Mutation for Exercise {
             Case::Recovered => recovered(ctx, repository)?,
             Case::Released => released(ctx, repository)?,
             Case::Transferred => transferred(ctx, repository)?,
+            Case::Deleted => deleted(ctx, repository)?,
         }
         // Discard the runs before their alarm can deliver them.
         Ok(MutationResult::Rejected(()))
@@ -1288,6 +1339,11 @@ async fn an_unpublished_request_leaves_the_queue_once_git_has_settled() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transfer_fences_the_runs_and_approval_of_the_former_owner() {
     exercise(Case::Transferred).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_pauses_git_work_until_the_repository_has_an_owner() {
+    exercise(Case::Deleted).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

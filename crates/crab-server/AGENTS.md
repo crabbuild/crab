@@ -616,7 +616,8 @@ These are the cross-path rules. Read them before changing any owner above.
 - An import job binds visibility and fork branch selection to the import intent.
 - `api/catalog.rs` reserves browser-created organization repositories under the organization policy lease.
 - Repository transfer: the incoming view reads pending offers from the current catalog. It applies recipient and organization-owner checks independently of source access.
-- An accepted transfer fences the former owner's Actions runs in the Repository Cell. The next Git publication repeats a lost fence. Source, cache and output cleanup accept every earlier ownership epoch.
+- An accepted transfer or a restore reports its ownership epoch to the Repository Cell, which fences the former owner's Actions runs. The next Git publication repeats a lost report. Source, cache and output cleanup accept every earlier ownership epoch.
+- A deleted repository refuses Git publications. `server/management/action_sources.rs` reports the deletion once, and the Repository Cell stops waking for Actions work that needs one until a restore. Outputs still expire through the catalog tombstone.
 - Membership departure: owners remove or convert members. A member may remove only themselves (`Departure::is_self_removal`) and read only their own member record.
 - Rejoining consumes the archived grants after exact invitation consent. Compare repository ownership epochs and preserve newer direct grants.
 - Only recipient acceptance may reactivate eligible manual team edges.

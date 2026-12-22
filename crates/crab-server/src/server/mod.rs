@@ -308,6 +308,24 @@ impl Server {
             .await
     }
 
+    /// Finds a repository that the current catalog lists as deleted. It keeps
+    /// its storage, but this server never installs it for requests.
+    pub(crate) async fn deleted_repository(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::repository::Repository>> {
+        let Some(catalog) = self.catalog() else {
+            return Ok(None);
+        };
+        let (document, _) = catalog.load_snapshot().await?;
+        document
+            .deleted_repository(id)
+            .map(|deleted| {
+                crate::repository::catalog::describe_record(&catalog, &deleted.repository)
+            })
+            .transpose()
+    }
+
     fn native_is_alive(&self) -> bool {
         // Domain closure is permanent and always wins over later stop intent.
         // Admission/maintenance and catalog readiness are deliberately separate.

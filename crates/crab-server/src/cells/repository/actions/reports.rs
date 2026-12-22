@@ -183,9 +183,7 @@ impl Mutation for Report {
             || input.valid_until_ms <= ctx.now_ms()
             || !lease.live(ctx.now_ms())
             || lease.sequence.checked_add(1) != Some(input.sequence)
-            || state(ctx)?
-                .and_then(|s| s.registry)
-                .is_none_or(|r| r.epoch != row.run.owner_epoch)
+            || state(ctx)?.is_none_or(|s| s.epoch() != row.run.owner_epoch)
             || serde_json::to_vec(&input.result)?.len() > 2048
         {
             return Err(Error::RequestConflict);

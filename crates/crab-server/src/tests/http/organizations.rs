@@ -7,7 +7,11 @@ use crate::{
         directory::{IdentityKey, RegisterAccounts},
         organization::{Bootstrap, BootstrapInput},
     },
+    repository::Repository,
 };
+use reqwest::Method;
+use serde_json::{Value, json};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) async fn set_private_forks(
@@ -23,6 +27,33 @@ pub(crate) async fn set_private_forks(
         .await
         .error_for_status()
         .unwrap();
+}
+
+/// Creates an empty repository that its organization can delete.
+pub(crate) async fn repository(
+    h: &Harness,
+    organization: Uuid,
+    cookie: &str,
+    name: &str,
+) -> Arc<Repository> {
+    let path = format!("/api/organizations/{organization}/repositories/creation");
+    let body = json!({"request_id":Uuid::now_v7(),"name":name,"description":""});
+    let created = h.write(Method::POST, &path, cookie, body).await;
+    let created: Value = created.error_for_status().unwrap().json().await.unwrap();
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    h.server.repositories.by_id(id).unwrap()
+}
+
+/// Deletes the repository and returns the ID that restores it.
+pub(crate) async fn delete(h: &Harness, cookie: &str, repo: &Repository) -> Uuid {
+    let id = Uuid::now_v7();
+    let path = format!("/api/repositories/{}/deletion", repo.id);
+    let confirmation = format!("{}/{}", repo.config.owner, repo.config.name);
+    let body = json!({"request_id":id,"version":0,"confirmation":confirmation});
+    let deleted = h.write(Method::DELETE, &path, cookie, body).await;
+    deleted.error_for_status().unwrap();
+    assert!(h.server.repositories.by_id(repo.id).is_none());
+    id
 }
 
 pub(crate) async fn bootstrap(h: &Harness) -> (Uuid, Uuid, Uuid) {

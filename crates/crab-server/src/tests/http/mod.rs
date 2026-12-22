@@ -79,6 +79,7 @@ type TestPipelines =
 pub(crate) struct Harness {
     pub(crate) source_work:
         Option<tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>>,
+    pub(crate) executor: Option<Arc<crate::cells::enrollment::Enrollment>>,
     pub(crate) origin: String,
     pub(crate) http: reqwest::Client,
     pub(crate) provider: Arc<Provider>,
@@ -877,7 +878,7 @@ impl Harness {
             server.git_import = Some(crate::git_import::ImportContext::for_test(address));
             server
         });
-        if let Some(executor) = executor {
+        if let Some(executor) = &executor {
             assert!(executor.server.set(Arc::downgrade(&server)).is_ok());
         }
         let drop_next_git_push_reply = Arc::new(AtomicBool::new(false));
@@ -968,6 +969,7 @@ impl Harness {
             drop_next_suggestion_reply,
             download_requests,
             source_work,
+            executor,
             tasks: vec![task, provider_task],
         }
     }

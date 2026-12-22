@@ -10,7 +10,7 @@ pub(crate) mod application;
 pub(crate) mod catalog;
 mod client;
 pub(crate) mod directory;
-mod enrollment;
+pub(crate) mod enrollment;
 pub(crate) use enrollment::{executor_memory_bytes, has_executor_memory};
 mod executor;
 mod initializer;

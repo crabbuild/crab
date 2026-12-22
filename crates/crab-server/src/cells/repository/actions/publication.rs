@@ -55,16 +55,19 @@ impl Mutation for Published {
             registry.published(input.epoch, input.snapshot);
             ctx.put_document(STATE, &ledger)?;
             super::super::advance_revision(ctx)?;
+            schedule(ctx)?;
         }
         Ok(MutationResult::Success(()))
     }
 }
 
-/// Fences the work of every former owner. It can no longer start a job, renew
-/// a lease or report a result.
-pub(crate) struct Transferred;
+/// Records the epoch of the current owner after a transfer or a restore.
+///
+/// The work of every former owner is fenced. It can no longer start a job,
+/// renew a lease or report a result. Work that a deletion paused resumes.
+pub(crate) struct Owned;
 
-impl Mutation for Transferred {
+impl Mutation for Owned {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6125;
     type Input = u32;
@@ -77,6 +80,30 @@ impl Mutation for Transferred {
             registry.published(epoch, None);
             ctx.put_document(STATE, &ledger)?;
             super::super::advance_revision(ctx)?;
+            schedule(ctx)?;
+        }
+        Ok(MutationResult::Success(()))
+    }
+}
+
+/// Records the epoch under which the catalog lists the repository as deleted.
+///
+/// Its runs are fenced like those of a former owner. Pending work that needs a
+/// Git publication pauses until the repository has an owner again.
+pub(crate) struct Deleted;
+
+impl Mutation for Deleted {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6126;
+    type Input = u32;
+    type Output = ();
+
+    fn execute(ctx: &mut Transaction<'_>, epoch: u32) -> Result<MutationResult<()>> {
+        // A restore keeps this epoch, so a late report cannot pause it again.
+        if let Some(mut ledger) = state(ctx)?.filter(|ledger| ledger.epoch() < epoch) {
+            ledger.deleted = epoch;
+            ctx.put_document(STATE, &ledger)?;
+            schedule(ctx)?;
         }
         Ok(MutationResult::Success(()))
     }
