@@ -168,6 +168,14 @@ function emptyStream() {
         return { bytes: this.bytes, lines: { epoch, data: Buffer.concat(this.lines).toString("base64") } };
     } };
 }
+// Every producer encodes its lines here. Any other value in a page would
+// abort serialization before the terminal observation.
+function record(channel, index) {
+    const line = Buffer.alloc(5);
+    line[0] = index < 0 ? 255 : index;
+    line.writeUInt32LE(Math.floor(performance.now() - started), 1);
+    channel.lines.push(line);
+}
 // Compare complete lines, including partial writes across pipe reads. Only
 // allowlisted indices and redaction markers enter the managed output spool.
 function capture(stream, name, reject) {
@@ -178,11 +186,7 @@ function capture(stream, name, reject) {
     const finish = () => {
         channel.bytes += length;
         length = 0;
-        const index = oversized ? -1 : (first.log_lines ?? []).findIndex(line => pending.equals(Buffer.from(line)));
-        const line = Buffer.alloc(5);
-        line[0] = index < 0 ? 255 : index;
-        line.writeUInt32LE(Math.floor(performance.now() - started), 1);
-        channel.lines.push(line);
+        record(channel, oversized ? -1 : (first.log_lines ?? []).findIndex(line => pending.equals(Buffer.from(line))));
         // Flush one full stream only. The other pipe can still hold an
         // incomplete line, which must not be matched or counted twice.
         if (channel.lines.length === 256) {
@@ -395,7 +399,7 @@ async function execute(step, index, output, environment, artifact) {
             fs.writeFileSync(output, "artifact-id=" + artifact.id + "\nartifact-url=" +
                 artifact.url + "\nartifact-digest=" + artifact.sha256 + "\n");
         } else if (artifact.warning) {
-            log.stderr.lines.push(null);
+            record(log.stderr, -1);
             log.stderr.bytes = Buffer.byteLength(artifact.warning);
         }
         return 0;
@@ -432,6 +436,12 @@ async function execute(step, index, output, environment, artifact) {
     const path = join(root, "path-" + index);
     fs.writeFileSync(path, "", {flag: "wx"});
     env.GITHUB_PATH = path;
+    // Workflows expect both files in every step. Nothing reads them: a shell
+    // step has no post phase, and summaries bypass the approved log lines.
+    for (const name of ["GITHUB_STATE", "GITHUB_STEP_SUMMARY"]) {
+        env[name] = join(root, name + "-" + index);
+        fs.writeFileSync(env[name], "", {flag: "wx"});
+    }
     if (step.uses?.startsWith("actions/setup-node@")) {
         requireValid(String(step.with["node-version"]) === "22");
         const status = await run("/probe/runtime/bin/node", ["/probe/setup-node/dist/setup/index.js"], {

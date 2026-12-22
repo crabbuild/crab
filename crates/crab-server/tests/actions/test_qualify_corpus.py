@@ -116,7 +116,7 @@ jobs:
             {"step": 3, "mentions": ["GITHUB_STEP_SUMMARY"]},
         ]})
         self.assertEqual(caller["command_files"], {})
-        self.assertIn("run mentions unsupported GITHUB_STEP_SUMMARY", caller["review"])
+        self.assertIn("run mentions GITHUB_STEP_SUMMARY, which is discarded", caller["review"])
         self.assertNotIn("private-value", str((caller, jobs)))
 
     def test_artifact_findings_reach_callers_without_copying_inputs(self):

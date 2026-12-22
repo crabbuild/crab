@@ -173,6 +173,17 @@ test("artifact receipt exposes the verified digest and a duplicate upload fails 
     assert.equal(final.failed, true);
 });
 
+test("an upload without files succeeds and records one redacted warning line", () => {
+    const step = { uses: "actions/upload-artifact@v4", with: { path: "missing" } };
+    const result = collect({ run: "true" }, 60000, [
+        { id: "empty", step, artifact: { warning: "no files found" } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const final = decode(result.stdout.trim().split("\n").at(-1));
+    assert.equal(final.steps.empty.outcome, "success");
+    assert.deepEqual(final.log.stderr, { bytes: 14, lines: [null] });
+});
+
 test("cache distinguishes misses, prefix restores, exact lookups and required misses", () => {
     const step = { uses: "actions/cache@v4" };
     const sha256 = createHash("sha256").update("bytes").digest("hex");
@@ -305,6 +316,19 @@ test("shell path additions take effect in later steps, newest first, without ent
     assert.deepEqual(pages[2].log.stdout.lines, [0]);
     assert.equal(pages.at(-1).failed, false);
     assert.ok(!result.stdout.includes(".local/bin"));
+});
+
+test("summary and state writes succeed in a fresh file per step without entering observations", () => {
+    const step = { env: { GITHUB_STEP_SUMMARY: "/untrusted" }, run: [
+        'test -f "$GITHUB_STEP_SUMMARY" && test ! -s "$GITHUB_STEP_SUMMARY"',
+        'test -f "$GITHUB_STATE" && test ! -s "$GITHUB_STATE"',
+        'echo "# private summary" >> "$GITHUB_STEP_SUMMARY"',
+        'echo "key=private" >> "$GITHUB_STATE"',
+    ].join("\n") };
+    const result = collect(step, 60000, [{ step }]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout.trim().split("\n").at(-1)).failed, false);
+    assert.ok(!result.stdout.includes("private"));
 });
 
 test("environment and output files accept delimiters, empty values and literal commands", () => {

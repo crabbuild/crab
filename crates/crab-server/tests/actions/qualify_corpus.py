@@ -145,7 +145,7 @@ def inventory(data):
             if files:
                 commands.setdefault(job_id, []).append({"step": index, "mentions": sorted(files)})
                 for name in files & {"GITHUB_STATE", "GITHUB_STEP_SUMMARY"}:
-                    signals.add(f"run mentions unsupported {name}")
+                    signals.add(f"run mentions {name}, which is discarded")
             if re.search(r"\b(?:github\.com|githubusercontent\.com|ghcr\.io)\b", script, re.I):
                 signals.add("GitHub host in run")
     if not all(isinstance(name, str) for name in calls):

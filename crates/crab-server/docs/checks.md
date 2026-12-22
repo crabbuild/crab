@@ -903,6 +903,10 @@ Use only non-secret values. Each file is limited to 2 KiB of UTF-8.
 The [observation budget](../CELLAR.md#step-execution) also
 limits the combined environment, step results, outputs and runner data.
 
+Steps can also write to `GITHUB_STEP_SUMMARY` and `GITHUB_STATE`. Crab
+discards both files. The run page never shows summary text, because it
+could contain output outside the approved log lines.
+
 ```yaml
 steps:
   - id: prepare
