@@ -69,6 +69,9 @@ fn schema_registry_is_comprehensive() {
         "stat.classes",
         "stat.perf",
         "stat.push-plan",
+        "server.auth.login",
+        "server.auth.logout",
+        "server.auth.status",
         "skills.install",
         "skills.list",
         "status",
@@ -143,8 +146,8 @@ fn schema_registry_is_comprehensive() {
         "missing error schema"
     );
 
-    // Total count: 8 migrated + 27 new json + 12 streaming + 16 events + 1 error = 64
-    assert_eq!(schemas.len(), 64, "unexpected schema count");
+    // Total count: 8 migrated + 30 new json + 12 streaming + 16 events + 1 error = 67
+    assert_eq!(schemas.len(), 67, "unexpected schema count");
 }
 
 #[test]

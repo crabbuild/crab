@@ -142,9 +142,7 @@ impl CapsuleRepositoryCapture {
         }))
     }
 
-    /// Capture visible transactions and estimate outstanding leaves before resolving history.
-    /// Shared transactions and racing checkpoints can overcount. Only the returned
-    /// future can supply the verified view for a maintenance decision.
+    /// Inspect a repack candidate. The future opens the complete view to repack.
     pub async fn inspect_repack(
         layout: StoreLayout<Store>,
         root: crab_metadata::capsule_protocol::RootSnapshot,
@@ -153,6 +151,25 @@ impl CapsuleRepositoryCapture {
         u64,
         BTreeMap<String, String>,
         impl Future<Output = Result<CapsuleRepositoryView>>,
+    )> {
+        let (pending, transactions, capture) = Self::inspect(layout, root).await?;
+        Ok((pending, transactions, async move {
+            let capture = capture.await?;
+            capture.control_view(limits, ControlRead::Repack).await
+        }))
+    }
+
+    /// Capture visible transactions and estimate outstanding leaves before resolving history.
+    /// Shared transactions and racing checkpoints can overcount, so the estimate can
+    /// rule maintenance out but not in. Only the returned future supplies the
+    /// verified capture for that decision.
+    pub async fn inspect(
+        layout: StoreLayout<Store>,
+        root: crab_metadata::capsule_protocol::RootSnapshot,
+    ) -> Result<(
+        u64,
+        BTreeMap<String, String>,
+        impl Future<Output = Result<Self>>,
     )> {
         let base = root.record().root();
         let heads = RefHeadSnapshot::capture_for_advertisement(&layout, base)
@@ -173,7 +190,13 @@ impl CapsuleRepositoryCapture {
             let state = head.visible(heads.active());
             let checkpoint = base.compacted_ref_transactions().get(head.ref_name());
             if state.transaction_id() != checkpoint.map(String::as_str) {
-                pending = pending.saturating_add(state.linked_leaf_hint());
+                // A linked leaf holds one capsule, but a tagged run can hold several.
+                let inline = state
+                    .frontier()
+                    .iter()
+                    .map(|run| u64::from(run.capsule_count()))
+                    .sum::<u64>();
+                pending = pending.saturating_add(state.linked_leaf_hint().max(inline));
             }
         }
         Ok((pending, tips.transactions, async move {
@@ -181,12 +204,11 @@ impl CapsuleRepositoryCapture {
                 .resolve_history(&layout, root.record().root())
                 .await
                 .map_err(metadata_control_error)?;
-            let capture = Self {
+            Ok(Self {
                 layout,
                 root,
                 heads: Arc::new(heads),
-            };
-            capture.control_view(limits, ControlRead::Repack).await
+            })
         }))
     }
 

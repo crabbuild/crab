@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
-    Capsule, CapsuleGitPack, CapsuleRefEdit, CapsuleSection, CapsuleSectionKind,
-    CapsuleTransaction, CapsuleVisibilityDelta,
+    Capsule, CapsuleGitPack, CapsulePointer, CapsuleRefEdit, CapsuleRefHead, CapsuleRun,
+    CapsuleSection, CapsuleSectionKind, CapsuleTransaction, CapsuleVisibilityDelta, RootRecord,
+    capsule_ref_name_key,
 };
 use crab_metadata::git_visibility::GitVisibilityEdit;
 use crab_read::capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryView};
@@ -539,7 +540,7 @@ async fn cancelled_physical_maintenance_keeps_its_completed_logical_publication(
 }
 
 #[tokio::test]
-async fn compacted_frontier_uses_resident_indexes_and_verifies_payloads() {
+async fn frontier_uses_resident_indexes_and_verifies_payloads() {
     use object_store::ObjectStoreExt;
     let (layout, observations) = empty_fixture().await;
     publish_blob(&layout, "seed").await;
@@ -600,7 +601,7 @@ async fn compacted_frontier_uses_resident_indexes_and_verifies_payloads() {
     let view = crab_read::capsule_protocol::open_view_from_root_with_control(&layout, root, LIMITS)
         .await
         .unwrap();
-    assert_eq!(view.capsule_run_sources().len(), 1);
+    assert_eq!(view.capsule_run_sources().len(), 32);
     let source = &view.capsule_run_sources()[0];
     let oids = expected.iter().map(|(oid, _)| *oid).collect::<Vec<_>>();
     let runtime = Arc::new(crab_remote_git::RemoteGitRuntime::default());
@@ -714,6 +715,94 @@ async fn empty_fixture() -> (StoreLayout<Store>, Arc<Observations>) {
         .await
         .unwrap();
     (layout, observations)
+}
+
+/// A tagged format-1 repository whose 32 pushes alternate two packs inside one run.
+/// Current writers keep one run per push, so only an old repository has this shape.
+async fn tagged_repository() -> StoreLayout<Store> {
+    let layout = StoreLayout::new(
+        Store::new(Arc::new(object_store::memory::InMemory::new())),
+        "repositories/tagged".to_owned(),
+    );
+    let root = RootRecord::decode(Bytes::from_static(include_bytes!(
+        "../../../crab-metadata/tests/fixtures/capsule-v1/root.bin"
+    )))
+    .unwrap();
+    layout
+        .store()
+        .create_strict(&layout.capsule_root_path(), root.bytes().clone())
+        .await
+        .unwrap();
+    let name = "refs/tags/repeated";
+    let packs = [blob_pack(b"first"), blob_pack(b"second")];
+    let mut previous = None;
+    let mut leaves = Vec::new();
+    for sequence in 0..32 {
+        let (oid, pack) = &packs[sequence % packs.len()];
+        let transaction = CapsuleTransaction::new(
+            root.digest(),
+            vec![CapsuleRefEdit::new(
+                name,
+                previous.clone(),
+                Some(oid.clone()),
+                None,
+            )],
+        )
+        .unwrap();
+        let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
+            name.to_owned(),
+            GitVisibilityEdit::from_replacement_objects(previous, oid.clone(), vec![oid.clone()]),
+        )]))
+        .unwrap();
+        let capsule = Capsule::build(
+            &transaction,
+            vec![pack.clone()],
+            vec![CapsuleSection::new(
+                CapsuleSectionKind::VisibilityDelta,
+                visibility.encode().unwrap(),
+            )],
+        )
+        .unwrap();
+        leaves.push(CapsuleRun::leaf(capsule).unwrap());
+        previous = Some(oid.clone());
+    }
+    let run = CapsuleRun::compact(leaves).unwrap();
+    layout
+        .store()
+        .put(&layout.capsule_path(run.hash()), run.bytes().clone())
+        .await
+        .unwrap();
+    let pointer = CapsulePointer::new(
+        run.hash(),
+        run.bytes().len() as u64,
+        run.control_offset(),
+        run.control_size(),
+        run.footer_hash(),
+        run.level(),
+        run.transaction_ids(),
+        run.newest_base_root_digest(),
+    )
+    .unwrap();
+    let head =
+        CapsuleRefHead::from_root(name, root.root().ref_epoch().to_owned(), None, None).unwrap();
+    let state = head
+        .visible(&Default::default())
+        .successor(
+            previous,
+            None,
+            run.transaction_ids().last().unwrap().clone(),
+            vec![pointer],
+        )
+        .unwrap();
+    layout
+        .store()
+        .create_strict(
+            &layout.capsule_ref_head_path(&capsule_ref_name_key(name)),
+            head.commit(state).unwrap().encode().unwrap(),
+        )
+        .await
+        .unwrap();
+    layout
 }
 
 async fn publish_blob(layout: &StoreLayout<Store>, name: &str) -> String {
@@ -1360,53 +1449,18 @@ async fn source_limit_rollup_preserves_geometric_tiers_and_ref_state() {
 }
 
 #[tokio::test]
-async fn compacted_repeated_packs_preserve_member_positions_and_ref_state() {
-    let (layout, _) = empty_fixture().await;
-    let packs = [blob_pack(b"first"), blob_pack(b"second")];
-    let name = "refs/tags/repeated";
-    let mut previous = None;
-    for sequence in 0..32 {
-        let (oid, pack) = &packs[sequence % packs.len()];
-        let root = crab_write::capsule_protocol::open_root(&layout)
-            .await
-            .unwrap();
-        let transaction = CapsuleTransaction::new(
-            root.record().digest(),
-            vec![CapsuleRefEdit::new(
-                name,
-                previous.clone(),
-                Some(oid.clone()),
-                None,
-            )],
-        )
-        .unwrap();
-        let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
-            name.to_owned(),
-            GitVisibilityEdit::from_replacement_objects(previous, oid.clone(), vec![oid.clone()]),
-        )]))
-        .unwrap();
-        let capsule = Capsule::build(
-            &transaction,
-            vec![pack.clone()],
-            vec![CapsuleSection::new(
-                CapsuleSectionKind::VisibilityDelta,
-                visibility.encode().unwrap(),
-            )],
-        )
-        .unwrap();
-        crab_write::capsule_protocol::publish(&layout, root, &transaction, capsule)
-            .await
-            .unwrap();
-        previous = Some(oid.clone());
-    }
-
+async fn format_upgrade_preserves_repeated_pack_positions_and_ref_state() {
+    let layout = tagged_repository().await;
     let before = view(&layout).await;
     assert_eq!(before.capsule_run_sources().len(), 1);
     let members = before.capsule_run_sources()[0].members();
     assert_eq!(members.len(), 32);
     assert_eq!(members[0].pack().blake3(), members[2].pack().blake3());
     assert_ne!(members[0].pack().offset(), members[2].pack().offset());
-    let after = checkpoint(&layout).await;
+    crab_remote::checkpoint::upgrade_repository_format(&layout, LIMIT, &CancellationToken::new())
+        .await
+        .unwrap();
+    let after = view(&layout).await;
     assert_eq!(
         after.layered_checkpoint().unwrap().sources(),
         before.capsule_run_sources()
@@ -1442,10 +1496,8 @@ async fn compacted_repeated_packs_preserve_member_positions_and_ref_state() {
         .operation(crab_remote_git::OperationKind::UploadPack, &cancel)
         .await
         .unwrap();
-    let oids = packs
-        .iter()
-        .map(|(oid, _)| gix_hash::ObjectId::from_hex(oid.as_bytes()).unwrap())
-        .collect::<Vec<_>>();
+    let oids = [blob_pack(b"first").0, blob_pack(b"second").0]
+        .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).unwrap());
     let result = operation.read_objects(&oids).await;
     let objects = operation.finish(result).await.unwrap();
     assert_eq!(objects[0].data.as_ref(), b"first");

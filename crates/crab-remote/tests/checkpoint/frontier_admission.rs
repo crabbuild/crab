@@ -84,8 +84,8 @@ async fn straddling_frontier() -> (StoreLayout<Store>, Arc<Observations>) {
             captured = Some(view(&layout).await);
         }
     }
-    // The fourth publication rolls all four transactions into one run before
-    // the older capture checkpoints only the first two transactions.
+    // The fourth publication pages the first three transactions into its own run
+    // before the older capture checkpoints only the first two of them.
     crab_remote::checkpoint::publish_capsule_checkpoint_from_view(
         &layout,
         &captured.unwrap(),
@@ -182,6 +182,28 @@ async fn below_threshold_checkpoint_keeps_immutable_metadata_cold() {
                 && !request.location.contains("/v2/checkpoints/")
         }),
         "below-threshold admission needs only the captured root and ref heads"
+    );
+}
+
+#[tokio::test]
+async fn due_backlog_inside_one_tagged_run_requires_the_format_upgrade() {
+    let layout = tagged_repository().await;
+    let error = crab_remote::checkpoint::publish_capsule_checkpoint(
+        &layout,
+        32,
+        LIMIT,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crab_remote::checkpoint::CheckpointError::Metadata(
+                crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired { .. }
+            )
+        ),
+        "one run can hold a whole due backlog: {error:?}"
     );
 }
 
