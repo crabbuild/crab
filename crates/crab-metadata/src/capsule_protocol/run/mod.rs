@@ -1566,6 +1566,15 @@ pub struct StreamedLeafRun {
 impl StreamedLeafRun {
     /// Wrap one streamed capsule with its exact Git object admission.
     pub fn build(capsule: DetachedPackCapsule, member_oids: Vec<Vec<[u8; 20]>>) -> Result<Self> {
+        Self::with_history(capsule, member_oids, Default::default())
+    }
+
+    /// Bind the predecessor pages before hashing the streamed run's suffix.
+    pub fn with_history(
+        capsule: DetachedPackCapsule,
+        member_oids: Vec<Vec<[u8; 20]>>,
+        history: super::RefHistory,
+    ) -> Result<Self> {
         let admission =
             CapsuleRunAdmission::from_member_oids(&member_oids, capsule.git_packs().len())?;
         let RunMetadata {
@@ -1576,12 +1585,7 @@ impl StreamedLeafRun {
             git_packs,
             admission,
             ..
-        } = encode_metadata(
-            0,
-            std::slice::from_ref(&capsule),
-            Some(admission),
-            Default::default(),
-        )?;
+        } = encode_metadata(0, std::slice::from_ref(&capsule), Some(admission), history)?;
         let mut hasher = capsule.hasher().clone();
         hasher.update(&metadata);
         let mut suffix = Vec::with_capacity(capsule.suffix_bytes().len() + metadata.len());
@@ -1599,6 +1603,11 @@ impl StreamedLeafRun {
             git_packs,
             admission: admission.map(Arc::new),
         })
+    }
+
+    /// Return the predecessor pages authenticated by this run.
+    pub fn ref_history(&self) -> &super::RefHistory {
+        &self.footer.history
     }
 
     /// Bytes preceding the streamed pack.

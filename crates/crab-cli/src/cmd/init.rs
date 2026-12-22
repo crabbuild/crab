@@ -101,27 +101,15 @@ pub async fn initialize_remote_repository(
     root: &Path,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    initialize_remote(url, root, cancel, false).await
-}
-
-async fn initialize_remote(
-    url: &str,
-    root: &Path,
-    cancel: &CancellationToken,
-    linked_refs: bool,
-) -> Result<()> {
     check_cancelled(cancel)?;
     let remote = parse_init_remote(url)?;
     let config = Config::resolve_for_repo(root)?;
-    if linked_refs {
-        config.check_linked_ref_authority()?;
-    }
     let repo_prefix = remote.parsed.repo_path.clone();
     let store = crate::auth::build_store(&config, remote.parsed, "repo-create", cancel).await?;
     let router = StoreLayout::new(store.clone(), repo_prefix);
     let head = format!("refs/heads/{}", config.default_branch);
 
-    initialize_store(&store, &router, &head, linked_refs).await?;
+    initialize_remote_repository_store(&store, &router, &head).await?;
     tracing::info!(
         url = %remote.canonical_url,
         head = %head,
@@ -135,21 +123,6 @@ pub(crate) async fn initialize_remote_repository_store(
     router: &StoreLayout,
     head: &str,
 ) -> Result<()> {
-    initialize_store(store, router, head, false).await
-}
-
-async fn initialize_store(
-    store: &crate::storage::Store,
-    router: &StoreLayout,
-    head: &str,
-    linked_refs: bool,
-) -> Result<()> {
-    if linked_refs && (store.storage_scope().is_some() || store.staging_write_prefix().is_some()) {
-        return Err(CrabError::Configuration {
-            key: "--linked-refs".into(),
-            origin: "format 3 requires unscoped origin authority".into(),
-        });
-    }
     let layout = crab_storage::StoreLayout::with_global_prefix(
         store.as_storage().clone(),
         router.repo_prefix().to_owned(),
@@ -158,22 +131,7 @@ async fn initialize_store(
     let repository_id = blake3::hash(uuid::Uuid::now_v7().as_bytes())
         .to_hex()
         .to_string();
-    if linked_refs {
-        let winner =
-            crab_write::capsule_protocol::initialize_linked(&layout, &repository_id, head).await?;
-        // The prefix may already exist or another initializer may have won
-        // the conditional create. Explicit format selection must never migrate it.
-        if !winner.record().root().linked_refs() {
-            return Err(CrabError::Configuration {
-                key: "--linked-refs".into(),
-                origin:
-                    "the remote already uses another format. Choose a new, empty repository prefix"
-                        .into(),
-            });
-        }
-    } else {
-        crab_write::capsule_protocol::initialize(&layout, &repository_id, head).await?;
-    }
+    crab_write::capsule_protocol::initialize(&layout, &repository_id, head).await?;
     Ok(())
 }
 
@@ -230,7 +188,6 @@ pub async fn run_init_command_with_storage_provider(
     mode: OutputMode,
     storage_provider: Option<StorageProvider>,
     gc_list_profile: Option<GcListProfile>,
-    linked_refs: bool,
 ) -> Result<()> {
     let payload = run_init_inner(
         url,
@@ -242,7 +199,7 @@ pub async fn run_init_command_with_storage_provider(
         None,
     )
     .await?;
-    if let Err(error) = initialize_remote(url, root, cancel, linked_refs).await {
+    if let Err(error) = initialize_remote_repository(url, root, cancel).await {
         if !mode.is_machine() {
             eprintln!("Local configuration was saved, but the remote repository is not ready.");
         }

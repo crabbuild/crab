@@ -24,8 +24,7 @@ ignored. A lost reply can be reconciled or retried without resetting storage.
 
 Ordinary format-1 writes refuse until this operator action completes.
 
-`checkpoint::upgrade_linked_refs` reuses the same barrier for the experimental
-[standalone format-2 to format-3 transition](../../crab-cli/docs/storage.md#defer-compaction-on-a-standalone-test-remote).
+All format-2 roots use [linked refs](../../crab-metadata/docs/roots.md#capture-linked-ref-history).
 Normal checkpoint, GC and restore operations preserve the selected format.
 
 ## Check the footer budget

@@ -380,8 +380,9 @@ async fn prepared_head_fixture() -> (
     let activation = "5".repeat(64);
     let head = CapsuleRefHead::from_root(name, root.ref_epoch().to_owned(), None, None).unwrap();
     let visible = head.visible(&BTreeSet::new()).clone();
-    let next = visible
-        .successor(
+    let next = head
+        .successor_state(
+            &BTreeSet::new(),
             Some(oid.clone()),
             None,
             transaction_id.clone(),

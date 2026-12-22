@@ -881,16 +881,9 @@ async fn linked_discovery_defers_ranges_and_fetch_reuses_verified_pages() {
         }));
     let name = "refs/heads/main";
     let layout = StoreLayout::new(store.clone(), "repositories/linked".into());
-    crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), name)
+    let root = crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), name)
         .await
         .unwrap();
-    let root = Box::pin(crab_remote::checkpoint::upgrade_linked_refs(
-        &layout,
-        LIMIT,
-        &CancellationToken::new(),
-    ))
-    .await
-    .unwrap();
     let mut tip = None;
     for i in 0..7 {
         tip = Some(Box::pin(publish_commit(&layout, name, tip, false, &i.to_string())).await);
@@ -913,7 +906,7 @@ async fn linked_discovery_defers_ranges_and_fetch_reuses_verified_pages() {
         store.with_verified_read_cache(crab_storage::VerifiedReadCache::new(1 << 20)),
         layout.repo_prefix().to_owned(),
     );
-    let (refs, history) = CapsuleRepositoryCapture::advertise(cached, root)
+    let (refs, history) = CapsuleRepositoryCapture::advertise(cached, root.clone())
         .await
         .unwrap();
     assert_eq!(refs.refs()[name], tip.to_string());
@@ -941,6 +934,25 @@ async fn linked_discovery_defers_ranges_and_fetch_reuses_verified_pages() {
         .unwrap();
     assert_eq!(transitions[name].len(), 7);
     assert_eq!(ranges.load(Ordering::Relaxed), fetched);
+
+    // Billing replays canonical head bytes after later pushes. The decoded
+    // heads have no in-memory history and must retain the earlier tip.
+    let receipts = baseline
+        .committed_ref_heads()
+        .map(|head| {
+            let wire = head.unwrap().encode().unwrap();
+            crab_metadata::capsule_protocol::CapsuleRefHead::decode(&wire).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let replay = Box::pin(
+        crab_read::capsule_protocol::open_view_from_committed_frontier(
+            &layout, root, &receipts, limits,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replay.refs()[name], tip.to_string());
+    assert_eq!(replay.ref_capsule_count(name), 7);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -954,13 +966,6 @@ async fn checkpoint_skips_history_write_until_next_linked_push() {
     crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), name)
         .await
         .unwrap();
-    Box::pin(crab_remote::checkpoint::upgrade_linked_refs(
-        &layout,
-        LIMIT,
-        &cancellation,
-    ))
-    .await
-    .unwrap();
     let seed = Box::pin(publish_commit(&layout, name, None, false, "seed")).await;
     Box::pin(crab_remote::checkpoint::publish_capsule_checkpoint(
         &layout,
@@ -1018,16 +1023,9 @@ async fn reopened_fetch_reads_only_the_new_linked_transition() {
     let name = "refs/heads/main";
     let prefix = "repositories/reopen";
     let layout = StoreLayout::new(store.clone(), prefix.to_owned());
-    crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), name)
+    let root = crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), name)
         .await
         .unwrap();
-    let root = Box::pin(crab_remote::checkpoint::upgrade_linked_refs(
-        &layout,
-        LIMIT,
-        &CancellationToken::new(),
-    ))
-    .await
-    .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut tip = None;
     for i in 1..=8 {

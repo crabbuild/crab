@@ -147,3 +147,39 @@ fn scoped_source_delta_carries_external_xorb_and_shard_closure() {
     assert!(delta.shards().contains_key(&shard_hash));
     assert!(delta.xorbs().contains_key(&xorb_hash));
 }
+
+#[tokio::test]
+async fn retry_after_page_rollover_uses_the_published_run_identity() -> Result<()> {
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let layout = crab_storage::StoreLayout::new(store, "repo".to_owned());
+    let name = "refs/heads/main";
+    let base = crab_write::capsule_protocol::initialize(&layout, &hash('a'), name).await?;
+    let mut old = None;
+    for ch in ['1', '2', '3', '4'] {
+        let tx = CapsuleTransaction::new(
+            base.record().digest(),
+            vec![CapsuleRefEdit::new(name, old, Some(oid(ch)), None)],
+        )?;
+        let capsule = Capsule::build(&tx, Vec::new(), Vec::new())?;
+        let staged = crab_write::capsule_protocol::capsule_leaf_run(capsule.clone())?;
+        let prepared = crab_write::capsule_protocol::prepare_coordinated_publication(
+            &layout,
+            base.clone(),
+            &tx,
+            capsule,
+        )
+        .await?;
+        let expected = prepared.descriptor().clone();
+        crab_write::capsule_protocol::materialize_coordinated_publication(&layout, prepared)
+            .await?;
+        let heads = crab_metadata::capsule_protocol::RefHeadSnapshot::capture_for_advertisement(
+            &layout,
+            base.record().root(),
+        )
+        .await?;
+        assert_eq!(visible_descriptor(&heads, &tx)?, expected);
+        assert_eq!(staged.hash() != expected.run_hash, ch == '4');
+        old = Some(oid(ch));
+    }
+    Ok(())
+}

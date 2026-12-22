@@ -17,10 +17,6 @@ const REF_HEAD_VERSION: u32 = 1;
 pub const MAX_CAPSULE_REF_HEADS: usize = 1_000_000;
 /// Maximum immutable run segments retained by one independently mutable ref.
 pub const MAX_CAPSULE_REF_FRONTIER: usize = 64;
-/// Normal equal-level fan-in outside the writer's bounded small-input tier.
-pub const CAPSULE_REF_COMPACTION_FAN_IN: usize = 32;
-/// Capsules coalesced into one recent per-ref run for bounded incremental reads.
-pub const CAPSULE_REF_ROLLUP_WINDOW: usize = 500;
 
 /// One visible or prepared ref value and its bounded immutable capsule frontier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +50,7 @@ impl CapsuleRefState {
             checkpoint_transaction_id: Some(checkpoint_transaction_id),
             transaction_id,
             frontier,
-            prior: None,
+            prior: Some(0),
             resolved: None,
         };
         validate_state(&state)?;
@@ -96,7 +92,8 @@ impl CapsuleRefState {
             .map_or(&self.frontier, |(_, runs)| runs)
     }
 
-    /// Build the next state while preserving this state's checkpoint base.
+    /// Reconstruct a tagged format-1 state from a complete run inventory.
+    /// Current writers use `append_linked` with an authenticated predecessor page.
     pub fn successor(
         &self,
         oid: Option<String>,
@@ -280,7 +277,7 @@ impl CapsuleRefHead {
         Ok(head)
     }
 
-    /// Build a successor state from the visible value.
+    /// Build an inline state from a complete page without older leaves.
     pub fn successor_state(
         &self,
         active_transactions: &std::collections::BTreeSet<String>,
@@ -289,8 +286,15 @@ impl CapsuleRefHead {
         transaction_id: String,
         frontier: Vec<CapsulePointer>,
     ) -> Result<CapsuleRefState> {
-        self.visible(active_transactions)
-            .successor(oid, peeled_oid, transaction_id, frontier)
+        let mut state = self.visible(active_transactions).successor(
+            oid,
+            peeled_oid,
+            transaction_id,
+            frontier,
+        )?;
+        state.prior = Some(0);
+        state.validate_link()?;
+        Ok(state)
     }
 }
 
@@ -397,7 +401,6 @@ fn validate_state(state: &CapsuleRefState) -> Result<()> {
             "capsule-protocol ref head",
         )?;
     }
-    state.validate_link()?;
     if state.frontier.len() > MAX_CAPSULE_REF_FRONTIER {
         return Err(contract_error(
             "ref-head capsule frontier exceeds its bound",
@@ -421,6 +424,7 @@ fn validate_state(state: &CapsuleRefState) -> Result<()> {
             }
         }
     }
+    state.validate_link()?;
     if state.transaction_id.as_deref()
         != state
             .frontier

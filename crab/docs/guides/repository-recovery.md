@@ -43,10 +43,8 @@ crab recover history upgrade-format --apply --json
 
 JSON uses the `recover.history.upgrade-format` envelope, version `1.0`. Its
 `applied`, `format`, `target_format`, `repository_id`, `root_digest` and `ref_epoch`
-fields report the selected root. The default upgrade targets format 2 and leaves newer roots unchanged.
-The [standalone format-3 experiment](../../../crates/crab-cli/docs/storage.md#defer-compaction-on-a-standalone-test-remote)
-requires format 2 and explicit `--linked-refs` on both preview and apply.
-Preview reserves no transition.
+fields report the selected root. The upgrade targets [linked format 2](../../../crates/crab-cli/docs/storage.md#linked-history-in-root-format-2).
+A current root remains unchanged. Preview reserves no transition.
 
 Apply uses the shared exclusive writer fence and conditional root publisher,
 preserves Git identity/history/content, and reports the exact resulting root.

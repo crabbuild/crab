@@ -90,7 +90,7 @@ pub(crate) enum Error {
     #[error("could not process a native Git publication record")]
     PublicationRecord(#[source] crab_metadata::error::MetadataError),
     #[error("could not reconcile a retained Git ref frontier")]
-    PublicationFrontier(#[source] crab_write::WriteError),
+    PublicationFrontier(#[source] crab_metadata::error::MetadataError),
     #[error("could not issue a managed root command")]
     RootMutation(#[source] Box<crate::app::Error>),
     #[error("another Git or checkpoint publication has the repository reserved")]

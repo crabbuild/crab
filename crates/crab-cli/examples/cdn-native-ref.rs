@@ -7,7 +7,7 @@ use crab::core::config::{Config, StorageProvider};
 use crab::core::error::{CrabError, Result};
 use crab_git::CrabUrl;
 use crab_metadata::capsule_protocol::{
-    CapsuleRefHead, MAX_ROOT_BYTES, capsule_ref_name_key, load_root, materialize_visible_ref_heads,
+    CapsuleRefHead, MAX_ROOT_BYTES, capsule_ref_name_key, load_root, materialize_ref_tips,
 };
 use crab_storage::{StorageProviderKind, Store, StoreLayout};
 use serde_json::{Value, json};
@@ -104,7 +104,7 @@ async fn observe(layout: &StoreLayout<Store>, origin: &str, reference: &str) -> 
             "ref head does not belong to the current single-ref publication",
         ));
     }
-    let visible = materialize_visible_ref_heads(root, &[head], &BTreeSet::new())?;
+    let visible = materialize_ref_tips(root, &[head], &BTreeSet::new())?;
     let transaction = visible
         .transactions
         .get(reference)

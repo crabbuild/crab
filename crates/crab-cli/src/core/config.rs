@@ -2030,14 +2030,14 @@ impl Config {
         Ok(self)
     }
 
-    /// Require standalone authority before creating or upgrading a linked root.
-    pub fn check_linked_ref_authority(&self) -> Result<()> {
+    /// Require standalone authority for an offline repository format upgrade.
+    pub fn check_format_upgrade_authority(&self) -> Result<()> {
         // The format transition updates only one origin. Even read-only
         // replicas may still serve readers that cannot decode linked history.
         if self.replication.is_some() || self.auth.provider == AuthProvider::CrabAuth {
             return Err(CrabError::Configuration {
-                key: "--linked-refs".into(),
-                origin: "format 3 requires direct, unreplicated object storage".into(),
+                key: "upgrade-format".into(),
+                origin: "format upgrades require direct, unreplicated object storage".into(),
             });
         }
         Ok(())

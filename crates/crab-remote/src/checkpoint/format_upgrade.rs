@@ -14,28 +14,9 @@ pub async fn upgrade_repository_format(
     maximum_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<crab_metadata::capsule_protocol::RootSnapshot, CheckpointError> {
-    upgrade(layout, maximum_bytes, cancel, 2).await
-}
-
-/// Enable bounded ref heads on a drained format-2 standalone repository.
-/// Requires the same offline writer barrier as the tagged format upgrade.
-pub async fn upgrade_linked_refs(
-    layout: &StoreLayout<Store>,
-    maximum_bytes: u64,
-    cancel: &CancellationToken,
-) -> Result<crab_metadata::capsule_protocol::RootSnapshot, CheckpointError> {
-    upgrade(layout, maximum_bytes, cancel, 3).await
-}
-
-async fn upgrade(
-    layout: &StoreLayout<Store>,
-    maximum_bytes: u64,
-    cancel: &CancellationToken,
-    target: u32,
-) -> Result<crab_metadata::capsule_protocol::RootSnapshot, CheckpointError> {
     check_cancelled(cancel)?;
     let initial = crab_write::capsule_protocol::open_root(layout).await?;
-    if initial.record().root().format() >= target {
+    if initial.record().root().format() == 2 {
         return Ok(initial);
     }
     let operation_cancel = cancel.child_token();
@@ -47,11 +28,8 @@ async fn upgrade(
     let outcome = async {
         check_cancelled(&operation_cancel)?;
         let base = crab_write::capsule_protocol::open_root(layout).await?;
-        if base.record().root().format() >= target {
+        if base.record().root().format() == 2 {
             return Ok(base);
-        }
-        if base.record().root().format() + 1 != target {
-            base.record().root().require_current_format()?;
         }
         let mut identity =
             blake3::Hasher::new_derive_key("crab repository format upgrade epoch v2");

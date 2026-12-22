@@ -8,7 +8,10 @@ use crate::validation::{validate_content_hash, validate_sha1};
 
 use super::{HistorySegmentPointer, valid_ref_name, valid_ref_namespace};
 
-const ROOT_MAGIC: &[u8; 8] = b"CRBROOT1";
+// A distinct envelope prevents pre-release flat-head writers from opening
+// linked repositories, even before the first ref exists.
+const ROOT_MAGIC: &[u8; 8] = b"CRBROOT2";
+const TAGGED_ROOT_MAGIC: &[u8; 8] = b"CRBROOT1";
 const ROOT_VERSION: u32 = 2;
 const ROOT_HEADER_BYTES: usize = ROOT_MAGIC.len() + 4 + 8;
 const ROOT_DIGEST_BYTES: usize = 32;
@@ -315,20 +318,6 @@ impl RepositoryRoot {
             gc_fence: None,
             capabilities: BTreeSet::new(),
         };
-        validate_root(&root)?;
-        Ok(root)
-    }
-
-    /// Create a standalone format 3 root with its own ref authority from generation zero.
-    pub fn initial_linked(repository_id: &str, head: &str) -> Result<Self> {
-        let mut root = Self::initial(repository_id, head)?;
-        root.version = 3;
-        let mut epoch = blake3::Hasher::new_derive_key("Crab format 3 initial ref epoch");
-        root.ref_epoch = epoch
-            .update(repository_id.as_bytes())
-            .finalize()
-            .to_hex()
-            .to_string();
         validate_root(&root)?;
         Ok(root)
     }
@@ -761,15 +750,14 @@ impl RepositoryRoot {
     }
 
     fn upgrade_base(&self, ref_epoch: String) -> Result<Self> {
-        if !matches!(self.version, 1 | 2) || self.gc_fence.is_some() || ref_epoch == self.ref_epoch
-        {
+        if self.version != 1 || self.gc_fence.is_some() || ref_epoch == self.ref_epoch {
             return Err(contract_error(
                 "format upgrade requires an unfenced previous-format root and a new ref epoch",
             ));
         }
         validate_content_hash(&ref_epoch, "upgraded ref epoch", "capsule-protocol root")?;
         let mut root = self.clone();
-        root.version += 1;
+        root.version = ROOT_VERSION;
         root.ref_epoch = ref_epoch;
         Ok(root)
     }
@@ -783,7 +771,7 @@ impl RepositoryRoot {
     /// Whether ref heads use immutable predecessor pages and deferred compaction.
     #[must_use]
     pub const fn linked_refs(&self) -> bool {
-        self.version == 3
+        self.version == ROOT_VERSION
     }
 
     /// Reject ordinary writes to a tagged v1 repository before publication effects.
@@ -791,7 +779,7 @@ impl RepositoryRoot {
     /// Existing bytes remain readable. Only the explicit writer-drained upgrade
     /// may change the format and retire the previous ref authority epoch.
     pub fn require_current_format(&self) -> Result<()> {
-        if !matches!(self.version, ROOT_VERSION | 3) {
+        if self.version != ROOT_VERSION {
             return Err(MetadataError::RepositoryFormatUpgradeRequired {
                 found: self.version,
                 supported: ROOT_VERSION,
@@ -927,7 +915,11 @@ impl RootRecord {
         let payload_length = u64::try_from(payload.len())
             .map_err(|_| contract_error("root payload length cannot be represented as u64"))?;
         let mut bytes = Vec::with_capacity(ROOT_HEADER_BYTES + payload.len() + ROOT_DIGEST_BYTES);
-        bytes.extend_from_slice(ROOT_MAGIC);
+        bytes.extend_from_slice(if root.version == 1 {
+            TAGGED_ROOT_MAGIC
+        } else {
+            ROOT_MAGIC
+        });
         bytes.extend_from_slice(&root.version.to_be_bytes());
         bytes.extend_from_slice(&payload_length.to_be_bytes());
         bytes.extend_from_slice(&payload);
@@ -951,18 +943,23 @@ impl RootRecord {
         if bytes.len() < ROOT_HEADER_BYTES + ROOT_DIGEST_BYTES {
             return Err(corrupt("root is shorter than its envelope"));
         }
-        if &bytes[..ROOT_MAGIC.len()] != ROOT_MAGIC {
-            return Err(corrupt("root magic is invalid"));
-        }
         let version = u32::from_be_bytes(
             bytes[8..12]
                 .try_into()
                 .map_err(|_| corrupt("root version is truncated"))?,
         );
-        if !matches!(version, 1..=3) {
+        if !matches!(version, 1 | ROOT_VERSION) {
             return Err(corrupt(format!(
                 "unsupported root envelope version {version}"
             )));
+        }
+        let magic = if version == 1 {
+            TAGGED_ROOT_MAGIC
+        } else {
+            ROOT_MAGIC
+        };
+        if &bytes[..magic.len()] != magic {
+            return Err(corrupt("unsupported root envelope for this version"));
         }
         let payload_length = u64::from_be_bytes(
             bytes[12..20]
@@ -1110,7 +1107,7 @@ fn validate_gc_fence(fence: &GcFence) -> Result<()> {
 }
 
 fn validate_root(root: &RepositoryRoot) -> Result<()> {
-    if !matches!(root.version, 1..=3) {
+    if !matches!(root.version, 1 | ROOT_VERSION) {
         return Err(corrupt(format!(
             "unsupported root version {}",
             root.version
@@ -1122,11 +1119,6 @@ fn validate_root(root: &RepositoryRoot) -> Result<()> {
         "capsule-protocol root",
     )?;
     validate_content_hash(&root.ref_epoch, "root ref epoch", "capsule-protocol root")?;
-    if root.linked_refs() && root.ref_epoch == root.repository_id {
-        return Err(contract_error(
-            "linked ref heads require a fresh authority epoch",
-        ));
-    }
     if !root.head.starts_with("refs/heads/") || !valid_ref_name(&root.head) {
         return Err(contract_error("root HEAD must name a branch"));
     }

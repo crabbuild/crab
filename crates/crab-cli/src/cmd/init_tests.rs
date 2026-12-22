@@ -618,39 +618,8 @@ async fn remote_initialization_adopts_existing_capsule_root() {
         .expect("initialized root should remain readable");
     assert_eq!(root.record().root().generation(), 0);
     assert_eq!(root.record().root().head(), "refs/heads/main");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn remote_initialization_creates_linked_authority_once_without_converting_existing_roots() {
-    use crate::storage::store::Store;
-    use object_store::memory::InMemory;
-    let store = Store::new(std::sync::Arc::new(InMemory::new()));
-    for linked in [false, true] {
-        let name = format!("org/repo-{linked}");
-        let router = StoreLayout::new(store.clone(), name.clone());
-        let layout = crab_storage::StoreLayout::new(store.as_storage().clone(), name);
-        let head = "refs/heads/main";
-        initialize_store(&store, &router, head, linked)
-            .await
-            .unwrap();
-        let before = crab_write::capsule_protocol::open_root(&layout)
-            .await
-            .unwrap();
-        let root = before.record().root();
-        assert_eq!(root.format(), if linked { 3 } else { 2 });
-        assert_eq!(root.generation(), 0);
-        assert_eq!(root.ref_epoch() != root.repository_id(), linked);
-        let retry = initialize_store(&store, &router, head, true).await;
-        if linked {
-            retry.unwrap();
-        } else {
-            assert!(matches!(retry, Err(CrabError::Configuration { .. })));
-        }
-        let after = crab_write::capsule_protocol::open_root(&layout)
-            .await
-            .unwrap();
-        assert_eq!(before.record().digest(), after.record().digest());
-    }
+    assert_eq!(root.record().root().format(), 2);
+    assert!(root.record().root().linked_refs());
 }
 
 #[tokio::test]

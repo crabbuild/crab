@@ -40,7 +40,10 @@ migration or resets data.
 
 ## Capture linked ref history
 
-[Standalone format 3](../../crab-cli/docs/storage.md#defer-compaction-on-a-standalone-test-remote)
+The `CRBROOT2` envelope distinguishes linked format 2 from unpublished
+development layouts. The tagged `CRBROOT1` envelope is valid only for format 1.
+
+[Root format 2](../../crab-cli/docs/storage.md#linked-history-in-root-format-2)
 keeps up to three leaf pointers in each committed or prepared state. The
 next leaf stores that full page under the ref name in its authenticated run
 footer. The head records how many older leaves precede its inline pointers.
@@ -78,7 +81,7 @@ native or LFS payloads never become ordinary content.
 
 | Object | Write version | Read versions |
 | --- | --- | --- |
-| Root envelope (`CRBROOT1`) | 2 by default, 3 after opt-in | 1, 2 and 3 |
+| Root envelope | 2 (`CRBROOT2`) | 1 (`CRBROOT1`) and 2 (`CRBROOT2`) |
 | Pointer catalog (`CRBCAT01`) | 2 | 1 and 2 |
 | Run catalog directories | 2 | Tagged 1 and current 2 |
 | Capsules (`CRBCAPS1`), checkpoints (`CRBCKP01`) and runs (`CRBRUN01`) | 1 | 1 |

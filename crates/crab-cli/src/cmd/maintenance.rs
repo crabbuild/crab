@@ -140,11 +140,7 @@ async fn decide(
 ) -> Result<Decision> {
     check_cancelled(cancel)?;
     let base = root.record().root();
-    if !base.linked_refs() {
-        return Err(CrabError::Protocol(
-            "adaptive maintenance requires Format 3".into(),
-        ));
-    }
+    base.require_current_format()?;
     let packs = base.checkpoint().map_or(0, CheckpointPointer::pack_count);
     let dry_run = args.action == Action::Plan;
     let mut origin = router.store().as_storage().clone();

@@ -1064,16 +1064,16 @@ async fn capsule_repository_mutations_publish_and_read_without_v1_metadata() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sustained_capsule_mutations_checkpoint_at_the_native_rollup_window() {
-    checkpoint_at_native_rollup_window(false).await;
+async fn sustained_capsule_mutations_checkpoint_at_the_linked_history_limit() {
+    checkpoint_at_linked_history_limit(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cold_capsule_writer_checkpoints_before_its_first_append() {
-    checkpoint_at_native_rollup_window(true).await;
+    checkpoint_at_linked_history_limit(true).await;
 }
 
-async fn checkpoint_at_native_rollup_window(cold: bool) {
+async fn checkpoint_at_linked_history_limit(cold: bool) {
     let (repository, runtime, cancel) = capsule_fixture().await;
     let coordinator = Coordinator::new(
         Arc::clone(&runtime),
@@ -1165,7 +1165,29 @@ async fn checkpoint_at_native_rollup_window(cold: bool) {
     .await
     .unwrap();
     let layered = after.layered_checkpoint().unwrap();
-    assert_eq!(layered.sources(), before.capsule_run_sources());
+    // Five hundred linked leaves exceed the physical source limit. Consolidation
+    // must preserve the complete pre-append object set across the new packs.
+    assert!(layered.sources().len() < before.capsule_run_sources().len());
+    let snapshot = layered
+        .visibility_reader(&repository.layout, MAX_CAPSULE_READ_BYTES)
+        .unwrap()
+        .unwrap()
+        .materialize(repository.layout.store())
+        .await
+        .unwrap();
+    // Checkpoints sort the dictionary, while incremental reads retain append ordinals.
+    let mut expected = before
+        .git_visibility_index()
+        .await
+        .unwrap()
+        .objects()
+        .to_vec();
+    expected.sort_unstable();
+    assert_eq!(snapshot.objects(), expected);
+    assert_eq!(
+        snapshot.member_admission().unwrap().len(),
+        snapshot.objects().len()
+    );
     assert_eq!(after.root().root().refs(), before.refs());
     assert_eq!(
         after.root().root().compacted_ref_transactions(),
@@ -1185,7 +1207,7 @@ async fn checkpoint_at_native_rollup_window(cold: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn compacted_frontier_bytes_trigger_checkpoint_before_the_count_window() {
+async fn linked_frontier_bytes_trigger_checkpoint_before_the_count_window() {
     let (repository, runtime, cancel) = capsule_fixture().await;
     let coordinator = Coordinator::new(
         Arc::clone(&runtime),
@@ -1213,7 +1235,7 @@ async fn compacted_frontier_bytes_trigger_checkpoint_before_the_count_window() {
     .await
     .unwrap();
     assert!(before.layered_checkpoint().is_none());
-    assert!(before.capsule_run_pointers().len() < 40);
+    assert_eq!(before.capsule_run_pointers().len(), 40);
     let physical_bytes = before
         .capsule_run_pointers()
         .iter()

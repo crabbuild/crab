@@ -25,30 +25,15 @@ pub(super) async fn upgrade(
         });
     }
     check_cancelled(cancel)?;
-    let current = captured.record().root();
-    if args.linked_refs {
-        current.require_current_format()?;
-    }
-    let target_format = if args.linked_refs {
-        3
-    } else {
-        current.format().max(2)
-    };
+    let target_format = 2;
     let root = if args.apply {
         // Await through cancellation: the shared owner drains readers and its
         // writer fence before returning, including a proved committed root.
         let limit = super::RESTORE_CHECKPOINT_BYTES;
-        let root = if args.linked_refs {
-            Box::pin(crab_remote::checkpoint::upgrade_linked_refs(
-                layout, limit, cancel,
-            ))
-            .await?
-        } else {
-            Box::pin(crab_remote::checkpoint::upgrade_repository_format(
-                layout, limit, cancel,
-            ))
-            .await?
-        };
+        let root = Box::pin(crab_remote::checkpoint::upgrade_repository_format(
+            layout, limit, cancel,
+        ))
+        .await?;
         if root.record().root().repository_id() != captured.record().root().repository_id() {
             return Err(CrabError::CorruptObject {
                 path: layout.capsule_root_path().to_string(),

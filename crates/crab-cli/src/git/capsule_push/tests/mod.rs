@@ -1847,7 +1847,7 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
+async fn xet_push_defers_checkpointing_and_releases_admission() {
     use crab_staging::stream::{StreamStageProgress, stage_reader_streaming};
 
     let _git_env = crate::test::git_repo::CleanGitEnvGuard::new();
@@ -1941,7 +1941,7 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
             .root()
             .checkpoint()
             .is_none(),
-        "one completed per-ref tier must not force a global history rewrite"
+        "a managed push must leave the root untouched"
     );
     for index in 33..128 {
         commit(source.path(), &format!("version {index}"));
@@ -1950,11 +1950,24 @@ async fn xet_push_amortizes_global_checkpoints_and_releases_admission() {
     drop(staging);
     let (_, staging) = Box::pin(stage(
         b"later checkpoint payload",
-        "managed payload after four tiers",
+        "managed payload after 128 updates",
     ))
     .await;
     let tip = git(source.path(), &["rev-parse", "HEAD"]);
     push(Some(&staging)).await;
+    let pushed = crab_metadata::capsule_protocol::load_root(&layout)
+        .await
+        .unwrap();
+    assert_eq!(pushed.record().digest(), before.record().digest());
+    let checkpoint = Box::pin(crab_remote::checkpoint::publish_capsule_checkpoint(
+        &layout,
+        128,
+        crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
+        &cancel,
+    ))
+    .await
+    .unwrap();
+    assert!(checkpoint.published);
     let after = crab_metadata::capsule_protocol::load_root(&layout)
         .await
         .unwrap();
@@ -2573,10 +2586,7 @@ async fn exercise_direct_pushes(stream: bool, grants: bool) {
             backend.reset();
             one_shot(&next).await;
             let calls = backend.request_count();
-            if version == 16 {
-                // Allow retention and the seed read, but no per-leaf downloads.
-                assert!((9..=18).contains(&calls), "{:?}", backend.requests());
-            } else if grants {
+            if grants {
                 // Seed uses regular admission. The next push registers the
                 // existing branch, then two reads, two writes and proof GET.
                 assert_eq!(
@@ -2607,11 +2617,7 @@ async fn exercise_direct_pushes(stream: bool, grants: bool) {
                 .all_ok()
         );
         let calls = backend.request_count();
-        if version == 16 {
-            // Only the original seed predates the pin. Verified session
-            // leaves must not require one GET each at compaction.
-            assert!((4..=13).contains(&calls), "{:?}", backend.requests());
-        } else {
+        {
             assert_eq!(
                 calls,
                 if version == 2 {
@@ -2880,26 +2886,20 @@ async fn linked_refs_recover_across_checkpoint_races_and_gc() {
         .await
         .unwrap();
     let initial = push(0).await;
-    let upgraded = Box::pin(checkpoint::upgrade_linked_refs(&layout, limit, &cancel))
-        .await
-        .unwrap();
-    assert_eq!(upgraded.record().root().format(), 3);
-    assert_ne!(
-        upgraded.record().root().ref_epoch(),
-        base.record().root().ref_epoch()
-    );
+    assert_eq!(base.record().root().format(), 2);
     assert_eq!(
         open_view(&layout, limits).await.unwrap().refs()[dst],
         initial
     );
-    assert_eq!(
-        Box::pin(checkpoint::upgrade_linked_refs(&layout, limit, &cancel))
-            .await
-            .unwrap()
-            .record()
-            .digest(),
-        upgraded.record().digest()
-    );
+    let checkpoint = Box::pin(checkpoint::publish_capsule_checkpoint(
+        &layout, 1, limit, &cancel,
+    ))
+    .await
+    .unwrap();
+    assert!(checkpoint.published);
+    let upgraded = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
     for i in 1..=5 {
         push(i).await;
     }
