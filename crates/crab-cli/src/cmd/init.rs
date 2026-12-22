@@ -131,10 +131,8 @@ pub(crate) async fn initialize_remote_repository_store(
     let repository_id = blake3::hash(uuid::Uuid::now_v7().as_bytes())
         .to_hex()
         .to_string();
-    crab_write::capsule_protocol::initialize(&layout, &repository_id, head)
-        .await
-        .map(|_| ())
-        .map_err(Into::into)
+    crab_write::capsule_protocol::initialize(&layout, &repository_id, head).await?;
+    Ok(())
 }
 
 /// Options-driven init implementation.

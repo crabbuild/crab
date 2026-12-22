@@ -10,6 +10,12 @@ Origin GET → check response size → stream and verify bytes
 
 ## Preserve object identity
 
+[`create_strict` and `create_strict_with_etag`](../src/store/mod.rs) return
+`StateConflict` on the first occupied-key response, even for identical
+content. Transient transport errors retain their retry budget. After a
+conflict, the caller must inspect the current object before deciding
+whether to accept its bytes or attempt another conditional write.
+
 `create_or_read_immutable` retains both ETag and version from the successful
 PUT, verified readback, or occupied-key GET alongside its outcome. Origin proof
 consumers must carry that identity with the verified bytes; a later HEAD may
@@ -55,8 +61,18 @@ routes and admission/observation wrappers preserve the prefix's proof.
 entries by store instance, bound transport target, path and exact range of at
 most 64 KiB. Routed and staged prefixes are never retained.
 
-Every hit runs the
-caller's verifier again; a rejected hit is dropped and the origin answers.
+Direct protocol v2 fetches also enable `with_local_capsules` for the selected
+repository. The [cache adapter](../../crab-cache-store/src/capsule_control.rs)
+opens one local history file on demand. It batches up to 65,536 exact
+immutable capsule ranges or 64 MiB including their keys, subject to the
+local cache budget. Each key binds the selected physical target, authority
+namespace, path and byte offsets. CDN routes retain their own viewer checks.
+
+Each new fetch still reads current authority and obtains read admission.
+Every hit runs the caller's verifier again. A missing or rejected entry
+falls back to the provider. After successful serving, a changed batch can
+replace the previous file. Concurrent fills may lose cache hits. They
+cannot publish a ref or supply its version token.
 Retained bytes can outlive the origin object, so strict presence proofs use
 `without_cdn_route`, which drops both edge routes and retention.
 

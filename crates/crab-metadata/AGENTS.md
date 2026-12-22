@@ -31,6 +31,10 @@ Trace one path: `crates/crab-write/src/journal.rs` → `commit_ref_transaction` 
 
 ## Invariants
 
+- Grouped activation records bind each branch digest to its own transaction.
+  Use `CapsuleTransactionRecord::matches_ref` even for a single-ref capture.
+  Source: `crates/crab-metadata/src/capsule_protocol/transaction_record.rs`.
+
 - Validate manifest payloads before trusting refs and bulk index pointers; preserve the distinction between compacted manifest and journal-overlay snapshot.
   Source: `crates/crab-metadata/src/manifest_store.rs`.
 - Pack presence alone does not authorize object visibility; inspect closure evidence and its generation binding together.
@@ -65,6 +69,9 @@ Trace one path: `crates/crab-write/src/journal.rs` → `commit_ref_transaction` 
   run before returning; grouped cursors retain the same finish/cleanup contract.
   Source: `crates/crab-metadata/src/capsule_protocol/pointer/inspection/mod.rs`.
 
+- Format 2 resolves only the active ref history down to the captured checkpoint.
+  Keep expanded pages out of serialized heads and derived caches.
+  See `crates/crab-metadata/src/capsule_protocol/ref_head/linked.rs`.
 - Full capsule materialization uses `Store::get_immutable_bounded`; keep declared
   byte admission and complete pointer/hash validation around concurrent transfer.
   Source: `crates/crab-metadata/src/capsule_protocol/store.rs`.

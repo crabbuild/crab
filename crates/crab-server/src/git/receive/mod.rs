@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod action_push;
+pub(crate) mod batch;
 pub(crate) mod fence;
 mod fork_lfs;
 mod fork_merge;
@@ -822,10 +823,16 @@ pub(crate) async fn receive(
                 work.await
             }
         };
-        if let Err(Err(error)) = send.send(completed) {
-            tracing::error!(error = ?error, "disconnected Git receive failed");
+        let reusable = completed.is_ok() && !worker_cancel.is_cancelled();
+        let sent = send.send(completed);
+        if reusable && sent.is_ok() {
+            permit.finish_receive();
+        } else {
+            if let Err(Err(error)) = sent {
+                tracing::error!(error = ?error, "disconnected Git receive failed");
+            }
+            permit.release().await;
         }
-        permit.release().await;
     };
     server.receives.spawn(worker.instrument(span));
     let bytes = result

@@ -1,4 +1,4 @@
-import { AskAgent } from "../components/PresetDropdown";
+import { ContextActions } from "../components/AgentComposer";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import clsx from "clsx";
@@ -553,7 +553,8 @@ export function ConflictsView({ repo, selectedPath, onSelectFile, onConflictCoun
         trailing={
           count > 0 ? (
             <div className="flex items-center gap-2">
-              <AskAgent task="conflicts" />
+              <ContextActions task="conflicts" instruction="Suggest a resolution for the selected conflict. Do not edit files."
+                source={() => ({ label: "Conflicts", text: JSON.stringify({ selectedPath, files }) })} />
               <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive/20 px-1 text-[10px] font-medium text-destructive">
                 {count}
               </span>

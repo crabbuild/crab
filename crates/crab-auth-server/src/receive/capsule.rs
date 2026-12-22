@@ -39,10 +39,19 @@ pub(super) async fn commit_capsule_candidate(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<CommitOutcome>> {
     check_receive_cancelled(cancel)?;
-    let view = open_candidate_view(ctx).await?;
+    let base = crab_metadata::capsule_protocol::load_root(ctx.router()).await?;
+    let root = base.record().root();
+    root.require_current_format()?;
+    let heads = crab_metadata::capsule_protocol::RefHeadSnapshot::capture_for_advertisement(
+        ctx.router(),
+        root,
+    )
+    .await?;
+    let view =
+        crab_metadata::capsule_protocol::materialize_ref_tips(root, heads.heads(), heads.active())?;
     if plan.ref_updates.iter().all(|update| {
-        view.refs().get(&update.ref_name) == Some(&update.new_oid)
-            && view.visible_ref_transactions().get(&update.ref_name) == Some(&plan.transaction_id)
+        view.refs.get(&update.ref_name) == Some(&update.new_oid)
+            && view.transactions.get(&update.ref_name) == Some(&plan.transaction_id)
     }) {
         let Some(active_active) = active_active else {
             return Ok(None);
@@ -53,12 +62,7 @@ pub(super) async fn commit_capsule_candidate(
             .first()
             .ok_or_else(|| invalid("protected capsule run is empty"))?;
         let transaction = capsule.transaction()?;
-        let descriptor = crab_write::capsule_protocol::coordinated_publication_descriptor(
-            &plan.base_root_digest,
-            &plan.transaction_id,
-            &plan.run_hash,
-            plan.run_size,
-        );
+        let descriptor = visible_descriptor(&heads, &transaction)?;
         return commit_active_active_candidate(
             ctx.router(),
             ctx.repo_prefix(),
@@ -80,17 +84,11 @@ pub(super) async fn commit_capsule_candidate(
     }
     let capsule = verified.publication;
     let transaction = capsule.transaction()?;
-    if capsule_is_visible(view.refs(), view.visible_ref_transactions(), &transaction) {
+    if capsule_is_visible(&view.refs, &view.transactions, &transaction) {
         let Some(active_active) = active_active else {
             return Ok(None);
         };
-        let run = crab_write::capsule_protocol::capsule_leaf_run(capsule)?;
-        let descriptor = crab_write::capsule_protocol::coordinated_publication_descriptor(
-            transaction.base_root_digest(),
-            &transaction.id()?,
-            run.hash(),
-            run.bytes().len() as u64,
-        );
+        let descriptor = visible_descriptor(&heads, &transaction)?;
         return commit_active_active_candidate(
             ctx.router(),
             ctx.repo_prefix(),
@@ -144,7 +142,7 @@ pub(super) async fn commit_capsule_candidate(
         .edits()
         .iter()
         .any(|edit| edit.expected_old().is_none() != edit.new_oid().is_none());
-    let base = view.root_snapshot().clone();
+    drop(heads);
     let result = if changes_namespace {
         let layout = ctx.router().clone();
         let repo_prefix = ctx.repo_prefix().to_owned();
@@ -334,14 +332,41 @@ async fn commit_active_active_candidate(
     Ok(outcome)
 }
 
-async fn open_candidate_view(
-    ctx: &ReceiveContext,
-) -> Result<crab_read::capsule_protocol::CapsuleRefView> {
-    let root = crab_metadata::capsule_protocol::load_root(ctx.router()).await?;
-    root.record().root().require_current_format()?;
-    crab_read::capsule_protocol::open_ref_view_from_root(ctx.router(), root)
-        .await
-        .map_err(Into::into)
+// A retry must submit the original coordinated decision. The staged leaf
+// lacks the predecessor page that the origin bound into its final run.
+fn visible_descriptor(
+    heads: &crab_metadata::capsule_protocol::RefHeadSnapshot,
+    transaction: &crab_metadata::capsule_protocol::CapsuleTransaction,
+) -> Result<crab_coordination::write_coordinator::CoordinatedCapsulePublication> {
+    let id = transaction.id()?;
+    let mut visible = None;
+    for edit in transaction.edits() {
+        let index = heads
+            .heads()
+            .binary_search_by_key(&edit.ref_name(), |head| head.ref_name())
+            .map_err(|_| conflict("published ref head is absent"))?;
+        let leaf = heads.heads()[index]
+            .visible(heads.active())
+            .frontier()
+            .last()
+            .filter(|leaf| leaf.transaction_ids().last() == Some(&id))
+            .ok_or_else(|| conflict("published leaf transaction has changed"))?;
+        if visible
+            .replace(leaf)
+            .is_some_and(|previous| previous != leaf)
+        {
+            return Err(conflict("published refs disagree on the transaction leaf"));
+        }
+    }
+    let leaf = visible.ok_or_else(|| invalid("empty publication"))?;
+    Ok(
+        crab_write::capsule_protocol::coordinated_publication_descriptor(
+            transaction.base_root_digest(),
+            &id,
+            leaf.hash(),
+            leaf.size(),
+        ),
+    )
 }
 
 fn capsule_is_visible(
@@ -541,14 +566,8 @@ pub(super) async fn verify_capsule_candidate(
     }
     let mut replication_objects = replication_objects;
     replication_objects.remove(ctx.router().capsule_path(&plan.run_hash).as_ref());
-    // Verification retains the capsule for the later fenced commit; the
-    // replication closure also needs its canonical leaf identity now.
-    let publication_run = crab_write::capsule_protocol::capsule_leaf_run(publication.clone())?;
-    replication_objects.insert(
-        ctx.router()
-            .capsule_path(publication_run.hash())
-            .to_string(),
-    );
+    // The coordinator adds the exact published run alongside these verified
+    // dependencies. The staged candidate is never a replication source.
     let staged_bytes = plan
         .staged_objects
         .iter()

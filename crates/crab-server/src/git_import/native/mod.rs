@@ -606,6 +606,7 @@ pub(super) fn visibility(
 
 /// Encode the streamed run for a verified staged pack.
 fn run(
+    history: crab_metadata::capsule_protocol::RefHistory,
     transaction: &CapsuleTransaction,
     staged: &Staged,
     pack: IndexedPack,
@@ -636,7 +637,11 @@ fn run(
         sections,
         hasher,
     )?;
-    Ok(StreamedLeafRun::build(capsule, vec![members])?)
+    Ok(StreamedLeafRun::with_history(
+        capsule,
+        vec![members],
+        history,
+    )?)
 }
 
 /// Serves a streamed run's wire bytes from memory and the staged pack.
@@ -865,7 +870,14 @@ pub(super) async fn publish(
         super::lfs::copy(server, lfs.url, lfs.token, repository, &pointers, &cancel).await?;
         let mut sections = vec![visibility(graph, &verified, &cancel)?];
         sections.extend(intent::section(&catalog)?);
-        let run = run(&transaction, staged, pack, hasher, sections)?;
+        // Exclusive bootstrap has already proved an empty ref namespace.
+        let history = if bootstrap {
+            Default::default()
+        } else {
+            crab_write::capsule_protocol::streamed_history(&repository.layout, &base, &transaction)
+                .await?
+        };
+        let run = run(history, &transaction, staged, pack, hasher, sections)?;
         let body = Arc::new(RunBody {
             store: store.clone(),
             path: path.clone(),
@@ -1104,7 +1116,13 @@ pub(super) async fn publish_updates(
                 fence.map(|fence| fence.publication_authority(server, repository, &writers));
             match indexed {
                 Some((pack, hasher, prefix, staged, path)) => {
-                    let run = run(&transaction, staged, pack, hasher, sections)?;
+                    let history = crab_write::capsule_protocol::streamed_history(
+                        &repository.layout,
+                        &base,
+                        &transaction,
+                    )
+                    .await?;
+                    let run = run(history, &transaction, staged, pack, hasher, sections)?;
                     let body = Arc::new(RunBody {
                         store: store.clone(),
                         path: path.clone(),

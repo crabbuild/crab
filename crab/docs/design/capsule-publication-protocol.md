@@ -2,9 +2,11 @@
 
 **Format scope.** Checkpoint format 1 (`CRBCKP01`) supports bounded ref-head
 receipts, paged catalogs and authenticated visibility. The [root and catalog rules](../../../crates/crab-metadata/docs/roots.md#upgrade-a-format-1-root)
-write format 2 and retain reads of tagged format 1.
+default to format 2 and retain reads of tagged format 1.
 
-Experimental layouts require republishing to fresh storage with a matching
+The [linked ref history](../../../crates/crab-metadata/docs/roots.md#capture-linked-ref-history)
+keeps new heads within 4 KiB. Run `crab repack` independently. Other
+experimental layouts require republishing to fresh storage with a matching
 client. The recorded results do not qualify a newer build. Git wire and
 Xet/LFS formats have independent versions.
 
@@ -281,6 +283,21 @@ be enforced by transport-level counters, not inferred from application cache
 hits. A provider SDK that internally emits multiple HTTP operations must
 report those operations separately.
 
+### Standalone format-2 budget
+
+After grant registration, each eligible single-part Git fast-forward uses two
+GETs (root and ref) and two PUTs (immutable leaf and conditional ref). A live
+stream can omit the GETs after an acknowledged CAS. These counts assume
+verified upload receipts, an unchanged checkpoint and no retries. There is
+no idle polling. See the [writer rules](../../../crates/crab-write/docs/publication.md#defer-historical-work-in-format-2).
+
+Cold reconstruction and maintenance pay for history reads. With no checkpoint,
+100 leaves on a branch need 33 predecessor range GETs, and 5,000 need 1,666,
+in addition to normal data reads. Each fetch covers the authenticated control
+suffix up to the run footer limit. Ref advertisement skips these pages.
+Repacking cuts future walks at the captured position. Historical runs remain
+subject to history retention and GC grace.
+
 ### 5.1 Pointer-free foreground budgets
 
 | Operation | Qualified checksum | Independent readback | Notes |
@@ -381,7 +398,7 @@ The root's object-store ETag and version are CAS tokens, not content hashes.
 The encoded `root_digest` detects body corruption independently of provider
 version metadata.
 
-The development codec uses an eight-byte `CRBROOT1` magic, a big-endian format
+The root codec uses an eight-byte `CRBROOT2` magic, a big-endian format
 version and payload length, a deterministic JSON payload containing only
 ordered maps and integer/string fields, and a trailing BLAKE3 digest over the
 envelope and payload. Readers reject oversized, non-canonical, truncated,
@@ -625,7 +642,7 @@ produced the same ref values.
 
 Ref-head recovery compares complete encoded bodies, retaining the original
 conditional token for bounded transient retries. Readback admits the larger
-of the original and candidate heads because compaction can shrink the latter.
+of the original and candidate heads because page rollover can shrink the latter.
 Matching candidate bytes prove success; an unreadable head remains uncertain.
 Single- and multi-ref publication use the same head-recovery path; activation
 commit-vs-abort records retain their separate decision protocol.
@@ -1188,22 +1205,11 @@ production wiring and format freeze require these decisions to be closed:
   ref publication. Small creates and mutable CAS retain conditional single PUTs.
   See `crates/crab-storage/src/s3_upload.rs` and the storage crate README;
   provider and end-to-end performance qualification remain required.
-- **Decided for foreground publication:** per-ref heads append leaf capsules,
-  fold 32 equal-level suffix runs in one bounded parallel wave, and roll each
-  newest 500-capsule window into CRBRUN01. Maintenance starts at 32 visible
-  capsules, receive forces a checkpoint at 56, runs cap at 512 capsules, and
-  the hard frontier limit is 64 run segments. Foreground compaction additionally
-  uses a 64 MiB input-byte budget and preserves large historical run identities.
-  Two inputs may exceed the soft budget; at the hard segment ceiling, merge
-  the eligible adjacent pair with the fewest bytes or require a checkpoint.
-  Checkpoint positions may split a
-  run and readers replay only its authenticated suffix. Current-format tail
-  latency and byte amplification remain qualification gates.
-  This keeps pointer-free request means history-flat without depending on a
-  hot repository root. Metadata-only checkpoints retain stable sources;
-  geometric maintenance rewrites only selected suffixes. Current push/fetch
-  tail latency and clone throughput have not passed final-runtime release
-  qualification;
+- **Foreground publication** appends a single leaf. The next leaf binds
+  the previous three pointers when the page is full. Each head is bounded
+  to 4 KiB across both states and its grant. A checkpoint may split a page.
+  Readers replay only the authenticated suffix. Repack and GC run separately.
+  Current push and fetch latency and clone throughput still need release qualification.
 - whether native LFS bodies are capsule sections or retain a separately
   counted protocol;
 - the exact active-active boundary, which cannot use one object-store root as

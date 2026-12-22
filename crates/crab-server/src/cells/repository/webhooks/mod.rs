@@ -517,6 +517,19 @@ impl Read for QueueStats {
     }
 }
 
+pub(crate) struct HasSubscribers;
+
+impl Read for HasSubscribers {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 516;
+    type Input = ();
+    type Output = bool;
+
+    fn execute(context: &mut Transaction<'_>, _: ()) -> crate::cells::Result<bool> {
+        Ok(subscriptions(context)?.iter().any(|(_, hook)| hook.active))
+    }
+}
+
 pub(crate) struct HasWork;
 
 impl Read for HasWork {

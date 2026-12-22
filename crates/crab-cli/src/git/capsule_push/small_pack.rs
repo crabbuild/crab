@@ -1,4 +1,4 @@
-//! Reuse the physical single-parent walk for bounded, ordinary Git updates.
+//! Reuse the verified physical commit walk for bounded, ordinary Git updates.
 
 use super::{PreparedGitPush, Result, check_cancelled};
 use crab_git::incoming_pack::BaseObject;
@@ -6,12 +6,80 @@ use crab_git::pack_stream::{
     PackResolver, PackScanner, ResolvedObject, StreamLimits, WindowedSource,
 };
 use gix_hash::ObjectId;
+use gix_object::{Find, FindHeader, Kind};
 use std::collections::BTreeMap;
 use std::io::Error;
 use tokio_util::sync::CancellationToken;
 
-const MAX_OBJECTS: u32 = 64;
-const MAX_BYTES: usize = 64 * 1024;
+const MAX_OBJECTS: u32 = 1024;
+// Many generated files can compress into a small merge pack. Budget their
+// aggregate separately from the largest allocation and the wire payload.
+const MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PACK_BYTES: u64 = 4 * 1024 * 1024;
+
+// Ancestry, exclusion and pointer checks reuse the same physical commits
+// and trees. Bound the per-push cache by both payload and entry count.
+const MAX_BRANCH_OBJECT_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct BranchCache {
+    objects: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl gix_pack::cache::Object for BranchCache {
+    fn put(&mut self, id: ObjectId, kind: Kind, data: &[u8]) {
+        if self.objects.len() < 64
+            && data.len() <= 4 * MAX_BRANCH_OBJECT_BYTES - self.bytes
+            && data.len() <= MAX_BRANCH_OBJECT_BYTES
+            && matches!(kind, Kind::Commit | Kind::Tree)
+        {
+            self.bytes += data.len();
+            self.objects.insert(id, (kind, data.to_vec()));
+        }
+    }
+
+    fn get(&mut self, id: &ObjectId, out: &mut Vec<u8>) -> Option<Kind> {
+        let (kind, data) = self.objects.get(id)?;
+        out.clear();
+        out.extend_from_slice(data);
+        Some(*kind)
+    }
+}
+
+pub(super) fn prime_branch(database: &mut gix_odb::Handle, tip: ObjectId) -> bool {
+    database.set_object_cache(|| Box::<BranchCache>::default());
+    let mut buf = Vec::new();
+    let Ok(Some(object)) = database.try_find(&tip, &mut buf) else {
+        return false;
+    };
+    if object.kind != Kind::Commit || object.verify_checksum(&tip).is_err() {
+        return false;
+    }
+    // A verified commit cannot peel as a tag. Its first parent is only a
+    // prefetch hint while the grant is in flight. All checks below still
+    // use the authenticated remote tip and verify the bytes they consume.
+    let decode = |data: &[u8]| {
+        let commit = gix_object::CommitRef::from_bytes(data, gix_hash::Kind::Sha1).ok()?;
+        Some((commit.tree(), commit.parents().next()))
+    };
+    let small = |oid: &ObjectId| matches!(database.try_header(oid), Ok(Some(header)) if header.size <= MAX_BRANCH_OBJECT_BYTES as u64);
+    if let Some((tree, Some(parent))) = decode(object.data)
+        && small(&parent)
+        && let Ok(Some(previous)) = database.try_find(&parent, &mut buf)
+        && previous.kind == Kind::Commit
+        && previous.verify_checksum(&parent).is_ok()
+        && let Some((old, _)) = decode(previous.data)
+        && old != tree
+        && small(&tree)
+        && small(&old)
+    {
+        let _ = database.try_find(&tree, &mut buf);
+        let _ = database.try_find(&old, &mut buf);
+    }
+    true
+}
 
 #[derive(Default)]
 pub(super) struct Objects {
@@ -24,7 +92,10 @@ impl Objects {
         if self.data.contains_key(&oid) {
             return true;
         }
-        if self.data.len() >= MAX_OBJECTS as usize || object.data.len() > MAX_BYTES - self.size {
+        if self.data.len() >= MAX_OBJECTS as usize
+            || object.data.len() > MAX_OBJECT_BYTES
+            || object.data.len() > MAX_INPUT_BYTES - self.size
+        {
             return false;
         }
         self.size += object.data.len();
@@ -56,32 +127,31 @@ impl Objects {
                 return Ok(None);
             }
         }
-        let mut pack = Vec::new();
         let objects = self
             .data
             .values()
-            .map(|obj| Ok((obj.kind, obj.data.len() as u64, obj.data.as_slice())));
+            .map(|obj| (obj.kind, obj.data.as_slice()))
+            .collect::<Vec<_>>();
         let maximum = if limit == 0 {
-            MAX_BYTES as u64
+            MAX_PACK_BYTES
         } else {
-            limit.min(MAX_BYTES as u64)
+            limit.min(MAX_PACK_BYTES)
         };
-        match crab_git::pack_writer::write_pack(&mut pack, objects, maximum, || {
-            cancel.is_cancelled()
-        }) {
-            Ok(()) => {}
-            Err(crab_git::pack_writer::Error::Limit) => return Ok(None),
-            Err(crab_git::pack_writer::Error::Cancelled) => {
-                return Err(super::CrabError::Cancelled);
-            }
-            Err(error) => return Err(Error::other(error).into()),
-        }
+        let pack =
+            match crab_git::pack_writer::pack_slices(&objects, maximum, || cancel.is_cancelled()) {
+                Ok(pack) => pack,
+                Err(crab_git::pack_writer::Error::Limit) => return Ok(None),
+                Err(crab_git::pack_writer::Error::Cancelled) => {
+                    return Err(super::CrabError::Cancelled);
+                }
+                Err(error) => return Err(Error::other(error).into()),
+            };
         check_cancelled(cancel)?;
         let limits = StreamLimits {
             max_pack_bytes: maximum,
             max_objects: MAX_OBJECTS,
-            max_object_bytes: MAX_BYTES,
-            max_inflated_bytes: MAX_BYTES as u64,
+            max_object_bytes: MAX_OBJECT_BYTES,
+            max_inflated_bytes: MAX_INPUT_BYTES as u64,
             max_delta_depth: 0,
             max_cache_bytes: 0,
         };

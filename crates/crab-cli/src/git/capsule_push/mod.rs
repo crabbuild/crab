@@ -1,7 +1,7 @@
 //! Canonical protocol-v2 Git push path.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -28,9 +28,6 @@ mod shared_visibility;
 mod small_pack;
 
 const LOCAL_OBJECT_ALLOCATION_BYTES: usize = 64 * 1024 * 1024;
-// A global pass rereads all captured refs. Amortize it across four ordinary
-// per-ref tiers instead of repeating that work at each tier boundary.
-const CATALOG_CHECKPOINT_THRESHOLD: usize = 128;
 
 /// Publish one remote-helper push batch through per-ref capsule heads.
 ///
@@ -64,7 +61,9 @@ pub async fn run(
             (AbortOnDropHandle::new(handle), cancel, stop_on_drop)
         })
     });
-    let result = async {
+    // Keep the plan and direct publication futures off callers' stacks.
+    // Both paths can nest a full checkpoint capture inside a push.
+    let result = Box::pin(async {
         validate_publication_plan_context(config)?;
         let Some(plan_id) = config.mirror_plan_id.as_deref() else {
             return push_in_batches(
@@ -113,7 +112,7 @@ pub async fn run(
             },
         )
         .await
-    }
+    })
     .await;
     if let Some(progress) = &config.progress {
         progress.finish(result.as_ref().is_ok_and(|(result, _)| result.all_ok()));
@@ -203,6 +202,7 @@ async fn push_in_batches(
     // inside the cleanup boundary, just like upload and publication.
     let attempt = Box::pin(async {
         let mut advertised = advertised;
+        let mut sources = None;
         if advertised.is_none()
             && specs.len() == 1
             && !specs[0].src.is_empty()
@@ -222,19 +222,22 @@ async fn push_in_batches(
                 && !specs[0].force
                 && layout.store().staging_write_prefix().is_none())
             .then_some(name.as_str());
-            if branch.is_some()
-                && let Some((active, head, etag)) =
-                    PinnedGitRoot::resume_branch(layout.clone(), name).await?
-            {
-                advertised = Some(
-                    crab_read::capsule_protocol::push_view_from_receipt(
-                        &layout,
-                        active.root().clone(),
-                        head,
-                        etag,
-                    )
-                    .await?,
-                );
+            // Overlap physical pack-index and source reads with the direct
+            // grant lookup. Only the observed remote tip can bound the walk.
+            let resumed = if branch.is_some() {
+                let git_dir = config.git_dir.clone();
+                let spec = specs[0].clone();
+                let local =
+                    tokio::task::spawn_blocking(move || LocalSources::open(git_dir, &[spec], true));
+                let (remote, local) = tokio::join!(resume_branch(&layout, name), local);
+                let resumed = remote?;
+                sources = Some(local.map_err(std::io::Error::other)??);
+                resumed
+            } else {
+                None
+            };
+            if let Some((active, view)) = resumed {
+                advertised = Some(view);
                 pin = Some(active);
             } else {
                 let read = crab_read::capsule_protocol::PushHeads::capture(&layout, name);
@@ -250,6 +253,7 @@ async fn push_in_batches(
         Box::pin(run_inner(
             config,
             pin.as_mut(),
+            sources,
             false,
             specs,
             store,
@@ -374,9 +378,27 @@ fn with_unattempted(mut committed: PushResult, specs: &[PushSpec], error: CrabEr
     }
 }
 
+async fn resume_branch(
+    layout: &crab_storage::StoreLayout<crab_storage::Store>,
+    name: &str,
+) -> Result<Option<(PinnedGitRoot, crab_read::capsule_protocol::CapsuleRefView)>> {
+    let Some((active, head, etag)) = PinnedGitRoot::resume_branch(layout.clone(), name).await?
+    else {
+        return Ok(None);
+    };
+    let view = crab_read::capsule_protocol::push_view_from_receipt(
+        layout,
+        active.root().clone(),
+        head,
+        etag,
+    )
+    .await?;
+    Ok(Some((active, view)))
+}
+
 /// Publish one item of a direct stream, draining the CAS before returning.
 pub(crate) async fn stream_update(
-    pin: &mut PinnedGitRoot,
+    session: &mut Option<PinnedGitRoot>,
     config: &PushConfig,
     spec: &PushSpec,
     router: &crate::storage::StoreLayout,
@@ -384,30 +406,69 @@ pub(crate) async fn stream_update(
     cancel: &CancellationToken,
 ) -> Result<PushResult> {
     let store = router.store();
-    let mut view = None;
-    if let Some((head, etag)) = pin.take_receipt()
-        && head.ref_name() == spec.dst
-        // A no-op cannot revalidate a cached tip. Always observe it at origin.
-        && head.visible(&BTreeSet::new()).oid() != Some(spec.src.as_str())
-    {
-        let layout = crab_storage::StoreLayout::with_global_prefix(
-            store.as_storage().clone(),
-            router.repo_prefix().to_owned(),
-            router.global_prefix().to_owned(),
-        );
-        view = Some(
-            crab_read::capsule_protocol::push_view_from_receipt(
-                &layout,
-                pin.root().clone(),
-                head,
-                etag,
-            )
-            .await?,
-        );
-    }
+    let layout = crab_storage::StoreLayout::with_global_prefix(
+        store.as_storage().clone(),
+        router.repo_prefix().to_owned(),
+        router.global_prefix().to_owned(),
+    );
+    // A resumed grant authorizes only the observed predecessor. Each later
+    // item must consume an acknowledged receipt or reread the head.
+    let (pin, view) = if let Some(pin) = session {
+        let view = match pin.take_receipt() {
+            Some((head, etag))
+                if head.ref_name() == spec.dst
+                    && head.visible(&BTreeSet::new()).oid() != Some(spec.src.as_str()) =>
+            {
+                Some(
+                    crab_read::capsule_protocol::push_view_from_receipt(
+                        &layout,
+                        pin.root().clone(),
+                        head,
+                        etag,
+                    )
+                    .await?,
+                )
+            }
+            // A no-op has no conditional write to detect a revoked grant.
+            _ => {
+                let view = crab_read::capsule_protocol::open_ref_view_from_root_for_push(
+                    &layout,
+                    pin.root().clone(),
+                    &BTreeSet::from([spec.dst.clone()]),
+                )
+                .await?;
+                let version = view
+                    .push_ref_head_bases()
+                    .get(&spec.dst)
+                    .and_then(Option::as_ref)
+                    .map(|(_, etag)| etag);
+                pin.confirm_observation(&spec.dst, version).await?;
+                Some(view)
+            }
+        };
+        (pin, view)
+    } else {
+        let grant = (config.direct_ref_grants && layout.store().staging_write_prefix().is_none())
+            .then_some(spec.dst.as_str());
+        if let Some(branch) = grant
+            && let Some((pin, view)) = resume_branch(&layout, branch).await?
+        {
+            (session.insert(pin), Some(view))
+        } else {
+            let (pin, ()) = PinnedGitRoot::open_with(layout, grant, std::future::ready(()))
+                .await?
+                .ok_or_else(|| {
+                    CrabError::Protocol(
+                        "direct publication unavailable. Retry with crab push".into(),
+                    )
+                })?;
+            (session.insert(pin), None)
+        }
+    };
     match Box::pin(run_inner(
         config,
         Some(pin),
+        None,
         true,
         std::slice::from_ref(spec),
         store,
@@ -429,13 +490,61 @@ pub(crate) async fn stream_update(
     }
 }
 
+struct LocalSources {
+    git_dir: PathBuf,
+    common_git_dir: PathBuf,
+    database: gix_odb::Handle,
+    source_oids: HashMap<String, String>,
+    peeled: BTreeMap<String, String>,
+}
+
+impl LocalSources {
+    fn open(git_dir: Option<PathBuf>, specs: &[PushSpec], prefetch: bool) -> Result<Self> {
+        let git_dir = git_dir.map_or_else(super::discover::discover_git_dir, Ok)?;
+        let common_git_dir = super::discover::resolve_common_dir(&git_dir);
+        let source_names = specs
+            .iter()
+            .filter(|spec| !spec.src.is_empty())
+            .map(|spec| spec.src.as_str())
+            .collect::<Vec<_>>();
+        // Keep the physical pack indexes open across ancestry, exclusion and
+        // pointer checks within one push. Never carry this handle across updates.
+        let mut database = local_objects(&common_git_dir)?;
+        let source_oids = crab_git::ref_resolve::resolve_refs_batch_at(&git_dir, &source_names)?;
+        let peeled = if prefetch
+            && let [spec] = specs
+            && let Some(source) = source_oids.get(&spec.src)
+            && let Ok(oid) = gix_hash::ObjectId::from_hex(source.as_bytes())
+            && small_pack::prime_branch(&mut database, oid)
+        {
+            BTreeMap::new()
+        } else {
+            crab_git::tag::peeled_revision_targets_at(
+                &common_git_dir,
+                &source_oids
+                    .iter()
+                    .map(|(name, oid)| (name.clone(), oid.clone()))
+                    .collect(),
+            )?
+        };
+        Ok(Self {
+            git_dir,
+            common_git_dir,
+            database,
+            source_oids,
+            peeled,
+        })
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "push pipeline dependencies are explicit"
 )]
 async fn run_inner(
     config: &PushConfig,
-    mut pin: Option<&mut PinnedGitRoot>,
+    pin: Option<&mut PinnedGitRoot>,
+    sources: Option<LocalSources>,
     streaming: bool,
     specs: &[PushSpec],
     store: &crate::storage::store::Store,
@@ -489,24 +598,16 @@ async fn run_inner(
         .require_current_format()?;
     let base = view.root_snapshot().clone();
     let push_ref_head_bases = view.push_ref_head_bases().clone();
-    let git_dir = config
-        .git_dir
-        .clone()
-        .map_or_else(super::discover::discover_git_dir, Ok)?;
-    let common_git_dir = super::discover::resolve_common_dir(&git_dir);
-    let source_names = specs
-        .iter()
-        .filter(|spec| !spec.src.is_empty())
-        .map(|spec| spec.src.as_str())
-        .collect::<Vec<_>>();
-    let source_oids = crab_git::ref_resolve::resolve_refs_batch_at(&git_dir, &source_names)?;
-    let peeled = crab_git::tag::peeled_revision_targets_at(
-        &common_git_dir,
-        &source_oids
-            .iter()
-            .map(|(name, oid)| (name.clone(), oid.clone()))
-            .collect(),
-    )?;
+    let LocalSources {
+        git_dir,
+        common_git_dir,
+        database,
+        source_oids,
+        peeled,
+    } = match sources {
+        Some(sources) => sources,
+        None => LocalSources::open(config.git_dir.clone(), specs, false)?,
+    };
     let hidden = hidden_ref_matcher(hidden_ref_patterns)?;
     let root = base.record().root();
     let remote_refs = view.refs();
@@ -585,7 +686,7 @@ async fn run_inner(
             let is_fast_forward = if spec.dst.starts_with("refs/tags/") {
                 Some(false)
             } else {
-                is_ancestor(&common_git_dir, old_oid, &new_oid)?
+                is_ancestor(&common_git_dir, &database, old_oid, &new_oid)?
             };
             let is_fast_forward = match is_fast_forward {
                 Some(proven) => proven,
@@ -694,7 +795,7 @@ async fn run_inner(
     }
     // Candidate discovery and the pushed pack must share one boundary: blobs
     // outside the probed history may otherwise enter the pack unclassified.
-    let excluded_tips = pack_exclusions(&common_git_dir, &pack_refs, config.force_full_graph)?;
+    let excluded_tips = pack_exclusions(&database, &pack_refs, config.force_full_graph);
     let shallow = gix_shallow::read(&common_git_dir.join("shallow"))
         .map_err(std::io::Error::other)?
         .map(|oids| oids.into_iter().collect::<Vec<_>>())
@@ -710,6 +811,7 @@ async fn run_inner(
             let mut objects = direct.then(small_pack::Objects::default);
             let pointers = incoming_native_candidates(
                 &candidate_git_dir,
+                &database,
                 &candidate_updates,
                 &candidate_excluded,
                 &candidate_cancel,
@@ -785,23 +887,25 @@ async fn run_inner(
             result = capture => result?,
         }
     };
-    let intent_git_dir = common_git_dir.clone();
-    let intent_updates = updates.clone();
-    let intent_literals = literals.clone();
-    let intent_cancel = cancel.clone();
-    let intent_maximum = config.receive_max_input_size;
-    tokio::task::spawn_blocking(move || {
-        verify_literal_intent(
-            &intent_git_dir,
-            &intent_updates,
-            &intent_literals,
-            &admitted,
-            intent_maximum,
-            &intent_cancel,
-        )
-    })
-    .await
-    .map_err(std::io::Error::other)??;
+    if !literals.is_empty() {
+        let intent_git_dir = common_git_dir.clone();
+        let intent_updates = updates.clone();
+        let intent_literals = literals.clone();
+        let intent_cancel = cancel.clone();
+        let intent_maximum = config.receive_max_input_size;
+        tokio::task::spawn_blocking(move || {
+            verify_literal_intent(
+                &intent_git_dir,
+                &intent_updates,
+                &intent_literals,
+                &admitted,
+                intent_maximum,
+                &intent_cancel,
+            )
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+    }
     let prepared = if let Some(pack) = small_pack {
         pack
     } else {
@@ -856,11 +960,6 @@ async fn run_inner(
         pointers = prepared.pointers.len(),
         "prepared capsule-protocol Git payload"
     );
-    // A plain CLI invocation discovers the worktree here. Only explicit
-    // callers set config.git_dir. Streams already retain leaves in memory.
-    if !streaming && let Some(active) = pin.as_deref_mut() {
-        active.cache_leaves_in(&git_dir);
-    }
     // Only an exact, Git-only fast-forward can use repository-only admission.
     // Shared uploads still need renewable protection through hint publication.
     let pin = pin.as_deref().filter(|pin| {
@@ -1061,7 +1160,9 @@ async fn run_inner(
                             transaction.edits(),
                         )
                         .await?;
-                        publish_capsule(
+                        // Namespace changes nest publication inside both lease futures.
+                        // Keep the full publication state out of each enclosing frame.
+                        Box::pin(publish_capsule(
                             config,
                             &commit_layout,
                             base,
@@ -1070,8 +1171,9 @@ async fn run_inner(
                             &payload_objects,
                             &commit_push_ref_head_bases,
                             None,
+                            None,
                             &scoped,
-                        )
+                        ))
                         .await
                     },
                 )
@@ -1086,6 +1188,7 @@ async fn run_inner(
                     &payload_objects,
                     &push_ref_head_bases,
                     pin,
+                    Some(&common_git_dir),
                     cancel,
                 )
                 .await
@@ -1129,38 +1232,6 @@ async fn run_inner(
     } else {
         false
     };
-    // Fold the complete captured catalog before its per-ref suffix grows without
-    // bound. Direct writers already retain GC admission; protected/replicated
-    // publication cannot advertise new checkpoint objects through this root CAS.
-    if publication.as_ref().is_ok_and(Option::is_some)
-        && gc_writer.is_some()
-        && config.active_active_replication.is_none()
-        && layout.store().staging_write_prefix().is_none()
-        && xet_stats.pending_catalog_capsules >= CATALOG_CHECKPOINT_THRESHOLD
-    {
-        let maintenance = crab_write::generation::with_generation_owner::<_, CrabError>(
-            layout.store(),
-            &layout,
-            config.lock_ttl,
-            cancel,
-            async {
-                crab_remote::checkpoint::publish_capsule_checkpoint(
-                    &layout,
-                    CATALOG_CHECKPOINT_THRESHOLD as u32,
-                    crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
-                    cancel,
-                )
-                .await?;
-                Ok(())
-            },
-        );
-        // This ref is already committed. Failed maintenance leaves its previous
-        // exact root intact and must not turn that acknowledgement into rejection.
-        if let Err(error) = Box::pin(maintenance).await {
-            tracing::warn!(%error, "capsule committed; catalog checkpoint maintenance failed");
-            rooted = false;
-        }
-    }
     let release = match gc_writer {
         // Only a fully rooted, uncancelled push may skip the probe that keeps
         // an expired, uncommitted claim quarantined against in-flight writes.
@@ -1192,7 +1263,9 @@ async fn run_inner(
         }
     };
     if let Some(active_active_commit) = committed {
-        if hint_indexed {
+        // A Git-only publication cannot invalidate any chunk misses. Avoid
+        // taking the candidate database's SQLite write lock for an empty set.
+        if hint_indexed && !pointer_delta.xorbs().is_empty() {
             let cache_path = crate::cache::add_remote_candidate_cache_path(
                 &crate::cache::default_cache_root(),
                 &store.bucket_identity(),
@@ -1299,6 +1372,7 @@ async fn publish_capsule(
     payload_objects: &[String],
     push_ref_head_bases: &BTreeMap<String, Option<(Bytes, crab_storage::ETag)>>,
     pin: Option<&PinnedGitRoot>,
+    git_dir: Option<&std::path::Path>,
     cancel: &CancellationToken,
 ) -> Result<CapsulePublishAttempt> {
     check_cancelled(cancel)?;
@@ -1311,6 +1385,7 @@ async fn publish_capsule(
         )
     });
     let Some(replication) = config.active_active_replication.as_ref() else {
+        let digest = base.record().digest().to_owned();
         let publish = async {
             let finish_upload = || {
                 drop(upload);
@@ -1319,10 +1394,11 @@ async fn publish_capsule(
                     progress.finish_git_pack_body();
                 }
             };
-            if let Some(pin) = pin {
-                pin.publish(transaction, capsule, push_ref_head_bases, cancel)
+            let backlog = if let Some(pin) = pin {
+                pin.publish(transaction, capsule, push_ref_head_bases, git_dir, cancel)
                     .await?;
                 finish_upload();
+                pin.linked_backlog()
             } else {
                 let prepared =
                     crab_write::capsule_protocol::prepare_publication_with_ref_head_bases(
@@ -1337,7 +1413,15 @@ async fn publish_capsule(
                 if cancel.is_cancelled() {
                     return Err(crab_write::WriteError::Cancelled);
                 }
+                let backlog = prepared.linked_backlog();
                 crab_write::capsule_protocol::publish_prepared(layout, prepared).await?;
+                backlog
+            };
+            if config.mirror_plan_id.is_none()
+                && config.protected_push.is_none()
+                && layout.store().staging_write_prefix().is_none()
+            {
+                crate::cmd::post_push::committed(layout, &digest, backlog);
             }
             Ok(())
         }
@@ -1594,8 +1678,33 @@ fn hidden_ref_matcher(patterns: &[String]) -> Result<globset::GlobSet> {
     })
 }
 
-fn is_ancestor(git_dir: &Path, old_oid: &str, new_oid: &str) -> Result<Option<bool>> {
-    if has_direct_parent(git_dir, old_oid, new_oid) {
+fn local_objects(git_dir: &Path) -> std::io::Result<gix_odb::Handle> {
+    gix_odb::at_opts(
+        git_dir.join("objects"),
+        [],
+        gix_odb::store::init::Options {
+            alloc_limit_bytes: Some(LOCAL_OBJECT_ALLOCATION_BYTES),
+            ..Default::default()
+        },
+    )
+    // Reuse decoded delta bases across adjacent merge trees on the same
+    // bounded handle. Every candidate still passes its checksum.
+    .map(|objects| {
+        objects.with_pack_cache(|| {
+            Box::new(gix_pack::cache::lru::MemoryCappedHashmap::new(
+                GENERATED_INSPECTION_CACHE_BYTES,
+            ))
+        })
+    })
+}
+
+fn is_ancestor(
+    git_dir: &Path,
+    objects: &gix_odb::Handle,
+    old_oid: &str,
+    new_oid: &str,
+) -> Result<Option<bool>> {
+    if has_direct_parent(objects, old_oid, new_oid) {
         return Ok(Some(true));
     }
 
@@ -1623,7 +1732,7 @@ fn is_ancestor(git_dir: &Path, old_oid: &str, new_oid: &str) -> Result<Option<bo
 // A direct parent edge proves fast-forward without scanning prior history.
 // Both checks use the same physical history as packing and visibility; a local
 // replacement or graft must not turn a divergent update into a fast-forward.
-fn has_direct_parent(git_dir: &Path, old_oid: &str, new_oid: &str) -> bool {
+fn has_direct_parent(objects: &gix_odb::Handle, old_oid: &str, new_oid: &str) -> bool {
     let (Ok(old_oid), Ok(new_oid)) = (
         gix_hash::ObjectId::from_hex(old_oid.as_bytes()),
         gix_hash::ObjectId::from_hex(new_oid.as_bytes()),
@@ -1632,16 +1741,6 @@ fn has_direct_parent(git_dir: &Path, old_oid: &str, new_oid: &str) -> bool {
     };
     // Read physical objects directly: no replacement refs, grafts, shallow
     // boundary or lazy fetch may manufacture the edge used by admission.
-    let Ok(objects) = gix_odb::at_opts(
-        git_dir.join("objects"),
-        [],
-        gix_odb::store::init::Options {
-            alloc_limit_bytes: Some(LOCAL_OBJECT_ALLOCATION_BYTES),
-            ..Default::default()
-        },
-    ) else {
-        return false;
-    };
     let mut buffer = Vec::new();
     let Ok(Some(parent)) = objects.try_find(&old_oid, &mut buffer) else {
         return false;
@@ -1817,24 +1916,21 @@ async fn prepare_generated_git_packs(
 
 /// Remote tips bounding the pushed pack, or `None` when the full graph is sent.
 fn pack_exclusions(
-    git_dir: &Path,
+    objects: &gix_odb::Handle,
     remote_refs: &BTreeMap<String, String>,
     force_full_graph: bool,
-) -> Result<Option<Vec<String>>> {
+) -> Option<Vec<String>> {
     if force_full_graph {
-        return Ok(None);
+        return None;
     }
-    let objects = gix_odb::at(git_dir.join("objects")).map_err(|error| {
-        CrabError::Internal(format!("failed to open local Git object database: {error}"))
-    })?;
-    Ok(Some(
+    Some(
         remote_refs
             .values()
             .filter_map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).ok())
             .filter(|oid| objects.exists(oid))
             .map(|oid| oid.to_string())
             .collect(),
-    ))
+    )
 }
 
 #[derive(Default)]
@@ -1980,6 +2076,88 @@ fn inspect_generated_part(
 #[error("local Git object exceeds the native candidate probe bound")]
 struct OversizedProbeObject;
 
+// Only a fully verified cut of the prior history can replace rev-list.
+// Speculative reads stay bounded even when a merge has many parents.
+fn direct_commit_range(
+    database: &gix_odb::Handle,
+    tip: &str,
+    excluded: &str,
+    buffer: &mut Vec<u8>,
+) -> Option<Vec<gix_hash::ObjectId>> {
+    use gix_hash::ObjectId;
+
+    let tip = ObjectId::from_hex(tip.as_bytes()).ok()?;
+    let base = ObjectId::from_hex(excluded.as_bytes()).ok()?;
+    let mut parents = |oid: ObjectId| {
+        if oid != tip && database.try_header(&oid).ok()??.size > 64 * 1024 {
+            return None;
+        }
+        let object = database.try_find(&oid, buffer).ok()??;
+        if object.kind != gix_object::Kind::Commit || object.verify_checksum(&oid).is_err() {
+            return None;
+        }
+        let commit = gix_object::CommitRef::from_bytes(object.data, gix_hash::Kind::Sha1).ok()?;
+        let mut parents = commit.parents();
+        let first = parents.next()?;
+        let second = parents.next();
+        parents.next().is_none().then_some((first, second))
+    };
+    let (first, side) = parents(tip)?;
+    if side.is_some() && first != base {
+        return None;
+    }
+    let mut commits = vec![tip];
+    let mut next = side.unwrap_or(first);
+    if next == base {
+        return Some(commits);
+    }
+    // Everything before the first merge on this spine has just one parent.
+    // Older first parents can prove exclusions, but cannot enter the result.
+    let mut linear = true;
+    let mut spine = Vec::new();
+    for _ in 0..16 {
+        spine.push(next);
+        let Some((parent, other)) = parents(next) else {
+            break;
+        };
+        linear &= other.is_none();
+        if linear {
+            commits.push(next);
+        }
+        next = parent;
+        if next == base && linear {
+            return Some(commits);
+        }
+        if !linear && side.is_none() {
+            return None;
+        }
+    }
+    side?;
+    // Follow BOTH parents of every old merge until every path meets the
+    // spine. An earlier intersection can exclude a previously merged side tip.
+    // Any unproven edge or a fork past the linear prefix requires Git.
+    let mut pending = vec![base];
+    let mut seen = BTreeSet::new();
+    let mut fork = spine.len();
+    while let Some(oid) = pending.pop() {
+        if let Some(position) = spine.iter().position(|id| *id == oid) {
+            fork = fork.min(position);
+        } else if seen.insert(oid) {
+            if seen.len() > 16 {
+                return None;
+            }
+            let (parent, other) = parents(oid)?;
+            pending.push(parent);
+            pending.extend(other);
+        }
+    }
+    if fork >= commits.len() {
+        return None;
+    }
+    commits.truncate(fork + 1);
+    Some(commits)
+}
+
 // Literal evidence classifies native-pointer-shaped blobs. A pack bounded by
 // `excluded` carries only blobs at occurrences its new commits introduce, so
 // their absence skips catalog capture. Larger or incomplete histories still use
@@ -1987,6 +2165,7 @@ struct OversizedProbeObject;
 // histories before starting this probe.
 fn incoming_native_candidates(
     git_dir: &Path,
+    database: &gix_odb::Handle,
     updates: &[RefUpdate],
     excluded: &[String],
     cancel: &CancellationToken,
@@ -2000,36 +2179,20 @@ fn incoming_native_candidates(
             .map_err(|_| {
                 CrabError::Internal("Git visibility limit does not fit usize".to_owned())
             })?;
-    let database = gix_odb::at_opts(
-        git_dir.join("objects"),
-        [],
-        gix_odb::store::init::Options {
-            alloc_limit_bytes: Some(LOCAL_OBJECT_ALLOCATION_BYTES),
-            ..Default::default()
-        },
-    )
-    .map_err(std::io::Error::other)?;
     let mut buffer = Vec::new();
-    // A physical commit with exactly the excluded parent is the entire
-    // incoming range. Merges still need rev-list to include their side history.
-    let commits = if let ([update], [excluded]) = (updates, excluded)
-        && let Ok(oid) = gix_hash::ObjectId::from_hex(update.new_sha.as_bytes())
-        && let Ok(parent) = gix_hash::ObjectId::from_hex(excluded.as_bytes())
-        && let Ok(Some(child)) = database.try_find(&oid, &mut buffer)
-        && child.kind == gix_object::Kind::Commit
-        && child.verify_checksum(&oid).is_ok()
-        && let Ok(commit) = gix_object::CommitRef::from_bytes(child.data, gix_hash::Kind::Sha1)
-        && commit.parents().eq([parent])
+    if !matches!((updates, excluded), ([update], [base])
+        if !update.force && update.old_sha.as_ref() == Some(base)
+            && update.ref_name.starts_with("refs/heads/"))
     {
-        if update.force
-            || update.old_sha.as_ref() != Some(excluded)
-            || !update.ref_name.starts_with("refs/heads/")
-        {
-            *objects = None;
-        }
-        vec![oid]
-    } else {
         *objects = None;
+    }
+    let commits = if let ([update], [excluded]) = (updates, excluded)
+        && let Some(commits) = direct_commit_range(database, &update.new_sha, excluded, &mut buffer)
+    {
+        commits
+    } else {
+        // Walk every incoming commit, including side parents. First-parent
+        // differences alone at the merge tip can omit entire side trees.
         // A tag naming a tree or blob does not peel to a commit; Git's refusal
         // sends that push to catalog capture, as it has no first parent to compare.
         let revisions = updates
@@ -2045,23 +2208,36 @@ fn incoming_native_candidates(
             .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(std::io::Error::other))
             .collect::<std::io::Result<Vec<_>>>()?
     };
+    // A single valid object can exhaust the per-object budget. Allow room
+    // for its surrounding trees and commits without increasing allocations.
+    let read_budget = if objects.is_some() {
+        128 * 1024 * 1024
+    } else {
+        LOCAL_OBJECT_ALLOCATION_BYTES as u64
+    };
     let introduced = crab_git::pointer_intent::visit_introduced_objects(
         &commits,
         crab_git::receive_plan::GraphLimits {
             max_ref_updates: updates.len(),
             max_graph_steps: maximum,
             max_object_bytes: LOCAL_OBJECT_ALLOCATION_BYTES,
-            max_read_bytes: LOCAL_OBJECT_ALLOCATION_BYTES as u64,
+            max_read_bytes: read_budget,
         },
         &mut |oid| {
-            let Some(header) = database.try_header(oid)? else {
-                return Ok(None);
-            };
-            if header.size > LOCAL_OBJECT_ALLOCATION_BYTES as u64 {
-                return Err(Box::new(OversizedProbeObject));
-            }
-            let Some(object) = database.try_find(oid, &mut buffer)? else {
-                return Ok(None);
+            // local_objects bounds both loose and packed decoding. Walking
+            // the delta chain for a header first duplicates work on every hit.
+            // Only classify oversized objects for catalog fallback on failure.
+            let object = match database.try_find(oid, &mut buffer) {
+                Ok(Some(object)) => object,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    if let Ok(Some(header)) = database.try_header(oid)
+                        && header.size > LOCAL_OBJECT_ALLOCATION_BYTES as u64
+                    {
+                        return Err(Box::new(OversizedProbeObject));
+                    }
+                    return Err(error);
+                }
             };
             // A header alone cannot prove absence: corrupt trees can hide a
             // retained literal, and corrupt blobs can fake a large size.

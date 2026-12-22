@@ -56,7 +56,39 @@ impl BrowseProbes {
     }
 }
 
-type Advertisement = OnceCell<Arc<crab_remote_git::RepositoryRefs>>;
+struct PendingCapture<T>(Mutex<Option<Arc<OnceCell<Arc<T>>>>>);
+
+impl<T> PendingCapture<T> {
+    async fn capture(
+        &self,
+        wait: Duration,
+        read: impl Future<Output = Result<T>>,
+    ) -> Result<Arc<T>> {
+        let group = self.0.lock().await.get_or_insert_with(Arc::default).clone();
+        group
+            .get_or_try_init(|| async {
+                if wait.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(wait).await;
+                }
+                {
+                    // Close enrollment before the first origin read. A cancelled
+                    // leader's replacement must not remove a newer group.
+                    let mut pending = self.0.lock().await;
+                    if pending
+                        .as_ref()
+                        .is_some_and(|slot| Arc::ptr_eq(slot, &group))
+                    {
+                        *pending = None;
+                    }
+                }
+                read.await.map(Arc::new)
+            })
+            .await
+            .cloned()
+    }
+}
 
 pub(crate) struct Repository {
     pub(crate) id: Uuid,
@@ -78,8 +110,13 @@ pub(crate) struct Repository {
     pub(crate) layout: StoreLayout<Store>,
     edge_reads: Option<EdgeReads>,
     pub(crate) identity: RepositoryIdentity,
-    pending_advertisement: Mutex<Option<Arc<Advertisement>>>,
+    pending_advertisement: PendingCapture<crab_remote_git::RepositoryRefs>,
+    pending_push: PendingCapture<crab_read::capsule_protocol::CapsuleRepositoryView>,
     pub(crate) git_publication: Mutex<()>,
+    pub(crate) retired_git_pin: tokio::sync::watch::Sender<Option<Uuid>>,
+    pub(crate) git_activations: crab_metadata::capsule_protocol::CommittedActivations,
+    pub(crate) git_admission: crab_remote::publication::OwnerAdmission,
+    pub(crate) git_batches: crate::git::receive::batch::Queue,
     pinned: Mutex<Option<PinnedRepository>>,
     pub(crate) browse_probes: BrowseProbes,
     pub(crate) projection_source: Mutex<Option<crate::repository::projection::CachedSource>>,
@@ -93,6 +130,8 @@ pub(crate) struct Repository {
 
 #[derive(Default)]
 struct MaintenanceState {
+    next_move: Option<Instant>,
+    wake: Option<tokio::sync::oneshot::Sender<()>>,
     worker: Option<
         tokio::task::JoinHandle<crate::repository::maintenance::Result<Option<SourceIdentity>>>,
     >,
@@ -108,6 +147,7 @@ pub(crate) enum MaintenanceSchedule {
 }
 
 pub(crate) enum MaintenanceTrigger<'a> {
+    BranchMove,
     Poll(&'a SourceIdentity),
     Repair,
 }
@@ -256,10 +296,15 @@ impl Repository {
             config,
             store: layout.store().clone(),
             edge_reads: None,
+            git_activations: Default::default(),
+            git_admission: Default::default(),
             layout,
             identity,
-            pending_advertisement: Mutex::new(None),
+            pending_advertisement: PendingCapture(Mutex::new(None)),
+            pending_push: PendingCapture(Mutex::new(None)),
             git_publication: Mutex::new(()),
+            retired_git_pin: Default::default(),
+            git_batches: Default::default(),
             pinned: Mutex::new(None),
             browse_probes: BrowseProbes::default(),
             projection_source: Mutex::new(None),
@@ -286,6 +331,8 @@ impl Repository {
         // Keep scheduling serialized until the worker joins, so shutdown
         // cannot release ownership while the previous job is still active.
         let mut state = self.maintenance.lock().await;
+        // Draining must not wait for a scheduled burst window to expire.
+        state.wake.take();
         let Some(task) = state.worker.take() else {
             return Ok(());
         };
@@ -309,13 +356,29 @@ impl Repository {
         self.maintenance.lock().await.completed = None;
     }
 
+    pub(crate) async fn maintenance_running(&self) -> bool {
+        self.maintenance
+            .lock()
+            .await
+            .worker
+            .as_ref()
+            .is_some_and(|job| !job.is_finished())
+    }
+
     pub(crate) async fn schedule_maintenance(
         &self,
         server: &Server,
         trigger: MaintenanceTrigger<'_>,
     ) -> Result<MaintenanceSchedule> {
         let mut state = self.maintenance.lock().await;
+        let branch_move = matches!(trigger, MaintenanceTrigger::BranchMove);
         if matches!(trigger, MaintenanceTrigger::Repair) {
+            // A reader waiting for an index or a namespace change takes
+            // priority over coalescing optional work after branch moves.
+            state.wake.take();
+            state.next_move = None;
+        }
+        if !matches!(trigger, MaintenanceTrigger::Poll(_)) {
             state.completed = None;
         }
         if state
@@ -333,7 +396,9 @@ impl Repository {
             // The worker's exit already forced a control/index probe. Retain the
             // completed source; invalidate would erase completion and reschedule
             // the same epoch.
-            return Ok(MaintenanceSchedule::Completed);
+            if !branch_move {
+                return Ok(MaintenanceSchedule::Completed);
+            }
         }
         if state.worker.is_some() {
             return Ok(MaintenanceSchedule::Running);
@@ -346,16 +411,28 @@ impl Repository {
         {
             return Ok(MaintenanceSchedule::Completed);
         }
-        let permit = match server.maintenance_admission.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => return Ok(MaintenanceSchedule::Deferred),
+        // A burst gets one immediate build and at most one queued rebuild.
+        // Its deadline never slides on new pushes. Waiting uses no permit.
+        let now = Instant::now();
+        // A poll can reap a finished job between pushes. It must respect the
+        // same deadline as the next push or it can restart the whole build.
+        let delayed = state.next_move.filter(|at| *at > now);
+        let (permit, wake, wait) = if delayed.is_some() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (None, Some(tx), Some(rx))
+        } else {
+            let Ok(permit) = server.maintenance_admission.clone().try_acquire_owned() else {
+                return Ok(MaintenanceSchedule::Deferred);
+            };
+            (Some(permit), None, None)
         };
+        let cancel = server.cancellation.clone();
         let probes = self.browse_probes.clone();
         let maintenance = maintenance::run(
             self.layout.clone(),
             Arc::clone(&server.maintenance_admission),
-            Some(permit),
-            server.cancellation.clone(),
+            permit,
+            cancel.clone(),
             maintenance::Pass::BackgroundMaintenance,
             crate::billing::root_transitions::observer(server, self)?,
             Some(maintenance::ProjectionContext {
@@ -370,7 +447,17 @@ impl Repository {
         );
         *state = MaintenanceState {
             completed: None,
+            wake,
+            next_move: (branch_move || delayed.is_some())
+                .then(|| delayed.unwrap_or(now) + Duration::from_secs(30)),
             worker: Some(tokio::spawn(async move {
+                if let (Some(at), Some(wait)) = (delayed, wait) {
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(maintenance::Error::Cancelled),
+                        _ = wait => {},
+                        () = tokio::time::sleep_until(at.into()) => {},
+                    }
+                }
                 let result = maintenance.await;
                 // However the build ended, readers re-probe what it left, and
                 // first-page reads waiting on it stop waiting.
@@ -468,36 +555,29 @@ impl Repository {
     }
 
     pub(crate) async fn advertised_refs(&self) -> Result<Arc<crab_remote_git::RepositoryRefs>> {
-        let group = self
-            .pending_advertisement
-            .lock()
-            .await
-            .get_or_insert_with(Arc::default)
-            .clone();
-        group
-            .get_or_try_init(|| async {
-                // Gather ready callers without adding a timer. Close the group before
-                // reading origin so a later request cannot miss a completed push.
-                tokio::task::yield_now().await;
-                {
-                    let mut pending = self.pending_advertisement.lock().await;
-                    // Cancellation may elect a replacement after a newer group formed.
-                    if pending
-                        .as_ref()
-                        .is_some_and(|slot| Arc::ptr_eq(slot, &group))
-                    {
-                        *pending = None;
-                    }
-                }
+        self.pending_advertisement
+            .capture(Duration::ZERO, async {
                 let view = self.open_ref_view().await?;
-                Ok(Arc::new(crab_remote_git::RepositoryRefs::from_maps(
+                Ok(crab_remote_git::RepositoryRefs::from_maps(
                     view.head(),
                     view.refs(),
                     view.peeled_refs(),
-                )?))
+                )?)
             })
             .await
-            .cloned()
+    }
+
+    pub(crate) async fn push_view(
+        &self,
+    ) -> Result<Arc<crab_read::capsule_protocol::CapsuleRepositoryView>> {
+        // Every caller already holds its own ref lease and GC admission.
+        // Only wait for siblings while multiple native pushes are preparing.
+        if !self.git_batches.has_peers() {
+            return self.open_git_view().await.map(Arc::new);
+        }
+        self.pending_push
+            .capture(Duration::from_millis(3), self.open_git_view())
+            .await
     }
 
     pub(crate) async fn open_ref_view(
@@ -508,9 +588,14 @@ impl Repository {
             .map_err(|source| crate::Error::Settings {
                 source: Box::new(source),
             })?;
-        crab_read::capsule_protocol::open_ref_view_from_root(&self.layout, root)
-            .await
-            .map_err(Into::into)
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(
+            self.layout.clone(),
+            root,
+            Some(&self.git_activations),
+        )
+        .await?
+        .ref_view()
+        .map_err(Into::into)
     }
 
     pub(crate) async fn default_ref(&self) -> Result<String> {
@@ -538,9 +623,15 @@ impl Repository {
             .map_err(|source| crate::Error::Settings {
                 source: Box::new(source),
             })?;
-        crab_read::capsule_protocol::open_git_view_from_root(layout, root, GIT_VIEW_LIMITS)
-            .await
-            .map_err(Into::into)
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(
+            layout.clone(),
+            root,
+            Some(&self.git_activations),
+        )
+        .await?
+        .git_view(GIT_VIEW_LIMITS)
+        .await
+        .map_err(Into::into)
     }
 
     pub(crate) async fn open_capsule_repository(
@@ -587,7 +678,21 @@ impl Repository {
         RemoteGitRepository,
     )> {
         let view = self.open_git_view_in(layout).await?;
-        let repository = view
+        let repository =
+            Self::repository_for_view(&view, layout, identity, server, options, cancellation)
+                .await?;
+        Ok((view, repository))
+    }
+
+    pub(crate) async fn repository_for_view(
+        view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+        layout: &StoreLayout<Store>,
+        identity: &RepositoryIdentity,
+        server: &Server,
+        options: RepositoryOptions,
+        cancellation: &CancellationToken,
+    ) -> Result<RemoteGitRepository> {
+        Ok(view
             .git_repository_from_store(
                 layout.clone(),
                 identity.clone(),
@@ -597,8 +702,7 @@ impl Repository {
                 cancellation,
                 None,
             )
-            .await?;
-        Ok((view, repository))
+            .await?)
     }
 
     pub(crate) async fn open(
@@ -719,7 +823,7 @@ impl Repository {
         let (capture, mut indexes) = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(crab_remote_git::Error::Cancelled.into()),
-            result = projection::capture(layout) => result?,
+            result = projection::capture(layout, Some(&self.git_activations)) => result?,
         };
         // A ref can move without changing the root ETag. If it moved, build
         // from the probe's verified heads instead of listing them again.

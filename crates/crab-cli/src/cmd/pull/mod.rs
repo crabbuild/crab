@@ -280,7 +280,12 @@ fn find_hydration_candidates(
 
         let path = root.join(file);
         match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if !metadata.is_file() => continue,
+            Ok(metadata)
+                if !metadata.is_file()
+                    || metadata.len() > crab_types::pointer::MAX_POINTER_SIZE as u64 =>
+            {
+                continue;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
             Ok(_) => {}

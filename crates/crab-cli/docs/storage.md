@@ -49,30 +49,155 @@ Preview a large operation with `crab ship . --dry-run -m "Preview"`.
 
 ### Reduce requests for repeated branch pushes
 
-Upgrade all clients, servers and maintenance tools that read this repository
-before enabling [branch grants](../../crab-coordination/docs/leases.md#revocable-branch-grants).
-Older readers can reject the new control and ref records. Use a consistent
-object-store endpoint with conditional writes and full-object SHA-256 support.
-
-```sh
-git config --local crab.directRefGrants true
-crab push origin main
-```
+Standalone `crab push` enables [branch grants](../../crab-coordination/docs/leases.md#revocable-branch-grants)
+by default. Use a consistent object-store endpoint with conditional writes
+and full-object SHA-256 support.
 
 The first eligible fast-forward registers the branch. Later Git-only pushes
 can use two reads and two writes, including a verified capsule upload.
-Registration, compaction, shared files, retries and missing checksum receipts
+Registration, checkpoint changes, shared files, retries and missing checksum receipts
 can cost more.
 
 For an explicit remote with a single unchanged URL, the CLI reads the
-effective Git configuration once. Small single-parent updates can reuse
-the verified object walk to build and index the pack in memory. The limit
-is 64 objects and 64 KiB of input and output each. Merges, shallow history,
-pointer updates and larger packs use the full Git path. After a sweep or handoff the writer registers again.
+effective Git configuration once. Eligible fast-forwards can build a pack in
+memory from up to 1,024 verified objects totaling 32 MiB. Each object and
+the compressed pack are limited to 4 MiB. At 2 MiB of input and above,
+up to four groups can compress independently, each with a 4 MiB output
+limit. Crab reconstructs the ordered pack and checks every object against
+the local walk before uploading it.
+For short merge branches, Crab checks both parents of prior merges to
+identify the exact incoming commits. If the bounded walk cannot prove
+the fork, Git lists the full incoming range. Shallow history, Xet or LFS
+pointers and over-budget updates use the full Git path.
+After a sweep or handoff the writer registers again.
 
-To stop creating grants, unset the setting in each writer. Existing grants
-remain until an upgraded exclusive sweep or handoff revokes them. Keep
-the upgraded tools for other control format changes as well.
+To stop creating grants, run `git config --local crab.directRefGrants false`
+in each writer. Existing grants remain until an exclusive sweep or handoff
+revokes them.
+
+### Linked history in root format 2
+
+`crab init` creates a linked repository. Each ref head fits within 4 KiB.
+Crab moves Git packing of historical runs and catalog checkpointing to maintenance.
+It needs no background service. Readers follow one history page per three
+older updates until the last checkpoint.
+
+In an existing checkout, protocol v2 can list tips and finish an unchanged
+fetch without reading these pages. A fetch or pull that needs objects uses
+the heads captured for that advertisement. Within one session, Crab can
+retain up to 8 MiB of verified reads of at most 64 KiB each and rechecks
+the evidence on reuse. For a single advertised ref, small visibility
+sections can share one read across header and full-section verification.
+Read admission and mutable discovery still contact storage.
+
+### Fetch pending updates before a checkpoint
+
+Eligible standalone Git-only pushes with a branch grant can include a compressed
+bundle of predecessor runs in the same immutable upload. The writer uses a
+disposable file named `crab-bundle-window` in the common Git directory.
+It holds at most 8 MiB. For runs larger than 1 MiB, only the authenticated
+footer can be cached to locate older runs. Missing or stale local bytes
+never trigger a history download to build a bundle.
+The normal conditional ref update still publishes one new transaction.
+
+Bundles can increase upload bytes and tail latency. Crab groups the first
+120 updates after a checkpoint into groups of at most 18, then uses three
+groups of 42 and groups of 63 thereafter. The push after each group can
+carry up to 4 MiB compressed and 6 MiB expanded. A bundle never includes
+another bundle. A fetch between bundles still reads the newest individual
+updates. Independent writers, oversized packs and cold local caches can
+reduce coverage. There is no fixed upper bound of 30 requests per fetch.
+
+Direct fetches can reuse verified runs up to 5 MiB each. Applied repacks read
+the originals and use a 1 MiB threshold. Each operation admits up to 64 MiB
+of read-ahead including cache overhead. Selective reads can transfer extra
+bytes. Larger runs retain range reads. The cache expires with the operation
+and never supplies mutable refs or credentials.
+
+**Install readers with bundle support before using a bundle writer.**
+Earlier linked readers reject an extended run footer. The original runs stay
+authoritative for checkpointing, audit and garbage collection.
+
+**Use matching tools on every writer and reader.** The root envelope
+`CRBROOT2` identifies linked format 2. The unreleased flat format 2 and
+experimental format 3 require a fresh prefix and republishing from verified
+source data. A tagged format-1 repository retains its
+[offline upgrade](../../../crab/docs/guides/repository-recovery.md).
+Upgrade preview and apply require direct origin access and reject configured
+replicas, including read-only replicas.
+
+Each ref admits up to 32,768 uncheckpointed leaves. Use `crab repack`
+before that limit if automatic maintenance is disabled or cannot keep up.
+
+### Automatic repack after a push
+
+On a standalone checkout, `crab push` and `git push` through the
+Crab helper can schedule a one-shot repack. When the largest updated ref
+reaches a multiple of 128 pending updates, a successful CLI session can
+start one worker as it exits. A `--stdin` stream hands off on completion.
+Push acknowledgment never waits for a checkpoint.
+
+The worker waits for 12 quiet seconds in the local audit log, for up to
+two minutes. Overlapping pushes share a worker in the same checkout.
+It reopens the configured remote and checks the storage target, prefix
+and root digest before applying the maintenance policy with two expected
+readers. Keep the checkout and its credentials available after the push.
+
+Before taking ownership of a due repack, the worker checks up to 16 reader
+leases. If it finds an active reader, it waits eight seconds and checks
+once more. A second busy result defers the pass. These checks cost up to
+32 background GETs before retries. Explicit maintenance skips this delay.
+Lease checks are advisory. Readers that arrive later can still overlap the
+repack, and reads before publication still traverse pending history.
+
+When a checkpoint covers every advertised ref, Git protocol v2 fetches can
+reuse verified local ranges without rewriting the history cache. New pushes
+resume history caching until the next checkpoint. When recording a new
+fast-forward, the checkpoint skips objects already reachable from the
+previous tip of that branch. Cold clones still receive the full history.
+
+Automatic repack does not run GC. To disable it for this checkout, run
+`git config --local crab.autoMaintenance false`. Use
+`git config --local --unset crab.autoMaintenance` to restore the default.
+
+### Schedule one maintenance pass
+
+Run from a standalone checkout after a batch of writes and before independent
+readers fetch or pull when you need an explicit checkpoint decision.
+
+```sh
+crab maintenance plan --expected-readers 2 --json
+crab maintenance run --expected-readers 2 --json
+```
+
+`plan` reads storage without publishing. `run` evaluates the current state
+again, so a scheduler can call it directly. Both start with visible heads.
+For each expected reader the planner estimates one request per pending
+update before repack and 16 plus eight per checkpoint pack afterwards.
+It repacks when the estimated savings exceed one request per update plus
+32, or at 1,024 pending updates even with the default of one reader.
+Shared history can inflate the initial count. Crab checks the verified,
+deduplicated count before acting.
+
+`--max-repack-bytes` defaults to 512 MiB of selected compressed Git packs.
+It does not cap metadata, sidecars, dependencies or bytes read to plan.
+Check `reason` and `published`. Retry a busy or changing repository later.
+For `over_budget`, schedule a larger budget or use explicit `crab repack`
+before reaching the per-ref limit.
+
+**Schedule GC separately in a quiet window.** An applied repository sweep
+can revoke direct writer grants. It requires a checkpoint with no pending
+updates and enough eligible bytes after the grace period. For example,
+preview a 64 MiB minimum, then run if appropriate.
+
+```sh
+crab maintenance plan --gc-min-bytes 67108864 --json
+crab maintenance run --gc-min-bytes 67108864 --json
+```
+
+Each invocation can list the repository. An eligible run rechecks the
+root and tips, then recomputes reachability under the normal GC fences.
+A preview never authorizes deletion.
 
 ## Why use the CLI
 
@@ -132,12 +257,6 @@ Each `crab push origin main` reads the root and branch together after
 admission. The CLI still checks publication authority and releases the pin
 before exit. No background service is required.
 
-For Git-only fast-forwards, Crab keeps up to 15 small Git capsules in
-`crab-push-leaf-*` files in the worktree Git directory (960 KiB total).
-These files can contain committed content. Remove them to discard the
-cache. During compaction, missing or mismatched entries cause a verified
-read from storage. The cache never supplies remote tips or permissions.
-
 ### Stream consecutive Git updates
 
 For a producer that needs each commit published independently, keep one
@@ -151,6 +270,13 @@ git ls-remote origin refs/heads/main
 
 Send one full lowercase commit ID per line. Wait for `ok <id>` before
 sending the next ID. The final remote tip should match `git rev-parse HEAD`.
+With local branch grants, the stream reads the root and ref together at
+startup and renewal. An existing grant and a verified upload allow four
+requests for that update. After acknowledgment, a successor can use
+just the capsule PUT and conditional head PUT. A stale receipt
+cannot overwrite another writer. A resumed grant must reread the head
+and root before acknowledging a repeated tip. A changed head version or
+restore epoch stops that stream.
 Close stdin when done. The first failure stops the process. Earlier
 acknowledgments remain committed. If the connection breaks, check the
 remote tip before resuming.

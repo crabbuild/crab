@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 // Agent sandboxes can permit temporary files while denying loopback.
 // Only this helper's mailbox operations reach the existing terminal API.
-export function openMailbox(env: Record<string, string>, failed: () => void, local?: (args: string[]) => unknown) {
+export function openMailbox(env: Record<string, string>, failed: () => void, local?: (args: string[]) => unknown, target?: () => Record<string, string> | undefined) {
   const dir = mkdtempSync(join(tmpdir(), "crab-mail-"));
   const lifetime = new AbortController();
   const token = env.CRAB_DESKTOP_TOKEN;
@@ -18,9 +18,13 @@ export function openMailbox(env: Record<string, string>, failed: () => void, loc
       throw new Error("Invalid mailbox operation");
     }
     if (local) return { value: local(args) };
-    const response = await fetch("http://127.0.0.1:" + env.CRAB_DESKTOP_PORT + "/terminal/helper", {
+    // A warm adapter has a mailbox-only key. Use the current tab's credentials
+    // for a single delivery and never hand those credentials to the adapter.
+    const route = target ? target() : env;
+    if (!route) throw new Error("No active turn");
+    const response = await fetch("http://127.0.0.1:" + route.CRAB_DESKTOP_PORT + "/terminal/helper", {
       method: "POST", redirect: "error", body,
-      headers: { authorization: "Bearer " + token, "x-crab-terminal": env.CRAB_DESKTOP_TERMINAL_ID },
+      headers: { authorization: "Bearer " + route.CRAB_DESKTOP_TOKEN, "x-crab-terminal": route.CRAB_DESKTOP_TERMINAL_ID },
       signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(7000)]),
     });
     const text = await response.text();

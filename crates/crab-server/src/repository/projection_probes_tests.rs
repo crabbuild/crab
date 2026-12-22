@@ -220,6 +220,62 @@ async fn source_probe_honors_cancellation_and_preserves_invalid_record_errors() 
     assert!(matches!(result, Err(crate::Error::BrowseIndexes(_))));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_burst_queues_one_rebuild_without_reserving_capacity_and_repair_wakes_it() {
+    let (server, repository) = indexed_fixture().await;
+    let schedule = |trigger| repository.schedule_maintenance(&server, trigger);
+    assert_eq!(
+        schedule(MaintenanceTrigger::BranchMove).await.unwrap(),
+        MaintenanceSchedule::Started
+    );
+    repository.finish_maintenance().await.unwrap();
+    let permits = server.maintenance_admission.available_permits();
+    assert_eq!(
+        schedule(MaintenanceTrigger::BranchMove).await.unwrap(),
+        MaintenanceSchedule::Started
+    );
+    let deadline = repository.maintenance.lock().await.next_move;
+    assert_eq!(
+        schedule(MaintenanceTrigger::BranchMove).await.unwrap(),
+        MaintenanceSchedule::Running
+    );
+    {
+        let state = repository.maintenance.lock().await;
+        assert!(state.wake.is_some());
+        assert_eq!(state.next_move, deadline);
+        assert_eq!(server.maintenance_admission.available_permits(), permits);
+    }
+    assert_eq!(
+        schedule(MaintenanceTrigger::Repair).await.unwrap(),
+        MaintenanceSchedule::Running
+    );
+    assert!(repository.maintenance.lock().await.wake.is_none());
+    repository.finish_maintenance().await.unwrap();
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_poll_respects_the_branch_rebuild_deadline() {
+    let (server, repository) = indexed_fixture().await;
+    let source = current_source(&repository, &server, &server.cancellation)
+        .await
+        .unwrap();
+    repository
+        .schedule_maintenance(&server, MaintenanceTrigger::BranchMove)
+        .await
+        .unwrap();
+    repository.finish_maintenance().await.unwrap();
+    let permits = server.maintenance_admission.available_permits();
+    repository
+        .schedule_maintenance(&server, MaintenanceTrigger::Poll(&source))
+        .await
+        .unwrap();
+    assert!(repository.maintenance_running().await);
+    assert!(repository.maintenance.lock().await.wake.is_some());
+    assert_eq!(server.maintenance_admission.available_permits(), permits);
+    fixtures::close(&server).await;
+}
+
 #[tokio::test]
 async fn completed_maintenance_reuses_exact_source_until_repair() {
     let (server, repository) = indexed_fixture().await;

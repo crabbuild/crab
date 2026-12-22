@@ -9,6 +9,8 @@ use tokio_util::sync::CancellationToken;
 use crate::core::error::{CrabError, Result, check_cancelled};
 use crate::storage::{StoreLayout, store::Store};
 
+pub(super) const MAX_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
 /// Outcome of a repack operation.
 #[derive(Debug, Clone)]
 pub struct RepackOutcome {
@@ -72,13 +74,15 @@ pub async fn run_repack_from_root(
     dry_run: bool,
     cancel: &CancellationToken,
 ) -> Result<RepackOutcome> {
-    const MAX_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-
     let started = Instant::now();
     check_cancelled(cancel)?;
     let router = StoreLayout::new(store.clone(), prefix.to_owned());
+    let mut origin = store.as_storage().clone();
+    if !dry_run && root.record().root().linked_refs() {
+        origin = origin.with_capsule_read_ahead();
+    }
     let layout = crab_storage::StoreLayout::with_global_prefix(
-        store.as_storage().clone(),
+        origin,
         router.repo_prefix().to_owned(),
         router.global_prefix().to_owned(),
     );

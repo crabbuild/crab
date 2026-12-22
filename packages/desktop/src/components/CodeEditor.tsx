@@ -1,10 +1,14 @@
-import { EditorTerminal } from "./EditorTerminal";
-import { useContext, useEffect, useId, useRef } from "react";
+import "../lib/monaco-env";
+import { declarationEnd } from "../lib/agent-context";
+import { fetchLspDocumentSymbols } from "../lib/lsp-document-symbols";
+import { origin, snapshotOrigin, useAgent, type Snapshot } from "../lib/agent-composer";
+import { ContextActions } from "./AgentComposer";
+import { useState, useEffect, useId, useRef } from "react";
 import * as monaco from "monaco-editor";
 import { languageForPath } from "../lib/language";
 import { useSettings } from "../settings";
 import { useEffectiveTheme } from "../hooks/useEffectiveTheme";
-import { isShikiWired, initShikiMonaco, loadTheme } from "../lib/shiki-monaco";
+import { isShikiWired, initShikiMonaco } from "../lib/shiki-monaco";
 import { useLspClient } from "../lib/lsp-registry";
 import { deriveEditorOptions } from "../lib/lsp-editor-options";
 
@@ -80,7 +84,20 @@ function forceTokenizeVisible(editor: monaco.editor.IStandaloneCodeEditor) {
  * 5. Shiki loads in background; once ready, Monaco auto-retokenizes
  */
 export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onChange, onSave, onBlur, repoRoot }: Props) {
-  const openTerminal = useContext(EditorTerminal)?.open;
+  const agent = useAgent();
+  const lspClient = useLspClient(languageForPath(path), repoRoot ?? null);
+  const [selected, setSelected] = useState(false);
+  function capture(): Snapshot {
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    const range = editor?.getSelection();
+    if (!model || !agent) throw new Error("No active editor");
+    const source = { ...snapshotOrigin(agent.repo), file: true };
+    if (!range || range.isEmpty()) return { [origin]: source, path, label: path + " · editor", text: model.getValue() };
+    const start = range.startLineNumber;
+    const end = range.endLineNumber;
+    return { [origin]: { ...source, columns: [range.startColumn, range.endColumn] }, path, start, end, label: path + " · L" + start + "–" + end, text: model.getValueInRange(range) };
+  }
   const { settings } = useSettings();
   const effective = useEffectiveTheme();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -186,20 +203,69 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
 
   useEffect(() => {
     const editor = editorRef.current;
-    if (!editor || !openTerminal || !repoRoot) return;
-    const action = editor.addAction({
-      id: "crab.askAgent", label: "Ask Agent", contextMenuGroupId: "navigation", contextMenuOrder: 1,
-      run: current => {
-        const range = current.getSelection();
-        const model = current.getModel();
-        const selection = range && !range.isEmpty() && model ? {
-          start: range.startLineNumber, end: range.endLineNumber, text: model.getValueInRange(range),
-        } : undefined;
-        openTerminal({ source: { path, selection } });
-      },
-    });
-    return () => action.dispose();
-  }, [openTerminal, repoRoot, path]);
+    if (!editor || !agent || !repoRoot) return;
+    const diagnostics = () => {
+      const resource = editor.getModel()?.uri;
+      if (!resource) return [];
+      const messages = monaco.editor.getModelMarkers({ resource }).map(m =>
+        [m.startLineNumber, m.startColumn, m.source, monaco.MarkerSeverity[m.severity], m.message].join(" "));
+      return messages.length ? [{ path, label: "Diagnostics · " + path, text: messages.join("\n") }] : [];
+    };
+    const symbols = async () => {
+      const model = editor.getModel();
+      if (!model) return [];
+      const lines = model.getLinesContent();
+      const found = lspClient?.getCapabilities().documentSymbolProvider
+        ? await fetchLspDocumentSymbols(lspClient.getConnection(), model.uri.toString()) : null;
+      const result: Snapshot[] = [];
+      const add = (name: string, start: number, end: number) => result.push({
+        [origin]: { ...snapshotOrigin(agent.repo), file: true }, path, label: name + " · " + path + ":" + (start + 1),
+        start: start + 1, end: end + 1, text: lines.slice(start, end + 1).join(model.getEOL()),
+      });
+      if (found?.length) {
+        const walk = (nodes: typeof found) => nodes.forEach(node => {
+          add(node.name, node.range.startLine, node.range.endLine);
+          walk(node.children);
+        });
+        walk(found);
+        return result;
+      }
+      const tokens = monaco.editor.tokenize(model.getValue(), model.getLanguageId());
+      const code = lines.map((line, i) => tokens[i]?.map((token, j, row) =>
+        /comment|string|regexp/.test(token.type) ? " " : line.slice(token.offset, row[j + 1]?.offset)).join("") ?? line);
+      code.forEach((line, i) => {
+        const name = line.match(/(?:^|\s)(?:function|class|interface|type|const|def|fn|struct|enum|trait|func)\s+(\w+)/)?.[1];
+        if (name) add(name, i, declarationEnd(code, i, model.getLanguageId() === "python"));
+      });
+      return result;
+    };
+    const activate = () => {
+      agent.editor = capture;
+      agent.symbols = symbols;
+    };
+    activate();
+    const bindings = [
+      editor.onDidFocusEditorText(activate),
+      editor.onDidChangeModelContent(() => {
+        if (suppressChangeRef.current || !onChangeRef.current || agent.recentEdits[0] === path) return;
+        agent.recentEdits = [path, ...agent.recentEdits.filter(file => file !== path)].slice(0, 8);
+      }),
+      editor.onDidChangeCursorSelection(e => setSelected(!e.selection.isEmpty())),
+      editor.addAction({ id: "crab.askAgent", label: "Ask Agent", contextMenuGroupId: "navigation",
+        contextMenuOrder: 1, run: () => agent.open(capture) }),
+      editor.addAction({ id: "crab.addContext", label: "Add to Agent Context", contextMenuGroupId: "navigation",
+        contextMenuOrder: 2, run: () => agent.open(capture, false) }),
+      editor.addAction({ id: "crab.diagnostics", label: "Ask Agent about Diagnostics", contextMenuGroupId: "navigation",
+        contextMenuOrder: 3, run: () => agent.open(diagnostics, true, { instruction: "Explain these diagnostics and suggest fixes." }) }),
+    ];
+    return () => {
+      bindings.forEach(binding => binding.dispose());
+      if (agent.editor === capture) {
+        agent.editor = undefined;
+        agent.symbols = undefined;
+      }
+    };
+  }, [agent, repoRoot, path, lspClient]);
 
   // Swap model when path/value changes (the fast path — no remount).
   useEffect(() => {
@@ -239,40 +305,15 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
     });
   }, [line, path]);
 
-  // Theme changes.
+  // The first editor can mount before Shiki. Do not apply a stale theme
+  // if the user switches appearance while the grammars are loading.
   useEffect(() => {
-    if (!editorRef.current) return;
-    const themeId = effective === "light" ? editorThemeLight : editorThemeDark;
-    // Load the theme if not already loaded, then apply.
-    if (isShikiWired()) {
-      loadTheme(themeId).then((id) => {
-        monaco.editor.setTheme(id);
-      });
-    } else {
-      monaco.editor.setTheme(themeFor(effective, editorThemeDark, editorThemeLight));
-    }
-  }, [effective, editorThemeDark, editorThemeLight]);
-
-  // Once Shiki finishes loading, switch to its theme and re-tokenize.
-  useEffect(() => {
-    if (isShikiWired()) {
-      if (editorRef.current) {
-        const themeId = effective === "light" ? editorThemeLight : editorThemeDark;
-        loadTheme(themeId).then((id) => {
-          monaco.editor.setTheme(id);
-        });
-      }
-      return;
-    }
-    initShikiMonaco().then(() => {
-      if (editorRef.current) {
-        const themeId = effective === "light" ? editorThemeLight : editorThemeDark;
-        loadTheme(themeId).then((id) => {
-          monaco.editor.setTheme(id);
-        });
-      }
+    let active = true;
+    void initShikiMonaco().then(() => {
+      if (active && editorRef.current) monaco.editor.setTheme(effective === "light" ? editorThemeLight : editorThemeDark);
     });
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => { active = false; };
+  }, [effective, editorThemeDark, editorThemeLight]);
 
   // Editor options that can change at runtime.
   useEffect(() => {
@@ -289,7 +330,6 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
   // ── LSP Document Synchronization ───────────────────────────────────
 
   const lspLanguage = languageForPath(path);
-  const lspClient = useLspClient(lspLanguage, repoRoot ?? null);
   const lspVersionRef = useRef(1);
   const lspChangeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -390,7 +430,11 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
     };
   }, [lspClient, fileUri, settings.lspFormatOnSave]);
 
-  return <div ref={containerRef} className="h-full w-full" />;
+  return <div className="relative h-full w-full">
+    <div ref={containerRef} className="h-full w-full" />
+    {selected && repoRoot && agent && <div className="absolute right-5 top-2 z-10 rounded-md border bg-card shadow-sm"
+      onMouseDown={e => e.preventDefault()}><ContextActions source={capture} /></div>}
+  </div>;
 }
 
 // ─── Model cache ────────────────────────────────────────────────────

@@ -173,6 +173,8 @@ pub struct PrTimelineEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrInlineComment {
     pub id: String,
+    pub node_id: Option<String>,
+    pub thread_id: String,
     pub path: String,
     pub line: u64,
     pub author: String,

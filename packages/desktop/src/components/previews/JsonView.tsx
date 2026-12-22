@@ -4,7 +4,7 @@ import { ChevronDown, ChevronRight, Code2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { rpc } from "../../ipc";
 import { useSetting } from "../../settings";
-import { CodeEditor } from "../CodeEditor";
+import { CodeEditor } from "../LazyEditors";
 
 interface Props {
   repoId: string;

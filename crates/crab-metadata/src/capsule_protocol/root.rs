@@ -8,7 +8,10 @@ use crate::validation::{validate_content_hash, validate_sha1};
 
 use super::{HistorySegmentPointer, valid_ref_name, valid_ref_namespace};
 
-const ROOT_MAGIC: &[u8; 8] = b"CRBROOT1";
+// A distinct envelope prevents pre-release flat-head writers from opening
+// linked repositories, even before the first ref exists.
+const ROOT_MAGIC: &[u8; 8] = b"CRBROOT2";
+const TAGGED_ROOT_MAGIC: &[u8; 8] = b"CRBROOT1";
 const ROOT_VERSION: u32 = 2;
 const ROOT_HEADER_BYTES: usize = ROOT_MAGIC.len() + 4 + 8;
 const ROOT_DIGEST_BYTES: usize = 32;
@@ -391,7 +394,7 @@ impl RepositoryRoot {
             ));
         }
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch: self.ref_epoch.clone(),
             generation: self
@@ -444,7 +447,7 @@ impl RepositoryRoot {
             !self.capsule_frontier.is_empty(),
         )?;
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch: self.ref_epoch.clone(),
             generation: self.generation,
@@ -490,7 +493,7 @@ impl RepositoryRoot {
         }
         self.validate_history_successor(parent_root_digest, Some(&history), true)?;
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch: self.ref_epoch.clone(),
             generation: self
@@ -546,7 +549,7 @@ impl RepositoryRoot {
             ));
         }
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch: self.ref_epoch.clone(),
             generation: self.generation,
@@ -589,7 +592,7 @@ impl RepositoryRoot {
             ));
         }
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch,
             generation: self.generation,
@@ -676,7 +679,7 @@ impl RepositoryRoot {
             ));
         }
         let root = Self {
-            version: ROOT_VERSION,
+            version: self.version,
             repository_id: self.repository_id.clone(),
             ref_epoch: self.ref_epoch.clone(),
             generation: self
@@ -749,7 +752,7 @@ impl RepositoryRoot {
     fn upgrade_base(&self, ref_epoch: String) -> Result<Self> {
         if self.version != 1 || self.gc_fence.is_some() || ref_epoch == self.ref_epoch {
             return Err(contract_error(
-                "format upgrade requires an unfenced v1 root and a new ref epoch",
+                "format upgrade requires an unfenced previous-format root and a new ref epoch",
             ));
         }
         validate_content_hash(&ref_epoch, "upgraded ref epoch", "capsule-protocol root")?;
@@ -763,6 +766,12 @@ impl RepositoryRoot {
     #[must_use]
     pub const fn format(&self) -> u32 {
         self.version
+    }
+
+    /// Whether ref heads use immutable predecessor pages and deferred compaction.
+    #[must_use]
+    pub const fn linked_refs(&self) -> bool {
+        self.version == ROOT_VERSION
     }
 
     /// Reject ordinary writes to a tagged v1 repository before publication effects.
@@ -906,7 +915,11 @@ impl RootRecord {
         let payload_length = u64::try_from(payload.len())
             .map_err(|_| contract_error("root payload length cannot be represented as u64"))?;
         let mut bytes = Vec::with_capacity(ROOT_HEADER_BYTES + payload.len() + ROOT_DIGEST_BYTES);
-        bytes.extend_from_slice(ROOT_MAGIC);
+        bytes.extend_from_slice(if root.version == 1 {
+            TAGGED_ROOT_MAGIC
+        } else {
+            ROOT_MAGIC
+        });
         bytes.extend_from_slice(&root.version.to_be_bytes());
         bytes.extend_from_slice(&payload_length.to_be_bytes());
         bytes.extend_from_slice(&payload);
@@ -930,18 +943,23 @@ impl RootRecord {
         if bytes.len() < ROOT_HEADER_BYTES + ROOT_DIGEST_BYTES {
             return Err(corrupt("root is shorter than its envelope"));
         }
-        if &bytes[..ROOT_MAGIC.len()] != ROOT_MAGIC {
-            return Err(corrupt("root magic is invalid"));
-        }
         let version = u32::from_be_bytes(
             bytes[8..12]
                 .try_into()
                 .map_err(|_| corrupt("root version is truncated"))?,
         );
-        if !matches!(version, 1 | 2) {
+        if !matches!(version, 1 | ROOT_VERSION) {
             return Err(corrupt(format!(
-                "root envelope must use version {ROOT_VERSION}"
+                "unsupported root envelope version {version}"
             )));
+        }
+        let magic = if version == 1 {
+            TAGGED_ROOT_MAGIC
+        } else {
+            ROOT_MAGIC
+        };
+        if &bytes[..magic.len()] != magic {
+            return Err(corrupt("unsupported root envelope for this version"));
         }
         let payload_length = u64::from_be_bytes(
             bytes[12..20]
@@ -1089,8 +1107,11 @@ fn validate_gc_fence(fence: &GcFence) -> Result<()> {
 }
 
 fn validate_root(root: &RepositoryRoot) -> Result<()> {
-    if !matches!(root.version, 1 | 2) {
-        return Err(corrupt(format!("root must use version {ROOT_VERSION}")));
+    if !matches!(root.version, 1 | ROOT_VERSION) {
+        return Err(corrupt(format!(
+            "unsupported root version {}",
+            root.version
+        )));
     }
     validate_content_hash(
         &root.repository_id,

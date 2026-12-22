@@ -2,7 +2,7 @@ import { EditorTerminal } from "./EditorTerminal";
 import { forgetContext, rememberSelection } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
 import { ResizableHandle } from "@/components/ui/resizable";
-import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, type ComponentProps, useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { repositoryWorktree } from "../lib/repository-worktree";
 import { OpenRepo, repositoryKey } from "../state";
 import { CommitRow, DirEntry, HydratedWorktreeEntry, WorktreeStatus, rpc } from "../ipc";
@@ -27,11 +27,11 @@ import { SshView } from "../views/SshView";
 import { CrabFlowView } from "../views/FlowView";
 import { PullRequestsView } from "../views/PullRequestsView";
 import { PullRequestView } from "../views/PullRequestView";
-import { WorkflowEditorView } from "../views/WorkflowEditorView";
+import { useWorkflowEditor } from "../hooks/useWorkflowEditor";
 import { TimeMachineView } from "../views/TimeMachineView";
 import { WorktreeCompareView } from "../views/WorktreeCompareView";
 import { CrossRepoBranchCompareView, CrossRepoCompareTarget } from "../views/CrossRepoBranchCompareView";
-import { MergeEditor } from "./MergeEditor";
+import { MergeEditor } from "./LazyEditors";
 import { EditorPane, EditorTab } from "./EditorPane";
 import { DiffView } from "../views/DiffView";
 import { QuickOpen } from "./QuickOpen";
@@ -41,6 +41,7 @@ import { detach } from "../lib/detach";
 import { MountButton } from "./mounts/MountButton";
 import { OfflineFiles } from "./OfflineFiles";
 import { StatusBar } from "./StatusBar";
+import { useRepositoryListing } from "../hooks/useRepositoryListing";
 import { useHydrationStatus } from "../hooks/useHydrationStatus";
 import { useFileWatcherRoot, useFileWatcher, getWatchPath } from "../hooks/useFileWatcher";
 import { useSessionView } from "../hooks/useSessionView";
@@ -48,6 +49,20 @@ import { useSessionFile } from "../hooks/useSessionFile";
 import { useSessionSubView } from "../hooks/useSessionSubView";
 
 import { NavEntry } from "../hooks/useNavHistory";
+
+const WorkflowEditorView = lazy(() => import("../views/WorkflowEditorView").then(m => ({ default: m.WorkflowEditorView })));
+
+function RepositoryWorkflowEditor({ active, ...props }: Omit<ComponentProps<typeof WorkflowEditorView>, "editor"> & { active: boolean }) {
+  // Save queues and run subscriptions must survive navigation. Only load
+  // React Flow and mount its keyboard shortcuts while the canvas is visible.
+  const editor = useWorkflowEditor(props.repo.repo_id, props.repo.path, active, props.target);
+  if (!active) return null;
+  return (
+    <Suspense fallback={<div role="status" className="p-3 text-sm">Loading workflows…</div>}>
+      <WorkflowEditorView {...props} editor={editor} />
+    </Suspense>
+  );
+}
 
 export interface RepoStatus {
   repoId: string;
@@ -315,11 +330,18 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
   const [selectedWorktree, setSelectedWorktree] = useState<HydratedWorktreeEntry | null>(null);
   const [worktreeStatusMap, setWorktreeStatusMap] = useState<Map<string, WorktreeStatus>>(new Map());
 
-  const [entries, setEntries] = useState<DirEntry[] | null>(null);
   const [quickOpen, setQuickOpen] = useState(false);
-
+  const [miniQuery, setMiniQuery] = useState<string | null>(null);
+  const miniOpen = miniQuery !== null;
+  const searching = activeView === "search";
+  const browse = activeView === "explorer" || searching || quickOpen || miniOpen;
+  const listing = useRepositoryListing(repo, rev, browse && !repo.deferred);
+  const { entries, refresh: refreshListing } = listing;
   const { map: gitStatus, refresh: refreshGitStatus } = useGitStatusMap(repo.repo_id, !!repo.path && !repo.deferred);
-  const hydration = useHydrationStatus(repo);
+  // Hydration and summary each walk the index. Let the initial Explorer
+  // listing finish first, including on failure. Refreshes retain the tree.
+  const opening = listing.loading && !rev && !!repo.path && !repo.is_remote;
+  const hydration = useHydrationStatus(opening ? null : repo);
 
   // Branch info for the StatusBar toolbar (ahead/behind/upstream).
   const [branchInfo, setBranchInfo] = useState<{
@@ -409,10 +431,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
       refreshBranchInfo();
       refreshGitStatus();
       setTimelineRefreshKey((k) => k + 1);
-      // Re-fetch file listing for explorer
-      if (!repo.deferred) {
-        rpc.list(repo.repo_id, {}).then((r) => setEntries(r.entries)).catch(() => {});
-      }
+      refreshListing();
       // Check for merge conflicts after pull/rebase and navigate to Conflicts view
       rpc.conflictList(repo.repo_id).then((r) => {
         setConflictCount(r.files.length);
@@ -422,35 +441,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
         }
       }).catch(() => {});
     }
-  }, [refreshBranchInfo, refreshGitStatus, repo.repo_id, repo.deferred]);
-
-  // Fetch the flat listing for each native session+rev; both Explorer and the
-  // quick-open finder reuse it. Explorer also re-fetches on refresh,
-  // and that's fine — setState on `entries` here would be stale.
-  useEffect(() => {
-    if (repo.deferred || !repo.native_session_id) return;
-    let cancelled = false;
-    (async () => {
-      let pinned: string | undefined;
-      if (rev) {
-        try {
-          const r = await rpc.resolveRef(repo.repo_id, rev);
-          pinned = r.sha;
-        } catch {
-          pinned = rev;
-        }
-      }
-      rpc
-        .list(repo.repo_id, pinned ? { rev: pinned } : {})
-        .then((r) => {
-          if (!cancelled) setEntries(r.entries);
-        })
-        .catch(() => { if (!cancelled) setEntries([]); });
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [repo.repo_id, repo.native_session_id, rev]);
+  }, [refreshBranchInfo, refreshGitStatus, refreshListing, repo.repo_id]);
 
   // Validate the restored activeFile after entries load. If the file
   // no longer exists in the repo, clear the diff tab and activeKey so
@@ -482,9 +473,11 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
   // RepoDetail is keyed by repo_id in App; changing identity remounts its state.
   const entryByPath = useMemo(() => {
     const m = new Map<string, DirEntry>();
-    for (const e of entries ?? []) m.set(e.path, e);
+    if (searching) {
+      for (const e of entries ?? []) m.set(e.path, e);
+    }
     return m;
-  }, [entries]);
+  }, [entries, searching]);
 
   const openFile = useCallback(
     (path: string, entry: DirEntry, line?: number, revision = rev) => {
@@ -501,9 +494,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
 
   // Search the loaded tree and branch list. Read a bounded local log only
   // while Mini is open, without fetching remote history or file contents.
-  const [miniQuery, setMiniQuery] = useState<string | null>(null);
   const [recent, setRecent] = useState<CommitRow[]>([]);
-  const miniOpen = miniQuery !== null;
   useEffect(() => {
     if (!miniOpen || repo.deferred || repo.is_remote || !repo.path) return;
     let cancelled = false;
@@ -521,7 +512,8 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
       if (id === "mini-close") { setMiniQuery(null); setRecent([]); }
       if (id.startsWith("search:")) setMiniQuery(id.slice(7));
       if (id.startsWith("file:")) {
-        const entry = entryByPath.get(id.slice(5));
+        const path = id.slice(5);
+        const entry = entries?.find(e => e.path === path);
         if (entry) { setActiveView("explorer"); openFile(entry.path, entry); }
       }
       if (id.startsWith("branch:")) { setSelectedBranch(id.slice(7)); setActiveView("branches"); }
@@ -529,14 +521,14 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
     };
     window.addEventListener("crab:launcher", receive);
     return () => window.removeEventListener("crab:launcher", receive);
-  }, [entryByPath, openFile, setActiveView]);
+  }, [entries, openFile, setActiveView]);
 
   useEffect(() => {
     const query = miniQuery?.trim().toLowerCase();
     if (!query || query.length < 2) return;
     const timer = window.setTimeout(() => {
       const items: string[][] = [];
-      for (const entry of entryByPath.values()) {
+      for (const entry of entries ?? []) {
         if (entry.kind !== "dir" && entry.kind !== "submodule" && entry.path.toLowerCase().includes(query)) {
           items.push(["file:" + entry.path, entry.path, "File"]);
           if (items.length === 8) break;
@@ -551,7 +543,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
       window.nsh?.postMessage("results:" + JSON.stringify([miniQuery, items]));
     }, 100);
     return () => window.clearTimeout(timer);
-  }, [miniQuery, recent, entryByPath]);
+  }, [miniQuery, recent, entries]);
 
   useEffect(() => () => forgetContext(repo.repo_id), [repo.repo_id]);
   useEffect(() => {
@@ -805,6 +797,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
   const views: Partial<Record<SidebarView, React.ReactNode>> = {
     explorer: (
       <ExplorerView
+        listing={listing}
         repo={repo}
         rev={rev}
         onChangeRev={setRev}
@@ -898,7 +891,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
           badges={conflictCount > 0 ? { timeline: conflictCount } : undefined}
           main={
             <div className="relative flex h-full w-full min-w-0 flex-col">
-              <WorkflowEditorView key={repo.repo_id} stage={stageTarget} target={workflowTarget} active={activeView === "workflows"} repo={repo} onOpenSource={async path => {
+              <RepositoryWorkflowEditor key={repo.repo_id} stage={stageTarget} target={workflowTarget} active={activeView === "workflows"} repo={repo} onOpenSource={async path => {
                 const stat = await rpc.stat(repo.repo_id, path);
                 setRev(null);
                 openFile(path, { path, kind: "file", size: stat.size, pointer_hash: stat.pointer_hash }, undefined, null);
@@ -1016,6 +1009,8 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
                 head={crossRepoCompare.head}
                 onClose={() => setCrossRepoCompare(null)}
               />
+            ) : showDashboardFallback && opening ? (
+              <div role="status" className="p-6 text-sm text-muted-foreground">Opening {repo.label}…</div>
             ) : showDashboardFallback ? (
               <DashboardView
                 repo={repo}

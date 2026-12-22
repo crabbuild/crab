@@ -12,7 +12,7 @@ After    Reopen compatible writers
 ## Offline Storage-Format Upgrade
 
 Native repository root format 1 remains readable; new ordinary writers require
-format 2. From a worktree with its direct Crab remote configured, inspect the
+at least format 2. From a worktree with its direct Crab remote configured, inspect the
 authenticated current root without applying changes.
 
 ```bash
@@ -43,8 +43,8 @@ crab recover history upgrade-format --apply --json
 
 JSON uses the `recover.history.upgrade-format` envelope, version `1.0`. Its
 `applied`, `format`, `target_format`, `repository_id`, `root_digest` and `ref_epoch`
-fields report the selected root. Preview reports the existing root and target
-format 2; it does not invent a future digest/epoch or reserve a transition.
+fields report the selected root. The upgrade targets [linked format 2](../../../crates/crab-cli/docs/storage.md#linked-history-in-root-format-2).
+A current root remains unchanged. Preview reserves no transition.
 
 Apply uses the shared exclusive writer fence and conditional root publisher,
 preserves Git identity/history/content, and reports the exact resulting root.

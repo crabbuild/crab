@@ -764,7 +764,12 @@ async fn pack_download_sources_share_verified_bytes_and_cancellation_drain() {
         None,
     )
     .unwrap();
-    for source in [None, Some(inline), Some(embedded)] {
+    for (source, cached) in [
+        (None, false),
+        (Some(inline), false),
+        (Some(embedded.clone()), false),
+        (Some(embedded), true),
+    ] {
         for cancel_after_write in [false, true] {
             let runtime = Arc::new(RemoteGitRuntime::default());
             let store = Store::new(Arc::new(InMemory::new()));
@@ -796,7 +801,15 @@ async fn pack_download_sources_share_verified_bytes_and_cancellation_drain() {
                 1,
             )
             .unwrap();
-            let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+            let mut budget =
+                OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+            if cached {
+                budget.read_ahead =
+                    Some(PackReadAhead::Response(Arc::new(HashSet::from([pack_id]))));
+                runtime
+                    .cache_pack_windows(&reader.identity, pack_id, pack.len() as u64, 0, &pack)
+                    .await;
+            }
             let destination = tempfile::NamedTempFile::new().unwrap();
             let cancellation = CancellationToken::new();
             let progress = |_| {
@@ -814,6 +827,14 @@ async fn pack_download_sources_share_verified_bytes_and_cancellation_drain() {
                     Some(&progress),
                 )
                 .await;
+            if cached {
+                let usage = budget.usage().await;
+                assert_eq!(usage.amount(BudgetDimension::StorageRequests), 0);
+                assert_eq!(
+                    usage.amount(BudgetDimension::FetchedBytes),
+                    pack.len() as u64
+                );
+            }
             runtime.shutdown().await;
             assert_eq!(std::fs::read(destination.path()).unwrap(), pack);
             if cancel_after_write {
@@ -1792,25 +1813,39 @@ async fn packed_batch_resolves_selected_ofs_base_without_reloading_index() {
         )
         .unwrap(),
     );
-    let budget = OperationBudget::new(
-        crate::OperationLimits {
-            max_storage_requests: 1,
-            ..Default::default()
-        },
-        runtime.clone(),
-    );
-    let result = reader
-        .read_packed_many_with_session_and_locators(
-            &[target_oid, base_oid],
-            &[locators[1], locators[0]],
-            1,
-            &budget,
-            &CancellationToken::new(),
-        )
-        .await;
+    for order in [[1, 0], [0, 1]] {
+        let budget = OperationBudget::new(
+            crate::OperationLimits {
+                max_storage_requests: 1,
+                ..Default::default()
+            },
+            runtime.clone(),
+        );
+        let oids = order.map(|i| [base_oid, target_oid][i]);
+        let entries = reader
+            .read_packed_many_with_session_and_locators(
+                &oids,
+                &order.map(|i| locators[i]),
+                1,
+                &budget,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("one body read resolves the selected delta base");
+        assert_eq!(
+            entries.iter().map(|entry| entry.oid).collect::<Vec<_>>(),
+            oids
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.oid == target_oid)
+                .unwrap()
+                .base_oid,
+            Some(base_oid)
+        );
+    }
     runtime.shutdown().await;
-    let entries = result.expect("one body read resolves the selected delta base");
-    assert_eq!(entries[0].base_oid, Some(base_oid));
 }
 
 async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
@@ -1887,6 +1922,102 @@ async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
     )
     .unwrap();
     (reader, window_size)
+}
+
+#[tokio::test]
+async fn response_index_coalesces_only_selected_adjacent_verified_pack_bytes() {
+    for case in [
+        "adjacent",
+        "gap",
+        "tight",
+        "disabled",
+        "unselected",
+        "ambiguous",
+        "bad pack",
+        "bad index",
+    ] {
+        let (mut reader, _) = lazy_index_fixture(0).await;
+        let old_id = MerkleHash::from([1; 32]);
+        let mut source = reader.pack_sources.remove(&old_id).unwrap();
+        let lazy = source.lazy_index.as_mut().unwrap();
+        let end = lazy.index.offset - u64::from(case == "gap");
+        let length = source.pack_size;
+        source.object_offset = end - length;
+        let bytes = reader
+            .store
+            .range_get(source.path.as_ref().unwrap(), source.object_offset..end)
+            .await
+            .unwrap();
+        let id = if case == "bad pack" {
+            old_id
+        } else {
+            MerkleHash::from_hex(blake3::hash(&bytes).to_hex().as_str()).unwrap()
+        };
+        if case == "bad index" {
+            lazy.index.blake3 = "0".repeat(64);
+        }
+        let index_bytes = lazy.index.length;
+        reader.pack_sources.insert(id, source);
+        let pack = reader.inventory.remove(&old_id).unwrap();
+        reader.inventory.insert(
+            id,
+            GitPackInventoryEntry {
+                pack_id: id,
+                ..pack
+            },
+        );
+        let ids = if case == "ambiguous" {
+            vec![id, MerkleHash::from([2; 32])]
+        } else {
+            vec![id]
+        };
+        reader.preferred_object_admission = Some(Arc::new(HashMap::from([([1; 20], ids)])));
+        if case == "disabled" {
+            reader.runtime.disable_pack_windows();
+        }
+        let mut limits = crate::OperationLimits::default();
+        if case == "tight" {
+            limits.max_fetched_bytes = index_bytes + length;
+        }
+        let mut budget = OperationBudget::new(limits, reader.runtime.clone());
+        let value = if case == "unselected" { 2 } else { 1 };
+        budget.read_ahead =
+            reader.response_read_ahead(&[gix_hash::ObjectId::from([value; 20])], u64::MAX);
+        let cancel = CancellationToken::new();
+        let result = reader.load_pack_index(id, &budget, &cancel).await;
+        if matches!(case, "bad pack" | "bad index") {
+            assert!(matches!(result, Err(Error::Corrupt { .. })), "{case}");
+            assert!(
+                reader
+                    .runtime
+                    .cached_pack_range(&reader.identity, id, 0, length)
+                    .await
+                    .is_none()
+            );
+        } else {
+            result.unwrap();
+            let actual = reader
+                .read_pack_range(&id, 0, length, &budget, &cancel, true)
+                .await
+                .unwrap();
+            assert_eq!(actual, bytes, "{case}");
+            let usage = budget.usage().await;
+            let expected = if case == "adjacent" {
+                (1, index_bytes + 2 * length)
+            } else {
+                (2, index_bytes + length)
+            };
+            assert_eq!(
+                (
+                    usage.amount(BudgetDimension::StorageRequests),
+                    usage.amount(BudgetDimension::FetchedBytes)
+                ),
+                expected,
+                "{case}"
+            );
+        }
+        reader.runtime.shutdown().await;
+    }
 }
 
 #[tokio::test]

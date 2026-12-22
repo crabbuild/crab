@@ -1,8 +1,10 @@
+import { flushSync } from "react-dom";
 import type { DetectedAgent } from "../../services/terminal-agent-command";
-import { providerFor, type Provider } from "../../services/terminal-providers";
+import { providerFor, type ModelChoice, type Provider } from "../../services/terminal-providers";
 import { detach, dragOut } from "../lib/detach";
-import { EditorTerminal, DockControls, type AgentSource } from "../components/EditorTerminal";
-import { NewAgentDialog } from "../components/NewAgentDialog";
+import { EditorTerminal, DockControls } from "../components/EditorTerminal";
+import { useAgent, type AgentComposerStore, type LaunchPhase, type Receipt, type Submission } from "../lib/agent-composer";
+import { ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { AgentChanges } from "../components/AgentChanges";
 import { Bot, FileDiff, ExternalLink } from "lucide-react";
 import { rpc } from "../ipc";
@@ -39,7 +41,7 @@ import { ControlTooltip } from "@/components/ui/tooltip";
 import { TaskBreadcrumb, TerminalRuns, type OpenRun } from "../components/TerminalRuns";
 import { isCommit, readRuns, verifyRun, type AgentRun } from "../lib/terminal-runs";
 import { reviewTask } from "@/lib/terminal-runs";
-import { TerminalHelpers } from "@/lib/terminal-helpers";
+import { attachmentInstruction, LaunchDeclined, TerminalHelpers } from "@/lib/terminal-helpers";
 import { requestConfirmation, requestPrompt } from "@/lib/application-dialogs";
 import { FitAddon, SearchAddon, Terminal as GhosttyTerminal } from "@aurigax-ai/ghostty-web";
 import clsx from "clsx";
@@ -84,7 +86,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { useContext, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useSyncExternalStore, useContext, useCallback, useEffect, useRef, useState } from "react";
 import type { StartupCommand } from "../lib/terminal-presets";
 import { PresetDropdown } from "../components/PresetDropdown";
 import { PasteConfirmDialog } from "../components/PasteConfirmDialog";
@@ -198,8 +200,7 @@ interface Props {
   /**
    * Whether this terminal view is currently visible. When false, the
    * container is hidden via `display: none` by the parent (e.g.
-   * TerminalKeepAlive). On transition from false → true, all vt
-   * instances are re-fitted to account for container resize while hidden.
+   * TerminalKeepAlive). Each visible pane refits its selected tab on reveal.
    * Defaults to `true` for backward compatibility.
    */
   visible?: boolean;
@@ -270,6 +271,8 @@ interface ColdRestoreRequest {
   envValues: Record<string, string>;
 }
 
+// The ACP renderer is only needed when a managed conversation is open.
+const AgentChat = lazy(() => import("../components/AgentChat"));
 const LS_PROFILES_KEY = "crab.termProfiles";
 const LS_HISTORY_KEY = "crab.termHistory";
 const MAX_HISTORY = 50;
@@ -594,6 +597,10 @@ function savePasteGuardConfig(config: PasteGuardConfig) {
  * - Export output (text / HTML)
  * - Copy all output, rename tabs, search, context menu
  */
+const noSubscription = () => () => {};
+const noSubmission = () => undefined;
+const mountThreshold = 256 * 1024;
+
 export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, visible = true, defaultSessionType, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }: Props) {
   const initialLeaf = createLeaf();
   const [splitTree, setSplitTree] = useState<SplitNode>(initialLeaf);
@@ -607,20 +614,25 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const [availableShells, setAvailableShells] = useState<string[]>([]);
   const [shellMenuOpen, setShellMenuOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
-    x: number; y: number; termId: string; paneId: string;
+    x: number; y: number; termId: string; paneId: string; selection?: string;
   } | null>(null);
   const [renamingTab, setRenamingTab] = useState<string | null>(null);
   const dock = useContext(EditorTerminal);
   const request = visible ? dock?.active?.request : undefined;
   const local = !!repo.path && !repo.is_remote;
-  const [composer, setComposer] = useState<{ source?: AgentSource }>();
+  const workspace = useAgent();
+  const composer = local && workspace?.repo.repo_id === repo.repo_id ? workspace : null;
+  const submission = useSyncExternalStore(composer?.subscribe ?? noSubscription, composer?.pending ?? noSubmission);
+  const submitting = useRef<Submission>();
+  const launching = !!submission?.launch && submission.instructions.length === 1;
   const [showChanges, setShowChanges] = useState(true);
+  const [diffTask, setDiffTask] = useState<string>();
   const [runReview, setRunReview] = useState<AgentRun | null>();
   const visiting = useRef(false);
   const [peek, setPeek] = useState<string>();
   const attention = useAllAttention();
   const [runVersion, setRunVersion] = useState(0);
-  useEffect(() => { if (!visible) { setRunReview(undefined); setComposer(undefined); } }, [visible]);
+  useEffect(() => { if (!visible) { setRunReview(undefined); } }, [visible]);
   const hasHelpers = getAllLeaves(splitTree).some(leaf => leaf.tabs.some(tab => tab.helper));
   const [broadcastMode, setBroadcastMode] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -684,7 +696,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const [unreadReports, setUnreadReports] = useState(0);
   const [helpers] = useState(() => new TerminalHelpers(showProgramState, setUnreadReports,
     name => publishToast({ kind: "warning", title: "Inbox full", body: "Check the output of " + name }),
-    () => setRunVersion(value => value + 1)));
+    () => setRunVersion(value => value + 1),
+    () => publishToast({ kind: "error", title: "Could not update encrypted chat history" })));
   const updateProgramState = useCallback((id: string, state?: OscState, detail?: string) => helpers.signal(id, state, detail), [helpers]);
   useEffect(() => helpers.watchWorkflows(repo.repo_id), [helpers, repo.repo_id]);
   useEffect(() => {
@@ -692,18 +705,25 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       (tab, unread) => unread ? helpers.name(tab) : [helpers.name(tab), details.current.get(tab)].filter(Boolean).join(" · "),
       helpers.runs().filter(run => run.state === "interrupted" && !run.parentId).map(run => ({ tab: run.runId, name: run.name })));
   }, [repo.repo_id, programStates, unreadReports, helpers, runVersion]);
-  const notices = useRef(new Map<string, string>());
+  const notices = useRef(new Map<string, string | null>());
   useEffect(() => {
     const alerts = attention.filter(item => item.repoId === repo.repo_id && item.urgent);
     const shown = notices.current;
     const keys = new Set(alerts.map(item => item.tab + "/" + item.reason));
     for (const [key, toast] of shown) if (!keys.has(key)) {
-      dismissToast(toast);
+      if (toast) dismissToast(toast);
       shown.delete(key);
     }
     for (const { repoId, tab, reason, label } of alerts) {
       const key = tab + "/" + reason;
       if (shown.has(key)) continue;
+      // A reply in the selected conversation is already visible. Keep the
+      // parent mailbox unread without covering the follow-up control.
+      if (reason === "unread" && visible && helpers.conversation(tab) &&
+          findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === tab) {
+        shown.set(key, null);
+        continue;
+      }
       const toast = publishToast({ kind: reason === "unread" ? "info" : "warning", title: label, body: repo.label,
         action: { label: "Open task", onClick: () => {
           dismissToast(toast);
@@ -712,11 +732,11 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         } } });
       shown.set(key, toast);
     }
-  }, [attention, repo.repo_id, repo.label]);
+  }, [attention, repo.repo_id, repo.label, helpers, visible]);
   useEffect(() => {
     const shown = notices.current;
     return () => {
-      for (const toast of shown.values()) dismissToast(toast);
+      for (const toast of shown.values()) if (toast) dismissToast(toast);
       shown.clear();
       setAttention(repo.repo_id);
     };
@@ -792,7 +812,16 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const containerRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const terminalsRef = useRef<Map<string, TermInstance>>(new Map());
   const pendingRestoreSnapshotsRef = useRef<PendingRestoreSnapshotMap>(new Map());
-  const pendingDataRef = useRef<Map<string, string[]>>(new Map());
+  const pendingDataRef = useRef(new Map<string, string>());
+  const [bufferVersion, setBufferVersion] = useState(0);
+  const bufferOutput = useCallback((id: string, data: string) => {
+    const previous = pendingDataRef.current.get(id) ?? "";
+    const next = previous + data;
+    pendingDataRef.current.set(id, next);
+    // Wake the pane once to start parsing a noisy hidden tab. Quiet shells
+    // and structured chats can wait until the user actually wants raw output.
+    if (previous.length < mountThreshold && next.length >= mountThreshold) setBufferVersion(v => v + 1);
+  }, []);
   const shellIntegrationRef = useRef<Map<string, { state: ShellIntegrationState; jumpToPreviousPrompt: () => void; jumpToNextPrompt: () => void; selectCommandOutput: (markIndex: number) => string | null; dispose: () => void }>>(new Map());
   const pasteGuardConfigRef = useRef(pasteGuardConfig);
   useEffect(() => { pasteGuardConfigRef.current = pasteGuardConfig; }, [pasteGuardConfig]);
@@ -801,35 +830,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const theme = useEffectiveTheme();
   const tabCounter = useRef(0);
 
-  // Track previous visibility state to detect false → true transitions.
   const prevVisibleRef = useRef(visible);
-  useEffect(() => {
-    const wasHidden = !prevVisibleRef.current;
-    prevVisibleRef.current = visible;
-
-    if (wasHidden && visible) {
-      // Container may have resized while hidden — refit all vt instances.
-      requestAnimationFrame(() => {
-        for (const [id, inst] of terminalsRef.current.entries()) {
-          const wrapper = inst.vt.element;
-          if (!wrapper || wrapper.offsetWidth <= 0 || wrapper.offsetHeight <= 0) continue;
-          fitTerminal(inst);
-          replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, inst.vt);
-          const pending = pendingDataRef.current.get(id);
-          if (pending && pending.length > 0) {
-            inst.vt.write(pending.join(""));
-            pendingDataRef.current.delete(id);
-          }
-        }
-      });
-    }
-
-    // Pause/resume cursor blink based on visibility to save CPU.
-    // A blinking cursor in a hidden terminal is pure waste.
-    for (const inst of terminalsRef.current.values()) {
-      inst.vt.options.cursorBlink = visible;
-    }
-  }, [visible]);
+  useEffect(() => { prevVisibleRef.current = visible; }, [visible]);
 
   useEffect(() => {
     for (const term of terminalsRef.current.values()) term.setScrollbar(scrollbarMode);
@@ -921,7 +923,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         if (inst) {
           replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, inst.vt);
           const pending = pendingDataRef.current.get(id);
-          if (pending) { inst.vt.write(pending.join("")); pendingDataRef.current.delete(id); }
+          if (pending) { inst.vt.write(pending); pendingDataRef.current.delete(id); }
         }
       }
       setSplitTree((tree) =>
@@ -1143,7 +1145,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   // must leave the pane empty rather than immediately replacing its process.
   const spawningRef = useRef(false);
   useEffect(() => {
-    if (!initialRestoreComplete || !visible || request || startupRequest || sshRequest) return;
+    if (!initialRestoreComplete || !visible || request || submission || startupRequest || sshRequest) return;
     const activeLeaf = findLeaf(splitTree, activePaneId);
     if (activeLeaf && activeLeaf.tabs.length === 0 && pendingSpawnPaneIdsRef.current.has(activeLeaf.id) && !spawningRef.current) {
       pendingSpawnPaneIdsRef.current.delete(activeLeaf.id);
@@ -1155,7 +1157,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [splitTree, activePaneId, initialRestoreComplete, visible, startupRequest, sshRequest, request]);
+  }, [splitTree, activePaneId, initialRestoreComplete, visible, startupRequest, sshRequest, request, submission]);
 
   // A top-bar launch owns the initial tab. Wait for layout recovery so a late
   // restore cannot discard the requested session or open a second shell.
@@ -1223,7 +1225,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   visitRef.current = onVisitTask;
   const handleHelper = useCallback((id: string, args: string[], controller: AbortController,
     isolated?: Parameters<TerminalHelpers["handle"]>[2]["isolated"],
-    review?: { run: AgentRun; agent: Provider; task: string; file?: string; committed: boolean; durable: boolean }) => {
+    review?: { run: AgentRun; agent: Provider; task: string; file?: string; committed: boolean; durable: boolean }, attachments?: string,
+    request?: { composer: AgentComposerStore; choice?: ModelChoice; progress?: (phase: LaunchPhase) => void; receipt: Pick<Receipt, "contextId" | "delivery">; activeTab?: string }) => {
     const root = repo.path;
     if (!root || repo.is_remote) return;
     const leaf = findLeafByTab(splitTreeRef.current, id);
@@ -1232,8 +1235,13 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     const tab = leaf?.tabs.find(tab => tab.id === id);
     if (tab?.sshRemote || (tab?.helper && !helpers.owns(id))) return;
     const parentId = args[0] === "delegate" ? helpers.reportOwner(id) : id;
+    const receipt = request?.receipt;
+    // A task can be dragged into a different pane from its parent. Keep
+    // the replacement tab in the pane where the user submitted the reply.
+    const anchor = request?.activeTab ?? parentId;
     const owner: Parameters<TerminalHelpers["handle"]>[2] = {
-      review: setRunReview, isolated, parentLabel: tab?.presetName || tab?.title,
+      review: setRunReview, isolated, attachments, progress: request?.progress, composer: request?.composer, choice: request?.choice, contextId: receipt?.contextId,
+      onQueued: receipt ? id => { receipt.delivery = id; } : undefined, parentLabel: tab?.presetName || tab?.title,
       navigate: async (action, target) => {
         if (action === "focus") return focusOpenTab(target);
         const run = helpers.runs().find((item): item is OpenRun => "tabId" in item && item.tabId === target);
@@ -1252,61 +1260,164 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         if (pane) removeTabFromLayout(pane.id, child);
       },
       foreground: () => restoreMountedRef.current && prevVisibleRef.current &&
-        findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === parentId,
+        findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === anchor,
       append: tab => {
         setBroadcastMode(false);
-        setSplitTree(tree => {
-          const parent = findLeafByTab(tree, parentId);
-          if (!parent) return tree;
-          return updateLeaf(tree, parent.id, pane => ({ ...pane, tabs: [...pane.tabs, tab],
-            activeTab: isolated?.focus ? tab.id : pane.activeTab }));
+        const append = () => setSplitTree(tree => {
+          const leaf = findLeafByTab(tree, anchor);
+          if (!leaf) return tree;
+          return updateLeaf(tree, leaf.id, pane => ({ ...pane, tabs: [...pane.tabs, tab],
+            activeTab: (isolated?.focus ?? !!receipt) ? tab.id : pane.activeTab }));
         });
+        // The external composer store clears synchronously. Commit the new
+        // tab first or React can briefly mount and focus the parent canvas.
+        if (request?.progress && isolated?.focus) flushSync(append);
+        else append();
       },
     };
     return review ? helpers.handoff(id, review.run, review.agent, review.task, review.file, review.committed, review.durable, owner)
       : helpers.handle(id, args, owner);
   }, [helpers, repo.path, repo.repo_id, repo.native_session_id, repo.is_remote, persistenceKey]);
 
-  function newAgent(source?: AgentSource) {
-    if (!foreground) {
-      if (reportOwner && reportOwner !== pane?.activeTab) selectTab(reportOwner);
-      else if (!spawningRef.current) {
-        spawningRef.current = true;
-        void spawnTab(activePaneId, undefined, { name: repo.label, shell: "", cwd: repo.path }, "in-process")
-          .finally(() => { spawningRef.current = false; });
-      }
-    }
-    setComposer({ source });
-  }
-
   useEffect(() => {
     if (!request || !initialRestoreComplete || !local) return;
     dock?.consume();
-    if ("source" in request) newAgent(request.source);
-    else {
-      // Claim the empty pane before consuming the request triggers auto-spawn.
-      spawningRef.current = true;
-      void spawnTab(activePaneId, undefined, { name: request.cwd.split("/").at(-1) || repo.label, shell: "", cwd: request.cwd })
-        .finally(() => { spawningRef.current = false; });
-    }
-    // Consume each editor request once, after the saved split tree is ready.
+    spawningRef.current = true;
+    void spawnTab(activePaneId, undefined, { name: request.cwd.split("/").at(-1) || repo.label, shell: "", cwd: request.cwd })
+      .finally(() => { spawningRef.current = false; });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request, initialRestoreComplete, local]);
 
-  async function startAgent(agent: Provider, name: string, task: string, durable: boolean) {
-    if (!foreground) return;
-    setComposer(undefined);
-    try {
-      const { sha: head } = await rpc.resolveRef(repo.repo_id, "HEAD");
-      if (!isCommit(head)) throw new Error("A starting commit is required.");
-      const args = ["run", "--bg", "--name", name, ...(durable ? ["--durable"] : []), agent, task];
-      const pending = handleHelper(foreground, args, new AbortController(), { head, focus: true });
-      if (!pending) throw new Error("Parent terminal unavailable");
-      await pending;
-      setShowChanges(true);
-    } catch (err) {
-      publishToast({ kind: "error", title: "Cannot start agent", body: String(err) });
+  useEffect(() => {
+    if (!composer) return;
+    composer.receipt = target => "tabId" in target ? helpers.delivery(target.tabId, target.ownerTabId) : Promise.resolve(undefined);
+    for (const run of helpers.runs()) {
+      if ("finalAnswer" in run && run.state === "exited") composer.finishReply(run.runId, run.finalAnswer);
     }
-  }
+    composer.set({ targets: helpers.runs().filter(run => run.state === "running" || run.branch && !run.interactiveTab && run.state === "exited") });
+    return () => { composer.receipt = undefined; };
+  }, [composer, helpers, runVersion, programStates, splitTree, unreadReports]);
+
+  useEffect(() => {
+    if (!submission || !composer || !visible || !initialRestoreComplete || submitting.current) return;
+    const { target, agent, name, instructions, contents, durable, steer, model, effort, launch } = submission;
+    const origin = submission.reply ?? composer;
+    const choice = submission.reply && target?.state === "exited" ? { model, effort } : undefined;
+    const finish = (patch: Parameters<AgentComposerStore["set"]>[0]) => {
+      origin.set({ ...patch, phase: undefined, pending: undefined });
+      if (submission.reply) composer.set({ pending: undefined });
+    };
+    const parent = target && "ownerTabId" in target ? target.ownerTabId : reportOwner;
+    // A composer reply from the active task stays on that tab. Its parent
+    // still owns the launch and the exact task must remain in the foreground.
+    const activeTab = target && "tabId" in target && target.tabId === pane?.activeTab &&
+      helpers.reportOwner(target.tabId) === target.ownerTabId ? target.tabId : undefined;
+    const owner = activeTab ? parent : foreground;
+    if (parent && parent !== owner && findLeafByTab(splitTreeRef.current, parent) && parent !== pane?.activeTab) {
+      selectTab(parent);
+      return;
+    }
+    if (!owner) {
+      if (spawningRef.current) return;
+      spawningRef.current = true;
+      void spawnTab(activePaneId, undefined, { name: repo.label, shell: "", cwd: repo.path }, "in-process")
+        .then(id => { if (!id && composer.pending() === submission) finish({ error: "Cannot start a parent terminal" }); })
+        .finally(() => { spawningRef.current = false; });
+      return;
+    }
+    submitting.current = submission;
+    // Approve one task at a time. Keep the parent selected until all launches
+    // have started so each child can run concurrently in its own worktree.
+    let started = 0;
+    const batch: Receipt[] = [];
+    const parallel = instructions.length > 1;
+    void (async () => {
+      const controller = launch?.controller ?? new AbortController();
+      const progress = launch ? (phase: LaunchPhase) => composer.set({ phase }) : undefined;
+      const attempt = () => ({ contextId: contents ? "context-" + crypto.randomUUID() : undefined });
+      const send = async (args: string[], isolated?: { head: string; focus: boolean }, token = attempt()) => {
+        const pending = handleHelper(owner, args, controller, isolated, undefined, contents, { composer: origin, choice, progress, receipt: token, activeTab });
+        if (!pending) throw new Error("Parent terminal unavailable");
+        const result = await pending;
+        const run = target?.state === "running" ? target :
+          result && typeof result === "object" && "runId" in result && typeof result.runId === "string"
+            ? helpers.runs().find(row => row.runId === result.runId) : undefined;
+        if (!run) throw new Error("Cannot identify the launched session");
+        const { runId, startedAt, name, agent } = run;
+        const receipt: Receipt = { runId, startedAt, name, agent, steer, ...token };
+        if (submission.replyTo) {
+          composer.trackReply(runId, submission.replyTo);
+          if ("finalAnswer" in run && run.state === "exited") composer.finishReply(runId, run.finalAnswer);
+        }
+        if (parallel) batch.push(receipt);
+        origin.set({ receipts: [receipt, ...origin.snapshot().receipts].slice(0, 32),
+          ...(parallel && { batch: [...batch] }) });
+      };
+      if (target) {
+        const current = helpers.runs().find(run => run.runId === target.runId);
+        if (!current || current.startedAt !== target.startedAt || current.state !== target.state ||
+            "ownerTabId" in current && current.ownerTabId !== owner) throw new Error("Session changed. Review the destination again.");
+        if (target.state === "running") {
+          const task = instructions[0];
+          if (steer) {
+            // Pi requires its own live-session approval and acknowledges the steer.
+            await send(["steer", target.runId, task]);
+          } else {
+            const verb = submission.delivery === "interrupt" ? "Stop the current turn and send to " :
+              submission.delivery === "queue" ? "Queue after the current turn for " : submission.delivery === "steer" ? "Steer " : "Share with ";
+            if (!await requestConfirmation(verb + target.name + " in " + target.cwd + "?\n" + task + (contents ? "\n" + contents : ""))) {
+              throw new Error("Sharing cancelled");
+            }
+            const token = attempt();
+            const suffix = contents ? await attachmentInstruction(repo.repo_id, contents, token.contextId) : "";
+            if (!prevVisibleRef.current || findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab !== (activeTab ?? owner)) {
+              throw new Error("Parent terminal changed");
+            }
+            if (submission.delivery) {
+              if (!activeTab || !("managedChat" in current) || !current.managedChat) throw new Error("Return to the active conversation");
+              await window.crab.termAgentSteer(activeTab, persistenceKey, task + suffix, { mode: submission.delivery, display: task });
+            } else await send(["send", target.runId, task + suffix], undefined, token);
+          }
+          if ("tabId" in current && helpers.conversation(current.tabId)) {
+            if (!submission.delivery) helpers.note(current.tabId, task, steer);
+            if (!activeTab) selectTab(current.tabId);
+          }
+        } else await send([target.canResumeChat ? "resume" : "continue", target.runId, instructions[0]]);
+      } else {
+        if (!launch) throw new Error("Missing launch request");
+        progress?.("checking");
+        const revision = await launch.revision;
+        if (controller.signal.aborted) throw new LaunchDeclined("Launch cancelled");
+        if ("error" in revision) throw revision.error;
+        const head = revision.sha;
+        if (!isCommit(head) || (submission.reviewHead && head !== submission.reviewHead)) throw new Error("Fetch the starting commit before launching.");
+        const options = [...(durable ? ["--durable"] : []), ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
+        for (const instruction of instructions) {
+          if (started) progress?.("checking");
+          const child = instructions.length === 1 ? name : name + "-" + (started + 1);
+          await send(["run", "--bg", "--name", child, ...options, agent, instruction],
+            { head, focus: started === instructions.length - 1 });
+          started++;
+        }
+        setShowChanges(true);
+      }
+      const running = target?.state === "running";
+      if (submission.reply) {
+        finish({ instructions: [""], items: [], steer: false, reset: origin.snapshot().reset + 1 });
+        return;
+      }
+      finish({ open: running, tray: !running && (parallel || composer.snapshot().batch.length > 1), reply: undefined, steer: false, durable: false, status: running ? steer ? "Pi accepted steering" : "Queued for retrieval" : undefined,
+        instructions: [""], items: [], name: "", target: running ? target.runId : "" });
+    })().catch(error => {
+      const cancelled = error instanceof LaunchDeclined;
+      const partial = started ? started + " started. Remaining tasks kept." : undefined;
+      const message = error instanceof Error ? error.message : String(error);
+      finish({ open: true, focus: origin.snapshot().focus + 1,
+        ...(started && { name: "", instructions: instructions.slice(started) }),
+        ...(cancelled ? { status: partial } : { error: partial ? partial + " " + message : message }) });
+    }).finally(() => { submitting.current = undefined; });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [submission, composer, visible, initialRestoreComplete, foreground, reportOwner, pane?.activeTab]);
 
   useEffect(() => {
     const source = startupRequest?.isolated;
@@ -1364,6 +1475,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           disposeTabView(tab.id);
           removeTabFromLayout(leaf.id, tab.id);
         }
+      }
+      for (const run of helpers.history) if (run.cwd === path && run.savedChat) {
+        void helpers.saveChat(persistenceKey, run, true).catch(error => publishToast({ kind: "error", title: "Cannot delete saved chat", body: String(error) }));
       }
       helpers.history = helpers.history.filter(item => item.cwd !== path);
       setRunVersion(n => n + 1);
@@ -2044,7 +2158,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     const t = terminalsRef.current.get(termId);
     if (t) {
       t.vt.scrollToBottom();
-      setShowScrollBtn((prev) => { const m = new Map(prev); m.set(termId, false); return m; });
+      t.vt.textarea?.focus();
     }
   }
 
@@ -2246,7 +2360,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
 
   function handleContextMenu(e: React.MouseEvent, termId: string, paneId: string) {
     e.preventDefault();
-    setContextMenu({ x: e.clientX, y: e.clientY, termId, paneId });
+    // Ghostty clears selection on document clicks, including menu items.
+    const selection = terminalsRef.current.get(termId)?.vt.getSelection();
+    setContextMenu({ x: e.clientX, y: e.clientY, termId, paneId, selection });
   }
 
   /** Handle paste through the paste guard. */
@@ -2324,7 +2440,21 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     if (!contextMenu) return;
     const term = terminalsRef.current.get(contextMenu.termId);
     switch (action) {
-      case "copy": { if (term) { const sel = term.vt.getSelection(); if (sel) navigator.clipboard.writeText(sel); } break; }
+      case "askSelection":
+      case "attachSelection":
+      case "askOutput": {
+        const si = shellIntegrationRef.current.get(contextMenu.termId);
+        const output = action === "askOutput";
+        const index = si?.state.marks.map(mark => mark.type).lastIndexOf("command-executed") ?? -1;
+        const text = output ? index >= 0 && si?.selectCommandOutput(index) : contextMenu.selection;
+        void composer?.open(() => {
+          if (!text) throw new Error(output ? "No command output available. Check shell integration." : "Select terminal text first.");
+          return { label: output ? "Last command · exit " + (si?.state.lastCommandExitCode ?? "unknown") : "Terminal selection",
+            text: stripAnsiCodes(text) };
+        }, action !== "attachSelection", output ? { instruction: "Explain this command output and suggest a fix." } : undefined);
+        break;
+      }
+      case "copy": if (contextMenu.selection) void navigator.clipboard.writeText(contextMenu.selection); break;
       case "copyAll": copyAllOutput(contextMenu.termId); break;
       case "copyOutput": {
         const si = shellIntegrationRef.current.get(contextMenu.termId);
@@ -2342,7 +2472,10 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         break;
       }
       case "paste": navigator.clipboard.readText().then((text) => { handlePasteWithGuard(contextMenu.termId, text); }); break;
-      case "selectAll": if (term) term.vt.selectAll(); break;
+      case "selectAll":
+        // Wait until the menu click has finished clearing the old selection.
+        if (term) requestAnimationFrame(() => terminalsRef.current.get(contextMenu.termId)?.vt.selectAll());
+        break;
       case "clear": if (term) { term.vt.clear(); void (window.crab as any).termClearSession(contextMenu.termId, persistenceKey); } break;
       case "splitRight": splitPane("horizontal", contextMenu.paneId); break;
       case "splitDown": splitPane("vertical", contextMenu.paneId); break;
@@ -2385,14 +2518,11 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         // Track command history from Enter keypresses (heuristic).
       } else {
         const hidden = hiddenDaemonSessionIdsRef.current.has(id);
-        if (!hidden) {
-          const buf = pendingDataRef.current.get(id);
-          if (buf) buf.push(data); else pendingDataRef.current.set(id, [data]);
-        }
+        if (!hidden) bufferOutput(id, data);
       }
     });
     return off;
-  }, [helpers, persistenceKey]);
+  }, [helpers, persistenceKey, bufferOutput]);
 
   // SSH remote terminal data listener
   useEffect(() => {
@@ -2405,12 +2535,11 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         const sanitized = data.replace(/\x1b\[3J/g, "");
         t.vt.write(sanitized);
       } else {
-        const buf = pendingDataRef.current.get(terminalId);
-        if (buf) buf.push(data); else pendingDataRef.current.set(terminalId, [data]);
+        bufferOutput(terminalId, data);
       }
     });
     return off;
-  }, [persistenceKey]);
+  }, [persistenceKey, bufferOutput]);
 
   // SSH terminal session ended (channel died unexpectedly)
   useEffect(() => {
@@ -2455,11 +2584,11 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       const outcome = helpers.exit(id, exitCode, result);
       if (outcome !== undefined || findLeafByTab(splitTreeRef.current, id)?.tabs.some(tab => tab.id === id && tab.helper)) {
         showProgramState(id, outcome ?? (exitCode ? "error" : "unreported"), exitCode ? "Exit " + exitCode : undefined);
-        if (!t) pendingDataRef.current.set(id, [...(pendingDataRef.current.get(id) ?? []), message]);
+        if (!t && message) bufferOutput(id, message);
       }
     });
     return off;
-  }, [helpers, showProgramState, persistenceKey, repo.repo_id]);
+  }, [helpers, showProgramState, persistenceKey, repo.repo_id, bufferOutput]);
 
   // Listen for cold-restore events from the daemon bridge.
   // Each event represents a session that was checkpointed before a crash
@@ -2559,12 +2688,31 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     : cmdHistory;
   const leaves = getAllLeaves(splitTree);
   const tabs = leaves.flatMap(leaf => leaf.tabs);
+  async function chatHistory(run: AgentRun, action: "save" | "delete" | "open") {
+    try {
+      if (action !== "open") return await helpers.saveChat(persistenceKey, run, action === "delete");
+      if (!foreground) throw new Error("Select a local shell first");
+      const turns = await window.crab.termChatHistory({ owner: persistenceKey, runId: run.runId, cwd: run.cwd, agent: run.agent });
+      if (!turns || !restoreMountedRef.current || !findLeafByTab(splitTreeRef.current, foreground)) return;
+      const tab = helpers.reopen(run, persistenceKey, foreground, turns);
+      setRunReview(undefined);
+      setSplitTree(tree => updateLeaf(tree, activePaneId, leaf => ({ ...leaf, tabs: [...leaf.tabs, tab], activeTab: tab.id })));
+    } catch (error) {
+      publishToast({ kind: "error", title: "Cannot " + action + " chat", body: String(error) });
+    }
+  }
   const runs = hasHelpers || runReview !== undefined ? helpers.runs() : [];
   const tasks = runs.filter((run): run is OpenRun => "tabId" in run);
   const activeTask = tasks.find(task => task.tabId === pane?.activeTab);
   const tracked = activeTask ?? tasks.find(task => task.ownerTabId === pane?.activeTab);
   const changesTab = tabs.find(tab => tracked ? tab.id === tracked.tabId : tab.id === pane?.activeTab && tab.baseline);
   const preview = tasks.find(task => task.tabId === peek);
+  const changeId = tracked?.runId ?? changesTab?.id;
+  function reviewOpenTask(task: OpenRun) {
+    focusOpenTab(task.tabId);
+    setShowChanges(true);
+    setDiffTask(task.runId);
+  }
   useEffect(() => {
     if (visible && pane?.activeTab) helpers.markSeen(pane.activeTab);
   }, [helpers, pane?.activeTab, visible, runVersion]);
@@ -2630,9 +2778,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   );
 
   return (
-    <div data-terminal-host className="flex h-full w-full min-w-0 flex-col bg-background">
-      {visible && composer && <NewAgentDialog source={composer.source} ready={!!foreground}
-        onStart={startAgent} onClose={() => setComposer(undefined)} />}
+    <div data-terminal-host className={clsx("flex h-full w-full min-w-0 flex-col bg-background", launching && "invisible")}>
       {visible && preview && runReview === undefined && <AgentPeek key={preview.tabId} run={preview} owner={persistenceKey}
         mailbox={reportOwner === preview.ownerTabId ? helpers : undefined}
         onResume={!preview.interactiveTab && foreground === preview.ownerTabId && preview.state === "exited" && preview.session && preview.branch
@@ -2655,9 +2801,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         } : undefined}
         onClose={() => setPeek(undefined)} onFocus={() => focusOpenTab(preview.tabId)} onPin={() => pinTask(preview)}
         onVisit={onVisitTask && (() => { setPeek(undefined); void visitTask(preview); })}
-        onReview={() => { setPeek(undefined); setRunReview(preview); }} />}
+        onReview={() => reviewOpenTask(preview)} />}
       {visible && runReview !== undefined && (
-        <TerminalRuns onInteractive={(run, other) => void openInteractive(run, activePaneId, other)} onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
+        <TerminalRuns onChat={chatHistory} onReview={reviewOpenTask} onInteractive={(run, other) => void openInteractive(run, activePaneId, other)} onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
           onFocus={focusOpenTab} onVisit={onVisitTask && visitTask}
           reports={reportOwner ? helpers.reports(reportOwner) : []}
           onRead={id => { if (reportOwner) helpers.receive(reportOwner, id); }}
@@ -2834,7 +2980,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           )}
           {local && (
             <div role="group" aria-label="Agent tools" className="flex items-center gap-1 border-x border-border px-1.5">
-              <Button size="xs" variant="outline" disabled={!initialRestoreComplete} onClick={() => newAgent()}>
+              <Button size="xs" variant="outline" disabled={!initialRestoreComplete} onClick={() => composer?.newTask()}>
                 <Bot />New Agent
               </Button>
               {tasks.length > 0 && <Button size="icon-xs" variant="ghost" aria-pressed={navigatorOpen}
@@ -3147,16 +3293,19 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         {sessionSidebarSide === "left" && sessionManager}
         {navigatorOpen && tasks.length > 0 && <AgentNavigator tabs={tabs} tasks={tasks} active={pane?.activeTab} folded={folded}
           onFold={setFolded} onFocus={focusOpenTab} onClose={() => setNavigatorOpen(false)}
-          onPeek={previewTask} onVisit={onVisitTask && visitTask} onReview={setRunReview} />}
+          onPeek={previewTask} onVisit={onVisitTask && visitTask} onReview={reviewOpenTask} />}
 
-        {/* Split pane layout — recursive tree renderer */}
-        <div className="min-h-0 min-w-0 flex-1">
+        {/* Keep the terminal subtree mounted as review panels come and go.
+            Replacing its parent would detach the active PTY and reset chat scroll. */}
+        <ResizablePanelGroup data-agent-workspace direction="horizontal" autoSaveId={visible ? "agent-workspace" : undefined} className="min-w-0 flex-1">
+          <ResizablePanel id={visible ? "agent-conversation" : undefined} order={1} minSize={24}>
           <SplitTreeRenderer
             onResize={(id, sizes) => setSplitTree(tree => updateBranchSizes(tree, id, sizes))}
             root={splitTree}
             renderLeaf={(leaf) => {
               const task = tasks.find(run => run.tabId === leaf.activeTab || run.interactiveTab?.id === leaf.activeTab);
               const parent = task && tabs.find(tab => tab.id === task.ownerTabId);
+              const turns = task && task.tabId === leaf.activeTab && helpers.conversation(task.tabId);
               // Build a map of tab ID → resolvedSessionType for this leaf's tabs.
               const sessionTypes = new Map<string, "daemon" | "in-process">();
               for (const t of leaf.tabs) {
@@ -3176,7 +3325,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 scrollbarMode={scrollbarMode}
                 onScrollLockToggle={(locked) => { const id = leaf.activeTab; if (id) setScrollLocked((prev) => { const m = new Map(prev); m.set(id, locked); return m; }); }}
                 onScrollToBottom={() => { if (leaf.activeTab) scrollToBottom(leaf.activeTab); }}
-                onSetShowScrollBtn={(show) => { const id = leaf.activeTab; if (id) setShowScrollBtn((prev) => { const m = new Map(prev); m.set(id, show); return m; }); }}
+                onSetShowScrollBtn={(id, show) => setShowScrollBtn(prev =>
+                  (prev.get(id) ?? false) === show ? prev : new Map(prev).set(id, show))}
                 onActivate={() => setActivePaneId(leaf.id)}
                 onSpawnTab={(shell, profile) => spawnTab(leaf.id, shell, profile)}
                 onKillTab={(tabId) => closeTabFromTabStrip(leaf.id, tabId)}
@@ -3184,8 +3334,12 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 onSplitDown={() => splitPane("vertical", leaf.id)}
                 onClose={getAllLeaves(splitTree).length > 1 ? () => removePane(leaf.id) : undefined}
                 onSetActiveTab={selectTab}
-                taskBreadcrumb={task && parent && <TaskBreadcrumb run={task} parent={parent} interactive={task.tabId !== leaf.activeTab} onInteractive={(run, other) => void openInteractive(run, leaf.id, other)}
-                  onVisit={onVisitTask && visitTask} onFocus={focusOpenTab} onSelect={setRunReview} />}
+                chat={task && turns && parent && <Suspense fallback={<div role="status" className="p-4 text-muted-foreground">Opening conversation…</div>}>
+                  <AgentChat onSave={() => chatHistory(task, task.savedChat ? "delete" : "save")} key={task.tabId} run={task} turns={turns} owner={persistenceKey}
+                    composer={!task.interactiveTab && (task.branch || task.state === "running") ? composer : undefined} />
+                </Suspense>}
+                taskBreadcrumb={task && parent && (toggle => <TaskBreadcrumb toggle={toggle} run={task} parent={parent} interactive={task.tabId !== leaf.activeTab} onInteractive={(run, other) => void openInteractive(run, leaf.id, other)}
+                  onVisit={onVisitTask && visitTask} onFocus={focusOpenTab} onSelect={setRunReview} onReview={reviewOpenTask} />)}
                 onRenameTab={renameTab}
                 renamingTab={renamingTab}
                 setRenamingTab={setRenamingTab}
@@ -3193,7 +3347,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 terminalsRef={terminalsRef}
                 pendingRestoreSnapshotsRef={pendingRestoreSnapshotsRef}
                 shellIntegrationRef={shellIntegrationRef}
-                pendingDataRef={pendingDataRef}
+                pendingDataRef={pendingDataRef} bufferVersion={bufferVersion}
                 bookmarkManagersRef={bookmarkManagersRef}
                 onContextMenu={(e, termId) => handleContextMenu(e, termId, leaf.id)}
                 availableShells={availableShells}
@@ -3221,17 +3375,21 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 }}
                 fontConfig={fontConfig}
                 sessionTypes={sessionTypes}
-                visible={visible}
+                visible={visible} launching={launching}
                 backgroundSessionCount={backgroundDaemonCount}
                 onOpenSessionManager={() => setSessionsManagerOpen(true)}
               />
               );
             }}
           />
-        </div>
-
-        {visible && local && changesTab && showChanges && <AgentChanges key={changesTab.id}
-          repo={repo} tab={changesTab} run={tracked} onReview={() => setRunReview(tracked)} onClose={() => setShowChanges(false)} />}
+          </ResizablePanel>
+          {visible && local && changesTab && showChanges && <AgentChanges key={changesTab.id}
+            repo={repo} tab={changesTab} run={tracked} reviewing={diffTask === changeId}
+            onReview={open => {
+              if (open && tracked && !activeTask) focusOpenTab(tracked.tabId);
+              setDiffTask(open ? changeId : undefined);
+            }} onClose={() => setShowChanges(false)} />}
+        </ResizablePanelGroup>
         {sessionSidebarSide === "right" && sessionManager}
       </div>
 
@@ -3367,7 +3525,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
 
 interface TerminalPaneProps {
   hideHelpers: boolean;
-  taskBreadcrumb?: React.ReactNode;
+  taskBreadcrumb?: (toggle: React.ReactNode) => React.ReactNode;
+  chat?: React.ReactNode;
   pane: LeafNode; isActive: boolean; theme: "dark" | "light";
   schemeId: string;
   broadcastMode: boolean; allTermIds: string[];
@@ -3375,7 +3534,7 @@ interface TerminalPaneProps {
   scrollbarMode: ScrollbarMode;
   onScrollLockToggle: (locked: boolean) => void;
   onScrollToBottom: () => void;
-  onSetShowScrollBtn: (show: boolean) => void;
+  onSetShowScrollBtn: (id: string, show: boolean) => void;
   onActivate: () => void; onSpawnTab: (shell?: string, profile?: TermProfile) => void;
   onKillTab: (tabId: string) => void; onSplitRight: () => void; onSplitDown: () => void;
   onClose?: () => void; onSetActiveTab: (tabId: string) => void;
@@ -3385,7 +3544,9 @@ interface TerminalPaneProps {
   terminalsRef: React.MutableRefObject<Map<string, TermInstance>>;
   pendingRestoreSnapshotsRef: React.MutableRefObject<PendingRestoreSnapshotMap>;
   shellIntegrationRef: React.MutableRefObject<Map<string, { state: ShellIntegrationState; jumpToPreviousPrompt: () => void; jumpToNextPrompt: () => void; selectCommandOutput: (markIndex: number) => string | null; dispose: () => void }>>;
-  pendingDataRef: React.MutableRefObject<Map<string, string[]>>;
+  pendingDataRef: React.MutableRefObject<Map<string, string>>;
+  bufferVersion: number;
+  launching: boolean;
   bookmarkManagersRef: React.MutableRefObject<Map<string, BookmarkManager>>;
   onContextMenu: (e: React.MouseEvent, termId: string) => void;
   availableShells: string[]; shellMenuOpen: boolean; onShellMenuToggle: (open: boolean) => void;
@@ -3417,12 +3578,16 @@ function TerminalPane({
   onScrollLockToggle, onScrollToBottom, onSetShowScrollBtn,
   onActivate, onSpawnTab, onKillTab, onClose,
   onSetActiveTab, onRenameTab, renamingTab, setRenamingTab,
-  containerRefs, terminalsRef, pendingRestoreSnapshotsRef, shellIntegrationRef, pendingDataRef, bookmarkManagersRef, onContextMenu,
+  containerRefs, terminalsRef, pendingRestoreSnapshotsRef, shellIntegrationRef, pendingDataRef, bufferVersion, bookmarkManagersRef, onContextMenu,
   availableShells, shellMenuOpen, onShellMenuToggle,
   onAddHistory, repoCwd, taskBreadcrumb, writeTerminal, onUpdateTabTitle, onPaste, tabBadges, programStates, updateProgramState, onCommandComplete,
   breadcrumbDefault, breadcrumbPerTab, onToggleBreadcrumb, fontConfig, sessionTypes,
-  visible, backgroundSessionCount, onOpenSessionManager,
+  visible: shown, launching, chat, backgroundSessionCount, onOpenSessionManager,
 }: TerminalPaneProps) {
+  const [outputTab, setOutputTab] = useState<string | null>(null);
+  const inChat = !!chat && outputTab !== pane.activeTab;
+  // Ghostty keeps its scrollback current while the conversation owns focus.
+  const visible = shown && !inChat && !launching;
   const containerRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const currentLineRef = useRef("");
@@ -3443,11 +3608,9 @@ function TerminalPane({
   const broadcastRef = useRef(broadcastMode);
   const allTermIdsRef = useRef(allTermIds);
   const onPasteRef = useRef(onPaste);
-  const visibleRef = useRef(visible);
   useEffect(() => { broadcastRef.current = broadcastMode; }, [broadcastMode]);
   useEffect(() => { allTermIdsRef.current = allTermIds; }, [allTermIds]);
   useEffect(() => { onPasteRef.current = onPaste; }, [onPaste]);
-  useEffect(() => { visibleRef.current = visible; }, [visible]);
 
   useEffect(() => { if (containerRef.current) containerRefs.current.set(pane.id, containerRef.current); return () => { containerRefs.current.delete(pane.id); }; }, [pane.id, containerRefs]);
   useEffect(() => { if (renamingTab && pane.tabs.some((t) => t.id === renamingTab)) setTimeout(() => renameInputRef.current?.focus(), 50); }, [renamingTab, pane.tabs]);
@@ -3460,50 +3623,30 @@ function TerminalPane({
       replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, vt);
       const pending = pendingDataRef.current.get(id);
       if (pending && pending.length > 0) {
-        vt.write(pending.join(""));
+        vt.write(pending);
         pendingDataRef.current.delete(id);
       }
     };
 
-    // Hide ALL vt instances in this pane's container, then show only
-    // the active one. This ensures the old terminal is hidden even when
-    // switching to a tab that hasn't been mounted yet.
-    let reattached = false;
+    // A split can remount a pane without recreating its terminals. Keep every
+    // visible split live, including unfocused ones. Paused tabs still parse
+    // output and send terminal replies, but skip drawing until shown again.
     for (const tab of pane.tabs) {
-      const t = terminalsRef.current.get(tab.id);
-      if (t) {
-        const el = t.vt.element;
-        if (el) {
-          // Re-attach orphaned wrappers: if the wrapper isn't inside the
-          // current container (e.g., after a split restructured the tree
-          // and React remounted this pane), move it back.
-          if (!container.contains(el)) {
-            container.appendChild(el);
-            reattached = true;
-          }
-          el.style.display = tab.id === pane.activeTab ? "block" : "none";
-        }
-      }
+      const vt = terminalsRef.current.get(tab.id)?.vt;
+      const el = vt?.element;
+      if (!vt || !el) continue;
+      if (!container.contains(el)) container.appendChild(el);
+      el.style.display = tab.id === pane.activeTab ? "block" : "none";
+      vt.setPaused(!visible || tab.id !== pane.activeTab);
     }
 
-    // After re-attaching orphaned terminals, refit to match new container size.
-    if (reattached) {
-      const inst = terminalsRef.current.get(pane.activeTab);
-      if (inst) {
-        requestAnimationFrame(() => {
-          if (container.offsetWidth > 0 && container.offsetHeight > 0) {
-            fitTerminal(inst);
-            replayRestoreThenBufferedData(pane.activeTab!, inst.vt);
-          }
-        });
-      }
-    }
-
-    // Parse background output even before the first selection so the
-    // unbounded startup queue cannot grow for the duration of a job.
+    // Cold Ghostty initialization can block the webview. While launch or
+    // chat owns the pane, no canvas is needed to receive structured events.
     for (const activeTabObj of pane.tabs) {
       const id = activeTabObj.id;
-      if ((id !== pane.activeTab && !activeTabObj.helper) || terminalsRef.current.has(id)) continue;
+      if (terminalsRef.current.has(id)) continue;
+      const buffered = pendingDataRef.current.get(id)?.length ?? 0;
+      if (buffered < mountThreshold && (launching || inChat || (id !== pane.activeTab && !activeTabObj.helper))) continue;
       const scrollbackConfig = loadScrollbackConfig();
 
       // Ghostty enforces the row limit while parsing. Bound it once instead
@@ -3538,6 +3681,7 @@ function TerminalPane({
       wrapper.style.left = "0";
       container.appendChild(wrapper);
       vt.open(wrapper);
+      vt.setPaused(!visible || id !== pane.activeTab);
       vt.registerLinkProvider({
         provideLinks: (bufferLineNumber, callback) => {
           const line = vt.buffer.active.getLine(bufferLineNumber)?.translateToString() ?? "";
@@ -3662,7 +3806,7 @@ function TerminalPane({
       // Scroll tracking for scroll-lock and scroll-to-bottom button.
       vt.onScroll(() => {
         const atBottom = vt.buffer.active.viewportY >= vt.buffer.active.baseY;
-        onSetShowScrollBtn(!atBottom);
+        onSetShowScrollBtn(id, !atBottom);
       });
 
       const setScrollbar = attachScrollbar(vt, wrapper);
@@ -3678,8 +3822,8 @@ function TerminalPane({
       // Attach shell integration (OSC 7 cwd tracking).
       const si = attachShellIntegration(vt);
       shellIntegrationRef.current.set(id, si);
-      if (id !== pane.activeTab) {
-        wrapper.style.display = "none";
+      if (!visible || id !== pane.activeTab) {
+        if (id !== pane.activeTab) wrapper.style.display = "none";
         replayRestoreThenBufferedData(id, vt);
       }
 
@@ -3738,40 +3882,45 @@ function TerminalPane({
     // Without this, the previously focused vt's hidden textarea still
     // captures input even when its wrapper is display:none.
     const activeInst = terminalsRef.current.get(pane.activeTab);
+    if (!visible || !activeInst) return;
     let focusTimer: ReturnType<typeof setTimeout> | undefined;
-    if (activeInst) {
-      // Blur all other terminals first to ensure clean focus transfer.
-      if (isActive && visible) {
-        for (const [tid, t] of terminalsRef.current.entries()) {
-          if (tid !== pane.activeTab) t.vt.textarea?.blur();
-        }
-        focusTimer = setTimeout(() => activeInst.vt.textarea?.focus(), 0);
+    if (isActive) {
+      for (const [tid, t] of terminalsRef.current.entries()) {
+        if (tid !== pane.activeTab) t.vt.textarea?.blur();
       }
-      requestAnimationFrame(() => {
-        if (!visibleRef.current) return;
-        if (container.offsetWidth <= 0 || container.offsetHeight <= 0) return;
-        fitTerminal(activeInst);
-        replayRestoreThenBufferedData(pane.activeTab!, activeInst.vt);
-      });
+      focusTimer = setTimeout(() => {
+        // A cancelled launch restores the draft while the parent shell mounts.
+        if (!document.activeElement?.closest("[data-agent-composer]")) activeInst.vt.textarea?.focus();
+      }, 0);
     }
 
-    const obs = new ResizeObserver(() => {
-      if (!visibleRef.current || !pane.activeTab) return;
-      const terminal = terminalsRef.current.get(pane.activeTab);
-      if (terminal) fitTerminal(terminal);
+    // The first observation also covers tab switches, reattachment and
+    // reopening a hidden dock. Restore only once the grid has a real size.
+    const obs = new ResizeObserver(([entry]) => {
+      if (!entry.contentRect.width || !entry.contentRect.height) return;
+      fitTerminal(activeInst);
+      replayRestoreThenBufferedData(pane.activeTab!, activeInst.vt);
     });
     obs.observe(container);
     return () => { obs.disconnect(); clearTimeout(focusTimer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pane.activeTab, pane.tabs.length, theme, isActive, visible]);
+  }, [pane.activeTab, pane.tabs.length, theme, isActive, visible, launching, inChat, bufferVersion]);
+
+  // Ghostty anchors scrollback during output but normally jumps to the
+  // prompt on input. Keep that behavior independent for each tab.
+  useEffect(() => {
+    const active = pane.activeTab && terminalsRef.current.get(pane.activeTab);
+    if (active) active.vt.options.scrollOnUserInput = !scrollLocked;
+  }, [scrollLocked, pane.activeTab, terminalsRef]);
 
   // Reapply the chosen scheme whenever the user switches it or the app's
   // light/dark mode flips. vt merges whatever keys we pass, so we hand
   // over the full ITheme to avoid stale colours leaking through.
   useEffect(() => {
     const palette = resolveTheme(schemeId, theme);
-    for (const inst of terminalsRef.current.values()) {
-      inst.vt.options.theme = palette;
+    for (const tab of pane.tabs) {
+      const inst = terminalsRef.current.get(tab.id);
+      if (inst) inst.vt.options.theme = palette;
     }
   }, [schemeId, theme]);
 
@@ -3892,7 +4041,9 @@ function TerminalPane({
             size="icon-xs"
             pressed={scrollLocked}
             onPressedChange={onScrollLockToggle}
-            title={scrollLocked ? "Unlock scrolling" : "Lock scrolling"}
+            disabled={!pane.activeTab}
+            aria-label="Scroll lock"
+            title={scrollLocked ? "Jump to the prompt when typing" : "Keep scroll position when typing"}
           >
             {scrollLocked ? <Lock /> : <Unlock />}
           </Toggle>
@@ -4062,7 +4213,10 @@ function TerminalPane({
       </div>
 
       {/* Breadcrumb bar — shows tracked cwd above terminal viewport (per-tab toggle) */}
-      {taskBreadcrumb ?? (() => {
+      {taskBreadcrumb?.(chat && <Button size="xs" variant="ghost" title={inChat ? "Terminal output" : "Show chat"}
+        onClick={() => setOutputTab(inChat ? pane.activeTab : null)}>
+        {inChat ? <TerminalIcon /> : <Bot />}<span className="task-label">{inChat ? "Terminal output" : "Show chat"}</span>
+      </Button>) ?? (() => {
         const tabId = pane.activeTab;
         const enabled = tabId ? (breadcrumbPerTab.get(tabId) ?? breadcrumbDefault) : breadcrumbDefault;
         return enabled && trackedCwd ? (
@@ -4156,9 +4310,11 @@ function TerminalPane({
           );
         })()}
 
+      {inChat && shown && chat}
       {/* Drop indicator overlay (Task 26.2) */}
       <div ref={containerRef} className={clsx(
         "min-h-0 min-w-0 flex-1 overflow-hidden relative",
+        inChat && "hidden",
         dragOver && "ring-2 ring-inset ring-primary/50",
       )}
         onContextMenu={(e) => { if (pane.activeTab) onContextMenu(e, pane.activeTab); }}
@@ -4189,7 +4345,6 @@ function TerminalPane({
             </div>
           </div>
         )}
-        {/* Scroll to bottom button */}
         {dragOver && (
           <div className="absolute inset-0 z-30 flex items-center justify-center bg-primary/5 pointer-events-none">
             <span className="rounded-lg border-2 border-dashed border-primary/40 px-4 py-2 text-[12px] text-primary">
@@ -4199,8 +4354,7 @@ function TerminalPane({
         )}
       </div>
 
-      {/* Scroll to bottom button */}
-      <TerminalStatusBar
+      {!inChat && <TerminalStatusBar
         presetName={pane.tabs.find(tab => tab.id === pane.activeTab)?.presetName}
         shellName={pane.tabs.find((t) => t.id === pane.activeTab)?.shell?.split("/").pop() ?? "zsh"}
         cwd={trackedCwd}
@@ -4219,19 +4373,19 @@ function TerminalPane({
           }
         }}
         onShellClick={() => onShellMenuToggle(!shellMenuOpen)}
-      />
+      />}
 
       {/* Scroll to bottom button */}
-      {showScrollBtn && (
+      {!inChat && showScrollBtn && (
         <Button
           variant="ghost"
           size="compact"
           type="button"
           onClick={onScrollToBottom}
           className="absolute bottom-8 right-4 z-20 flex items-center gap-1 rounded-full bg-card border border-border px-2 py-1 text-[10px] text-muted-foreground shadow-lg hover:text-foreground hover:bg-accent transition"
-          title="Scroll to bottom"
+          title="Scroll to bottom and focus terminal"
         >
-          <ArrowDownToLine size={12} /> Bottom
+          <ArrowDownToLine size={12} /> Jump to latest
         </Button>
       )}
     </div>
@@ -5154,6 +5308,11 @@ function ContextMenu({
     : undefined;
 
   const items: Array<{ label: string; action: string; shortcut?: string; disabled?: boolean; tooltip?: string }> = [
+    ...(useAgent() ? [
+      { label: "Ask Agent", action: "askSelection" },
+      { label: "Add to Agent Context", action: "attachSelection" },
+      { label: "Ask about last command", action: "askOutput" },
+    ] : []),
     { label: "Copy Selection", action: "copy", shortcut: "⌘C" },
     { label: "Copy All Output", action: "copyAll", shortcut: "⌘⇧C" },
     { label: "Copy Command Output", action: "copyOutput", shortcut: "" },

@@ -120,7 +120,7 @@ pub(crate) async fn legacy_publication(
             16 * 1024 * 1024,
         )
         .await?;
-        let visible = crab_metadata::capsule_protocol::materialize_visible_ref_heads(
+        let visible = crab_metadata::capsule_protocol::materialize_ref_tips(
             root.record().root(),
             &heads,
             &active,

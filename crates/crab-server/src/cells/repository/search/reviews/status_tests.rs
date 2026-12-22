@@ -127,20 +127,10 @@ async fn refs(cell: &RepositoryCell, generation: u64, heads: &[(u64, &str)]) -> 
     write::<ApplyProjectionBatch>(
         cell,
         ProjectionBatch {
-            operation: OP_REFS,
-            epoch_id,
-            source: source.clone(),
-            payload: serde_json::to_vec(&rows).unwrap(),
-        },
-    )
-    .await;
-    write::<ApplyProjectionBatch>(
-        cell,
-        ProjectionBatch {
-            operation: OP_PROMOTE,
+            operation: OP_PROMOTE_WITH_REFS,
             epoch_id,
             source,
-            payload: vec![],
+            payload: serde_json::to_vec(&rows).unwrap(),
         },
     )
     .await;

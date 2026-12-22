@@ -43,6 +43,7 @@ fn refusing(status: StatusCode, header: Option<&'static str>) -> (CellClient, Ar
     (
         CellClient {
             ingress: ingress.clone(),
+            commands: Arc::default(),
         },
         ingress,
     )

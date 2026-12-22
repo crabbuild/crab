@@ -9,6 +9,15 @@
 
 import type { DetectedAgent } from "../../services/terminal-agent-command";
 
+// A version label must launch that exact model. Short aliases follow the
+// Claude Code provider configuration and can resolve to another version.
+export const claudeModels = [
+  { id: "claude-opus-5-5", label: "Opus 5.5", alias: "opus" },
+  { id: "claude-fable-5-2", label: "Fable 5.2", alias: "fable" },
+  { id: "claude-sonnet-5-5", label: "Sonnet 5.5", alias: "sonnet" },
+  { id: "claude-haiku-5-5", label: "Haiku 5.5", alias: "haiku" },
+];
+
 export interface SubOption {
   id: string;
   label: string;
@@ -120,9 +129,8 @@ const BUILTIN_PRESETS: StartupCommand[] = [
         id: "claude-model", label: "Choose model", command: "claude --model ", description: "Specify model",
         needsInput: true, inputPlaceholder: "model name",
         choices: [
-          { id: "claude-opus-4.7", label: "Claude Opus 4.7", value: "opus", description: "Reasoning and coding" },
-          { id: "claude-sonnet-4.6", label: "Claude Sonnet 4.6", value: "sonnet", description: "Best price-to-performance for daily work" },
-          { id: "claude-haiku-4.5", label: "Claude Haiku 4.5", value: "haiku", description: "Fastest, low-latency, cost-efficient" },
+          ...claudeModels.map(({ id, label }) => ({ id, label, value: id })),
+          ...claudeModels.map(({ alias }) => ({ id: alias, label: alias + " (alias)", value: alias })),
         ],
       },
     ],

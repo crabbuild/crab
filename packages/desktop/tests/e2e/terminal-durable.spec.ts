@@ -517,17 +517,24 @@ echo '${report("ready-" + words[index])}'
     writeFileSync(path.join(repo, "image.dat"), lfs);
     await command("show large-files --path image.dat");
     await expect(page.getByRole("button", { name: "Show all files", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Ask agent", exact: true }).click();
+    const ask = page.getByRole("button", { name: "Ask Agent", exact: true });
+    const openPresets = async () => {
+      await ask.first().click();
+      await page.locator("[data-agent-composer]").getByRole("button", { name: "Run options" }).click();
+      await page.getByRole("button", { name: "Agent terminal presets", exact: true }).click();
+    };
+    await openPresets();
     await expect(page.getByRole("menuitem", { name: /Codex/ })).toBeVisible();
     await expect(page.getByRole("menuitem", { name: /Claude/ })).toBeVisible();
     await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "New task", exact: true }).click();
+    await page.getByRole("button", { name: "Hide agent composer" }).click();
     await terminal().click();
     await command("show commit " + commit.sha);
     await expect(page.getByText("codex change", { exact: true }).first()).toBeVisible();
-    const ask = page.getByRole("button", { name: "Ask agent", exact: true });
-    await expect(ask).toBeVisible();
+    await expect(ask.first()).toBeVisible();
     if (!live) {
-      await ask.click();
+      await openPresets();
       await page.getByRole("menuitem", { name: /Codex/ }).click();
       const selected = path.join(root, "active-diff");
       await expect.poll(() => existsSync(selected) && readFileSync(selected, "utf8"), { timeout: 15000 }).toContain(commit.sha);
@@ -547,9 +554,9 @@ echo '${report("ready-" + words[index])}'
     expect((await command("conflicts")).files[0].path).toBe("marker.txt");
     expect((await command("conflicts --file marker.txt")).sides.incoming.characters).toBe(5);
     await command("show conflicts");
-    await expect(page.getByRole("button", { name: "Ask agent", exact: true })).toBeVisible();
+    await expect(ask.first()).toBeVisible();
     if (!live) {
-      await page.getByRole("button", { name: "Ask agent", exact: true }).click();
+      await openPresets();
       await page.getByRole("menuitem", { name: /Claude/ }).click();
       const conflicts = path.join(root, "conflicts");
       await expect.poll(() => existsSync(conflicts) && readFileSync(conflicts, "utf8").includes("marker.txt"), { timeout: 15000 }).toBe(true);

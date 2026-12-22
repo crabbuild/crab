@@ -28,17 +28,6 @@ for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive t
     const page = await application.firstWindow();
     page.on("pageerror", error => { stderr += `\nRenderer error: ${error.stack}`; });
     page.on("console", message => { if (message.type() === "error") stderr += `\nRenderer console: ${message.text()}`; });
-    await application.evaluate(({ dialog }) => {
-      const state = globalThis as typeof globalThis & { bufferNativePrompts: string[] };
-      state.bufferNativePrompts = [];
-      dialog.showMessageBoxSync = () => {
-        state.bufferNativePrompts.push("Keep editing");
-        return 0;
-      };
-    });
-    // Native Shell owns the beforeunload decision. Playwright's automatic dialog
-    // dismissal races that native handler and obscures the actual test result.
-    page.on("dialog", dialog => { if (dialog.type() !== "beforeunload") void dialog.dismiss(); });
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const handle = await call(page, "open_local", { repo_id: "buffer-owner", path: source });
@@ -88,13 +77,9 @@ for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive t
     await page.getByLabel("Repository list", { exact: true }).getByRole("button", { name: "source", exact: true }).click();
     await page.locator(`[role="treeitem"][data-item-path="${filename}"]`).click();
     await expect(editor).toContainText(value);
-    await application.evaluate(({ dialog, app }) => {
-      const state = globalThis as typeof globalThis & { bufferQuitPrompts: number };
-      state.bufferQuitPrompts = 0;
-      dialog.showMessageBoxSync = () => { state.bufferQuitPrompts++; return 0; };
-      app.quit();
-    });
-    await expect.poll(() => application!.evaluate(() => (globalThis as typeof globalThis & { bufferQuitPrompts: number }).bufferQuitPrompts)).toBe(1);
+    // app.quit() shuts down the service unconditionally. The native window
+    // asks the renderer first and only offers to discard edits on "unsaved".
+    expect(await application.requestClose()).toBe("unsaved");
     await expect(editor).toContainText(value);
     expect(await call(page, "ping", {})).toBeTruthy();
     await page.screenshot({ path: test.info().outputPath("retained-after-tab-close.png") });
@@ -102,12 +87,12 @@ for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive t
     await page.getByRole("button", { name: "Retry saving", exact: true }).click();
     await expect.poll(() => readFileSync(file, "utf8")).toBe(value);
     await expect(page.getByLabel("Unsaved changes", { exact: true })).toHaveCount(0);
+    expect(await application.requestClose()).toBe("close");
     expect(readFileSync(path.join(source, ".git/index")).equals(index)).toBe(true);
     writeFileSync(test.info().outputPath("buffer-proof.json"), JSON.stringify({ extension, samePendingContentAfterSwitchAndClose: true, realProviderFailure: true, explicitRetryAcknowledged: true, indexUnchanged: true }, null, 2));
   } finally {
     if (application) {
       await application.evaluate(() => (globalThis as typeof globalThis & { bufferWriteFault?: { restore: () => void } }).bufferWriteFault?.restore()).catch(() => {});
-      writeFileSync(test.info().outputPath("native-prompts.json"), JSON.stringify(await application.evaluate(() => (globalThis as typeof globalThis & { bufferNativePrompts: string[] }).bufferNativePrompts).catch(() => [])));
       const page = application.windows()[0];
       if (page) writeFileSync(test.info().outputPath("renderer-final-state.txt"), await page.locator("body").innerText().catch(() => "Renderer closed"));
       await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.close(); }).catch(() => {});

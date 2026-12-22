@@ -518,3 +518,45 @@ async fn s3_recovery_and_revocation_remain_available_without_the_listener() {
     );
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lookup_after_revocation_cannot_join_a_delayed_material_read() {
+    let store = Arc::new(DelayedAuth::default());
+    let h = Harness::with_ci_key_store(
+        "credential-overlap",
+        crab_storage::Store::new(store.clone()),
+    )
+    .await;
+    let session = actor(&h, &h.login().await).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let authority::Creation::Issued(issued) = auth
+        .issue_credential(&session.identity, &session, input(&session), material)
+        .await
+        .unwrap()
+    else {
+        panic!("not issued")
+    };
+    let id = issued.summary.id;
+    let (seen, observed) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    *store.next_get.lock().unwrap() = Some(crate::tests::auth_state::PausedGet {
+        path: auth.state.material_path(Family::PersonalToken, id),
+        entered: seen,
+        release,
+    });
+    let (_, ()) = tokio::join!(auth.verify_personal_token(&issued.secret), async {
+        entered(observed).await;
+        auth.delete_credential(&session.identity, &session, Family::PersonalToken, id)
+            .await
+            .unwrap();
+        let later = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            auth.verify_personal_token(&issued.secret),
+        )
+        .await
+        .unwrap();
+        assert!(later.is_none());
+        resume.send(()).unwrap();
+    });
+    h.close().await;
+}

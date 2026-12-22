@@ -33,7 +33,7 @@ async function hash(file: string, signal: AbortSignal): Promise<string> {
   const stat = await lstat(file);
   if (!stat.isFile() || stat.size === 0) throw new Error(`Runtime binary must be a nonempty regular file: ${file}`);
   const digest = createHash("sha256");
-  for await (const chunk of createReadStream(file, { signal })) digest.update(chunk);
+  for await (const chunk of createReadStream(file, { signal, highWaterMark: 1024 * 1024 })) digest.update(chunk);
   return digest.digest("hex");
 }
 

@@ -76,6 +76,7 @@ pub(crate) struct WorkBudget {
 
 #[derive(Clone)]
 pub(crate) enum PackReadAhead {
+    Response(Arc<std::collections::HashSet<crab_xet::hash::MerkleHash>>),
     Scan(Arc<[Mutex<()>; 16]>),
     Directory {
         pack: crab_xet::hash::MerkleHash,

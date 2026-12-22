@@ -922,6 +922,7 @@ async fn retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_nat
     );
     let candidates = incoming_native_candidates(
         &git_dir,
+        &local_objects(&git_dir).unwrap(),
         &[RefUpdate {
             ref_name: "refs/heads/main".to_owned(),
             old_sha: Some(old.clone()),
@@ -1024,6 +1025,7 @@ async fn pointer_free_changes_need_no_literal_candidates_over_literal_history() 
     let candidates = |excluded: &[String]| {
         incoming_native_candidates(
             &git_dir,
+            &local_objects(&git_dir).unwrap(),
             std::slice::from_ref(&update),
             excluded,
             &CancellationToken::new(),
@@ -1076,7 +1078,7 @@ fn candidate_probe_defers_oversized_or_parentless_tips_to_catalog_capture() {
     let blob = git(path, &["rev-parse", "HEAD:tracked.txt"])
         .trim()
         .to_owned();
-    for tip in [large, blob] {
+    let check = |tip: String| {
         let update = RefUpdate {
             ref_name: "refs/heads/main".to_owned(),
             old_sha: Some(base.clone()),
@@ -1085,11 +1087,16 @@ fn candidate_probe_defers_oversized_or_parentless_tips_to_catalog_capture() {
         };
         let candidates = incoming_native_candidates(
             &path.join(".git"),
+            &local_objects(&path.join(".git")).unwrap(),
             &[update],
             std::slice::from_ref(&base),
             &CancellationToken::new(),
             &mut None,
         );
         assert_eq!(candidates.unwrap(), None);
-    }
+    };
+    check(blob);
+    check(large.clone());
+    git(path, &["repack", "-ad"]);
+    check(large);
 }

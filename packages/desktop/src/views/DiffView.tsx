@@ -1,4 +1,5 @@
-import { AskAgent } from "../components/PresetDropdown";
+import { ContextActions } from "../components/AgentComposer";
+import { diffSnapshot } from "../lib/agent-diff";
 import { rememberSelection } from "../lib/terminal-context";
 import type { SelectedLineRange } from "@pierre/diffs";
 import { Button } from "@/components/ui/button";
@@ -38,8 +39,11 @@ export type { CommentsByLine, DiffComment };
 type Comparison = "working" | "unstaged" | "staged";
 
 interface Props {
+  hidePath?: boolean;
   contextRepoId?: string;
   diffStyle?: "unified" | "split";
+  agentTarget?: string;
+  onCompose?: () => void;
   annotations?: Map<number, React.ReactNode>;
   repo: OpenRepo;
   path: string;
@@ -66,7 +70,9 @@ function DiffHeader({
   head,
   comparison,
   onComparisonChange,
+  hidePath,
 }: {
+  hidePath?: boolean;
   path: string;
   badge: React.ReactNode;
   action?: React.ReactNode;
@@ -76,11 +82,11 @@ function DiffHeader({
   head?: string | null;
 }) {
   return (
-    <div className="flex shrink-0 items-center gap-3 border-b border-border bg-card px-3 py-1.5 text-[11px] text-muted-foreground">
-      <GitCompareArrows size={13} className="text-primary" />
-      <span className="min-w-0 truncate font-mono text-foreground" title={path}>
-        {path}
-      </span>
+    <div className={`flex shrink-0 items-center border-b border-border bg-card text-[11px] text-muted-foreground ${hidePath ? "flex-wrap gap-1 px-2 py-1" : "gap-3 px-3 py-1.5"}`}>
+      {!hidePath && <>
+        <GitCompareArrows size={13} className="text-primary" />
+        <span className="min-w-0 truncate font-mono text-foreground" title={path}>{path}</span>
+      </>}
       {typeof badge === "string" ? <span className="chip text-[9px]">{badge}</span> : badge}
       {action}
       <span className="ml-auto">
@@ -126,7 +132,7 @@ function DiffHeader({
 }
 
 /** Compare selected versions through one cancellable capture operation. */
-export function DiffView({ repo, diffStyle, contextRepoId, annotations, path, base, head, commentsByLine, onAddComment }: Props) {
+export function DiffView({ repo, hidePath, diffStyle, agentTarget, onCompose, contextRepoId, annotations, path, base, head, commentsByLine, onAddComment }: Props) {
   const [result, setResult] = useState<FileComparison | null>(null);
   const patch = result?.kind === "git" ? result.patch : null;
   const stats = useMemo(() => {
@@ -197,13 +203,17 @@ export function DiffView({ repo, diffStyle, contextRepoId, annotations, path, ba
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
-      <DiffHeader
-        action={result && <AskAgent task={largeFileDiff ? "largeFile" : "diff"} prepare={() => {
+      <DiffHeader hidePath={hidePath}
+        action={result && <>
+          <ContextActions onCompose={onCompose} target={agentTarget} label={agentTarget ? "Follow up" : "Ask Agent"}
+            source={() => patch ? { ...diffSnapshot(path, patch, base || head ? (base ?? "Empty") + "…" + (head ?? "Working") : comparison,
+              range.current), repository: repo.label } : { label: path, path, text: JSON.stringify({ base, head, kind: result.kind, largeFileDiff }) }}
+            task={largeFileDiff ? "largeFile" : "diff"} prepare={() => {
           const lines = range.current;
           rememberSelection(contextRepoId ?? repo.repo_id, { diff: { path, base, head, worktree: repo.path,
             comparison: largeFileDiff ? "large-file" : head ? "revisions" : comparison,
             start: lines?.start, end: lines?.end, side: lines?.side, endSide: lines?.endSide } });
-        }} />}
+        }} /></>}
         path={path}
         badge={
           stats && stats.length ? <span className="shrink-0 font-mono text-xs">

@@ -6,7 +6,10 @@ use std::{
 use crab_coordination::{CoordinationError, FixedSlotAdmissionTicket};
 use crab_storage::Store;
 use tokio::{
-    sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, oneshot},
+    sync::{
+        Mutex as AsyncMutex, Notify, OwnedMutexGuard, OwnedSemaphorePermit, RwLock, Semaphore,
+        oneshot,
+    },
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -35,7 +38,7 @@ pub(crate) struct TransferAdmission {
     store: Store,
     prefix: String,
     resource_prefix: &'static str,
-    capacity: usize,
+    slots: Vec<Arc<AsyncMutex<()>>>,
     local_capacity: usize,
     lease_ttl: Duration,
     pub(crate) local: Arc<Semaphore>,
@@ -63,7 +66,7 @@ impl TransferAdmission {
             store,
             prefix,
             resource_prefix: RESOURCE_PREFIX,
-            capacity,
+            slots: (0..capacity).map(|_| Arc::default()).collect(),
             local_capacity: capacity,
             lease_ttl,
             local: Arc::new(Semaphore::new(capacity)),
@@ -80,7 +83,9 @@ impl TransferAdmission {
             store: self.store.clone(),
             prefix: self.prefix.clone(),
             resource_prefix: DATASET_PROJECTION_RESOURCE_PREFIX,
-            capacity: DATASET_PROJECTION_CAPACITY,
+            slots: (0..DATASET_PROJECTION_CAPACITY)
+                .map(|_| Arc::default())
+                .collect(),
             local_capacity,
             lease_ttl: self.lease_ttl,
             local: Arc::new(Semaphore::new(local_capacity)),
@@ -223,18 +228,29 @@ impl TransferAdmission {
             self.store.inner(),
             &self.prefix,
             self.resource_prefix,
-            self.capacity,
+            self.slots.len(),
             self.lease_ttl,
         )?;
-        for _ in 0..self.capacity {
+        // Spread probes across replicas. Locally reserve each candidate before
+        // its CAS and keep it through handoff and the remote release.
+        let start = rand::random_range(0..self.slots.len());
+        for slot in (start..self.slots.len()).chain(0..start) {
+            let Ok(reservation) = self.slots[slot].clone().try_lock_owned() else {
+                continue;
+            };
             let issued = Instant::now();
             let admitted = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(Error::Cancelled),
-                result = ticket.try_admit() => result?,
+                result = ticket.try_admit_slot(slot) => result?,
             };
             if admitted {
-                let lease = Lease { ticket, issued };
+                let lease = Lease {
+                    ticket,
+                    issued,
+                    _reservation: reservation,
+                    after_receive: false,
+                };
                 return Ok(TransferPermit::start(
                     local,
                     lease,
@@ -267,8 +283,10 @@ impl TransferAdmission {
 }
 
 struct Lease {
+    _reservation: OwnedMutexGuard<()>,
     ticket: FixedSlotAdmissionTicket,
     issued: Instant,
+    after_receive: bool,
 }
 
 struct IdleTicket {
@@ -317,12 +335,27 @@ impl TicketHandoff {
 
     async fn park(
         &self,
-        lease: Lease,
+        mut lease: Lease,
         local: OwnedSemaphorePermit,
+        receive: bool,
     ) -> Option<(Lease, OwnedSemaphorePermit)> {
+        // A completed receive can outlast the negotiation window. Offer one
+        // final handoff before the original renewal deadline, then return
+        // the slot to the deployment even under continuous local traffic.
+        if lease.after_receive {
+            return Some((lease, local));
+        }
+        lease.after_receive = receive;
         let now = Instant::now();
-        let window = HANDOFF_WINDOW.min(lease.ticket.ttl() / 3);
-        let until = (now + HANDOFF_IDLE_GRACE).min(lease.issued + window);
+        let renewal = lease.ticket.ttl() / 3;
+        // A new push also negotiates refs. Bound idle retention to a quarter
+        // of the interactive admission wait, including across replicas.
+        let (idle, window) = if receive {
+            (INTERACTIVE_WAIT / 4, renewal)
+        } else {
+            (HANDOFF_IDLE_GRACE, HANDOFF_WINDOW.min(renewal))
+        };
+        let until = (now + idle).min(lease.issued + window);
         if until <= now || self.closed.is_cancelled() {
             return Some((lease, local));
         }
@@ -356,8 +389,13 @@ impl TicketHandoff {
     }
 }
 
+enum Finish {
+    Release,
+    Receive,
+}
+
 pub(crate) struct TransferPermit {
-    finished: Option<oneshot::Sender<()>>,
+    finished: Option<oneshot::Sender<Finish>>,
     local: Option<OwnedSemaphorePermit>,
     _worker: Option<tokio::task::JoinHandle<()>>,
 }
@@ -381,10 +419,10 @@ impl TransferPermit {
             let interval = (lease.ticket.ttl() / 3).max(Duration::from_secs(1));
             let mut ticker = tokio::time::interval_at(lease.issued + interval, interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let recycle = loop {
+            let finish = loop {
                 tokio::select! {
                     biased;
-                    signal = &mut stopped => break signal.is_err(),
+                    signal = &mut stopped => break signal.ok(),
                     _ = ticker.tick() => {
                         if let Err(error) = lease.ticket.renew().await {
                             operation.cancel();
@@ -394,16 +432,19 @@ impl TransferPermit {
                             if handoff.is_some() {
                                 let _ = stopped.await;
                             }
-                            break false;
+                            break Some(Finish::Release);
                         }
                     }
                 }
             };
             let (lease, _local) = match handoff {
-                Some((handoff, local)) if recycle => match handoff.park(lease, local).await {
-                    Some((lease, local)) => (lease, Some(local)),
-                    None => return,
-                },
+                Some((handoff, local)) if !matches!(finish, Some(Finish::Release)) => {
+                    let receive = matches!(finish, Some(Finish::Receive));
+                    let Some((lease, local)) = handoff.park(lease, local, receive).await else {
+                        return;
+                    };
+                    (lease, Some(local))
+                }
                 Some((_, local)) => (lease, Some(local)),
                 None => (lease, None),
             };
@@ -418,9 +459,16 @@ impl TransferPermit {
         }
     }
 
+    pub(crate) fn finish_receive(mut self) {
+        // The tracked worker retains both permits until handoff or release.
+        if let Some(finished) = self.finished.take() {
+            let _ = finished.send(Finish::Receive);
+        }
+    }
+
     pub(crate) async fn release(mut self) {
         if let Some(finished) = self.finished.take() {
-            let _ = finished.send(());
+            let _ = finished.send(Finish::Release);
         }
         // Ordinary transfers release their local slot independently. A
         // queued transfer's worker owns its local slot through lease retirement.

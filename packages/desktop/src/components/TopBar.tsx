@@ -1,3 +1,4 @@
+import { Bot } from "lucide-react";
 import { useTerminalAttention } from "../lib/terminal-attention";
 import { Button } from "@/components/ui/button";
 import {
@@ -336,6 +337,10 @@ export function TopBar({
           onClick={() => launchAction(quick ? "show" : "quick")}>
           {quick ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
         </Button>}
+        {activeRepo?.path && !activeRepo.is_remote && !activeRepo.deferred && <Button variant="ghost" size="icon-xs"
+          title={navigator.platform?.includes("Mac") ? "Open agent composer · ⌘L for editor context" : "Open agent composer · Ctrl+L for editor context"}
+          aria-label="Open agent composer"
+          onClick={() => window.dispatchEvent(new Event("crab:open-composer"))}><Bot /></Button>}
         <TerminalSplitButton
           repoId={activeRepo?.repo_id}
           terminalActive={terminalActive}

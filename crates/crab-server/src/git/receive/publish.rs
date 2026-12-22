@@ -196,7 +196,8 @@ enum Recovery {
     DeferReadiness,
 }
 
-struct PublishAttempt {
+struct PublishAttempt<'a> {
+    batch: Option<super::batch::Candidate<'a>>,
     capture: Option<ActionSource>,
     fence: Option<Fence>,
     directory: Arc<crate::local_disk::StagingDirectory>,
@@ -205,7 +206,7 @@ struct PublishAttempt {
     native_deletions: Option<crate::api::stacked_pulls::native::Deletions>,
 }
 
-impl PublishAttempt {
+impl PublishAttempt<'_> {
     fn stacks(&self) -> impl Iterator<Item = &crate::api::stacked_pulls::Stack> {
         self.stack.iter().chain(
             self.native_deletions
@@ -533,7 +534,17 @@ async fn run_request(
         // lease. Its Repository Cell is prepared after Git snapshot verification.
         None
     } else {
-        Fence::start(server, Some(principal), &entry, cancel).await?
+        // Inherited organization policy and import grants have separate
+        // authorities and cannot be captured by a single Repository Cell read.
+        let native = input.wire
+            && matches!(input.publication, Publication::NativePush)
+            && principal.import_grant().is_none()
+            && entry.organization.is_none()
+            && entry.forked_from.is_none()
+            && entry.owning_organization().is_none();
+        // Native validation can overlap the previous group. The fence then
+        // takes the publication turn only to recover pending work.
+        Fence::start_for(server, Some(principal), &entry, cancel, native).await?
     };
     let stack = if let (Publication::PullBranch(edit), [update]) =
         (&input.publication, request.updates.as_slice())
@@ -615,7 +626,30 @@ async fn run_request(
         )?);
         fence.push = Some(push);
     }
+    let upload_pin = fence.as_ref().filter(|f| f.preflight.is_some()).map(|f| {
+        crab_coordination::PublicationPin {
+            repository: entry.id,
+            epoch: f.epoch,
+            attempt: uuid::Uuid::now_v7(),
+        }
+    });
+    // Plan and ref claims can outlast the leader's shared lease acquisition.
+    // Register interest now. Only a validated ref holder can enter the queue.
+    // Each member has one branch edit and no event. Captured roots and pull
+    // request refreshes therefore need a decision of their own.
+    let batch = (input.wire
+        && capture.is_none()
+        && super::action_push::refresh_policy(server, &entry).is_none()
+        && plan_id.is_some()
+        && matches!(input.publication, Publication::NativePush)
+        && fence.is_some()
+        && principal.import_grant().is_none()
+        && entry.owning_organization().is_none()
+        && matches!(request.updates.as_slice(), [update] if update.name.starts_with("refs/heads/")
+            && update.old.is_some() && update.new.is_some()))
+    .then(|| entry.git_batches.prepare());
     let attempt = PublishAttempt {
+        batch,
         capture,
         fence,
         directory,
@@ -700,67 +734,105 @@ async fn run_request(
     let entry = entry.as_ref();
     let request = &request;
     let lease_ttl = input.publication.lease_ttl();
+    // Native plan IDs hash the actor, repository and complete wire request.
+    // Two attempts at the same plan must acquire this very same branch.
+    // All other operations retain explicit plan-before-ref ordering.
+    let branch = match (
+        upload_pin,
+        attempt.batch.as_ref(),
+        plan_id.as_deref(),
+        request.updates.as_slice(),
+    ) {
+        (Some(pin), Some(_), Some(plan), [update]) if names.len() == 1 => Some((
+            pin,
+            crab_remote::publication::NativeBranch {
+                name: &update.name,
+                plan,
+                ttl: lease_ttl,
+                shutdown: &server.cancellation,
+                workers: &server.receives,
+            },
+        )),
+        _ => None,
+    };
+    let branch_bound = branch.is_some();
     let publish_destination = |cancel: CancellationToken| async move {
-        let cancel = cancel.child_token();
-        let leases = crab_remote::publication::acquire_leases(
-            &entry.store,
-            &entry.layout,
-            names,
-            LeaseOptions::renewing(lease_ttl),
-            &cancel,
-        )
-        .await?;
-        let writers = leases.gc_writers();
-        let run = |cancel| async move {
-            let mut fork_leases = Vec::new();
-            let result = async {
-                let stacks = attempt.stacks().collect::<Vec<_>>();
-                if !stacks.is_empty() {
-                    crate::api::stacked_pulls::lease_forks(
-                        &stacks,
-                        LeaseOptions::renewing(TTL),
-                        &cancel,
-                        &mut fork_leases,
-                    )
-                    .await?;
+        let operation = move |writers: GcWriters, cancel: CancellationToken| async move {
+            let run = |cancel| async move {
+                let mut fork_leases = Vec::new();
+                let result = async {
+                    let stacks = attempt.stacks().collect::<Vec<_>>();
+                    if !stacks.is_empty() {
+                        crate::api::stacked_pulls::lease_forks(
+                            &stacks,
+                            LeaseOptions::renewing(TTL),
+                            &cancel,
+                            &mut fork_leases,
+                        )
+                        .await?;
+                    }
+                    // The prepared capsule future is large on debug Tokio workers.
+                    Box::pin(publish_attempt(
+                        server, principal, entry, request, input, attempt, &writers, &cancel,
+                    ))
+                    .await
                 }
-                // The prepared capsule future is large on debug Tokio workers.
-                Box::pin(publish_attempt(
-                    server, principal, entry, request, input, attempt, &writers, &cancel,
+                .await;
+                while let Some(lease) = fork_leases.pop() {
+                    lease.release().await;
+                }
+                result
+            };
+            if let Some((fork, branch)) = fork {
+                // Fork sync also locks upstream before fork. Hold both
+                // leases through publication so neither tip can move.
+                crab_remote::publication::with_leases(
+                    &fork.store,
+                    &fork.layout,
+                    [branch],
+                    TTL,
+                    &cancel,
+                    |_, scoped| run(scoped),
+                )
+                .await
+            } else {
+                run(cancel).await
+            }
+        };
+        if let Some((pin, branch)) = branch {
+            return Box::pin(entry.git_admission.run_branch(
+                &entry.layout,
+                pin,
+                branch,
+                &cancel,
+                operation,
+            ))
+            .await;
+        }
+        match upload_pin {
+            Some(pin) => {
+                Box::pin(entry.git_admission.run(
+                    &entry.layout,
+                    pin,
+                    names,
+                    lease_ttl,
+                    &cancel,
+                    operation,
                 ))
                 .await
             }
-            .await;
-            while let Some(lease) = fork_leases.pop() {
-                lease.release().await;
+            None => {
+                crab_remote::publication::with_leases(
+                    &entry.store,
+                    &entry.layout,
+                    names,
+                    lease_ttl,
+                    &cancel,
+                    operation,
+                )
+                .await
             }
-            result
-        };
-        let result = if let Some((fork, branch)) = fork {
-            // Fork sync also locks upstream before fork. Hold both
-            // leases through publication so neither tip can move.
-            crab_remote::publication::with_leases(
-                &fork.store,
-                &fork.layout,
-                [branch],
-                TTL,
-                &cancel,
-                |_, scoped| run(scoped),
-            )
-            .await
-        } else {
-            run(cancel.clone()).await
-        };
-        // A successful wire response can also report rejection. Only a proven
-        // capsule commit may skip the expired-writer quarantine checks.
-        if matches!(result, Ok(AttemptReport::Rooted(_))) && !cancel.is_cancelled() {
-            leases.release_after_commit().await;
-        } else {
-            leases.release().await;
         }
-        result.map(|report| match report {
-            AttemptReport::Rooted(bytes) | AttemptReport::Ordinary(bytes) => bytes,
-        })
     };
     let publish = |cancel: CancellationToken| async move {
         // Base-to-fork updates and fork-to-base merges share upstream-first
@@ -779,17 +851,21 @@ async fn run_request(
             publish_destination(cancel).await
         }
     };
-    let result = match plan_id {
+    let result = match plan_id.as_deref() {
         Some(plan_id) => {
-            let result = crab_remote::publication::with_capsule_plan(
-                &entry.store,
-                &entry.layout,
-                &plan_id,
-                lease_ttl,
-                cancel,
-                publish,
-            )
-            .await;
+            let result = if branch_bound {
+                publish(cancel.child_token()).await
+            } else {
+                crab_remote::publication::with_capsule_plan(
+                    &entry.store,
+                    &entry.layout,
+                    plan_id,
+                    lease_ttl,
+                    cancel,
+                    publish,
+                )
+                .await
+            };
             match result {
                 Err(
                     error @ (ReceiveError::Write(_)
@@ -800,7 +876,7 @@ async fn run_request(
                     error @ ReceiveError::Metadata(
                         crab_metadata::error::MetadataError::PlanAlreadyAttempted { .. },
                     ),
-                ) => recover_native_plan(server, entry, request, &plan_id, recovery, error).await,
+                ) => recover_native_plan(server, entry, request, plan_id, recovery, error).await,
                 response => response,
             }
         }
@@ -999,21 +1075,16 @@ impl RefMutation<'_> {
     }
 }
 
-enum AttemptReport {
-    Rooted(Vec<u8>),
-    Ordinary(Vec<u8>),
-}
-
 async fn publish_attempt(
     server: &Server,
     principal: &Principal,
     entry: &Repository,
     request: &receive_wire::ReceiveRequest,
     input: ReceiveInput,
-    attempt: PublishAttempt,
+    attempt: PublishAttempt<'_>,
     writers: &GcWriters,
     cancel: &CancellationToken,
-) -> Result<AttemptReport> {
+) -> Result<Vec<u8>> {
     check_cancelled(cancel)?;
     let current = crate::app::membership(server, principal, entry).await?;
     if !current.principal.can_write(entry.id) {
@@ -1023,12 +1094,14 @@ async fn publish_attempt(
         && committed_pull_branch(server, entry, &request.updates, edit).await?
     {
         // A later deletion or restoration does not reopen this action.
-        return Ok(AttemptReport::Ordinary(vec![]));
+        return Ok(vec![]);
     }
     let defer_readiness = input.defer_readiness;
-    let (mut view, mut repository) = entry
-        .open_capsule_repository(server, repository_options(server)?, cancel)
-        .await?;
+    let mut view = if attempt.batch.is_some() {
+        entry.push_view().await?
+    } else {
+        Arc::new(entry.open_git_view().await?)
+    };
     view.root().root().require_current_format()?;
     for _ in 0..2 {
         if request.updates.iter().all(|update| {
@@ -1038,9 +1111,7 @@ async fn publish_attempt(
             break;
         }
         entry.checkpoint_now(server, cancel).await?;
-        (view, repository) = entry
-            .open_capsule_repository(server, repository_options(server)?, cancel)
-            .await?;
+        view = Arc::new(entry.open_git_view().await?);
     }
     if request.updates.iter().any(|update| {
         view.ref_capsule_count(&update.name)
@@ -1151,6 +1222,16 @@ async fn publish_attempt(
             return Err(ReceiveError::BranchChanged);
         }
     }
+    // Keep pack I/O and cancellation local even for a shared capture.
+    let repository = Repository::repository_for_view(
+        &view,
+        &entry.layout,
+        &entry.identity,
+        server,
+        repository_options(server)?,
+        cancel,
+    )
+    .await?;
     let visibility = view.git_visibility_index().await?;
     let restored_pack = if let (Publication::PullBranch(edit), [update]) =
         (&input.publication, request.updates.as_slice())
@@ -1211,6 +1292,11 @@ async fn publish_attempt(
     };
     let policy = if defer_readiness {
         settings::import_ref_policy(server, entry).await?
+    } else if let Some(fence) = &mut mutation.fence
+        && let Some(policy) = fence.preflight.take()
+    {
+        fence.policy = Some(policy.version());
+        *policy
     } else {
         settings::load_ref_policy(server, entry).await?
     };
@@ -1357,7 +1443,7 @@ async fn publish_attempt(
                 }) => {
                     let message = source.to_string();
                     receive_wire::report(&mut bytes, &request.updates, unpack, Some(&message))?;
-                    return Ok(AttemptReport::Ordinary(bytes));
+                    return Ok(bytes);
                 }
                 ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::Ref {
                     reason,
@@ -1372,7 +1458,7 @@ async fn publish_attempt(
                 _ => "incoming refs or graph rejected",
             };
             receive_wire::report(&mut bytes, &request.updates, unpack, Some(reason))?;
-            return Ok(AttemptReport::Ordinary(bytes));
+            return Ok(bytes);
         }
         Err(error) => return Err(error),
     };
@@ -1402,11 +1488,7 @@ async fn publish_attempt(
     if let Some(fence) = mutation.fence.as_mut()
         && !defer_readiness
         && principal.import_grant().is_none()
-        && let Some(branch) = &server.actions_policy
-        && branch.on_pull_request
-        && branch.include_updates
-        && entry.id == branch.repository
-        && entry.ownership_epoch == branch.epoch
+        && let Some(branch) = super::action_push::refresh_policy(server, entry)
         && view.head() == branch.reference
         && crate::cells::unix_now_ms().map_err(crate::Error::from)? < branch.expires_ms
     {
@@ -1453,59 +1535,55 @@ async fn publish_attempt(
             .await
     }
     .map_err(validate::map_error)?;
-    let turn = publication_turn(entry, cancel).await?;
-    let outcome = if changed_path_hashes.is_empty() {
-        commit_prepared(
-            server,
-            principal,
-            entry,
-            artifacts,
-            mutation,
-            attempt.plan_id.as_deref(),
-            cancel,
+    let plan = attempt.plan_id.as_deref();
+    let outcome = if let Some(candidate) = attempt
+        .batch
+        .filter(|_| mutation.initial_head.is_none() && !changed_path_hashes.is_empty())
+    {
+        Box::pin(
+            candidate.run(server, entry, cancel, move |ticket, locks, scoped| {
+                Box::pin(async move {
+                    check_locks(principal, &changed_path_hashes, &locks)?;
+                    if let Some(fence) = &mut mutation.fence {
+                        fence.ticket = Some(ticket);
+                    }
+                    commit_authorized(server, principal, entry, artifacts, mutation, plan, &scoped)
+                        .await
+                })
+            }),
         )
         .await
     } else {
-        let subject = principal.identity().ok_or(ReceiveError::Forbidden)?.subject;
-        // Lock endpoints take this lease for every mutation. Keep the final lock
-        // read and journal commit together so replicas cannot create a lock between them.
-        crab_remote::publication::with_internal_lease(
-            &entry.store,
-            &entry.layout,
-            LFS_LOCKS_RESOURCE,
-            input.publication.lease_ttl(),
-            cancel,
-            move |lease_cancel| async move {
-                check_cancelled(&lease_cancel)?;
-                let manager = LfsLockManager::lfs(entry.store.clone(), &entry.config.prefix);
-                let locks = tokio::select! {
-                    () = lease_cancel.cancelled() => return Err(ReceiveError::Cancelled),
-                    result = manager.list_page(None, None, None, MAX_ACTIVE_LFS_LOCKS + 1) => result?,
-                };
-                if locks.len() > MAX_ACTIVE_LFS_LOCKS {
-                    return Err(ReceiveError::LfsLockLimit);
-                }
-                if locks.iter().any(|lock| {
-                    lock.owner != subject
-                        && changed_path_hashes.contains(blake3::hash(lock.path.as_bytes()).as_bytes())
-                }) {
-                    return Err(ReceiveError::Locked);
-                }
-                commit_prepared(
-                    server,
-                    principal,
-                    entry,
-                    artifacts,
-                    mutation,
-                    attempt.plan_id.as_deref(),
-                    &lease_cancel,
-                )
-                .await
-            },
-        )
-        .await
+        let _turn = publication_turn(entry, cancel).await?;
+        if changed_path_hashes.is_empty() {
+            commit_prepared(server, principal, entry, artifacts, mutation, plan, cancel).await
+        } else {
+            // Lock endpoints take this lease for every mutation. Keep the final lock
+            // read and journal commit together so replicas cannot create a lock between them.
+            crab_remote::publication::with_internal_lease(
+                &entry.store,
+                &entry.layout,
+                LFS_LOCKS_RESOURCE,
+                input.publication.lease_ttl(),
+                cancel,
+                move |lease_cancel| async move {
+                    let locks = active_locks(entry, &lease_cancel).await?;
+                    check_locks(principal, &changed_path_hashes, &locks)?;
+                    commit_prepared(
+                        server,
+                        principal,
+                        entry,
+                        artifacts,
+                        mutation,
+                        plan,
+                        &lease_cancel,
+                    )
+                    .await
+                },
+            )
+            .await
+        }
     };
-    drop(turn);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(ReceiveError::Locked) if request.report_status => {
@@ -1516,7 +1594,7 @@ async fn publish_attempt(
                 None,
                 Some("path is locked by another user"),
             )?;
-            return Ok(AttemptReport::Ordinary(bytes));
+            return Ok(bytes);
         }
         Err(error) => return Err(error),
     };
@@ -1539,10 +1617,9 @@ async fn publish_attempt(
     // Imports, cross-repository copies and initial HEAD retargets can
     // involve writes outside this capsule's visibility proof.
     if input.wire && !defer_readiness && principal.import_grant().is_none() && has_branch {
-        Ok(AttemptReport::Rooted(bytes))
-    } else {
-        Ok(AttemptReport::Ordinary(bytes))
+        writers.mark_committed();
     }
+    Ok(bytes)
 }
 
 async fn recover_native_plan(
@@ -1578,11 +1655,18 @@ async fn report_committed(
     // Fresh Git reads verify their own snapshot and the maintenance worker
     // opens its own view, so reopening here only prolongs the writer leases.
     entry.invalidate().await;
-    if !defer_readiness
-        && let Err(error) = entry
-            .schedule_maintenance(server, MaintenanceTrigger::Repair)
-            .await
-    {
+    let trigger = match request.updates.as_slice() {
+        [update]
+            if entry.owning_organization().is_none()
+                && update.name.starts_with("refs/heads/")
+                && update.old.is_some()
+                && update.new.is_some() =>
+        {
+            MaintenanceTrigger::BranchMove
+        }
+        _ => MaintenanceTrigger::Repair,
+    };
+    if !defer_readiness && let Err(error) = entry.schedule_maintenance(server, trigger).await {
         tracing::warn!(repository = %entry.id, ?error, "committed Git maintenance pending");
     }
     let mut bytes = Vec::new();
@@ -1783,6 +1867,37 @@ async fn committed_pull_branch(
         crate::api::stacked_pulls::validate_replay(server, entry, &update.name, edit).await?;
     }
     Ok(true)
+}
+
+pub(super) async fn active_locks(
+    entry: &Repository,
+    cancel: &CancellationToken,
+) -> Result<Vec<crab_lfs::LockRecord>> {
+    check_cancelled(cancel)?;
+    let manager = LfsLockManager::lfs(entry.store.clone(), &entry.config.prefix);
+    let locks = tokio::select! {
+        () = cancel.cancelled() => return Err(ReceiveError::Cancelled),
+        result = manager.list_page(None, None, None, MAX_ACTIVE_LFS_LOCKS + 1) => result?,
+    };
+    if locks.len() > MAX_ACTIVE_LFS_LOCKS {
+        return Err(ReceiveError::LfsLockLimit);
+    }
+    Ok(locks)
+}
+
+fn check_locks(
+    principal: &Principal,
+    changed_path_hashes: &BTreeSet<[u8; 32]>,
+    locks: &[crab_lfs::LockRecord],
+) -> Result<()> {
+    let subject = principal.identity().ok_or(ReceiveError::Forbidden)?.subject;
+    if locks.iter().any(|lock| {
+        lock.owner != subject
+            && changed_path_hashes.contains(blake3::hash(lock.path.as_bytes()).as_bytes())
+    }) {
+        return Err(ReceiveError::Locked);
+    }
+    Ok(())
 }
 
 async fn commit_prepared(
@@ -2051,6 +2166,7 @@ async fn commit_authorized(
             }
         }
     }
+    let mut hints = crate::cells::repository::git_publication::Hints::default();
     if let Some(plan) = plan_id
         && matches!(
             mutation.publication,
@@ -2068,13 +2184,10 @@ async fn commit_authorized(
         } else {
             None
         };
-        // Persist the candidate ahead of the ref commit so a lost response
-        // cannot erase a successful push. The browser verifies the receipt.
-        super::recent_pushes::record(server, entry, &identity, plan, mutation.updates, default)
-            .await;
+        hints.recent = super::recent_pushes::candidate(&identity, plan, mutation.updates, default);
     }
-    if let Some(plan) = plan_id
-        && let Err(error) = Box::pin(super::push_attribution::record(
+    if let Some(plan) = plan_id {
+        match Box::pin(super::push_attribution::prepare(
             server,
             entry,
             principal,
@@ -2084,13 +2197,50 @@ async fn commit_authorized(
             mutation.updates,
         ))
         .await
+        {
+            Ok(attribution) => hints.attribution = attribution,
+            Err(error) => {
+                tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not prepared")
+            }
+        }
+    }
+    // Other publication paths have no group command. Persist their hints
+    // before visibility so a lost response cannot erase a successful push.
+    if mutation
+        .fence
+        .as_ref()
+        .is_none_or(|fence| fence.ticket.is_none())
     {
-        // Git remains writable when attribution is unavailable. Merge policy
-        // cannot use an unproven publication to meet a review requirement.
-        tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
+        if let Some(recent) = hints.recent.take() {
+            super::recent_pushes::record(server, entry, recent).await;
+        }
+        if let Some(attribution) = hints.attribution.take()
+            && let Err(error) = super::push_attribution::record(server, entry, attribution).await
+        {
+            tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
+        }
     }
     let lease_ttl = mutation.publication.lease_ttl();
-    let outcome = if let Some(fence) = &mutation.fence {
+    let outcome = if let Some(fence) = &mutation.fence
+        && fence.ticket.is_some()
+    {
+        let plan = plan_id.ok_or(ReceiveError::Request("Grouped push requires a plan"))?;
+        let writers = mutation.writers;
+        Box::pin(artifacts.commit_group_member(
+            &entry.git_activations,
+            plan,
+            cancel,
+            |prepared| async move {
+                let proposal = fence::Proposal::Group(Box::new((prepared, hints)));
+                if fence.decide(server, entry, writers, proposal).await? {
+                    Ok(())
+                } else {
+                    Err(crab_write::WriteError::Cancelled)
+                }
+            },
+        ))
+        .await
+    } else if let Some(fence) = &mutation.fence {
         let authority = fence.publication_authority(server, entry, mutation.writers);
         let outcome = artifacts
             .commit_authorized(plan_id, lease_ttl, cancel, Some(authority))

@@ -1874,6 +1874,12 @@ impl GitVisibilityIndex {
             closure = GitVisibilityClosure::Sparse(Vec::new());
         }
         closure.remove_positions(&removed)?;
+        // A pack can repeat older objects, for example when a file reverts.
+        // Only the same ref's authenticated prior closure proves a fast-forward
+        // client already has them. A shared dictionary or another ref cannot.
+        if base_ref.is_none() && old_position.is_some() && !edit.replaces && removed.is_empty() {
+            added.retain(|position| !closure.contains(*position));
+        }
         closure.add_positions(&added, self.objects.len())?;
         // Ref edits start sparse, but a large import must not retain one u32
         // for every membership across thousands of overlapping histories.

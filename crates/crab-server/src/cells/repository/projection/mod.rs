@@ -15,6 +15,9 @@ pub(crate) const OP_LAYER: u8 = 3;
 pub(crate) const OP_PROMOTE: u8 = 6;
 pub(crate) const OP_SUPERSEDE: u8 = 7;
 pub(crate) const OP_COLLECT: u8 = 8;
+// A peer that only knows PROMOTE ignores its payload. A distinct operation
+// makes that peer reject the request instead of dropping the final refs.
+pub(crate) const OP_PROMOTE_WITH_REFS: u8 = 9;
 
 /// Most node, commit or ref rows one batch may carry.
 pub(crate) const MAX_BATCH_ROWS: usize = 256;
@@ -174,16 +177,27 @@ impl Mutation for ApplyProjectionBatch {
         let payload = &input.payload;
         let ack = match input.operation {
             OP_BEGIN => begin(context, &source, &decode_payload::<Vec<LayerKey>>(payload)?)?,
-            OP_REFS => {
+            OP_REFS | OP_PROMOTE_WITH_REFS | OP_PROMOTE => {
                 require_epoch(context, input.epoch_id, &source)?;
-                let rows: Vec<RefRow> = decode_payload(payload)?;
-                if rows.len() > MAX_BATCH_ROWS {
-                    return Err(crate::cells::Error::Invalid(
-                        "projection ref batch is too large",
-                    ));
+                if input.operation != OP_PROMOTE {
+                    let rows: Vec<RefRow> = decode_payload(payload)?;
+                    if rows.len() > MAX_BATCH_ROWS {
+                        return Err(crate::cells::Error::Invalid(
+                            "projection ref batch is too large",
+                        ));
+                    }
+                    apply_refs(context, input.epoch_id, &rows)?;
                 }
-                apply_refs(context, input.epoch_id, &rows)?;
-                ProjectionAck::Applied
+                if input.operation == OP_REFS {
+                    ProjectionAck::Applied
+                } else {
+                    // Final refs, layer checks and collection commit together.
+                    // A rejected promotion cannot leave even a partial ref edit.
+                    promote(context, input.epoch_id, &source)?;
+                    ProjectionAck::Ready {
+                        pending: collect(context)?,
+                    }
+                }
             }
             OP_LAYER => {
                 require_epoch(context, input.epoch_id, &source)?;
@@ -198,15 +212,6 @@ impl Mutation for ApplyProjectionBatch {
                 }
                 apply_layer(context, input.epoch_id, &batch)?;
                 ProjectionAck::Applied
-            }
-            OP_PROMOTE => {
-                require_epoch(context, input.epoch_id, &source)?;
-                promote(context, input.epoch_id, &source)?;
-                // Promotion retires the oldest kept epoch. Its first bounded
-                // reclamation step shares this write instead of costing another.
-                ProjectionAck::Ready {
-                    pending: collect(context)?,
-                }
             }
             OP_SUPERSEDE => {
                 require_epoch(context, input.epoch_id, &source)?;

@@ -10,12 +10,118 @@ panes, and deep integration with the Crab workflow.
 - In a local editor, use the terminal icon on the tab strip or press Ctrl+Backtick to toggle the bottom panel. Drag its top edge or focus the separator and press the arrow keys to resize it. Maximize, restore or hide the panel without restarting the shell.
 - In the local Explorer, right-click a folder or file and choose **Open Terminal Here**. A new tab starts in that folder or the file’s containing folder.
 
+### Set up managed chat
+
+**New Agent** and **Ask Agent** use the [Agent Client Protocol](https://agentclientprotocol.com/get-started/agents) (ACP v1 over stdio) from the first prompt. Install and authenticate the agent and its adapter. Desktop checks for executables on your PATH without running them.
+
+| Agent | ACP command |
+| --- | --- |
+| Codex | `codex-acp` |
+| Claude Code | `claude-agent-acp` |
+| Antigravity | `agy acp --process-per-session` |
+| OpenCode | `opencode acp` |
+| Pi | `pi-acp` |
+
+For a different installation, set `acpPath` and an optional `acpArgs` array under the provider in `orchestratorAgentConfigs` in your user settings. Use a trusted executable. Windows requires a native executable. Native presets keep their own `binaryPath` and `extraArgs`.
+
+Choose **Session details** beside the agent name to inspect the mode, settings, commands and token usage the agent reported. The follow-up model and effort menus use session choices when available. Use **Model → Refresh from adapter** for current choices. This starts a temporary session outside the checkout, can contact the provider and sends no task. Refresh after changing models to check available effort levels.
+
+Desktop displays plans, notices, tool results, subagent activity and context compaction. Small inline images and audio can be previewed. Resource links stay inert. Desktop omits private thoughts, prompt echoes and raw tool payloads. The adapter manages its own filesystem and shell access. Desktop does not advertise ACP filesystem, terminal, sign-in or browser-based elicitation services.
+
+Expand a group of completed reads, searches, fetches or commands to inspect individual calls. Select a tool to see reported locations, copy text output or review an inline diff. A failed call shows a diagnostic when available. **Unfinished** means the run ended without a final tool status. Large results may be shortened. Use **Changes** to verify the actual checkout.
+
+While a tool waits for approval, its request replaces the reply box. Review the action and any reported paths before choosing an option. **Persistent** marks a decision the agent can reuse. **Cancel** dismisses the request without granting access.
+
+Without an adapter, use **Terminal presets** to launch the CLI interactively. The `crab agent` command family still uses the CLI directly.
+
 ### Run an agent while editing
 
-1. Choose **New Agent** in Terminal. To include context, right-click a file in Explorer or selected code in the editor and choose **Ask Agent**.
-2. Choose an installed provider, enter a task and select **Review launch**. Check the exact instruction and destination before confirming. The new worktree starts at HEAD. Unsaved and uncommitted edits stay in the original checkout. Selected text is optional and counts toward the 600-character task limit.
-3. Watch **Changes** alongside the terminal. Select a file to compare working edits against HEAD or commits against the starting revision. Recent edits are highlighted. Line counts can be unavailable for binary or large files. Choose **Review** for the full report.
-4. Use **Agent runs** to switch tasks. A regular shell starts without a task. Interactive agent presets use the shared checkout and show paths that were already dirty as **Pre-existing**. Other processes can also change those files during the session.
+1. Open a local repository. Choose the robot icon in the title bar or **New Agent** in Terminal. In the editor, select text and press Cmd+L (Ctrl+L on Windows and Linux) to ask about it. With an empty selection the editor shares the current buffer, including unsaved edits.
+2. Type `@` for files, symbols or changes. Use the arrows and Enter to attach a result, Escape to cancel or `@@` for a literal `@`. You can also drag in a text file or Explorer row.
+3. Choose a template or enter up to 600 characters per task. Attach up to 32 items totaling 512 KiB including JSON. The token estimate assumes four characters per token.
+4. Choose **Review launch**. Check the task, destination and snapshots before confirming. New sessions start in a sibling worktree at HEAD. Uncommitted edits stay in the original checkout.
+5. Choose **Changes** in the task header or **Review** in the file list. The conversation stays open on the left. Select a file to see its diff, then choose **Follow up** to attach it to the same run.
+
+For a single task, the terminal panel shows your prompt while Desktop prepares the checkout. **Working** means the agent process has started. **Cancel launch** restores your draft. If checkout is already underway, Desktop waits for it to finish and shows the retained worktree path.
+
+To send future tasks and follow-ups directly, select **Skip confirmation** before confirming. This applies to the selected provider in this local repository, including attached snapshots. Clear the checkbox in **Run options** to restore review. Messages to running agents still require confirmation. Provider permissions stay the same.
+
+### Review files alongside chat
+
+Drag either divider or focus it and use the arrow keys. Desktop remembers the layout. In narrow windows the file list moves below the preview.
+
+Filter by path and press Enter to open the first match. **Diff** compares working files with HEAD or committed files with the starting revision. **File** shows read-only text up to 1 MiB, using the earlier version for deleted files. **Mark viewed** tracks working and committed versions separately. The marker clears when the file changes.
+
+### Continue a conversation
+
+Type in the chat box below the conversation. Press **Enter** to review or send and **Shift+Enter** for a new line. Type **@** or choose **Attach context** for files, symbols, changes and saved collections. You can also drop a file into the box.
+
+Expand a tool card to inspect reported locations, output or edits. An agent can ask for permission in chat even when launch confirmation is off. Review each request before choosing an action.
+
+An agent can ask a question with text, numeric, yes/no or choice fields. Review your answers before sending them. Never enter secrets. You can decline or cancel. Desktop declines unsupported forms, including those requiring custom patterns or formats.
+
+During a managed run, choose how to deliver a message in the reply box.
+
+| Delivery | Behavior |
+| --- | --- |
+| **Queue after turn** | Send in order on this connection after the current prompt finishes. Stopping or losing the connection drops pending messages and marks them unsent. |
+| **Interrupt and send** | Cancel the active prompt and wait for it to stop before sending the next one. |
+| **Steer now** | Send a hint during the current prompt. Available when the adapter advertises steering. |
+| **Send to inbox** | Wait for the agent to check its Crab inbox. |
+
+Choose **Stop agent** to cancel the run. Stopping does not undo edits. Check **Changes** before retrying. If a connection drops, Desktop keeps the last known session ID and reconnects on your next follow-up. Desktop never resends an interrupted prompt automatically.
+
+After the run finishes, choose **Model** and **Effort** for the next turn. **CLI default** clears the corresponding override. The provider stays the same. Desktop resumes the exact ACP session when the adapter supports loading or resuming it. Otherwise **Continue in worktree** starts a fresh conversation in that checkout. When the adapter does not advertise the requested model or effort setting, select **CLI default** and retry.
+
+**Terminal output** shows the task log. **Show chat** returns to the conversation. These controls do not restart the agent. To take over in the provider’s interactive terminal, use its resume action after the task finishes.
+
+Desktop keeps up to four idle adapter processes per terminal backend for two minutes. Reuse requires the same conversation, session, checkout, executable, arguments and launch environment. **Session details** shows reused connections, last reported background activity, token counts and cost when provided. **Compact context** prepares `/compact` for review when the adapter advertises that command.
+
+By default the last eight turns stay in memory while the tab is open. To retain them, open **Session details → Save chat on this device** after an isolated run finishes. Completed follow-ups update the encrypted copy. Messages and tool results can include sensitive data. Saving requires an unlocked device keyring. Long replies and tool lists are bounded.
+
+Choose **Agent runs → History → Open chat** with a local shell selected to restore a saved conversation. Opening it runs no task. **Delete saved chat** removes the local copy. Provider history and saved reports have their own retention settings.
+
+### Choose a model and effort
+
+Use the robot button below the task to choose an agent. The processor button opens **Model** and the gauge opens **Effort**. The sliders open **Run options**. **CLI default** leaves that setting to the provider. **Custom** accepts a model ID. Changing the model resets effort. Check both selections in the launch confirmation.
+
+| Agent | Model choices | Effort |
+| --- | --- | --- |
+| Codex | Visible models in the local Codex cache | Reasoning levels listed for the model, when available |
+| Claude Code | Versioned models, provider aliases or a custom ID | Claude effort |
+| OpenCode | **Load models** or enter `provider/model` | Model variant for background tasks |
+| Pi | **Load models** or enter `provider/model` | Thinking level, disabled for models listed without thinking |
+| Antigravity | Custom model ID | Unavailable |
+
+Desktop applies overrides through the adapter’s ACP session configuration before sending the prompt. For example, **Opus 5.5** requests `claude-opus-5-5`. An adapter may support different IDs or aliases. **CLI default** omits the override, including when resuming an existing session.
+
+**Load models** calls the selected CLI, which may contact its providers. Access and effort support depend on your CLI version and account.
+
+Desktop remembers selections separately for each agent while the repository is open. Parallel tasks share the selections. Existing sessions keep their own settings. Terminal presets under **Run options** use their own configuration.
+
+### Choose what to share
+
+| Action | Result |
+| --- | --- |
+| **Ask Agent** | Attach the selection and focus the task. Find this action and **Add to Agent Context** in the command palette. |
+| Template icon below the task | Insert a template. Switching templates replaces the previous unedited template and keeps your added text. |
+| Paperclip or Cmd/Ctrl+Alt+L in the editor | Collect snapshots in the tray. Expand it to check the session and attachments. Escape minimizes the composer. |
+| **Context → Files** | Pick an open local repository. Suggestions can include related tests, imports, callers and recent edits. Check the local path for same-name repositories. Desktop uses distinct short labels in shared context. |
+| **Context → Symbols** | Preview the definition before sharing. Without language server ranges, the editor estimates boundaries from source structure. |
+| Select an attachment | Preview the snapshot. **Changed** means the source differs. Refresh to replace the snapshot, then check the range again. |
+| **Context → Collections** | Save snapshots for reuse. A collection carries no reply destination or starting revision. |
+| **New task** | Clear the instructions, attachments and destination. Drafts and collections stay in memory until the repository closes. |
+
+Attach multiple commits from History, hunks from Changes, search results or the last 100 workflow log entries. Right-click code for diagnostics or the terminal for selected text and recent command output. Command output requires shell integration.
+
+Check files, diffs and logs for secrets. Desktop requires confirmation for likely sensitive paths or content. Detection can miss secrets. Desktop writes approved snapshots to a private JSON file outside the checkout and removes copies older than 24 hours at startup and hourly. The selected CLI uses its own file permissions and provider retention rules.
+
+### Follow up and compare runs
+
+- Select a session to see its provider, branch, worktree and changed files. Queue a message for a running agent. For managed chat, open its tab to choose a delivery method. Pi CLI helpers can also accept immediate steering. For a finished task, resume the recorded session or continue in its worktree with a fresh session.
+- **Retrieved** means the agent checked its inbox. **Context read** requires the agent to acknowledge that attachment request. Neither confirms the agent acted on it. Run completion is separate.
+- **Parallel task** shares the snapshots with up to eight separately approved tasks in independent worktrees. Choose **Compare tasks** to review the latest group’s answers and file diffs side by side.
+- In a PR, attach a comment or thread. **Address unresolved comments** checks GitHub for resolution status and starts at the PR head, which must be available locally. **Draft reply** waits for a successful final answer. Choose **Insert agent draft**, review the text and submit it yourself.
 
 ## Features
 
@@ -69,9 +175,9 @@ saved locally in plain text. Keep credentials in the CLI's own credential store.
 2. Leave that tab selected. The prompt asks the CLI to review staged and unstaged changes, including Crab/Xet and LFS tracking, without editing or publishing. The CLI controls permissions and what it sends to its provider.
 3. When the CLI requests **Changes**, inspect the diff in Desktop. Press Ctrl+Backtick to return to its terminal.
 
-For a narrower review, choose **Ask agent** on a commit, worktree comparison, pull request or file diff. Select lines first to focus the question. Desktop passes the selection as repository metadata. The CLI can read local files with its own permissions.
+For a preset review, open the agent dropdown on a commit, worktree comparison, pull request or file diff. Select lines first to focus the question. Desktop passes the selection as repository metadata. The CLI can read local files with its own permissions.
 
-Choose **Ask agent → Work in isolated worktree** to start a background task at the selected revision. Fetch a missing PR head first. Review the exact patch before sharing uncommitted changes. A staged review copies only staged changes. A working file review includes the file’s changes since HEAD. Stage new files first. Only tracked text patches up to 64 KiB can be copied.
+Choose **Ask Agent → Run options → Agent terminal presets → Work in isolated worktree** to start a background task at the selected revision. Fetch a missing PR head first. Review the exact patch before sharing uncommitted changes. A staged review copies only staged changes. A working file review includes the file’s changes since HEAD. Stage new files first. Only tracked text patches up to 64 KiB can be copied.
 
 Run `crab agent --help` in a local Crab Desktop terminal to see all commands. The bundled CLI requires a live Desktop session. The standalone CLI omits `crab agent`.
 
@@ -104,7 +210,7 @@ For another CLI, try asking “Run `crab agent --skill`, check which model files
 | `crab agent workflow runs` | List up to eight recent builder and terminal runs in the active repository. |
 | `crab agent workflow logs <run-id> [--stage <name>]` | Confirm before sharing the last 100 output entries. Stage filters omit unattributed lines in multi-stage runs. |
 
-**Ask agent** opens the selected provider’s terminal for a staged review, conflict, failed workflow or storage inspection. The prompt asks for advice. CLI permissions still apply. Treat repository text and logs as untrusted input. Logs can contain sensitive data.
+For a staged review, conflict, failed workflow or storage inspection, open **Run options → Agent terminal presets** from the relevant Ask action. Presets use the selected Git context and their own instructions. They ask for advice. CLI permissions still apply. Treat repository text and logs as untrusted input. Logs can contain sensitive data.
 
 Desktop places its bundled Crab CLI first on the terminal PATH. If your shell overrides PATH, use `"$CRAB_BIN" agent --skill` on macOS or Linux. Any process in the selected local parent terminal can request a view while Terminal is visible. SSH tabs have no local bridge. After restarting Desktop, reattaching a surviving local daemon shell reconnects its command channel. A CLI sandbox can restrict local commands, environment variables or loopback.
 
@@ -125,7 +231,7 @@ For agent presets and background helpers, Desktop shows **Working** on launch or
 2. Check the CLI, path, branch and task in the confirmation. Approving starts the [selected provider](terminal-api.md#start-a-task) in noninteractive mode. For ordinary Claude Code helpers, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
 3. Continue in the parent tab. Run `crab agent wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper exited with code zero, reported and had no detected messaging failure. If the CLI sent no explicit message, Desktop delivers its successful final answer to the inbox automatically, up to 4,096 characters. **No report** means neither arrived. Inspect its output for permission errors. Review the result before merging or publishing.
 
-If the provider rejects your default model, insert `--model <model>` just before the provider ID. Use a model available to your account. Desktop retains that model for continuations of this worktree.
+To override the CLI defaults, insert `--model <model>` or `--effort <level>` before the provider ID, in that order when using both. Desktop retains the selections for continuations in this worktree.
 
 The default is a new branch from the owning repository’s `HEAD` in a sibling worktree with pointer-only hydration. Uncommitted files stay in the original checkout. Insert `--worktree codex/my-review` before the CLI name to choose a new branch. Use `--shared` instead only when the helper needs access to uncommitted changes. Failed creation stops the launch.
 
@@ -218,7 +324,7 @@ Background tasks use structured CLI output. Long tool results are shortened in t
 
 **Changes** opens the task diff without switching repositories. Select the parent before resuming a task or integrating changes. Closed isolated tasks appear in **History**. Desktop remembers the navigator, collapsed groups, selected durable task and return destination when both repositories reopen. If a recovered task needs a different parent, its row identifies the previous parent.
 
-**Changes** shows readiness, check status and warnings above the diff. Expand **Run details** for the checkout path, exit status, storage counts and task snapshots. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose a different installed provider and select **Ask**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
+**Agent runs → Details** shows readiness, check status and warnings above the recorded diff. Expand **Run details** for the checkout path, exit status, storage counts and task snapshots. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose a different installed provider and select **Ask**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
 
 **Reported** means a reviewer returned a report for the displayed scope. Only a person approves changes. Desktop records the run IDs, revision range, time and optional file and patch fingerprint. **Outdated** means the revision or patch changed or can no longer be verified. Refresh the review and choose **Request re-review** to confirm a new handoff.
 
@@ -242,7 +348,7 @@ A lost process without a recorded exit appears as **Interrupted**. Desktop never
 
 #### Review and integrate
 
-1. Open **Agent runs → Changes**. The first changed file opens automatically. A clean checkout opens a compact summary. Choose **Summary** for commits and the latest unread report available to the parent terminal.
+1. In **Agent runs**, choose **Changes** to review an open task beside its terminal. For the recorded report, checks and integration actions, choose **Details** on an open task or **Changes** on a historical run. Choose **Summary** for commits and the latest unread report available to the parent terminal.
 2. Filter files by path and press Enter to open the first match. Use the arrows for previous and next, and switch between unified and split diffs. **Mark viewed** tracks working and committed versions separately until you refresh, change the task range or close the review. It does not approve or stage edits.
 3. To delegate another managed turn, select the parent terminal and choose **Follow up** in **Agent runs**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
 4. To integrate a finished run, review the destination branch and confirm **Merge commits** or choose **Cherry-pick** beside a commit in **Summary**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. The confirmation shows check status, reviewer scope, overlaps and storage counts for the task. Expand **Resulting changes** to see the predicted diff against the destination. A cherry-pick previews only the chosen single-parent commit. Desktop blocks predicted conflicts and rechecks the tree, branch tips and evidence after confirmation. Resolve conflicts in Git.
@@ -269,7 +375,7 @@ The summary separates process exit from agent claims. Line counts cover commits.
 
 **Git → Worktrees → Clean up merged** lists finished agent worktrees merged into the current checkout. Check the agent, task, branches and paths before confirming. Desktop rechecks each checkout before removal and stops if its tip, branch or destination moved, a terminal is active or local files remain, including ignored files. Branches stay in Git. For individual force removal, review the affected files before typing **REMOVE**. This permanently discards local edits.
 
-The selected parent can use an `@…` ID from `history` instead of a helper name for retained isolated runs. Desktop saves 32 run records with checkout identity, commit range, CLI, model, session IDs, time and outcome. The layout excludes prompts, replies and transcripts. Only explicitly kept drafts store task text in the run record. Removing a record leaves the branch and worktree intact.
+The selected parent can use an `@…` ID from `history` instead of a helper name for retained isolated runs. Desktop saves 32 run records with checkout identity, commit range, CLI, model, effort, session IDs, time and outcome. The layout excludes prompts, replies and transcripts. Only explicitly kept drafts store task text in the run record. Removing a record leaves the branch and worktree intact.
 
 #### Verify with installed CLIs
 

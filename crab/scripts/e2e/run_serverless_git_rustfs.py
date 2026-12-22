@@ -208,7 +208,6 @@ def round_trip(root, env):
     try:
         upstream = env["AWS_ENDPOINT_URL"]
         env.update(AWS_ENDPOINT_URL=meter.url, AWS_ENDPOINT_URL_S3=meter.url)
-        run("git", "config", "--local", "crab.directRefGrants", "true", cwd=writer)
         # An effective push rewrite must force Git's complete URL check,
         # before a dry run can claim it would publish to the original URL.
         for key, value in (("remote.origin.pushurl", "crab://crab-test/other"),
@@ -237,7 +236,7 @@ def round_trip(root, env):
     assert run("git", "ls-remote", "origin", "refs/heads/main", cwd=writer).split()[0] == tip
 
 
-def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run, *, hosted=None):
+def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run, *, hosted=None, standalone=round_trip):
     (root / "crab").symlink_to(binary)
     (root / "git-remote-crab").symlink_to(binary)
     data = root / "store"
@@ -276,7 +275,7 @@ def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client
                 from hosted_git import hosted_round_trip
                 (hosted or hosted_round_trip)(root, env, hosted_server, scenario=scenario, run_client=run_client)
             else:
-                round_trip(root, env)
+                standalone(root, env)
         finally:
             server.terminate()
             try:

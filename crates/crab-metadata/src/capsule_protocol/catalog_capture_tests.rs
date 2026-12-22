@@ -264,6 +264,18 @@ enum Capture {
     LiteralAbsence,
 }
 
+// Only tagged repositories can have several capsules in one ref run.
+async fn tagged_root(layout: &StoreLayout<Store>) -> crate::capsule_protocol::RootSnapshot {
+    let bytes =
+        bytes::Bytes::from_static(include_bytes!("../../tests/fixtures/capsule-v1/root.bin"));
+    layout
+        .store()
+        .create_strict(&layout.capsule_root_path(), bytes)
+        .await
+        .unwrap();
+    crate::capsule_protocol::load_root(layout).await.unwrap()
+}
+
 async fn capture_reads(
     file_data_bytes: usize,
     objects_per_ref: usize,
@@ -287,13 +299,15 @@ async fn capture_reads(
             observed_bytes.fetch_add(count, Ordering::SeqCst);
         }));
     let layout = StoreLayout::new(store, "catalog-leaf-opening".to_owned());
-    let root = create_root(
-        &layout,
-        RootRecord::encode(RepositoryRoot::initial(&"1".repeat(64), "refs/heads/main").unwrap())
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    let root = if history_len > 1 {
+        tagged_root(&layout).await
+    } else {
+        let record = RootRecord::encode(
+            RepositoryRoot::initial(&"1".repeat(64), "refs/heads/main").unwrap(),
+        )
+        .unwrap();
+        create_root(&layout, record).await.unwrap()
+    };
     let count = 64;
     for index in 1..=count {
         let name = format!("refs/heads/agent-{index:04}");
@@ -394,15 +408,14 @@ async fn capture_reads(
             None,
         )
         .unwrap();
-        let state = head
-            .successor_state(
-                &BTreeSet::new(),
-                Some(oid),
-                None,
-                run.transaction_ids().last().unwrap().clone(),
-                vec![pointer],
-            )
-            .unwrap();
+        let id = run.transaction_ids().last().unwrap().clone();
+        let state = if history_len > 1 {
+            head.visible(&BTreeSet::new())
+                .successor(Some(oid), None, id, vec![pointer])
+        } else {
+            head.successor_state(&BTreeSet::new(), Some(oid), None, id, vec![pointer])
+        }
+        .unwrap();
         layout
             .store()
             .create_strict(
@@ -584,7 +597,7 @@ async fn absent_literal_blobs_do_not_open_visibility_pages() {
 
 #[cfg(feature = "file-index-reader")]
 #[tokio::test]
-async fn current_catalog_opening_reads_follow_compacted_runs() {
+async fn tagged_catalog_opening_reads_follow_compacted_runs() {
     let mut observations = Vec::new();
     // Metadata-only history keeps the catalog empty. One physical run
     // isolates visibility replay from run fan-out and payload lookup.
@@ -596,15 +609,7 @@ async fn current_catalog_opening_reads_follow_compacted_runs() {
                 observed.fetch_add(1, Ordering::SeqCst);
             }));
         let layout = StoreLayout::new(store, "catalog-opening".to_owned());
-        let root = create_root(
-            &layout,
-            RootRecord::encode(
-                RepositoryRoot::initial(&"1".repeat(64), "refs/heads/main").unwrap(),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
+        let root = tagged_root(&layout).await;
         let mut leaves = Vec::new();
         let mut previous = None;
         for version in 1..=count {
@@ -666,8 +671,8 @@ async fn current_catalog_opening_reads_follow_compacted_runs() {
         )
         .unwrap();
         let state = head
-            .successor_state(
-                &BTreeSet::new(),
+            .visible(&BTreeSet::new())
+            .successor(
                 previous,
                 None,
                 run.transaction_ids().last().unwrap().clone(),

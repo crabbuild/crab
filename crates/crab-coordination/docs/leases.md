@@ -12,10 +12,16 @@ Sweep   close control → drain slots and pins → revoke registered heads → v
 
 ## Claim a slot
 
-Nonblocking slot acquisition reuses the inspected lease's CAS token: reclaiming
-a released slot needs one GET and one conditional PUT (plus a failed create for
-a new acquisition context). A diagnostic expiry can avoid a backend-clock probe
-only when declining admission; reclaiming a live claim still checks backend age.
+A successful release writes a tombstone. The process remembers up to
+256 release versions, each bound to the exact store client and path.
+The next claimant can consume that version once and try a single conditional
+PUT. A stale version cannot replace a successor. On conflict the claimant
+reads the current holder and version before deciding whether to retry.
+
+Without a cached version, a new contender tries a conditional create.
+An existing tombstone costs an additional GET and conditional PUT.
+Nonblocking admission can decline a live claim using diagnostic expiry.
+Reclamation still checks backend age.
 
 ## Protect writers from collection
 
@@ -78,6 +84,32 @@ expired holder without a clock probe. Error and cancellation paths must use
 ordinary release. Lost conditional-write responses retain the selected slot and
 recognize its already-installed claim without creating another holder/history.
 Malformed state is never deduplicated or repaired by normal admission.
+
+### Pin a publication decision
+
+[Publication pins](../src/gc_fence/publication_pin.rs) survive the writer
+lease. Retain every original claim while writing a global discovery pin
+and then a repository pin. Each pin protects the whole domain. The first
+attempt in the ordered decision identifies the pair for recovery. Every
+member must share the same backend and both domains. If the first attempt
+withdraws before dispatch, pin the remaining group again. Retire the pair
+only after rejection or durable materialization of the whole decision.
+
+Managed Git uploads can share non-expiring pins within one Cell owner epoch.
+Create both pins before checking either gate and recording writer history.
+The last borrower deletes these pins. The decision uses a separate pair
+that survives an uncertain result. A warm admission and one decision cost
+four pin PUTs, two gate GETs and four deletes, plus history CAS writes on
+the first admission after a sweep. Keep the owner epoch check in the Cell
+decision. Only an owner that has recovered pending work can reap pins from
+displaced epochs.
+
+For renewable leases, verify every distinct writer slot and its control
+record after pinning.
+One post-check clock sample covers the earliest expiry on the same backend.
+Four attempts sharing one pair of claims require two pin PUTs, four GETs
+and one PUT/HEAD clock probe. Separate claims still need separate checks.
+See the [request and expiry test](../src/gc_fence/renewal_tests.rs).
 
 ## Direct Git publication
 

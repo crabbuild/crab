@@ -442,6 +442,8 @@ enum Cmd {
         #[arg(long, default_value = "100MiB")]
         max_shard_size: String,
     },
+    /// Plan or run a bounded standalone maintenance pass.
+    Maintenance(crab::cmd::maintenance::Args),
     /// Consolidate remote Git pack files.
     Repack {
         /// Report pack statistics without modifying the remote.
@@ -2125,6 +2127,7 @@ impl Cmd {
             | Self::Fsck { json, jsonl, .. }
             | Self::Repack { json, jsonl, .. }
             | Self::Prune { json, jsonl, .. } => OutputMode::from_flags(*json, *jsonl),
+            Self::Maintenance(args) => OutputMode::from_flags(args.json, false),
             Self::Optimize(command) => command.output_mode(),
             Self::Storage(StorageCmd::CopyContent(args)) => {
                 OutputMode::from_flags(args.json, false)
@@ -2376,6 +2379,7 @@ impl Cmd {
             Self::Gc { .. } => "gc",
             Self::Compact { .. } => "compact",
             Self::Fsck { .. } => "fsck",
+            Self::Maintenance(_) => "maintenance",
             Self::Repack { .. } => "repack",
             Self::Optimize(command) => command.schema_name(),
             Self::Tier(..) => "tier",
@@ -3067,7 +3071,7 @@ async fn run_remote_helper_dispatch(cancel: CancellationToken) -> Result<ExitCod
     tracing::debug!("starting remote helper");
 
     let io = RealStdIo;
-    run_remote_helper(remote, &url, io, cancel).await?;
+    crab::cmd::post_push::schedule(Box::pin(run_remote_helper(remote, &url, io, cancel))).await?;
 
     Ok(ExitCode::SUCCESS)
 }
@@ -3267,6 +3271,9 @@ async fn run_cli_stub(
             let _span = tracing::info_span!("recover").entered();
             if let crab::cmd::recover::RecoverCmd::History { command } = &sub {
                 let config = Config::resolve_local()?;
+                if let crab::cmd::history_recovery::HistoryCmd::UpgradeFormat(_) = command {
+                    config.check_format_upgrade_authority()?;
+                }
                 if command.applies_restore() || command.applies_prune() || command.applies_upgrade()
                 {
                     crab::replication::ensure_active_active_maintenance_admitted(
@@ -4182,6 +4189,10 @@ async fn run_cli_stub(
                 Ok(ExitCode::SUCCESS)
             }
         }
+        Some(Cmd::Maintenance(args)) => {
+            Box::pin(crab::cmd::maintenance::run(&args, &cancel)).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Some(Cmd::Repack {
             dry_run,
             json,
@@ -4601,11 +4612,12 @@ async fn run_cli_stub(
         Some(Cmd::Push(ref args)) => {
             let _span = tracing::info_span!("push").entered();
             if let Some(target) = direct {
-                target.run(args, &cancel).await?;
+                crab::cmd::post_push::schedule(Box::pin(target.run(args, &cancel))).await?;
             } else if let Some(target) = server_push {
                 target.run(args, &cancel).await?;
             } else {
-                crab::cmd::push::run_push(args, &cancel).await?;
+                crab::cmd::post_push::schedule(Box::pin(crab::cmd::push::run_push(args, &cancel)))
+                    .await?;
             }
             Ok(ExitCode::SUCCESS)
         }

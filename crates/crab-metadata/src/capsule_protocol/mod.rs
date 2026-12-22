@@ -95,14 +95,14 @@ pub use pointer::{
 #[cfg(feature = "storage")]
 pub use read_capture::{RetainedReadCapture, store_read_capture};
 pub use ref_head::{
-    CAPSULE_REF_COMPACTION_FAN_IN, CAPSULE_REF_ROLLUP_WINDOW, CapsuleRefHead, CapsuleRefState,
-    MAX_CAPSULE_REF_FRONTIER, MAX_CAPSULE_REF_HEADS, RefHeadCache, capsule_ref_name_from_key,
-    capsule_ref_name_key,
+    CapsuleRefHead, CapsuleRefState, MAX_CAPSULE_REF_FRONTIER, MAX_CAPSULE_REF_HEADS, RefHeadCache,
+    RefHistory, capsule_ref_name_from_key, capsule_ref_name_key,
 };
 #[cfg(feature = "storage")]
 pub use ref_view::{
-    RefControlFrontiers, VisibleRefHeads, apply_control_refs, materialize_visible_ref_heads,
-    order_ref_controls, select_ref_control_frontiers, select_ref_journal_controls,
+    RefControlFrontiers, RefTips, VisibleRefHeads, apply_control_refs, materialize_ref_tips,
+    materialize_visible_ref_heads, order_ref_controls, select_ref_control_frontiers,
+    select_ref_journal_controls,
 };
 pub use root::{
     CapsulePointer, CheckpointPointer, GcFence, MAX_CAPSULE_FRONTIER, MAX_ROOT_BYTES,
@@ -110,7 +110,7 @@ pub use root::{
 };
 pub use run::{
     CapsuleControl, CapsuleControlLocation, CapsuleRun, CapsuleRunAdmission, CapsuleRunControl,
-    MAX_CAPSULES_PER_RUN, StreamedLeafRun,
+    MAX_CAPSULES_PER_RUN, RunBundle, StreamedLeafRun,
 };
 #[cfg(feature = "storage")]
 pub use run::{CapsuleRunAdmissionReader, RunCatalogSource};
@@ -121,16 +121,17 @@ pub use source_retention::{
 };
 #[cfg(feature = "storage")]
 pub use store::{
-    RefHeadSnapshot, RootSnapshot, capture_ref_head_snapshot, capture_ref_heads,
-    capture_ref_heads_bounded, create_root, load_capsule_run, load_capsule_run_control,
-    load_capsule_run_git_control, load_history_chain, load_history_segment,
-    load_layered_checkpoint, load_layered_checkpoint_control, load_pointer_catalog,
-    load_pointer_catalog_from_root, load_ref_heads_for_push, load_root,
-    resolve_referenced_activations,
+    CommittedActivations, RefHeadSnapshot, RootSnapshot, capture_ref_head_snapshot,
+    capture_ref_heads, capture_ref_heads_bounded, capture_ref_tips, create_root, load_capsule_run,
+    load_capsule_run_control, load_capsule_run_fetch_control, load_capsule_run_git_control,
+    load_history_chain, load_history_segment, load_layered_checkpoint,
+    load_layered_checkpoint_control, load_pointer_catalog, load_pointer_catalog_from_root,
+    load_ref_heads_for_push, load_root, resolve_referenced_activations,
 };
 pub use transaction::{CapsuleRefEdit, CapsuleTransaction};
 pub use transaction_record::{
-    CapsuleTransactionRecord, CapsuleTransactionStatus, MAX_CAPSULE_TRANSACTION_RECORD_BYTES,
+    CapsuleTransactionRecord, CapsuleTransactionStatus, MAX_CAPSULE_GROUP_SIZE,
+    MAX_CAPSULE_TRANSACTION_RECORD_BYTES,
 };
 pub use visibility::CapsuleVisibilityDelta;
 #[cfg(feature = "storage")]

@@ -354,6 +354,28 @@ async fn maintain_from_view(
     })
 }
 
+fn repack_suffix_start(sources: &[PackSourceDescriptor]) -> Result<Option<usize>, CheckpointError> {
+    let geometric = layered_suffix_start(sources)?;
+    let admission =
+        (sources.len() > LAYERED_MAX_PHYSICAL_SOURCES).then_some(LAYERED_MAX_PHYSICAL_SOURCES - 1);
+    Ok(geometric.into_iter().chain(admission).min())
+}
+
+/// Sum compressed Git member bytes in the exact candidate suffix, excluding sidecars.
+pub fn repack_input_bytes(
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+) -> Result<u64, CheckpointError> {
+    let sources = checkpoint_sources(view);
+    let Some(start) = repack_suffix_start(&sources)? else {
+        return Ok(0);
+    };
+    sources[start..].iter().try_fold(0_u64, |total, source| {
+        total
+            .checked_add(source.compressed_bytes()?)
+            .ok_or(CheckpointError::AccountingOverflow)
+    })
+}
+
 /// Checkpoint and geometrically compact one pinned view with a single root CAS.
 ///
 /// Interactive repack has one publication boundary. Background maintenance
@@ -370,17 +392,7 @@ pub async fn repack_capsule_repository_from_view(
     let mut publication = CheckpointPublication::default();
 
     if !sources.is_empty() {
-        let geometric_start = layered_suffix_start(&sources)?;
-        let admission_start = (sources.len() > LAYERED_MAX_PHYSICAL_SOURCES)
-            .then_some(LAYERED_MAX_PHYSICAL_SOURCES - 1);
-        let selected_start = match (geometric_start, admission_start) {
-            (Some(geometric), Some(admission)) => Some(geometric.min(admission)),
-            (Some(geometric), None) => Some(geometric),
-            (None, Some(admission)) => Some(admission),
-            (None, None) => None,
-        };
-
-        if let Some(selected_start) = selected_start {
+        if let Some(selected_start) = repack_suffix_start(&sources)? {
             view.root().root().require_current_format()?;
             let consolidation = consolidate_layered_suffix(
                 layout,

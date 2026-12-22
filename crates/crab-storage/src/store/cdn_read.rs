@@ -160,9 +160,7 @@ impl Store {
     /// Attach the private cache for qualified capsule control ranges.
     #[must_use]
     pub fn with_capsule_control_cache(mut self, cache: Arc<dyn CapsuleControlCache>) -> Self {
-        if self.cdn.is_some() {
-            self.capsule_control_cache = Some(cache);
-        }
+        self.capsule_control_cache = Some(cache);
         self
     }
 
@@ -174,6 +172,7 @@ impl Store {
         self.cdn = None;
         self.capsule_control_cache = None;
         self.verified_reads = None;
+        self.capsule_reads = None;
         self
     }
 

@@ -618,6 +618,8 @@ async fn remote_initialization_adopts_existing_capsule_root() {
         .expect("initialized root should remain readable");
     assert_eq!(root.record().root().generation(), 0);
     assert_eq!(root.record().root().head(), "refs/heads/main");
+    assert_eq!(root.record().root().format(), 2);
+    assert!(root.record().root().linked_refs());
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+import { acpFixture } from "./acp-fixture";
 import { expect, test } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -8,7 +9,11 @@ import path from "node:path";
 import { desktopApp } from "./native-app";
 import { call, packagedExecutable } from "./packaged-app";
 
-test("terminal opens a pull request and Ask agent passes only its review metadata", async () => {
+test("terminal opens a pull request and Ask agent passes only its review metadata", async () => exercisePR(false));
+
+test("agent drafts a reply without posting and shares only unresolved threads", async () => exercisePR(true));
+
+async function exercisePR(compose: boolean) {
   test.skip(process.platform === "win32", "The fixture CLI uses a POSIX script");
   test.setTimeout(90000);
   const root = mkdtempSync(path.join(tmpdir(), "crab-terminal-pr-"));
@@ -22,11 +27,24 @@ test("terminal opens a pull request and Ask agent passes only its review metadat
     html_url: "https://example.invalid/pull/7", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
     head: { ref: "topic", sha: head }, base: { ref: "main", sha: head }, user: { login: "reviewer" } };
   const methods = new Set<string>();
-  const forge = createServer((request, response) => {
+  const comment = { id: 12, node_id: "review-12", user: pr.user, created_at: pr.created_at, path: "model.bin", line: 1, body: "Explain the pointer" };
+  const queries: string[] = [];
+  const forge = createServer(async (request, response) => {
     methods.add(request.method ?? "");
     const route = request.url?.split("?")[0] ?? "";
-    const data = route.endsWith("/pulls/7") ? pr : route.endsWith("/pulls") ? [pr]
-      : route.endsWith("/files") ? [{ filename: "model.bin", status: "modified", additions: 1, deletions: 1, patch: "private patch" }]
+    if (compose && route === "/graphql" && request.method === "POST") {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      queries.push(JSON.parse(body).query);
+      const nodes = [false, true].map(isResolved => ({ isResolved, isOutdated: isResolved, path: comment.path, line: 1,
+        comments: { pageInfo: { hasNextPage: false }, nodes: [{ id: isResolved ? "review-12" : "review-13", body: isResolved ? "already resolved" : "still open" }] } }));
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ data: { repository: { pullRequest: { headRefOid: head,
+        reviewThreads: { pageInfo: { hasNextPage: false }, nodes } } } } }));
+      return;
+    }
+    const data = compose && route.endsWith("/comments") ? [comment] : route.endsWith("/pulls/7") ? pr : route.endsWith("/pulls") ? [pr]
+      : route.endsWith("/files") ? [{ filename: "model.bin", status: "modified", additions: 1, deletions: 1, patch: compose ? "@@ -1 +1 @@\n-old\n+new\n" : "private patch" }]
       : route.endsWith("/check-runs") ? { check_runs: [] } : [];
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify(data));
@@ -46,6 +64,7 @@ test("terminal opens a pull request and Ask agent passes only its review metadat
     const binaryPath = path.join(root, "reviewer");
     writeFileSync(binaryPath, `#!/bin/sh
 if [ "$1" = exec ]; then
+  ${compose ? 'crab agent send parent "Checking files"' : ""}
   git rev-parse HEAD > ../isolated-head
   pwd > ../isolated-path
   if [ -f selected.txt ]; then cat selected.txt > ../copied; fi
@@ -57,7 +76,11 @@ fi
 `, { mode: 0o755 });
     writeFileSync(path.join(root, ".zshrc"), "unset HISTFILE\n");
     const settings = path.join(root, "settings.json");
-    writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex: { binaryPath } } }));
+    const acpPath = acpFixture(root, "review", `
+      execFileSync(${JSON.stringify(binaryPath)}, ["exec"]);
+      text("checked");
+    `);
+    writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex: { binaryPath, acpPath } } }));
     const app = await desktopApp.launch({ executablePath: packagedExecutable(), args: ["--user-data-dir=" + path.join(root, "profile")],
       env: { ...process.env, HOME: root, USERPROFILE: root, CRAB_DESKTOP_SETTINGS_PATH: settings,
         CRAB_PTY_MODE: "in-process", CRAB_CACHE_DIR: path.join(root, "cache") } });
@@ -75,7 +98,50 @@ fi
       const result = (name: string) => existsSync(path.join(root, name)) && readFileSync(path.join(root, name), "utf8");
       await expect.poll(() => result("show"), { timeout: 15000 }).toContain("requested");
       await expect(page.getByRole("heading", { name: /Review pointer rules/ })).toBeVisible();
-      await button("Ask agent").click();
+      if (compose) {
+        const composer = page.locator("[data-agent-composer]");
+        await button("Address unresolved comments").click();
+        await expect(composer).toContainText("1 unresolved");
+        await button("PR #7 · 1 unresolved").click();
+        await expect(composer).toContainText("still open");
+        await expect(composer).not.toContainText("already resolved");
+        await button("Remove PR #7 · 1 unresolved").click();
+        await composer.getByLabel("Agent task").fill("");
+        await button("Hide agent composer").click();
+        await button("Draft reply").first().click();
+        await button("Context").click();
+        await button("Collections").click();
+        await composer.getByLabel("Collection name").fill("discussion");
+        await button("Save context").click();
+        await button("New task").click();
+        await button("Context").click();
+        await button("Collections").click();
+        await button("discussion · 1").click();
+        await expect(composer.getByLabel("Agent session")).toBeEnabled();
+        await expect(composer.getByLabel("Agent task")).toHaveValue("");
+        await button("New task").click();
+        await button("Hide agent composer").click();
+        await button("Draft reply").first().click();
+        await button("Agent provider").click();
+        await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+        await button("Review launch").click();
+        await expect(page.getByRole("alertdialog")).toContainText(comment.body);
+        await button("Confirm").click();
+        await expect.poll(() => result("isolated-head"), { timeout: 15000 }).toContain(head);
+        await button("Insert agent draft").first().click({ timeout: 15000 });
+        await expect(page.getByPlaceholder("Leave a comment…")).toHaveValue("checked");
+        await page.getByRole("button", { name: /Files changed/ }).click();
+        await button("Ask about comment").first().click();
+        await button("PR #7 · model.bin:1").click();
+        await expect(composer.locator("pre")).toContainText(/resolved.*true.*outdated.*true/s);
+        expect(queries).toHaveLength(2);
+        expect(queries[0]).toMatch(/^query.*reviewThreads/s);
+        expect([...methods]).toEqual(["GET", "POST"]);
+        return;
+      }
+      await button("Ask about PR").click();
+      await page.locator("[data-agent-composer]").getByRole("button", { name: "Run options" }).click();
+      await button("Agent terminal presets").click();
       await page.getByRole("menuitem", { name: /Codex/ }).click();
       await expect.poll(() => result("review-context"), { timeout: 15000 }).toContain("model.bin");
       const context = readFileSync(path.join(root, "review-context"), "utf8");
@@ -84,7 +150,9 @@ fi
       await page.locator("textarea[aria-label='Terminal input']:visible").first().focus();
       await page.keyboard.type("crab agent show pr 7");
       await page.keyboard.press("Enter");
-      await button("Ask agent").click();
+      await button("Ask about PR").click();
+      await page.locator("[data-agent-composer]").getByRole("button", { name: "Run options" }).click();
+      await button("Agent terminal presets").click();
       await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();
       await page.getByRole("menuitem", { name: /Start .*Codex/ }).click();
       await button("OK").click();
@@ -99,7 +167,9 @@ fi
       await page.locator("textarea[aria-label='Terminal input']:visible").first().focus();
       await page.keyboard.type("crab agent show changes");
       await page.keyboard.press("Enter");
-      await button("Ask agent").first().click({ timeout: 10000 });
+      await button("Ask about staged changes").click({ timeout: 10000 });
+      await page.locator("[data-agent-composer]").getByRole("button", { name: "Run options" }).click();
+      await button("Agent terminal presets").click();
       await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();
       await page.getByRole("menuitem", { name: /Start .*Codex/ }).click();
       await button("OK").click({ timeout: 10000 });
@@ -170,4 +240,4 @@ fi
     forge.close();
     rmSync(root, { recursive: true, force: true });
   }
-});
+}

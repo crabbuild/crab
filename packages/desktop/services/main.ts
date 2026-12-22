@@ -1,6 +1,8 @@
+import { AcpHistory } from "./acp-history";
 import { app,BrowserWindow,dialog,ipcMain,shell,safeStorage,startServices } from "./host";
 import * as path from "node:path";
 import * as fs from "node:fs";
+import { attachmentStore } from "./agent-attachments";
 import * as os from "node:os";
 import { execFile } from "node:child_process";
 
@@ -29,6 +31,7 @@ import { registerDiagnosticsUiIpc } from "./daemon/diagnostics-ui-ipc";
 import { createInProcessBridge } from "./in-process-bridge";
 import { TermRouter } from "./term-router";
 import { readResult, forgetResult } from "./terminal-checkpoints";
+import { bufferTerminalLogs } from "./terminal-log-buffer";
 import { registerTerminalPersistence } from "./terminal-persistence";
 import { registerKeychainHandlers } from "./keychain";
 import { serverCommand } from "./server-account";
@@ -60,7 +63,6 @@ import { DeltaSyncEngine } from "./ssh-delta-sync";
 import { TransferHistoryStore } from "./ssh-transfer-history";
 import { TransferScheduler } from "./ssh-transfer-scheduler";
 import { BandwidthThrottler } from "./ssh-bandwidth-throttler";
-import { TransferCompressor } from "./ssh-transfer-compressor";
 import { RemoteProcessManager } from "./ssh-process-manager";
 import { RemoteEnvironmentManager } from "./ssh-environment-manager";
 import { RemoteToolManager } from "./ssh-tool-manager";
@@ -447,6 +449,11 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
   ipcMain.handle("crab:term-integration", async (_, repoId: string, target: string, source: string, pick: boolean) =>
     previewIntegration(await checkout(repoId), target, source, pick));
   ipcMain.handle("crab:term-storage", async (_, repoId: string, file: string) => compareStorage(await checkout(repoId), file));
+  const shareAttachments = attachmentStore(app.getPath("userData"));
+  ipcMain.handle("crab:term-attachments", async (_, repoId: string, contents: string) => {
+    await checkout(repoId);
+    return shareAttachments(contents);
+  });
   ipcMain.handle("crab:term-patch", async (_, repoId: string, selection: Parameters<typeof selectedPatch>[1], apply?: Parameters<typeof selectedPatch>[2]) =>
     selectedPatch(await checkout(repoId), selection, apply));
   ipcMain.handle("crab:term-live-changes", async (_, repoId: string, base?: string) =>
@@ -888,7 +895,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
   }
 
   /** Write data to a session log, handling rotation and errors. */
-  function writeSessionLog(sessionId: string, data: string): void {
+  function appendSessionLog(sessionId: string, data: string): void {
     const writer = getLogWriter(sessionId);
     if (writer.disabled) return;
     if (!ensureLogsDir()) {
@@ -924,13 +931,15 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     }
   }
 
-  // Hook into terminal data to write logs
-  // (This is done after terminal spawn — see the onData handler above)
+  // Log reads must include the last burst, even if the timer has not run.
+  const terminalLogs = bufferTerminalLogs(appendSessionLog);
+  process.once("exit", terminalLogs.flush);
 
   // ---- Terminal log path IPC ----
   ipcMain.handle(
     "crab:term-log-path",
     async (_evt, sessionId: string) => {
+      terminalLogs.flush();
       if (!ensureLogsDir()) {
         return { path: "", exists: false, sizeBytes: 0 };
       }
@@ -951,6 +960,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
   ipcMain.handle(
     "crab:term-log-read",
     async (_evt, sessionId: string) => {
+      terminalLogs.flush();
       const logPath = path.join(termLogsDir, `${sessionId}.log`);
       try {
         if (!fs.existsSync(logPath)) {
@@ -966,6 +976,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
 
   // ---- Terminal log list IPC (for Log Viewer browsing) ----
   ipcMain.handle("crab:term-log-list", async () => {
+    terminalLogs.flush();
     if (!ensureLogsDir()) return [];
     try {
       const entries = fs.readdirSync(termLogsDir);
@@ -1000,7 +1011,8 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
         if (fs.existsSync(scrollbackPath)) fs.unlinkSync(scrollbackPath);
       } catch { /* ignore */ }
 
-      // Delete log file
+      // A pending flush must never recreate a cleared log.
+      terminalLogs.discard(sessionId);
       const logPath = path.join(termLogsDir, `${sessionId}.log`);
       try {
         if (fs.existsSync(logPath)) fs.unlinkSync(logPath);
@@ -1508,7 +1520,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     return { ok: !hasErrors, results };
   });
 
-  return { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog, startTerminal };
+  return { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog: terminalLogs.write, startTerminal };
 }
 
 // The private stdout pipe carries only the bootstrap URL.
@@ -1633,7 +1645,6 @@ startServices(async () => {
     app.once("before-quit", () => transferScheduler.dispose());
     const latencyMonitor = new SshLatencyMonitor(rpcRouter, sshSessionManager);
     const bandwidthThrottler = new BandwidthThrottler(latencyMonitor);
-    const transferCompressor = new TransferCompressor();
     const processManager = new RemoteProcessManager(rpcRouter, sshSessionManager);
     const environmentManager = new RemoteEnvironmentManager(rpcRouter, sshSessionManager);
     const toolManager = new RemoteToolManager(rpcRouter, sshSessionManager);
@@ -1647,7 +1658,6 @@ startServices(async () => {
       bandwidthThrottler,
       transferScheduler,
       transferHistoryStore,
-      transferCompressor,
       workspaceSyncEngine,
       processManager,
       environmentManager,
@@ -1785,7 +1795,7 @@ startServices(async () => {
         await shellEnvPromise;
         const cli = payload.helper && await helperLaunch(payload.helper, true);
         const result = await daemonBridgeHandle.handleSpawn({
-          agent: cli && payload.helper ? { agent: payload.helper.agent, keepReport: payload.helper.keepReport, command: cli.file, args: cli.args } : undefined,
+          agent: cli && payload.helper ? { agent: payload.helper.agent, keepReport: payload.helper.keepReport, command: cli.file, args: cli.args, acp: cli.acp } : undefined,
           ...payload,
           shell: payload.shell || getDefaultShell(),
           env: buildTerminalEnv({ ...cli?.env, ...payload.env }),
@@ -1863,14 +1873,18 @@ startServices(async () => {
   });
   termRouter.register();
 
+  const history = new AcpHistory(path.join(app.getPath("userData"), "conversations"), safeStorage);
+  ipcMain.handle("crab:term-chat-history", (_event, { key, turns }: {
+    key: import("./acp-history").ChatKey; turns?: import("./acp-history").SavedTurn[] | null;
+  }) => history.access(key, turns));
   const resultRoot = path.join(app.getPath("userData"), "daemon");
-  ipcMain.handle("crab:term-agent-steer", (_event, id: string, owner: string, text: string) => {
+  ipcMain.handle("crab:term-agent-steer", (_event, id: string, owner: string, text: string, delivery?: import("./acp-chat").AcpDelivery) => {
     const stream = inProcessBridge.agentOutputs.get(id);
-    if (stream) return stream.steer(text);
+    if (stream) return stream.steer(text, delivery);
     if (!/^term-a-[a-f0-9-]{36}$/.test(id) || !owner || !daemonSubsystem?.daemonClient.isConnected) {
-      throw new Error("Select a running Pi helper");
+      throw new Error("Select a running agent");
     }
-    return daemonSubsystem.daemonClient.request("agentSteer", { sessionId: owner + "@@" + id, text });
+    return daemonSubsystem.daemonClient.request("agentSteer", { sessionId: owner + "@@" + id, text, delivery });
   });
   ipcMain.handle("crab:term-agent-message", (_event, id: string, owner: string, text?: string, questionId?: string) => {
     if (!/^term-a-[a-f0-9-]{36}$/.test(id) || !owner || !daemonSubsystem?.daemonClient.isConnected) {

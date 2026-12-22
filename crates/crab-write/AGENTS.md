@@ -36,12 +36,13 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
   lease token, then await `publish_prepared` through commit resolution. Do not
   drop publication on renewal loss or reinterpret committed success as cleanup
   failure. Source: `crates/crab-write/src/capsule_protocol/mod.rs`.
-- Foreground compaction preserves large historical runs, bounds ordinary input
-  bytes, and respects the persisted 64-segment/512-capsule ceilings. Selected
-  windows may precede the new leaf. Load each selected source by identity.
-  Pinned direct pushes may omit the standalone leaf only when absent from
-  the final frontier. Coordinated repair always needs its descriptor leaf.
-  Policy, I/O and tests: `crates/crab-write/src/capsule_protocol/compaction.rs`.
+- For independent branch moves under one durable coordinator decision, use
+  `publish_authorized_group` and `repair_authorized_group` in
+  `crates/crab-write/src/capsule_protocol/group.rs`. Retain all plan, ref and
+  GC leases until the shared visibility result is known.
+- Format 2 binds a full predecessor page into the next leaf before its head
+  CAS. Keep Git and catalog compaction in independent checkpoint maintenance.
+  Test with `linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state`.
 - Only use `publish_initial_streamed` for an exclusively leased, unpublished
   destination with a pristine root and no ref heads. Keep ordinary writers on
   per-ref publication. Source: `crates/crab-write/src/capsule_protocol/mod.rs`.

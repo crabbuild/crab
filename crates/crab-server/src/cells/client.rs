@@ -20,6 +20,8 @@ pub(crate) struct CellClient {
     // Keep the SDK's recursive runtime graph inside this transport boundary;
     // HTTP handlers only need its bounded admission and cancellation contract.
     ingress: Arc<dyn Ingress>,
+    #[cfg(test)]
+    commands: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 trait Ingress: Send + Sync {
@@ -82,6 +84,8 @@ impl CellClient {
     pub(crate) fn new(ingress: IngressHandle) -> Self {
         Self {
             ingress: Arc::new(ingress),
+            #[cfg(test)]
+            commands: Arc::default(),
         }
     }
 
@@ -159,6 +163,11 @@ impl CellClient {
         Ok(serde_json::from_value(reply.output)?)
     }
 
+    #[cfg(test)]
+    pub(crate) fn command_count(&self) -> usize {
+        self.commands.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) async fn command<C: Mutation>(
         &self,
         target: impl Into<Address>,
@@ -178,6 +187,9 @@ impl CellClient {
         if target.class() != C::CLASS {
             return Err(Error::Invalid("command belongs to another Cell authority"));
         }
+        #[cfg(test)]
+        self.commands
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (reply, timing) = self
             .call(
                 target,

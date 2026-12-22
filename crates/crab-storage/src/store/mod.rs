@@ -180,6 +180,7 @@ pub struct Store {
     cdn: Option<Arc<crate::cdn::CdnRoute>>,
     capsule_control_cache: Option<Arc<dyn crate::cdn::CapsuleControlCache>>,
     verified_reads: Option<VerifiedReadCache>,
+    capsule_reads: Option<Arc<Mutex<verified_cache::CapsuleReads>>>,
     pub(crate) read_authorization: Option<crate::read_authorization::BoundReadAuthorization>,
     direct_read_admissions: Vec<Arc<dyn crate::ReadAdmission>>,
     read_byte_observer: Option<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -247,6 +248,7 @@ impl Store {
             cdn: None,
             capsule_control_cache: None,
             verified_reads: None,
+            capsule_reads: None,
             read_authorization: None,
             direct_read_admissions: Vec::new(),
             read_byte_observer: None,
@@ -301,6 +303,7 @@ impl Store {
             cdn: None,
             capsule_control_cache: None,
             verified_reads: None,
+            capsule_reads: None,
             read_authorization: None,
             direct_read_admissions: Vec::new(),
             read_byte_observer: None,
@@ -716,14 +719,34 @@ impl Store {
     /// remains a state conflict, preserving the same immutable-object contract
     /// as [`Self::put`].
     pub async fn put_if_absent(&self, path: &Path, bytes: Bytes) -> Result<bool> {
-        let expected_hash = *blake3::hash(&bytes).as_bytes();
-
-        retry(&self.retry, || {
-            let path = path.clone();
-            let bytes = bytes.clone();
-            async move { self.put_once(&path, bytes, &expected_hash).await }
+        let write_path = self.write_path(path);
+        let write_inner = self.write_inner();
+        // Successful origin creates need no local digest. A retry that finds an
+        // occupied key must still authenticate the stored body before reuse.
+        let digest = std::sync::LazyLock::new(|| blake3::hash(&bytes));
+        let created = retry(&self.retry, || async {
+            let opts = PutOptions::from(PutMode::Create);
+            let payload = upload_payload(bytes.clone());
+            match write_inner.put_opts(&write_path, payload, opts).await {
+                Ok(_) => Ok(true),
+                Err(err) => {
+                    let mapped = map_object_store_error(err, write_path.as_ref());
+                    if matches!(mapped, StorageError::StateConflict { .. })
+                        && self
+                            .matches_write_target(&write_inner, &write_path, digest.as_bytes())
+                            .await?
+                    {
+                        return Ok(false);
+                    }
+                    Err(mapped)
+                }
+            }
         })
-        .await
+        .await?;
+        if self.staging_writes.is_some() {
+            self.record_staged_write(path, &write_path, digest.as_bytes(), bytes.len() as u64);
+        }
+        Ok(created)
     }
 
     /// Writes immutable bytes and proves that the acknowledged object has exact content.
@@ -739,13 +762,13 @@ impl Store {
     /// Request a signed SHA-256 receipt on a single direct capsule PUT.
     /// Missing proof, including multipart, retains full byte verification.
     pub async fn put_direct_capsule(&self, path: &Path, bytes: Bytes) -> Result<bool> {
-        self.verified_create(path, bytes, true).await
+        let created = self.verified_create(path, bytes.clone(), true).await?;
+        self.retain_uploaded_capsule(path, &bytes);
+        Ok(created)
     }
 
     async fn verified_create(&self, path: &Path, bytes: Bytes, checksum: bool) -> Result<bool> {
-        let expected_hash = *blake3::hash(&bytes).as_bytes();
-        let maximum = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let put = self.put_if_absent(path, bytes);
+        let put = self.put_if_absent(path, bytes.clone());
         let (result, verified) = if checksum {
             crate::s3_upload::with_checksum(put).await
         } else {
@@ -759,7 +782,9 @@ impl Store {
             return Ok(created);
         }
         let readback_path = self.write_path(path);
-        self.verify_bounded(&readback_path, &expected_hash, maximum)
+        let expected_hash = blake3::hash(&bytes);
+        let maximum = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.verify_bounded(&readback_path, expected_hash.as_bytes(), maximum)
             .await?;
         Ok(created)
     }
@@ -877,17 +902,21 @@ impl Store {
                 let write_inner = self.write_inner();
                 let opts = PutOptions::from(PutMode::Create);
                 let payload = upload_payload(bytes);
-                write_inner
-                    .put_opts(&write_path, payload, opts)
-                    .await
-                    .map(|result| {
+                match write_inner.put_opts(&write_path, payload, opts).await {
+                    Ok(result) => {
                         self.record_staged_write(&path, &write_path, &expected_hash, size);
-                        ETag::from(result)
-                    })
-                    .map_err(|e| map_object_store_error(e, write_path.as_ref()))
+                        Ok(Ok(ETag::from(result)))
+                    }
+                    // Only the caller can re-read state and choose another CAS.
+                    // Retrying this create could claim a key after its owner left.
+                    Err(error) => match map_object_store_error(error, write_path.as_ref()) {
+                        conflict @ StorageError::StateConflict { .. } => Ok(Err(conflict)),
+                        error => Err(error),
+                    },
+                }
             }
         })
-        .await
+        .await?
     }
 
     /// Writes `bytes` at `path`, replacing any existing object.
@@ -912,34 +941,6 @@ impl Store {
             }
         })
         .await
-    }
-
-    async fn put_once(&self, path: &Path, bytes: Bytes, expected_hash: &[u8; 32]) -> Result<bool> {
-        let write_path = self.write_path(path);
-        let write_inner = self.write_inner();
-        let size = bytes.len() as u64;
-        let opts = PutOptions::from(PutMode::Create);
-        let payload = upload_payload(bytes);
-        match write_inner.put_opts(&write_path, payload, opts).await {
-            Ok(_) => {
-                self.record_staged_write(path, &write_path, expected_hash, size);
-                Ok(true)
-            }
-            Err(err) => {
-                let mapped = map_object_store_error(err, write_path.as_ref());
-                if matches!(mapped, StorageError::StateConflict { .. })
-                    && self
-                        .matches_write_target(&write_inner, &write_path, expected_hash)
-                        .await?
-                {
-                    // Someone (possibly us on a previous retry) wrote the
-                    // same content; treat as success.
-                    self.record_staged_write(path, &write_path, expected_hash, size);
-                    return Ok(false);
-                }
-                Err(mapped)
-            }
-        }
     }
 
     async fn matches_in(
@@ -1786,6 +1787,12 @@ impl Store {
     /// Returns [`StorageError::NotFound`] if `path` does not exist, or
     /// the backend's error if the range is unsatisfiable.
     pub async fn range_get(&self, path: &Path, range: Range<u64>) -> Result<Bytes> {
+        if let Some(body) = self.retained_capsule(path).await?
+            && range.start < range.end
+            && range.end <= body.len() as u64
+        {
+            return Ok(body.slice(range.start as usize..range.end as usize));
+        }
         let large_range = range
             .end
             .checked_sub(range.start)

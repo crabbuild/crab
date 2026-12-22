@@ -9,16 +9,14 @@ use super::{CapsulePointer, valid_ref_name};
 
 pub(in crate::capsule_protocol) mod cache;
 pub use cache::RefHeadCache;
+mod linked;
+pub use linked::RefHistory;
 
 const REF_HEAD_VERSION: u32 = 1;
 /// Maximum number of independently mutable ref heads accepted for one repository.
 pub const MAX_CAPSULE_REF_HEADS: usize = 1_000_000;
 /// Maximum immutable run segments retained by one independently mutable ref.
 pub const MAX_CAPSULE_REF_FRONTIER: usize = 64;
-/// Normal equal-level fan-in outside the writer's bounded small-input tier.
-pub const CAPSULE_REF_COMPACTION_FAN_IN: usize = 32;
-/// Capsules coalesced into one recent per-ref run for bounded incremental reads.
-pub const CAPSULE_REF_ROLLUP_WINDOW: usize = 500;
 
 /// One visible or prepared ref value and its bounded immutable capsule frontier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +28,11 @@ pub struct CapsuleRefState {
     checkpoint_transaction_id: Option<String>,
     transaction_id: Option<String>,
     frontier: Vec<CapsulePointer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior: Option<u32>,
+    // Capture-local expansion must never change CAS bytes or checkpoint caches.
+    #[serde(skip)]
+    resolved: Option<(Option<String>, Vec<CapsulePointer>)>,
 }
 
 impl CapsuleRefState {
@@ -47,6 +50,8 @@ impl CapsuleRefState {
             checkpoint_transaction_id: Some(checkpoint_transaction_id),
             transaction_id,
             frontier,
+            prior: Some(0),
+            resolved: None,
         };
         validate_state(&state)?;
         Ok(state)
@@ -73,16 +78,22 @@ impl CapsuleRefState {
     /// Return the checkpoint transaction immediately preceding this frontier.
     #[must_use]
     pub fn checkpoint_transaction_id(&self) -> Option<&str> {
-        self.checkpoint_transaction_id.as_deref()
+        match &self.resolved {
+            Some((base, _)) => base.as_deref(),
+            None => self.checkpoint_transaction_id.as_deref(),
+        }
     }
 
     /// Return the bounded immutable capsule runs needed by this ref.
     #[must_use]
     pub fn frontier(&self) -> &[CapsulePointer] {
-        &self.frontier
+        self.resolved
+            .as_ref()
+            .map_or(&self.frontier, |(_, runs)| runs)
     }
 
-    /// Build the next state while preserving this state's checkpoint base.
+    /// Reconstruct a tagged format-1 state from a complete run inventory.
+    /// Current writers use `append_linked` with an authenticated predecessor page.
     pub fn successor(
         &self,
         oid: Option<String>,
@@ -96,6 +107,8 @@ impl CapsuleRefState {
             checkpoint_transaction_id: self.checkpoint_transaction_id.clone(),
             transaction_id: Some(transaction_id),
             frontier,
+            prior: None,
+            resolved: None,
         };
         validate_state(&state)?;
         Ok(state)
@@ -141,6 +154,8 @@ impl CapsuleRefHead {
                 checkpoint_transaction_id: None,
                 transaction_id: None,
                 frontier: Vec::new(),
+                prior: None,
+                resolved: None,
             },
             prepared: None,
             direct: None,
@@ -166,9 +181,21 @@ impl CapsuleRefHead {
     /// Encode this head as deterministic JSON.
     pub fn encode(&self) -> Result<Bytes> {
         validate_head(self)?;
-        serde_json::to_vec(self).map(Bytes::from).map_err(|source| {
-            MetadataError::Internal(format!("capsule ref-head serialization failed: {source}"))
-        })
+        let bytes = serde_json::to_vec(self)
+            .map(Bytes::from)
+            .map_err(|source| {
+                MetadataError::Internal(format!("capsule ref-head serialization failed: {source}"))
+            })?;
+        if bytes.len() > 4096
+            && (self.committed.prior.is_some()
+                || self
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|p| p.state.prior.is_some()))
+        {
+            return Err(contract_error("linked ref head exceeds 4 KiB"));
+        }
+        Ok(bytes)
     }
 
     /// Return the canonical ref name protected by this head.
@@ -250,7 +277,7 @@ impl CapsuleRefHead {
         Ok(head)
     }
 
-    /// Build a successor state from the visible value.
+    /// Build an inline state from a complete page without older leaves.
     pub fn successor_state(
         &self,
         active_transactions: &std::collections::BTreeSet<String>,
@@ -259,8 +286,15 @@ impl CapsuleRefHead {
         transaction_id: String,
         frontier: Vec<CapsulePointer>,
     ) -> Result<CapsuleRefState> {
-        self.visible(active_transactions)
-            .successor(oid, peeled_oid, transaction_id, frontier)
+        let mut state = self.visible(active_transactions).successor(
+            oid,
+            peeled_oid,
+            transaction_id,
+            frontier,
+        )?;
+        state.prior = Some(0);
+        state.validate_link()?;
+        Ok(state)
     }
 }
 
@@ -390,6 +424,7 @@ fn validate_state(state: &CapsuleRefState) -> Result<()> {
             }
         }
     }
+    state.validate_link()?;
     if state.transaction_id.as_deref()
         != state
             .frontier

@@ -1,3 +1,4 @@
+import { contextDrag, fileSnapshot, useAgent } from "../lib/agent-composer";
 import { EditorTerminal } from "./EditorTerminal";
 import { Button } from "@/components/ui/button";
 import { repositoryTreeTheme } from "@/lib/repository-tree-theme";
@@ -150,6 +151,7 @@ export const FileTree = memo(function FileTree({
   scrollContainerRef,
 }: Props) {
   const terminal = useContext(EditorTerminal);
+  const agent = useAgent();
   const [transferError, setTransferError] = useState<string | null>(null);
   const paths = useMemo(
     () =>
@@ -390,10 +392,16 @@ export const FileTree = memo(function FileTree({
               const dir = isDir ? item.path.replace(/\/$/, "") : item.path.split("/").slice(0, -1).join("/");
               terminal.open({ cwd: dir ? workspacePath + "/" + dir : workspacePath });
             }} />
-            {!isDir && <MenuItem icon={<Bot size={12} />} label="Ask Agent" onClick={() => {
-              context.close();
-              terminal.open({ source: { path: item.path } });
-            }} />}
+            {entry?.kind === "file" && agent && ["Ask Agent", "Add to Agent Context"].map((label, i) =>
+              <MenuItem key={label} icon={<Bot size={12} />} label={label} onClick={() => {
+                const selected = model.getSelectedPaths();
+                const files = selected.includes(item.path) ? selected.filter(path => entryByPath.get(path)?.kind === "file") : [item.path];
+                context.close();
+                void agent.open(async () => {
+                  if (files.length > 32) throw new Error("Choose up to 32 files");
+                  return Promise.all(files.map(path => fileSnapshot(agent.repo, path)));
+                }, i === 0);
+              }} />)}
             <Divider />
           </>}
           {/* File operations */}
@@ -594,11 +602,26 @@ export const FileTree = memo(function FileTree({
         </ContextMenuBody>
       );
     },
-    [entryByPath, fileTransfers, hydrationByPath, runHydrate, workspacePath, repoId, canEdit, onRefresh, terminal, localExplorer],
+    [entryByPath, fileTransfers, hydrationByPath, runHydrate, workspacePath, repoId, canEdit, onRefresh, terminal, localExplorer, agent, model],
   );
 
   return (
-    <div className="relative min-h-0 flex-1 overflow-hidden">
+    <div className="relative min-h-0 flex-1 overflow-hidden"
+      onPointerDownCapture={event => {
+        if (!agent || !localExplorer) return;
+        const row = event.nativeEvent.composedPath().find((item): item is HTMLElement =>
+          item instanceof HTMLElement && item.dataset.itemType === "file");
+        if (row) row.draggable = entryByPath.get(row.dataset.itemPath ?? "")?.kind === "file";
+      }}
+      onDragStartCapture={event => {
+        if (!agent || !localExplorer) return;
+        const row = event.nativeEvent.composedPath().find((item): item is HTMLElement =>
+          item instanceof HTMLElement && item.dataset.itemType === "file");
+        if (!row?.dataset.itemPath || !row.draggable) return;
+        event.dataTransfer.setData(contextDrag, JSON.stringify({ id: repoId, path: row.dataset.itemPath }));
+        event.dataTransfer.effectAllowed = "copy";
+        void agent.open(undefined, false);
+      }}>
       {transferError && (
         <div role="alert" className="px-3 py-2 text-xs text-destructive">
           {transferError}

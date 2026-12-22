@@ -3115,6 +3115,11 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
     assert_eq!(again(mixed).await.status(), StatusCode::BAD_REQUEST);
     assert_eq!(again(failed).await.status(), StatusCode::CONFLICT);
     assert_ne!(push("changed").await, commit);
+    // Branch moves defer index maintenance past Git acknowledgement. Join it
+    // here so the window below charges only the two competing reruns.
+    let _ = calls();
+    h.server.finish_maintenance().await.unwrap();
+    eprintln!("prior push maintenance {:?}", calls());
     let rival = json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1});
     let _ = calls();
     let (a, b) = tokio::join!(again(request.clone()), again(rival.clone()));

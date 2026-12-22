@@ -181,6 +181,7 @@ impl crab_storage::MultipartUploadSource for MemorySource {
 }
 
 fn streamed_fixture(
+    history: RefHistory,
     transaction: &CapsuleTransaction,
 ) -> (
     crab_metadata::capsule_protocol::StreamedLeafRun,
@@ -190,7 +191,7 @@ fn streamed_fixture(
     use crab_metadata::capsule_protocol::{DetachedGitPack, DetachedPackCapsule, StreamedLeafRun};
     let pack = Bytes::from(vec![7; 3 * 1024 * 1024]);
     let members = vec![vec![[4; 20]]];
-    let expected = CapsuleRun::leaf_with_member_oids(
+    let expected = CapsuleRun::linked_leaf(
         Capsule::build(
             transaction,
             vec![
@@ -207,7 +208,9 @@ fn streamed_fixture(
             Vec::new(),
         )
         .unwrap(),
-        members.clone(),
+        Some(members.clone()),
+        history.clone(),
+        None,
     )
     .unwrap();
     let prefix = DetachedPackCapsule::prefix(transaction).unwrap();
@@ -229,7 +232,7 @@ fn streamed_fixture(
         hasher,
     )
     .unwrap();
-    let run = StreamedLeafRun::build(detached, members).unwrap();
+    let run = StreamedLeafRun::with_history(detached, members, history).unwrap();
     let mut wire = prefix.to_vec();
     wire.extend_from_slice(&pack);
     wire.extend_from_slice(run.suffix());
@@ -246,7 +249,7 @@ async fn initial_streamed_publication_uses_one_metadata_write_and_supports_later
         .await
         .unwrap();
     let creation = multi_ref_transaction(&base);
-    let (run, body, _) = streamed_fixture(&creation);
+    let (run, body, _) = streamed_fixture(Default::default(), &creation);
     let cancel = tokio_util::sync::CancellationToken::new();
     observer.observations.lock().unwrap().clear();
     let published = publish_initial_streamed(&router, base, &creation, &run, body, &cancel)
@@ -307,19 +310,63 @@ async fn initial_publication_recovers_a_lost_root_reply_and_rejects_a_stale_writ
     });
     let router = StoreLayout::new(Store::new(fault.clone()), seed.repo_prefix().to_owned());
     let creation = multi_ref_transaction(&base);
-    let (run, body, _) = streamed_fixture(&creation);
+    let (run, body, _) = streamed_fixture(Default::default(), &creation);
     let cancel = tokio_util::sync::CancellationToken::new();
     let published = publish_initial_streamed(&router, base.clone(), &creation, &run, body, &cancel)
         .await
         .unwrap();
     assert!(fault.lost.load(Ordering::Acquire));
     let stale = transaction(&base, None, &"6".repeat(40));
-    let (run, body, _) = streamed_fixture(&stale);
+    let (run, body, _) = streamed_fixture(Default::default(), &stale);
     let result = publish_initial_streamed(&router, base, &stale, &run, body, &cancel).await;
     assert!(matches!(result, Err(WriteError::CapsuleRootChanged { .. })));
     assert_eq!(
         open_root(&router).await.unwrap().record().digest(),
         published.record().digest()
+    );
+}
+
+#[tokio::test]
+async fn streamed_publication_authenticates_a_full_predecessor_page() {
+    let router = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repositories/stream".to_owned(),
+    );
+    let name = "refs/heads/main";
+    let base = initialize(&router, &"1".repeat(64), name).await.unwrap();
+    let mut old = None;
+    for i in 1..=3 {
+        let oid = format!("{i:040x}");
+        let tx = transaction(&base, old.as_deref(), &oid);
+        publish(&router, base.clone(), &tx, capsule(&tx))
+            .await
+            .unwrap();
+        old = Some(oid);
+    }
+    let tx = transaction(&base, old.as_deref(), &"4".repeat(40));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (missing, body, _) = streamed_fixture(Default::default(), &tx);
+    assert!(
+        publish_streamed(&router, base.clone(), &tx, &missing, body, &cancel)
+            .await
+            .is_err()
+    );
+    let history = streamed_history(&router, &base, &tx).await.unwrap();
+    let (run, body, expected) = streamed_fixture(history, &tx);
+    assert_eq!(run.hash(), expected.hash());
+    publish_streamed(&router, base.clone(), &tx, &run, body, &cancel)
+        .await
+        .unwrap();
+    let head = read_ref_head(&router, base.record().root(), name)
+        .await
+        .unwrap();
+    assert_eq!(
+        head.visible
+            .suffix(&router, name, None)
+            .await
+            .unwrap()
+            .len(),
+        4
     );
 }
 
@@ -331,7 +378,7 @@ async fn streamed_publication_stores_the_canonical_run_and_publishes_every_ref()
         .await
         .unwrap();
     let transaction = multi_ref_transaction(&base);
-    let (run, body, expected) = streamed_fixture(&transaction);
+    let (run, body, expected) = streamed_fixture(Default::default(), &transaction);
     let cancel = tokio_util::sync::CancellationToken::new();
     publish_streamed(&router, base, &transaction, &run, body.clone(), &cancel)
         .await
@@ -727,7 +774,7 @@ async fn coordinated_repair_replays_verified_run_and_is_idempotent() {
 }
 
 #[tokio::test]
-async fn coordinated_repair_rebuilds_batched_ref_compaction() {
+async fn coordinated_repair_rebuilds_linked_history() {
     let source = StoreLayout::new(
         Store::new(Arc::new(InMemory::new())),
         "repositories/test".to_owned(),
@@ -744,6 +791,7 @@ async fn coordinated_repair_rebuilds_batched_ref_compaction() {
         .unwrap();
     let mut previous = None;
 
+    let mut first = None;
     for sequence in 1..=32_u64 {
         let next = format!("{sequence:040x}");
         let transaction = transaction(&source_base, previous.as_deref(), &next);
@@ -775,8 +823,12 @@ async fn coordinated_repair_rebuilds_batched_ref_compaction() {
         materialize_coordinated_repair(&target, target_base.clone(), &descriptor, None)
             .await
             .unwrap();
+        first.get_or_insert(descriptor);
         previous = Some(next);
     }
+    materialize_coordinated_repair(&target, target_base.clone(), &first.unwrap(), None)
+        .await
+        .unwrap();
 
     let source_head = read_ref_head(&source, source_base.record().root(), "refs/heads/main")
         .await
@@ -785,8 +837,20 @@ async fn coordinated_repair_rebuilds_batched_ref_compaction() {
         .await
         .unwrap();
     assert_eq!(source_head.visible, target_head.visible);
-    assert_eq!(target_head.visible.frontier().len(), 1);
-    assert_eq!(target_head.visible.frontier()[0].level(), 5);
+    let history = target_head
+        .visible
+        .suffix(&target, "refs/heads/main", None)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 32);
+    assert_eq!(
+        history,
+        source_head
+            .visible
+            .suffix(&source, "refs/heads/main", None)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -910,16 +974,13 @@ async fn aborting_a_prepared_attempt_prevents_late_multi_ref_commit() {
         .await
         .unwrap();
     let leaf = CapsuleRun::leaf(capsule(&transaction)).unwrap();
-    let (prepared, _) = prepare_ref_successor(
-        &router,
+    let prepared = build_ref_successor(
         snapshot,
         &transaction.edits()[0],
         &transaction_id,
         &run_pointer(&leaf).unwrap(),
-        Some(&leaf),
-        base.record().root().generation(),
+        leaf.ref_history(),
     )
-    .await
     .unwrap();
     let activation_id = "5".repeat(64);
     let record = crab_metadata::capsule_protocol::CapsuleTransactionRecord::preparing(
@@ -983,118 +1044,7 @@ async fn aborting_a_prepared_attempt_prevents_late_multi_ref_commit() {
 }
 
 #[tokio::test]
-async fn larger_runs_batch_at_thirty_two_and_retain_sources() {
-    // Tiny inputs fold earlier; larger leaves exercise the normal batching tier.
-    let capsule = |transaction: &CapsuleTransaction| {
-        Capsule::build(
-            transaction,
-            Vec::new(),
-            vec![crab_metadata::capsule_protocol::CapsuleSection::new(
-                crab_metadata::capsule_protocol::CapsuleSectionKind::FileData,
-                bytes::Bytes::from(vec![7; 512 * 1024]),
-            )],
-        )
-        .unwrap()
-    };
-    let inner = Arc::new(InMemory::new());
-    let observer = Arc::new(RecordingObserver::default());
-    let store = Store::new(inner)
-        .with_immutable_write_verification(ImmutableWriteVerification::Sha256Checksum)
-        .with_storage_observer(observer.clone());
-    let router = StoreLayout::new(store, "repositories/test".to_owned());
-    initialize(&router, &"1".repeat(64), "refs/heads/main")
-        .await
-        .unwrap();
-    let mut previous = None;
-    let mut published = None;
-    for sequence in 1..=31_u64 {
-        let base = open_root(&router).await.unwrap();
-        let next = format!("{sequence:040x}");
-        let transaction = transaction(&base, previous.as_deref(), &next);
-        published = Some(
-            publish(&router, base, &transaction, capsule(&transaction))
-                .await
-                .unwrap(),
-        );
-        previous = Some(next);
-    }
-
-    let published = published.unwrap();
-    let before = read_ref_head(&router, published.record().root(), "refs/heads/main")
-        .await
-        .unwrap();
-    let prior_frontier = before.visible.frontier().to_vec();
-    assert_eq!(prior_frontier.len(), 31);
-    assert!(prior_frontier.iter().all(|pointer| pointer.level() == 0));
-
-    let base = open_root(&router).await.unwrap();
-    let next = format!("{:040x}", 32);
-    let transaction = transaction(&base, previous.as_deref(), &next);
-    observer.observations.lock().unwrap().clear();
-    let published = publish(&router, base, &transaction, capsule(&transaction))
-        .await
-        .unwrap();
-    let publication_operations = observer
-        .observations
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|observation| observation.outcome == StorageOutcome::Success)
-        .map(|observation| observation.operation)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        publication_operations
-            .iter()
-            .filter(|operation| **operation == StorageOperation::Get)
-            .count(),
-        33
-    );
-    assert_eq!(
-        publication_operations
-            .iter()
-            .filter(|operation| **operation == StorageOperation::Put)
-            .count(),
-        // Source lifetime adds one immutable segment and its per-ref CAS
-        // before the ref can stop exposing the original bodies to GC.
-        5
-    );
-
-    let source_heads = router
-        .store()
-        .list_prefix(&router.capsule_source_heads_prefix())
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|object| object.location)
-        .collect::<Vec<_>>();
-    let retained =
-        crab_metadata::capsule_protocol::load_retained_capsule_sources(&router, &source_heads)
-            .await
-            .unwrap();
-    let mut expected_sources = prior_frontier.clone();
-    expected_sources.sort_by(|left, right| left.hash().cmp(right.hash()));
-    assert_eq!(retained.runs(), expected_sources);
-
-    let head = read_ref_head(&router, published.record().root(), "refs/heads/main")
-        .await
-        .unwrap();
-    assert_eq!(head.visible.frontier().len(), 1);
-    assert_eq!(head.visible.frontier()[0].level(), 5);
-    let run =
-        crab_metadata::capsule_protocol::load_capsule_run(&router, &head.visible.frontier()[0])
-            .await
-            .unwrap();
-    assert_eq!(run.transaction_ids().len(), 32);
-    for pointer in prior_frontier {
-        let old_run = crab_metadata::capsule_protocol::load_capsule_run(&router, &pointer)
-            .await
-            .unwrap();
-        assert_eq!(old_run.hash(), pointer.hash());
-    }
-}
-
-#[tokio::test]
-async fn batched_ref_compaction_stays_below_ten_requests_per_push() {
+async fn linked_publication_stays_below_ten_requests_per_push() {
     let inner = Arc::new(InMemory::new());
     let observer = Arc::new(RecordingObserver::default());
     let store = Store::new(inner)
@@ -1131,7 +1081,7 @@ async fn batched_ref_compaction_stays_below_ten_requests_per_push() {
             .iter()
             .map(CapsulePointer::level)
             .collect::<Vec<_>>(),
-        vec![6, 0]
+        vec![0, 0]
     );
     let request_count = observer
         .observations
@@ -1145,7 +1095,7 @@ async fn batched_ref_compaction_stays_below_ten_requests_per_push() {
 }
 
 #[tokio::test]
-async fn five_hundred_pushes_roll_up_to_one_bounded_ref_run() {
+async fn a_thousand_pushes_keep_a_bounded_head_and_recover_all_transactions() {
     let observer = Arc::new(RecordingObserver::default());
     let store = Store::new(Arc::new(InMemory::new()))
         .with_immutable_write_verification(ImmutableWriteVerification::Sha256Checksum)
@@ -1157,7 +1107,6 @@ async fn five_hundred_pushes_roll_up_to_one_bounded_ref_run() {
     let mut previous = None;
     let mut expected_transactions = Vec::with_capacity(1000);
     let mut total_requests = 0_usize;
-    let mut first_run_hash = None;
 
     observer.observations.lock().unwrap().clear();
     for sequence in 1..=1000_u64 {
@@ -1176,53 +1125,27 @@ async fn five_hundred_pushes_roll_up_to_one_bounded_ref_run() {
             .filter(|observation| observation.outcome == StorageOutcome::Success)
             .count();
         previous = Some(next);
-        if sequence == 500 {
-            let head = read_ref_head(&router, base.record().root(), "refs/heads/main")
+        if sequence % 500 == 0 {
+            let name = "refs/heads/main";
+            let head = read_ref_head(&router, base.record().root(), name)
                 .await
                 .unwrap();
             assert_eq!(head.visible.oid(), previous.as_deref());
-            assert_eq!(head.visible.frontier().len(), 1);
-            let pointer = &head.visible.frontier()[0];
-            assert_eq!(pointer.capsule_count(), 500);
-            let run = crab_metadata::capsule_protocol::load_capsule_run(&router, pointer)
-                .await
-                .unwrap();
-            assert_eq!(run.transaction_ids(), expected_transactions[..500]);
-            first_run_hash = Some(pointer.hash().to_owned());
+            assert!(head.head.encode().unwrap().len() <= 4096);
+            let runs = head.visible.suffix(&router, name, None).await.unwrap();
+            let ids = runs
+                .iter()
+                .flat_map(|run| run.transaction_ids())
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(ids, expected_transactions);
         }
-    }
-
-    let head = read_ref_head(&router, base.record().root(), "refs/heads/main")
-        .await
-        .unwrap();
-    assert_eq!(head.visible.oid(), previous.as_deref());
-    assert_eq!(head.visible.frontier().len(), 2);
-    assert!(
-        head.visible
-            .frontier()
-            .iter()
-            .all(|pointer| pointer.capsule_count() == 500)
-    );
-    assert_eq!(
-        head.visible.frontier()[0].hash(),
-        first_run_hash.as_deref().unwrap()
-    );
-    for (pointer, expected) in head
-        .visible
-        .frontier()
-        .iter()
-        .zip(expected_transactions.chunks(500))
-    {
-        let run = crab_metadata::capsule_protocol::load_capsule_run(&router, pointer)
-            .await
-            .unwrap();
-        assert_eq!(run.transaction_ids(), expected);
     }
     assert!((total_requests as f64 / 1000.0) < 10.0);
 }
 
 #[tokio::test]
-async fn checkpoint_may_split_a_compacted_ref_run() {
+async fn checkpoint_may_split_a_linked_page() {
     let store = Store::new(Arc::new(InMemory::new()));
     let router = StoreLayout::new(store, "repositories/test".to_owned());
     let mut base = initialize(&router, &"1".repeat(64), "refs/heads/main")
@@ -1246,8 +1169,9 @@ async fn checkpoint_may_split_a_compacted_ref_run() {
                     .await
                     .unwrap()
                     .visible
-                    .frontier()
-                    .to_vec(),
+                    .suffix(&router, "refs/heads/main", None)
+                    .await
+                    .unwrap(),
             );
         }
     }
@@ -1303,7 +1227,15 @@ async fn checkpoint_may_split_a_compacted_ref_run() {
         Some(checkpoint_transaction.as_str())
     );
     assert_eq!(visible.visible.frontier().len(), 1);
-    assert_eq!(visible.visible.frontier()[0].level(), 6);
+    assert_eq!(
+        visible
+            .visible
+            .suffix(&router, "refs/heads/main", Some(&checkpoint_transaction))
+            .await
+            .unwrap()
+            .len(),
+        24
+    );
     let catalog =
         crab_metadata::capsule_protocol::load_pointer_catalog_from_root(&router, &checkpointed)
             .await
@@ -1703,137 +1635,8 @@ async fn stale_same_ref_cannot_publish_over_a_winner() {
     );
 }
 
-async fn before_first_compaction() -> (StoreLayout<Store>, RootSnapshot, Arc<LostHeadReplyStore>) {
-    let store = Arc::new(InMemory::new());
-    let seed = StoreLayout::new(Store::new(store.clone()), "repositories/direct".to_owned());
-    let base = initialize(&seed, &"1".repeat(64), "refs/heads/main")
-        .await
-        .unwrap();
-    let mut previous = None;
-    for sequence in 1..=3 {
-        let next = format!("{sequence:040x}");
-        let edit = transaction(&base, previous.as_deref(), &next);
-        publish(&seed, base.clone(), &edit, capsule(&edit))
-            .await
-            .unwrap();
-        previous = Some(next);
-    }
-    let source = seed.capsule_source_head_path(&blake3::hash(b"refs/heads/main").to_hex());
-    let fault = Arc::new(LostHeadReplyStore {
-        inner: store,
-        head_path: source.to_string(),
-        lost: AtomicBool::new(false),
-        reject: AtomicBool::new(false),
-        reject_once: AtomicBool::new(false),
-    });
-    let router = StoreLayout::new(
-        Store::with_retry(
-            fault.clone(),
-            crab_storage::RetryPolicy {
-                max_attempts: 2,
-                base: std::time::Duration::ZERO,
-                cap: std::time::Duration::ZERO,
-            },
-        ),
-        seed.repo_prefix().to_owned(),
-    );
-    (router, base, fault)
-}
-
 #[tokio::test]
-async fn pinned_compaction_requires_retention_and_publishes_only_the_folded_run() {
-    use crab_coordination::PublicationHandoff;
-    let (router, base, fault) = before_first_compaction().await;
-    let previous = format!("{:040x}", 3);
-    fault.lost.store(true, Ordering::Release);
-    fault.reject.store(true, Ordering::Release);
-    PublicationHandoff::acquire(router.store().inner(), router.repo_prefix())
-        .await
-        .unwrap()
-        .abort()
-        .await
-        .unwrap();
-    let edit = transaction(&base, Some(&previous), &format!("{:040x}", 4));
-    let body = capsule(&edit);
-    let leaf = capsule_leaf_run(body.clone()).unwrap();
-    let publish_direct = || async {
-        let pin = PinnedGitRoot::open(router.clone()).await.unwrap().unwrap();
-        let result = pin
-            .publish(
-                &edit,
-                body.clone(),
-                &Default::default(),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await;
-        pin.release().await.unwrap();
-        result
-    };
-    assert!(publish_direct().await.is_err());
-    let current = read_ref_head(&router, base.record().root(), "refs/heads/main")
-        .await
-        .unwrap();
-    assert_eq!(current.visible.oid(), Some(previous.as_str()));
-    // Each publication has a fresh identity. Compare the stored inputs
-    // byte for byte, including those identities, after the retry.
-    let mut expected = Vec::new();
-    for source in current.visible.frontier() {
-        let run = crab_metadata::capsule_protocol::load_capsule_run(&router, source)
-            .await
-            .unwrap();
-        expected.extend(run.capsules().iter().map(|item| item.bytes().clone()));
-    }
-    expected.push(body.bytes().clone());
-    fault.reject.store(false, Ordering::Release);
-    publish_direct().await.unwrap();
-    let current = read_ref_head(&router, base.record().root(), "refs/heads/main")
-        .await
-        .unwrap();
-    let frontier = current.visible.frontier();
-    assert_eq!(frontier.len(), 1);
-    let folded = crab_metadata::capsule_protocol::load_capsule_run(&router, &frontier[0])
-        .await
-        .unwrap();
-    assert_eq!(folded.capsules().len(), 4);
-    assert!(
-        folded
-            .capsules()
-            .iter()
-            .map(|item| item.bytes())
-            .eq(expected.iter())
-    );
-    assert!(matches!(
-        router
-            .store()
-            .get_with_etag(&router.capsule_path(leaf.hash()))
-            .await,
-        Err(StorageError::NotFound { .. })
-    ));
-}
-
-#[tokio::test]
-async fn source_retention_conflict_retries_before_ref_visibility() {
-    let (router, base, fault) = before_first_compaction().await;
-    let previous = format!("{:040x}", 3);
-    let edit = transaction(&base, Some(&previous), &format!("{:040x}", 4));
-    let error = publish(&router, base.clone(), &edit, capsule(&edit))
-        .await
-        .expect_err("lost source-head creation reply must stop preparation");
-    assert!(fault.lost.load(Ordering::Acquire));
-    assert!(matches!(error, WriteError::RefChanged { .. }), "{error:?}");
-    let visible = read_ref_head(&router, base.record().root(), "refs/heads/main")
-        .await
-        .unwrap();
-    assert_eq!(visible.visible.oid(), Some(previous.as_str()));
-    let published = publish(&router, base, &edit, capsule(&edit)).await.unwrap();
-    let visible = read_ref_head(&router, published.record().root(), "refs/heads/main")
-        .await
-        .unwrap();
-    assert_eq!(visible.visible.oid(), Some(format!("{:040x}", 4).as_str()));
-}
-
-#[tokio::test]
-async fn conflicting_immutable_retention_bytes_remain_terminal() {
+async fn conflicting_immutable_linked_leaf_bytes_remain_terminal() {
     let store = Store::with_retry(
         Arc::new(InMemory::new()),
         crab_storage::RetryPolicy {
@@ -1858,26 +1661,7 @@ async fn conflicting_immutable_retention_bytes_remain_terminal() {
     let prepared = prepare_publication(&router, base.clone(), &edit, body.clone())
         .await
         .unwrap();
-    drop(prepared);
-    let head_path = router.capsule_source_head_path(&blake3::hash(b"refs/heads/main").to_hex());
-    let retained = crab_metadata::capsule_protocol::load_retained_capsule_sources(
-        &router,
-        std::slice::from_ref(&head_path),
-    )
-    .await
-    .unwrap();
-    let segment_path = retained
-        .paths()
-        .iter()
-        .find(|path| {
-            path.filename()
-                .is_some_and(|hash| router.capsule_source_segment_path(hash) == **path)
-        })
-        .unwrap()
-        .clone();
-    // Replay the same preparation against an occupied immutable key, while
-    // leaving ref visibility and the independently stored segment identity intact.
-    router.store().delete(&head_path).await.unwrap();
+    let segment_path = router.capsule_path(prepared.run.hash());
     router
         .store()
         .put_overwrite(&segment_path, Bytes::from_static(b"conflicting bytes"))
@@ -1888,9 +1672,7 @@ async fn conflicting_immutable_retention_bytes_remain_terminal() {
         .unwrap_err();
     assert!(matches!(
         error,
-        WriteError::Metadata(crab_metadata::error::MetadataError::Storage {
-            source: StorageError::StateConflict { path },
-        }) if path == segment_path.as_ref()
+        WriteError::Storage(StorageError::StateConflict { path }) if path == segment_path.as_ref()
     ));
 }
 
@@ -2494,7 +2276,7 @@ async fn handoff_revokes_a_paused_branch_grant_before_exposing_the_new_authority
     let old = "2".repeat(40);
     let first = transaction(installer.root(), None, &old);
     installer
-        .publish(&first, capsule(&first), &Default::default(), &cancel)
+        .publish(&first, capsule(&first), &Default::default(), None, &cancel)
         .await
         .unwrap();
     installer.release().await.unwrap();
@@ -2513,7 +2295,7 @@ async fn handoff_revokes_a_paused_branch_grant_before_exposing_the_new_authority
         .unwrap();
     assert!(
         paused
-            .publish(&next, capsule(&next), &captured, &cancel)
+            .publish(&next, capsule(&next), &captured, None, &cancel)
             .await
             .is_err()
     );
@@ -2540,6 +2322,7 @@ async fn uncertain_direct_ref_commit_keeps_the_publication_gate_closed() {
             &change,
             capsule(&change),
             &Default::default(),
+            None,
             &tokio_util::sync::CancellationToken::new()
         )
         .await,
@@ -2592,5 +2375,185 @@ async fn ref_mismatch_fails_before_capsule_upload() {
             .unwrap()
             .iter()
             .all(|observation| observation.operation != StorageOperation::Put)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state() {
+    use crab_metadata::capsule_protocol::{capsule_ref_name_key, capture_ref_heads};
+    let name = "refs/heads/main";
+    let inner = Arc::new(InMemory::new());
+    let observer = Arc::new(RecordingObserver::default());
+    let store = Store::new(inner.clone())
+        .with_immutable_write_verification(ImmutableWriteVerification::Sha256Checksum)
+        .with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/linked".into());
+    initialize(&router, &"1".repeat(64), name).await.unwrap();
+    crab_coordination::PublicationHandoff::acquire(router.store().inner(), router.repo_prefix())
+        .await
+        .unwrap()
+        .abort()
+        .await
+        .unwrap();
+    let (installer, ()) =
+        PinnedGitRoot::open_with(router.clone(), Some(name), std::future::ready(()))
+            .await
+            .unwrap()
+            .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let checkout = tempfile::tempdir().unwrap();
+    let mut old = format!("{:040x}", 1);
+    let first = transaction(installer.root(), None, &old);
+    installer
+        .publish(
+            &first,
+            capsule(&first),
+            &Default::default(),
+            Some(checkout.path()),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(installer.linked_backlog(), 1);
+    installer.release().await.unwrap();
+    let mut ids = vec![first.id().unwrap()];
+    for i in 2..=501 {
+        observer.observations.lock().unwrap().clear();
+        let (mut pin, head, etag) = PinnedGitRoot::resume_branch(router.clone(), name)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut captured = std::collections::BTreeMap::from([(
+            name.to_owned(),
+            Some((head.encode().unwrap(), etag)),
+        )]);
+        for step in 0..2 {
+            let next = format!("{:040x}", i * 2 + step);
+            let change = transaction(pin.root(), Some(&old), &next);
+            // A damaged local slot must never inject data or force a remote GET.
+            if ids.len() == 18 {
+                let path = checkout.path().join("crab-bundle-window");
+                let mut data = std::fs::read(&path).unwrap();
+                let mut start = 8;
+                for index in 0..=15 {
+                    let size =
+                        u32::from_be_bytes(data[start + 4..start + 8].try_into().unwrap()) as usize;
+                    let end = start + 8 + size;
+                    if index == 1 {
+                        data[start + 8] ^= 1;
+                    }
+                    if index == 15 {
+                        let anchor =
+                            CapsuleRun::decode(Bytes::copy_from_slice(&data[start + 8..end]))
+                                .unwrap();
+                        data[start + 4..start + 8]
+                            .copy_from_slice(&(anchor.control_size() as u32).to_be_bytes());
+                        data.drain(start + 8..start + 8 + anchor.control_offset() as usize);
+                    }
+                    start = end;
+                }
+                std::fs::write(path, data).unwrap();
+            }
+            pin.publish(
+                &change,
+                capsule(&change),
+                &captured,
+                Some(checkout.path()),
+                &cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(pin.linked_backlog(), ids.len() as u64 + 1);
+            let (head, etag) = pin.take_receipt().unwrap();
+            assert_eq!(pin.linked_backlog(), 0);
+            let body = head.encode().unwrap();
+            assert!(body.len() <= 4096);
+            captured.insert(name.to_owned(), Some((body, etag)));
+            let operations = observer
+                .observations
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(|o| o.operation)
+                .collect::<Vec<_>>();
+            use StorageOperation::{Get, Put};
+            assert_eq!(
+                operations,
+                if step == 0 {
+                    vec![Get, Get, Put, Put]
+                } else {
+                    vec![Put, Put]
+                }
+            );
+            if matches!(ids.len() + 1, 52 | 96 | 110 | 128 | 171 | 250 | 500) {
+                let reader = StoreLayout::new(
+                    Store::new(inner.clone())
+                        .with_target_identity([1; 32])
+                        .with_fetch_read_ahead()
+                        .with_storage_observer(observer.clone()),
+                    router.repo_prefix().to_owned(),
+                );
+                let frontier = head
+                    .visible(&Default::default())
+                    .suffix(&reader, name, None)
+                    .await
+                    .unwrap();
+                assert_eq!(frontier.len(), ids.len() + 1);
+                for (index, pointer) in frontier.iter().enumerate() {
+                    reader
+                        .retain_capsule(pointer.hash(), pointer.size())
+                        .await
+                        .unwrap();
+                    let bytes = reader
+                        .store()
+                        .retained_capsule(&reader.capsule_path(pointer.hash()))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let run = CapsuleRun::decode(bytes).unwrap();
+                    assert_eq!(run.transaction_ids(), pointer.transaction_ids());
+                    if index < ids.len() {
+                        assert_eq!(run.transaction_ids()[0], ids[index]);
+                    }
+                }
+                let mut observed = observer.observations.lock().unwrap();
+                assert!(observed.len() <= 20, "{} capsule reads", observed.len());
+                observed.clear();
+            }
+            ids.push(change.id().unwrap());
+            old = next;
+        }
+        pin.release().await.unwrap();
+    }
+    let cold = StoreLayout::new(Store::new(inner), router.repo_prefix().to_owned());
+    let root = open_root(&cold).await.unwrap();
+    let (heads, active) = capture_ref_heads(&cold, root.record().root())
+        .await
+        .unwrap();
+    let state = heads[0].visible(&active);
+    assert_eq!(state.oid(), Some(old.as_str()));
+    assert_eq!(
+        state
+            .frontier()
+            .iter()
+            .flat_map(CapsulePointer::transaction_ids)
+            .collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
+    );
+    let path = cold.capsule_ref_head_path(&capsule_ref_name_key(name));
+    assert_eq!(
+        heads[0].encode().unwrap(),
+        cold.store().get_with_etag(&path).await.unwrap().0
+    );
+    let anchor = &state.frontier()[3];
+    let path = cold.capsule_path(anchor.hash());
+    cold.store()
+        .put_overwrite(&path, Bytes::from(vec![0; anchor.size() as usize]))
+        .await
+        .unwrap();
+    assert!(
+        capture_ref_heads(&cold, root.record().root())
+            .await
+            .is_err()
     );
 }

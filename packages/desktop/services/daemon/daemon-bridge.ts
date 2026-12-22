@@ -49,7 +49,7 @@ export interface SpawnPayload {
   shell?: string;
   env?: Record<string, string>;
   startupCommand?: string;
-  agent?: { agent: import("../terminal-providers").Provider; keepReport?: boolean; command: string; args: string[] };
+  agent?: { agent: import("../terminal-providers").Provider; acp?: import("../acp-session").AcpTask; keepReport?: boolean; command: string; args: string[] };
 }
 
 export interface DaemonBridgeOptions {
@@ -251,7 +251,9 @@ export function createDaemonBridge(opts: DaemonBridgeOptions): {
       : rendererId;
 
     try {
-      const result = await client.request<CreateOrAttachResult>(payload.agent ? "launchAgent" : "createOrAttach", {
+      // Older daemons must reject ACP rather than start an adapter in a PTY.
+      const method = payload.agent?.acp ? "launchAcp" : payload.agent ? "launchAgent" : "createOrAttach";
+      const result = await client.request<CreateOrAttachResult>(method, {
         ...payload.agent,
         sessionId,
         cols: 120,

@@ -6,7 +6,7 @@ use crate::{
         directory::IdentityKey,
         repository::actions::{
             Binding,
-            push::{Comparison, Origin, Push},
+            push::{Comparison, Origin, Policy, Push},
         },
     },
     repository::Repository,
@@ -80,8 +80,19 @@ pub(super) fn capture(
     })))
 }
 
+// Group commits and pull request capture must agree on this policy. A push
+// batched while it applies would leave its open pull requests stale.
+pub(super) fn refresh_policy<'a>(server: &'a Server, repo: &Repository) -> Option<&'a Policy> {
+    server.actions_policy.as_ref().filter(|policy| {
+        policy.on_pull_request
+            && policy.include_updates
+            && policy.repository == repo.id
+            && policy.epoch == repo.ownership_epoch
+    })
+}
+
 pub(super) fn changes(
-    branch: &crate::cells::repository::actions::push::Policy,
+    branch: &Policy,
     current: Option<&String>,
     updates: &[RefUpdate],
 ) -> Option<crate::cells::repository::actions::refresh::Changes> {

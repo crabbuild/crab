@@ -205,3 +205,37 @@ fn backend_errors_retain_the_original_io_source() {
         matches!(result, Err(Error::Io(source)) if source.kind() == io::ErrorKind::PermissionDenied)
     );
 }
+
+#[test]
+fn parallel_entries_preserve_stream_bytes_and_total_limit() {
+    let body = (0..(2 << 20)).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let objects = [
+        (Kind::Blob, &body[..1_000_000]),
+        (Kind::Tree, &[][..]),
+        (Kind::Blob, &body[3..]),
+        (Kind::Blob, &body[..1_100_000]),
+        (Kind::Blob, &body[1..]),
+    ];
+    let mut serial = Vec::new();
+    write_pack(
+        &mut serial,
+        objects
+            .iter()
+            .map(|&(kind, data)| Ok((kind, data.len() as u64, data))),
+        u64::MAX,
+        || false,
+    )
+    .unwrap();
+    let limit = serial.len() as u64;
+    assert_eq!(pack_slices(&objects, limit, || false).unwrap(), serial);
+    for maximum in [0, 32, limit - 1] {
+        assert!(matches!(
+            pack_slices(&objects, maximum, || false),
+            Err(Error::Limit)
+        ));
+    }
+    assert!(matches!(
+        pack_slices(&objects, limit, || true),
+        Err(Error::Cancelled)
+    ));
+}

@@ -6,11 +6,13 @@ import { stripVTControlCharacters } from "node:util";
 import { checkoutSnapshot, type CheckoutSnapshot } from "./terminal-checkpoints";
 
 export interface AgentResult {
+  acp?: import("./acp-chat").AcpChat;
   snapshot?: CheckoutSnapshot;
   mail?: DeliveryQueue["status"];
   recovered?: boolean;
   session?: string;
   report?: string;
+  finalAnswer?: string;
   messagingFailed?: boolean;
   messageFailure?: DeliveryFailure;
   exitCode?: number;
@@ -68,7 +70,13 @@ export class AgentOutput {
   private queue?: DeliveryQueue;
   closeMailbox?: ReturnType<typeof openMailbox>;
 
-  steer(text: string) {
+  control?: (text: string, delivery: import("./acp-chat").AcpDelivery) => Promise<{ accepted: boolean }>;
+
+  steer(text: string, delivery?: import("./acp-chat").AcpDelivery) {
+    if (delivery) {
+      if (!this.control) throw new Error("Agent is not accepting messages");
+      return this.control(text, delivery);
+    }
     if (this.agent !== "pi" || !this.closeMailbox) throw new Error("Pi steering unavailable");
     return this.closeMailbox.steer(text);
   }
@@ -77,9 +85,13 @@ export class AgentOutput {
     // A daemon can outlive Desktop. This key authorizes only the private
     // mailbox, never the command channel belonging to a parent shell.
     env.CRAB_DESKTOP_TOKEN = crypto.randomUUID();
+    this.closeMailbox = openMailbox(env, () => this.failedMessage("mailbox"), this.startQueue());
+  }
+
+  startQueue() {
     const queue = this.queue = new DeliveryQueue();
     this.result.mail = queue.status;
-    this.closeMailbox = openMailbox(env, () => this.failedMessage("mailbox"), args => {
+    return (args: string[]) => {
       if (args[0] === "receive") return queue.receive();
       if (args[0] === "ask") return queue.ask(args[2]);
       if (args[0] === "ack") return queue.ack(args[1]);
@@ -87,7 +99,7 @@ export class AgentOutput {
       if (!text.trim() || text.length > 4096 || this.result.report) throw new Error("Send one final report up to 4096 characters");
       this.result.report = text;
       return { queued: true };
-    });
+    };
   }
 
   message(text?: string, questionId?: string) {
@@ -102,12 +114,19 @@ export class AgentOutput {
   read() { return this.finalizing ?? this.result; }
 
   feed(chunk: string) {
-    const lines = (this.partial + chunk).split("\n");
-    this.partial = lines.pop() ?? "";
+    // Tool events span many PTY reads. Scan each fragment only once and
+    // discard an oversized event through its newline, never just its prefix.
+    const limit = 1024 * 1024;
+    const lines = chunk.split("\n");
+    const tail = lines.pop() ?? "";
+    if (lines.length) {
+      lines[0] = this.partial + lines[0];
+      this.partial = "";
+    }
     let output = "";
     let display = "";
     for (const line of lines) {
-      if (!this.oversized && line.length <= 1024 * 1024) {
+      if (!this.oversized && line.length <= limit) {
         const entry = this.line(stripVTControlCharacters(line).replace(/\r/g, ""));
         const raw = typeof entry === "string" ? entry : entry.text;
         if (!raw) continue;
@@ -135,11 +154,12 @@ export class AgentOutput {
       }
       this.oversized = false;
     }
-    if (this.partial.length > 1024 * 1024) {
+    if (!this.oversized) this.partial += tail;
+    if (this.partial.length > limit) {
       this.partial = "";
       this.oversized = true;
     }
-    this.result.output = (this.result.output + output).slice(-65536);
+    if (output) this.result.output = (this.result.output + output).slice(-65536);
     return display;
   }
 
@@ -152,14 +172,25 @@ export class AgentOutput {
       else if (question && !question.acknowledgedAt) this.failedMessage(question.answeredAt ? "unacknowledged" : "unanswered");
     }
     this.queue = undefined;
-    this.feed("\n");
+    const chat = this.result.acp;
+    if (chat) {
+      if (validSession(chat.session, this.agent)) this.result.session = chat.session;
+      const last = [...chat.messages].reverse().find(row => row.sessionUpdate === "agent_message_chunk" && row.content.type === "text");
+      this.answer = last?.sessionUpdate === "agent_message_chunk" && last.content.type === "text" ? last.content.text.trim().slice(0, 4096) : "";
+      this.completed = code === 0;
+    } else this.feed("\n");
     this.result.exitCode = code;
     if (this.cwd) this.finalizing = checkoutSnapshot(this.cwd).then(snapshot => {
       this.result.snapshot = snapshot;
       this.save?.(this.result);
       return this.result;
     });
-    if (!this.result.report && !code && this.completed && this.answer) this.result.report = this.answer;
+    // Mailbox reports may contain progress. Only the provider completion
+    // event supplies the answer used to draft a review reply.
+    if (!code && this.completed && this.answer) {
+      this.result.finalAnswer = this.answer;
+      this.result.report ??= this.answer;
+    }
   }
 
   private session(id: unknown) {

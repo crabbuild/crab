@@ -105,7 +105,7 @@ it("keeps Pi reasoning and tool results out of reports", () => {
   stream.feed(JSON.stringify({ type: "agent_end", messages: [{ role: "toolResult", content: [{ type: "text", text: "tool" }] },
     { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "private" }, { type: "text", text: "done" }] }] }));
   stream.finish(0);
-  expect(stream.result).toEqual({ output: "done\r\n", exitCode: 0, report: "done" });
+  expect(stream.result).toEqual({ output: "done\r\n", exitCode: 0, report: "done", finalAnswer: "done" });
 });
 
 it.each([
@@ -117,4 +117,28 @@ it.each([
   stream.feed('{"type":"text","part":{"text":"partial"}}\n' + JSON.stringify(event));
   stream.finish(0);
   expect([stream.result.session, stream.result.report]).toEqual([undefined, undefined]);
+});
+
+it("discards the entire oversized event and parses the next fragmented event once", () => {
+  const stream = new AgentOutput("codex");
+  const answer = JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "ready" } });
+  for (let i = 0; i < 1025; i++) stream.feed("x".repeat(1024));
+  stream.feed("discard");
+  stream.feed(" this too\n" + answer.slice(0, 10));
+  stream.feed(answer.slice(10) + '\r\n{"type":"turn.completed"}\n');
+  stream.finish(0);
+  expect(stream.result).toMatchObject({ output: "ready\r\n", finalAnswer: "ready" });
+});
+
+it("keeps Claude tool arguments, tool output and thinking out of chat", () => {
+  const stream = new AgentOutput("claude");
+  stream.feed(JSON.stringify({ type: "assistant", message: { content: [
+    { type: "thinking", thinking: "private" },
+    { type: "text", text: "Looking up the files" },
+    { type: "tool_use", id: "read", name: "Read", input: { path: "private.txt" } },
+  ] } }) + "\n");
+  stream.feed('{"type":"user","message":{"content":[{"type":"tool_result","content":"file contents"}]}}\n');
+  stream.feed('{"type":"result","result":"Done"}\n');
+  expect(stream.result.output).toBe("Looking up the files\r\nRead\r\nDone\r\n");
+  expect(stream.result.acp).toBeUndefined();
 });

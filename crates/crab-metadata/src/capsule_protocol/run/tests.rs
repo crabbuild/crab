@@ -311,8 +311,14 @@ fn mixed_level_compaction_preserves_capsules_and_complete_member_admission() {
             .collect::<Vec<_>>();
         let expected_admission =
             CapsuleRunAdmission::from_member_oids(&member_oids, member_oids.len()).unwrap();
-        let expected =
-            CapsuleRun::encode(count.ilog2() as u8, capsules, Some(expected_admission)).unwrap();
+        let expected = CapsuleRun::encode(
+            count.ilog2() as u8,
+            capsules,
+            Some(expected_admission),
+            Default::default(),
+            None,
+        )
+        .unwrap();
         let mut runs = vec![CapsuleRun::compact(leaves[..count / 2].to_vec()).unwrap()];
         runs.extend_from_slice(&leaves[count / 2..]);
         let compacted = CapsuleRun::compact(runs).unwrap();
@@ -660,4 +666,44 @@ fn large_visibility_control_is_detached_from_bounded_footer() {
         1
     );
     assert_eq!(run.verified_controls().unwrap().1, controls);
+}
+
+#[cfg(feature = "storage")]
+#[test]
+fn bundles_bind_previous_bodies_without_changing_admission_or_capsule_identity() {
+    use crate::capsule_protocol::{CapsulePointer, RefHistory};
+    let leaves = ['2', '3', '4'].map(|id| CapsuleRun::leaf(capsule('1', id)).unwrap());
+    let mut history = RefHistory::default();
+    history.0.insert(
+        "refs/heads/main".into(),
+        leaves
+            .iter()
+            .map(|leaf| {
+                CapsulePointer::new(
+                    leaf.hash(),
+                    leaf.bytes().len() as u64,
+                    leaf.control_offset(),
+                    leaf.control_size(),
+                    leaf.footer_hash(),
+                    leaf.level(),
+                    leaf.transaction_ids(),
+                    leaf.newest_base_root_digest(),
+                )
+                .unwrap()
+            })
+            .collect(),
+    );
+    assert!(RunBundle::collect(&history, 3, |_, _| Some(leaves[0].bytes().clone())).is_none());
+    let bundle =
+        RunBundle::collect(&history, 3, |i, _| Some(leaves[3 - i].bytes().clone())).unwrap();
+    let next = capsule('1', '5');
+    let members = Some(vec![vec![[5; 20]]]);
+    let run = CapsuleRun::linked_leaf(next.clone(), members, history, Some(bundle)).unwrap();
+    assert_eq!(run.capsules(), &[next]);
+    let decoded = CapsuleRun::decode(run.bytes().clone()).unwrap();
+    let (control, _) = decoded.verified_controls().unwrap();
+    assert_eq!(control.admission, run.admission);
+    let mut bytes = run.bytes().to_vec();
+    bytes[run.footer.bundle.unwrap().offset as usize] ^= 1;
+    assert!(CapsuleRun::decode(bytes.into()).is_err());
 }

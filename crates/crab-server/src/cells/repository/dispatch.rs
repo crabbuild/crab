@@ -55,6 +55,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == file_commands::Freeze::ID
         || id == file_commands::FreezeIceberg::ID
         || id == git_publication::Decide::ID
+        || id == git_publication::DecideBatch::ID
         || id == git_publication::Finish::ID
         || id == git_publication::ReserveRoot::ID
         || id == git_publication::ReleaseRoot::ID;
@@ -98,6 +99,9 @@ pub(in crate::cells) fn dispatch_mutation(
         search::index::ensure_ready(context)?;
     }
     let result = match id {
+        git_publication::DecideBatch::ID => {
+            invoke_mutation::<git_publication::DecideBatch>(context, input)
+        }
         git_publication::Decide::ID => invoke_mutation::<git_publication::Decide>(context, input),
         git_publication::Finish::ID => invoke_mutation::<git_publication::Finish>(context, input),
         git_publication::ReserveRoot::ID => {
@@ -512,6 +516,10 @@ pub(in crate::cells) fn dispatch_read(
     match id {
         asset_retention::List::ID => invoke_read::<asset_retention::List>(context, input),
         asset_retention::Baseline::ID => invoke_read::<asset_retention::Baseline>(context, input),
+        git_publication::Admit::ID => invoke_read::<git_publication::Admit>(context, input),
+        git_publication::GetPending::ID => {
+            invoke_read::<git_publication::GetPending>(context, input)
+        }
         git_publication::Get::ID => invoke_read::<git_publication::Get>(context, input),
         git_publication::BillingPosition::ID => {
             invoke_read::<git_publication::BillingPosition>(context, input)
@@ -786,6 +794,7 @@ pub(in crate::cells) fn dispatch_read(
         deploy_tokens::List::ID => invoke_read::<deploy_tokens::List>(context, input),
         deploy_tokens::Verify::ID => invoke_read::<deploy_tokens::Verify>(context, input),
         webhooks::View::ID => invoke_read::<webhooks::View>(context, input),
+        webhooks::HasSubscribers::ID => invoke_read::<webhooks::HasSubscribers>(context, input),
         webhooks::HasWork::ID => invoke_read::<webhooks::HasWork>(context, input),
         webhooks::Current::ID => invoke_read::<webhooks::Current>(context, input),
         webhooks::QueueStats::ID => invoke_read::<webhooks::QueueStats>(context, input),

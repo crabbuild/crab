@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crab_metadata::capsule_protocol::{
     CapsuleRefHead, CapsuleTransactionRecord, CapsuleTransactionStatus, MAX_CAPSULE_REF_HEADS,
-    RepositoryRoot, RootRecord, RootSnapshot, capsule_ref_name_key, load_root,
-    materialize_visible_ref_heads,
+    RepositoryRoot, RootRecord, RootSnapshot, load_root, materialize_ref_tips,
 };
 use crab_read::{
     ReadError,
@@ -375,10 +374,10 @@ impl Projection {
         // live. Both roots must resolve the same refs at the fenced sequence.
         let heads: Vec<_> = heads.values().cloned().collect();
         let inactive = BTreeSet::new();
-        let old_refs = materialize_visible_ref_heads(old, &heads, &inactive)
-            .map_err(Error::PublicationRecord)?;
-        let new_refs = materialize_visible_ref_heads(new, &heads, &inactive)
-            .map_err(Error::PublicationRecord)?;
+        let old_refs =
+            materialize_ref_tips(old, &heads, &inactive).map_err(Error::PublicationRecord)?;
+        let new_refs =
+            materialize_ref_tips(new, &heads, &inactive).map_err(Error::PublicationRecord)?;
         if old_refs.refs != new_refs.refs || old_refs.peeled_refs != new_refs.peeled_refs {
             return Err(Error::Reconcile);
         }
@@ -556,54 +555,49 @@ impl Publication {
         }
         let inactive = BTreeSet::new();
         let active = BTreeSet::from([self.activation.clone()]);
-        changes
-            .into_iter()
-            .map(|(name, encoded)| {
-                let prepared = decode_head(&name, &encoded)?;
-                let after = prepared.visible(&active);
-                if prepared.ref_epoch() != root.ref_epoch()
-                    || prepared.prepared_activation_id() != Some(self.activation.as_str())
-                    || after.transaction_id() != Some(self.transaction_id.as_str())
-                {
-                    return Err(Error::Reconcile);
-                }
-                let initial;
-                let prior = if let Some(head) = heads.get(&name) {
-                    head
-                } else {
-                    initial = CapsuleRefHead::from_root(
-                        &name,
-                        root.ref_epoch().to_owned(),
-                        root.refs().get(&name).cloned(),
-                        root.peeled_refs().get(&name).cloned(),
-                    )
-                    .map_err(Error::PublicationRecord)?;
-                    &initial
-                };
-                let path = repository
-                    .layout
-                    .capsule_ref_head_path(&capsule_ref_name_key(&name));
-                let before = crab_write::capsule_protocol::ref_state_at_checkpoint(
-                    root,
+        let mut updated = Vec::with_capacity(changes.len());
+        for (name, encoded) in changes {
+            let prepared = decode_head(&name, &encoded)?;
+            let after = prepared.visible(&active);
+            if prepared.ref_epoch() != root.ref_epoch()
+                || prepared.prepared_activation_id() != Some(self.activation.as_str())
+                || after.transaction_id() != Some(self.transaction_id.as_str())
+            {
+                return Err(Error::Reconcile);
+            }
+            let initial;
+            let prior = if let Some(head) = heads.get(&name) {
+                head
+            } else {
+                initial = CapsuleRefHead::from_root(
                     &name,
-                    prior.visible(&inactive).clone(),
-                    &path,
+                    root.ref_epoch().to_owned(),
+                    root.refs().get(&name).cloned(),
+                    root.peeled_refs().get(&name).cloned(),
                 )
+                .map_err(Error::PublicationRecord)?;
+                &initial
+            };
+            let before = prior
+                .visible(&inactive)
+                .clone()
+                .linked_base(&repository.layout, root, &name)
+                .await
                 .map_err(Error::PublicationFrontier)?;
-                if prior.prepared_activation_id().is_some()
-                    || prior.ref_epoch() != root.ref_epoch()
-                    || &before != prepared.visible(&inactive)
-                {
-                    return Err(Error::Reconcile);
-                }
-                let next = prepared
-                    .commit(after.clone())
-                    .map_err(Error::PublicationRecord)?;
-                let bytes = next.encode().map_err(Error::PublicationRecord)?.to_vec();
-                heads.insert(name.clone(), next);
-                Ok((name, bytes))
-            })
-            .collect()
+            if prior.prepared_activation_id().is_some()
+                || prior.ref_epoch() != root.ref_epoch()
+                || &before != prepared.visible(&inactive)
+            {
+                return Err(Error::Reconcile);
+            }
+            let next = prepared
+                .commit(after.clone())
+                .map_err(Error::PublicationRecord)?;
+            let bytes = next.encode().map_err(Error::PublicationRecord)?.to_vec();
+            heads.insert(name.clone(), next);
+            updated.push((name, bytes));
+        }
+        Ok(updated.into_iter().unzip())
     }
 }
 

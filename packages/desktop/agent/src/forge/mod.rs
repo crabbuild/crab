@@ -62,6 +62,13 @@ pub trait Forge: Send + Sync {
     /// Get the timeline (comments + reviews) for a PR.
     async fn get_pr_timeline(&self, pr_number: u64) -> Result<Vec<PrTimelineEntry>>;
 
+    /// Load unresolved review threads from a forge with authoritative resolution state.
+    async fn unresolved_threads(&self, _number: u64) -> Result<serde_json::Value> {
+        Err(crate::AgentError::Other(
+            "This forge does not provide review thread status.".into(),
+        ))
+    }
+
     /// Get inline (line-level) review comments for a PR.
     async fn get_pr_review_comments(&self, pr_number: u64) -> Result<Vec<PrInlineComment>>;
 }

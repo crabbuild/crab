@@ -49,7 +49,7 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   for details and keep the internal listener on loopback.
 - Cellar 0.3.0 serializes reload capture with checkpoint work. Reload therefore
   keeps only the database position already uploaded to object storage.
-- In 0.3.0 a detached effect uses one cancellation-aware join. Node renewal
+- A detached effect uses one cancellation-aware join. Node renewal
   timeouts distinguish preparation from a submitted conditional write.
   A submitted write may commit after timeout. Cellar must reconcile it
   before relying on the new lease.

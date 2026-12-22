@@ -22,7 +22,8 @@ class MockChannel extends EventEmitter {
     if (cb) cb(null);
     return true;
   }
-  end = vi.fn();
+  writableEnded = false;
+  end = vi.fn(() => { this.writableEnded = true; });
 
   /** Cast to ClientChannel for type-safe usage in tests. */
   asChannel(): ClientChannel {
@@ -120,6 +121,23 @@ describe("parseRepoId", () => {
 });
 
 describe("RpcRouter — routing logic", () => {
+  it("rejects late repository cleanup after EOF while draining outstanding replies", async () => {
+    const { router, sessionManager } = createRouter();
+    const channel = new MockChannel();
+    sessionManager.setStatus("server", "connected");
+    sessionManager.setConnection("server", channel);
+    router.attachChannel("server", channel.asChannel());
+    const repo_id = "ssh://server/repo";
+    const opening = router.sendToRemoteAgent("server", "open_local", { repo_id });
+    sessionManager.setStatus("server", "disconnecting");
+    channel.end();
+    const cleanup = router.retireRepository("server", repo_id);
+    expect(channel.written).toHaveLength(1);
+    await expect(cleanup).rejects.toThrow("SSH agent channel is closing");
+    simulateResponse(channel, JSON.parse(channel.written[0]).id, { repo_id });
+    await expect(opening).resolves.toEqual({ repo_id });
+  });
+
   it("metadata joins its repository's replay while control bypasses admission", async () => {
     const sm = new MockSessionManager();
     const channel = new MockChannel();

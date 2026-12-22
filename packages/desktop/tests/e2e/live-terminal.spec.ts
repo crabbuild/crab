@@ -308,7 +308,9 @@ async function liveTerminal(interactiveAgent?: "codex" | "claude") {
     git(repo, "add", "marker.txt");
     writeFileSync(path.join(repo, "marker.txt"), "unstaged");
     await run(cli + "show changes");
-    await page.getByRole("button", { name: "Ask agent", exact: true }).first().click();
+    await page.getByRole("button", { name: "Ask about staged changes", exact: true }).click();
+    await page.locator("[data-agent-composer]").getByRole("button", { name: "Run options" }).click();
+    await page.getByRole("button", { name: "Agent terminal presets", exact: true }).click();
     await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();
     await page.getByRole("menuitem", { name: /Start .*Claude/ }).click();
     const task = page.getByRole("dialog", { name: /Task for claude/ });

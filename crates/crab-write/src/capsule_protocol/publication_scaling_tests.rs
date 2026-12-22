@@ -349,3 +349,317 @@ async fn multi_ref_preparation_bounds_reads_and_preserves_exact_ref_order() {
         );
     }
 }
+
+async fn branch_moves(
+    router: &StoreLayout<Store>,
+    count: usize,
+) -> Vec<PreparedCapsulePublication> {
+    let initial = prepared_refs(router, count).await;
+    let base = publish_prepared(router, initial).await.unwrap();
+    let mut moves = Vec::new();
+    for index in 0..count {
+        let edit = CapsuleRefEdit::new(
+            format!("refs/heads/agent-{index:04}"),
+            Some(format!("{:040x}", index + 2)),
+            Some(format!("{:040x}", index + 100)),
+            None,
+        );
+        let transaction = CapsuleTransaction::for_plan_attempt(
+            base.record().digest(),
+            &format!("{:064x}", index + 1),
+            vec![edit],
+        )
+        .unwrap();
+        let capsule = super::tests::capsule(&transaction);
+        moves.push(
+            prepare_publication(router, base.clone(), &transaction, capsule)
+                .await
+                .unwrap(),
+        );
+    }
+    moves
+}
+
+#[tokio::test]
+async fn branch_group_writes_one_activation_and_marker_and_replays_after_commit() {
+    let observer = Arc::new(ConcurrentWrites::default());
+    let store = Store::new(Arc::new(InMemory::new())).with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/group".to_owned());
+    let moves = branch_moves(&router, 4).await;
+    let descriptors = moves
+        .iter()
+        .map(|item| item.coordinated_publication().unwrap())
+        .collect::<Vec<_>>();
+    observer.total.store(0, Ordering::Relaxed);
+    publish_authorized_group(&router, &Default::default(), moves)
+        .await
+        .unwrap();
+    // One intent and one head per member, plus prepare, visibility CAS and marker.
+    assert_eq!(
+        observer.total.load(Ordering::Relaxed),
+        2 * descriptors.len() + 3
+    );
+    repair_authorized_group(&router, &descriptors)
+        .await
+        .unwrap();
+    let mut activations = std::collections::BTreeSet::new();
+    for index in 1..=4 {
+        let receipt = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
+            router.store(),
+            &router,
+            &format!("{index:064x}"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        activations.insert(receipt.committed_activation_id().to_owned());
+    }
+    assert_eq!(activations.len(), 1);
+}
+
+#[tokio::test]
+async fn conflicting_group_head_aborts_every_member_and_repair_rebinds_the_plans() {
+    let router = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repositories/conflict".to_owned(),
+    );
+    let mut moves = branch_moves(&router, 3).await;
+    let descriptors = moves
+        .iter()
+        .map(|item| item.coordinated_publication().unwrap())
+        .collect::<Vec<_>>();
+    let base = moves[0].base.clone();
+    moves[0].refs[0].original.etag = Some(ETag {
+        e_tag: Some("obsolete".to_owned()),
+        version: None,
+    });
+    assert!(
+        publish_authorized_group(&router, &Default::default(), moves)
+            .await
+            .is_err()
+    );
+    for index in 0..3 {
+        let snapshot = read_ref_head(
+            &router,
+            base.record().root(),
+            &format!("refs/heads/agent-{index:04}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            snapshot.visible.oid(),
+            Some(format!("{:040x}", index + 2).as_str())
+        );
+    }
+    repair_authorized_group(&router, &descriptors)
+        .await
+        .unwrap();
+    repair_authorized_group(&router, &descriptors)
+        .await
+        .unwrap();
+    let mut activations = std::collections::BTreeSet::new();
+    for index in 1..=3 {
+        let receipt = crab_metadata::capsule_protocol::read_capsule_plan_receipt(
+            router.store(),
+            &router,
+            &format!("{index:064x}"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_ne!(receipt.activation_id(), receipt.committed_activation_id());
+        activations.insert(receipt.committed_activation_id().to_owned());
+    }
+    assert_eq!(activations.len(), 1);
+}
+
+#[tokio::test]
+async fn single_branch_decision_preserves_replay_without_an_eager_terminal_receipt() {
+    let observer = Arc::new(ConcurrentWrites::default());
+    let store = Store::new(Arc::new(InMemory::new())).with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/one".to_owned());
+    let moves = branch_moves(&router, 1).await;
+    let descriptor = moves[0].coordinated_publication().unwrap();
+    let plan = format!("{:064x}", 1);
+    observer.total.store(0, Ordering::Relaxed);
+    publish_authorized_group(&router, &Default::default(), moves)
+        .await
+        .unwrap();
+    assert_eq!(observer.total.load(Ordering::Relaxed), 5);
+    assert!(matches!(
+        router
+            .store()
+            .head(&router.capsule_plan_receipt_path(&plan))
+            .await,
+        Err(StorageError::NotFound { .. })
+    ));
+    let receipt =
+        crab_metadata::capsule_protocol::read_capsule_plan_receipt(router.store(), &router, &plan)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(receipt.committed_activation_id(), descriptor.activation_id);
+    let repaired = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
+        router.store(),
+        &router,
+        &plan,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        repaired.transaction().id().unwrap(),
+        descriptor.transaction_id
+    );
+    router
+        .store()
+        .head(&router.capsule_plan_receipt_path(&plan))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn managed_updates_preserve_linked_history_beyond_the_frontier_limit() {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let router = StoreLayout::new(store, "repositories/background".to_owned());
+    let initial = prepared_refs(&router, 1).await;
+    let base = publish_prepared(&router, initial).await.unwrap();
+    let limit = crab_metadata::capsule_protocol::MAX_CAPSULE_REF_FRONTIER;
+    for i in 1..=limit {
+        let edit = CapsuleRefEdit::new(
+            "refs/heads/agent-0000",
+            Some(format!("{:040x}", i + 1)),
+            Some(format!("{:040x}", i + 2)),
+            None,
+        );
+        let transaction = CapsuleTransaction::for_plan_attempt(
+            base.record().digest(),
+            &format!("{i:064x}"),
+            vec![edit],
+        )
+        .unwrap();
+        let prepared = prepare_group_member(
+            &router,
+            &Default::default(),
+            base.clone(),
+            &transaction,
+            super::tests::capsule(&transaction),
+        )
+        .await
+        .unwrap();
+        let state = prepared.refs[0].candidate.visible(&Default::default());
+        assert_eq!(state.linked_leaf_hint(), (i + 1) as u64);
+        assert!(prepared.refs[0].candidate.encode().unwrap().len() <= 4096);
+        publish_authorized_group(&router, &Default::default(), vec![prepared])
+            .await
+            .unwrap();
+    }
+    let head = read_ref_head(&router, base.record().root(), "refs/heads/agent-0000")
+        .await
+        .unwrap();
+    let runs = head
+        .visible
+        .suffix(&router, "refs/heads/agent-0000", None)
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), limit + 1);
+    assert_eq!(
+        head.visible.oid(),
+        Some(format!("{:040x}", limit + 2).as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decision_preparation_overlaps_intents_without_publishing_on_a_conflict() {
+    let observer = Arc::new(ConcurrentWrites::default());
+    let backend = ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_put_per_call: Duration::from_millis(5),
+            ..Default::default()
+        },
+    );
+    let store = Store::new(Arc::new(backend)).with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/intent-conflict".to_owned());
+    let moves = branch_moves(&router, 2).await;
+    let base = moves[0].base.clone();
+    let path = router.capsule_plan_intent_path(moves[0].transaction.plan_id().unwrap());
+    router
+        .store()
+        .put(&path, Bytes::from_static(b"conflict"))
+        .await
+        .unwrap();
+    observer.maximum.store(0, Ordering::Relaxed);
+    assert!(
+        publish_authorized_group(&router, &Default::default(), moves)
+            .await
+            .is_err()
+    );
+    assert_eq!(observer.maximum.load(Ordering::Relaxed), 3);
+    assert_eq!(observer.active.load(Ordering::Relaxed), 0);
+    for index in 0..2 {
+        let snapshot = read_ref_head(
+            &router,
+            base.record().root(),
+            &format!("refs/heads/agent-{index:04}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            snapshot.visible.oid(),
+            Some(format!("{:040x}", index + 2).as_str())
+        );
+    }
+}
+
+#[tokio::test]
+async fn confirmed_group_reuses_only_terminal_evidence_and_rereads_the_branch() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let reads = count.clone();
+    let store =
+        Store::new(Arc::new(InMemory::new())).with_read_request_observer(Arc::new(move |_| {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }));
+    let router = StoreLayout::new(store, "repositories/confirmed".to_owned());
+    let moves = branch_moves(&router, 2).await;
+    let recent = CommittedActivations::default();
+    let base = publish_authorized_group(&router, &recent, moves)
+        .await
+        .unwrap();
+    let edit = CapsuleRefEdit::new(
+        "refs/heads/agent-0000",
+        Some(format!("{:040x}", 100)),
+        Some(format!("{:040x}", 200)),
+        None,
+    );
+    let prepare = async |selection: &CommittedActivations| {
+        let transaction = CapsuleTransaction::for_plan_attempt(
+            base.record().digest(),
+            &"f".repeat(64),
+            vec![edit.clone()],
+        )
+        .unwrap();
+        count.store(0, Ordering::Relaxed);
+        let prepared = prepare_group_member(
+            &router,
+            selection,
+            base.clone(),
+            &transaction,
+            super::tests::capsule(&transaction),
+        )
+        .await
+        .unwrap();
+        assert!(prepared.refs[0].original.etag.is_some());
+        count.load(Ordering::Relaxed)
+    };
+    // InMemory lacks a provider checksum. Count the immutable leaf readback
+    // as well as the branch GET and both cold transaction evidence reads.
+    let leaf_readback = 1;
+    assert_eq!(prepare(&recent).await, leaf_readback + 1);
+    assert_eq!(
+        prepare(&CommittedActivations::default()).await,
+        leaf_readback + 3
+    );
+    recent.select(&router, vec![]);
+    assert_eq!(prepare(&recent).await, leaf_readback + 3);
+}

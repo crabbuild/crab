@@ -1,3 +1,4 @@
+import { ContextActions } from "@/components/AgentComposer";
 import type { SelectedLineRange } from "@pierre/diffs";
 import { Button } from "@/components/ui/button";
 import {
@@ -233,15 +234,19 @@ function HunkBlock({
 
   return (
     <div className="border-b border-border">
-      <HunkToolbar
-        hunkNumber={hunkNumber}
-        hunkCount={hunkCount}
-        header={header}
-        staged={staged}
-        onStage={onStage}
-        onUnstage={onUnstage}
-        onDiscard={onDiscard}
-      />
+      <div className="flex flex-wrap items-center justify-between gap-1 bg-card">
+        <HunkToolbar
+          hunkNumber={hunkNumber}
+          hunkCount={hunkCount}
+          header={header}
+          staged={staged}
+          onStage={onStage}
+          onUnstage={onUnstage}
+          onDiscard={onDiscard}
+        />
+        <ContextActions label="Ask about hunk" source={() => ({ path: hunk.path, text: subPatch,
+          label: (staged ? "Staged" : "Unstaged") + " · " + hunk.path + " · " + header })} />
+      </div>
       <div className="bg-background">
         <PatchDiff
           patch={subPatch}

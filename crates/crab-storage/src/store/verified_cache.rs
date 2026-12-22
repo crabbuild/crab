@@ -1,4 +1,4 @@
-//! Process-local retention for small verified ranges and identity-bound bodies.
+//! Verified range retention and process-local reuse of identity-bound bodies.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -29,7 +29,10 @@ const ENTRY_OVERHEAD_BYTES: usize = 2 * size_of::<Key>() + size_of::<Body>() + 6
 /// verified again before use. Retention is disposable: reads never fail
 /// because an entry is missing or the cache is unavailable.
 #[derive(Clone)]
-pub struct VerifiedReadCache(Arc<Mutex<Entries>>);
+pub struct VerifiedReadCache {
+    entries: Arc<Mutex<Entries>>,
+    capsules: Option<Path>,
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -42,6 +45,7 @@ struct Key {
 enum Unit {
     Range(Range<u64>),
     Listed([u8; 32]),
+    Capsule,
 }
 
 #[derive(Clone)]
@@ -62,17 +66,27 @@ impl VerifiedReadCache {
     /// Retain at most `capacity` bytes, evicting the least recently used entries.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
-        Self(Arc::new(Mutex::new(Entries {
-            capacity,
-            bytes: 0,
-            tick: 0,
-            values: HashMap::new(),
-            recency: BTreeMap::new(),
-        })))
+        Self {
+            entries: Arc::new(Mutex::new(Entries {
+                capacity,
+                bytes: 0,
+                tick: 0,
+                values: HashMap::new(),
+                recency: BTreeMap::new(),
+            })),
+            capsules: None,
+        }
+    }
+
+    /// Allow direct fetches to reuse verified ranges in the attached local capsule cache.
+    #[must_use]
+    pub fn with_local_capsules(mut self, repository: &str) -> Self {
+        self.capsules = Some(Path::from(format!("{repository}/v2/capsules")));
+        self
     }
 
     fn get(&self, key: &Key) -> Option<Body> {
-        let mut entries = self.0.lock().ok()?;
+        let mut entries = self.entries.lock().ok()?;
         let entries = &mut *entries;
         let (tick, body) = entries.values.get_mut(key)?;
         entries.tick += 1;
@@ -84,7 +98,7 @@ impl VerifiedReadCache {
 
     fn insert(&self, key: Key, bytes: &Bytes, receipt: Option<ETag>) {
         let cost = weight(&key, bytes.len(), receipt.as_ref());
-        let Ok(mut entries) = self.0.lock() else {
+        let Ok(mut entries) = self.entries.lock() else {
             return;
         };
         if cost > entries.capacity {
@@ -117,13 +131,179 @@ impl VerifiedReadCache {
     }
 
     fn remove(&self, key: &Key) {
-        if let Ok(mut entries) = self.0.lock() {
+        if let Ok(mut entries) = self.entries.lock() {
             entries.remove(key);
         }
     }
 }
 
+// A shared leaf can be reached concurrently through several ref histories.
+// Reserve once per key, including failed attempts, to bound sparse read-ahead.
+pub(super) struct CapsuleReads {
+    fetch: bool,
+    remaining: usize,
+    bodies: HashMap<Key, (u64, CapsuleCell)>,
+}
+
+type CapsuleCell = Arc<tokio::sync::OnceCell<Bytes>>;
+
+fn reserve(cache: &Mutex<CapsuleReads>, key: Key, size: u64) -> crate::Result<Option<CapsuleCell>> {
+    let Ok(mut cache) = cache.lock() else {
+        return Ok(None);
+    };
+    if let Some((expected, cell)) = cache.bodies.get(&key) {
+        if *expected != size {
+            return Err(StorageError::CorruptObject {
+                path: key.path.to_string(),
+                reason: "conflicting lengths for the same immutable capsule".into(),
+            });
+        }
+        return Ok(Some(Arc::clone(cell)));
+    }
+    let Some(remaining) = cache
+        .remaining
+        .checked_sub(weight(&key, size as usize, None))
+    else {
+        return Ok(None);
+    };
+    cache.remaining = remaining;
+    let cell = CapsuleCell::default();
+    cache.bodies.insert(key, (size, Arc::clone(&cell)));
+    Ok(Some(cell))
+}
+
+impl crate::StoreLayout<Store> {
+    /// Seed only the fetch-local cache. Derive the key from the bytes, never from a
+    /// bundle's claim. Normal lookup still checks authority and the selected pointer.
+    pub fn retain_bundled_capsule(&self, bytes: &[u8]) -> crate::Result<()> {
+        let store = self.store();
+        let Some(cache) = &store.capsule_reads else {
+            return Ok(());
+        };
+        if !store.accepts_capsule_bundles() || bytes.len() > 1024 * 1024 {
+            return Ok(());
+        }
+        let path = self.capsule_path(blake3::hash(bytes).to_hex().as_str());
+        if let Some(key) = store.capsule_key(&path)
+            && let Some(cell) = reserve(cache, key, bytes.len() as u64)?
+            && cell.get().is_none()
+        {
+            let _ = cell.set(Bytes::copy_from_slice(bytes));
+        }
+        Ok(())
+    }
+
+    /// Coalesce history, admission, index and payload reads for small immutable runs.
+    /// The caller still validates each requested section against its descriptor.
+    pub fn retain_capsule<'a>(
+        &'a self,
+        hash: &'a str,
+        size: u64,
+    ) -> BoxFuture<'a, crate::Result<()>> {
+        // This path is nested inside buffered ref walks on the push stack.
+        Box::pin(async move {
+            let store = self.store();
+            let Some(cache) = &store.capsule_reads else {
+                return Ok(());
+            };
+            // Bundled fetches can coalesce medium runs too. The same total
+            // reservation bounds all originals and expanded copies together.
+            if size > 1024 * 1024 && (size > 5 * 1024 * 1024 || !store.accepts_capsule_bundles()) {
+                return Ok(());
+            }
+            let path = self.capsule_path(hash);
+            let Some(key) = store.capsule_key(&path) else {
+                return Ok(());
+            };
+            store.check_cached_read(&path).await?;
+            let Some(cell) = reserve(cache, key, size)? else {
+                return Ok(());
+            };
+            // A cancelled or failed initializer leaves the cell empty. Never
+            // publish a slice of a rejected body to another reader.
+            cell.get_or_try_init(|| async {
+                let (bytes, _) = store.get_with_etag_bounded(&path, size).await?;
+                if bytes.len() as u64 != size || blake3::hash(&bytes).to_hex().as_str() != hash {
+                    return Err(StorageError::CorruptObject {
+                        path: path.to_string(),
+                        reason: "capsule body does not match its immutable pointer".into(),
+                    });
+                }
+                Ok(Bytes::copy_from_slice(&bytes))
+            })
+            .await?;
+            Ok(())
+        })
+    }
+}
+
 impl Store {
+    /// Retain small hash-verified runs for one fetch or maintenance operation.
+    #[must_use]
+    pub fn with_capsule_read_ahead(self) -> Self {
+        self.read_ahead(false)
+    }
+
+    /// Fetch may use byte-identical copies. Maintenance must verify primary objects.
+    #[must_use]
+    pub fn with_fetch_read_ahead(self) -> Self {
+        self.read_ahead(true)
+    }
+
+    fn read_ahead(mut self, fetch: bool) -> Self {
+        self.capsule_reads = Some(Arc::new(Mutex::new(CapsuleReads {
+            fetch,
+            remaining: 64 * 1024 * 1024,
+            bodies: HashMap::new(),
+        })));
+        self
+    }
+
+    /// Whether this operation can consume optional immutable copies.
+    pub fn accepts_capsule_bundles(&self) -> bool {
+        self.capsule_reads
+            .as_ref()
+            .is_some_and(|cache| cache.lock().is_ok_and(|c| c.fetch))
+    }
+
+    fn capsule_key(&self, path: &Path) -> Option<Key> {
+        if self.cdn.is_some() {
+            return None;
+        }
+        self.transport_key(path, Unit::Capsule)
+    }
+
+    // The conditional create proved these exact bytes at the origin. Bind
+    // them to a content address too, so no mutable key can seed range reads.
+    pub(super) fn retain_uploaded_capsule(&self, path: &Path, bytes: &Bytes) {
+        if let Some(cache) = &self.verified_reads
+            && bytes.len() as u64 <= MAX_UNIT_BYTES
+            && let Some(key) = self.capsule_key(path)
+            && path.filename() == Some(blake3::hash(bytes).to_hex().as_str())
+        {
+            cache.insert(key, bytes, None);
+        }
+    }
+
+    /// Return a hash-verified body retained by this operation after checking current authority.
+    /// Consumers must still validate their own source size and section descriptors.
+    pub async fn retained_capsule(&self, path: &Path) -> crate::Result<Option<Bytes>> {
+        let Some(cache) = &self.capsule_reads else {
+            return Ok(None);
+        };
+        let Some(key) = self.capsule_key(path) else {
+            return Ok(None);
+        };
+        let bytes = cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.bodies.get(&key)?.1.get().cloned());
+        if bytes.is_some() {
+            self.check_cached_read(path).await?;
+        }
+        Ok(bytes)
+    }
+
     /// Retain small verified ranges and identity-bound bodies from this store and its clones.
     ///
     /// Only reads with a bound transport target are retained. CDN routes keep
@@ -208,7 +388,7 @@ impl Store {
         })
     }
 
-    /// Verify bytes retained for one exact immutable range.
+    /// Verify an exact immutable range from a retained range or verified capsule.
     ///
     /// Returns `None` when nothing is retained or the retained bytes no longer
     /// verify; the caller then reads the origin and calls
@@ -224,19 +404,36 @@ impl Store {
         F: Fn(Bytes) -> Fut,
         Fut: Future<Output = std::result::Result<T, E>>,
     {
-        let Some((cache, key)) = self.verified_read_key(path, range) else {
+        let Some((cache, key)) = self.verified_read_key(path, range.clone()) else {
             return Ok(None);
         };
         self.check_cached_read(path).await?;
-        let Some(Body { bytes, .. }) = cache.get(&key) else {
-            return Ok(None);
-        };
-        if let Ok(value) = verify(bytes).await {
-            return Ok(Some(value));
+        if let Some(Body { bytes, .. }) = cache.get(&key) {
+            if let Ok(value) = verify(bytes).await {
+                return Ok(Some(value));
+            }
+            cache.remove(&key);
+        } else if let Some(capsule) = self.capsule_key(path)
+            && let Some(body) = cache.get(&capsule)
+            && range.end <= body.bytes.len() as u64
+        {
+            let section = body.bytes.slice(range.start as usize..range.end as usize);
+            if let Ok(value) = verify(section).await {
+                return Ok(Some(value));
+            }
+            cache.remove(&capsule);
+        } else if let Some((local, digest, length)) = self.local_capsule(cache, &key)
+            && let Some(bytes) = local.read(&digest, length).await
+            && bytes.len() as u64 == length
+        {
+            // Loading a local batch can outlive the grant checked above.
+            self.check_cached_read(path).await?;
+            if let Ok(value) = verify(bytes.clone()).await {
+                cache.insert(key, &bytes, None);
+                return Ok(Some(value));
+            }
         }
-        // Retained bytes passed an earlier verifier; a different verdict now
-        // must not mask the origin's answer.
-        cache.remove(&key);
+        // A failed proof always falls through to the authoritative origin.
         Ok(None)
     }
 
@@ -262,9 +459,40 @@ impl Store {
             .map(|entry| (entry, bytes.clone()));
         let value = verify(bytes).await?;
         if let Some(((cache, key), bytes)) = retained {
+            if let Some((local, digest, _)) = self.local_capsule(cache, &key) {
+                local.retain(&digest, &bytes).await;
+            }
             cache.insert(key, &bytes, None);
         }
         Ok(value)
+    }
+
+    // Only immutable capsule ranges cross sessions. CDN readers have their
+    // own viewer check and namespace. Never persist a listed body's receipt.
+    fn local_capsule(
+        &self,
+        cache: &VerifiedReadCache,
+        key: &Key,
+    ) -> Option<(&dyn crate::cdn::CapsuleControlCache, blake3::Hash, u64)> {
+        let local = self.capsule_control_cache.as_deref()?;
+        let Unit::Range(range) = &key.unit else {
+            return None;
+        };
+        if self.cdn.is_some() || !key.path.prefix_matches(cache.capsules.as_ref()?) {
+            return None;
+        }
+        let mut digest = blake3::Hasher::new_derive_key("Crab direct capsule range v1");
+        digest.update(&key.transport.1);
+        if let Some(namespace) = self.authorized_cache_namespace() {
+            digest.update(b"view");
+            digest.update(namespace);
+        } else {
+            digest.update(b"direct");
+        }
+        digest.update(&range.start.to_be_bytes());
+        digest.update(&range.end.to_be_bytes());
+        digest.update(key.path.as_ref().as_bytes());
+        Some((local, digest.finalize(), range.end - range.start))
     }
 
     fn verified_read_key(
@@ -281,16 +509,17 @@ impl Store {
 
     fn cache_key(&self, path: &Path, unit: Unit) -> Option<(&VerifiedReadCache, Key)> {
         let cache = self.verified_reads.as_ref()?;
+        Some((cache, self.transport_key(path, unit)?))
+    }
+
+    fn transport_key(&self, path: &Path, unit: Unit) -> Option<Key> {
         // Routed and staged prefixes carry no transport proof.
         let target = self.read_prefix_target_identity(path)?;
-        Some((
-            cache,
-            Key {
-                transport: (self.immutable_cache_identity, *target),
-                path: path.clone(),
-                unit,
-            },
-        ))
+        Some(Key {
+            transport: (self.immutable_cache_identity, *target),
+            path: path.clone(),
+            unit,
+        })
     }
 }
 

@@ -1014,6 +1014,23 @@ fn external_thin_pack_retains_a_delta_without_materializing_its_base() {
 }
 
 #[test]
+fn buffered_pack_slices_share_one_response_limit() {
+    let entry = |data: &[u8]| valid_packed_entry(blob_oid(data), Header::Blob, data, None);
+    let first = entry(b"first");
+    let second = entry(b"second");
+    let maximum = 12 + first.bytes.len() as u64 + second.bytes.len() as u64 + 20 - 1;
+    let cancel = CancellationToken::new();
+    let (writer, _) = PackWriter::new(2, maximum)
+        .unwrap()
+        .write_entries(vec![first], HashMap::new(), &cancel)
+        .unwrap();
+    assert!(matches!(
+        writer.write_entries(vec![second], HashMap::new(), &cancel),
+        Err(Error::LimitExceeded { .. })
+    ));
+}
+
+#[test]
 fn pack_writer_accepts_a_ref_delta_before_its_base() {
     let base_data = b"hello world";
     let target_data = b"hello world!";

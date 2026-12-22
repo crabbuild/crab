@@ -17,7 +17,6 @@ import type { FileTransferManager } from "./ssh-file-transfer";
 import type { BandwidthThrottler } from "./ssh-bandwidth-throttler";
 import type { TransferScheduler } from "./ssh-transfer-scheduler";
 import type { TransferHistoryStore } from "./ssh-transfer-history";
-import type { TransferCompressor } from "./ssh-transfer-compressor";
 import type { WorkspaceSyncEngine } from "./ssh-workspace-sync";
 import type { RemoteProcessManager } from "./ssh-process-manager";
 import type { RemoteEnvironmentManager } from "./ssh-environment-manager";
@@ -38,7 +37,6 @@ export interface EnhancedModules {
   bandwidthThrottler: BandwidthThrottler;
   transferScheduler: TransferScheduler;
   transferHistoryStore: TransferHistoryStore;
-  transferCompressor: TransferCompressor;
   workspaceSyncEngine: WorkspaceSyncEngine;
   processManager: RemoteProcessManager;
   environmentManager: RemoteEnvironmentManager;
@@ -265,10 +263,7 @@ export function wireEnhancedIpcHandlers(modules: EnhancedModules): void {
 
   ipcMain.handle("ssh:transfer-set-compression", async (_event, enabled: boolean) => {
     return wrapHandler(async () => {
-      // Compression is a per-transfer decision based on file type;
-      // this toggles the global preference stored in the throttler config.
-      // The actual compression logic is in TransferCompressor.shouldCompress().
-      // Store the preference so the FTM can check it before each transfer.
+      // This handler only records the preference. Transfers do not use the compressor.
       (fileTransferManager as any)._compressionEnabled = enabled;
     });
   });

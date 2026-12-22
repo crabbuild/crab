@@ -651,7 +651,7 @@ impl CapsuleArtifacts {
                 .collect::<Vec<_>>();
             let layout = self.layout.clone();
             let commit_layout = layout.clone();
-            let base = self.base;
+            let base = self.base.clone();
             crab_write::with_ref_namespaces(
                 layout.store(),
                 &layout,
@@ -692,7 +692,7 @@ impl CapsuleArtifacts {
         } else {
             let prepared = crab_write::capsule_protocol::prepare_publication(
                 &self.layout,
-                self.base,
+                self.base.clone(),
                 &transaction,
                 capsule,
             )
@@ -710,6 +710,48 @@ impl CapsuleArtifacts {
                 Err(error) => Err(error),
             }
         };
+        self.finish_publication(transaction_id, publish.map(drop), cancel)
+            .await
+    }
+
+    /// Hand off one prepared branch move while retaining the caller's publication leases.
+    pub async fn commit_group_member<Fut>(
+        mut self,
+        recent: &crab_metadata::capsule_protocol::CommittedActivations,
+        plan_id: &str,
+        cancel: &CancellationToken,
+        publish: impl FnOnce(crab_write::capsule_protocol::PreparedCapsulePublication) -> Fut,
+    ) -> Result<CapsuleCommitOutcome>
+    where
+        Fut: Future<Output = crab_write::Result<()>>,
+    {
+        if self.changes_namespace || cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let (transaction, capsule) = self.encode(Some(plan_id)).await?;
+        let transaction_id = transaction.id()?;
+        let prepared = crab_write::capsule_protocol::prepare_group_member(
+            &self.layout,
+            recent,
+            self.base.clone(),
+            &transaction,
+            capsule,
+        )
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let result = publish(prepared).await;
+        self.finish_publication(transaction_id, result, cancel)
+            .await
+    }
+
+    async fn finish_publication(
+        self,
+        transaction_id: String,
+        publish: crab_write::Result<()>,
+        cancel: &CancellationToken,
+    ) -> Result<CapsuleCommitOutcome> {
         match publish {
             Ok(_) => {
                 // Ref visibility owns the payload before hints become discoverable.

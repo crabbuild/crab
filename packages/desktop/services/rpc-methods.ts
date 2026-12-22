@@ -151,6 +151,7 @@ export const ALLOWED_METHODS = new Set([
   "forge_list_prs",
   "forge_create_pr",
   "forge_pr_detail",
+  "forge_unresolved_threads",
   "forge_pr_comment",
   "forge_submit_review",
   "forge_list_checks",

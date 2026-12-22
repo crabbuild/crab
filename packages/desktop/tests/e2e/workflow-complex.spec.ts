@@ -67,12 +67,21 @@ test("complex workflows preserve templates, execute dependencies, cache, retry, 
     await page.evaluate(({ handle, repo }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: repo } })), { handle, repo });
     const primary = page.getByRole("navigation", { name: "Primary", exact: true });
     const openWorkflows = () => primary.getByRole("button", { name: "Data Workflows", exact: true }).click();
+    const workflowScripts = () => page.evaluate(() => performance.getEntriesByType("resource")
+      .map(entry => new URL(entry.name).pathname.match(/\/(WorkflowEditorView|ResultsWorkspace)-[^/]+\.js$/)?.[1])
+      .filter(Boolean));
+    expect(await workflowScripts()).toEqual([]);
     await openWorkflows();
     const sidebar = page.getByRole("complementary", { name: "Workflows", exact: true });
     const files = sidebar.getByRole("navigation", { name: "Workflow files", exact: true });
     const select = (name: string) => files.getByRole("button").filter({ hasText: name }).click();
     await select("crab.yaml");
     await expect(page.locator(".react-flow__node")).toHaveCount(6);
+    expect(await workflowScripts()).toEqual(["WorkflowEditorView"]);
+    await page.getByRole("tab", { name: "Results", exact: true }).click();
+    await expect(page.getByLabel("Results workspace", { exact: true })).toBeVisible();
+    expect(await workflowScripts()).toEqual(["WorkflowEditorView", "ResultsWorkspace"]);
+    await page.getByRole("tab", { name: "Editor", exact: true }).click();
     await expect(page.getByRole("status").filter({ hasText: "6 stages" })).toContainText("10 executions");
     await chooseSelect(
       page.getByRole("combobox", { name: "Find stage", exact: true }),

@@ -54,7 +54,9 @@ fn pull_in(
     cancel: &CancellationToken,
 ) -> Result<Vec<String>> {
     let before = head(root, cancel)?;
-    let mut args = vec!["pull"];
+    // Only stderr progress is displayed. Computing a merge diffstat repeats
+    // the tree diff and can trigger rename detection before the exact path scan.
+    let mut args = vec!["pull", "--no-stat"];
     if show_progress {
         args.push("--progress");
     }

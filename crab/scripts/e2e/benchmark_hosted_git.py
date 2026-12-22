@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from hosted_git import hosted_round_trip, isolated_client, port
 from run_serverless_git_rustfs import main
@@ -33,6 +33,8 @@ class Traffic:
         self.trace = trace
         self.counts = Counter()
         self.requests = []
+        self.receives = 0
+        self.http_errors = Counter()
         self.storage_ms = []
         self.thread = None
 
@@ -46,6 +48,10 @@ class Traffic:
                     continue
                 if self.trace:
                     self.trace.http(event)
+                if event["status"] >= 400:
+                    self.http_errors[str(event["status"])] += 1
+                if event["request"]["uri"].endswith("/git-receive-pack") and event["status"] == 200:
+                    self.receives += 1
                 timings = {"proxy": 1000 * event["duration"]}
                 for value in event.get("resp_headers", {}).get("Server-Timing", []):
                     for key, ms in re.findall(r"(\w+);dur=([\d.]+)", value):
@@ -93,11 +99,72 @@ http://{address} {{
             if trace:
                 trace.storage(event, method)
             counts[method] += 1
+            # Classify LISTs by prefix and other requests by path. Retain only
+            # fixed category names, never provider keys or query strings.
+            key = parse_qs(uri.query).get("prefix", [""])[0] if method == "LIST" else unquote(uri.path)
+            for part, category in (
+                ("/http-server/v1/auth/", "auth"),
+                ("/http-server/v1/accounts/", "accounts"),
+                ("http-transfer-admission", "transfer"),
+                ("internal/gc-fence", "gc"),
+                ("internal/publication-pins", "pins"),
+                ("internal/branch-rulesets", "policy"),
+                ("internal/lfs-locks", "lfs_lock"),
+                ("internal/publication-plan-", "plan_lock"),
+                ("/locks/refs/", "ref_lock"),
+                ("/locks/", "other_lock"),
+                ("/manifests/", "manifests"),
+                ("/metadata/", "metadata"),
+                ("v2/refs/heads", "refs"),
+                ("v2/transactions/", "transactions"),
+                ("v2/plans/", "plans"),
+                ("v2/root", "root"),
+                ("/v2/", "other_v2"),
+                ("cellar", "cellar"),
+                ("", "other"),
+            ):
+                if part in key:
+                    counts[f"path_{category}"] += 1
+                    break
+            # Service times overlap. Sum them for attribution, separately
+            # from end-to-end receive latency and provider request counts.
+            micros = round(1_000_000 * event["duration"])
+            counts[f"service_us_{category}"] += micros
+            counts[f"verb_us_{method}"] += micros
+            if key.endswith("/clock"):
+                counts["clock_requests"] += 1
+                counts["clock_us"] += micros
+            if event["status"] == 412:
+                counts["preconditions"] += 1
+                counts[f"preconditions_{category}"] += 1
+                counts["precondition_us"] += micros
             traffic.storage_ms.append(1000 * event["duration"])
             counts["out_bytes"] += event["size"]
             counts["in_bytes"] += event["bytes_read"]
             if "/v2/" in unquote(request["uri"]):
                 counts[f"v2_{method}"] += 1
+            if method == "PUT":
+                # Distinguish application transactions from SDK maintenance.
+                # Only fixed labels leave the proxy, including in idle samples.
+                if category == "cellar":
+                    kind = next((label for part, label in (
+                        ("/ltx/", "ltx"),
+                        ("/nodes/", "node"),
+                        ("/fleet/capacity-v1.json", "capacity"),
+                        ("/wake/", "wake"),
+                    ) if part in key), "other")
+                    counts[f"cellar_put_{kind}"] += 1
+                counts[f"puts_{category}"] += 1
+                if "If-None-Match" in request["headers"]:
+                    counts[f"creates_{category}"] += 1
+                elif "If-Match" in request["headers"]:
+                    counts[f"updates_{category}"] += 1
+                if "/v2/transactions/records/" in uri.path:
+                    counts["activation_put"] += 1
+                elif "/v2/transactions/committed/" in uri.path:
+                    counts["marker_put"] += 1
+                elif "/v2/plans/" in uri.path and uri.path.endswith("/terminal.json"):
+                    counts["terminal_put"] += 1
             if method == "RANGE" and "/v2/" in uri.path:
                 counts["git_ranges"] += 1
                 counts["git_range_bytes"] += event["size"]

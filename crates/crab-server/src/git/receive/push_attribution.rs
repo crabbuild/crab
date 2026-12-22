@@ -25,7 +25,7 @@ fn branch_update(update: &RefUpdate) -> bool {
     update.name.starts_with("refs/heads/") && update.new.is_some() && update.new != update.old
 }
 
-pub(super) async fn record(
+pub(super) async fn prepare(
     server: &Server,
     source: &Repository,
     principal: &Principal,
@@ -33,12 +33,12 @@ pub(super) async fn record(
     plan: &str,
     previous: &CapsuleRepositoryView,
     updates: &[RefUpdate],
-) -> Result<()> {
+) -> Result<Option<Attribution>> {
     if !tracks(server, principal, updates) {
-        return Ok(());
+        return Ok(None);
     }
     let Some(actor) = principal.identity() else {
-        return Ok(());
+        return Ok(None);
     };
     let predecessors: std::collections::BTreeMap<_, _> = updates
         .iter()
@@ -70,22 +70,26 @@ pub(super) async fn record(
     let transaction = artifacts
         .bind_plan_attempt(plan)
         .map_err(validate::map_error)?;
+    Ok(Some(Attribution {
+        publication: RefVersion {
+            epoch: previous.root().root().ref_epoch().to_owned(),
+            transaction: transaction.id()?,
+        },
+        authority,
+        actor: identity,
+        predecessors,
+    }))
+}
+
+pub(super) async fn record(
+    server: &Server,
+    source: &Repository,
+    attribution: Attribution,
+) -> Result<()> {
     let cell = app::repository_cell(server, source)?;
     app::command_output(
         cell.client
-            .command::<Record>(
-                &cell.target,
-                app::mutation_identity()?,
-                Attribution {
-                    publication: RefVersion {
-                        epoch: previous.root().root().ref_epoch().to_owned(),
-                        transaction: transaction.id()?,
-                    },
-                    authority,
-                    actor: identity,
-                    predecessors,
-                },
-            )
+            .command::<Record>(&cell.target, app::mutation_identity()?, attribution)
             .await,
     )?;
     Ok(())

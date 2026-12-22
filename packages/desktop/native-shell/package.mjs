@@ -3,6 +3,7 @@ import { constants, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, read
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { includeModuleFile } from "./files.mjs";
+import { linkGitHelpers } from "../scripts/git.mjs";
 import verification from "../scripts/verify-native.cjs";
 
 const native = fileURLToPath(new URL("./", import.meta.url));
@@ -54,6 +55,7 @@ const license = [path.join(nodeHome, "LICENSE"), path.join(nodeHome, "../LICENSE
 if (!license) throw new Error("Use an official Node distribution with its LICENSE");
 copyFileSync(license, path.join(resources, "NODE-LICENSE"));
 cpSync(runtime, path.join(resources, "agent"), { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE });
+if (platform !== "win") linkGitHelpers(path.join(resources, "agent/git"));
 cpSync("resources/shell-integration", path.join(resources, "shell-integration"), { recursive: true });
 cpSync("dist", dist, { recursive: true, filter: file => !file.endsWith(".map") });
 cpSync("dist-services", services, { recursive: true });
@@ -87,7 +89,7 @@ if (mac) chmodSync(path.join(resources, "node_modules/node-pty/prebuilds", abi, 
 
 execFileSync(path.join(resources, "node" + extension), ["-e", `
   new (require('better-sqlite3'))(':memory:').close();
-  for (const id of ['classic-level', 'node-pty', 'zstd-napi', 'ssh2', 'blake3', '@napi-rs/keyring', 'ws']) require(id);
+  for (const id of ['classic-level', 'node-pty', 'ssh2', 'blake3', '@napi-rs/keyring', 'ws']) require(id);
 `], { cwd: services, stdio: "inherit" });
 if (mac) execFileSync("codesign", ["--force", "--sign", "-", path.join(output, "Crab.app")]);
 console.log(executable);

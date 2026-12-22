@@ -80,7 +80,22 @@ impl FixedSlotAdmissionTicket {
 
         let slot = slot_offset(&self.holder, self.attempt, self.capacity);
         self.attempt = self.attempt.saturating_add(1);
+        self.try_admit_slot(slot).await
+    }
+
+    /// Attempt a caller-selected slot in this ticket's fixed inventory.
+    /// The store still arbitrates every claim across competing replicas.
+    pub async fn try_admit_slot(&mut self, slot: usize) -> Result<bool> {
+        if slot >= self.capacity {
+            return Err(CoordinationError::Configuration {
+                key: slot.to_string(),
+                origin: "admission slot outside fixed capacity".to_owned(),
+            });
+        }
         let resource = format!("{}-{slot}", self.resource_prefix);
+        if let Some(lock) = &self.lock {
+            return Ok(lock.path() == internal_lock_path(&self.prefix, &resource)?);
+        }
         match self
             .acquire_context
             .try_acquire_internal(&self.prefix, &resource, self.lease_ttl)
@@ -127,6 +142,20 @@ impl FixedSlotAdmissionTicket {
 pub struct ReadAdmissionTicket(FixedSlotAdmissionTicket);
 
 impl ReadAdmissionTicket {
+    /// Check default upload-pack slots for contention before optional background work.
+    ///
+    /// This is a scheduling hint only. Clocks can differ and readers can arrive
+    /// between probes. Never use it to authorize publication or deletion.
+    pub async fn readers_active(store: &Arc<dyn ObjectStore>, prefix: &str) -> Result<bool> {
+        for slot in 0..DEFAULT_READ_ADMISSION_CAPACITY {
+            let resource = format!("{READ_ADMISSION_RESOURCE_PREFIX}-{slot}");
+            if PushLock::internal_lease_is_active(store, prefix, &resource).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Creates a reader for one repository's fixed admission slots.
     pub fn new(
         store: &Arc<dyn ObjectStore>,

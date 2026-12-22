@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use bytes::Bytes;
 use crab_storage::{ETag, Store, StoreLayout};
@@ -66,6 +69,7 @@ impl RootSnapshot {
             .checked_add(1)
             .ok_or_else(|| contract_error("root generation overflowed"))?;
         if record.root().generation() != generation
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().ref_epoch() != self.record.root().ref_epoch()
         {
@@ -80,6 +84,7 @@ impl RootSnapshot {
     pub fn committed_checkpoint(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -106,6 +111,7 @@ impl RootSnapshot {
             .checked_add(1)
             .ok_or_else(|| contract_error("root generation overflowed"))?;
         if record.root().generation() != generation
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -132,8 +138,7 @@ impl RootSnapshot {
         } else {
             before.generation()
         };
-        if before.format() != 1
-            || after.format() != 2
+        if after.format() != before.format() + 1
             || after.generation() != generation
             || after.parent_root_digest() != Some(self.record.digest())
             || after.repository_id() != before.repository_id()
@@ -153,6 +158,7 @@ impl RootSnapshot {
     pub fn committed_head(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -176,6 +182,7 @@ impl RootSnapshot {
     pub fn committed_maintenance(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -200,6 +207,7 @@ impl RootSnapshot {
         self.record.root().require_current_format()?;
         if self.record.root().gc_fence().is_none()
             || record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -224,6 +232,7 @@ impl RootSnapshot {
     pub fn committed_restore_fence(&self, record: RootRecord, etag: ETag) -> Result<Self> {
         self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() == self.record.root().ref_epoch()
@@ -254,6 +263,7 @@ impl RootSnapshot {
             .ok_or_else(|| contract_error("root generation overflowed"))?;
         if self.record.root().gc_fence().is_none()
             || record.root().generation() != generation
+            || record.root().format() != self.record.root().format()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
             || record.root().ref_epoch() != self.record.root().ref_epoch()
@@ -461,15 +471,35 @@ pub async fn load_capsule_run_control(
     router: &StoreLayout<Store>,
     pointer: &super::CapsulePointer,
 ) -> Result<(CapsuleRunControl, Vec<CapsuleControl>)> {
-    super::root::validate_capsule_pointer(pointer)?;
+    let control = load_run_suffix(router, pointer).await?;
     let path = router.capsule_path(pointer.hash());
-    let control = router
+    let detached = load_detached_control_sections(router, &path, pointer.size(), &control).await?;
+    super::decode::run(move || {
+        let capsules = control.materialize_capsules_with_external_controls(&detached)?;
+        Ok((control, capsules))
+    })
+    .await
+}
+
+async fn load_run_suffix(
+    router: &StoreLayout<Store>,
+    pointer: &super::CapsulePointer,
+) -> Result<CapsuleRunControl> {
+    super::root::validate_capsule_pointer(pointer)?;
+    router
+        .retain_capsule(pointer.hash(), pointer.size())
+        .await?;
+    let path = router.capsule_path(pointer.hash());
+    router
         .store()
         .read_verified(
             &path,
             pointer.size(),
             Some(pointer.control_offset()..pointer.size()),
             |suffix| async {
+                if suffix.len() as u64 != pointer.control_size() {
+                    return Err(corrupt(&path, "capsule control read is truncated"));
+                }
                 let control = CapsuleRunControl::decode_suffix(
                     suffix,
                     pointer.size(),
@@ -487,13 +517,41 @@ pub async fn load_capsule_run_control(
                 Ok(control)
             },
         )
-        .await?;
-    let detached = load_detached_control_sections(router, &path, pointer.size(), &control).await?;
-    super::decode::run(move || {
-        let capsules = control.materialize_capsules_with_external_controls(&detached)?;
-        Ok((control, capsules))
-    })
-    .await
+        .await
+}
+
+/// Authenticate a small leaf's complete placement hints while keeping visibility paged.
+/// The caller admits the aggregate suffix bytes before starting concurrent reads.
+pub async fn load_capsule_run_fetch_control(
+    router: &StoreLayout<Store>,
+    pointer: &super::CapsulePointer,
+) -> Result<(CapsuleRunControl, Vec<CapsuleControl>)> {
+    if pointer.level() != 0 || pointer.control_size() > crate::pages::READ_AHEAD_BYTES {
+        return load_capsule_run_git_control(router, pointer).await;
+    }
+    let control = load_run_suffix(router, pointer).await?;
+    if let Some(admission) = control.admission() {
+        // Full admission decoding verifies canonical counts. Bind them to
+        // the pack directory too, just as the paged count reader does.
+        let mut counts = vec![0_u64; control.git_packs().len()];
+        for (_, members) in admission.entries() {
+            for &member in members {
+                counts[member as usize] += 1;
+            }
+        }
+        if counts
+            .iter()
+            .zip(control.git_packs())
+            .any(|(count, pack)| *count != pack.object_count())
+        {
+            return Err(corrupt(
+                &router.capsule_path(pointer.hash()),
+                "capsule member counts do not match its authenticated pack directory",
+            ));
+        }
+    }
+    let capsules = control.materialize_capsules_with_paged_visibility(router, None)?;
+    Ok((control, capsules))
 }
 
 /// Load complete reference controls while validating admission counts through authenticated pages.
@@ -516,6 +574,9 @@ pub(super) async fn load_run_git_control(
     read_ahead: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<(CapsuleRunControl, Vec<CapsuleControl>)> {
     super::root::validate_capsule_pointer(pointer)?;
+    router
+        .retain_capsule(pointer.hash(), pointer.size())
+        .await?;
     let path = router.capsule_path(pointer.hash());
     // A publication leaf can share one control read with its small admission
     // pages. Compacted histories retain selected-member paging.
@@ -699,6 +760,27 @@ pub struct RefHeadSnapshot {
 }
 
 impl RefHeadSnapshot {
+    /// Capture physical heads and activation outcomes for tip advertisement only.
+    /// Resolve history on this same origin and root before reading objects.
+    pub async fn capture_for_advertisement(
+        router: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+    ) -> Result<Self> {
+        capture_ref_head_snapshot_inner(router, root, None, None).await
+    }
+
+    /// Load the visible immutable pages without repeating mutable discovery.
+    pub async fn resolve_history(
+        mut self,
+        router: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+    ) -> Result<Self> {
+        for head in &mut self.heads {
+            head.resolve_history(router, root, &self.active).await?;
+        }
+        Ok(self)
+    }
+
     /// Return the validated current-epoch heads in canonical ref-name order.
     #[must_use]
     pub fn heads(&self) -> &[CapsuleRefHead] {
@@ -735,7 +817,121 @@ pub async fn capture_ref_head_snapshot(
     router: &StoreLayout<Store>,
     root: &super::RepositoryRoot,
 ) -> Result<RefHeadSnapshot> {
-    capture_ref_head_snapshot_inner(router, root, None).await
+    RefHeadSnapshot::capture_for_advertisement(router, root)
+        .await?
+        .resolve_history(router, root)
+        .await
+}
+
+/// Advertise stable ref values without walking the immutable history of every branch.
+pub async fn capture_ref_tips(
+    router: &StoreLayout<Store>,
+    root: &super::RepositoryRoot,
+) -> Result<super::RefTips> {
+    let snapshot = capture_ref_head_snapshot_inner(router, root, None, None).await?;
+    super::materialize_ref_tips(root, &snapshot.heads, &snapshot.active)
+}
+
+/// Bounded owner projection of terminal transactions. Hints never supply data.
+#[derive(Default)]
+pub struct CommittedActivations(tokio::sync::watch::Sender<Option<Selection>>);
+
+struct Selection {
+    layout: StoreLayout<Store>,
+    entries: BTreeMap<String, Arc<tokio::sync::Mutex<Option<super::CapsuleTransactionRecord>>>>,
+    // Only the last locally confirmed CAS also proves the immutable marker.
+    published: Option<(String, super::CapsuleTransactionRecord)>,
+}
+
+impl Selection {
+    fn matches(&self, layout: &StoreLayout<Store>) -> bool {
+        self.layout.repo_prefix() == layout.repo_prefix()
+            && Arc::ptr_eq(self.layout.store().inner(), layout.store().inner())
+    }
+}
+
+impl CommittedActivations {
+    /// Limit reuse to recent decisions from this exact physical repository.
+    pub fn select(&self, layout: &StoreLayout<Store>, recent: Vec<String>) {
+        self.0.send_modify(|state| {
+            let mut entries = BTreeMap::new();
+            let old = state.as_mut().filter(|old| old.matches(layout));
+            let mut published = None;
+            if let Some(old) = old {
+                published = old.published.take();
+                for id in recent.into_iter().take(64) {
+                    let entry = old.entries.remove(&id).unwrap_or_default();
+                    entries.insert(id, entry);
+                }
+            } else {
+                entries.extend(recent.into_iter().take(64).map(|id| (id, Arc::default())));
+            }
+            *state = Some(Selection {
+                layout: layout.clone(),
+                published: published
+                    .filter(|(_, record)| entries.contains_key(record.activation_id())),
+                entries,
+            });
+        });
+    }
+
+    /// Retain the exact terminal record after a successful provider CAS, matching
+    /// immutable marker and ref epoch check. Never supply a pending Cell decision.
+    pub fn record_published(
+        &self,
+        layout: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+        record: super::CapsuleTransactionRecord,
+    ) {
+        if record.status() != super::CapsuleTransactionStatus::Committed {
+            return;
+        }
+        let published = Some((root.ref_epoch().to_owned(), record));
+        self.0.send_modify(|state| {
+            if let Some(selection) = state.as_mut().filter(|entry| entry.matches(layout)) {
+                selection.published = published;
+            } else {
+                *state = Some(Selection {
+                    layout: layout.clone(),
+                    entries: BTreeMap::new(),
+                    published,
+                });
+            }
+        });
+    }
+
+    /// Match a freshly read predecessor to a commit with both storage proofs.
+    /// This never supplies the ref head or its conditional write token.
+    pub fn confirms(&self, layout: &StoreLayout<Store>, head: &CapsuleRefHead) -> bool {
+        let Some(id) = head.prepared_activation_id() else {
+            return false;
+        };
+        self.0
+            .borrow()
+            .as_ref()
+            .filter(|selection| selection.matches(layout))
+            .and_then(|selection| selection.published.as_ref())
+            .is_some_and(|(epoch, record)| {
+                epoch == head.ref_epoch()
+                    && record.activation_id() == id
+                    && head
+                        .visible(&BTreeSet::from([id.to_owned()]))
+                        .transaction_id()
+                        .is_some_and(|transaction| record.matches_ref(head.ref_name(), transaction))
+            })
+    }
+
+    /// Capture fresh ref inventories, reusing only previously verified commits.
+    pub async fn capture(
+        &self,
+        layout: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+    ) -> Result<RefHeadSnapshot> {
+        capture_ref_head_snapshot_inner(layout, root, None, Some(self))
+            .await?
+            .resolve_history(layout, root)
+            .await
+    }
 }
 
 /// Capture refs with a cumulative body-read budget and no checkpoint-cache reads.
@@ -752,7 +948,7 @@ pub async fn capture_ref_heads_bounded(
         max_heads,
         remaining: std::sync::atomic::AtomicU64::new(max_body_bytes),
     };
-    let snapshot = capture_ref_head_snapshot_inner(router, root, Some(&budget)).await?;
+    let snapshot = capture_ref_head_snapshot_inner(router, root, Some(&budget), None).await?;
     Ok((snapshot.heads, snapshot.active))
 }
 
@@ -782,11 +978,12 @@ async fn capture_ref_head_snapshot_inner(
     router: &StoreLayout<Store>,
     root: &super::RepositoryRoot,
     budget: Option<&RefCaptureBudget>,
+    recent: Option<&CommittedActivations>,
 ) -> Result<RefHeadSnapshot> {
     // A checkpoint, retained GET or preceding attempt can supply a body. The
     // fresh listing must still identify it before reuse. Empty tokens
     // and S3's mutable null version do not identify content; always GET those
-    // bodies again unless an ETag identifies them. Activations are never cached.
+    // bodies again unless an ETag identifies them. Preparing transactions must always be read again.
     let origin = super::ref_head::cache::origin(router);
     // Diagnostics deliberately use physical heads; the derived checkpoint cache
     // would consume an immutable payload outside their explicit control budget.
@@ -835,7 +1032,7 @@ async fn capture_ref_head_snapshot_inner(
             .cloned()
             .collect::<Vec<_>>();
         heads.sort_unstable_by(|left, right| left.ref_name().cmp(right.ref_name()));
-        let active = resolve_referenced_activations_inner(router, &heads, budget).await?;
+        let active = resolve_referenced_activations_inner(router, &heads, budget, recent).await?;
         let after = list_ref_head_objects_bounded(router, budget).await?;
         if before != after {
             before = after;
@@ -1016,13 +1213,14 @@ pub async fn resolve_referenced_activations(
     router: &StoreLayout<Store>,
     heads: &[CapsuleRefHead],
 ) -> Result<BTreeSet<String>> {
-    resolve_referenced_activations_inner(router, heads, None).await
+    resolve_referenced_activations_inner(router, heads, None, None).await
 }
 
 async fn resolve_referenced_activations_inner(
     router: &StoreLayout<Store>,
     heads: &[CapsuleRefHead],
     budget: Option<&RefCaptureBudget>,
+    recent: Option<&CommittedActivations>,
 ) -> Result<BTreeSet<String>> {
     let referenced = heads
         .iter()
@@ -1031,21 +1229,53 @@ async fn resolve_referenced_activations_inner(
         .collect::<BTreeSet<_>>();
     futures_util::stream::iter(referenced.into_iter().map(|activation_id| async move {
         let path = router.capsule_transaction_path(&activation_id);
-        let (body, _) = router
-            .store()
-            .get_with_etag_bounded(
-                &path,
-                budget.map_or(super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES, |budget| {
-                    budget
-                        .remaining()
-                        .min(super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES)
-                }),
-            )
-            .await?;
-        if let Some(budget) = budget {
-            budget.consume(body.len() as u64)?;
-        }
-        let record = super::CapsuleTransactionRecord::decode(&body)?;
+        // A cache hit still needs to match every currently listed ref. Neither
+        // the Cell hint nor an old head grants membership in a group.
+        let (published, slot) = recent
+            .and_then(|selected| {
+                let selection = selected.0.borrow();
+                let selection = selection
+                    .as_ref()
+                    .filter(|selection| selection.matches(router))?;
+                let published = selection
+                    .published
+                    .as_ref()
+                    .filter(|(epoch, record)| {
+                        record.activation_id() == activation_id
+                            && heads.first().is_some_and(|head| head.ref_epoch() == epoch)
+                    })
+                    .map(|(_, record)| record.clone());
+                Some((published, selection.entries.get(&activation_id).cloned()))
+            })
+            .unwrap_or_default();
+        // Advertisements and validations can race the first origin read.
+        // Serialize only this activation. A cancelled or preparing read leaves
+        // the slot empty so the next reader consults storage again.
+        let mut slot = match &slot {
+            Some(slot) => Some(slot.lock().await),
+            None => None,
+        };
+        let record = if let Some(record) = published {
+            record
+        } else if let Some(record) = slot.as_deref().and_then(Option::as_ref) {
+            record.clone()
+        } else {
+            let (body, _) = router
+                .store()
+                .get_with_etag_bounded(
+                    &path,
+                    budget.map_or(super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES, |budget| {
+                        budget
+                            .remaining()
+                            .min(super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES)
+                    }),
+                )
+                .await?;
+            if let Some(budget) = budget {
+                budget.consume(body.len() as u64)?;
+            }
+            super::CapsuleTransactionRecord::decode(&body)?
+        };
         if record.activation_id() != activation_id {
             return Err(corrupt(
                 &path,
@@ -1057,17 +1287,18 @@ async fn resolve_referenced_activations_inner(
                 && head
                     .visible(&BTreeSet::from([activation_id.clone()]))
                     .transaction_id()
-                    != Some(record.transaction_id())
+                    .is_none_or(|id| !record.matches_ref(head.ref_name(), id))
         }) {
             return Err(corrupt(
                 &path,
                 "transaction record does not match its prepared ref heads",
             ));
         }
-        Ok::<_, MetadataError>((
-            activation_id,
-            record.status() == super::CapsuleTransactionStatus::Committed,
-        ))
+        let committed = record.status() == super::CapsuleTransactionStatus::Committed;
+        if committed && let Some(slot) = slot.as_deref_mut() {
+            slot.get_or_insert(record);
+        }
+        Ok::<_, MetadataError>((activation_id, committed))
     }))
     .buffer_unordered(if budget.is_some() { 1 } else { 32 })
     .try_filter_map(

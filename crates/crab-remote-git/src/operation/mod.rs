@@ -1380,6 +1380,13 @@ impl OperationContext {
             .await
     }
 
+    pub(crate) fn with_response_read_ahead(mut self, oids: &[gix_hash::ObjectId]) -> Self {
+        if let Some(reader) = &self.state.reader {
+            self.budget.read_ahead = reader.response_read_ahead(oids, self.max_response_bytes());
+        }
+        self
+    }
+
     pub(crate) async fn lookup_packed_entry_locators(
         &self,
         oids: &[gix_hash::ObjectId],

@@ -1736,6 +1736,16 @@ impl RemoteGitReader {
         let entries = self
             .read_packed_ranges_at_origin(&plan, concurrency, budget, cancellation)
             .await?;
+        // Pack generation already requests physical order. Keep a contiguous
+        // verified range intact, but restore caller order after concurrent reads.
+        if entries.len() == locators.len()
+            && entries.iter().zip(locators).all(|(entry, locator)| {
+                entry.pack_id == locator.pack_id
+                    && entry.pack_offset == locator.location.pack_offset
+            })
+        {
+            return Ok(entries);
+        }
         let mut completed = HashMap::with_capacity(requested.len());
         for entry in entries {
             completed.insert((entry.pack_id, entry.pack_offset), entry);
@@ -1822,7 +1832,9 @@ impl RemoteGitReader {
             .buffer_unordered(concurrency)
             .collect::<Vec<_>>()
             .await;
-        let mut entries = Vec::with_capacity(plan.selected.len());
+        let mut results = results.into_iter();
+        let mut entries = results.next().transpose()?.unwrap_or_default();
+        entries.reserve(plan.selected.len().saturating_sub(entries.len()));
         for result in results {
             entries.extend(result?);
         }
@@ -3116,6 +3128,53 @@ impl RemoteGitReader {
         )))
     }
 
+    pub(crate) fn preferred_pack(&self, oid: &gix_hash::ObjectId) -> Option<MerkleHash> {
+        let key: &[u8; 20] = oid.as_bytes().try_into().ok()?;
+        let [pack] = self
+            .preferred_object_admission
+            .as_ref()?
+            .get(key)?
+            .as_slice()
+        else {
+            return None;
+        };
+        Some(*pack)
+    }
+
+    pub(crate) fn response_read_ahead(
+        &self,
+        oids: &[gix_hash::ObjectId],
+        max_response_bytes: u64,
+    ) -> Option<PackReadAhead> {
+        self.preferred_object_admission.as_ref()?;
+        if !self.runtime.pack_windows_enabled() || self.store.cdn_binding().is_some() {
+            return None;
+        }
+        // Only a uniquely placed, selected object justifies fetching a body
+        // with its index. Never widen a general inventory or metadata probe.
+        let mut selected = HashSet::new();
+        let mut remaining = self
+            .runtime
+            .pack_window_retention()
+            .min(MAX_COALESCED_SOURCE_EXTRA_BYTES);
+        for oid in oids.iter().take(DELTA_PREFETCH_BATCH_SIZE) {
+            if let Some(id) = self.preferred_pack(oid)
+                && let Some(source) = self.pack_source(&id)
+                && source.pack_size <= max_response_bytes
+                && let Some(lazy) = &source.lazy_index
+                && source.pack_size <= remaining.min(crate::runtime::PACK_WINDOW_BYTES)
+                && source.object_offset + source.pack_size == lazy.index.offset
+                && selected.insert(id)
+            {
+                remaining -= source.pack_size;
+                if selected.len() == 4096 {
+                    break;
+                }
+            }
+        }
+        Some(PackReadAhead::Response(Arc::new(selected)))
+    }
+
     async fn load_pack_index(
         &self,
         pack_id: MerkleHash,
@@ -3159,61 +3218,72 @@ impl RemoteGitReader {
             )?;
             let runtime = Arc::clone(&self.runtime);
             let store = self.store.clone();
-            let source_for_work = source.clone();
+            // Budget both the physical range and the subsequent window hit.
+            let total = source_size.saturating_add(source.pack_size.saturating_mul(2));
+            let response = if let Some(PackReadAhead::Response(ids)) = &budget.read_ahead
+                && ids.contains(&pack_id)
+                && total <= budget.remaining(BudgetDimension::FetchedBytes).await
+                && total
+                    <= runtime
+                        .resident
+                        .maximum()
+                        .saturating_sub(runtime.resident.used()) as u64
+            {
+                Some(self.identity.clone())
+            } else {
+                None
+            };
             let index = runtime
                 .clone()
                 .load_pack_index_singleflight(
                     cache_key,
                     self.limits.max_pack_index_bytes,
+                    response.is_some(),
                     cancellation,
                     budget,
                     move |shared_cancellation, shared_budget| async move {
                         check_cancelled(&shared_cancellation)?;
-                        let (index_bytes, kind_metadata) =
-                            if let Some(index) = source_for_work.index.clone() {
-                                shared_budget
-                                    .charge(BudgetDimension::FetchedBytes, index.len() as u64)
-                                    .await?;
-                                (index, source_for_work.kind_metadata.clone())
-                            } else if let Some(lazy) = source_for_work.lazy_index.clone() {
-                                let path = source_for_work.path.clone().ok_or(Error::Corrupt {
-                                    stage: CorruptionStage::PackIndex,
-                                })?;
-                                let admission: Arc<dyn crab_storage::ReadAdmission> =
-                                    shared_budget.clone();
-                                let index = read_lazy_range_from_store(
+                        let (index_bytes, kind_metadata) = if let Some(index) = source.index.clone()
+                        {
+                            shared_budget
+                                .charge(BudgetDimension::FetchedBytes, index.len() as u64)
+                                .await?;
+                            (index, source.kind_metadata.clone())
+                        } else if let Some(lazy) = source.lazy_index.clone() {
+                            let index = read_embedded_index(
+                                &store,
+                                &runtime,
+                                &source,
+                                lazy,
+                                pack_id,
+                                response,
+                                shared_budget,
+                                &shared_cancellation,
+                            )
+                            .await?;
+                            (index, None)
+                        } else if let Some(lazy) = source.lazy_sidecars.clone() {
+                            let path = source.path.clone().ok_or(Error::Corrupt {
+                                stage: CorruptionStage::PackIndex,
+                            })?;
+                            let admission: Arc<dyn crab_storage::ReadAdmission> =
+                                shared_budget.clone();
+                            let (index, _reverse_index, kind_metadata) =
+                                read_lazy_sidecars_from_store(
                                     &store,
                                     &runtime,
                                     &path,
-                                    lazy.source_size,
-                                    &lazy.index,
+                                    lazy,
                                     admission,
                                     &shared_cancellation,
                                 )
                                 .await?;
-                                (index, None)
-                            } else if let Some(lazy) = source_for_work.lazy_sidecars.clone() {
-                                let path = source_for_work.path.clone().ok_or(Error::Corrupt {
-                                    stage: CorruptionStage::PackIndex,
-                                })?;
-                                let admission: Arc<dyn crab_storage::ReadAdmission> =
-                                    shared_budget.clone();
-                                let (index, _reverse_index, kind_metadata) =
-                                    read_lazy_sidecars_from_store(
-                                        &store,
-                                        &runtime,
-                                        &path,
-                                        lazy,
-                                        admission,
-                                        &shared_cancellation,
-                                    )
-                                    .await?;
-                                (index, Some(kind_metadata))
-                            } else {
-                                return Err(Error::Corrupt {
-                                    stage: CorruptionStage::PackIndex,
-                                });
-                            };
+                            (index, Some(kind_metadata))
+                        } else {
+                            return Err(Error::Corrupt {
+                                stage: CorruptionStage::PackIndex,
+                            });
+                        };
                         if let Some(kind_metadata) = &kind_metadata {
                             let maximum =
                                 crab_git::max_pack_kind_metadata_size(inventory.object_count)
@@ -3312,6 +3382,7 @@ impl RemoteGitReader {
             .load_pack_index_singleflight(
                 cache_key,
                 self.limits.max_pack_index_bytes,
+                false,
                 cancellation,
                 budget,
                 move |shared_cancellation, shared_budget| async move {
@@ -3507,6 +3578,16 @@ impl RemoteGitReader {
         let stream = if let Some(pack) = source.pack {
             budget
                 .charge(BudgetDimension::FetchedBytes, expected_size)
+                .await?;
+            stream::once(async move { Ok(pack) }).boxed()
+        } else if let Some(PackReadAhead::Response(ids)) = &budget.read_ahead
+            && ids.contains(&pack_id)
+            && expected_size <= crate::runtime::PACK_WINDOW_BYTES
+        {
+            // Exact reuse needs the same admitted bytes as entry assembly.
+            // Keep the full stream identity and Git trailer checks below.
+            let pack = self
+                .read_pack_range(&pack_id, 0, expected_size, budget, cancellation, false)
                 .await?;
             stream::once(async move { Ok(pack) }).boxed()
         } else {
@@ -4013,6 +4094,64 @@ async fn read_lazy_sidecars_from_store(
                 verified_lazy_sidecar(&bytes, lazy.window.start, &lazy.kind_metadata, cancel)?;
             Ok((index, reverse, kinds))
         },
+    )
+    .await
+}
+
+async fn read_embedded_index(
+    store: &Store,
+    runtime: &Arc<RemoteGitRuntime>,
+    source: &RemoteGitPackSource,
+    lazy: LazyPackIndex,
+    pack_id: MerkleHash,
+    response: Option<RepositoryIdentity>,
+    budget: Arc<crate::budget::SharedBudget>,
+    cancellation: &CancellationToken,
+) -> Result<Bytes> {
+    let path = source.path.as_ref().ok_or(Error::Corrupt {
+        stage: CorruptionStage::PackIndex,
+    })?;
+    let size = source.pack_size;
+    if let Some(identity) = response {
+        let start = source.object_offset;
+        let end = lazy.index.offset + lazy.index.length;
+        let (index, pack) = read_index_window_from_store(
+            store,
+            runtime,
+            path,
+            Some(lazy.source_size),
+            start..end,
+            budget,
+            cancellation,
+            move |bytes, cancel| {
+                let index = verified_lazy_sidecar(&bytes, start, &lazy.index, cancel)?;
+                let pack = bytes.slice(..size as usize);
+                if blake3::hash(&pack).to_hex().as_str() != pack_id.to_string() {
+                    return Err(Error::Corrupt {
+                        stage: CorruptionStage::PackEntry,
+                    });
+                }
+                Ok((index, pack))
+            },
+        )
+        .await?;
+        // A cached slice would pin the index past its eviction.
+        if let Ok(memory) = runtime.resident.try_reserve(pack.len()) {
+            let pack = memory.bind(Bytes::copy_from_slice(&pack))?;
+            runtime
+                .cache_pack_windows(&identity, pack_id, size, 0, &pack)
+                .await;
+        }
+        return Ok(index);
+    }
+    read_lazy_range_from_store(
+        store,
+        runtime,
+        path,
+        lazy.source_size,
+        &lazy.index,
+        budget,
+        cancellation,
     )
     .await
 }

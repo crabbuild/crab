@@ -27,6 +27,16 @@ describe("terminal-presets", () => {
   });
   afterEach(() => { vi.unstubAllGlobals(); });
 
+  it("distinguishes pinned Claude models from provider aliases", () => {
+    const claude = createPresetManager().getAll().find(preset => preset.id === "builtin-claude");
+    const choices = claude?.subOptions?.find(option => option.id === "claude-model")?.choices;
+    expect(choices).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: "Opus 5.5", value: "claude-opus-5-5" }),
+      expect.objectContaining({ label: "Fable 5.2", value: "claude-fable-5-2" }),
+      expect.objectContaining({ label: "opus (alias)", value: "opus" }),
+    ]));
+  });
+
   it("shows installed and configured agents while preserving hidden presets", () => {
     const manager = createPresetManager();
     manager.setVisibility("builtin-claude", false);

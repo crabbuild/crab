@@ -101,6 +101,7 @@ pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
         })),
         sessions: Mutex::new(HashMap::new()),
         git_tokens: Mutex::default(),
+        pending_personal: Mutex::default(),
         state: AuthState {
             store,
             prefix: "root/.crab/http-server/v1/auth".into(),

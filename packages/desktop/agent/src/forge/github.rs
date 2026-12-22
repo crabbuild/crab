@@ -415,6 +415,93 @@ impl Forge for GitHubForge {
         Ok(timeline)
     }
 
+    async fn unresolved_threads(&self, number: u64) -> Result<serde_json::Value> {
+        use serde_json::{Value, json};
+
+        // REST review comments lack resolution state. Query only on explicit
+        // request, and never treat a partial GraphQL response as a complete set.
+        const QUERY: &str = r#"query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
+          repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
+            headRefOid
+            reviewThreads(first:25, after:$cursor) {
+              pageInfo { hasNextPage endCursor }
+              nodes { id isResolved isOutdated path line originalLine diffSide
+                comments(first:50) { pageInfo { hasNextPage }
+                  nodes { id author { login } body createdAt }
+                }
+              }
+            }
+          } }
+        }"#;
+        let url = match self.base_url.strip_suffix("/api/v3") {
+            Some(root) => format!("{root}/api/graphql"),
+            None => self.url("/graphql"),
+        };
+        let incomplete = || {
+            AgentError::Other("Cannot verify all review threads. Check GitHub access or select individual comments.".into())
+        };
+        let mut cursor = Value::Null;
+        let mut head = None;
+        let mut threads = Vec::new();
+        let mut statuses = serde_json::Map::new();
+        for _ in 0..20 {
+            let response = self
+                .client
+                .post(&url)
+                .json(&json!({
+                    "query": QUERY, "variables": { "owner": self.repo.owner, "repo": self.repo.name,
+                        "number": number, "cursor": cursor }
+                }))
+                .send()
+                .await?;
+            let body: Value = self.check_response(response).await?.json().await?;
+            if !body["errors"].is_null() {
+                return Err(incomplete());
+            }
+            let pr = &body["data"]["repository"]["pullRequest"];
+            let sha = pr["headRefOid"].as_str().ok_or_else(incomplete)?;
+            if head.get_or_insert_with(|| sha.to_owned()) != sha {
+                return Err(incomplete());
+            }
+            let page = &pr["reviewThreads"];
+            for thread in page["nodes"].as_array().ok_or_else(incomplete)? {
+                let resolved = thread["isResolved"].as_bool().ok_or_else(incomplete)?;
+                // REST groups replies by parent comment. Join by node ID so
+                // separate threads on the same line retain their own status.
+                if let Some(nodes) = thread["comments"]["nodes"].as_array() {
+                    for node in nodes {
+                        if let Some(id) = node["id"].as_str() {
+                            statuses.insert(
+                                id.to_owned(),
+                                json!({ "resolved": resolved, "outdated": thread["isOutdated"] }),
+                            );
+                        }
+                    }
+                }
+                if resolved {
+                    continue;
+                }
+                if thread["comments"]["pageInfo"]["hasNextPage"] != false
+                    || !thread["comments"]["nodes"].is_array()
+                {
+                    return Err(incomplete());
+                }
+                threads.push(thread.clone());
+            }
+            if !page["pageInfo"]["hasNextPage"]
+                .as_bool()
+                .ok_or_else(incomplete)?
+            {
+                return Ok(json!({ "head": head, "threads": threads, "statuses": statuses }));
+            }
+            cursor = page["pageInfo"]["endCursor"].clone();
+            if !cursor.is_string() {
+                return Err(incomplete());
+            }
+        }
+        Err(incomplete())
+    }
+
     async fn get_pr_review_comments(&self, pr_number: u64) -> Result<Vec<PrInlineComment>> {
         let url = self.url(&format!(
             "/repos/{}/{}/pulls/{}/comments?per_page=100",
@@ -652,6 +739,8 @@ struct GhReview {
 #[derive(Debug, Deserialize)]
 struct GhPrReviewComment {
     id: u64,
+    node_id: Option<String>,
+    in_reply_to_id: Option<u64>,
     path: String,
     /// The line in the diff this comment applies to.
     #[serde(default)]
@@ -671,6 +760,8 @@ impl From<GhPrReviewComment> for PrInlineComment {
         Self {
             id: gh.id.to_string(),
             path: gh.path,
+            node_id: gh.node_id,
+            thread_id: gh.in_reply_to_id.unwrap_or(gh.id).to_string(),
             line,
             author: gh.user.map(|u| u.login).unwrap_or_default(),
             body: gh.body,

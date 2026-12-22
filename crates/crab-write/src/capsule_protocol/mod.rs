@@ -4,11 +4,11 @@ use std::{future::Future, pin::Pin, time::Instant};
 
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
-    Capsule, CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction, HistorySegment,
-    HistorySegmentState, LayeredCheckpoint, RepositoryRoot, RootRecord, create_root, load_root,
+    Capsule, CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction, CommittedActivations,
+    HistorySegment, HistorySegmentState, LayeredCheckpoint, RefHistory, RepositoryRoot, RootRecord,
+    create_root, load_root,
 };
 use crab_storage::{ETag, StorageError, Store, StoreLayout};
-use futures_util::future::try_join_all;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 
@@ -24,9 +24,10 @@ const STREAMED_RUN_PART_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(test)]
 mod publication_scaling_tests;
 
-mod compaction;
-use compaction::compact_ref_frontier;
+mod bundle;
 mod format_upgrade;
+mod group;
+pub use group::{group_activation_id, publish_authorized_group, repair_authorized_group};
 mod ref_commit;
 pub use format_upgrade::{publish_format_upgrade_checkpoint, upgrade_unborn};
 
@@ -81,11 +82,20 @@ fn run_pointer(run: &CapsuleRun) -> Result<CapsulePointer> {
 /// fail closed to probing every member rather than changing publication
 /// correctness or rejecting an otherwise valid legacy fixture.
 pub fn capsule_leaf_run(capsule: Capsule) -> Result<CapsuleRun> {
-    match capsule_member_oids(&capsule) {
-        Ok(member_oids) => Ok(CapsuleRun::leaf_with_member_oids(capsule, member_oids)?),
-        Err(WriteError::GitLocator(_)) => Ok(CapsuleRun::leaf(capsule)?),
-        Err(error) => Err(error),
-    }
+    leaf_with_history(capsule, RefHistory::default(), None)
+}
+
+fn leaf_with_history(
+    capsule: Capsule,
+    history: RefHistory,
+    bundle: Option<crab_metadata::capsule_protocol::RunBundle>,
+) -> Result<CapsuleRun> {
+    let members = match capsule_member_oids(&capsule) {
+        Ok(member_oids) => Some(member_oids),
+        Err(WriteError::GitLocator(_)) => None,
+        Err(error) => return Err(error),
+    };
+    Ok(CapsuleRun::linked_leaf(capsule, members, history, bundle)?)
 }
 
 /// Initialize a capsule-protocol repository with one unborn generation-zero root.
@@ -94,7 +104,8 @@ pub async fn initialize(
     repository_id: &str,
     head: &str,
 ) -> Result<RootSnapshot> {
-    let record = RootRecord::encode(RepositoryRoot::initial(repository_id, head)?)?;
+    let root = RepositoryRoot::initial(repository_id, head)?;
+    let record = RootRecord::encode(root)?;
     match load_root(router).await {
         Ok(existing) => return Ok(existing),
         Err(crab_metadata::error::MetadataError::Storage {
@@ -139,7 +150,6 @@ pub struct PinnedGitRoot {
     grant: Option<BranchGrant>,
     uncertain: std::sync::atomic::AtomicBool,
     receipt: std::sync::OnceLock<Box<DirectReceipt>>,
-    recent: compaction::RecentLeaves,
     layout: StoreLayout<Store>,
     root: RootSnapshot,
 }
@@ -167,7 +177,6 @@ fn branch_scope(layout: &StoreLayout<Store>, name: &str) -> String {
 struct DirectReceipt {
     head: CapsuleRefHead,
     etag: ETag,
-    leaf: Option<CapsuleRun>,
 }
 
 impl PinnedGitRoot {
@@ -209,7 +218,6 @@ impl PinnedGitRoot {
                     root,
                     uncertain: false.into(),
                     receipt: Default::default(),
-                    recent: Default::default(),
                 },
                 captured,
             ))),
@@ -261,16 +269,10 @@ impl PinnedGitRoot {
                 root,
                 uncertain: false.into(),
                 receipt: Default::default(),
-                recent: Default::default(),
             },
             head,
             etag,
         )))
-    }
-
-    /// Reuse immutable small runs across one-shot pushes from this checkout.
-    pub fn cache_leaves_in(&mut self, git_dir: &std::path::Path) {
-        self.recent.directory = Some(git_dir.to_owned());
     }
 
     /// Captured epoch. A revoked grant can no longer commit against it.
@@ -289,8 +291,36 @@ impl PinnedGitRoot {
     /// Only an exact conditional write can validate it, never a no-op.
     pub fn take_receipt(&mut self) -> Option<(CapsuleRefHead, ETag)> {
         let receipt = self.receipt.take()?;
-        self.recent.remember(receipt.leaf);
+        if let Some(grant) = &mut self.grant {
+            grant.predecessor = Some(receipt.etag.clone());
+        }
         Some((receipt.head, receipt.etag))
+    }
+
+    /// Return a scheduling hint without consuming the exact successor receipt.
+    #[must_use]
+    pub fn linked_backlog(&self) -> u64 {
+        self.receipt.get().map_or(0, |receipt| {
+            receipt.head.visible(&Default::default()).linked_leaf_hint()
+        })
+    }
+
+    /// Confirm a freshly read stream head when no successor CAS will prove authority.
+    pub async fn confirm_observation(&self, name: &str, version: Option<&ETag>) -> Result<()> {
+        // A restore can leave the old head readable. Only a live physical pin
+        // excludes epoch rotation. A resumed grant also needs its exact version.
+        if self.pin.is_some() && self.live() {
+            return Ok(());
+        }
+        verify_ref_epoch(&self.layout, &self.root).await?;
+        if self
+            .grant
+            .as_ref()
+            .is_some_and(|grant| grant.name != name || grant.predecessor.as_ref() != version)
+        {
+            return Err(WriteError::CapsuleRootChanged { path: name.into() });
+        }
+        Ok(())
     }
 
     /// Prepare and publish a single direct update without a coordinator leaf.
@@ -300,6 +330,7 @@ impl PinnedGitRoot {
         transaction: &CapsuleTransaction,
         capsule: Capsule,
         captured: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
+        git_dir: Option<&std::path::Path>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<()> {
         if cancel.is_cancelled() || !self.live() {
@@ -310,8 +341,16 @@ impl PinnedGitRoot {
                 "expected one unplanned ref update".into(),
             ));
         }
-        let (snapshots, run) =
-            prepare_leaf(&self.layout, &self.root, transaction, capsule, captured).await?;
+        let (snapshots, run, window) = prepare_leaf(
+            &self.layout,
+            &self.root,
+            transaction,
+            capsule,
+            captured,
+            None,
+            git_dir.filter(|_| self.grant.is_some()),
+        )
+        .await?;
         let snapshot = snapshots
             .into_iter()
             .next()
@@ -330,74 +369,19 @@ impl PinnedGitRoot {
                 path: grant.name.clone(),
             });
         }
-        let (mut head, compacted) = build_ref_successor(
-            &self.layout,
+        let mut head = build_ref_successor(
             snapshot,
             &transaction.edits()[0],
             &transaction.id()?,
             &run_pointer(&run)?,
-            Some(&run),
-            &self.recent,
-        )
-        .await?;
+            run.ref_history(),
+        )?;
         if let Some(grant) = &self.grant {
             head.candidate
                 .set_direct_grant(Some((grant.nonce, grant.scope.clone())));
         }
-        let leaf = if let Some(compacted) = compacted {
-            // Retention mutates a second key. Fence that operation with an
-            // ordinary pin and recheck the captured head before touching it.
-            let retention = if self.pin.is_none() {
-                let pin = crab_coordination::DirectGitPin::acquire(
-                    self.layout.store().inner(),
-                    self.layout.repo_prefix(),
-                    self.layout.global_prefix(),
-                )
-                .await?
-                .ok_or(WriteError::Cancelled)?;
-                let name = head.original.head.ref_name();
-                let current = read_ref_head(&self.layout, self.root.record().root(), name).await;
-                if !current
-                    .as_ref()
-                    .is_ok_and(|actual| actual.etag == head.original.etag)
-                {
-                    pin.release().await?;
-                    current?;
-                    return Err(WriteError::RefChanged {
-                        ref_name: name.into(),
-                        path: self.layout.repo_prefix().into(),
-                    });
-                }
-                Some(pin)
-            } else {
-                None
-            };
-            // Only coordinator repair needs a separate leaf when compaction
-            // absorbed it. Byte pressure can instead fold an older prefix.
-            let mut runs = vec![compacted];
-            if head
-                .candidate
-                .visible(&Default::default())
-                .frontier()
-                .iter()
-                .any(|pointer| pointer.hash() == run.hash())
-            {
-                runs.push(run);
-            }
-            // Both writes protect the new frontier. Drain them before the CAS
-            // or pin release, including when either operation fails.
-            let (retained, uploaded) = futures_util::future::join(
-                retain_sources(&self.layout, &head, self.root.record().root().generation()),
-                upload_immutable_runs(&self.layout, runs),
-            )
-            .await;
-            if let Some(retention) = retention {
-                retention.release().await?;
-            }
-            retained?;
-            uploaded?;
-            None
-        } else {
+        let local = window.and_then(|window| window.remember(&run));
+        {
             let path = self.layout.capsule_path(run.hash());
             let bytes = run.bytes().clone();
             if self.grant.is_some() {
@@ -408,8 +392,7 @@ impl PinnedGitRoot {
                     .put_if_absent_verified(&path, bytes)
                     .await?;
             }
-            Some(run)
-        };
+        }
         if cancel.is_cancelled() || !self.live() {
             return Err(WriteError::Cancelled);
         }
@@ -429,12 +412,13 @@ impl PinnedGitRoot {
                 .store(false, std::sync::atomic::Ordering::Release);
         }
         let (head, etag) = result?;
+        if let Some(local) = local {
+            let _ = local.await;
+        }
         if !self.live() {
             verify_ref_epoch(&self.layout, &self.root).await?;
         } else {
-            let _ = self
-                .receipt
-                .set(Box::new(DirectReceipt { head, etag, leaf }));
+            let _ = self.receipt.set(Box::new(DirectReceipt { head, etag }));
         }
         Ok(())
     }
@@ -448,12 +432,6 @@ impl PinnedGitRoot {
             Some(pin) => pin.release().await,
             None => Ok(()),
         };
-        if let Some(receipt) = self.receipt.into_inner()
-            && let Some(leaf) = receipt.leaf
-        {
-            let index = receipt.head.visible(&Default::default()).frontier().len();
-            self.recent.save(index, leaf).await;
-        }
         Ok(released?)
     }
 }
@@ -546,18 +524,73 @@ pub struct PreparedCapsulePublication {
 }
 
 impl PreparedCapsulePublication {
+    /// Largest linked suffix in this batch. Use only after publication succeeds.
+    #[must_use]
+    pub fn linked_backlog(&self) -> u64 {
+        self.refs
+            .iter()
+            .map(|entry| {
+                entry
+                    .candidate
+                    .visible(&Default::default())
+                    .linked_leaf_hint()
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Canonical plan and ref edits bound to the immutable publication descriptor.
+    #[must_use]
+    pub fn transaction(&self) -> &CapsuleTransaction {
+        &self.transaction
+    }
+
+    /// Identify the existing branch bound to this planned group member.
+    pub fn group_branch(&self) -> Result<&str> {
+        let [edit] = self.transaction.edits() else {
+            return Err(WriteError::Cancelled);
+        };
+        if self.transaction.plan_id().is_none()
+            || edit.expected_old().is_none()
+            || edit.new_oid().is_none()
+            || !edit.ref_name().starts_with("refs/heads/")
+        {
+            return Err(WriteError::Cancelled);
+        }
+        Ok(edit.ref_name())
+    }
+
     /// Return the physical frontier bytes retained by one prepared ref successor.
-    pub fn ref_frontier_bytes(&self, ref_name: &str) -> Result<u64> {
-        let state = self
+    /// Supply prior bytes only from the same captured root and ref transaction.
+    pub async fn ref_frontier_bytes(
+        &self,
+        layout: &StoreLayout<Store>,
+        ref_name: &str,
+        prior: Option<(&str, u64)>,
+    ) -> Result<u64> {
+        let prepared = self
             .refs
             .iter()
-            .find(|prepared| prepared.candidate.ref_name() == ref_name)
+            .find(|item| item.candidate.ref_name() == ref_name)
             .ok_or_else(|| {
                 WriteError::Internal("prepared publication does not contain the ref".to_owned())
-            })?
-            .candidate
-            .visible(&std::collections::BTreeSet::new());
-        state.frontier().iter().try_fold(0u64, |total, pointer| {
+            })?;
+        // A tip OID may recur. Only the exact predecessor transaction under
+        // this checkpoint can reuse the gateway's verified byte count.
+        if let Some((id, bytes)) = prior
+            && prepared.original.visible.transaction_id() == Some(id)
+        {
+            return bytes
+                .checked_add(self.run.bytes().len() as u64)
+                .ok_or_else(|| {
+                    WriteError::Internal("prepared ref frontier byte count overflowed".to_owned())
+                });
+        }
+        let state = prepared.candidate.visible(&Default::default());
+        let runs = state
+            .suffix(layout, ref_name, state.checkpoint_transaction_id())
+            .await?;
+        runs.iter().try_fold(0u64, |total, pointer| {
             total.checked_add(pointer.size()).ok_or_else(|| {
                 WriteError::Internal("prepared ref frontier byte count overflowed".to_owned())
             })
@@ -633,19 +666,54 @@ async fn prepare_leaf(
     transaction: &CapsuleTransaction,
     capsule: Capsule,
     push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
-) -> Result<(Vec<RefHeadSnapshot>, CapsuleRun)> {
+    recent: Option<&CommittedActivations>,
+    git_dir: Option<&std::path::Path>,
+) -> Result<(Vec<RefHeadSnapshot>, CapsuleRun, Option<bundle::Window>)> {
     validate_capsule_binding(base, transaction, &capsule)?;
+    let (snapshots, history) =
+        capture_heads(router, base, transaction, push_ref_head_bases, recent).await?;
+    // Leaf authentication scans the full payload. Keep lease renewal and
+    // other async work schedulable while encoding a large publication.
+    let window = git_dir.and_then(|dir| bundle::Window::new(dir, &snapshots, &capsule));
+    let (run, window) = tokio::task::spawn_blocking(move || {
+        let copies = window.as_ref().and_then(|window| window.collect(&history));
+        let run = leaf_with_history(capsule, history, copies)?;
+        Ok::<_, WriteError>((run, window))
+    })
+    .await??;
+    Ok((snapshots, run, window))
+}
+
+/// Bind predecessor pages before the server seals a streamed pack.
+/// Publication rechecks the captured pages and conditional head versions.
+pub async fn streamed_history(
+    router: &StoreLayout<Store>,
+    base: &RootSnapshot,
+    transaction: &CapsuleTransaction,
+) -> Result<RefHistory> {
+    let (_, history) = capture_heads(router, base, transaction, &Default::default(), None).await?;
+    Ok(history)
+}
+
+async fn capture_heads(
+    router: &StoreLayout<Store>,
+    base: &RootSnapshot,
+    transaction: &CapsuleTransaction,
+    push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
+    recent: Option<&CommittedActivations>,
+) -> Result<(Vec<RefHeadSnapshot>, RefHistory)> {
     let root = base.record().root();
     let snapshots = futures_util::stream::iter(transaction.edits().iter().cloned().map(|edit| {
         let captured = push_ref_head_bases.get(edit.ref_name()).cloned();
-        async move {
-            match captured {
-                Some(captured) => {
-                    read_ref_head_from_capture(router, root, edit.ref_name(), captured).await
-                }
-                None => read_ref_head(router, root, edit.ref_name()).await,
-            }
-        }
+        // A head may rebase across linked history and load a whole run. Keep
+        // that future off the buffered publisher's stack even for inline refs.
+        Box::pin(async move {
+            let captured = match captured {
+                Some(captured) => captured,
+                None => fetch_ref_head(router, edit.ref_name()).await?,
+            };
+            read_ref_head_from_capture(router, root, edit.ref_name(), captured, recent).await
+        })
     }))
     .buffered(REF_PREPARATION_CONCURRENCY)
     .try_collect::<Vec<_>>()
@@ -663,10 +731,11 @@ async fn prepare_leaf(
         }
     }
 
-    // Leaf authentication scans the full payload. Keep lease renewal and
-    // other async work schedulable while encoding a large publication.
-    let run = tokio::task::spawn_blocking(move || capsule_leaf_run(capsule)).await??;
-    Ok((snapshots, run))
+    let mut history = RefHistory::default();
+    for snapshot in &snapshots {
+        history.include(snapshot.head.ref_name(), &snapshot.visible);
+    }
+    Ok((snapshots, history))
 }
 
 /// Prepare publication using ref-head versions already captured by push admission.
@@ -677,39 +746,80 @@ pub async fn prepare_publication_with_ref_head_bases(
     capsule: Capsule,
     push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
 ) -> Result<PreparedCapsulePublication> {
+    prepare_with_activations(
+        router,
+        base,
+        transaction,
+        capsule,
+        push_ref_head_bases,
+        None,
+    )
+    .await
+}
+
+/// Prepare one managed branch move with verified terminal activation evidence.
+/// Persist the linked leaf before the coordinator can authorize its publication.
+pub async fn prepare_group_member(
+    router: &StoreLayout<Store>,
+    recent: &CommittedActivations,
+    base: RootSnapshot,
+    transaction: &CapsuleTransaction,
+    capsule: Capsule,
+) -> Result<PreparedCapsulePublication> {
+    let prepared = prepare_with_activations(
+        router,
+        base,
+        transaction,
+        capsule,
+        &Default::default(),
+        Some(recent),
+    )
+    .await?;
+    prepared.group_branch()?;
+    Ok(prepared)
+}
+
+async fn prepare_with_activations(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    transaction: &CapsuleTransaction,
+    capsule: Capsule,
+    push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
+    recent: Option<&CommittedActivations>,
+) -> Result<PreparedCapsulePublication> {
     let transaction_id = transaction.id()?;
-    let (snapshots, run) =
-        prepare_leaf(router, &base, transaction, capsule, push_ref_head_bases).await?;
-    let leaf = &run;
-    let pointer = &run_pointer(&run)?;
-    let generation = base.record().root().generation();
-    let transaction_key = transaction_id.as_str();
-    let prepared =
-        futures_util::stream::iter(transaction.edits().iter().cloned().zip(snapshots).map(
-            move |(edit, snapshot)| async move {
-                prepare_ref_successor(
-                    router,
-                    snapshot,
-                    &edit,
-                    transaction_key,
-                    pointer,
-                    Some(leaf),
-                    generation,
-                )
-                .await
-            },
-        ))
-        .buffered(REF_PREPARATION_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    let mut immutable_runs = vec![run.clone()];
-    immutable_runs.extend(
-        prepared
-            .iter()
-            .filter_map(|(_, compacted)| compacted.clone()),
-    );
+    let (snapshots, run, _) = prepare_leaf(
+        router,
+        &base,
+        transaction,
+        capsule,
+        push_ref_head_bases,
+        recent,
+        None,
+    )
+    .await?;
+    let refs = successors(
+        transaction,
+        snapshots,
+        &transaction_id,
+        &run_pointer(&run)?,
+        run.ref_history(),
+    )?;
     let started = Instant::now();
-    let uploaded = upload_immutable_runs(router, immutable_runs).await;
+    let path = router.capsule_path(run.hash());
+    let uploaded = if recent.is_some() {
+        // Managed moves can reuse a provider receipt. Missing proof still
+        // requires a byte-identical readback before the group decision.
+        router
+            .store()
+            .put_direct_capsule(&path, run.bytes().clone())
+            .await
+    } else {
+        router
+            .store()
+            .put_if_absent_verified(&path, run.bytes().clone())
+            .await
+    };
     tracing::info!(
         phase = "upload",
         %transaction_id,
@@ -718,11 +828,6 @@ pub async fn prepare_publication_with_ref_head_bases(
         "Git capsule publication phase finished"
     );
     uploaded?;
-    let refs = prepared
-        .into_iter()
-        .map(|(prepared, _)| prepared)
-        .collect::<Vec<_>>();
-
     Ok(PreparedCapsulePublication {
         base,
         transaction: transaction.clone(),
@@ -746,7 +851,7 @@ pub async fn publish_prepared(
 pub type VisibilityCheck<'a> =
     dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> + Sync + 'a;
 
-/// Immutable objects prepared for a decision, including ref compaction output.
+/// Immutable objects prepared for a publication decision.
 pub struct PublicationCandidate {
     pub descriptor: crab_coordination::write_coordinator::CoordinatedCapsulePublication,
     pub runs: std::collections::BTreeMap<String, u64>,
@@ -992,8 +1097,7 @@ pub async fn publish_initial_streamed(
 ///
 /// `body` must yield the run's exact wire bytes; the upload verifies them
 /// against the run's BLAKE3 identity before completing. The run is stored
-/// before any ref head is prepared, so frontier compaction reads it like any
-/// other source. Callers hold ref leases and GC fences exactly as for
+/// before publishing its ref heads. Callers hold ref leases and GC fences as for
 /// [`publish`], and check cancellation before calling.
 pub async fn publish_streamed(
     router: &StoreLayout<Store>,
@@ -1017,59 +1121,24 @@ pub async fn publish_streamed_authorized(
     authority: Option<PublicationAuthority<'_>>,
 ) -> Result<RootSnapshot> {
     let transaction_id = streamed_transaction_id(&base, transaction, run)?;
-    let root = base.record().root();
-    let snapshots = futures_util::stream::iter(
-        transaction
-            .edits()
-            .iter()
-            .cloned()
-            .map(|edit| async move { read_ref_head(router, root, edit.ref_name()).await }),
-    )
-    .buffered(REF_PREPARATION_CONCURRENCY)
-    .try_collect::<Vec<_>>()
-    .await?;
-    for (edit, snapshot) in transaction.edits().iter().zip(&snapshots) {
-        if snapshot.visible.oid() != edit.expected_old() {
-            return Err(WriteError::RefChanged {
-                ref_name: edit.ref_name().to_owned(),
-                path: router
-                    .capsule_ref_head_path(&crab_metadata::capsule_protocol::capsule_ref_name_key(
-                        edit.ref_name(),
-                    ))
-                    .to_string(),
-            });
-        }
+    let (snapshots, history) =
+        capture_heads(router, &base, transaction, &Default::default(), None).await?;
+    if &history != run.ref_history() {
+        return Err(WriteError::CapsuleRootChanged {
+            path: router.capsule_root_path().to_string(),
+        });
     }
     let pointer = &upload_streamed_run(router, &transaction_id, run, body, cancel).await?;
-    let generation = root.generation();
-    let transaction_key = transaction_id.as_str();
-    let prepared =
-        futures_util::stream::iter(transaction.edits().iter().cloned().zip(snapshots).map(
-            move |(edit, snapshot)| async move {
-                prepare_ref_successor(
-                    router,
-                    snapshot,
-                    &edit,
-                    transaction_key,
-                    pointer,
-                    None,
-                    generation,
-                )
-                .await
-            },
-        ))
-        .buffered(REF_PREPARATION_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    let compacted = prepared
-        .iter()
-        .filter_map(|(_, compacted)| compacted.clone())
-        .collect::<Vec<_>>();
-    upload_immutable_runs(router, compacted).await?;
+    let refs = successors(
+        transaction,
+        snapshots,
+        &transaction_id,
+        pointer,
+        run.ref_history(),
+    )?;
     if cancel.is_cancelled() {
         return Err(WriteError::Cancelled);
     }
-    let refs = prepared.into_iter().map(|(prepared, _)| prepared).collect();
     let Some(authority) = authority else {
         return publish_refs(router, base, transaction, refs, None).await;
     };
@@ -1361,67 +1430,16 @@ pub async fn materialize_coordinated_repair(
 ) -> Result<CoordinatedRepairOutcome> {
     base.record().root().require_current_format()?;
     let (run, _, transaction) = load_coordinated_publication(router, descriptor).await?;
-    let root = base.record().root();
-    let snapshots = futures_util::stream::iter(
-        transaction
-            .edits()
-            .iter()
-            .cloned()
-            .map(move |edit| async move { read_ref_head(router, root, edit.ref_name()).await }),
-    )
-    .buffered(REF_PREPARATION_CONCURRENCY)
-    .try_collect::<Vec<_>>()
-    .await?;
-    if snapshots.iter().all(|snapshot| {
-        ref_state_contains_transaction(&snapshot.visible, &descriptor.transaction_id)
-    }) {
-        let activation_id = visible_transaction_activation(router, &snapshots, descriptor).await?;
-        let root = verify_ref_epoch(router, &base).await?;
-        return Ok(CoordinatedRepairOutcome {
-            root,
-            activation_id,
-        });
-    }
-    for (edit, snapshot) in transaction.edits().iter().zip(&snapshots) {
-        if snapshot.visible.oid() != edit.expected_old() {
-            return Err(WriteError::RefChanged {
-                ref_name: edit.ref_name().to_owned(),
-                path: router
-                    .capsule_ref_head_path(&crab_metadata::capsule_protocol::capsule_ref_name_key(
-                        edit.ref_name(),
-                    ))
-                    .to_string(),
+    let refs = match prepare_repair(router, &base, descriptor, &run, &transaction).await? {
+        Repair::Visible(activation_id) => {
+            let root = verify_ref_epoch(router, &base).await?;
+            return Ok(CoordinatedRepairOutcome {
+                root,
+                activation_id,
             });
         }
-    }
-    let leaf = &run;
-    let pointer = &run_pointer(&run)?;
-    let generation = base.record().root().generation();
-    let transaction_key = descriptor.transaction_id.as_str();
-    let prepared =
-        futures_util::stream::iter(transaction.edits().iter().cloned().zip(snapshots).map(
-            move |(edit, snapshot)| async move {
-                prepare_ref_successor(
-                    router,
-                    snapshot,
-                    &edit,
-                    transaction_key,
-                    pointer,
-                    Some(leaf),
-                    generation,
-                )
-                .await
-            },
-        ))
-        .buffered(REF_PREPARATION_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    let compacted = prepared
-        .iter()
-        .filter_map(|(_, run)| run.clone())
-        .collect::<Vec<_>>();
-    upload_immutable_runs(router, compacted).await?;
-    let refs = prepared.into_iter().map(|(prepared, _)| prepared).collect();
+        Repair::Pending(refs) => refs,
+    };
     let activation_id = activation_id(&descriptor.transaction_id);
     commit_multi_ref(
         router,
@@ -1437,6 +1455,64 @@ pub async fn materialize_coordinated_repair(
         root,
         activation_id,
     })
+}
+
+enum Repair {
+    Visible(String),
+    Pending(Vec<PreparedRefHead>),
+}
+
+async fn prepare_repair(
+    router: &StoreLayout<Store>,
+    base: &RootSnapshot,
+    descriptor: &crab_coordination::write_coordinator::CoordinatedCapsulePublication,
+    run: &CapsuleRun,
+    transaction: &CapsuleTransaction,
+) -> Result<Repair> {
+    let root = base.record().root();
+    let snapshots = futures_util::stream::iter(
+        transaction
+            .edits()
+            .iter()
+            .cloned()
+            .map(move |edit| async move { read_ref_head(router, root, edit.ref_name()).await }),
+    )
+    .buffered(REF_PREPARATION_CONCURRENCY)
+    .try_collect::<Vec<_>>()
+    .await?;
+    // Replaying a decision after other publications must still find the
+    // original transaction when its page has moved out of the mutable head.
+    let mut committed = true;
+    for snapshot in &snapshots {
+        if !ref_state_contains_transaction(router, snapshot, &descriptor.transaction_id).await? {
+            committed = false;
+            break;
+        }
+    }
+    if committed {
+        let activation_id = visible_transaction_activation(router, &snapshots, descriptor).await?;
+        return Ok(Repair::Visible(activation_id));
+    }
+    for (edit, snapshot) in transaction.edits().iter().zip(&snapshots) {
+        if snapshot.visible.oid() != edit.expected_old() {
+            return Err(WriteError::RefChanged {
+                ref_name: edit.ref_name().to_owned(),
+                path: router
+                    .capsule_ref_head_path(&crab_metadata::capsule_protocol::capsule_ref_name_key(
+                        edit.ref_name(),
+                    ))
+                    .to_string(),
+            });
+        }
+    }
+    let refs = successors(
+        transaction,
+        snapshots,
+        &descriptor.transaction_id,
+        &run_pointer(run)?,
+        run.ref_history(),
+    )?;
+    Ok(Repair::Pending(refs))
 }
 
 async fn verify_ref_epoch(
@@ -1498,7 +1574,7 @@ async fn visible_transaction_activation(
             });
         }
         if record.status() == crab_metadata::capsule_protocol::CapsuleTransactionStatus::Committed
-            && record.transaction_id() == descriptor.transaction_id
+            && record.contains_transaction(&descriptor.transaction_id)
         {
             return Ok(record.activation_id().to_owned());
         }
@@ -1532,7 +1608,7 @@ async fn committed_activation_matches(
     };
     let record = crab_metadata::capsule_protocol::CapsuleTransactionRecord::decode(&body)?;
     Ok(record.activation_id() == activation_id
-        && record.transaction_id() == transaction_id
+        && record.contains_transaction(transaction_id)
         && record.status() == crab_metadata::capsule_protocol::CapsuleTransactionStatus::Committed)
 }
 
@@ -1611,18 +1687,31 @@ async fn load_coordinated_publication(
     Ok((run, capsule, transaction))
 }
 
-fn ref_state_contains_transaction(
-    state: &crab_metadata::capsule_protocol::CapsuleRefState,
+async fn ref_state_contains_transaction(
+    router: &StoreLayout<Store>,
+    snapshot: &RefHeadSnapshot,
     transaction_id: &str,
-) -> bool {
-    state.transaction_id() == Some(transaction_id)
-        || state.checkpoint_transaction_id() == Some(transaction_id)
-        || state.frontier().iter().any(|pointer| {
-            pointer
-                .transaction_ids()
-                .iter()
-                .any(|candidate| candidate == transaction_id)
-        })
+) -> Result<bool> {
+    let state = &snapshot.visible;
+    if state.checkpoint_transaction_id() == Some(transaction_id) {
+        return Ok(true);
+    }
+    let matches =
+        |leaf: &CapsulePointer| leaf.transaction_ids().iter().any(|id| id == transaction_id);
+    if state.frontier().iter().any(matches) {
+        return Ok(true);
+    }
+    if state.linked_leaf_hint() == state.frontier().len() as u64 {
+        return Ok(false);
+    }
+    let history = state
+        .suffix(
+            router,
+            snapshot.head.ref_name(),
+            state.checkpoint_transaction_id(),
+        )
+        .await?;
+    Ok(history.iter().any(matches))
 }
 
 /// Recheck the complete Git ref namespace inside the caller's conflict-domain lease.
@@ -1720,15 +1809,22 @@ async fn read_ref_head(
     root: &RepositoryRoot,
     ref_name: &str,
 ) -> Result<RefHeadSnapshot> {
+    let captured = fetch_ref_head(router, ref_name).await?;
+    read_ref_head_from_capture(router, root, ref_name, captured, None).await
+}
+
+async fn fetch_ref_head(
+    router: &StoreLayout<Store>,
+    ref_name: &str,
+) -> Result<Option<(Bytes, ETag)>> {
     let path = router.capsule_ref_head_path(
         &crab_metadata::capsule_protocol::capsule_ref_name_key(ref_name),
     );
-    let captured = match router.store().get_with_etag(&path).await {
-        Ok((body, etag)) => Some((body, etag)),
-        Err(StorageError::NotFound { .. }) => None,
-        Err(source) => return Err(source.into()),
-    };
-    read_ref_head_from_capture(router, root, ref_name, captured).await
+    match router.store().get_with_etag(&path).await {
+        Ok(value) => Ok(Some(value)),
+        Err(StorageError::NotFound { .. }) => Ok(None),
+        Err(source) => Err(source.into()),
+    }
 }
 
 async fn read_ref_head_from_capture(
@@ -1736,6 +1832,7 @@ async fn read_ref_head_from_capture(
     root: &RepositoryRoot,
     ref_name: &str,
     captured: Option<(Bytes, ETag)>,
+    recent: Option<&CommittedActivations>,
 ) -> Result<RefHeadSnapshot> {
     let path = router.capsule_ref_head_path(
         &crab_metadata::capsule_protocol::capsule_ref_name_key(ref_name),
@@ -1775,12 +1872,13 @@ async fn read_ref_head_from_capture(
     };
     let mut active = std::collections::BTreeSet::new();
     if let Some(activation_id) = head.prepared_activation_id()
-        && resolve_prepared_activation(router, activation_id).await?
+        && (recent.is_some_and(|recent| recent.confirms(router, &head))
+            || resolve_prepared_activation(router, &head, activation_id).await?)
     {
         active.insert(activation_id.to_owned());
     }
     let visible = head.visible(&active).clone();
-    let visible = ref_state_at_checkpoint(root, ref_name, visible, &path)?;
+    let visible = visible.linked_base(router, root, ref_name).await?;
     Ok(RefHeadSnapshot {
         head,
         visible,
@@ -1788,72 +1886,14 @@ async fn read_ref_head_from_capture(
     })
 }
 
-/// Resolve a verified visible ref state against the root's checkpoint.
-/// Reject a frontier that does not extend the compacted ref position.
-pub fn ref_state_at_checkpoint(
-    root: &RepositoryRoot,
-    ref_name: &str,
-    visible: crab_metadata::capsule_protocol::CapsuleRefState,
-    path: &Path,
-) -> Result<crab_metadata::capsule_protocol::CapsuleRefState> {
-    let visible = match root.compacted_ref_transactions().get(ref_name) {
-        Some(compacted) => {
-            let position = visible
-                .frontier()
-                .iter()
-                .position(|pointer| pointer.transaction_ids().iter().any(|id| id == compacted));
-            let frontier = match position {
-                Some(position) => {
-                    let compacted_pointer = &visible.frontier()[position];
-                    let suffix_start = position
-                        + usize::from(
-                            compacted_pointer.transaction_ids().last() == Some(compacted),
-                        );
-                    visible.frontier()[suffix_start..].to_vec()
-                }
-                None if visible.checkpoint_transaction_id() == Some(compacted.as_str()) => {
-                    visible.frontier().to_vec()
-                }
-                None => {
-                    return Err(WriteError::CorruptObject {
-                        path: path.to_string(),
-                        reason: "ref head does not extend its checkpoint transaction".to_owned(),
-                    });
-                }
-            };
-            let transaction_id = frontier
-                .last()
-                .and_then(|pointer| pointer.transaction_ids().last())
-                .cloned();
-            if transaction_id.as_deref().or(Some(compacted.as_str())) != visible.transaction_id() {
-                return Err(WriteError::CorruptObject {
-                    path: path.to_string(),
-                    reason: "ref head suffix does not reach its visible transaction".to_owned(),
-                });
-            }
-            crab_metadata::capsule_protocol::CapsuleRefState::from_checkpoint(
-                compacted.to_owned(),
-                visible.oid().map(str::to_owned),
-                visible.peeled_oid().map(str::to_owned),
-                transaction_id,
-                frontier,
-            )?
-        }
-        None if visible.checkpoint_transaction_id().is_none() => visible,
-        None => {
-            return Err(WriteError::CorruptObject {
-                path: path.to_string(),
-                reason: "ref head names a checkpoint absent from the repository root".to_owned(),
-            });
-        }
-    };
-    Ok(visible)
-}
-
 async fn resolve_prepared_activation(
     router: &StoreLayout<Store>,
+    head: &CapsuleRefHead,
     activation_id: &str,
 ) -> Result<bool> {
+    let candidate = head.visible(&std::collections::BTreeSet::from(
+        [activation_id.to_owned()],
+    ));
     let path = router.capsule_transaction_path(activation_id);
     loop {
         let (body, etag) = router
@@ -1864,10 +1904,14 @@ async fn resolve_prepared_activation(
             )
             .await?;
         let record = crab_metadata::capsule_protocol::CapsuleTransactionRecord::decode(&body)?;
-        if record.activation_id() != activation_id {
+        if record.activation_id() != activation_id
+            || candidate
+                .transaction_id()
+                .is_none_or(|id| !record.matches_ref(head.ref_name(), id))
+        {
             return Err(WriteError::CorruptObject {
                 path: path.to_string(),
-                reason: "transaction record key does not match its activation id".to_owned(),
+                reason: "transaction record does not match its prepared ref".to_owned(),
             });
         }
         match record.status() {
@@ -1954,6 +1998,15 @@ async fn resolve_prepared_activation(
                             crab_metadata::capsule_protocol::CapsuleTransactionRecord::decode(
                                 &actual,
                             )?;
+                        if actual != record.commit()?
+                            && actual != record.abort()?
+                            && actual != record
+                        {
+                            return Err(WriteError::CorruptObject {
+                                path: path.to_string(),
+                                reason: "transaction changed during abort".to_owned(),
+                            });
+                        }
                         return match actual.status() {
                             crab_metadata::capsule_protocol::CapsuleTransactionStatus::Committed => Ok(true),
                             crab_metadata::capsule_protocol::CapsuleTransactionStatus::Aborted => Ok(false),
@@ -1966,132 +2019,36 @@ async fn resolve_prepared_activation(
     }
 }
 
-async fn prepare_ref_successor(
-    router: &StoreLayout<Store>,
-    snapshot: RefHeadSnapshot,
-    edit: &crab_metadata::capsule_protocol::CapsuleRefEdit,
+fn successors(
+    transaction: &CapsuleTransaction,
+    snapshots: Vec<RefHeadSnapshot>,
     transaction_id: &str,
     leaf: &CapsulePointer,
-    known_leaf: Option<&CapsuleRun>,
-    generation: u64,
-) -> Result<(PreparedRefHead, Option<CapsuleRun>)> {
-    let (head, compacted) = build_ref_successor(
-        router,
-        snapshot,
-        edit,
-        transaction_id,
-        leaf,
-        known_leaf,
-        &Default::default(),
-    )
-    .await?;
-    if compacted.is_some() {
-        retain_sources(router, &head, generation).await?;
-    }
-    Ok((head, compacted))
-}
-
-async fn build_ref_successor(
-    router: &StoreLayout<Store>,
-    snapshot: RefHeadSnapshot,
-    edit: &crab_metadata::capsule_protocol::CapsuleRefEdit,
-    transaction_id: &str,
-    leaf: &CapsulePointer,
-    // The immutable leaf owns the full object/member admission map. Sharing it
-    // avoids copying repository-sized evidence once for every edited ref. A
-    // streamed leaf is already stored, so compaction reads it like any source.
-    known_leaf: Option<&CapsuleRun>,
-    recent: &compaction::RecentLeaves,
-) -> Result<(PreparedRefHead, Option<CapsuleRun>)> {
-    let mut frontier = snapshot.visible.frontier().to_vec();
-    frontier.push(leaf.clone());
-    let compacted = compact_ref_frontier(router, &mut frontier, known_leaf, recent).await?;
-    let state = snapshot.visible.successor(
-        edit.new_oid().map(str::to_owned),
-        edit.peeled_oid().map(str::to_owned),
-        transaction_id.to_owned(),
-        frontier,
-    )?;
-    let candidate = snapshot.head.commit(state)?;
-    Ok((
-        PreparedRefHead {
-            original: snapshot,
-            candidate,
-        },
-        compacted,
-    ))
-}
-
-async fn retain_sources(
-    router: &StoreLayout<Store>,
-    head: &PreparedRefHead,
-    generation: u64,
-) -> Result<()> {
-    let remaining = head
-        .candidate
-        .visible(&Default::default())
-        .frontier()
+    history: &RefHistory,
+) -> Result<Vec<PreparedRefHead>> {
+    transaction
+        .edits()
         .iter()
-        .map(CapsulePointer::hash)
-        .collect::<std::collections::BTreeSet<_>>();
-    let retired = head
-        .original
+        .zip(snapshots)
+        .map(|(edit, snapshot)| build_ref_successor(snapshot, edit, transaction_id, leaf, history))
+        .collect()
+}
+
+fn build_ref_successor(
+    snapshot: RefHeadSnapshot,
+    edit: &crab_metadata::capsule_protocol::CapsuleRefEdit,
+    transaction_id: &str,
+    leaf: &CapsulePointer,
+    history: &RefHistory,
+) -> Result<PreparedRefHead> {
+    let state = snapshot
         .visible
-        .frontier()
-        .iter()
-        .filter(|pointer| !remaining.contains(pointer.hash()))
-        .cloned()
-        .collect::<Vec<_>>();
-    // Captured catalog/visibility readers still address the old immutable
-    // bodies. Publish their lifetime before any replacement ref CAS can hide them.
-    crab_metadata::capsule_protocol::retain_capsule_sources(
-        router,
-        head.candidate.ref_name(),
-        generation,
-        &retired,
-    )
-    .await
-    .map_err(|error| match error {
-        // Retry a mutable head race before ref visibility by refreshing
-        // admission. Conflicting immutable segment bytes must remain terminal.
-        crab_metadata::error::MetadataError::Storage {
-            source: StorageError::StateConflict { path },
-        } if object_store::path::Path::from(path.as_str())
-            .prefix_matches(&router.capsule_source_heads_prefix()) =>
-        {
-            WriteError::RefChanged {
-                ref_name: head.candidate.ref_name().to_owned(),
-                path,
-            }
-        }
-        error => error.into(),
-    })?;
-    Ok(())
-}
-
-async fn upload_immutable_runs(router: &StoreLayout<Store>, runs: Vec<CapsuleRun>) -> Result<()> {
-    let mut unique = std::collections::BTreeMap::new();
-    for run in runs {
-        match unique.get(run.hash()) {
-            Some(existing) if existing != &run => {
-                return Err(WriteError::Internal(
-                    "capsule run hash names conflicting bodies".to_owned(),
-                ));
-            }
-            Some(_) => {}
-            None => {
-                unique.insert(run.hash().to_owned(), run);
-            }
-        }
-    }
-    try_join_all(unique.into_values().map(|run| async move {
-        router
-            .store()
-            .put_if_absent_verified(&router.capsule_path(run.hash()), run.bytes().clone())
-            .await
-    }))
-    .await?;
-    Ok(())
+        .append_linked(edit, transaction_id, leaf, history)?;
+    let candidate = snapshot.head.commit(state)?;
+    Ok(PreparedRefHead {
+        original: snapshot,
+        candidate,
+    })
 }
 
 async fn commit_single_ref(
@@ -2125,31 +2082,64 @@ async fn commit_multi_ref(
     check: Option<&VisibilityCheck<'_>>,
     observer: Option<(&RootRecord, &ActivationObserver<'_>)>,
 ) -> Result<()> {
+    let record = crab_metadata::capsule_protocol::CapsuleTransactionRecord::preparing(
+        activation_id.to_owned(),
+        transaction_id.to_owned(),
+    )?;
+    commit_record(router, record, prepared, &[], check, observer)
+        .await
+        .map(drop)
+}
+
+async fn create_preparation(
+    router: &StoreLayout<Store>,
+    path: &Path,
+    preparing: &crab_metadata::capsule_protocol::CapsuleTransactionRecord,
+) -> Result<ETag> {
+    let preparing_body = preparing.encode()?;
+    match router
+        .store()
+        .create_strict_with_etag(path, preparing_body.clone())
+        .await
+    {
+        Ok(etag) => Ok(etag),
+        Err(source) => match router
+            .store()
+            .get_with_etag_bounded(path, preparing_body.len() as u64)
+            .await
+        {
+            Ok((actual, etag)) if actual == preparing_body => Ok(etag),
+            _ => Err(source.into()),
+        },
+    }
+}
+
+async fn commit_record(
+    router: &StoreLayout<Store>,
+    preparing: crab_metadata::capsule_protocol::CapsuleTransactionRecord,
+    prepared: Vec<PreparedRefHead>,
+    plans: &[CapsuleTransaction],
+    check: Option<&VisibilityCheck<'_>>,
+    observer: Option<(&RootRecord, &ActivationObserver<'_>)>,
+) -> Result<crab_metadata::capsule_protocol::CapsuleTransactionRecord> {
+    let activation_id = preparing.activation_id();
+    let transaction_id = preparing.transaction_id();
     let conflict_ref = prepared
         .first()
         .map(|item| item.original.head.ref_name().to_owned())
         .ok_or_else(|| WriteError::Internal("multi-ref publication has no refs".to_owned()))?;
     let path = router.capsule_transaction_path(activation_id);
-    let preparing = crab_metadata::capsule_protocol::CapsuleTransactionRecord::preparing(
-        activation_id.to_owned(),
-        transaction_id.to_owned(),
-    )?;
-    let preparing_body = preparing.encode()?;
-    let record_etag = match router
-        .store()
-        .create_strict_with_etag(&path, preparing_body.clone())
-        .await
-    {
-        Ok(etag) => etag,
-        Err(source) => match router
-            .store()
-            .get_with_etag_bounded(&path, preparing_body.len() as u64)
-            .await
-        {
-            Ok((actual, etag)) if actual == preparing_body => etag,
-            _ => return Err(source.into()),
-        },
-    };
+    // Neither write exposes a successor. Drain both before staging any
+    // head, so even a partial intent failure cannot publish a subset.
+    let (record, intents) = tokio::join!(
+        create_preparation(router, &path, &preparing),
+        group::intents(router, plans, activation_id),
+    );
+    let record_etag = record?;
+    if let Err(error) = intents {
+        abort_transaction(router, &path, &preparing, record_etag).await;
+        return Err(error);
+    }
     let (written, error) = ref_commit::write_heads(router, activation_id, prepared).await;
     let error = match (error, check) {
         (None, Some(check)) => check().await.err(),
@@ -2193,11 +2183,7 @@ async fn commit_multi_ref(
             Ok((actual, _)) => {
                 let actual =
                     crab_metadata::capsule_protocol::CapsuleTransactionRecord::decode(&actual)?;
-                if actual.activation_id() == activation_id
-                    && actual.transaction_id() == transaction_id
-                    && actual.status()
-                        == crab_metadata::capsule_protocol::CapsuleTransactionStatus::Aborted
-                {
+                if actual == preparing.abort()? {
                     rollback_ref_heads(router, &written).await;
                     return Err(WriteError::RefChanged {
                         ref_name: conflict_ref,
@@ -2260,7 +2246,7 @@ async fn commit_multi_ref(
 
     // Prepared heads remain in two-version form. Readers resolve this atomic
     // record once while double-collecting head versions, preserving all-old/all-new.
-    Ok(())
+    Ok(committed)
 }
 
 fn activation_id(transaction_id: &str) -> String {
@@ -2466,9 +2452,9 @@ async fn publish_checkpoint_inner(
 ) -> Result<RootSnapshot> {
     let format_upgrade = upgrade_epoch.is_some();
     if format_upgrade {
-        if base.record().root().format() != 1 {
+        if base.record().root().format() == 2 {
             return Err(WriteError::Internal(
-                "format upgrade requires a v1 repository".into(),
+                "repository already uses the newest format".into(),
             ));
         }
     } else {

@@ -14,9 +14,9 @@ impl Read for Tracking {
         let Some(registry) = state(ctx)?.and_then(|s| s.registry) else {
             return Ok(None);
         };
-        if !git_publication::Get::execute(ctx, ())?
-            .is_some_and(|p| p.attempt == attempt && p.materialized)
-        {
+        // Callers observe only after provider publication. A group's first
+        // attempt names it, and its fast path never stores a materialized bit.
+        if git_publication::Get::execute(ctx, ())?.is_none_or(|p| p.attempt != attempt) {
             return Ok(None);
         }
         Ok(Some(registry.head.unwrap_or_default()))

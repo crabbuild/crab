@@ -298,6 +298,12 @@ test("workflow commands stream output and surface failures through the packaged 
     await expect(output.getByText("Run a workflow to see output here.", { exact: true })).toHaveCount(0);
     await page.screenshot({ path: test.info().outputPath("workflow-output-failure.png") });
 
+    await page.getByRole("button", { name: "Ask about logs" }).click();
+    const composer = page.locator("[data-agent-composer]");
+    await composer.getByRole("button", { name: /^crab.yaml · last 100/ }).click();
+    await expect(composer).toContainText("stage-failure");
+    await composer.getByRole("button", { name: "Hide agent composer" }).click();
+
     mkdirSync(path.join(repo, ".crab"), { recursive: true });
     writeFileSync(path.join(repo, ".crab", "local.toml"), "[workflow]\nenabled = false\n");
     await page.getByRole("button", { name: "Run All", exact: true }).click();

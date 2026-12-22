@@ -189,9 +189,22 @@ fn root_rejects_corrupt_digest() {
 }
 
 #[test]
+fn linked_format_two_rejects_flat_development_envelopes_even_when_unborn() {
+    let root = RepositoryRoot::initial(&"1".repeat(64), "refs/heads/main").unwrap();
+    let record = RootRecord::encode(root).unwrap();
+    assert_eq!(&record.bytes()[..12], b"CRBROOT2\0\0\0\x02");
+    let mut bytes = record.bytes().to_vec();
+    bytes[..8].copy_from_slice(b"CRBROOT1");
+    bytes.truncate(bytes.len() - ROOT_DIGEST_BYTES);
+    bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+    assert!(matches!(RootRecord::decode(bytes.into()),
+        Err(MetadataError::CorruptObject { reason, .. }) if reason.contains("unsupported root envelope")));
+}
+
+#[test]
 fn root_rejects_envelopes_and_payloads_without_read_retention() {
     let root = RepositoryRoot::initial(&"1".repeat(64), "refs/heads/main").unwrap();
-    for (envelope_version, payload_version) in [(4_u32, ROOT_VERSION), (ROOT_VERSION, 4)] {
+    for (envelope_version, payload_version) in [(3_u32, 3), (4, ROOT_VERSION), (ROOT_VERSION, 4)] {
         let mut payload = serde_json::to_value(&root).unwrap();
         payload["version"] = serde_json::json!(payload_version);
         let payload = serde_json::to_vec(&payload).unwrap();

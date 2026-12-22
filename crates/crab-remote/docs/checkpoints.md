@@ -24,6 +24,9 @@ ignored. A lost reply can be reconciled or retried without resetting storage.
 
 Ordinary format-1 writes refuse until this operator action completes.
 
+All format-2 roots use [linked refs](../../crab-metadata/docs/roots.md#capture-linked-ref-history).
+Normal checkpoint, GC and restore operations preserve the selected format.
+
 ## Check the footer budget
 
 `checkpoint` separates metadata-first logical publication from physical pack

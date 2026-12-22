@@ -527,11 +527,23 @@ pub(crate) async fn reserve_publication(
         .iter()
         .any(|update| update.old != update.new && is_public_ref(&update.name));
     let synchronize = updates.iter().any(head_changed);
-    if ref_change && (sender.can_manage() || sender.destinations(repo.id).is_some()) {
+    // Even a rejected mutation persists its transport receipt. Sample the
+    // local audience at reservation time, independently of the upstream.
+    let local = if ref_change && (sender.can_manage() || sender.destinations(repo.id).is_some()) {
+        let cell = app::repository_cell(server, repo)?;
+        app::query_output(
+            cell.client
+                .query::<stored::HasSubscribers>(cell.target, None, ())
+                .await,
+        )?
+    } else {
+        false
+    };
+    if local {
         reserve_refs(server, repo, plan, updates).await?;
         sender.notify_repo(repo.id);
     }
-    if synchronize && (sender.can_manage() || sender.destinations(repo.id).is_some()) {
+    if synchronize && local {
         let keys = sender
             .destinations(repo.id)
             .map(|map| map.keys().cloned().collect())
@@ -855,6 +867,15 @@ async fn drain_with_stats(
         if server.cancellation.is_cancelled() {
             break;
         }
+        // An idle discovery tick and the end of a drained batch are reads.
+        // ClaimBatch still arbitrates competing delivery workers.
+        if !app::query_output(
+            cell.client
+                .query::<stored::HasWork>(cell.target, None, ())
+                .await,
+        )? {
+            break;
+        }
         let cooled_down = sender.cooled_down_destinations(repo.id);
         let claimed = app::command_output(
             cell.client
@@ -1024,6 +1045,29 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unsubscribed_push_and_idle_delivery_sweep_issue_no_cell_commands() {
+        let mut server = crate::tests::server::fixture().await;
+        Arc::get_mut(&mut server).unwrap().webhook_sender =
+            Some(Sender::new(&[], Some([1; 32]), true).unwrap());
+        let sender = server.webhook_sender.as_ref().unwrap();
+        let repo = &server.repositories.values()[0];
+        let update = RefUpdate {
+            name: "refs/heads/main".into(),
+            old: Some("1".repeat(40).parse().unwrap()),
+            new: Some("2".repeat(40).parse().unwrap()),
+        };
+        let cells = server.cells().unwrap();
+        let before = cells.command_count();
+        reserve_publication(&server, repo, &"a".repeat(64), &[update])
+            .await
+            .unwrap();
+        drain(&server, repo, sender).await.unwrap();
+        let after = cells.command_count();
+        crate::tests::server::close(&server).await;
+        assert_eq!(before, after);
+    }
 
     #[tokio::test]
     async fn git_reads_do_not_queue_empty_delivery_claims() {

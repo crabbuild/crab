@@ -2,7 +2,10 @@ use super::*;
 
 pub(super) const MAX_PAYLOAD_BYTES: u64 = 64 * 1024;
 const DIGEST_BYTES: usize = 32;
-pub(super) const MAX_FILE_BYTES: u64 = MAX_PAYLOAD_BYTES + DIGEST_BYTES as u64;
+pub(super) const MAX_FILE_BYTES: u64 = CAPSULE_HISTORY_BYTES + DIGEST_BYTES as u64;
+
+/// Maximum encoded history retained for one selected repository.
+pub const CAPSULE_HISTORY_BYTES: u64 = 64 << 20;
 
 impl LocalCache {
     /// Read an intact capsule window before the caller rechecks its authenticated pointer.
@@ -14,13 +17,28 @@ impl LocalCache {
         if size == 0 || size > MAX_PAYLOAD_BYTES {
             return Ok(None);
         }
+        self.read_control_record(key, Some(size)).await
+    }
+
+    /// Read a bounded batch of untrusted ranges for independent verification.
+    pub async fn read_capsule_history(&self, key: &blake3::Hash) -> Result<Option<Bytes>> {
+        self.read_control_record(key, None).await
+    }
+
+    async fn read_control_record(
+        &self,
+        key: &blake3::Hash,
+        size: Option<u64>,
+    ) -> Result<Option<Bytes>> {
         let path = self.capsule_control_path(key);
         let Some((bytes, entry)) = read_file_bounded_result(
             self.catalog.root(),
             &path,
-            size + DIGEST_BYTES as u64,
+            size.unwrap_or(CAPSULE_HISTORY_BYTES) + DIGEST_BYTES as u64,
             |bytes| {
-                if bytes.len() as u64 == size + DIGEST_BYTES as u64 && valid(bytes, key) {
+                if size.is_none_or(|n| bytes.len() as u64 == n + DIGEST_BYTES as u64)
+                    && valid(bytes, key)
+                {
                     Ok(())
                 } else {
                     Err(CacheError::CorruptObject {
@@ -42,6 +60,14 @@ impl LocalCache {
     /// Retain a capsule window the caller has verified against its authenticated pointer.
     pub async fn put_capsule_control(&self, key: &blake3::Hash, bytes: &Bytes) -> Result<()> {
         if bytes.is_empty() || bytes.len() as u64 > MAX_PAYLOAD_BYTES {
+            return Ok(());
+        }
+        self.put_capsule_history(key, bytes).await
+    }
+
+    /// Atomically retain one verified range batch under the local cache budget.
+    pub async fn put_capsule_history(&self, key: &blake3::Hash, bytes: &Bytes) -> Result<()> {
+        if bytes.is_empty() || bytes.len() as u64 > CAPSULE_HISTORY_BYTES {
             return Ok(());
         }
         let mut record = Vec::with_capacity(DIGEST_BYTES + bytes.len());

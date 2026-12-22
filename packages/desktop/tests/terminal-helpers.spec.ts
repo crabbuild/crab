@@ -13,6 +13,8 @@ afterEach(() => {
 
 function setup() {
   const crab = {
+    termAgentSteer: vi.fn(async () => ({ accepted: true })),
+    termAttachments: vi.fn(async () => "/profile/context.json"),
     termReview: vi.fn(async () => ({ snapshot: { head: "0".repeat(40), branch: "main",
       files: [{ path: "user.txt", code: " M" }], truncated: false } })),
     termAgentList: async () => [{ binary: "claude", available: true }],
@@ -39,7 +41,7 @@ it.each([
   await launch("--worktree", "work");
   const session = agent === "opencode" ? "ses_0123456789abcdef" : crypto.randomUUID();
   helpers.exit("child", 0, { session, output: "" });
-  const run = { ...helpers.runs()[0], agent, model: "model-a" };
+  const run = { ...helpers.runs()[0], agent, model: "model-a", effort: agent === "codex" || agent === "opencode" ? "high" : undefined };
   const termAgentCommand = vi.fn().mockResolvedValue({ command: "interactive" });
   Object.assign(crab, { termAgentCommand });
   crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "work", head: "a".repeat(40) }] });
@@ -49,7 +51,8 @@ it.each([
   await expect(open()).resolves.toBe("native");
   expect(spawn).toHaveBeenCalledTimes(1);
   expect(spawn).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/isolated", startupCommand: "interactive", agentType: type }));
-  expect(termAgentCommand).toHaveBeenCalledWith(type, ["--model", "model-a", flag, session]);
+  const effort = agent === "codex" ? ["-c", "model_reasoning_effort=high"] : [];
+  expect(termAgentCommand).toHaveBeenCalledWith(type, ["--model", "model-a", ...effort, flag, session]);
   await expect(command("one", "resume", "worker", "again")).rejects.toThrow("in use");
   helpers.close("native");
   crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "other", head: "a".repeat(40) }] });
@@ -78,6 +81,63 @@ it("declining a launch creates neither a worktree nor a process", async () => {
   vi.mocked(requestConfirmation).mockResolvedValue(false);
   await expect(launch()).rejects.toThrow("declined");
   expect([crab.rpc, crab.termSpawn].map(fn => fn.mock.calls.length)).toEqual([0, 0]);
+});
+
+it("keeps direct launches in the composer and verifies the original checkout before resuming", async () => {
+  const { helpers, owner, crab, launch } = setup();
+  const composer = { directLaunch: () => true, setDirectLaunch: vi.fn() };
+  const request = { ...owner, controller: new AbortController(), composer };
+  const scan = vi.spyOn(crab, "termAgentList");
+  await helpers.handle("one", ["run", "--bg", "--name", "task", "claude", "inspect"], request);
+  helpers.exit("child", 0, { session: crypto.randomUUID(), output: "" });
+  crab.rpc.mockResolvedValue({ worktrees: [] });
+  await expect(helpers.handle("one", ["resume", helpers.runs()[0].runId, "again"], request))
+    .rejects.toThrow("original worktree");
+  expect(scan).not.toHaveBeenCalled();
+  expect(crab.termSpawn).toHaveBeenCalledTimes(1);
+  expect(requestConfirmation).not.toHaveBeenCalled();
+  vi.mocked(requestConfirmation).mockResolvedValue(false);
+  await expect(launch()).rejects.toThrow("declined");
+});
+
+it("cancelling during checkout reports the retained worktree without sharing files or spawning", async () => {
+  const { helpers, owner, crab } = setup();
+  const controller = new AbortController();
+  const composer = { directLaunch: () => true, setDirectLaunch: vi.fn() };
+  crab.rpc.mockImplementationOnce(async () => {
+    controller.abort();
+    return { created: true, path: "/isolated", worktree: { head: "a".repeat(40) } };
+  });
+  const request = { ...owner, controller, composer, progress: vi.fn(), attachments: "[]" };
+  await expect(helpers.handle("one", ["run", "--bg", "--name", "task", "claude", "inspect"], request))
+    .rejects.toThrow("Worktree retained at /isolated");
+  expect(request.progress.mock.calls).toEqual([["worktree"]]);
+  expect(crab.termAttachments).not.toHaveBeenCalled();
+  expect(crab.termSpawn).not.toHaveBeenCalled();
+});
+
+it("shows snapshots before launch and keeps declined context out of storage", async () => {
+  const { helpers, owner, crab } = setup();
+  vi.mocked(requestConfirmation).mockResolvedValue(false);
+  const attachments = JSON.stringify([{ label: "local", text: "private material" }]);
+  await expect(helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "inspect"],
+    { ...owner, controller: new AbortController(), attachments })).rejects.toThrow("declined");
+  expect(vi.mocked(requestConfirmation).mock.calls[0][0]).toMatchObject({ attachments: JSON.parse(attachments) });
+  expect(crab.termAttachments).not.toHaveBeenCalled();
+});
+
+it("waits for Pi acceptance and shares approved context separately when steering", async () => {
+  const { helpers, owner, crab, command } = setup();
+  crab.termAgentList = async () => [{ binary: "pi", available: true }];
+  await command("one", "run", "--bg", "--name", "worker", "pi", "inspect");
+  vi.mocked(requestConfirmation).mockClear();
+  const attachments = JSON.stringify([{ label: "notes", text: "private material" }]);
+  const steer = helpers.handle("one", ["steer", "worker", "check"], { ...owner, controller: new AbortController(), attachments });
+  await expect(steer).resolves.toEqual({ accepted: true });
+  expect(requestConfirmation).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(requestConfirmation).mock.calls[0][0]).toContain("private material");
+  expect(crab.termAgentSteer).toHaveBeenCalledWith("child", "/repo", expect.stringContaining("/profile/context.json"));
+  expect(JSON.stringify(crab.termAgentSteer.mock.calls)).not.toContain("private material");
 });
 
 it("cancels pending approval when a parent disappears", async () => {
@@ -206,8 +266,8 @@ it("includes a per-task model choice in the confirmation and CLI launch", async 
   const { launch, crab } = setup();
   await launch("--model", "test-model");
   expect(requestConfirmation).toHaveBeenCalledWith(expect.objectContaining({
-    title: "Run worker with Claude Code (test-model)?", task: "inspect",
-  }), expect.any(AbortSignal));
+    name: "worker", provider: "Claude Code (test-model)", task: "inspect",
+  }), expect.any(AbortSignal), undefined);
   expect(crab.termSpawn).toHaveBeenCalledWith(expect.objectContaining({
     helper: { agent: "claude", task: "inspect", model: "test-model" },
   }));
@@ -258,11 +318,11 @@ it("keeps live worktree review and unread counts scoped to the parent", async ()
 
 it("retains only verified checkout metadata and requires a new task after interruption", async () => {
   const { launch, command, helpers, crab } = setup();
-  await launch("--model", "model-1");
+  await launch("--model", "model-1", "--effort", "high");
   const [run] = helpers.history;
   helpers.close("child");
   helpers.history = readRuns([
-    { ...run, branch: undefined }, { ...run, base: "HEAD" }, { ...run, model: "--bad" },
+    { ...run, branch: undefined }, { ...run, base: "HEAD" }, { ...run, model: "--bad" }, { ...run, effort: "unsupported" },
     { ...run, task: "discard this", inbox: ["private"] }, run,
   ]);
   await expect(command("one", "history")).resolves.toEqual([{ ...run, state: "interrupted" }]);
@@ -277,7 +337,22 @@ it("retains only verified checkout metadata and requires a new task after interr
   ]);
   expect(crab.termSpawn).toHaveBeenCalledTimes(2);
   expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
-    cwd: run.cwd, helper: { agent: "claude", model: "model-1", task: "new task" },
+    cwd: run.cwd, helper: { agent: "claude", model: "model-1", effort: "high", task: "new task" },
+  }));
+});
+
+it("clears both model overrides when a chat reply selects CLI defaults", async () => {
+  const { launch, helpers, crab, owner } = setup();
+  await launch("--model", "sonnet", "--effort", "high");
+  const [run] = helpers.history;
+  helpers.close("child");
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: run.branch, head: "a".repeat(40) }] });
+  await helpers.handle("one", ["continue", run.runId, "new task"], {
+    ...owner, controller: new AbortController(), choice: {},
+    composer: { directLaunch: () => true, setDirectLaunch: vi.fn() },
+  });
+  expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
+    cwd: run.cwd, helper: { agent: "claude", acp: true, conversationId: run.runId, model: undefined, effort: undefined, task: "new task" },
   }));
 });
 
@@ -720,4 +795,32 @@ it("cancels a delegation if its requester exits during confirmation", async () =
   });
   await expect(command("child", "delegate", "checks", "claude", "inspect")).rejects.toThrow("no longer active");
   expect(crab.termSpawn).toHaveBeenCalledTimes(1);
+});
+
+it("resumes opaque ACP IDs only inside the original chat", async () => {
+  const { helpers, owner, crab, command } = setup();
+  const request = { ...owner, controller: new AbortController(), composer: { directLaunch: () => true, setDirectLaunch: vi.fn() } };
+  await helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "hello"], request);
+  helpers.exit("child", 0, { output: "", acp: { messages: [], session: "opaque/session" } });
+  const [run] = helpers.runs();
+  expect(run.canResumeChat).toBe(true);
+  expect(run.session).toBeUndefined();
+  expect(JSON.stringify(helpers.history)).not.toContain("opaque/session");
+  await expect(command("one", "resume", run.runId, "again")).rejects.toThrow("No CLI session");
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: run.branch, head: "a".repeat(40) }] });
+  await helpers.handle("one", ["resume", run.runId, "again"], request);
+  expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
+    helper: expect.objectContaining({ acp: true, session: "opaque/session" }),
+  }));
+});
+
+it("keeps composer turns local to their tab and out of CLI and saved run data", async () => {
+  const { helpers, owner, command } = setup();
+  await helpers.handle("one", ["run", "--bg", "--name", "worker", "claude", "private question"],
+    { ...owner, controller: new AbortController(), composer: { directLaunch: () => false, setDirectLaunch: vi.fn() } });
+  helpers.exit("child", 0, { output: "", acp: { messages: [{ at: 1, sessionUpdate: "agent_message_chunk", content: { type: "text", text: "private reply" } }] } });
+  expect(helpers.conversation("child")).toMatchObject([{ prompt: "private question", messages: [{ content: { text: "private reply" } }] }]);
+  expect(JSON.stringify([helpers.history, await command("one", "list")])).not.toContain("private");
+  helpers.close("child");
+  expect(helpers.conversation("child")).toBeUndefined();
 });

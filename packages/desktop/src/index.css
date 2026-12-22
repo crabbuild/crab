@@ -78,6 +78,36 @@
   box-shadow: inset 0 0 0 1px rgb(var(--primary) / 0.3);
 }
 
+@keyframes review-in {
+  from { opacity: 0; }
+}
+
+/* The task toolbar shares its pane with chat, even inside a terminal split. */
+.agent-task { container: task / inline-size; }
+@container task (max-width: 42rem) {
+  .task-label { @apply sr-only; }
+  .agent-task button { @apply gap-1 px-1; }
+}
+
+.agent-changes { container: changes / inline-size; }
+@container changes (max-width: 14rem) {
+  .review-label { @apply sr-only; }
+  .agent-changes button:has(.review-label) { @apply w-7 p-0; }
+}
+
+[data-agent-reply] { container: reply / inline-size; }
+.delivery-short { display: none; }
+@container reply (max-width: 21rem) {
+  .delivery-label { display: none; }
+  .delivery-short { display: inline; }
+}
+@container reply (max-width: 15rem) {
+  .delivery-short { display: none; }
+}
+@container reply (max-width: 25rem) {
+  [data-agent-reply] button[aria-description] > span { @apply sr-only; }
+}
+
 /* Terminal drop indicator animation */
 .terminal-drop-active {
   animation: terminal-drop-pulse 1s ease-in-out infinite;

@@ -51,7 +51,7 @@ pub mod lfs;
 mod observation;
 mod shard_read;
 mod xorb_read;
-pub use capsule_control::cache_capsule_controls;
+pub use capsule_control::{CapsuleHistory, cache_capsule_controls};
 use observation::NoopCacheObserver;
 pub use observation::{CacheObserver, CacheReadObservation, CacheReadOutcome, CacheSource};
 pub use xorb_read::{VerifiedXorbCache, XorbReadHint, XorbReadMode};

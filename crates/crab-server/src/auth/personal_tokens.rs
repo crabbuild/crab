@@ -222,6 +222,9 @@ fn parse(token: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok().filter(|id| !id.is_nil())
 }
 
+type Check = tokio::sync::OnceCell<Option<credentials::LiveCredential>>;
+pub(super) type PendingChecks = std::collections::HashMap<Uuid, std::sync::Weak<Check>>;
+
 impl Authentication {
     async fn live_personal_token(
         &self,
@@ -235,7 +238,41 @@ impl Authentication {
 
     pub(super) async fn verify_personal_token(&self, token: &str) -> Option<Principal> {
         let id = parse(token)?;
-        let record = self.live_personal_token(id).await.ok()??;
+        // Only the public credential ID indexes enrollment. A caller knowing
+        // that ID must still prove the secret independently of every peer.
+        let group = {
+            let mut pending = self.pending_personal.lock().await;
+            if let Some(group) = pending.get(&id).and_then(std::sync::Weak::upgrade) {
+                group
+            } else {
+                let group = Arc::new(Check::new());
+                if pending.len() >= 4096 {
+                    pending.retain(|_, check| check.strong_count() != 0);
+                }
+                if pending.len() < 4096 {
+                    pending.insert(id, Arc::downgrade(&group));
+                }
+                group
+            }
+        };
+        let record = group
+            .get_or_init(|| async {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                // Close before the first authority read. Cancellation may elect
+                // a replacement after another group has already registered.
+                {
+                    let mut pending = self.pending_personal.lock().await;
+                    if pending
+                        .get(&id)
+                        .is_some_and(|entry| entry.as_ptr() == Arc::as_ptr(&group))
+                    {
+                        pending.remove(&id);
+                    }
+                }
+                self.live_personal_token(id).await.ok().flatten()
+            })
+            .await
+            .as_ref()?;
         let SecretMaterial::PersonalToken { digest } = record.material else {
             return None;
         };
@@ -298,18 +335,21 @@ impl Authentication {
         Ok(self
             .live_personal_token(id)
             .await?
-            .and_then(|record| personal_principal(id, record)))
+            .and_then(|record| personal_principal(id, &record)))
     }
 }
 
-fn personal_principal(id: Uuid, record: credentials::LiveCredential) -> Option<Principal> {
-    let credentials::Scope::PersonalToken(scopes) = record.scope else {
+fn personal_principal(id: Uuid, record: &credentials::LiveCredential) -> Option<Principal> {
+    if record.expires_at <= now_epoch().ok()? {
+        return None;
+    }
+    let credentials::Scope::PersonalToken(scopes) = &record.scope else {
         return None;
     };
     Some(Principal::token(Arc::new(PersonalToken {
         id,
-        identity: record.identity,
-        scopes,
+        identity: record.identity.clone(),
+        scopes: scopes.clone(),
         expires_at: record.expires_at,
     })))
 }

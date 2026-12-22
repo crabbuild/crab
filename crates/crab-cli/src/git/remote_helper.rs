@@ -887,11 +887,18 @@ where
                     // Bind the cache facade to the selected primary or replica.
                     // Reusing the primary facade after replica routing would read
                     // a different repository view than the pinned layout.
-                    let stateless_store = cache_aware_storage_for_selected_read(
+                    let (stateless_store, history) = cache_aware_storage_for_selected_read(
                         &selected.store,
                         &cache.config().cache,
+                        selected.router.repo_prefix(),
                     );
-                    crate::git::upload_pack_wire::serve(
+                    let stateless_store = if selected.capsule_root.record().root().linked_refs() {
+                        stateless_store.with_fetch_read_ahead()
+                    } else {
+                        stateless_store
+                    };
+                    crate::git::upload_pack_wire::serve_with_history(
+                        history,
                         &mut reader,
                         &mut writer,
                         &stateless_store,
@@ -2136,15 +2143,19 @@ where
 fn cache_aware_storage_for_selected_read(
     read_store: &crate::storage::store::Store,
     config: &crate::core::config::CacheConfig,
-) -> crab_storage::Store {
+    prefix: &str,
+) -> (
+    crab_storage::Store,
+    Option<Arc<crab_cache_store::CapsuleHistory>>,
+) {
     match crab_cache_store::CachingStore::new(read_store.clone(), config) {
-        Ok(cache) => cache.cache_aware_storage(),
+        Ok(cache) => cache.fetch_session(prefix),
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 "failed to build selected-read cache facade, using selected store directly"
             );
-            read_store.as_storage().clone()
+            (read_store.as_storage().clone(), None)
         }
     }
 }
@@ -2673,11 +2684,12 @@ async fn capsule_read_capture<'a>(
     cache_max_bytes: Option<u64>,
 ) -> Result<&'a crab_read::capsule_protocol::CapsuleRepositoryCapture> {
     if captured.is_none() {
+        let mut store = router.store().as_storage().clone();
+        if root.record().root().linked_refs() {
+            store = store.with_fetch_read_ahead();
+        }
         let layout = crab_storage::StoreLayout::with_global_prefix(
-            crab_cache_store::cache_capsule_controls(
-                router.store().as_storage().clone(),
-                cache_max_bytes,
-            ),
+            crab_cache_store::cache_capsule_controls(store, cache_max_bytes),
             router.repo_prefix().to_owned(),
             router.global_prefix().to_owned(),
         );
@@ -2920,9 +2932,12 @@ async fn fetch_capsule_packs(
     // legacy fetch future's worker stack. Classic shallow fetches do not need
     // the layered path, but the compiler otherwise gives both paths the same
     // large async frame and can overflow Tokio's default test worker stack.
+    // The captured transport also holds the verified runs used by admission.
+    let captured_store =
+        crate::storage::store::Store::from_storage(capture.layout().store().clone());
     return Box::pin(fetch_capsule_incremental_packs(
         &view,
-        store,
+        &captured_store,
         router,
         entries,
         config,

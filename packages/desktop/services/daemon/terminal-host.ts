@@ -43,7 +43,7 @@ export interface CreateOrAttachOptions {
   cwd?: string;
   env?: Record<string, string>;
   command?: string;
-  agent?: { args: string[]; transform: (data: string) => string };
+  agent?: { args?: string[]; spawn?: () => import("./types").SubprocessHandle; transform?: (data: string) => string };
   shell?: string;
   startupCommand?: string;
   shellReadySupported?: boolean;
@@ -477,7 +477,7 @@ export class TerminalHost {
     const shellReadySupported = opts.shellReadySupported === true && ["zsh", "bash"].includes(file.split(/[\\/]/).pop() ?? "");
     const loginShell = ["zsh", "bash", "fish", "ksh"].includes(file.split(/[\\/]/).pop() ?? "");
     const args = !opts.command && process.platform !== "win32" && loginShell ? ["--login"] : [];
-    const subprocess = this.spawnSubprocess({
+    const subprocess = opts.agent?.spawn?.() ?? this.spawnSubprocess({
       file,
       args: opts.agent?.args ?? args,
       cols,

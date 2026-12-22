@@ -165,11 +165,20 @@ async fn seed_prepared_multi_ref(
     commit_record: bool,
     publish_marker: bool,
 ) -> crab_metadata::capsule_protocol::CapsuleTransactionRecord {
-    let store = Store::new(inner);
-    let router = StoreLayout::new(store.clone(), "repositories/test".to_owned());
     let initial =
         RootRecord::encode(RepositoryRoot::initial(&"1".repeat(64), "refs/heads/main").unwrap())
             .unwrap();
+    seed_multi_ref_at_root(inner, commit_record, publish_marker, initial).await
+}
+
+async fn seed_multi_ref_at_root(
+    inner: Arc<InMemory>,
+    commit_record: bool,
+    publish_marker: bool,
+    initial: RootRecord,
+) -> crab_metadata::capsule_protocol::CapsuleTransactionRecord {
+    let store = Store::new(inner);
+    let router = StoreLayout::new(store.clone(), "repositories/test".to_owned());
     store
         .create_strict(&router.capsule_root_path(), initial.bytes().clone())
         .await
@@ -248,15 +257,22 @@ async fn seed_prepared_multi_ref(
             None,
         )
         .unwrap();
-        let state = head
-            .successor_state(
-                &BTreeSet::new(),
+        let state = if initial.root().linked_refs() {
+            head.visible(&BTreeSet::new()).append_linked(
+                edit,
+                &transaction_id,
+                &pointer,
+                &Default::default(),
+            )
+        } else {
+            head.visible(&BTreeSet::new()).successor(
                 edit.new_oid().map(str::to_owned),
                 edit.peeled_oid().map(str::to_owned),
                 transaction_id.clone(),
                 vec![pointer.clone()],
             )
-            .unwrap();
+        }
+        .unwrap();
         let prepared = head
             .prepare(
                 head.visible(&BTreeSet::new()).clone(),
@@ -1060,13 +1076,19 @@ async fn git_catalog_queries_leave_unrelated_run_history_cold() {
 async fn metadata_views_deduplicate_shared_capsules_across_compacted_origins() {
     for conflicting in [false, true] {
         let inner = Arc::new(InMemory::new());
-        seed_prepared_multi_ref(inner.clone(), true, true).await;
+        // Tagged repositories can retain multiple capsules at one physical origin.
+        let initial = RootRecord::decode(Bytes::from_static(include_bytes!(
+            "../../../crab-metadata/tests/fixtures/capsule-v1/root.bin"
+        )))
+        .unwrap();
+        seed_multi_ref_at_root(inner.clone(), true, true, initial).await;
         let store = Store::new(inner);
         let router = StoreLayout::new(store.clone(), "repositories/test".to_owned());
         let root = load_root(&router).await.unwrap();
-        let (heads, active) = capture_ref_heads(&router, root.record().root())
-            .await
-            .unwrap();
+        let (heads, active) =
+            crab_metadata::capsule_protocol::capture_ref_heads(&router, root.record().root())
+                .await
+                .unwrap();
         let feature = heads
             .iter()
             .find(|head| head.ref_name() == "refs/heads/feature")
@@ -1159,8 +1181,8 @@ async fn metadata_views_deduplicate_shared_capsules_across_compacted_origins() {
         )
         .unwrap();
         let next = feature
-            .successor_state(
-                &active,
+            .visible(&active)
+            .successor(
                 Some("6".repeat(40)),
                 None,
                 transaction.id().unwrap(),

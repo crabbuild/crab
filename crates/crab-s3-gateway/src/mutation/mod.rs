@@ -52,11 +52,8 @@ const MAX_MUTATIONS_PER_BATCH: usize = 32;
 const MAX_BATCHES_PER_FENCE_BURST: usize = 8;
 const MAX_MUTATION_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REPREPARE_ATTEMPTS: usize = 8;
-// The hard frontier ceiling counts run segments, not original transactions.
-// Follow the shared writer's bounded roll-up window; independently checkpoint
-// large frontiers before another maximum-sized generated pack can exhaust reads.
-const FOREGROUND_CAPSULE_THRESHOLD: u32 =
-    crab_metadata::capsule_protocol::CAPSULE_REF_ROLLUP_WINDOW as u32;
+// Checkpoint the gateway's linked history by count or physical read budget.
+const FOREGROUND_CAPSULE_THRESHOLD: u32 = 500;
 const FOREGROUND_CAPSULE_BYTES: u64 = MAX_CAPSULE_READ_BYTES / 2;
 const TREE_PAGE_SIZE: usize = 4_096;
 const CHECKPOINT_PUBLICATION_CONCURRENCY: usize = 4;
@@ -1482,10 +1479,17 @@ async fn apply_with_fences(
             return Ok(prepared.outcomes);
         };
         let lease = RefLease::acquire(repository, request.branch, cancel).await?;
+        let prior = prepared
+            .transaction
+            .as_deref()
+            .zip(prepared.capsule_frontier)
+            .filter(|(_, frontier)| frontier.matches_root(publication.artifacts.base.record()))
+            .map(|(id, frontier)| (id, frontier.bytes));
         let published = publish_prepared(
             repository,
             request.branch,
             publication,
+            prior,
             request.plan_id,
             cancel,
         )
@@ -2215,6 +2219,7 @@ async fn publish_prepared(
     repository: &Repository,
     branch: &str,
     prepared: &UploadedMutation,
+    prior: Option<(&str, u64)>,
     plan_id: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<Publish> {
@@ -2280,6 +2285,7 @@ async fn publish_prepared(
                     &transaction,
                     capsule,
                     branch,
+                    None,
                     &scoped,
                 )
                 .await
@@ -2293,6 +2299,7 @@ async fn publish_prepared(
             &transaction,
             capsule,
             branch,
+            prior,
             cancel,
         )
         .await
@@ -2310,12 +2317,13 @@ async fn publish_capsule_with_frontier_bytes(
     transaction: &crab_metadata::capsule_protocol::CapsuleTransaction,
     capsule: crab_metadata::capsule_protocol::Capsule,
     branch: &str,
+    prior: Option<(&str, u64)>,
     cancel: &CancellationToken,
 ) -> Result<u64> {
     let prepared =
         crab_write::capsule_protocol::prepare_publication(layout, base, transaction, capsule)
             .await?;
-    let bytes = prepared.ref_frontier_bytes(branch)?;
+    let bytes = prepared.ref_frontier_bytes(layout, branch, prior).await?;
     if bytes > MAX_CAPSULE_READ_BYTES {
         return Err(crab_read::ReadError::CapsuleReadLimit {
             resource: "ref frontier bytes",

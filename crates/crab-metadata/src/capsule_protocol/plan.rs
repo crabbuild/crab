@@ -55,8 +55,14 @@ pub async fn ensure_capsule_plan_unattempted(
     plan_id: &str,
 ) -> Result<()> {
     validate_content_hash(plan_id, "plan id", "capsule publication admission")?;
-    let intent = read_optional(store, &router.capsule_plan_intent_path(plan_id)).await?;
-    let receipt = read_optional(store, &router.capsule_plan_receipt_path(plan_id)).await?;
+    // Both immutable keys independently prohibit a fresh attempt. Callers
+    // serialize admission against publication of either record.
+    let intent_path = router.capsule_plan_intent_path(plan_id);
+    let receipt_path = router.capsule_plan_receipt_path(plan_id);
+    let (intent, receipt) = futures_util::try_join!(
+        read_optional(store, &intent_path),
+        read_optional(store, &receipt_path),
+    )?;
     for record in intent.iter().chain(receipt.iter()) {
         validate(router, record)?;
         if record.plan_id() != plan_id {
@@ -218,9 +224,10 @@ pub async fn resolve_capsule_plan_receipt(
     if intent.plan_id() != plan_id || !commit_is_visible(store, router, &intent).await? {
         return Ok(None);
     }
-    publish_capsule_plan_receipt(store, router, &intent)
-        .await
-        .map(Some)
+    // The intent and immutable marker were verified together above.
+    // Publish the terminal copy without resolving the same activation again.
+    write_exact(store, &router.capsule_plan_receipt_path(plan_id), &intent).await?;
+    Ok(Some(intent))
 }
 
 async fn validate_commit(
@@ -242,18 +249,26 @@ async fn commit_is_visible(
     router: &StoreLayout<Store>,
     receipt: &CapsulePlanReceipt,
 ) -> Result<bool> {
-    let Some((record, body)) = read_committed_record(store, router, receipt).await? else {
-        return Ok(false);
-    };
-    ensure_commit_marker(store, router, &record, body).await?;
-    Ok(true)
+    match read_committed_record(store, router, receipt).await? {
+        None => Ok(false),
+        Some(CommitEvidence::Marker) => Ok(true),
+        Some(CommitEvidence::Coordinator(body)) => {
+            ensure_commit_marker(store, router, receipt.committed_activation_id(), body).await?;
+            Ok(true)
+        }
+    }
+}
+
+enum CommitEvidence {
+    Marker,
+    Coordinator(Bytes),
 }
 
 async fn read_committed_record(
     store: &Store,
     router: &StoreLayout<Store>,
     receipt: &CapsulePlanReceipt,
-) -> Result<Option<(CapsuleTransactionRecord, Bytes)>> {
+) -> Result<Option<CommitEvidence>> {
     // Immutable commitment survives coordinator retirement. A still-present
     // committed coordinator also proves success when its marker reply was lost.
     for (path, immutable) in [
@@ -276,7 +291,7 @@ async fn read_committed_record(
         };
         let record = CapsuleTransactionRecord::decode(&body)?;
         if record.activation_id() != receipt.committed_activation_id()
-            || record.transaction_id() != receipt.transaction.id()?
+            || !record.contains_transaction(&receipt.transaction.id()?)
         {
             return Err(corrupt(
                 path.as_ref(),
@@ -284,7 +299,11 @@ async fn read_committed_record(
             ));
         }
         if record.status() == CapsuleTransactionStatus::Committed {
-            return Ok(Some((record, body)));
+            return Ok(Some(if immutable {
+                CommitEvidence::Marker
+            } else {
+                CommitEvidence::Coordinator(body)
+            }));
         }
         if immutable {
             return Err(corrupt(
@@ -300,10 +319,10 @@ async fn read_committed_record(
 async fn ensure_commit_marker(
     store: &Store,
     router: &StoreLayout<Store>,
-    record: &CapsuleTransactionRecord,
+    activation: &str,
     body: Bytes,
 ) -> Result<()> {
-    let path = router.capsule_committed_transaction_path(record.activation_id());
+    let path = router.capsule_committed_transaction_path(activation);
     if store.put_if_absent_verified(&path, body.clone()).await? {
         return Ok(());
     }

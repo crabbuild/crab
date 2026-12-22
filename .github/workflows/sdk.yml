@@ -494,6 +494,10 @@ jobs:
               --features remote,files,publish --lib \
               client::mutation::tests::ref_batches_rustfs_recover_without_git_after_restart \
               -- --exact --ignored --nocapture
+      # Both HTTP probes use this test binary. A cold build can consume the
+      # entire per-probe timeout before the test starts.
+      - name: Build server HTTP fixtures
+        run: cargo "+${SDK_MSRV}" test -p crab-server --locked --lib --no-run
       - name: Qualify shared HTTP publication faults
         env:
           QUALIFICATION_BUCKET: ${{ env.CRAB_SDK_TEST_S3_BUCKET }}

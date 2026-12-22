@@ -253,6 +253,17 @@ async fn run_control_includes_verified_member_admission_in_one_read() {
         assert_eq!(capsules.len(), count);
         assert_eq!(reads.load(Ordering::SeqCst), 1, "run with {count} capsules");
         reads.store(0, Ordering::SeqCst);
+        let (fetch, _) = load_capsule_run_fetch_control(&layout, &pointer)
+            .await
+            .unwrap();
+        assert_eq!(
+            fetch.admission(),
+            if count == 1 { run.admission() } else { None }
+        );
+        assert_eq!(
+            reads.swap(0, Ordering::SeqCst),
+            if count == 1 { 1 } else { 3 }
+        );
         let (paged, _) = load_capsule_run_git_control(&layout, &pointer)
             .await
             .unwrap();

@@ -67,6 +67,18 @@ cannot displace the windows that concurrent walks share. A single-entry miss
 widens to window edges only within its current byte budget, memory admission
 and that bound.
 
+A response can read an embedded pack of at most 4 KiB and its immediately
+following index in one origin range. The selected object must have one
+admitted placement. Both ranges must fit the read and memory budgets.
+The reader verifies both BLAKE3 commitments and charges later window hits
+separately. Index-only lookups, ambiguous placements and CDN reads keep
+their existing ranges.
+
+For exact pack reuse, a unique placement for the first selected object
+moves that pack to the front of the search. The full object set and
+external bases must still match. A complete cached pack goes through
+the same stream checks as an origin download.
+
 Multi-entry batches fetch their planned range exactly on a
 miss. A read is served from cache only when every window it touches is
 present.
