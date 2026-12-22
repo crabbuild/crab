@@ -26,10 +26,12 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
     let (name, reference) = action.split_once('@').ok_or("expected a pinned action")?;
     // A native service can implement a tag contract. An explicit commit
     // always requires the original verified tree.
-    if matches!(
-        name,
-        "actions/upload-artifact" | "actions/download-artifact"
-    ) {
+    if super::cache::Action::named(name).is_some()
+        || matches!(
+            name,
+            "actions/upload-artifact" | "actions/download-artifact"
+        )
+    {
         if reference != "v4" {
             return Err("action revision absent from catalog");
         }
@@ -38,6 +40,8 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
         static DIGEST: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             let implementation = concat!(
                 include_str!("artifact.rs"),
+                include_str!("cache.rs"),
+                include_str!("../../cells/repository/actions/cache.rs"),
                 include_str!("../../cells/application/artifact_transfer.rs"),
                 include_str!("../../cells/application/artifact.cjs"),
                 include_str!("../../cells/shell.cjs"),

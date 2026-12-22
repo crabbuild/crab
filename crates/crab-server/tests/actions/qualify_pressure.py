@@ -14,6 +14,7 @@ import time
 PROBE_SECONDS = 150
 STOP_SECONDS = 5
 HTTP_PROBES = {
+    "cache": "api::actions::tests::cache_saves_after_success_and_restores_across_jobs_and_attempts",
     "push-filter": "api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit",
     "rerun": "api::actions::tests::signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_separate",
 }
@@ -41,7 +42,10 @@ def inventory():
     networks = subprocess.check_output(
         [*docker, "network", "ls", "--no-trunc", "--quiet"], text=True, timeout=10,
     )
-    return set(containers.splitlines()), set(networks.splitlines())
+    volumes = subprocess.check_output(
+        [*docker, "volume", "ls", "--quiet"], text=True, timeout=10,
+    )
+    return set(containers.splitlines()), set(networks.splitlines()), set(volumes.splitlines())
 
 
 @contextmanager
@@ -95,7 +99,7 @@ def disk_pressure():
 
 
 def trial(binary, case):
-    # Both opt-in HTTP probes exercise two workflows in sequence, one
+    # The opt-in HTTP probes exercise two workflows in sequence, one
     # per filter or attempt. Keep the normal serving lease throughout.
     http = case in HTTP_PROBES.values()
     flags = ["--ignored"] if case in OPT_IN_PROBES.values() else []
@@ -135,7 +139,7 @@ def main():
         tests = subprocess.check_output([*listing, *flags], text=True, timeout=15)
         if (f"{case}: test" in tests.splitlines()) != expected:
             raise SystemExit(f"missing test or incorrect ignored status for {case}")
-    containers, networks = inventory()
+    containers, networks, volumes = inventory()
     if containers:
         raise SystemExit("dedicated Docker daemon is not empty")
     for number in range(1, args.trials + 1):
@@ -145,12 +149,15 @@ def main():
         try:
             result = trial(args.binary, case)
         finally:
-            containers, after = inventory()
-            if containers or after != networks:
+            containers, after, remaining = inventory()
+            changed = containers or after != networks or remaining != volumes
+            if changed:
                 print(f"probe inventory changed: containers={sorted(containers)} "
                       f"added networks={sorted(after - networks)} "
-                      f"removed networks={sorted(networks - after)}", file=sys.stderr)
-        if result or containers or after != networks:
+                      f"removed networks={sorted(networks - after)} "
+                      f"added volumes={sorted(remaining - volumes)} "
+                      f"removed volumes={sorted(volumes - remaining)}", file=sys.stderr)
+        if result or changed:
             return result or 1
     return 0
 

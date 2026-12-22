@@ -12,6 +12,7 @@ use uuid::Uuid;
 fn file(path: &str, bytes: &[u8]) -> File {
     File {
         path: path.into(),
+        mode: 0o644,
         size: bytes.len(),
         sha256: format!("{:x}", Sha256::digest(bytes)),
     }
@@ -38,6 +39,25 @@ fn artifact_archive_is_repeatable_and_ranges_reconstruct_every_file() {
 }
 
 #[test]
+fn full_cache_offsets_fit_the_verified_side_file_and_archive_budget() {
+    let mut files = (0..MAX_FILES)
+        .map(|i| file(&format!(".npm/{i:011}"), b"x"))
+        .collect::<Vec<_>>();
+    assert_eq!(selection(&files, ".npm", true).unwrap(), MAX_FILES);
+    files.push(file(".npm/extra", b"x"));
+    assert!(selection(&files, ".npm", true).is_err());
+    files.pop();
+    files[0].mode = 0o751;
+    let body = archive(files, ".", vec![b'x'; MAX_FILES]).unwrap();
+    assert!(body.len() <= MAX_FILES + PACK_CHUNK_BYTES);
+    let table = offsets(body).unwrap();
+    assert_eq!(table.as_array().unwrap().len(), MAX_FILES);
+    assert_eq!(table[0][3], 0o751);
+    assert_eq!(table[1][3], 0o644);
+    assert!(serde_json::to_vec(&table).unwrap().len() <= READ_BYTES);
+}
+
+#[test]
 fn artifact_archive_rejects_invalid_inventory_and_changed_files() {
     for name in [
         "dist/../bad",
@@ -55,6 +75,9 @@ fn artifact_archive_rejects_invalid_inventory_and_changed_files() {
     }
     assert!(selection(&[file("dist/.private", b"")], "dist", true).is_ok());
     assert!(selection(&[file("a", b""), file("A", b"")], ".", true).is_err());
+    let mut unsafe_mode = file("a", b"");
+    unsafe_mode.mode = 0o4755;
+    assert!(selection(&[unsafe_mode], ".", true).is_err());
     let mut large = file("a", b"");
     large.size = MAX_CONTENT + 1;
     assert!(selection(&[large], ".", false).is_err());

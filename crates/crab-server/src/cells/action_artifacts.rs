@@ -16,7 +16,7 @@ const MAX_BYTES: u64 = 1 << 30;
 // One stored ZIP block beyond the content budget covers both copies of
 // each bounded filename, local headers and the central directory.
 pub(super) const MAX_CONTENT: usize = 16 << 20;
-const MAX_ARCHIVE: u64 = (MAX_CONTENT + super::executor::PACK_CHUNK_BYTES) as u64;
+pub(super) const MAX_ARCHIVE: u64 = (MAX_CONTENT + super::executor::PACK_CHUNK_BYTES) as u64;
 const DAY: i64 = 86_400_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -31,6 +31,10 @@ pub(crate) struct Artifact {
     pub sealed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_attempt: Option<u32>,
+    // A cache shares this attempt's upload quota. Never
+    // expose it through a named download or the repository artifacts API.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(in crate::cells) cache: bool,
 }
 
 pub(super) fn path(repo: &Repository, key: Key, id: Uuid) -> object_store::path::Path {
@@ -56,7 +60,7 @@ pub(super) fn inherit(ctx: &Transaction<'_>, entries: &[Artifact]) -> Result<()>
 pub(super) fn visible(ctx: &Transaction<'_>) -> Result<Vec<Artifact>> {
     Ok(ledger(ctx)?
         .into_iter()
-        .filter(|a| a.sealed && a.expires_ms > ctx.now_ms())
+        .filter(|a| !a.cache && a.sealed && a.expires_ms > ctx.now_ms())
         .collect())
 }
 
@@ -69,11 +73,12 @@ impl Artifact {
             return Err(Error::RequestConflict);
         }
         let mut entries = ledger(ctx)?;
-        if let Some(prior) = entries
-            .iter()
-            .find(|a| a.name == self.name || (a.job, a.step) == (self.job, self.step))
-        {
-            if prior.name != self.name
+        if let Some(prior) = entries.iter().find(|a| {
+            (!a.cache && !self.cache && a.name == self.name)
+                || (a.job, a.step) == (self.job, self.step)
+        }) {
+            if prior.cache != self.cache
+                || prior.name != self.name
                 || prior.job != self.job
                 || prior.step != self.step
                 || prior.sha256 != self.sha256
@@ -137,6 +142,7 @@ impl Artifact {
             expires_ms: super::unix_now_ms()?.saturating_add(retention * DAY),
             sealed: false,
             source_attempt: None,
+            cache: false,
         })
     }
 
@@ -189,10 +195,21 @@ impl Artifact {
     }
 }
 
+// Finish has committed retirement in the Repository. Only that Cell can
+// see cross-run restore holds. An attempt alarm must never delete a cache.
+pub(super) fn release_caches(ctx: &Transaction<'_>) -> Result<()> {
+    let mut entries = ledger(ctx)?;
+    if entries.iter().any(|a| a.cache) {
+        entries.retain(|a| !a.cache);
+        ctx.put_document(LEDGER, &entries)?;
+    }
+    Ok(())
+}
+
 pub(super) fn schedule(ctx: &Transaction<'_>, logs: Option<i64>) -> Result<Option<Uuid>> {
     let next = ledger(ctx)?
         .into_iter()
-        .filter(|a| a.source_attempt.is_none())
+        .filter(|a| a.source_attempt.is_none() && !a.cache)
         .min_by_key(|a| if a.sealed { a.expires_ms } else { 0 });
     let Some(entry) = next else {
         ctx.set_alarm(logs)?;

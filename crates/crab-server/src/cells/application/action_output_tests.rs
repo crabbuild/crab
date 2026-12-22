@@ -125,6 +125,33 @@ async fn artifact_alarm_retries_the_same_key_and_preserves_log_expiry() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn attempt_alarms_never_delete_repository_owned_cache_objects() {
+    with_storage(Arc::new(|storage| {
+        Box::pin(async move {
+            storage.transaction_sync(|s| {
+                let ctx = Transaction::alarm(s, unix_now_ms()?);
+                ctx.put_document("actions/v1/permits", &[0])?;
+                let mut cache = Artifact::new(0, 0, String::new(), 7, b"payload")?;
+                cache.cache = true;
+                cache.reserve(&ctx)?;
+                cache.seal(&ctx)?;
+                assert!(action_artifacts::visible(&ctx)?.is_empty());
+                assert_eq!(action_artifacts::schedule(&ctx, None)?, None);
+                assert_eq!(s.get_alarm()?, None);
+                let expired = Transaction::alarm(s, cache.expires_ms);
+                assert_eq!(action_artifacts::schedule(&expired, None)?, None);
+                action_artifacts::release_caches(&expired)?;
+                assert!(action_artifacts::ledger(&expired)?.is_empty());
+                s.rollback()?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn log_intents_survive_lost_puts_and_expire_with_unpublished_pages() {
     let origin = Arc::new(DelayedAuth::default());
     let h = Harness::new_with_store(false, false, crab_storage::Store::new(origin.clone())).await;

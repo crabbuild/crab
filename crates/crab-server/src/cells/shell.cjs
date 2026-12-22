@@ -17,6 +17,9 @@ const workspace = join(process.env.TMPDIR, "workspace");
 // Keep workflow temporary files away from lease tickets, file commands
 // and staged chunks. Both roots live only for this sandbox generation.
 const runnerTemp = join(process.env.TMPDIR, "temp");
+const home = join(process.env.TMPDIR, "home");
+fs.mkdirSync(home, { mode: 0o700 });
+process.env.HOME = home;
 fs.mkdirSync(runnerTemp);
 fs.mkdirSync(workspace);
 const workspaceRoot = fs.realpathSync.native(workspace);
@@ -302,10 +305,19 @@ function installPack({ chunks, sha256 }) {
 }
 
 function restore(artifact, index) {
-    const { chunks, sha256, files, destination, temp } = artifact;
-    const base = temp ? runnerTemp : workspace;
+    const { chunks, sha256, destination } = artifact;
+    requireValid(["temp", "home", "workspace"].includes(artifact.root));
+    const base = join(process.env.TMPDIR, artifact.root);
+    let files = artifact.files;
+    if (!Array.isArray(files)) {
+        const path = join(process.env.TMPDIR, "artifact-" + index + "-index");
+        const table = read(path, 65536);
+        fs.unlinkSync(path);
+        requireValid(createHash("sha256").update(table).digest("hex") === files.sha256);
+        files = JSON.parse(table);
+    }
     requireValid(Number.isInteger(chunks) && chunks > 0 && chunks <= 129);
-    requireValid(Array.isArray(files) && files.length > 0 && files.length <= 128);
+    requireValid(Array.isArray(files) && files.length > 0 && files.length <= 1024);
     const blocks = [];
     for (let i = 0; i < chunks; i++) {
         remaining();
@@ -320,7 +332,8 @@ function restore(artifact, index) {
     // symlink or overwrite an existing file through a hard link.
     let last = 0;
     const targets = new Set();
-    for (const [name, start, length] of files) {
+    for (const [name, start, length, mode] of files) {
+        requireValid(Number.isInteger(mode) && mode >= 0 && mode <= 0o777);
         remaining();
         requireValid(Number.isSafeInteger(start) && Number.isSafeInteger(length) &&
             length >= 0 && start >= last && start + length <= archive.length);
@@ -341,13 +354,37 @@ function restore(artifact, index) {
         const stat = fs.lstatSync(target, { throwIfNoEntry: false });
         requireValid(!stat || stat.isFile());
         const tmp = join(root, "download-" + index + "-" + targets.size);
-        fs.writeFileSync(tmp, archive.subarray(start, last), { flag: "wx", mode: 0o644 });
+        // Set permissions on the new inode before publishing it. Applying a
+        // cache mode by path after rename could follow a replacement link.
+        const fd = fs.openSync(tmp, "wx", 0o600);
+        try {
+            fs.writeFileSync(fd, archive.subarray(start, last));
+            fs.fchmodSync(fd, mode);
+        } finally {
+            fs.closeSync(fd);
+        }
         fs.renameSync(tmp, target);
     }
     return join(base, ...prefix);
 }
 
 async function execute(step, index, output, environment, artifact) {
+    if (step.uses === "actions/cache/save@v4") {
+        requireValid(artifact);
+        return artifact.error ? 1 : 0;
+    }
+    if (step.uses === "actions/cache@v4" || step.uses === "actions/cache/restore@v4") {
+        requireValid(artifact);
+        const lines = [];
+        if (step.uses === "actions/cache/restore@v4" && artifact.primary) {
+            lines.push("cache-primary-key=" + artifact.primary);
+            if (artifact.matched) lines.push("cache-matched-key=" + artifact.matched);
+        }
+        if (artifact.files) restore(artifact, index);
+        if (typeof artifact.hit === "boolean") lines.push("cache-hit=" + artifact.hit);
+        if (lines.length) fs.writeFileSync(output, lines.join("\n") + "\n");
+        return artifact.error ? 1 : 0;
+    }
     if (step.uses === "actions/upload-artifact@v4" || step.uses === "actions/download-artifact@v4") {
         requireValid(artifact);
         if (artifact.error) return 1;

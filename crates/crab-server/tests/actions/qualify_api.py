@@ -75,6 +75,25 @@ def paused(link):
 
 
 @contextmanager
+def external(trial, ports, *, previous=None):
+    # The API owner and its storage connection must survive runner power
+    # loss. Only exchange the phase, ports and API process identity here.
+    action = "Attach" if previous else "Start"
+    print(action, "external API", trial, *ports, flush=True)
+    if not select.select([sys.stdin], [], [], 120)[0]:
+        raise TimeoutError("external API readiness")
+    identity = sys.stdin.readline(128).strip()
+    if len(identity) != 64 or any(c not in "0123456789abcdef" for c in identity):
+        raise RuntimeError("expected external API process digest")
+    if previous and previous != identity:
+        raise RuntimeError("external API restarted during runner loss")
+    yield identity
+    print("Stop external API", trial, flush=True)
+    if not select.select([sys.stdin], [], [], 160)[0] or sys.stdin.readline(16) != "stopped\n":
+        raise RuntimeError("external API shutdown not confirmed")
+
+
+@contextmanager
 def controller(command, binary, root, storage, log, *, initial, cold):
     with binary.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()

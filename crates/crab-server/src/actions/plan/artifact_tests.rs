@@ -23,15 +23,36 @@ fn only_positive_search_roots_determine_the_archive_layout() {
         assert!(!upload.matches(path), "{path}");
     }
     let single = Upload::parse("/tmp/job/temp/report/**").unwrap();
-    assert!(single.temp);
+    assert_eq!(single.root, Root::Temp);
     assert_eq!(single.base, "report");
     assert_eq!(Upload::parse("out/a\noutput/b").unwrap().base, ".");
     assert!(!Upload::parse(".*").unwrap().matches("public/file"));
     assert!(Upload::parse(".").unwrap().matches("public/file"));
     assert_eq!(
         destination("/tmp/job/workspace/restored").unwrap(),
-        (false, "restored")
+        (Root::Workspace, "restored")
     );
+}
+
+#[test]
+fn only_caches_can_target_the_isolated_job_home() {
+    let snapshot = Upload::cache("~/.cargo/registry\n~/.cargo/git\n!~/.cargo/git/private").unwrap();
+    assert_eq!(snapshot.root, Root::Home);
+    assert_eq!(snapshot.base, ".cargo");
+    assert!(snapshot.matches(".cargo/registry/index"));
+    assert!(!snapshot.matches(".cargo/git/private/key"));
+    assert!(Upload::parse("~/.cargo/registry").is_err());
+    for path in [
+        "~/",
+        "~/../lease",
+        "~/./",
+        "~other/.npm",
+        "~/.git",
+        "~/.npm\nother",
+        "dist\n!~/.cache",
+    ] {
+        assert!(Upload::cache(path).is_err(), "{path}");
+    }
 }
 
 #[test]

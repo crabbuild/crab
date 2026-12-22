@@ -47,11 +47,16 @@ class Corpus(unittest.TestCase):
         (self.workflows / "test.yml").write_text(pinned + """      - uses: actions/checkout@v6
       - uses: actions/upload-artifact@0123456789abcdef0123456789abcdef01234567
       - uses: actions/download-artifact@v4
+      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v3
       - uses: example/setup-node@v4
 """)
         (self.repo / "inputs.sha256").write_text("untrusted")
         row, = scan(self.repo, self.capture())["workflows"]
         self.assertEqual(row["catalog_gaps"], {
+            "actions/cache/save@v3": "action revision absent from catalog",
             "actions/checkout@v6": "action revision absent from catalog",
             "actions/upload-artifact@0123456789abcdef0123456789abcdef01234567": "action revision absent from catalog",
             "example/setup-node@v4": "action absent from catalog",

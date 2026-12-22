@@ -282,6 +282,7 @@ fn supported_job(job: &Value, read: bool) -> bool {
             Some(name) if name.starts_with("actions/checkout@") => read && index == 0,
             Some(name) => {
                 name.starts_with("actions/setup-node@")
+                    || super::cache::Action::step(name).is_some()
                     || matches!(
                         name,
                         "actions/upload-artifact@v4" | "actions/download-artifact@v4"

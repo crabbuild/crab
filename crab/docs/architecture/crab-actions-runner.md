@@ -1149,7 +1149,7 @@ diagnostics relative to each caller.
 Read `catalog_gaps` to distinguish missing actions from missing revisions.
 Each workflow includes direct steps and reachable local calls. The scanner
 uses its own [pinned archives](../../../crates/crab-server/tests/actions/inputs.sha256)
-and the native v4 artifact tags. It never substitutes a tag for an exact
+and the native v4 artifact and cache tags. It never substitutes a tag for an exact
 commit. An empty map covers references only. Check the inputs, runner
 profile and signed release separately.
 
@@ -1159,6 +1159,11 @@ missing references, 12 named actions outside the catalog and three used
 unavailable revisions. The most common gaps were `dtolnay/rust-toolchain`
 in 11 workflows and `Swatinem/rust-cache` in ten. All six external
 workflows at the revisions below had catalog gaps.
+
+At Crab `26f90520a78`, 17 of 20 files passed inventory. Fourteen had catalog
+gaps, including ten using `dtolnay/rust-toolchain@stable` and nine using
+`Swatinem/rust-cache@v2`. None referenced `actions/cache@v4` directly.
+The native cache contract alone cannot run those Rust workflows.
 
 For artifact actions, look up the job in `artifact_steps`. Each entry
 identifies the one-based step and lists input shapes to review. The report
@@ -2771,6 +2776,12 @@ was not recorded. Keep unexpected drops visible on long-running hosts.
 
 Use a disposable Linux VM with the images installed above, an otherwise
 empty Docker daemon, Git, Python, OpenSSL 3 and the Linux server binary.
+Persist the `runsc` registration with `--overlay2=root:self,size=134217728`
+in the host's Docker daemon configuration. Verify it again after a reboot.
+A runtime binary and loaded images alone cannot start an executor.
+The probe checks the active daemon before creating replacement Cellar
+state and when confirming runtime restoration.
+
 Follow [executor enrollment](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
 to embed the source revision during the build. On a fresh trial the
 probe checks `cells runtime` against the verified catalog before creating
@@ -2797,12 +2808,13 @@ verifies the media again, pushes the [two-job fixture](../../../crates/crab-serv
 over Git HTTP, signs the returned plan with a disposable issuer and
 restarts with execution enabled. Expect two successful jobs, an exact
 ZIP digest and contents, the same dispatch response, download and nine
-log pages after another restart, no containers and the same two host
-bridges. Check two pages of 256 redactions followed by the approved
-`build ready` line. The extra page records setup-node. The parallel and
-rerun fixtures each retain their eight-page check. Only the trusted local
-operator path is exercised. Dispose of the VM and bucket
-after inspection. Failed runs retain private keys and logs under `TMPDIR`.
+log pages after another restart, no containers, unchanged Docker volumes
+and the same two host bridges. Check two pages of 256 redactions
+followed by the approved `build ready` line. The extra page records
+setup-node. The parallel and rerun fixtures each retain their eight-page
+check. Only the trusted local operator path is exercised. Dispose of the
+VM and bucket after inspection. Failed runs retain private keys and logs
+under `TMPDIR`.
 
 For retained checkout, stage [artifact-rerun.yml](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
 beside the script. Use a disposable repository. The test grants permission
@@ -3557,7 +3569,9 @@ disposable data and a private, persistent `TMPDIR`. Keep the VM clock
 synchronized and the original Docker and server data disks attached.
 
 1. Add `--host-loss`. Wait for `Power off disposable host TRIAL`.
-   The probe has recorded one live sandbox and its original submission.
+   The probe records the live sandbox IDs and their submission. For
+   two concurrent jobs, add `--parallel` on both boots and copy
+   `parallel.yml` beside the probe if running without a checkout.
 2. Within 15 seconds, cut power to that VM without a guest shutdown.
    Leave it off for at least 65 seconds. Boot it with the original disks.
 3. Restore the storage tunnel and qualified runtime registration.
@@ -3579,11 +3593,19 @@ For **storage isolation**, leave the VM and daemon running.
    requires the node lease watchdog event, server exit 75 and a stopped
    sandbox before recovery.
 
-In both trials, expect the original submission to replay as the same
+Repeat with `--storage-partition --supervise` and Linux `ps` installed.
+Keep the same tunnel procedure. The probe starts the standalone
+[supervisor](../../../crates/crab-server/deploy/operations.md#recover-a-standalone-unix-server-after-lease-fencing) before
+dispatch. It checks that the serving child exits, samples the parent for
+premature replacement during isolation and requires a different serving
+PID under that same parent after reconnect. The probe never starts a
+replacement itself during this recovery.
+
+In all trials, expect the original submission to replay as the same
 run, now cancelled without artifacts or a claim. A new run must launch
-just two jobs and replay the same ZIP after restart. Destroy the VM
-and bucket after inspection. The reboot trial retains private state
-even on success.
+two jobs (three with `--parallel`) and replay the same ZIP after restart.
+Destroy the VM and bucket after inspection. The reboot trial retains
+private state even on success.
 
 On 2026-12-20 the ARM64 debug server for `96b45d810a4` ran on a
 2-CPU, 8 GiB VM with a 6,400 MiB server cgroup and 27 resident slots.
@@ -3598,14 +3620,81 @@ recovery, two new jobs and replay of the 300,206-byte ZIP.
 The first reboot attempt stopped at the inventory check because Docker
 changed the default bridge ID. The probe now identifies that bridge by
 name and requires unchanged IDs for all other networks. The storage
-trial exercises a refused connection. Delayed writes and asymmetric
-partitions remain open. The extra storage and Docker probes run only
-during qualification.
+trial exercises a refused connection. For late lease writes, use the
+[renewal trial](#delayed-renewal-and-lost-confirmation). The extra
+storage and Docker probes run only during qualification.
 
 A later reboot with the daemon identity check exceeded the controller's
 180-second boot deadline during a guest package refresh. RustFS restarted
 with the original bucket data and fresh test credentials. The interrupted
 trial passed 61 seconds after reconnection. This excludes boot time.
+
+On 2026-12-21, the ARM64 debug server for `ff519196a75` ran with
+test-signed media on a 4-CPU, 14 GiB VM. With `--parallel --supervise`,
+the node fenced after 8.9 s. Both sandboxes stopped. After 65.5 s offline,
+the same supervisor served HTTP through a new child 11.2 s after the
+restore prompt. The interrupted run replayed as cancelled. Three fresh
+jobs completed and the 300,206-byte ZIP replayed after a clean restart.
+The probe counted 27 Cell ingress failures over the full trial and zero
+from recovery reads through replay. Docker retained only the two expected
+Cellar bridges beyond its initial inventory.
+
+The single-slot manual restart fenced after 10.1 s and exited with
+status 75. After 65.6 s of isolation the probe recovered the claim,
+completed both new jobs and verified the same ZIP after restart. It
+counted 26 ingress failures overall and zero after restart. Neither
+trial simulates delayed writes or loss of the entire Docker host.
+
+#### Delayed renewal and lost confirmation
+
+Run the [signed process test](#signed-media-through-process-restart)
+with `--renewal-faults --parallel`, Linux `ps` and a fresh RustFS bucket.
+Keep the loopback tunnel open throughout. On a host without a checkout,
+include [qualify_renewal.py](../../../crates/crab-server/tests/actions/qualify_renewal.py)
+and [parallel.yml](../../../crates/crab-server/tests/actions/parallel.yml)
+beside the probe. Use disposable credentials. The local proxy holds a
+signed request in memory until takeover.
+
+1. After both commands start, the proxy delays a conditional node lease
+   PUT and drops retries from that generation. Reads and unrelated
+   writes continue. Expect the watchdog to fence the process and both
+   sandboxes to stop.
+2. The standalone supervisor starts another child. The proxy requires a
+   different generation to acquire the same lease object with the same
+   `If-Match` value. It then delivers the original request. Only HTTP 412
+   proves that RustFS refused the old renewal.
+3. The interrupted submission must replay as cancelled. During the next
+   run the proxy drops one successful lease PUT response. Require a GET
+   of the exact committed bytes, followed by a successful renewal using
+   that version's ETag in the same generation. The child PID must stay
+   unchanged. Verify completed jobs, logs, artifact replay and cleanup.
+
+Add `--recovery-pressure` to keep the [bounded scratch writer](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+active from the first service start through the replacement's shutdown.
+The clean replay runs after the writer stops. This option also supports
+`--worker-loss` and `--storage-partition`. Choose `--startup-pressure`
+instead for separate measurements ending at each pair of running jobs.
+
+On 2026-12-21 the ARM64 debug server at `ff519196a75` used Cellar 0.3.0,
+test-signed media, runsc and a 4-CPU, 14 GiB VM. RustFS ran outside
+the VM. In each trial, both original sandboxes stopped. RustFS rejected
+the stale renewal and the replacement recovered its lost reply. Three
+new jobs completed. The 300,206-byte ZIP replayed after restart. No
+containers, job cgroups or Docker volumes remained.
+
+| Scratch writer | Time to fence from arming | Whole trial | Cell ingress failures |
+| --- | ---: | ---: | ---: |
+| Off | 9.6 s | 323.6 s | 0 |
+| Both startups | 9.1 s | 353.5 s | 0 |
+| Across recovery | 9.7 s | 363.3 s | 1 |
+
+The continuous writer completed 6,316 syncs over 297.55 s with 15.5%
+I/O stall time. The one Repository ingress failure carried a retry
+hint. All three trials recorded zero ingress failures from recovery
+reads through replay. This covers one local storage provider and one
+runner host. See [replacement after disk loss](#replacement-after-disk-loss)
+for the two-VM test. Other providers and delayed mutations outside the
+node lease still need fault tests.
 
 #### Replacement after disk loss
 
@@ -3621,21 +3710,24 @@ the same logical node identity could run work concurrently.
    and traversal. Cellar syncs these directories at startup. Keep
    the scratch directory and its trial subdirectory at mode 0700.
 2. Start the [power loss trial](#power-loss-and-storage-isolation).
-   On `Power off disposable host TRIAL`, transfer only the files below
-   over a private channel to a new mode-0700 directory named `TRIAL`
-   under the second VM's `TMPDIR`. Automate the transfer to stay within
-   the 15-second power cut window.
-3. Cut power to the first VM and destroy its disposable disks. Verify
-   disposal externally and wait at least 65 seconds from the power cut.
-4. Restore the same storage tunnel on the second VM. Run the original
-   command with `--replace-host TRIAL` in place of `--host-loss`. This
-   preserves the advertised address. Add `--new-peer` to test recovery
+   On `Power off disposable host TRIAL`, collect only the files below
+   over a private channel. Hold them in memory outside both VMs.
+   Automate collection and cut power within 15 seconds of the prompt.
+3. Destroy the first VM's disposable disks. Verify disposal externally.
+   On the second VM, restore the storage tunnel and transfer the files
+   to a new mode-0700 directory named `TRIAL` under `TMPDIR`.
+4. Wait at least 65 seconds from the cut before starting Crab. Run the
+   original command with `--replace-host TRIAL` in place of `--host-loss`.
+   Keep `--parallel` if used on the first VM. The advertised address stays
+   the same by default. Add `--new-peer` to test recovery
    under a different logical peer. Both modes require a new boot and
    daemon, disjoint network IDs, no containers or volumes and a previously
    absent Cellar directory.
 5. Expect the original cancelled run without an artifact or a claim.
-   A fresh submission must complete both jobs and replay the ZIP after
-   restart. Dispose of both private trial directories and the bucket.
+   Require zero sandbox starts before the fresh dispatch. A fresh
+   submission must complete two jobs (three with `--parallel`) and replay
+   the ZIP after restart. Dispose of both private trial directories and
+   the bucket.
 
 | Private trial files | Purpose |
 | --- | --- |
@@ -3652,6 +3744,42 @@ the serving lease PUTs under `.crab/cellar/nodes/`. With `--new-peer`, expect a
 different `crab-<digest>.json` on the replacement. Compute the BLAKE3 digest
 over the parsed URL including the trailing slash, without a newline.
 Exclude the `crab-maintenance-` lease written by repository creation.
+
+To test a pending lease write across disk loss, run the
+[renewal proxy](../../../crates/crab-server/tests/actions/qualify_renewal.py)
+on the external storage host. Use `--parallel` with the same advertised
+address on both VMs. A different address writes a different lease key.
+Keep a single Python `qualify_renewal.faults(endpoint)` context open
+throughout. Its two values are the renewal controller and the loopback
+URL to forward to each VM. The endpoint must target a disposable local
+RustFS instance.
+
+| Probe output | External controller action |
+| --- | --- |
+| `Power off disposable host TRIAL` | Collect the listed files in memory. Call `renewal.interrupt()`. Check that both recorded sandbox IDs still run. Force the power cut within 15 seconds of the prompt. |
+| `Recovered and released the previous claim` | Call `renewal.deliver()`. Require HTTP 412 for the old conditional PUT. |
+| `Two sandbox commands running concurrently` | Call `renewal.lose_reply()`. Require a readback and renewal by the replacement generation. |
+
+Follow the same external fencing and waiting steps before starting Crab
+on the replacement. Automate the callbacks and fail the trial if any signal
+is missing. Never copy the signed lease request to either VM.
+
+On 2026-12-21 the first two-slot replacement failed at startup. Its
+Docker daemon had lost the runsc registration on reboot. Restoring
+the registration let the server open the retained bucket. For the
+repeat, the replacement passed the overlay check after a test reboot.
+
+The repeat used two new Linux ARM64 VMs on one Mac, the same logical
+peer, Cellar 0.3.0, test-signed media and the `ff519196a75` debug
+server with an 11,520 MiB memory limit. Both sandboxes were live at
+46.0 seconds. The source VM and disks were gone at 48.4 seconds.
+The replacement started at 118.5 seconds and released the cancelled
+claim at 137.5 seconds without starting either job. RustFS rejected
+the delayed PUT with HTTP 412. The new generation read back and
+renewed its lease after losing a successful reply. Three fresh jobs
+finished. A restart restored eight log pages and the 300,206-byte ZIP.
+At 293.3 seconds all 59 storage health samples had passed. No job
+cgroups, containers or volumes remained on the replacement.
 
 On 2026-12-20 two Linux ARM64 VMs on one Mac ran the same
 `96b45d810a4` debug binary with Cellar 0.2.4, gVisor and the 6,400 MiB
@@ -3705,9 +3833,80 @@ lease.
 | New peer repeat | 1,851 (67) | 33 | 300 | 960 | 115 | 9 | 1,891,194 | 2,716,369 |
 | Split cancellation | 2,357 (60) | 33 | 299 | 1,001 | 115 | 9 | 2,030,024 | 2,568,219 |
 
-Automatic takeover, replacement with a new executor grant, loss of
-a separate runner host and independent physical failure domains
-remain open.
+#### Runner disk loss with a surviving API
+
+Use three disposable Linux VMs. Place the API without a Docker socket on
+one VM. Use the other two as the original and replacement runners in
+[replacement after disk loss](#replacement-after-disk-loss). Install the
+[API helper](../../../crates/crab-server/tests/actions/qualify_api.py),
+server binary and signed catalog as in [independent API and runner VMs](#independent-api-and-runner-vms).
+
+Run the [process probe](../../../crates/crab-server/tests/actions/qualify_process.py)
+with `--external-api --parallel` on both runners, first with `--host-loss`
+and then with `--replace-host TRIAL`. The replacement uses the original
+runner address and grant. Keep the API's lifecycle and storage tunnel
+under an independent controller outside both runners. The usual
+`--api-host` SSH connection would exit with the first runner.
+
+Automate the following exchange over private pipes. Each start or
+attach line ends with the trial name and the public, API peer and runner
+peer ports, in that order. Keep all three ports on loopback. Forward
+the first two from the runner to the API and the third in reverse.
+Bound SSH keepalives on both runner connections. A virtual network
+can retain open sockets after the guest has stopped. Always verify
+power loss and disk disposal independently of SSH.
+
+1. On `Start external API`, send the helper a fresh controller request
+   over pinned SSH. Use the runner's `deployment(root)`, matching
+   absolute paths and verified binary digest, and the API's independent
+   storage endpoint. Set `initial` only for repository setup. Keep the
+   helper's stdin open until shutdown. After readiness, send the probe
+   one line with a lowercase SHA-256 digest. Hash the API boot ID and
+   a newline, then the server PID, a space, the start time in clock
+   ticks (field 22 of `/proc/PID/stat`) and a newline. Sample these
+   directly on the API VM.
+2. At the power-cut signal, follow the same fencing, file transfer and
+   wait requirements as the combined trial. Keep the API running.
+   Verify the process identity and read the original repository through
+   HTTP while neither runner is available.
+3. On `Attach external API`, reconnect the replacement to the **existing**
+   API and send a newly measured digest. A changed identity fails the
+   trial. Require the cancelled submission to release every claim before
+   fresh work starts.
+4. On each `Stop external API`, close the helper's stdin and confirm a
+   clean exit before replying `stopped` on its own line. Expect this
+   after initial setup, after fresh execution and after completed-run
+   replay. On failure the external controller owns shutdown and cleanup.
+
+On 2026-12-21 the first controller timed out waiting for SSH after
+power loss. A direct repository read still returned HTTP 200. Repeat
+testing used a fresh source VM and bucket, with two-second SSH
+keepalives and three missed replies allowed on the runner connections.
+
+Three Linux ARM64 VMs on one Mac ran the `ff519196a75` debug server
+with Cellar 0.3.0 and test keys. The API had two CPUs, 8 GiB of RAM
+and a 6,400 MiB service limit. Each runner had four CPUs, 14 GiB of RAM
+and an 11,520 MiB service limit.
+
+| Milestone | Seconds from launch |
+| --- | ---: |
+| Both gVisor sandbox IDs still active | 54.0 |
+| Power cut returned | 55.2 |
+| Source VM and disks absent | 64.5 |
+| Replacement attached to the original API process | 163.3 |
+| Private runner ready | 166.1 |
+| Original cancellation replayed with no claims or artifacts | 177.7 |
+| Two fresh commands running together | 202.0 |
+| Three completed jobs and eight log pages restored after restart | 350.4 |
+| 300,206-byte ZIP and bridge reuse verified | 351.7 |
+
+The same API process served eight repository reads without a runner.
+No sandbox started during recovery. Exactly three fresh sandboxes ran,
+leaving no job cgroups, containers or volumes. All 71 RustFS health
+samples passed through 353.1 seconds. The meter recorded one HTTP 502
+on a PUT among 7,124 requests. Neither role logged a Cell ingress
+failure. This covers external fencing with the same grant. Automatic
+failover, grant replacement and independent physical hosts remain open.
 
 #### Restore a completed run from object storage
 
@@ -3868,14 +4067,17 @@ images already loaded and a fresh scratch directory on the data disk.
 mkdir pressure
 TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile push-filter
 TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile rerun
+TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile cache
 ```
 
 The `push-filter` profile runs `paths` and `paths-ignore` in fresh servers.
 The `rerun` profile runs two attempts on one server, moves the branch
-between them and checks both artifact downloads. Each profile allows
-300 seconds total. The 10-second serving lease stays unchanged. Require a
-passing test, completed syncs, measured I/O stalls and the original Docker
-inventory. Preserve a failed trial before cleaning up or repeating it.
+between them and checks both artifact downloads. The `cache` profile
+transfers 1,024 files between jobs and reuses the original cache on rerun.
+Each profile allows 300 seconds total. The 10-second serving lease stays
+unchanged. Require a passing test, completed syncs, measured I/O stalls
+and unchanged Docker container, network and volume inventories.
+Preserve a failed trial before cleaning up or repeating it.
 
 An ARM64 run without the pressure writer returned HTTP 503 after 82.12
 seconds. Cellar 0.2.4 reported nine ambiguous renewals, fenced the node
@@ -4367,6 +4569,102 @@ Current and cached server readers must reject both hidden names and SHAs.
 This covers Git only. Xet and LFS data, physical repack, destructive GC
 and release after the last reference remain open.
 
+The [cache workflow](../../../crates/crab-server/tests/actions/cache.yml)
+uses the [v4 restore contract](https://raw.githubusercontent.com/actions/cache/v4/src/restoreImpl.ts)
+and [success-only post step](https://raw.githubusercontent.com/actions/cache/v4/action.yml).
+The [standalone restore](https://raw.githubusercontent.com/actions/cache/v4/restore/action.yml)
+also returns the requested key and, on a hit, the actual matched key.
+It never schedules a post step. The [standalone save](https://raw.githubusercontent.com/actions/cache/v4/save/action.yml)
+captures bytes at the selected step. Crab waits for signed job success
+before publishing even an explicit save. A failed job cannot populate
+a subsequent job's cache.
+
+The parent freezes the hit or miss in ActionRun storage before delivery.
+The [repository index](../../../crates/crab-server/src/cells/repository/actions/cache.rs)
+charges concurrent reservations before PUT. Only the signed successful
+job transaction can publish a cache ID. The repository records recency
+and protects each selected object through the reader's dispatch deadline.
+The attempt releases its local quota records after retirement delivery.
+Only the repository can collect caches across attempts.
+
+The first reservation creates a bounded SQLite index. The shared alarm
+selects expired, abandoned or least recently used eligible entries and
+commits a retry before crossing the storage boundary. The
+[output worker](../../../crates/crab-server/src/server/management/action_sources.rs)
+rechecks the repository and owner epoch, deletes the exact key and releases
+billing before acknowledging collection. An uncertain reply retains quota
+and reschedules the same key after 60 seconds. Pending deletes count against
+hard limits, but do not trigger extra evictions.
+
+The parent reads metadata in batches of 128 files, sharing the entry byte
+budget. For more than 128 files it stages an offset table in the sandbox
+and includes the table's SHA-256 in the step instruction. This keeps the
+resume frame bounded and lets the runner verify paths before extraction.
+The private home for `~/` cache paths is a sibling of the workspace and
+temporary directory, separate from the lease and step files.
+
+The private cache format includes the low nine permission bits in the ZIP
+and verified offset table. The collector applies these bits to the open
+file before renaming it into place. Artifact uploads always use `0644`.
+The cache version changes with this format, so old entries miss and expire
+under their original collection schedule.
+
+Cache payload budget per step, excluding Cellar metadata and retries:
+a miss or lookup needs no object requests. A restore reads one verified
+ZIP with one GET. A save uses one conditional PUT plus up to two GET or
+HEAD requests for storage accounting. Cleanup targets one exact key per
+reservation. No object LIST or idle polling. See the
+[cache limits](../../../crates/crab-server/docs/checks.md#dependency-caches).
+The shared storage test measured one PUT and one GET for a 105-byte ZIP
+and one GET to restore it. Both paths issued zero LIST and HEAD requests.
+
+Before standalone saves and mode preservation, the ignored Linux test
+`api::actions::tests::cache_saves_after_success_and_restores_across_jobs_and_attempts`
+passed in 154.29 seconds on ARM64 with Cellar 0.3.0 and gVisor
+`release-20261207.4`. A signed HTTP dispatch and retained rerun each ran
+two isolated jobs. The consumer verified 1,024 files in `~/.npm`, including
+a hidden marker and 300,000 binary bytes. It checked an exact lookup
+without extraction, a required miss for a different path, prefix restore
+and immutable reuse on rerun. Only the named artifact appeared in each
+attempt. Three [disk pressure trials](#http-dispatch-through-a-linux-sandbox)
+passed. Container, network and volume inventories returned to baseline
+after every run.
+
+| Test seconds | Completed syncs | I/O PSI some |
+| --- | --- | --- |
+| 162.22 | 4,553 | 13.0% |
+| 162.99 | 3,229 | 25.9% |
+| 172.03 | 3,618 | 27.3% |
+
+The expanded fixture saves a tool with mode `0751`, overwrites the
+original and executes the saved version in a second job. A restore-only
+miss must still miss on rerun. The companion artifact test gave an
+executable input to the public upload and verified a non-executable
+download in 68.62 seconds.
+
+The first expanded trial returned HTTP 503 at 39.51 seconds. Cellar
+0.3.0 fenced its test node after eight ambiguous lease renewals. Guest
+I/O stalls covered 32.32 seconds. The failed harness left a stopped
+sandbox and two empty bridges. The operator checked the immutable IDs
+against the trial inventory and removed those three resources. This
+does not establish automatic cleanup after fencing.
+
+The unchanged ARM64 binary passed in 203.34 seconds. Three more runs
+with the pressure writer passed with unchanged Docker inventories.
+
+| Test seconds | Completed syncs | I/O PSI some |
+| --- | --- | --- |
+| 202.10 | 7,028 | 5.2% |
+| 215.07 | 5,690 | 19.0% |
+| 240.44 | 5,444 | 23.1% |
+
+The [repository tests](../../../crates/crab-server/src/cells/repository/actions/cache_tests.rs)
+fill both quota limits using metadata. The lost-reply test issues two
+DELETEs and zero LISTs, preserves the same ID in a different attempt and
+keeps the reservation charged until the second response. Its retry delay
+is five seconds. Larger payloads and sustained production-scale eviction
+remain open.
+
 The [native artifact fixture](../../../crates/crab-server/tests/actions/artifacts.yml)
 uses v4 upload and download tags across two isolated jobs. The
 [parent](../../../crates/crab-server/src/cells/application/artifact_transfer.rs)
@@ -4454,7 +4752,7 @@ It adds no per-file object requests.
   verify HEAD and qualify post-job credential retirement.
 - Deliver the independently installable catalog, Ubuntu images, Node tools,
   job contexts, read-only identity, local action resolution, broader artifact
-  support and cache services. Qualify the section 4 action set with all GitHub access
+  support and production-scale cache services. Qualify the section 4 action set with all GitHub access
   denied, including a cold setup and an upgrade.
 - Release retention and admission only through the recorded cleanup ordering.
 
@@ -5068,8 +5366,10 @@ The following gates remain open after the Phase 0 probes.
 The [retained checkout trial](#retained-checkout-across-process-restart)
 passed with test keys on one host and on [independent VMs](#independent-api-and-runner-vms).
 The [private runner loss trial](#private-peer-interruption-and-recovery)
-recovered on Cellar 0.3.0. Hold split deployment until the adapter
-tests pass under load and independent host failures are qualified.
+recovered on Cellar 0.3.0. A [separate runner disk loss](#runner-disk-loss-with-a-surviving-api)
+test kept the API live with external fencing. Hold split deployment
+until the adapter tests pass under load and independent physical
+host failures are qualified.
 
 Update this gate ledger with exact released dependencies and retained evidence as
 implementation lands. Phase acceptance remains incomplete until its stated

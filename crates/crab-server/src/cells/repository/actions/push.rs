@@ -131,6 +131,7 @@ pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
 
 pub(crate) enum Work {
     DeleteOutput(crate::cells::action_output::Delete),
+    DeleteCache(cache::Collect),
     Expire(Key),
     Plan(Box<Pending>),
     Pull(Box<pull::Pending>),

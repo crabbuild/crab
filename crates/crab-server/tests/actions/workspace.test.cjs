@@ -141,10 +141,11 @@ test("artifact reads verify file boundaries, omit hidden files and refuse links"
         fs.writeFileSync(join(folder, "note"), "visible");
         fs.writeFileSync(join(folder, ".secret"), "hidden");
         const inspect = args => spawnSync(process.execPath, ["-e", artifactReader,
-            JSON.stringify({ limit: 4096, path: "dist", ...args })],
+            JSON.stringify({ limit: 4096, path: "dist", root: "workspace", ...args })],
             { env: { TMPDIR: dir }, encoding: "utf8", timeout: 5000 });
         assert.deepEqual(JSON.parse(inspect({}).stdout), ["dist/note"]);
-        assert.deepEqual(JSON.parse(inspect({ selected: ["dist/note"] }).stdout), [{ path: "dist/note", size: 7,
+        fs.chmodSync(join(folder, "note"), 0o751);
+        assert.deepEqual(JSON.parse(inspect({ selected: ["dist/note"] }).stdout), [{ path: "dist/note", size: 7, mode: 0o751,
             sha256: createHash("sha256").update("visible").digest("hex") }]);
         assert.equal(JSON.parse(inspect({ hidden: true }).stdout).length, 2);
         const ranges = [["dist/note", 7, 2, 3]];
@@ -172,12 +173,69 @@ test("artifact receipt exposes the verified digest and a duplicate upload fails 
     assert.equal(final.failed, true);
 });
 
+test("cache distinguishes misses, prefix restores, exact lookups and required misses", () => {
+    const step = { uses: "actions/cache@v4" };
+    const sha256 = createHash("sha256").update("bytes").digest("hex");
+    const result = collect({ run: 'printf bytes > "$TMPDIR/artifact-2-0"' }, 60000, [
+        { id: "cold", step, artifact: {} },
+        { id: "prefix", step, artifact: { hit: false, files: [[".deps/data", 0, 5, 0o644]], chunks: 1, sha256, destination: ".", root: "workspace" } },
+        { id: "exact", step, artifact: { hit: true } },
+        { id: "verify", step: { run: 'test "$(cat .deps/data)" = bytes' } },
+        { id: "required", step, artifact: { error: "cache miss" } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const final = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    assert.deepEqual(final.steps.cold.outputs, {});
+    assert.equal(final.steps.prefix.outputs["cache-hit"], "false");
+    assert.equal(final.steps.exact.outputs["cache-hit"], "true");
+    assert.equal(final.steps.verify.outcome, "success");
+    assert.equal(final.steps.required.outcome, "failure");
+    assert.equal(final.failed, true);
+});
+
+test("split cache actions report primary and matched keys independently of download", () => {
+    const step = { uses: "actions/cache/restore@v4" };
+    const result = collect({ run: "true" }, 60000, [
+        { id: "cold", step, artifact: { primary: "new" } },
+        { id: "prefix", step, artifact: { primary: "new", matched: "old=1", hit: false } },
+        { id: "save", step: { uses: "actions/cache/save@v4" }, artifact: {} },
+        { id: "required", step, artifact: { primary: "absent", error: "cache miss" } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const { steps } = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    assert.deepEqual(steps.cold.outputs, { "cache-primary-key": "new" });
+    assert.deepEqual(steps.prefix.outputs, {
+        "cache-primary-key": "new", "cache-matched-key": "old=1", "cache-hit": "false",
+    });
+    assert.deepEqual(steps.save.outputs, {});
+    assert.equal(steps.required.outcome, "failure");
+    assert.equal(steps.required.outputs["cache-primary-key"], "absent");
+});
+
+test("home cache restores only through the verified offset table", () => {
+    const step = { uses: "actions/cache@v4" };
+    const sha256 = createHash("sha256").update("data").digest("hex");
+    const table = JSON.stringify([[".npm/item", 0, 4, 0o755]]);
+    const digest = createHash("sha256").update(table).digest("hex");
+    const attempt = (root, hash) => collect({
+        run: "printf data > \"$TMPDIR/artifact-1-0\"; printf '%s' '" + table + "' > \"$TMPDIR/artifact-1-index\"",
+    }, 60000, [
+        { step, artifact: { hit: true, files: { sha256: hash }, chunks: 1, sha256, destination: ".", root } },
+        { step: { run: 'test "$(cat "$HOME/.npm/item")" = data && test -x "$HOME/.npm/item" && test ! -e .npm && test ! -e "$TMPDIR/.npm"' } },
+    ]);
+    const valid = attempt("home", digest);
+    assert.equal(valid.status, 0, valid.stderr);
+    assert.equal(JSON.parse(valid.stdout.trim().split("\n").at(-1)).failed, false);
+    assert.notEqual(attempt("home", "0".repeat(64)).status, 0);
+    assert.notEqual(attempt("..", digest).status, 0);
+});
+
 test("download rejects changed bytes, path escapes and reserved directories", () => {
     const step = { uses: "actions/download-artifact@v4", with: { name: "site" } };
     const digest = createHash("sha256").update("bytes").digest("hex");
-    const attempt = (name, sha256 = digest) => collect(
+    const attempt = (name, sha256 = digest, mode = 0o644) => collect(
         { run: 'printf bytes > "$TMPDIR/artifact-1-0"' }, 60000, [
-            { step, artifact: { files: [[name, 0, 5]], chunks: 1, sha256, destination: "." } },
+            { step, artifact: { files: [[name, 0, 5, mode]], chunks: 1, sha256, destination: ".", root: "workspace" } },
             { step: { run: 'test "$(cat out/file)" = bytes' } },
         ]);
     const ok = attempt("out/file");
@@ -187,7 +245,9 @@ test("download rejects changed bytes, path escapes and reserved directories", ()
         assert.notEqual(attempt(invalid).status, 0);
     }
     assert.notEqual(attempt("out/file", "0".repeat(64)).status, 0);
-
+    for (const mode of [-1, 0o4755, 0o120777, "755"]) {
+        assert.notEqual(attempt("out/file", digest, mode).status, 0);
+    }
 });
 
 test("run identity and temporary files are isolated from step overrides and control files", () => {
@@ -441,10 +501,10 @@ for (const mode of ["renewed", "disconnected", "other allocation", "late"]) {
             let output = "";
             child.stdout.on("data", bytes => { output += bytes; });
             if (mode !== "late") {
-                for (let i = 0; i < 100 && !fs.existsSync(join(dir, "started")); i++) {
+                for (let i = 0; i < 100 && !fs.existsSync(join(dir, "home", "started")); i++) {
                     await new Promise(resolve => setTimeout(resolve, 10));
                 }
-                assert.ok(fs.existsSync(join(dir, "started")));
+                assert.ok(fs.existsSync(join(dir, "home", "started")));
                 if (mode !== "disconnected") fs.writeFileSync(join(dir, "lease"), ticket);
             }
             const [status] = await exited;
@@ -454,7 +514,7 @@ for (const mode of ["renewed", "disconnected", "other allocation", "late"]) {
                 assert.equal(output, "");
                 if (mode !== "late") await new Promise(resolve => setTimeout(resolve, 2100));
             }
-            assert.equal(fs.existsSync(join(dir, "done")), success);
+            assert.equal(fs.existsSync(join(dir, "home", "done")), success);
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }

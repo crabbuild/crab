@@ -1,5 +1,6 @@
 //! Bound and freeze the manual workflow graph before submitting any Cell mutation.
 pub(crate) mod artifact;
+pub(crate) mod cache;
 mod catalog;
 pub(crate) use catalog::digest as inventory_digest;
 mod condition;
@@ -420,6 +421,10 @@ fn steps(
                     *line = Some(inputs.line);
                 }
                 let args = values(step.get("with"))?;
+                let cache = cache::Action::step(action);
+                if cache.is_some() && !(args.contains_key("path") && args.contains_key("key")) {
+                    return Err("missing cache path or key");
+                }
                 if name == "upload-artifact" && !args.contains_key("path") {
                     return Err("missing artifact path");
                 }
@@ -433,6 +438,10 @@ fn steps(
                     *line = Some(inputs.at(&key).line);
                     // These inputs can depend on the admitted attempt or
                     // previous steps. The transfer revalidates expanded values.
+                    if let Some(cache) = cache {
+                        cache.validate(&key, scope.template(&raw)?.as_ref())?;
+                        continue;
+                    }
                     match (name, key.as_str()) {
                         ("upload-artifact", "retention-days") => {
                             if let Some(value) = scope.template(&raw)? {
@@ -646,6 +655,15 @@ fn build(
                 "invalid persist-credentials" => "Set persist-credentials to true or false.",
                 "invalid checkout path" | "invalid working directory" => {
                     "Use a relative workspace directory up to 512 bytes and 16 components. Avoid empty, .. or .git components and names over 255 bytes."
+                }
+                "missing cache path or key" | "invalid cache path" => {
+                    "Set key and path. Use one workspace, runner.temp or ~/ root without .. or .git."
+                }
+                "invalid cache key" | "invalid cache restore keys" => {
+                    "Use a nonempty key and up to nine restore prefixes, one per line. Each allows 512 bytes without commas or control characters."
+                }
+                "unsupported cache input" => {
+                    "Set path and key. Only restores accept restore-keys and boolean lookup-only or fail-on-cache-miss."
                 }
                 "missing artifact name" | "invalid artifact name" => {
                     "Use one artifact name of up to 128 bytes. Downloads require a name from this run."
@@ -1091,6 +1109,31 @@ mod tests {
                 "upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
             ),
         ] {
+            assert!(fixture(&source.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn cache_requires_bounded_inputs_and_an_exact_native_tag() {
+        let source = include_str!("../../../tests/actions/cache.yml");
+        let plan = fixture(source).unwrap();
+        assert!(plan.supports_executor());
+        assert!(plan.matches_catalog());
+        for (from, to) in [
+            ("cache/restore@v4", "cache/restore@v3"),
+            ("cache/save@v4", "cache/save@v5"),
+            ("cache/restore@v4", "cache/save@v4"),
+            ("key: never-save", "lookup-only: true"),
+            ("path: ~/.npm", "path: ../outside"),
+            ("path: ~/.npm", "path: .git/refs"),
+            ("path: ~/.npm", "path: ~/../lease"),
+            ("key: build-Linux-v1", "key: 'bad,key'"),
+            ("key: build-Linux-v1", "unknown: no"),
+            ("lookup-only: true", "lookup-only: maybe"),
+            ("lookup-only: true", "save-always: true"),
+            ("cache@v4", "cache@ea165f8d65b6e75b540449e92b4886f43607fa02"),
+        ] {
+            assert!(source.contains(from), "missing fixture input {from}");
             assert!(fixture(&source.replace(from, to)).is_err(), "{to}");
         }
     }

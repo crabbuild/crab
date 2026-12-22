@@ -1060,6 +1060,7 @@ jobs:
             assignment: assignment.clone(),
             sequence,
             result,
+            caches: Vec::new(),
             signature: vec![],
         };
         report.signature = signer

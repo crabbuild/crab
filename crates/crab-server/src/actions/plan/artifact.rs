@@ -18,33 +18,49 @@ pub(crate) fn valid_name(name: &str) -> bool {
     name.len() <= 128 && name != "." && !name.contains('/') && artifact_path(name)
 }
 
-// Convert only the two known sandbox paths to relative paths. Neither
-// arbitrary absolute paths nor siblings such as /tmp/job/lease are inputs.
-fn relative(value: &str) -> (bool, &str) {
-    for (root, temp) in [
-        (super::runtime::RUNNER_TEMP, true),
-        (super::runtime::WORKSPACE, false),
-    ] {
-        if let Some(path) = super::runtime::relative_to(value, root) {
-            return (temp, path);
-        }
-    }
-    (false, value)
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Root {
+    Workspace,
+    Temp,
+    Home,
 }
 
-pub(crate) fn destination(value: &str) -> Check<(bool, &str)> {
-    let (temp, path) = relative(value);
-    artifact_path(path).then_some((temp, path)).ok_or(INVALID)
+// Convert only the two known sandbox paths to relative paths. Neither
+// arbitrary absolute paths nor siblings such as /tmp/job/lease are inputs.
+fn relative(value: &str) -> (Root, &str) {
+    for (root, kind) in [
+        (super::runtime::RUNNER_TEMP, Root::Temp),
+        (super::runtime::WORKSPACE, Root::Workspace),
+    ] {
+        if let Some(path) = super::runtime::relative_to(value, root) {
+            return (kind, path);
+        }
+    }
+    (Root::Workspace, value)
+}
+
+pub(crate) fn destination(value: &str) -> Check<(Root, &str)> {
+    let (root, path) = relative(value);
+    artifact_path(path).then_some((root, path)).ok_or(INVALID)
 }
 
 pub(crate) struct Upload<'a> {
     pub base: &'a str,
-    pub temp: bool,
+    pub root: Root,
     rules: Vec<(bool, Pattern<'a>)>,
 }
 
 impl<'a> Upload<'a> {
     pub(crate) fn parse(value: &'a str) -> Check<Self> {
+        Self::rules(value, false)
+    }
+
+    pub(crate) fn cache(value: &'a str) -> Check<Self> {
+        Self::rules(value, true)
+    }
+
+    fn rules(value: &'a str, cache: bool) -> Check<Self> {
         let mut rules = Vec::new();
         let mut root = None;
         let mut base = None;
@@ -53,13 +69,20 @@ impl<'a> Upload<'a> {
         }
         for line in value.lines().map(str::trim).filter(|s| !s.is_empty()) {
             let (include, line) = line.strip_prefix('!').map_or((true, line), |s| (false, s));
-            let (temp, path) = relative(line);
+            // Only cache steps can name the job home. Ignore environment
+            // overrides and never resolve a host path or another user's home.
+            let (kind, path) = if cache && let Some(path) = line.strip_prefix("~/") {
+                (Root::Home, path)
+            } else {
+                relative(line)
+            };
             let path = path
                 .strip_suffix('/')
                 .unwrap_or(path)
                 .trim_start_matches("./");
             if rules.len() >= 16
-                || root.replace(temp).is_some_and(|r| r != temp)
+                || root.replace(kind).is_some_and(|r| r != kind)
+                || (kind == Root::Home && path == ".")
                 || !artifact_path(&path.replace('*', "x"))
                 || path != "."
                     && path
@@ -92,7 +115,7 @@ impl<'a> Upload<'a> {
         }
         Ok(Self {
             base: base.ok_or(INVALID)?,
-            temp: root.ok_or(INVALID)?,
+            root: root.ok_or(INVALID)?,
             rules,
         })
     }

@@ -53,16 +53,54 @@ def peer_config(text, original, replacement):
     return text
 
 
+def idle_networks(volumes):
+    containers, networks, current = inventory()
+    assert not containers
+    assert current == volumes, "Docker volumes changed after sandbox cleanup"
+    return networks
+
+
+def serving_children(supervisor):
+    # Only the direct child owns the serving lease. A live parent alone
+    # cannot distinguish a successful restart from a stuck lease check.
+    rows = subprocess.check_output(["ps", "-eo", "ppid=,pid="], text=True, timeout=5)
+    if supervisor.poll() is not None:
+        raise RuntimeError("supervisor exited during recovery")
+    return {int(pid) for parent, pid in map(str.split, rows.splitlines()) if int(parent) == supervisor.pid}
+
+
+def wait_for_exit(supervisor, original):
+    deadline = time.monotonic() + 140
+    while time.monotonic() < deadline:
+        children = serving_children(supervisor)
+        if not children:
+            return
+        assert children == {original}, "supervisor replaced the server before observing its exit"
+        time.sleep(0.25)
+    raise TimeoutError("supervised server did not exit")
+
+
+def runsc_available():
+    runtimes = json.loads(subprocess.check_output([
+        *DOCKER, "info", "--format", "{{json .Runtimes}}",
+    ], timeout=5))
+    if "runsc" not in runtimes:
+        return False
+    # A daemon reboot can discard the overlay even when runsc is installed.
+    # Match the server watchdog before consuming a replacement's empty disk.
+    args = runtimes["runsc"].get("runtimeArgs") or []
+    if [arg for arg in args if arg.startswith("--overlay")] != ["--overlay2=root:self,size=134217728"]:
+        raise RuntimeError("restore the 128 MiB runsc root overlay in the Docker daemon")
+    return True
+
+
 def wait_runtime(available):
     # The test never reconfigures a daemon. An operator controls the
     # outage on the dedicated host and the probe checks the live result.
     print("Restore runsc" if available else "Withdraw runsc", flush=True)
     deadline = time.monotonic() + (30 if available else 90)
     while time.monotonic() < deadline:
-        runtimes = json.loads(subprocess.check_output([
-            *DOCKER, "info", "--format", "{{json .Runtimes}}",
-        ], timeout=5))
-        if ("runsc" in runtimes) == available:
+        if runsc_available() == available:
             return
         time.sleep(1)
     raise TimeoutError("Docker runtime registration")
@@ -169,6 +207,15 @@ def default_bridge():
     ], text=True, timeout=5).strip()
 
 
+def interrupted_children(children, parallel):
+    # Docker loses its journal on reboot. The witness must cover each slot
+    # exactly once before we can rule out a replay on the next boot.
+    ids = set(children)
+    if len(ids) != len(children) or len(ids) != (2 if parallel else 1):
+        raise ValueError("interrupted sandboxes do not match the selected workflow")
+    return ids
+
+
 def await_power_cut(root, state):
     with (root / "interrupted.json").open("x") as witness:
         json.dump(state, witness)
@@ -250,6 +297,8 @@ def check_rerun(original, rerun):
 
 
 def qualify(args, root, log):
+    if not runsc_available():
+        raise RuntimeError("register runsc with the 128 MiB root overlay in the Docker daemon")
     media = args.media.resolve()
     binary = args.binary.resolve()
     target = {"aarch64": "linux/arm64", "x86_64": "linux/amd64"}[platform.machine()]
@@ -261,8 +310,10 @@ def qualify(args, root, log):
         sys.executable, *verifier, media, "--key", args.key,
         "--source", args.source, "--platform", target,
     ]))
-    containers, networks = inventory()
+    containers, networks, volumes = inventory()
     resuming = args.resume_host or args.replace_host
+    split = args.split or args.external_api
+    api_identity = None
     if args.host_loss or resuming:
         with binary.open("rb") as stream:
             binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -288,6 +339,11 @@ def qualify(args, root, log):
     config = root / "server.toml"
     if resuming:
         state = json.loads((root / "interrupted.json").read_bytes())
+        previous_children = interrupted_children(state["children"], args.parallel)
+        if bool(state["api"]) != args.external_api:
+            raise ValueError("interrupted API placement does not match")
+        if args.external_api:
+            private, runner_port = state["private"], state["runner"]
         if state["boot"] == boot_id():
             raise RuntimeError("host has not rebooted")
         assert state["bucket"] == args.bucket and state["receipt"] == receipt
@@ -298,7 +354,7 @@ def qualify(args, root, log):
             # advertises a different address. Both hosts have the same grant.
             assert daemon_id() != state["daemon"]
             assert networks.isdisjoint(state["retained"])
-            assert not subprocess.check_output([*DOCKER, "volume", "ls", "-q"], timeout=5)
+            assert not volumes
             assert str(root) == state["root"]
             if args.new_peer:
                 port = next(p for p in ports() if p not in (state["port"], state["private"]))
@@ -310,13 +366,14 @@ def qualify(args, root, log):
             (root / "cells").mkdir()
         else:
             assert daemon_id() == state["daemon"]
-            assert not containers - {state["child"]}
+            assert containers <= previous_children
             assert not subprocess.check_output([*DOCKER, "ps", "-q"], timeout=5)
             # Docker recreates its built-in bridge at boot. Both Cellar
             # networks and all other networks must retain their original IDs.
             bridge = default_bridge()
             assert bridge in networks and state["bridge"] in state["networks"]
             assert networks - {bridge} == set(state["retained"]) - {state["bridge"]}
+            volumes = set(state["volumes"])
             resumed = networks
             networks = (set(state["networks"]) - {state["bridge"]}) | {bridge}
         public = int(state["port"])
@@ -338,8 +395,8 @@ def qualify(args, root, log):
             return response.read() if binary else json.load(response)
 
     @contextmanager
-    def service(command, *, crash=False, partition=False):
-        process = subprocess.Popen(command, cwd=root, env=storage, stdout=log, stderr=log)
+    def service(command, *, crash=False, partition=False, env=storage):
+        process = subprocess.Popen(command, cwd=root, env=env, stdout=log, stderr=log)
         try:
             yield process
             if partition:
@@ -361,7 +418,15 @@ def qualify(args, root, log):
             raise RuntimeError(f"expected server exit {expected}, got {code}")
 
     @contextmanager
-    def serve(*, initial=False, crash=False, partition=False, cold=False, separate=False):
+    def serve(*, initial=False, crash=False, partition=False, cold=False, separate=False, attach=False):
+        nonlocal api_identity
+        if args.external_api:
+            import qualify_api
+            previous = state["api"] if attach else None
+            with qualify_api.external(root.name, (public, private, runner_port), previous=previous) as identity:
+                api_identity = identity
+                yield ready(None)
+            return
         command = [*server, "serve"]
         if args.api_host:
             import qualify_api
@@ -381,26 +446,29 @@ def qualify(args, root, log):
                 ]
             service_context = service(command, crash=crash, partition=partition)
         with service_context as process:
-            deadline = time.monotonic() + 120
-            while time.monotonic() < deadline:
-                if process.poll() is not None:
-                    raise RuntimeError("server startup failed")
-                try:
-                    listing = request("/api/repos?owner=team&name=project")
-                    break
-                except urllib.error.HTTPError:
+            yield ready(process)
+
+    def ready(process):
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if process is not None and process.poll() is not None:
+                raise RuntimeError("server startup failed")
+            try:
+                listing = request("/api/repos?owner=team&name=project")
+                break
+            except urllib.error.HTTPError:
+                raise
+            except (http.client.RemoteDisconnected, ConnectionResetError):
+                # SSH accepts the local connection before the remote HTTP
+                # listener binds. A dropped direct connection still fails.
+                if not (args.api_host or args.external_api):
                     raise
-                except (http.client.RemoteDisconnected, ConnectionResetError):
-                    # SSH accepts the local connection before the remote HTTP
-                    # listener binds. A dropped direct connection still fails.
-                    if not args.api_host:
-                        raise
-                    time.sleep(0.4)
-                except urllib.error.URLError:
-                    time.sleep(0.4)
-            else:
-                raise TimeoutError("server startup")
-            yield listing["repositories"][0]["id"]
+                time.sleep(0.4)
+            except urllib.error.URLError:
+                time.sleep(0.4)
+        else:
+            raise TimeoutError("server startup")
+        return listing["repositories"][0]["id"]
 
     def start_runner(peers, *, crash=False):
         command = [binary, "--config", root / "runner.toml"]
@@ -503,17 +571,24 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 """)
             if args.parallel:
                 file.write("slots = 2\n")
-    if args.split:
+    if split:
         # Keep the public address occupied by the controller. The runner
         # needs only its own peer address and local data directory.
         runner_cells = root / "runner-cells"
         runner_cells.mkdir()
+        placement = 'placement = "remote"\n'
         runner = peer_config(config.read_text(), private, runner_port)
+        if resuming:
+            # Only the API config survives disk loss. Its placement must
+            # stay remote while the regenerated runner owns the engine.
+            assert runner.endswith(placement)
+            runner = runner.removesuffix(placement)
+        else:
+            with config.open("a") as file:
+                file.write(placement)
         (root / "runner.toml").write_text(runner.replace(json.dumps(str(root / "cells")), json.dumps(str(runner_cells))))
-        with config.open("a") as file:
-            file.write('placement = "remote"\n')
     report = json.loads(execute(*server, "cells", "capacity", "--json", env=storage))
-    assert report["admission"]["actions_slots"] == (0 if args.split else 2 if args.parallel else 1)
+    assert report["admission"]["actions_slots"] == (0 if split else 2 if args.parallel else 1)
     expected_jobs = {"build[0]", "check[0]"}
     if args.parallel:
         expected_jobs.add("verify[0]")
@@ -607,61 +682,100 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 
     since = state["since"] if resuming else int(time.time())
     lost_children = []
-    interrupted = args.worker_loss or args.storage_partition
-    if interrupted or args.host_loss:
-        with serve(crash=args.worker_loss, partition=args.storage_partition) as current:
-            assert current == repo
-            with disk_pressure() if args.startup_pressure else nullcontext():
-                lost_body, lost, previous = dispatch()
-                lost_children = active_jobs(previous)
+    fenced = args.storage_partition or args.renewal_faults
+    interrupted = args.worker_loss or fenced
+    # Keep pressure active while both service generations drain. Release it
+    # before the independent clean restart used to verify retained results.
+    pressure = disk_pressure() if args.recovery_pressure else nullcontext()
+    with pressure, ExitStack() as services, ExitStack() as peers:
+        supervisor = None
+        if interrupted or args.host_loss:
+            if args.supervise or args.renewal_faults:
+                env = storage
+                if args.renewal_faults:
+                    import qualify_renewal
+                    renewal, proxy = services.enter_context(qualify_renewal.faults(endpoint))
+                    env = dict(storage, AWS_ENDPOINT_URL=proxy, AWS_ENDPOINT_URL_S3=proxy)
+                supervisor = services.enter_context(service([*server, "supervise"], env=env))
+                first = nullcontext(ready(supervisor))
+                original, = serving_children(supervisor)
+            else:
+                first = serve(crash=args.worker_loss, partition=args.storage_partition)
+            with first as current:
+                assert current == repo
+                with disk_pressure() if args.startup_pressure else nullcontext():
+                    lost_body, lost, previous = dispatch()
+                    if args.external_api:
+                        start_runner(peers)
+                    lost_children = active_jobs(previous)
+                if fenced:
+                    offset = os.fstat(log.fileno()).st_size
+                if args.renewal_faults:
+                    cut = time.monotonic()
+                    renewal.interrupt()
+                if args.storage_partition:
+                    wait_storage(endpoint, False)
+                    cut = time.monotonic()
+                    try:
+                        request(previous + "/cancel", repo, {})
+                    except urllib.error.HTTPError as error:
+                        assert error.code in (500, 502, 503, 504), error.code
+                    except (urllib.error.URLError, TimeoutError, ConnectionError):
+                        pass
+                    else:
+                        raise AssertionError("offline cancellation acknowledged")
+                if args.host_loss:
+                    # Docker's event journal does not survive a VM power cut.
+                    # Save the live witness and replay inputs before signalling.
+                    children = interrupted_children(lost_children, args.parallel)
+                    assert Counter(verified_starts(since)) == Counter(lost_children)
+                    active, retained, _ = inventory()
+                    assert active == children
+                    assert networks < retained and len(retained - networks) == 2
+                    await_power_cut(root, dict(
+                        boot=boot_id(), daemon=daemon_id(), bridge=default_bridge(), root=str(root),
+                        repo=repo, children=sorted(children), port=public, private=private, since=since,
+                        api=api_identity, runner=runner_port,
+                        submission=[lost_body, lost, previous], networks=sorted(networks), retained=sorted(retained),
+                        bucket=args.bucket, receipt=receipt, binary=binary_digest, volumes=sorted(volumes),
+                        config=hashlib.sha256(config.read_bytes()).hexdigest(),
+                    ))
+            if fenced:
+                if supervisor:
+                    wait_for_exit(supervisor, original)
+                with (root / "events.log").open("rb") as events:
+                    events.seek(offset)
+                    assert any(b"node_lease_watchdog_fence" in line for line in events)
+                print("Node fenced after", round(time.monotonic() - cut, 1), "seconds", flush=True)
+            wait_stopped(lost_children)
             if args.storage_partition:
-                offset = os.fstat(log.fileno()).st_size
-                wait_storage(endpoint, False)
-                cut = time.monotonic()
-                try:
-                    request(previous + "/cancel", repo, {})
-                except urllib.error.HTTPError as error:
-                    assert error.code in (500, 502, 503, 504), error.code
-                except (urllib.error.URLError, TimeoutError, ConnectionError):
-                    pass
-                else:
-                    raise AssertionError("offline cancellation acknowledged")
-            if args.host_loss:
-                # Docker's event journal does not survive a VM power cut.
-                # Save the live witness and replay inputs before signalling.
-                child, = lost_children
-                assert verified_starts(since) == [child]
-                active, retained = inventory()
-                assert active == {child}
-                assert networks < retained and len(retained - networks) == 2
-                await_power_cut(root, dict(
-                    boot=boot_id(), daemon=daemon_id(), bridge=default_bridge(), root=str(root),
-                    repo=repo, child=child, port=public, private=private, since=since,
-                    submission=[lost_body, lost, previous], networks=sorted(networks), retained=sorted(retained),
-                    bucket=args.bucket, receipt=receipt, binary=binary_digest,
-                    config=hashlib.sha256(config.read_bytes()).hexdigest(),
-                ))
-        if args.storage_partition:
-            with (root / "events.log").open("rb") as events:
-                events.seek(offset)
-                assert any(b"node_lease_watchdog_fence" in line for line in events)
-            print("Node fenced after", round(time.monotonic() - cut, 1), "seconds", flush=True)
-        wait_stopped(lost_children)
-        if args.storage_partition:
-            # Keep the tunnel down beyond the full execution lease even
-            # when the node watchdog fences the writer much earlier.
-            while time.monotonic() - cut < 65:
+                # Keep the tunnel down beyond the full execution lease even
+                # when the node watchdog fences the writer much earlier.
+                while time.monotonic() - cut < 65:
+                    assert not storage_online(endpoint)
+                    if args.supervise:
+                        assert not serving_children(supervisor)
+                    time.sleep(1)
                 assert not storage_online(endpoint)
-                time.sleep(1)
-            assert not storage_online(endpoint)
-            wait_storage(endpoint, True)
+                wait_storage(endpoint, True)
 
-    with ExitStack() as services, ExitStack() as peers:
         separate = args.split == "partition"
         if separate:
             import qualify_api
             link = services.enter_context(qualify_api.peer_link(args.api_host, private, runner_port, log))
-        current = services.enter_context(serve(separate=separate))
+        if supervisor:
+            current = ready(supervisor)
+            replacement, = serving_children(supervisor)
+            assert replacement != original
+            print("Supervisor restarted the serving process", flush=True)
+            if args.renewal_faults:
+                renewal.deliver()
+        else:
+            current = services.enter_context(serve(separate=separate, attach=args.external_api))
+            if args.external_api:
+                # The API retained the original claims. Let the replacement
+                # reconcile them before issuing any fresh dispatch.
+                start_runner(peers)
         assert current == repo
         if interrupted or resuming:
             # Separate the outage and startup from the actual recovery
@@ -670,16 +784,22 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             assert request(WORKFLOW + "/dispatch", repo, lost_body) == lost
             stopped = terminal(request, previous, 120)
             assert stopped["status"] == "cancelled" and not stopped["artifacts"]
-            assert not inventory()[0]
+            idle_networks(volumes)
+            if resuming:
+                assert not verified_starts(since), "a sandbox started before the fresh dispatch"
             print("Recovered and released the previous claim", flush=True)
         if args.runtime_outage:
             wait_runtime(False)
         start = time.monotonic()
         with disk_pressure() if args.startup_pressure else nullcontext():
             body, accepted, detail = dispatch()
-            if args.parallel and not args.split:
+            if (args.parallel and not args.split) or args.renewal_faults:
                 active_jobs(detail)
-                print("Two sandbox commands running concurrently", flush=True)
+                if args.parallel:
+                    print("Two sandbox commands running concurrently", flush=True)
+        if args.renewal_faults:
+            renewal.lose_reply()
+            assert serving_children(supervisor) == {replacement}
         if interrupted or resuming:
             assert detail != previous
         if args.runtime_outage or args.split:
@@ -690,7 +810,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             # Span multiple dispatch alarms with the same lease and no provider.
             time.sleep(8)
             assert set(request(detail)["executor_jobs"]) == expected
-            assert not inventory()[0]
+            idle_networks(volumes)
         if args.split:
             assert not verified_starts(since)
             print("Controller held the original claim without an engine", flush=True)
@@ -709,7 +829,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                     start_runner(peers)
                 stopped = terminal(request, detail, 120)
                 assert stopped["status"] == "cancelled" and not stopped["artifacts"]
-                assert not inventory()[0]
+                idle_networks(volumes)
                 print("Split claim released", args.split, flush=True)
         if args.runtime_outage:
             if args.runtime_outage != "recover":
@@ -717,7 +837,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                     assert request(detail + "/cancel", repo, {}) == 202
                 stopped = terminal(request, detail, 120)
                 assert stopped["status"] == "cancelled" and not stopped["artifacts"]
-                assert not inventory()[0]
+                idle_networks(volumes)
                 if args.runtime_outage == "expire":
                     assert time.monotonic() - start >= 60
                 print("Claim released during outage", args.runtime_outage, flush=True)
@@ -750,8 +870,8 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             assert published == [moved, "refs/heads/main"] and moved != commit
 
     # Cellar retains both host bridges for restart. Never prune the daemon.
-    containers, retained = inventory()
-    assert not containers and networks < retained and len(retained - networks) == 2
+    retained = idle_networks(volumes)
+    assert networks < retained and len(retained - networks) == 2
     if args.resume_host:
         assert retained == resumed
 
@@ -769,7 +889,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         with serve(cold=args.cold_replay) as current:
             assert current == repo and request(WORKFLOW + "/dispatch", repo, body) == accepted
             yield
-        assert inventory() == (set(), retained)
+        assert idle_networks(volumes) == retained
 
     def rejected(status, path, data=None):
         try:
@@ -852,7 +972,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 
     starts = verified_starts(since)
     if resuming:
-        assert state["child"] not in starts
+        assert previous_children.isdisjoint(starts)
     jobs = len(expected_jobs) * len(results)
     assert len(starts) == len(set(starts)) == jobs + len(lost_children), starts
     assert set(starts[:len(lost_children)]) == set(lost_children)
@@ -903,22 +1023,35 @@ def options(argv):
                         help="wait for both artifact deadlines with --rerun --cold-replay (two days)")
     parser.add_argument("--parallel", action="store_true",
                         help="prove two signed slots overlap through lease renewal and a downstream job")
-    parser.add_argument("--startup-pressure", action="store_true",
-                        help="run a bounded scratch writer during parallel dispatch until both commands start")
+    pressure = parser.add_mutually_exclusive_group()
+    pressure.add_argument("--startup-pressure", action="store_true",
+                          help="run a bounded scratch writer during parallel dispatch until both commands start")
+    pressure.add_argument("--recovery-pressure", action="store_true",
+                          help="keep the bounded scratch writer running across interruption, recovery and shutdown")
     parser.add_argument("--cold-replay", action="store_true",
                         help="restart completed jobs with empty local Cellar directories on both roles")
     fault.add_argument("--worker-loss", action="store_true", help="kill the serving process during the first job")
     fault.add_argument("--storage-partition", action="store_true",
                        help="coordinate withdrawal of a dedicated loopback storage tunnel")
+    fault.add_argument("--renewal-faults", action="store_true",
+                       help="delay a node renewal across supervised takeover, then lose a committed reply")
+    parser.add_argument("--supervise", action="store_true",
+                        help="require autonomous serving-process recovery during --storage-partition")
     fault.add_argument("--host-loss", action="store_true", help="wait for an external power cut during a job")
     fault.add_argument("--resume-host", metavar="TRIAL", help="resume the printed trial after reboot")
     fault.add_argument("--replace-host", metavar="TRIAL",
                        help="resume on a clean replacement after externally fencing the lost host")
+    parser.add_argument("--external-api", action="store_true",
+                        help="keep an independently supervised API live across runner disk loss")
     parser.add_argument("--new-peer", action="store_true",
                         help="give the fenced host's replacement a different Cellar address")
     args = parser.parse_args(argv)
     if args.api_host is not None and (not args.split or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", args.api_host)):
         parser.error("--api-host requires --split and a private SSH host alias")
+    if args.supervise and not args.storage_partition:
+        parser.error("--supervise requires --storage-partition")
+    if args.external_api and (not (args.host_loss or args.replace_host) or args.new_peer):
+        parser.error("--external-api requires --host-loss or --replace-host with the same peer")
     if args.new_peer and not args.replace_host:
         parser.error("--new-peer requires --replace-host")
     for trial in (args.resume_host, args.replace_host):
@@ -929,15 +1062,16 @@ def options(argv):
     if args.rerun and args.parallel:
         parser.error("--rerun and --parallel select different workflows")
     if (args.rerun or args.cold_replay) and (args.split not in (None, "late") or any((
-            args.runtime_outage, args.worker_loss, args.storage_partition,
+            args.runtime_outage, args.worker_loss, args.storage_partition, args.renewal_faults,
             args.host_loss, args.resume_host, args.replace_host))):
         parser.error("--rerun and --cold-replay require clean shutdown with combined execution or --split late")
+    if args.recovery_pressure and not (args.worker_loss or args.storage_partition or args.renewal_faults):
+        parser.error("--recovery-pressure requires --worker-loss, --storage-partition or --renewal-faults")
     if args.startup_pressure and not args.parallel:
         parser.error("--startup-pressure requires --parallel")
     if args.split == "partition" and not (args.api_host and args.parallel):
         parser.error("--split partition requires --api-host and --parallel")
-    if args.parallel and any((args.runtime_outage, args.split not in (None, "partition"),
-                              args.host_loss, args.resume_host, args.replace_host)):
+    if args.parallel and (args.runtime_outage or args.split not in (None, "partition")):
         parser.error("--parallel requires combined execution or --split partition")
     if args.startup_pressure and args.split:
         parser.error("--startup-pressure requires combined execution")

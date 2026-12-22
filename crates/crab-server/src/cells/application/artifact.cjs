@@ -5,7 +5,8 @@ const fs = require("node:fs");
 const { createHash } = require("node:crypto");
 const { join } = require("node:path");
 const args = JSON.parse(process.argv[1]);
-const root = join(process.env.TMPDIR, args.temp ? "temp" : "workspace");
+valid(["temp", "home", "workspace"].includes(args.root));
+const root = join(process.env.TMPDIR, args.root);
 let budget = args.limit;
 function valid(value) {
     if (!value) throw new Error("invalid artifact entry");
@@ -47,14 +48,14 @@ if (args.ranges) {
         const stat = inspect(path);
         valid(stat?.isFile());
         const data = file(path, stat.size, 0, stat.size);
-        return {path, size: stat.size, sha256: createHash("sha256").update(data).digest("hex")};
+        return {path, size: stat.size, mode: stat.mode & 0o777, sha256: createHash("sha256").update(data).digest("hex")};
     });
     process.stdout.write(JSON.stringify(entries));
 } else {
     const entries = [];
     let visited = 0;
     function visit(path) {
-        valid(++visited <= 1024 && path.split("/").length <= 16 && !path.includes("\ufffd"));
+        valid(++visited <= 2048 && path.split("/").length <= 16 && !path.includes("\ufffd"));
         if (path.split("/").some(s => s.toLowerCase() === ".git" ||
             (!args.hidden && s !== "." && s.startsWith(".")))) return;
         const stat = inspect(path);

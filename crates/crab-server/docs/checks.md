@@ -1022,10 +1022,72 @@ An expired ZIP returns 404 even while deletion is pending. Job logs and
 other attempts keep their own deadlines.
 
 Names are immutable within an attempt and limited to 128 bytes. Each
-upload accepts up to 128 regular files and 16 MiB of content. Each attempt
-allows 64 reservations and 1 GiB of ZIPs. Restoring can replace regular
+upload accepts up to 1,024 regular files, 16 KiB of selected path names
+and 16 MiB of content. Keep the search root narrow. The runner visits at
+most 2,048 entries and returns up to 64 KiB of encoded inventory.
+Each attempt allows 64 reservations and 1 GiB of ZIPs. Restoring can replace regular
 files in the destination. Character classes, `?`, links, `.git`, SHA-pinned
 artifact actions and cross-run downloads are outside this profile.
+
+#### Dependency caches
+
+The [two-job workflow](../tests/actions/cache.yml) uses three local cache
+actions without contacting GitHub.
+
+| Action | When it reads or saves |
+| --- | --- |
+| `actions/cache@v4` | Restore now and save on job success after a miss or prefix match |
+| `actions/cache/restore@v4` | Restore or look up a key without scheduling a save |
+| `actions/cache/save@v4` | Snapshot the files at this step, before later steps can change them |
+
+All three require `path` and `key`. Choose paths under one root, either the
+workspace, `runner.temp` or the private job home. Use `~/` for paths
+such as `~/.npm`. This root stays fixed even if a step changes `HOME`.
+Use a nonempty key of up to 512 bytes. Keys cannot contain commas or control
+characters. For restores, list up to nine prefixes under `restore-keys`,
+one per line. The last column applies only to the combined action.
+
+| Match | `cache-hit` | After a successful job |
+| --- | --- | --- |
+| Exact key | `true` | Keep the original entry |
+| Newest entry under the first matching prefix | `false` | Try to save under the requested key |
+| Miss | Unset | Try to save under the requested key |
+
+Set `lookup-only: true` to skip the download. Set `fail-on-cache-miss: true`
+to fail the step on a miss. A required miss never schedules a save.
+The standalone restore exposes the requested `cache-primary-key` even
+on a miss. On a hit it also exposes `cache-matched-key`. Pass the primary
+key to the save step and skip saving on an exact hit.
+
+Crab publishes both kinds of save only after the executor signs a successful
+job result. An explicit save followed by a failed or cancelled job cannot
+populate a future cache. Saves accept only `key` and `path`.
+Plan for a cold cache on every run. Concurrent saves keep the first
+published entry. Empty selections and exhausted quotas skip the save.
+
+Crab isolates entries by repository, ownership epoch, workflow, event,
+ref, signed executor approval, runner architecture, path input and archive
+format. Changing approvals can cause a miss. Pull request and merge group
+jobs cannot save entries. There is no default-branch fallback.
+
+Cache only disposable regular files. Hidden files are included. Never
+cache credentials. The artifact path patterns, file limits and attempt
+quota above apply. Caches preserve regular files' read, write and execute
+permissions, including executable tools. Special mode bits, links and
+cross-OS archives are unsupported. Public artifact transfers always use
+`0644`. Caches stay out of artifact lists and downloads.
+
+Entries expire seven days after reservation. A hit updates recency without
+extending expiry. Each repository can reserve 512 entries or 5 GiB of ZIPs,
+whichever comes first. To leave space for two eight-step jobs, Crab starts
+evicting least recently used entries when fewer than 16 slots or 16
+maximum-size ZIPs remain available.
+
+Cleanup waits for the producing attempt to retire and for current restore
+holds to end. Abandoned saves and losing writers become eligible immediately
+after retirement. Deletion closes the entry to new readers. Quota remains
+charged through retries until storage deletion and billing cleanup succeed.
+If no entry is safe to evict, a new save may be skipped at the hard limit.
 
 #### Execution logs
 

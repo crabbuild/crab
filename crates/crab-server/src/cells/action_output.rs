@@ -33,40 +33,45 @@ pub(crate) struct Delete {
 
 impl Delete {
     pub(crate) async fn collect(self, server: &Server) -> Result<()> {
-        let repo = server
-            .repositories
-            .by_id(self.key.repository)
-            .filter(|r| r.ownership_epoch == self.epoch)
-            .ok_or(Error::AccessDenied)?;
-        let paths = match self.target {
-            Target::Artifact(id) => vec![action_artifacts::path(&repo, self.key, id)],
-            Target::Logs { job, start, end } => (start..end)
-                .map(|cursor| action_logs::path(&repo, self.key, job, cursor))
-                .collect(),
-        };
-        // The provider retries transport failures and the ActionRun alarm
-        // owns redelivery. A second retry loop here can outlive the alarm's
-        // acknowledgement window and stall unrelated source work.
-        let store = repo.store.with_retry_policy(crab_storage::RetryPolicy {
-            max_attempts: 1,
-            ..crab_storage::RetryPolicy::DEFAULT
-        });
-        for target in &paths {
-            match store.delete(target).await {
-                Ok(()) | Err(crab_storage::StorageError::NotFound { .. }) => {}
-                Err(error) => return Err(Error::sdk(error)),
-            }
-        }
-        if let Some(billing) = &server.billing {
-            billing
-                .release_collected(
-                    &repo,
-                    &paths.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                )
-                .await
-                .map_err(Error::sdk)?;
-        }
+        remove(server, self.key, self.epoch, self.target).await?;
         let _ = self.done.send(());
         Ok(())
     }
+}
+
+pub(crate) async fn remove(server: &Server, key: Key, epoch: u32, output: Target) -> Result<()> {
+    let repo = server
+        .repositories
+        .by_id(key.repository)
+        .filter(|r| r.ownership_epoch == epoch)
+        .ok_or(Error::AccessDenied)?;
+    let paths = match output {
+        Target::Artifact(id) => vec![action_artifacts::path(&repo, key, id)],
+        Target::Logs { job, start, end } => (start..end)
+            .map(|cursor| action_logs::path(&repo, key, job, cursor))
+            .collect(),
+    };
+    // The provider retries transport failures and the owning alarm
+    // owns redelivery. A second retry loop here can outlive the alarm's
+    // acknowledgement window and stall unrelated source work.
+    let store = repo.store.with_retry_policy(crab_storage::RetryPolicy {
+        max_attempts: 1,
+        ..crab_storage::RetryPolicy::DEFAULT
+    });
+    for target in &paths {
+        match store.delete(target).await {
+            Ok(()) | Err(crab_storage::StorageError::NotFound { .. }) => {}
+            Err(error) => return Err(Error::sdk(error)),
+        }
+    }
+    if let Some(billing) = &server.billing {
+        billing
+            .release_collected(
+                &repo,
+                &paths.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            )
+            .await
+            .map_err(Error::sdk)?;
+    }
+    Ok(())
 }

@@ -234,9 +234,9 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
             )),
         ),
         (
-            matrix.replace("checkout@v4", "cache@v4"),
+            matrix.replace("checkout@v4", "setup-python@v4"),
             Some((
-                "- uses: actions/cache@v4",
+                "- uses: actions/setup-python@v4",
                 "action absent from catalog",
                 "supports this action",
             )),
@@ -1067,6 +1067,18 @@ async fn signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_sep
         include_str!("../../tests/actions/artifact-rerun.yml"),
         |_| "bundle".into(),
         &["captured-1", "captured-2"],
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn cache_saves_after_success_and_restores_across_jobs_and_attempts() {
+    exercise_artifact_transfer(
+        include_str!("../../tests/actions/cache.yml"),
+        |_| "bundle".into(),
+        &["artifact", "artifact"],
     )
     .await;
 }

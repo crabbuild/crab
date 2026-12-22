@@ -93,7 +93,7 @@ class Pressure(unittest.TestCase):
         inventory.assert_not_called()
 
     def test_opt_in_profiles_execute_only_the_selected_opt_in_test(self):
-        self.enterContext(patch.object(pressure, "inventory", return_value=(set(), set())))
+        self.enterContext(patch.object(pressure, "inventory", return_value=(set(), set(), set())))
         self.binary.write_text(
             '#!/bin/sh\n'
             'if [ "$1" = --list ]; then echo "$3: test"; exit 0; fi\n'
@@ -102,6 +102,7 @@ class Pressure(unittest.TestCase):
         )
         synced = self.binary.with_name("synced")
         for profile, case in [
+            ("cache", "api::actions::tests::cache_saves_after_success_and_restores_across_jobs_and_attempts"),
             ("push-filter", "api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit"),
             ("rerun", "api::actions::tests::signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_separate"),
             ("compute-pids", "host::compute_runner_retires_at_pid_limit"),
@@ -128,11 +129,23 @@ class Pressure(unittest.TestCase):
                         pressure.main()
                 inventory.assert_not_called()
 
+    def test_volume_change_rejects_a_successful_trial(self):
+        self.enterContext(patch.object(sys, "argv", ["qualify_pressure.py", "probe"]))
+        case = "host::api_routes_to_runner_and_retires_at_capacity"
+        self.enterContext(patch.object(subprocess, "check_output", side_effect=[f"{case}: test\n", ""]))
+        self.enterContext(patch.object(pressure, "inventory", side_effect=[
+            (set(), set(), {"existing"}), (set(), set(), {"stranded"}),
+        ]))
+        self.enterContext(patch.object(pressure, "trial", return_value=0))
+        errors = self.enterContext(patch.object(sys, "stderr", io.StringIO()))
+        self.assertEqual(pressure.main(), 1)
+        self.assertIn("added volumes=['stranded'] removed volumes=['existing']", errors.getvalue())
+
     def test_timeout_reports_stranded_resources_without_removing_them(self):
         self.enterContext(patch.object(sys, "argv", ["qualify_pressure.py", "probe", "--profile", "compute-2"]))
         case = "host::compute_runner_retires_at_capacity_with_server_deadlines"
         commands = self.enterContext(patch.object(subprocess, "check_output", side_effect=[
-            f"{case}: test\n", "", "", "default\n", "helper\n", "default\ninternal\n",
+            f"{case}: test\n", "", "", "default\n", "", "helper\n", "default\ninternal\n", "",
         ]))
         trial = self.enterContext(patch.object(pressure, "trial", side_effect=subprocess.TimeoutExpired("probe", 1)))
         errors = self.enterContext(patch.object(sys, "stderr", io.StringIO()))
@@ -140,4 +153,4 @@ class Pressure(unittest.TestCase):
             pressure.main()
         self.assertIn("containers=['helper'] added networks=['internal']", errors.getvalue())
         trial.assert_called_once_with("probe", case)
-        self.assertEqual(commands.call_count, 6)
+        self.assertEqual(commands.call_count, 8)

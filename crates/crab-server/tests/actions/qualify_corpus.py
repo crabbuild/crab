@@ -37,6 +37,8 @@ def catalog_revisions():
     # Use this scanner's qualification media, never a scanned repository's
     # manifest. Native implementations cover tags only, never upstream SHAs.
     catalog = {name: {"v4"} for name in ARTIFACT_INPUTS}
+    for name in ("actions/cache", "actions/cache/restore", "actions/cache/save"):
+        catalog[name] = {"v4"}
     lines = Path(__file__).with_name("inputs.sha256").read_text().splitlines()
     for name in ("checkout", "setup-node"):
         pins = [line for line in lines if line.partition("  ")[2].startswith(name + "-")]

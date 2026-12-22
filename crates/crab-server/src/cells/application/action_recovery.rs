@@ -40,6 +40,22 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
             tracing::warn!(run=%key.run,"Actions cleanup deferred");
         }
     }
+    if let Some(host) = host
+        && let Some(receipt) = storage
+            .transaction_sync(|s| Ok(queue::cache::due(&Transaction::alarm(s, now))?))
+            .map_err(Error::sdk)?
+    {
+        // Close restore admission before DELETE. The worker acknowledges
+        // this same Repository, so never await its reply inside the alarm.
+        storage.sync().await.map_err(Error::sdk)?;
+        if host
+            .source_work
+            .try_send(queue::push::Work::DeleteCache(receipt))
+            .is_err()
+        {
+            tracing::warn!(run=%receipt.source.run,"Actions cache collection deferred");
+        }
+    }
     let work = storage
         .transaction_sync(|s| Ok(queue::due(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)?;
