@@ -14,7 +14,12 @@ pub(crate) enum Change {
     Replaced(uuid::Uuid),
     Expired,
     Completed(Observation),
-    Reused { attempt: u32, outputs: Fields },
+    Reused {
+        attempt: u32,
+        outputs: Fields,
+        #[serde(default)]
+        failed: bool,
+    },
     Skipped,
 }
 
@@ -41,10 +46,11 @@ impl Plan {
 
     // Preserve the original evaluated outputs, including run_attempt and
     // matrix expressions. Re-evaluating them in the next attempt changes needs.
-    pub(crate) fn reuse_successes(
+    pub(crate) fn reuse_other_jobs(
         &self,
         changes: &BTreeMap<usize, Change>,
         attempt: u32,
+        target: Option<&str>,
     ) -> Check<BTreeMap<usize, Change>> {
         let mut values = BTreeMap::new();
         let states = self.walk(
@@ -54,7 +60,7 @@ impl Plan {
                 values.insert(i, outputs.clone());
             },
         )?;
-        if !states.contains(&"failure") {
+        if target.is_none() && !states.contains(&"failure") {
             return Err("no failed jobs");
         }
         let mut retry = BTreeSet::new();
@@ -62,12 +68,17 @@ impl Plan {
         // Expanded jobs are topological. Include successful always() jobs
         // downstream of a failure, even through skipped dependencies.
         for (i, (job, state)) in self.jobs.iter().zip(states).enumerate() {
-            if state == "failure" || job.needs.iter().any(|id| retry.contains(id)) {
+            let selected = target.map_or(state == "failure", |id| job.id == id);
+            if selected && !matches!(state, "success" | "failure") {
+                return Err("job did not finish");
+            }
+            if selected || job.needs.iter().any(|id| retry.contains(id)) {
                 retry.insert(job.id.clone());
                 continue;
             }
             let change = match state {
-                "success" => Change::Reused {
+                "success" | "failure" => Change::Reused {
+                    failed: state == "failure",
                     attempt: match changes.get(&i) {
                         Some(Change::Reused { attempt, .. }) => *attempt,
                         _ => attempt,
@@ -79,6 +90,18 @@ impl Plan {
                 _ => return Err("unfinished job"),
             };
             reused.insert(i, change);
+        }
+        // A retained failure in another matrix leg can still trigger fail-fast.
+        // Never publish an attempt with no runnable target.
+        if let Some(id) = target {
+            let i = self
+                .jobs
+                .iter()
+                .position(|j| j.id == id)
+                .ok_or("unknown job")?;
+            if self.schedule(&reused)?[i] != "queued" {
+                return Err("job cannot run independently");
+            }
         }
         Ok(reused)
     }
@@ -101,9 +124,13 @@ impl Plan {
                     "success"
                 }
                 Change::Completed(_) => "failure",
-                Change::Reused { outputs: prior, .. } => {
+                Change::Reused {
+                    outputs: prior,
+                    failed,
+                    ..
+                } => {
                     outputs[i] = prior.clone();
-                    "success"
+                    if *failed { "failure" } else { "success" }
                 }
                 Change::Skipped => "skipped",
                 _ => "cancelled",

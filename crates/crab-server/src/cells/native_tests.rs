@@ -1674,7 +1674,11 @@ jobs:
     let (plan, replay) = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(input) = client
-                .query::<RetainedPlan>(target, None, (entry.run.clone(), true))
+                .query::<RetainedPlan>(
+                    target,
+                    None,
+                    (entry.run.clone(), crate::cells::actions::RerunScope::Failed),
+                )
                 .await
                 .unwrap()
                 .output

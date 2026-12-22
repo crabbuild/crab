@@ -495,22 +495,34 @@ pub(super) fn write(
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) enum RerunScope {
+    All,
+    Failed,
+    Job(String),
+}
+
 pub(crate) struct RetainedPlan;
 
 impl Read for RetainedPlan {
     const RETRY_UNAVAILABLE: bool = true;
     const CLASS: &'static str = CLASS;
     const ID: u32 = 4;
-    type Input = (Run, bool);
+    type Input = (Run, RerunScope);
     type Output = Option<(Plan, Replay)>;
 
-    fn execute(ctx: &mut Transaction<'_>, (run, failed_only): Self::Input) -> Result<Self::Output> {
+    fn execute(ctx: &mut Transaction<'_>, (run, scope): Self::Input) -> Result<Self::Output> {
         // The terminal job result can precede executor retirement and the
         // Repository receipt. Neither permits a second attempt by itself.
         if ctx.document::<Run>(STATE)?.as_ref() != Some(&run)
-            || !ctx
-                .document::<Terminal>(RESULT)?
-                .is_some_and(|t| t.delivered && (!failed_only || t.status == "failure"))
+            || !ctx.document::<Terminal>(RESULT)?.is_some_and(|t| {
+                t.delivered
+                    && match &scope {
+                        RerunScope::All => true,
+                        RerunScope::Failed => t.status == "failure",
+                        RerunScope::Job(_) => matches!(t.status.as_str(), "success" | "failure"),
+                    }
+            })
         {
             return Ok(None);
         }
@@ -518,11 +530,18 @@ impl Read for RetainedPlan {
             return Ok(None);
         };
         let mut replay = Replay::default();
-        if failed_only {
+        if !matches!(scope, RerunScope::All) {
+            let target = match &scope {
+                RerunScope::Job(id) => Some(id.as_str()),
+                _ => None,
+            };
             let observed = ctx.document(OBSERVED)?.unwrap_or_default();
-            replay.changes = runtime_plan(ctx, &run)?
-                .reuse_successes(&observed, run.key.attempt)
-                .map_err(Error::Invalid)?;
+            let Ok(changes) =
+                runtime_plan(ctx, &run)?.reuse_other_jobs(&observed, run.key.attempt, target)
+            else {
+                return Ok(None);
+            };
+            replay.changes = changes;
             for mut artifact in super::action_artifacts::visible(ctx)? {
                 if let Some(Change::Reused { attempt, .. }) = replay.changes.get(&artifact.job) {
                     artifact.source_attempt = Some(*attempt);

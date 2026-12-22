@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::app::Error;
 use crate::cells::{
     Address,
-    actions::Inspect,
+    actions::{Inspect, RerunScope},
     application::Mutation,
     directory::IdentityKey,
     repository::actions::{self as queue, Decision},
@@ -579,6 +579,7 @@ pub(super) struct Rerun {
     expected_attempt: u32,
     #[serde(default)]
     failed_only: bool,
+    job: Option<String>,
 }
 
 pub(super) async fn rerun(
@@ -597,10 +598,11 @@ pub(super) async fn rerun(
         run: id,
         attempt: request.expected_attempt,
     };
-    let mode = if request.failed_only {
-        "rerun-failed"
-    } else {
-        "rerun"
+    let (mode, scope) = match (request.failed_only, request.job) {
+        (false, None) => (String::from("rerun"), RerunScope::All),
+        (true, None) => (String::from("rerun-failed"), RerunScope::Failed),
+        (false, Some(job)) if !job.is_empty() => (format!("rerun-job:{job}"), RerunScope::Job(job)),
+        _ => return Err(Error::Invalid("Choose one rerun scope")),
     };
     let binding = queue::Binding {
         repository: repo.id,
@@ -632,7 +634,7 @@ pub(super) async fn rerun(
             .query::<crate::cells::actions::RetainedPlan>(
                 Address::ActionRun(previous),
                 None,
-                (entry.run, request.failed_only),
+                (entry.run, scope),
             )
             .await,
     )?
@@ -841,6 +843,9 @@ pub(super) struct HistoryPage {
     status: Option<String>,
     branch: Option<String>,
     q: Option<String>,
+    actor: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
 }
 
 // Author names in Git are unverified. Only the admission identity may select
@@ -894,6 +899,30 @@ pub(super) async fn history(
     axum::extract::Query(page): axum::extract::Query<HistoryPage>,
 ) -> Result<Response> {
     let repo = app::repository(&server, &principal, &path)?;
+    let midnight = |day: &str| {
+        time::Date::parse(day, &time::format_description::well_known::Iso8601::DATE)
+            .map(|date| date.midnight().assume_utc().unix_timestamp() * 1000)
+            .map_err(|_| Error::Invalid("Use YYYY-MM-DD for workflow dates"))
+    };
+    let from = page
+        .from
+        .as_deref()
+        .map(midnight)
+        .transpose()?
+        .unwrap_or(i64::MIN);
+    let through = page
+        .to
+        .as_deref()
+        .map(midnight)
+        .transpose()?
+        .map_or(i64::MAX, |day| day + 86_399_999);
+    let handle = page
+        .actor
+        .as_deref()
+        .map(|v| v.trim().trim_start_matches('@'));
+    if from > through || handle.is_some_and(str::is_empty) {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    }
     let limit = page.limit.unwrap_or(20);
     if !(1..=20).contains(&limit) {
         return Ok(StatusCode::BAD_REQUEST.into_response());
@@ -925,6 +954,20 @@ pub(super) async fn history(
         {
             run["actor"] = portrait;
         }
+        // Filter the bounded page after the single Directory lookup. The cursor
+        // still advances across nonmatches, including missing profiles.
+        runs.retain(|run| {
+            run["queued_ms"]
+                .as_i64()
+                .is_some_and(|at| (from..=through).contains(&at))
+                && handle.is_none_or(|name| {
+                    run["actor"]["profile"]["handle"]
+                        .as_str()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(name))
+                })
+        });
+    } else {
+        return Err(Error::CellUnavailable);
     }
     let current = app::repository(&server, &principal, &path)?;
     if current.id != repo.id || current.ownership_epoch != repo.ownership_epoch {

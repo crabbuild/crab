@@ -97,7 +97,14 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let h = Harness::new(false).await;
     let alice = h.login().await;
     assert_eq!(h.json(RUNS, &alice).await, json!({"runs":[],"next":null}));
-    for query in ["limit=0", "limit=21", "before=broken"] {
+    for query in [
+        "limit=0",
+        "limit=21",
+        "before=broken",
+        "from=2025-02-30",
+        "from=2026-01-03&to=2026-01-02",
+        "actor=%40",
+    ] {
         let response = h
             .http
             .get(format!("{}{RUNS}?{query}", h.origin))
@@ -746,6 +753,23 @@ jobs:
     let portrait = &page["runs"][0]["actor"];
     assert_eq!(portrait["profile"]["handle"], "runner-alice");
     assert_eq!(portrait["rgb"], rgb);
+    let day = time::OffsetDateTime::from_unix_timestamp(
+        page["runs"][0]["queued_ms"].as_i64().unwrap() / 1000,
+    )
+    .unwrap()
+    .date();
+    let by_actor = h
+        .json(
+            &format!("{RUNS}?actor=%40Runner-Alice&from={day}&to={day}"),
+            &alice,
+        )
+        .await;
+    assert_eq!(by_actor["runs"][0], page["runs"][0]);
+    for filter in ["actor=other", "to=1970-01-01"] {
+        let skipped = h.json(&format!("{RUNS}?limit=2&{filter}"), &alice).await;
+        assert_eq!(skipped["runs"], json!([]));
+        assert_eq!(skipped["next"], page["next"]);
+    }
     assert!(!page.to_string().contains("\"issuer\""));
     assert_eq!(
         h.json(&format!("{RUNS}/{}", id.as_str().unwrap()), &alice)
@@ -2939,6 +2963,9 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
     wait("cancelled").await;
     let failed =
         json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1,"failed_only":true});
+    let mut mixed = failed.clone();
+    mixed["job"] = json!("original[0]");
+    assert_eq!(again(mixed).await.status(), StatusCode::BAD_REQUEST);
     assert_eq!(again(failed).await.status(), StatusCode::CONFLICT);
     assert_ne!(push("changed").await, commit);
     let rival = json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1});

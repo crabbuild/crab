@@ -795,13 +795,25 @@ jobs:
         plan.schedule(&first).unwrap(),
         ["success", "failure", "skipped", "success"]
     );
-    let mut second = plan.reuse_successes(&first, 1).unwrap();
+    let selected = plan
+        .reuse_other_jobs(&first, 1, Some(&plan.jobs[0].id))
+        .unwrap();
+    assert_eq!(
+        plan.schedule(&selected).unwrap(),
+        ["queued", "failure", "blocked", "blocked"]
+    );
+    assert!(plan.reuse_other_jobs(&first, 1, Some("missing")).is_err());
+    assert!(
+        plan.reuse_other_jobs(&first, 1, Some(&plan.jobs[2].id))
+            .is_err()
+    );
+    let mut second = plan.reuse_other_jobs(&first, 1, None).unwrap();
     assert_eq!(
         plan.schedule(&second).unwrap(),
         ["success", "queued", "blocked", "blocked"]
     );
     second.extend([(1, failure), (3, success.clone())]);
-    let mut third = plan.reuse_successes(&second, 2).unwrap();
+    let mut third = plan.reuse_other_jobs(&second, 2, None).unwrap();
     assert!(matches!(
         third.get(&0),
         Some(Change::Reused { attempt: 1, .. })
@@ -811,5 +823,5 @@ jobs:
         plan.schedule(&third).unwrap(),
         ["success", "success", "queued", "blocked"]
     );
-    assert!(plan.reuse_successes(&third, 3).is_err());
+    assert!(plan.reuse_other_jobs(&third, 3, None).is_err());
 }
