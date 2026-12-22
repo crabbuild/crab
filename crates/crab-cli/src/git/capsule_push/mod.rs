@@ -1171,6 +1171,7 @@ async fn run_inner(
                             &payload_objects,
                             &commit_push_ref_head_bases,
                             None,
+                            None,
                             &scoped,
                         ))
                         .await
@@ -1187,6 +1188,7 @@ async fn run_inner(
                     &payload_objects,
                     &push_ref_head_bases,
                     pin,
+                    Some(&common_git_dir),
                     cancel,
                 )
                 .await
@@ -1370,6 +1372,7 @@ async fn publish_capsule(
     payload_objects: &[String],
     push_ref_head_bases: &BTreeMap<String, Option<(Bytes, crab_storage::ETag)>>,
     pin: Option<&PinnedGitRoot>,
+    git_dir: Option<&std::path::Path>,
     cancel: &CancellationToken,
 ) -> Result<CapsulePublishAttempt> {
     check_cancelled(cancel)?;
@@ -1392,7 +1395,7 @@ async fn publish_capsule(
                 }
             };
             let backlog = if let Some(pin) = pin {
-                pin.publish(transaction, capsule, push_ref_head_bases, cancel)
+                pin.publish(transaction, capsule, push_ref_head_bases, git_dir, cancel)
                     .await?;
                 finish_upload();
                 pin.linked_backlog()

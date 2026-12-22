@@ -140,11 +140,59 @@ impl VerifiedReadCache {
 // A shared leaf can be reached concurrently through several ref histories.
 // Reserve once per key, including failed attempts, to bound sparse read-ahead.
 pub(super) struct CapsuleReads {
+    fetch: bool,
     remaining: usize,
-    bodies: HashMap<Key, (u64, Arc<tokio::sync::OnceCell<Bytes>>)>,
+    bodies: HashMap<Key, (u64, CapsuleCell)>,
+}
+
+type CapsuleCell = Arc<tokio::sync::OnceCell<Bytes>>;
+
+fn reserve(cache: &Mutex<CapsuleReads>, key: Key, size: u64) -> crate::Result<Option<CapsuleCell>> {
+    let Ok(mut cache) = cache.lock() else {
+        return Ok(None);
+    };
+    if let Some((expected, cell)) = cache.bodies.get(&key) {
+        if *expected != size {
+            return Err(StorageError::CorruptObject {
+                path: key.path.to_string(),
+                reason: "conflicting lengths for the same immutable capsule".into(),
+            });
+        }
+        return Ok(Some(Arc::clone(cell)));
+    }
+    let Some(remaining) = cache
+        .remaining
+        .checked_sub(weight(&key, size as usize, None))
+    else {
+        return Ok(None);
+    };
+    cache.remaining = remaining;
+    let cell = CapsuleCell::default();
+    cache.bodies.insert(key, (size, Arc::clone(&cell)));
+    Ok(Some(cell))
 }
 
 impl crate::StoreLayout<Store> {
+    /// Seed only the fetch-local cache. Derive the key from the bytes, never from a
+    /// bundle's claim. Normal lookup still checks authority and the selected pointer.
+    pub fn retain_bundled_capsule(&self, bytes: &[u8]) -> crate::Result<()> {
+        let store = self.store();
+        let Some(cache) = &store.capsule_reads else {
+            return Ok(());
+        };
+        if !store.accepts_capsule_bundles() || bytes.len() > 1024 * 1024 {
+            return Ok(());
+        }
+        let path = self.capsule_path(blake3::hash(bytes).to_hex().as_str());
+        if let Some(key) = store.capsule_key(&path)
+            && let Some(cell) = reserve(cache, key, bytes.len() as u64)?
+            && cell.get().is_none()
+        {
+            let _ = cell.set(Bytes::copy_from_slice(bytes));
+        }
+        Ok(())
+    }
+
     /// Coalesce history, admission, index and payload reads for small immutable runs.
     /// The caller still validates each requested section against its descriptor.
     pub fn retain_capsule<'a>(
@@ -158,7 +206,9 @@ impl crate::StoreLayout<Store> {
             let Some(cache) = &store.capsule_reads else {
                 return Ok(());
             };
-            if size > 1024 * 1024 {
+            // Bundled fetches can coalesce medium runs too. The same total
+            // reservation bounds all originals and expanded copies together.
+            if size > 1024 * 1024 && (size > 5 * 1024 * 1024 || !store.accepts_capsule_bundles()) {
                 return Ok(());
             }
             let path = self.capsule_path(hash);
@@ -166,31 +216,8 @@ impl crate::StoreLayout<Store> {
                 return Ok(());
             };
             store.check_cached_read(&path).await?;
-            let cell = {
-                let Ok(mut cache) = cache.lock() else {
-                    return Ok(());
-                };
-                if let Some((expected, cell)) = cache.bodies.get(&key) {
-                    if *expected != size {
-                        return Err(StorageError::CorruptObject {
-                            path: path.to_string(),
-                            reason: "conflicting lengths for the same immutable capsule".into(),
-                        });
-                    }
-                    Arc::clone(cell)
-                } else {
-                    let Some(remaining) =
-                        cache
-                            .remaining
-                            .checked_sub(weight(&key, size as usize, None))
-                    else {
-                        return Ok(());
-                    };
-                    cache.remaining = remaining;
-                    let cell = Arc::new(tokio::sync::OnceCell::new());
-                    cache.bodies.insert(key, (size, Arc::clone(&cell)));
-                    cell
-                }
+            let Some(cell) = reserve(cache, key, size)? else {
+                return Ok(());
             };
             // A cancelled or failed initializer leaves the cell empty. Never
             // publish a slice of a rejected body to another reader.
@@ -213,12 +240,30 @@ impl crate::StoreLayout<Store> {
 impl Store {
     /// Retain small hash-verified runs for one fetch or maintenance operation.
     #[must_use]
-    pub fn with_capsule_read_ahead(mut self) -> Self {
+    pub fn with_capsule_read_ahead(self) -> Self {
+        self.read_ahead(false)
+    }
+
+    /// Fetch may use byte-identical copies. Maintenance must verify primary objects.
+    #[must_use]
+    pub fn with_fetch_read_ahead(self) -> Self {
+        self.read_ahead(true)
+    }
+
+    fn read_ahead(mut self, fetch: bool) -> Self {
         self.capsule_reads = Some(Arc::new(Mutex::new(CapsuleReads {
+            fetch,
             remaining: 64 * 1024 * 1024,
             bodies: HashMap::new(),
         })));
         self
+    }
+
+    /// Whether this operation can consume optional immutable copies.
+    pub fn accepts_capsule_bundles(&self) -> bool {
+        self.capsule_reads
+            .as_ref()
+            .is_some_and(|cache| cache.lock().is_ok_and(|c| c.fetch))
     }
 
     fn capsule_key(&self, path: &Path) -> Option<Key> {

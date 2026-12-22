@@ -210,6 +210,7 @@ fn streamed_fixture(
         .unwrap(),
         Some(members.clone()),
         history.clone(),
+        None,
     )
     .unwrap();
     let prefix = DetachedPackCapsule::prefix(transaction).unwrap();
@@ -2275,7 +2276,7 @@ async fn handoff_revokes_a_paused_branch_grant_before_exposing_the_new_authority
     let old = "2".repeat(40);
     let first = transaction(installer.root(), None, &old);
     installer
-        .publish(&first, capsule(&first), &Default::default(), &cancel)
+        .publish(&first, capsule(&first), &Default::default(), None, &cancel)
         .await
         .unwrap();
     installer.release().await.unwrap();
@@ -2294,7 +2295,7 @@ async fn handoff_revokes_a_paused_branch_grant_before_exposing_the_new_authority
         .unwrap();
     assert!(
         paused
-            .publish(&next, capsule(&next), &captured, &cancel)
+            .publish(&next, capsule(&next), &captured, None, &cancel)
             .await
             .is_err()
     );
@@ -2321,6 +2322,7 @@ async fn uncertain_direct_ref_commit_keeps_the_publication_gate_closed() {
             &change,
             capsule(&change),
             &Default::default(),
+            None,
             &tokio_util::sync::CancellationToken::new()
         )
         .await,
@@ -2399,10 +2401,17 @@ async fn linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state
             .unwrap()
             .unwrap();
     let cancel = tokio_util::sync::CancellationToken::new();
+    let checkout = tempfile::tempdir().unwrap();
     let mut old = format!("{:040x}", 1);
     let first = transaction(installer.root(), None, &old);
     installer
-        .publish(&first, capsule(&first), &Default::default(), &cancel)
+        .publish(
+            &first,
+            capsule(&first),
+            &Default::default(),
+            Some(checkout.path()),
+            &cancel,
+        )
         .await
         .unwrap();
     assert_eq!(installer.linked_backlog(), 1);
@@ -2421,9 +2430,39 @@ async fn linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state
         for step in 0..2 {
             let next = format!("{:040x}", i * 2 + step);
             let change = transaction(pin.root(), Some(&old), &next);
-            pin.publish(&change, capsule(&change), &captured, &cancel)
-                .await
-                .unwrap();
+            // A damaged local slot must never inject data or force a remote GET.
+            if ids.len() == 18 {
+                let path = checkout.path().join("crab-bundle-window");
+                let mut data = std::fs::read(&path).unwrap();
+                let mut start = 8;
+                for index in 0..=15 {
+                    let size =
+                        u32::from_be_bytes(data[start + 4..start + 8].try_into().unwrap()) as usize;
+                    let end = start + 8 + size;
+                    if index == 1 {
+                        data[start + 8] ^= 1;
+                    }
+                    if index == 15 {
+                        let anchor =
+                            CapsuleRun::decode(Bytes::copy_from_slice(&data[start + 8..end]))
+                                .unwrap();
+                        data[start + 4..start + 8]
+                            .copy_from_slice(&(anchor.control_size() as u32).to_be_bytes());
+                        data.drain(start + 8..start + 8 + anchor.control_offset() as usize);
+                    }
+                    start = end;
+                }
+                std::fs::write(path, data).unwrap();
+            }
+            pin.publish(
+                &change,
+                capsule(&change),
+                &captured,
+                Some(checkout.path()),
+                &cancel,
+            )
+            .await
+            .unwrap();
             assert_eq!(pin.linked_backlog(), ids.len() as u64 + 1);
             let (head, etag) = pin.take_receipt().unwrap();
             assert_eq!(pin.linked_backlog(), 0);
@@ -2446,6 +2485,41 @@ async fn linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state
                     vec![Put, Put]
                 }
             );
+            if matches!(ids.len() + 1, 52 | 96 | 110 | 128 | 171 | 250 | 500) {
+                let reader = StoreLayout::new(
+                    Store::new(inner.clone())
+                        .with_target_identity([1; 32])
+                        .with_fetch_read_ahead()
+                        .with_storage_observer(observer.clone()),
+                    router.repo_prefix().to_owned(),
+                );
+                let frontier = head
+                    .visible(&Default::default())
+                    .suffix(&reader, name, None)
+                    .await
+                    .unwrap();
+                assert_eq!(frontier.len(), ids.len() + 1);
+                for (index, pointer) in frontier.iter().enumerate() {
+                    reader
+                        .retain_capsule(pointer.hash(), pointer.size())
+                        .await
+                        .unwrap();
+                    let bytes = reader
+                        .store()
+                        .retained_capsule(&reader.capsule_path(pointer.hash()))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let run = CapsuleRun::decode(bytes).unwrap();
+                    assert_eq!(run.transaction_ids(), pointer.transaction_ids());
+                    if index < ids.len() {
+                        assert_eq!(run.transaction_ids()[0], ids[index]);
+                    }
+                }
+                let mut observed = observer.observations.lock().unwrap();
+                assert!(observed.len() <= 20, "{} capsule reads", observed.len());
+                observed.clear();
+            }
             ids.push(change.id().unwrap());
             old = next;
         }

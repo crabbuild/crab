@@ -893,7 +893,7 @@ where
                         selected.router.repo_prefix(),
                     );
                     let stateless_store = if selected.capsule_root.record().root().linked_refs() {
-                        stateless_store.with_capsule_read_ahead()
+                        stateless_store.with_fetch_read_ahead()
                     } else {
                         stateless_store
                     };
@@ -2686,7 +2686,7 @@ async fn capsule_read_capture<'a>(
     if captured.is_none() {
         let mut store = router.store().as_storage().clone();
         if root.record().root().linked_refs() {
-            store = store.with_capsule_read_ahead();
+            store = store.with_fetch_read_ahead();
         }
         let layout = crab_storage::StoreLayout::with_global_prefix(
             crab_cache_store::cache_capsule_controls(store, cache_max_bytes),

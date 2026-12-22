@@ -60,6 +60,21 @@ GC marks the same physical runs as the captured Git and pointer views.
 Each page lives inside its successor run. A checkpoint retains the previous
 sources through its immutable history segment before replacing the root by CAS.
 
+## Verify optional run bundles
+
+A linked leaf can carry a Zstandard frame between the capsule body and
+admission data. The optional `bundle` entry in the run footer commits to
+its offset, length and BLAKE3 digest. Original single-leaf run encoding stays
+unchanged when the entry is absent. Expanded records contain a four-byte
+big-endian length followed by that many bytes of a complete predecessor run.
+
+The writer selects predecessor hashes through authenticated pages. A cached
+footer alone can locate earlier pages but cannot supply a copy. The fetch
+reader keys each copy by its computed digest and still resolves the original
+pointer, transaction order and visibility. Copies confer no ref authority,
+do not enter pack admission and cannot replace the primary run for GC or
+maintenance. See [run bundle verification](../src/capsule_protocol/run/bundle.rs).
+
 ## Classify literal Git blobs
 
 Format 2 authenticates ordinary pointer-shaped Git blobs by exact SHA-1 OID and

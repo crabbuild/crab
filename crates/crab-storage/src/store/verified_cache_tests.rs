@@ -414,3 +414,40 @@ async fn upload_reuse_requires_transport_and_content_identity_and_fits_one_unit(
         assert_eq!(reads.load(Ordering::Relaxed), baseline + 1);
     }
 }
+
+#[tokio::test]
+async fn bundled_bytes_are_scoped_to_fetch_and_their_actual_digest() {
+    let (store, _, reads) = counted(false, true).await;
+    let layout = crate::StoreLayout::new(store.clone().with_fetch_read_ahead(), "repo".into());
+    let path = layout.capsule_path(blake3::hash(b"leaf").to_hex().as_str());
+    layout.retain_bundled_capsule(b"other").unwrap();
+    assert!(
+        layout
+            .store()
+            .retained_capsule(&path)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    layout.retain_bundled_capsule(b"leaf").unwrap();
+    assert_eq!(
+        layout
+            .store()
+            .retained_capsule(&path)
+            .await
+            .unwrap()
+            .unwrap(),
+        "leaf"
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    let maintenance = crate::StoreLayout::new(store.with_capsule_read_ahead(), "repo".into());
+    maintenance.retain_bundled_capsule(b"leaf").unwrap();
+    assert!(
+        maintenance
+            .store()
+            .retained_capsule(&path)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

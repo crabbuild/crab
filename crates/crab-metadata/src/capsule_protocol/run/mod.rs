@@ -141,6 +141,8 @@ struct RunControlSections {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CapsuleRunFooter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle: Option<RunSectionLocation>,
     #[serde(default, skip_serializing_if = "super::RefHistory::is_empty")]
     history: super::RefHistory,
     version: u32,
@@ -157,6 +159,8 @@ struct CapsuleRunFooter {
 }
 
 mod admission;
+mod bundle;
+pub use bundle::RunBundle;
 pub(in crate::capsule_protocol) mod catalog;
 mod visibility_pool;
 use admission::AdmissionPages;
@@ -182,6 +186,7 @@ pub struct CapsuleRun {
 /// Authenticated control-only view of one capsule run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapsuleRunControl {
+    bundle: Option<RunSectionLocation>,
     pub(super) history: super::RefHistory,
     hash: String,
     object_size: u64,
@@ -460,6 +465,7 @@ impl CapsuleRunControl {
         expected_offset = validate_index_pool(&footer, expected_offset, control_offset)?;
         expected_offset = visibility_pool::validate(&footer, expected_offset, control_offset)?;
         expected_offset = validate_catalog(&footer, expected_offset, control_offset)?;
+        expected_offset = bundle::validate(&footer, expected_offset, control_offset)?;
         if expected_offset != control_offset {
             return Err(corrupt(
                 "capsule run controls do not cover its complete body",
@@ -526,6 +532,7 @@ impl CapsuleRunControl {
             control_size: object_size
                 .checked_sub(control_offset)
                 .ok_or_else(|| corrupt("capsule run control range is invalid"))?,
+            bundle: footer.bundle,
             history: footer.history,
             level: footer.level,
             footer_hash,
@@ -1109,7 +1116,7 @@ impl CapsuleControlLocation {
 impl CapsuleRun {
     /// Wrap one verified push capsule as a level-zero run.
     pub fn leaf(capsule: Capsule) -> Result<Self> {
-        Self::encode(0, vec![capsule], None, Default::default())
+        Self::encode(0, vec![capsule], None, Default::default(), None)
     }
 
     /// Wrap one verified push capsule with its exact Git object admission.
@@ -1119,7 +1126,7 @@ impl CapsuleRun {
     ) -> Result<Self> {
         let member_count = capsule.git_packs().len();
         let admission = CapsuleRunAdmission::from_member_oids(&member_oids, member_count)?;
-        Self::encode(0, vec![capsule], Some(admission), Default::default())
+        Self::encode(0, vec![capsule], Some(admission), Default::default(), None)
     }
 
     /// Bind the previous ref pages to this leaf's authenticated footer.
@@ -1127,11 +1134,12 @@ impl CapsuleRun {
         capsule: Capsule,
         members: Option<Vec<Vec<[u8; 20]>>>,
         history: super::RefHistory,
+        bundle: Option<RunBundle>,
     ) -> Result<Self> {
         let admission = members
             .map(|oids| CapsuleRunAdmission::from_member_oids(&oids, capsule.git_packs().len()))
             .transpose()?;
-        Self::encode(0, vec![capsule], admission, history)
+        Self::encode(0, vec![capsule], admission, history, bundle)
     }
 
     /// Check the page selected by a ref successor before publishing or repairing it.
@@ -1173,7 +1181,7 @@ impl CapsuleRun {
                 .ok_or_else(|| contract_error("capsule run member count overflowed"))?;
             capsules.extend(run.capsules);
         }
-        Self::encode(level, capsules, admission, Default::default())
+        Self::encode(level, capsules, admission, Default::default(), None)
     }
 
     fn encode(
@@ -1181,6 +1189,7 @@ impl CapsuleRun {
         capsules: Vec<Capsule>,
         admission: Option<CapsuleRunAdmission>,
         history: super::RefHistory,
+        bundle: Option<RunBundle>,
     ) -> Result<Self> {
         let RunMetadata {
             capacity,
@@ -1190,7 +1199,7 @@ impl CapsuleRun {
             git_packs,
             admission,
             ..
-        } = encode_metadata(level, &capsules, admission, history)?;
+        } = encode_metadata(level, &capsules, admission, history, bundle)?;
         let (capsules, bytes) = if capsules.len() == 1 {
             let capsule = capsules
                 .into_iter()
@@ -1321,6 +1330,10 @@ impl CapsuleRun {
                 return Err(corrupt("run catalog hash differs"));
             }
             pages.verify(body, &capsules)?;
+        }
+        expected_offset = bundle::validate(&footer, expected_offset, footer_start as u64)?;
+        if let Some(range) = &footer.bundle {
+            bundle::section(&bytes, range)?;
         }
         if footer.admission.is_some() != footer.admission_pages.is_some() {
             return Err(corrupt(
@@ -1585,7 +1598,13 @@ impl StreamedLeafRun {
             git_packs,
             admission,
             ..
-        } = encode_metadata(0, std::slice::from_ref(&capsule), Some(admission), history)?;
+        } = encode_metadata(
+            0,
+            std::slice::from_ref(&capsule),
+            Some(admission),
+            history,
+            None,
+        )?;
         let mut hasher = capsule.hasher().clone();
         hasher.update(&metadata);
         let mut suffix = Vec::with_capacity(capsule.suffix_bytes().len() + metadata.len());
@@ -1715,6 +1734,7 @@ fn encode_metadata<C: CapsuleSource>(
     capsules: &[C],
     admission: Option<CapsuleRunAdmission>,
     history: super::RefHistory,
+    bundle: Option<RunBundle>,
 ) -> Result<RunMetadata> {
     validate_level_count(level, capsules.len())?;
     let mut capsule_bytes = 0_usize;
@@ -1806,6 +1826,9 @@ fn encode_metadata<C: CapsuleSource>(
             Ok::<_, MetadataError>((range, descriptor))
         })
         .transpose()?;
+    let bundle = bundle
+        .map(|bundle| bundle.append(&mut metadata, capsule_end))
+        .transpose()?;
     let admission = admission
         .filter(|admission| !admission.members.is_empty())
         .map(|admission| {
@@ -1834,6 +1857,7 @@ fn encode_metadata<C: CapsuleSource>(
         })
         .transpose()?;
     let footer = CapsuleRunFooter {
+        bundle,
         history,
         version: RUN_VERSION,
         level,
@@ -1877,9 +1901,10 @@ fn encode_metadata<C: CapsuleSource>(
     let index_end = validate_index_pool(&footer, capsule_end, body_end)?;
     let visibility_end = visibility_pool::validate(&footer, index_end, body_end)?;
     let catalog_end = validate_catalog(&footer, visibility_end, body_end)?;
+    let bundle_end = bundle::validate(&footer, catalog_end, body_end)?;
     if let Some(range) = &footer.admission {
-        validate_body_range(range, catalog_end, body_end)?;
-    } else if catalog_end != body_end {
+        validate_body_range(range, bundle_end, body_end)?;
+    } else if bundle_end != body_end {
         return Err(corrupt("capsule runs do not cover the complete body"));
     }
     let footer_length = u64::try_from(footer_bytes.len())
