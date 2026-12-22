@@ -1484,9 +1484,10 @@ async fn publish_attempt(
     };
     (mutation.closing_issues, mutation.qualified_closing_issues) =
         std::mem::take(&mut *closing_issues.lock().map_err(|_| ReceiveError::Cancelled)?);
-    if let Some(push) = mutation.fence.as_mut().and_then(|f| f.push.as_deref_mut()) {
-        super::action_push::record_base(push, prepared.plan());
-    }
+    let prepared = match mutation.fence.as_mut().and_then(|f| f.push.as_deref_mut()) {
+        Some(push) => super::action_push::record_base(push, prepared),
+        None => prepared,
+    };
     let changed_path_hashes = prepared.plan().changed_path_hashes().clone();
     mutation.linear_history = Some(prepared.plan().linear_history().clone());
     mutation.rewritten_refs = prepared.plan().rewritten_refs().clone();

@@ -635,6 +635,22 @@ impl Prepared {
         &self.plan
     }
 
+    /// Leave out a ref that this publication would create.
+    ///
+    /// Every created ref stores the complete object list of its history. The
+    /// caller must know that another ref of this publication reaches the same
+    /// objects.
+    #[must_use]
+    pub fn without_created_ref(mut self, name: &str) -> Self {
+        let created = |update: &RefUpdate| update.name == name && update.old.is_none();
+        if let Some(index) = self.updates.iter().position(created) {
+            self.updates.remove(index);
+            self.visibility.remove(name);
+            self.plan.omit_created_ref(name);
+        }
+        self
+    }
+
     /// Return the normalized pack identity, when this mutation introduces objects.
     #[must_use]
     pub fn pack_binding(&self) -> Option<PackBinding> {

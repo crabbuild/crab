@@ -610,8 +610,8 @@ An existing repository needs its
 [Actions state prepared](#queue-a-manual-run-for-planning) first. Until then,
 updates complete without a run and the server logs a warning.
 
-Crab commits private source and definition refs alongside the branch.
-Updates also retain the previous tip, even after a force push. After
+Crab commits a private ref to the new commit alongside the branch. After a
+force push, a second one retains the previous tip. After
 publication, Crab plans from that exact commit even if another push has
 moved the branch.
 If the definition has changed, the plan cannot be approved or the event
@@ -906,12 +906,12 @@ once. The run detail handler rechecks the authorized repository and
 owner epoch after each read. If polling still returns 503, keep the
 original run ID and poll again after backoff. Do not resubmit the workflow.
 
-Crab records the selected commit under two hidden Git refs for the source
-and workflow definition. Both use the selected revision, including local
-workflow calls. The default branch determines eligibility. HTTP 202
-includes `run.event` and `run.source_transaction`. The refs outlive the
-temporary read claim, branch movement and cancellation. Retaining Git
-objects alone cannot guarantee a checkout of Xet or LFS data.
+Crab records the selected commit under a hidden Git ref. The workflow and
+its local workflow calls come from the same revision. The default branch
+determines eligibility. HTTP 202 includes `run.event` and
+`run.source_transaction`. The ref outlives the temporary read claim, branch
+movement and cancellation. Retaining Git objects alone cannot guarantee a
+checkout of Xet or LFS data.
 
 Crab automatically schedules cleanup at `run.source_expires_ms` (30 days
 after admission) or on terminal delivery if later. A failed or interrupted
@@ -920,8 +920,8 @@ a POST to the private management route
 `/internal/repositories/{owner}/{name}/actions/runs/{run}/expire-source`.
 It requires a terminal receipt and no outstanding reservations or executor
 claims. A premature request returns 409. Run detail shows `source` as
-`"retained"`, then `"deleting"` while the server verifies and removes both
-refs in one transaction. Retry the same route after an uncertain reply.
+`"retained"`, then `"deleting"` while the server verifies and removes the
+event's refs in one transaction. Retry the same route after an uncertain reply.
 Success and replay return 204. The run retains
 `{"expired":{"transaction":"…"}}` and its original submission receipt.
 Cleanup never scans idle repositories. Git GC still applies its normal grace period.

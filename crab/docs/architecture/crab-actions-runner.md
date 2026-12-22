@@ -555,17 +555,19 @@ infrastructure failure and retire it. Never claim process or working-tree resume
 ### Git retention and checkout
 
 Captured SHA strings alone do not retain Git/Xet/LFS data. Reserve internal
-`refs/crab/actions/events/<event>/...` roots for source and definition commits
+`refs/crab/actions/events/<event>/...` roots for the captured commits
 through the shared publication owner before releasing source protection. Runs
 hold references to that capture; a rerun reuses it while retained. Validate the
 namespace against receive, advertisement, GC and native read consumers.
 The server's shared ref mutation policy rejects writes to the event tree
 and its ancestors, including deletions. Sibling names such as
 `refs/crab/actions/events-other` remain available. The server publishes
-both roots for manual dispatch, opted-in branch pushes and private
-test merges for approved PR openings and updates.
-An update to an opted-in branch also retains its previous tip under
-`before` so a force push cannot lose the comparison to garbage collection.
+one `source` root for manual dispatch, opted-in branch pushes and private
+test merges for approved PR openings and updates. Crab reads the workflow
+definition from that commit as well, so it needs no second root.
+A force push to an opted-in branch also retains the previous tip under
+`before`, so garbage collection cannot remove the comparison. After a
+fast-forward the new commit still reaches the previous tip.
 Merge queue events still need capture.
 Hosted Git filters the event tree from both upload
 and receive advertisements. Fetch uses the same filtered roots for native
@@ -576,7 +578,7 @@ other read surfaces and the complete GC lifecycle still need verification.
 Internal root publication must not recursively trigger another workflow.
 
 For a server-mediated push, reserve capture intent before publication and include
-its source, definition and any previous-tip roots in the same receipt-bound Capsule ref
+its source and any previous-tip roots in the same receipt-bound Capsule ref
 transaction as the user ref update. Shared write/ref/GC fences protect the
 transition; preserve acknowledgement of the user's original ref commands.
 
@@ -4549,10 +4551,10 @@ This avoids competing for an active writer's plan. Storage leases and
 the Repository epoch still fence other processes.
 
 The [server publisher](../../../crates/crab-server/src/git/receive/publish.rs)
-creates `refs/crab/actions/events/<submission>/{source,definition}` in
-one Capsule transaction. Both point to the selected commit because manual
-dispatch reads the workflow and its local calls there. The default branch
-only establishes eligibility. The server verifies both creates against
+creates `refs/crab/actions/events/<submission>/source` in one Capsule
+transaction. It points to the selected commit, where manual dispatch also
+reads the workflow and its local calls. The default branch
+only establishes eligibility. The server verifies the create against
 the plan receipt and records its transaction ID with the run. A retry
 can finish confirmation without resolving a moved branch. A tracked task
 drains leases even if the client disconnects. An uncertain capture stays
@@ -4565,7 +4567,7 @@ delivery. Terminal acceptance schedules one durable Repository alarm entry
 for 30 days after admission. A bounded worker and the private
 [cleanup route](../../../crates/crab-server/docs/checks.md#queue-a-manual-run-for-planning)
 freeze a finished manual run with no outstanding charges, verify its
-original publication, and remove both refs in one fenced transaction.
+original publication, and remove the ref in one fenced transaction.
 Retries recover the deletion receipt. The submission identity stays
 permanent. Only the latest attempt owns cleanup of the shared Git roots.
 A rerun disarms the old alarm in the admission transaction. When that
@@ -4939,17 +4941,25 @@ had one skipped job. Four idle seconds made no requests.
 
 | Merged into | GET (range subset) | HEAD | PUT | LIST | DELETE | Bytes read | Bytes written |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Another branch | 360 (150) | 19 | 58 | 20 | 2 | 446,841 | 37,328 |
-| The approved branch | 624 (286) | 25 | 71 | 25 | 2 | 823,221 | 49,075 |
+| Another branch | 335 (148) | 19 | 58 | 20 | 2 | 402,140 | 37,277 |
+| The approved branch | 560 (279) | 25 | 67 | 25 | 2 | 712,127 | 43,365 |
 
 Each merge into the approved branch may use at most 2,048 combined GETs and
 HEADs, 160 PUTs, 64 LISTs and 16 DELETEs until its run has ended.
 
-Each replacement adds one private ref to the existing lease, publication
-and retirement operations. A rewrite can retain the old history for the
-life of the capture. New branch creation reuses the verified graph to
-record the first previously visible parent or an empty tree for a root.
-No additional object reads are needed to identify the boundary.
+Each event also stores the complete object list of its commit, as every new
+branch does. That takes about 24 bytes per object. One commit pushed onto a
+local history of 9,005 objects wrote a capsule of 229,296 bytes, or 410,058
+with separate definition and previous-tip roots. At ten million objects
+every event would write about 240 MB. Repositories of that size need a
+different design first.
+
+Each replacement leases one more private name, because only the received
+commits show whether it is a rewrite. A rewrite publishes that ref and can
+retain the old history for the life of the capture. New branch creation
+reuses the verified graph to record the first previously visible parent or
+an empty tree for a root. No additional object reads are needed to identify
+the boundary.
 
 Only matching branches with `paths` or `paths-ignore` spend a comparison
 budget. Per planning attempt the limits are 512 storage requests, 64 MiB
@@ -5026,7 +5036,7 @@ message, identity and timestamp. Under the plan and ref leases it rechecks
 both tips and the default branch. The [Repository owner](../../../crates/crab-server/src/cells/repository/actions/pull.rs)
 freezes the generated SHA before the internal Git publication. Recovery
 can resolve the matching receipt after either branch moves. Publication
-retains private source and definition refs. Discovery reads both the
+retains the merge under a private source ref. Discovery reads both the
 merge and the target. Every workflow used by the plan must have identical
 bytes on the target and match the signed plan. A path filter adds a
 bounded three-dot comparison. Admission rechecks that the PR is open with
@@ -5208,6 +5218,9 @@ output readers on this profile still need qualification.
   revocation.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
+- Stop storing a complete object list per event. An event shares almost its
+  whole history with a branch, but it must survive a rewrite or deletion of
+  that branch.
 - Add settings mutation, policy/definition re-evaluation and
   expiration/collection. A transfer or deletion fences the former owner's
   runs, but queued ones hold their slots until the queue deadline.

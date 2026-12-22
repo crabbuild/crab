@@ -324,6 +324,67 @@ async fn moved_tag_extends_its_own_closure_instead_of_walking_history() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_created_ref_can_be_left_out_of_a_prepared_publication() {
+    let (layout, _) = layout().await;
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "-b", "main"]);
+    git(
+        directory.path(),
+        &["commit", "--allow-empty", "-m", "first"],
+    );
+    publish(&layout, directory.path(), "refs/heads/main").await;
+    git(
+        directory.path(),
+        &["commit", "--allow-empty", "-m", "second"],
+    );
+    let tip = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"])).unwrap();
+    let old = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD^"])).unwrap();
+    let names = ["refs/heads/main", "refs/heads/kept", "refs/heads/omitted"];
+    let new = gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap();
+    let (prepared, view, runtime, leases) =
+        prepare_updates(&layout, directory.path(), None, &names, Some(new)).await;
+    let prepared = prepared
+        .without_created_ref("refs/heads/omitted")
+        .without_created_ref("refs/heads/main");
+    let planned = prepared.plan().refs().keys().cloned().collect::<Vec<_>>();
+    commit(prepared, view, runtime, leases).await;
+
+    let root = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
+    let limits = crab_read::capsule_protocol::CapsuleReadLimits {
+        max_capsule_bytes: LIMIT,
+        max_frontier_bytes: LIMIT,
+    };
+    let view = crab_read::capsule_protocol::open_git_view_from_root(&layout, root, limits)
+        .await
+        .unwrap();
+    let expected = ["refs/heads/kept", "refs/heads/main"];
+    let published = view.refs().iter().map(|(name, oid)| (name.as_str(), oid));
+    let tip = tip.trim().to_owned();
+    assert_eq!(planned, expected);
+    assert_eq!(
+        published.collect::<Vec<_>>(),
+        expected.map(|name| (name, &tip))
+    );
+    assert_eq!(
+        (
+            committed_evidence(&layout, "refs/heads/main").await,
+            committed_evidence(&layout, "refs/heads/kept").await,
+        ),
+        (
+            (
+                false,
+                Some(old.trim().to_owned()),
+                objects(directory.path(), &["HEAD", "^HEAD^"]),
+            ),
+            (true, None, objects(directory.path(), &["HEAD"])),
+        ),
+        "the other refs keep the evidence they had",
+    );
+}
+
 /// Commits one file in each of ten directories, then publishes `main`.
 ///
 /// Walking ten batches exceeds the helper's 1024-step graph budget; walking
@@ -366,11 +427,21 @@ async fn publish(
     directory: &std::path::Path,
     name: &str,
 ) {
-    let cancel = CancellationToken::new();
     let tip = String::from_utf8(git(directory, &["rev-parse", "HEAD"])).unwrap();
     let tip = gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap();
     let (prepared, view, runtime, leases) =
         prepare_update(layout, directory, None, name, Some(tip)).await;
+    commit(prepared, view, runtime, leases).await;
+}
+
+/// Commits a prepared publication and requires a committed outcome.
+async fn commit(
+    prepared: crab_remote::prepare::Prepared,
+    view: crab_read::capsule_protocol::CapsuleRepositoryView,
+    runtime: Arc<crab_remote_git::RemoteGitRuntime>,
+    leases: crab_remote::publication::PublicationLeases,
+) {
+    let cancel = CancellationToken::new();
     let artifacts = prepared
         .upload_capsule(&view, proof_limits(), &cancel)
         .await

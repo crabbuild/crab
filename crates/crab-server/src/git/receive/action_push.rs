@@ -19,6 +19,7 @@ use crate::{
 };
 use crab_git::receive_plan::RefUpdate;
 use crab_metadata::capsule_protocol::CapsuleRefEdit;
+use crab_remote::prepare::Prepared;
 use uuid::Uuid;
 
 // A plan contains at most one update per full ref. Use the name rather
@@ -158,28 +159,38 @@ pub(super) fn changes(
 }
 
 // A new branch has no prior ref. Capture the boundary from the original
-// receive before its commits become visible to subsequent pushes.
-pub(super) fn record_base(push: &mut Push, plan: &crab_git::receive_plan::ValidatedRefUpdates) {
+// receive before its commits become visible to subsequent pushes. The new
+// commit of a fast-forward still reaches the previous tip, so only a rewrite
+// needs a root for it.
+pub(super) fn record_base(push: &mut Push, prepared: Prepared) -> Prepared {
     use crab_git::receive_plan::BranchBase;
-    if push.origin.previous.is_none() {
-        push.origin.comparison = plan.creation_base(&push.reference).map(|base| match base {
+    let plan = prepared.plan();
+    push.origin.comparison = match &push.origin.previous {
+        None => plan.creation_base(&push.reference).map(|base| match base {
             BranchBase::Empty => Comparison::Empty,
             BranchBase::Commit(oid) => Comparison::Ancestor(oid.to_string()),
-        });
-    }
+        }),
+        Some(_) if plan.rewritten_refs().contains(&push.reference) => return prepared,
+        Some(previous) => Some(Comparison::Ancestor(previous.clone())),
+    };
+    prepared.without_created_ref(&root(push.binding.submission, "before"))
 }
 
+fn root(event: Uuid, kind: &str) -> String {
+    format!("{}/{event}/{kind}", crate::git::ACTIONS_EVENTS)
+}
+
+// Each root stores the object list of its whole history. Never add one for a
+// commit that another root of the event reaches.
 pub(super) fn roots(
     id: Uuid,
     target: gix_hash::ObjectId,
     previous: Option<gix_hash::ObjectId>,
 ) -> Vec<RefUpdate> {
-    let prefix = format!("{}/{id}", crate::git::ACTIONS_EVENTS);
-    [("source", target), ("definition", target)]
-        .into_iter()
+    std::iter::once(("source", target))
         .chain(previous.map(|oid| ("before", oid)))
         .map(|(kind, oid)| RefUpdate {
-            name: format!("{prefix}/{kind}"),
+            name: root(id, kind),
             old: None,
             new: Some(oid),
         })
@@ -207,7 +218,11 @@ pub(crate) fn requested_edits<'a>(
         else {
             return false;
         };
-        let previous = edit.expected_old().and_then(parse);
+        // Only a rewrite keeps the previous tip.
+        let previous = edit
+            .expected_old()
+            .filter(|_| private.len() > 1)
+            .and_then(parse);
         let expected = roots(event(repository, plan, name), target, previous);
         expected.len() == private.len()
             && expected.iter().all(|root| {
@@ -248,28 +263,35 @@ fn only_the_matching_new_immutable_roots_can_accompany_a_public_receipt() {
         assert!(requested.len() == 1 || requested.len() == edits.len());
         requested.len() == 1 && requested[0].ref_name() == reference
     };
-    let mut edits = vec![
-        branch(None),
-        root("source", &after, None),
-        root("definition", &after, None),
-    ];
-    assert!(only_branch(repository, &plan, &edits));
-    assert!(!only_branch(Uuid::now_v7(), &plan, &edits));
-    assert!(!only_branch(repository, &"2".repeat(64), &edits));
-    assert!(!only_branch(repository, &plan, &edits[..2]));
     let before = "d".repeat(40);
-    edits[0] = branch(Some(before.clone()));
-    assert!(!only_branch(repository, &plan, &edits));
-    edits.push(root("before", &after, None));
-    assert!(!only_branch(repository, &plan, &edits));
-    edits[3] = root("before", &before, None);
-    assert!(only_branch(repository, &plan, &edits));
-    for other in [
-        root("other", &after, None),
-        root("definition", &"b".repeat(40), None),
-        root("definition", &after, Some("c".repeat(40))),
+    let source = || root("source", &after, None);
+    let dropped = || root("before", &before, None);
+    for edits in [
+        vec![branch(None), source()],
+        vec![branch(Some(before.clone())), source()],
+        vec![branch(Some(before.clone())), source(), dropped()],
     ] {
-        edits[2] = other;
+        assert!(only_branch(repository, &plan, &edits));
+        assert!(!only_branch(Uuid::now_v7(), &plan, &edits));
+        assert!(!only_branch(repository, &"2".repeat(64), &edits));
+    }
+    for roots in [
+        vec![dropped()],
+        vec![source(), source()],
+        vec![source(), root("before", &after, None)],
+        vec![source(), root("other", &before, None)],
+        vec![source(), root("before", &before, Some("c".repeat(40)))],
+        vec![root("source", &"b".repeat(40), None)],
+        vec![root("source", &after, Some("c".repeat(40)))],
+        vec![source(), dropped(), root("other", &after, None)],
+    ] {
+        let edits = [vec![branch(Some(before.clone()))], roots].concat();
         assert!(!only_branch(repository, &plan, &edits));
     }
+    // A new branch has no previous tip that a root could keep.
+    assert!(!only_branch(
+        repository,
+        &plan,
+        &[branch(None), source(), dropped()]
+    ));
 }

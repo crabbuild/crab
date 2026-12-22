@@ -408,7 +408,7 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
 async fn actions_roots_survive_checkpoint_and_gc_preview_without_granting_browse_access() {
     let event = uuid::Uuid::now_v7();
     let prefix = format!("refs/crab/actions/events/{event}");
-    verify_publication(&[&format!("{prefix}/source"), &format!("{prefix}/definition")]).await;
+    verify_publication(&[&format!("{prefix}/source"), &format!("{prefix}/before")]).await;
 }
 
 async fn verify_publication(roots: &[&str]) {

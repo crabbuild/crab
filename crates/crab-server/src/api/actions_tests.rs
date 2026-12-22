@@ -2306,23 +2306,9 @@ jobs:
                 .filter(|(name, id)| crate::git::actions_event_ref(name) && *id == tx)
                 .map(|(name, _)| name.clone())
                 .collect::<Vec<_>>();
-            assert_eq!(roots.len(), if message == "first" { 2 } else { 3 });
-            if message != "first" {
-                let before = roots.iter().find(|r| r.ends_with("/before")).unwrap();
-                let previous = git::success(
-                    path,
-                    &[
-                        "rev-parse",
-                        if message == "ignored" {
-                            "HEAD~2"
-                        } else {
-                            "HEAD^"
-                        },
-                    ],
-                )
-                .await;
-                assert_eq!(view.refs()[before], previous);
-            }
+            // The new commit of a fast-forward also keeps the previous tip.
+            assert_eq!(roots.len(), 1);
+            assert_eq!(view.refs()[&roots[0]], commit);
             if worker.is_none() {
                 // Drop the first wake to prove that progress does not require
                 // an HTTP dispatch or another push after a lost worker hint.
@@ -2544,21 +2530,7 @@ async fn check_republication_and_capacity(
     // A signed Actions approval grants no authority to rewrite a Git ref.
     assert!(!rewind().await);
     assert_eq!(h.json(&checks, alice).await["items"], json!([prior]));
-    h.write(
-        Method::PUT,
-        "/api/repos/team/private/rulesets",
-        alice,
-        json!({"expected_version":0,"rulesets":[{
-            "id":uuid::Uuid::now_v7(), "name":"Allow the test rewind",
-            "target":"branch", "enforcement":"active", "include":["main"], "exclude":[],
-            "restrict_creations":false, "restrict_deletions":false, "require_pull_request":false,
-            "required_approvals":0, "required_code_owner_reviews":false, "required_checks":[],
-            "required_integrations":[], "force_pushes":"allow"
-        }]}),
-    )
-    .await
-    .error_for_status()
-    .unwrap();
+    allow_rewrites(h, alice).await;
     assert!(rewind().await);
     let current = completed_push_check(h, alice, &checks, 6).await;
     assert_eq!(current["id"], prior["id"]);
@@ -3306,6 +3278,25 @@ impl Checkout {
         }
         (head, resume, pushing)
     }
+}
+
+// Crab refuses to rewrite the default branch without such a rule.
+async fn allow_rewrites(h: &Harness, alice: &str) {
+    h.write(
+        Method::PUT,
+        "/api/repos/team/private/rulesets",
+        alice,
+        json!({"expected_version":0,"rulesets":[{
+            "id":uuid::Uuid::now_v7(), "name":"Allow the test rewind",
+            "target":"branch", "enforcement":"active", "include":["main"], "exclude":[],
+            "restrict_creations":false, "restrict_deletions":false, "require_pull_request":false,
+            "required_approvals":0, "required_code_owner_reviews":false, "required_checks":[],
+            "required_integrations":[], "force_pushes":"allow"
+        }]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
 }
 
 async fn propose(h: &Harness, alice: &str, branch: &str) -> Value {
@@ -4062,6 +4053,66 @@ async fn an_interrupted_merge_completes_and_runs_its_push_workflow_once() {
         site.pushed(runs, &commit).await;
     }
     site.close().await;
+}
+
+// Every root stores the object list of its whole history. Only a rewrite drops
+// a commit that the comparison still needs. This one removes `app/file`, which
+// the new history does not show.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_rewritten_branch_keeps_a_root_for_its_previous_tip() {
+    let keys = tempfile::tempdir().unwrap();
+    // No plan has these digests, so this policy observes events and runs none.
+    let mut h = remote_host(memory(), keys.path(), "b".repeat(64), "a".repeat(64)).await;
+    let alice = h.login().await;
+    let repo = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    let workflow = "on: {push: {paths: [app/**]}}\npermissions: {}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps: [{run: exit}]\n";
+    let first = repo.commit(CI, workflow).await;
+    repo.push("main").await;
+    std::fs::create_dir(repo.dir.path().join("app")).unwrap();
+    let second = repo.commit("app/file", "app").await;
+    repo.push("main").await;
+    allow_rewrites(&h, &alice).await;
+    repo.git(&["reset", "--hard", &first]).await;
+    let third = repo.commit("notes", "notes").await;
+    repo.push("+main").await;
+
+    let id = h.server.repositories.values()[0].id;
+    let roots = async |h: &Harness| {
+        let refs = event_refs(&h.server.repositories.by_id(id).unwrap()).await;
+        let kinds = refs.into_iter().map(|(name, oid)| {
+            let (_, kind) = name.rsplit_once('/').unwrap();
+            (kind.to_owned(), oid)
+        });
+        kinds.collect::<std::collections::BTreeSet<_>>()
+    };
+    let expected = [
+        ("source", &first),
+        ("source", &second),
+        ("source", &third),
+        ("before", &second),
+    ];
+    let expected = expected.map(|(kind, oid)| (kind.to_owned(), oid.clone()));
+    assert_eq!(roots(&h).await, expected.into());
+
+    let worker = start_output_worker(&mut h);
+    let settled = async {
+        while !roots(&h).await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), settled)
+        .await
+        .unwrap();
+    let path = "/api/repos/team/private/actions/skipped";
+    let events = h.json(path, &alice).await["events"].take();
+    let code = |commit: &String| {
+        let mut events = events.as_array().unwrap().iter();
+        &events.find(|e| e["commit"] == *commit).unwrap()["code"]
+    };
+    assert_eq!(code(&first), "filtered");
+    assert_eq!(code(&second), "unapproved");
+    assert_eq!(code(&third), "unapproved");
+    close_with_worker(h, worker).await;
 }
 
 // A pull request can offer the trusted branch to a release. Updating its head

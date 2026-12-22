@@ -1,4 +1,4 @@
-//! Freeze source use before removing a terminal run's exact pair of Git roots.
+//! Freeze source use before removing the exact Git roots of a terminal run.
 use super::*;
 
 const PREFIX: &str = "actions/v1/expiry/";

@@ -148,6 +148,12 @@ impl ValidatedRefUpdates {
     pub fn rewritten_refs(&self) -> &BTreeSet<String> {
         &self.rewritten_refs
     }
+
+    /// Leaves one created ref out of the candidate map.
+    pub fn omit_created_ref(&mut self, name: &str) {
+        self.refs.remove(name);
+        self.peeled.remove(name);
+    }
 }
 
 /// A rejected plan leaves both the base refs and the quarantine unchanged.

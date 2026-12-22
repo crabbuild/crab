@@ -235,11 +235,27 @@ async fn prepare_update(
     Arc<crab_remote_git::RemoteGitRuntime>,
     crab_remote::publication::PublicationLeases,
 ) {
+    prepare_updates(layout, directory, content, &[ref_name], new).await
+}
+
+/// Prepares one publication that moves every ref to the same commit.
+async fn prepare_updates(
+    layout: &crab_storage::StoreLayout<crab_storage::Store>,
+    directory: &std::path::Path,
+    content: Option<PreparedContent>,
+    ref_names: &[&str],
+    new: Option<gix_hash::ObjectId>,
+) -> (
+    crab_remote::prepare::Prepared,
+    crab_read::capsule_protocol::CapsuleRepositoryView,
+    Arc<crab_remote_git::RemoteGitRuntime>,
+    crab_remote::publication::PublicationLeases,
+) {
     let cancel = CancellationToken::new();
     let leases = crab_remote::publication::acquire_leases(
         layout.store(),
         layout,
-        [ref_name.to_owned()],
+        ref_names.iter().map(|name| (*name).to_owned()),
         crab_remote::publication::LeaseOptions::renewing(std::time::Duration::from_secs(60)),
         &cancel,
     )
@@ -301,14 +317,17 @@ async fn prepare_update(
         view.git_visibility_index().await.unwrap(),
         crab_git::incoming_pack::ScratchSpace::new(directory, limits),
         incoming,
-        vec![crab_git::receive_plan::RefUpdate {
-            name: ref_name.to_owned(),
-            old: view
-                .refs()
-                .get(ref_name)
-                .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).unwrap()),
-            new,
-        }],
+        ref_names
+            .iter()
+            .map(|name| crab_git::receive_plan::RefUpdate {
+                name: (*name).to_owned(),
+                old: view
+                    .refs()
+                    .get(*name)
+                    .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).unwrap()),
+                new,
+            })
+            .collect(),
         std::collections::BTreeMap::new(),
         &cancel,
         crab_remote::prepare::Options {
