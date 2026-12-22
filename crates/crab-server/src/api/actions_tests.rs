@@ -1468,6 +1468,141 @@ jobs:
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn base_push_runs_its_own_plan_and_refreshes_the_open_pull_request() {
+    use crate::actions::plan::{Event, fixture_event};
+    use crate::tests::actions::{image, signed};
+    use ed25519_dalek::SigningKey;
+    use std::time::Duration;
+
+    let source = r#"on: [push, pull_request]
+permissions: {}
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ github.event_name }}"
+"#;
+    let digest = |event| fixture_event(source, event).unwrap().digest().unwrap();
+    let push = digest(Event::Push {
+        branch: "main".into(),
+        changed_paths: None,
+    });
+    let pull = digest(Event::PullRequest {
+        base: "main".into(),
+        activity: "opened".into(),
+        changed_paths: None,
+    });
+    assert_ne!(push, pull);
+    let keys = tempfile::tempdir().unwrap();
+    let dir = keys.path().to_owned();
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let store = crab_storage::Store::new(origin.clone());
+    let mut h = Harness::with_executor(store, move |repo, epoch| {
+        let issuer = SigningKey::from_bytes(&rand::random());
+        let key = SigningKey::from_bytes(&rand::random());
+        signed(&dir, &issuer, &key, json!({
+            "repository":repo, "owner_epoch":epoch, "plan_digest":pull,
+            "trusted_branch":{"reference":"refs/heads/main", "path":".github/workflows/ci.yml",
+                "on_push":true, "push_plan_digest":push, "on_pull_request":true, "include_updates":true},
+            "image":image("crab-runsc-probe"), "fence_image":image("crab-probe-fence"),
+            "log_lines":["push","pull_request"], "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
+        }))
+    }).await;
+    let worker = start_output_worker(&mut h);
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let file = path.join(".github/workflows/ci.yml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, source).unwrap();
+    let publish = async |branch: &str, name: &str| {
+        std::fs::write(path.join(name), name).unwrap();
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", name]).await;
+        assert!(git::with_http_token(path, &token, &["push", &remote, branch]).await);
+        git::success(path, &["rev-parse", "HEAD"]).await
+    };
+    let verify = async |oid: &str, version: u64, trigger: &str, base: &str, count: usize| {
+        let runs = tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let history = h.json(RUNS, &alice).await;
+                if history["runs"].as_array().unwrap().len() >= count {
+                    return history;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let checks = format!("/api/repos/team/private/commits/{oid}/check-runs");
+        let check = completed_push_check(&h, &alice, &checks, version).await;
+        let id = check["actions_run_id"].as_str().unwrap();
+        let rows = runs["runs"].as_array().unwrap();
+        assert_eq!(rows.len(), count);
+        assert!(
+            rows.iter()
+                .any(|r| r["id"] == id && r["trigger"] == trigger)
+        );
+        let detail = format!("{RUNS}/{id}");
+        let view = h.json(&detail, &alice).await;
+        let run = &view["run"];
+        if trigger == "push" {
+            assert_eq!(run["commit"], oid);
+            assert_eq!(run["reference"], "refs/heads/main");
+        } else {
+            assert_eq!(run["pull"]["base_oid"], base);
+            assert_eq!(run["pull"]["head_oid"], oid);
+        }
+        let logs = h
+            .json(&format!("{detail}/jobs/ci%5B0%5D/logs?cursor=0"), &alice)
+            .await;
+        assert_eq!(logs["step"]["stdout"]["lines"], json!([trigger]));
+        run["workflow"].clone()
+    };
+    let _ = std::mem::take(&mut *origin.requests.lock().unwrap());
+    let base = publish("main", "base").await;
+    let workflow = verify(&base, 3, "push", &base, 1).await;
+    git::success(path, &["switch", "-c", "feature"]).await;
+    let head = publish("feature", "proposal").await;
+    h.write(
+        Method::POST,
+        "/api/repos/team/private/pulls",
+        &alice,
+        json!({
+            "request_id":uuid::Uuid::now_v7(), "title":"Test", "body":"",
+            "base_ref":"refs/heads/main", "head_ref":"refs/heads/feature"
+        }),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    assert_eq!(verify(&head, 3, "pull_request", &base, 2).await, workflow);
+    git::success(path, &["switch", "main"]).await;
+    let next = publish("main", "update").await;
+    assert_eq!(verify(&next, 3, "push", &next, 4).await, workflow);
+    assert_eq!(verify(&head, 6, "pull_request", &next, 4).await, workflow);
+    close_with_worker(h, worker).await;
+    let costs = std::mem::take(&mut *origin.requests.lock().unwrap());
+    eprintln!("Actions combined events trial {costs:?}");
+    assert!(
+        costs.gets + costs.heads <= 8192
+            && costs.lists <= 512
+            && costs.puts <= 2048
+            && costs.deletes <= 768
+    );
+    assert!(costs.read_bytes <= 64 * 1024 * 1024 && costs.written_bytes <= 16 * 1024 * 1024);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
 async fn pull_open_runs_only_the_approved_two_parent_merge() {
     use crate::cells::repository::actions::push::Work;
     use crate::tests::actions::{image, signed};

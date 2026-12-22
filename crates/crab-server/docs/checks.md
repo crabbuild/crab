@@ -621,11 +621,18 @@ Direct object-store writes bypass the server.
 
 ### Pull request openings
 
-A separate [signed approval](../CELLAR.md#actions-executor-enrollment)
+A [signed approval](../CELLAR.md#actions-executor-enrollment)
 with `trusted_branch.on_pull_request` enables the `opened` activity,
 including draft PRs. Use only in repositories where **all branch writers
 are trusted to run code**. The base must be the approved default branch.
-Forks are excluded. An operator must opt in separately from push execution.
+Forks are excluded.
+
+To run the same workflow on pushes and PRs, sign both event plans in
+one approval. Set both event flags and put the push preview digest in
+`trusted_branch.push_plan_digest`. The PR preview digest stays in
+`plan_digest`. A push check reports on the pushed commit. A PR check
+reports on the proposed head and identifies the tested merge. Only
+the matching PR comparison can satisfy a required PR workflow.
 
 The default approval covers openings only. To also run on updates,
 sign the policy with `trusted_branch.include_updates` set to `true`.

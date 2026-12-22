@@ -36,7 +36,7 @@ pub(super) fn capture(
     let Some(policy) = &server.actions_policy else {
         return Ok(None);
     };
-    if policy.on_pull_request
+    if !policy.on_push
         || repo.id != policy.repository
         || repo.ownership_epoch != policy.epoch
         || principal.import_grant().is_some()

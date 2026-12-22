@@ -314,12 +314,19 @@ or removing the profile. Never give a job the Docker socket or host keys.
    `{"event":"pull_request","base":"main","activity":"opened"}`
    and sign its digest with
    `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_pull_request":true}`.
-   Include matching paths in the preview when required. A single approval
-   cannot enable both push and pull request execution.
+   Include matching paths in the preview when required.
    **This allows arbitrary code from every same-repository PR head.**
    Enable only where all branch writers are trusted to execute code.
    The selected workflow and called workflows must match the default
    branch. See [pull request openings](docs/checks.md#pull-request-openings).
+
+   For a workflow with both `push` and `pull_request`, preview each
+   event on the same branch and review both plans. Keep the PR digest
+   in `plan_digest`. Set both `on_push` and `on_pull_request` to `true`
+   and put the push digest in `trusted_branch.push_plan_digest`.
+   This extra field is required only for the combined approval and is
+   rejected for single-event approvals. All event digests must differ.
+   A push-only approval keeps its push digest in `plan_digest`.
 
    To include updates, prepare the repository through the
    [Actions state endpoint](docs/checks.md#queue-a-manual-run-for-planning),

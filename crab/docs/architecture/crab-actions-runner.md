@@ -4032,6 +4032,7 @@ cargo test --locked -p crab-server --lib -- --ignored --exact \
   api::actions::tests::trusted_branch_runs_two_commits_but_refuses_workflow_changes \
   api::actions::tests::push_runs_without_dispatch_and_recovers_after_a_lost_notification \
   api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit \
+  api::actions::tests::base_push_runs_its_own_plan_and_refreshes_the_open_pull_request \
   api::actions::tests::pull_open_runs_only_the_approved_two_parent_merge \
   api::actions::tests::merge_group_runs_exact_candidates_and_rebuilds_after_removal \
   api::actions::tests::priority_change_cancels_a_live_group_and_tests_the_promoted_commit \
@@ -4910,8 +4911,24 @@ runner labels or credentials.
 #### Testing on PR creation and updates
 
 [PR opening approvals](../../../crates/crab-server/docs/checks.md#pull-request-openings)
-are independent of push and manual approvals. The Repository transaction
-reserves one queue slot and records the same-repository comparison on
+can share a signed branch policy with pushes. Each event requires
+explicit opt-in and a separate plan digest. Manual execution remains
+separate. With updates enabled, a matching base push can reserve a push
+run and refresh each eligible PR. Charge one push capture plus the
+existing PR refresh and per-comparison costs. The policy check uses
+the loaded approval and adds no storage requests or idle polling.
+
+On 2026-12-21 three Linux ARM64 trials of the
+[combined workflow](../../../crates/crab-server/src/api/actions_tests.rs)
+each ran four gVisor jobs through HTTP and Git, including one trial
+after a VM restart. From token setup completion through shutdown, the
+in-memory store saw 1,750–1,853 GETs (551–596 range reads), 116–120
+HEADs, 417 PUTs, 121–129 LISTs and 20 DELETEs per trial. Reads stayed
+below 2.1 MiB and writes below 201 KiB. An earlier attempt failed
+during account audit reconciliation before execution.
+
+The Repository transaction reserves one queue slot and records the
+same-repository comparison on
 creation, including drafts. A duplicate create receipt returns before
 reservation. No browser, external webhook or GitHub request drives
 planning. One alarm per repository retries a lost hint after 30 seconds.

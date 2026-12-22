@@ -28,6 +28,7 @@ pub(crate) struct Push {
 
 #[derive(Clone)]
 pub(crate) struct Policy {
+    pub on_push: bool,
     pub on_pull_request: bool,
     pub include_updates: bool,
     pub merge_group: bool,
@@ -41,7 +42,7 @@ pub(crate) struct Policy {
 
 impl Policy {
     fn matches(&self, push: &Push, now: i64) -> bool {
-        !self.on_pull_request
+        self.on_push
             && self.repository == push.binding.repository
             && self.epoch == push.binding.owner_epoch
             && self.reference == push.reference
