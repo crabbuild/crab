@@ -2441,6 +2441,7 @@ test("GitHub paths retain file context, pin permalinks, and restore browser hist
     "Code",
     "Issues",
     "Pull requests",
+    "Actions",
     "Projects",
     "Datasets",
     "Tables",
