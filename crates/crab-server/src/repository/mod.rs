@@ -56,7 +56,39 @@ impl BrowseProbes {
     }
 }
 
-type Advertisement = OnceCell<Arc<crab_remote_git::RepositoryRefs>>;
+struct PendingCapture<T>(Mutex<Option<Arc<OnceCell<Arc<T>>>>>);
+
+impl<T> PendingCapture<T> {
+    async fn capture(
+        &self,
+        wait: Duration,
+        read: impl Future<Output = Result<T>>,
+    ) -> Result<Arc<T>> {
+        let group = self.0.lock().await.get_or_insert_with(Arc::default).clone();
+        group
+            .get_or_try_init(|| async {
+                if wait.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(wait).await;
+                }
+                {
+                    // Close enrollment before the first origin read. A cancelled
+                    // leader's replacement must not remove a newer group.
+                    let mut pending = self.0.lock().await;
+                    if pending
+                        .as_ref()
+                        .is_some_and(|slot| Arc::ptr_eq(slot, &group))
+                    {
+                        *pending = None;
+                    }
+                }
+                read.await.map(Arc::new)
+            })
+            .await
+            .cloned()
+    }
+}
 
 pub(crate) struct Repository {
     pub(crate) id: Uuid,
@@ -78,7 +110,8 @@ pub(crate) struct Repository {
     pub(crate) layout: StoreLayout<Store>,
     edge_reads: Option<EdgeReads>,
     pub(crate) identity: RepositoryIdentity,
-    pending_advertisement: Mutex<Option<Arc<Advertisement>>>,
+    pending_advertisement: PendingCapture<crab_remote_git::RepositoryRefs>,
+    pending_push: PendingCapture<crab_read::capsule_protocol::CapsuleRepositoryView>,
     pub(crate) git_publication: Mutex<()>,
     pub(crate) retired_git_pin: tokio::sync::watch::Sender<Option<Uuid>>,
     pub(crate) git_activations: crab_metadata::capsule_protocol::CommittedActivations,
@@ -267,7 +300,8 @@ impl Repository {
             git_admission: Default::default(),
             layout,
             identity,
-            pending_advertisement: Mutex::new(None),
+            pending_advertisement: PendingCapture(Mutex::new(None)),
+            pending_push: PendingCapture(Mutex::new(None)),
             git_publication: Mutex::new(()),
             retired_git_pin: Default::default(),
             git_batches: Default::default(),
@@ -521,36 +555,29 @@ impl Repository {
     }
 
     pub(crate) async fn advertised_refs(&self) -> Result<Arc<crab_remote_git::RepositoryRefs>> {
-        let group = self
-            .pending_advertisement
-            .lock()
-            .await
-            .get_or_insert_with(Arc::default)
-            .clone();
-        group
-            .get_or_try_init(|| async {
-                // Gather ready callers without adding a timer. Close the group before
-                // reading origin so a later request cannot miss a completed push.
-                tokio::task::yield_now().await;
-                {
-                    let mut pending = self.pending_advertisement.lock().await;
-                    // Cancellation may elect a replacement after a newer group formed.
-                    if pending
-                        .as_ref()
-                        .is_some_and(|slot| Arc::ptr_eq(slot, &group))
-                    {
-                        *pending = None;
-                    }
-                }
+        self.pending_advertisement
+            .capture(Duration::ZERO, async {
                 let view = self.open_ref_view().await?;
-                Ok(Arc::new(crab_remote_git::RepositoryRefs::from_maps(
+                Ok(crab_remote_git::RepositoryRefs::from_maps(
                     view.head(),
                     view.refs(),
                     view.peeled_refs(),
-                )?))
+                )?)
             })
             .await
-            .cloned()
+    }
+
+    pub(crate) async fn push_view(
+        &self,
+    ) -> Result<Arc<crab_read::capsule_protocol::CapsuleRepositoryView>> {
+        // Every caller already holds its own ref lease and GC admission.
+        // Only wait for siblings while multiple native pushes are preparing.
+        if !self.git_batches.has_peers() {
+            return self.open_git_view().await.map(Arc::new);
+        }
+        self.pending_push
+            .capture(Duration::from_millis(3), self.open_git_view())
+            .await
     }
 
     pub(crate) async fn open_ref_view(
@@ -651,7 +678,21 @@ impl Repository {
         RemoteGitRepository,
     )> {
         let view = self.open_git_view_in(layout).await?;
-        let repository = view
+        let repository =
+            Self::repository_for_view(&view, layout, identity, server, options, cancellation)
+                .await?;
+        Ok((view, repository))
+    }
+
+    pub(crate) async fn repository_for_view(
+        view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+        layout: &StoreLayout<Store>,
+        identity: &RepositoryIdentity,
+        server: &Server,
+        options: RepositoryOptions,
+        cancellation: &CancellationToken,
+    ) -> Result<RemoteGitRepository> {
+        Ok(view
             .git_repository_from_store(
                 layout.clone(),
                 identity.clone(),
@@ -661,8 +702,7 @@ impl Repository {
                 cancellation,
                 None,
             )
-            .await?;
-        Ok((view, repository))
+            .await?)
     }
 
     pub(crate) async fn open(

@@ -797,8 +797,29 @@ Each push must change paths. The first writer collects waiters while acquiring
 the LFS and ruleset leases. It checks the queue again after the first
 writers prepare their capsules. A lone writer proceeds immediately.
 
-A prospective member registers after admission, before claiming plan and
-ref leases. Only a validated lease holder enters the ready queue. If peers
+An eligible native request to move one existing branch gets a plan ID
+derived from the repository, actor and exact wire request. Every attempt
+of this plan contends on the same branch. The owner checks the plan intent
+and terminal receipt under the branch lease, without writing a second lease
+for the plan. Recovery and callers with independently supplied plans still
+acquire the plan lease before the branch lease.
+
+After proven publication, the [branch owner](../crab-remote/src/branch_lease.rs)
+can lend the renewing storage lease exclusively to the next push on the
+same store, repository, branch, owner and Cell epoch. Up to 256 idle grants
+can wait 250 ms each. Handoffs stop five seconds after acquisition begins,
+or sooner for a short lease. An external writer can encounter a busy branch
+during this interval. A local ordinary writer drains an idle grant before
+claiming. Failed or uncertain pushes release the lease. A process crash
+leaves the storage TTL in force. Each request checks authorization, GC
+admission, policy and the expected ref independently.
+
+A prospective member registers before claiming the branch. Concurrent
+candidates with ref and GC protection can share a repository view. Enrollment
+closes after three milliseconds and before any origin read. A lone writer
+skips this wait. Checkpointing always forces a new read.
+
+Only a validated lease holder enters the ready queue. If peers
 are still preparing when the first wave finishes, the leader can wait once
 before the final queue check. The limit is the leader's own preparation
 time before queuing, capped at two seconds. Enqueuing or abandoning the last
@@ -814,7 +835,7 @@ proofs bypass this cache.
 Imports, organization billing, branch creation or deletion, tags, HEAD
 changes, API writes and multi-ref requests keep individual publication turns.
 
-1. Writers retain their plan and ref leases and GC protection. They read
+1. Writers retain exclusive ref leases and GC protection. They read
    LFS locks once and individually check authorization, paths and rulesets
    and reserve events. When all borrowers of one upload pair are in the
    decision, the queue seals admission and transfers the pair to the first
@@ -825,7 +846,9 @@ changes, API writes and multi-ref requests keep individual publication turns.
    after validating the claims. If the first attempt cancels during those
    writes, the queue retires its pins and retries with the survivors.
 2. The [Repository Cell](src/cells/repository/git_publication.rs) checks the
-   owner epoch, placement agreement and distinct refs, attempts and transactions.
+   owner epoch, placement agreement and distinct refs, attempts and plans.
+   It hashes each submitted transaction and checks the prepared descriptor,
+   base root, existing branch edit and any recent push or attribution hints.
    One durable decision records the prepared descriptors and applies recent
    push and attribution hints once, including for a single survivor. Readers
    still require the matching receipt or visible transaction. Writers that
@@ -868,6 +891,8 @@ records. Groups use version 2. Deploy compatible server owners, CLI, readers
 and maintenance workers before grouped writes. Earlier readers reject group
 records. Draining pending Cell decisions alone cannot downgrade stored records.
 The Cell keeps the existing singleton shape and an ordered array for a group.
+Upgrade peers together. The batch command now sends the canonical transaction
+in place of a ref name. Mixed peers reject mismatched command inputs.
 
 ### Acquire resources in one order
 
@@ -879,7 +904,7 @@ The order is fixed:
 4. Acquire the repository GC writer fence
 5. Run the publication callback
 6. Stop heartbeats and release fences in reverse order
-7. Stop ref renewal and release ref leases in reverse order
+7. Release ref leases in reverse order unless handed off as described above
 
 An empty ref set uses the shared batch resource. Partial admission always releases earlier resources before returning or retrying.
 

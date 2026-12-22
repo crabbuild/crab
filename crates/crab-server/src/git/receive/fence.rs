@@ -180,10 +180,10 @@ impl Fence {
             (Proposal::Head(head), None) => (git_publication::Update::Head(head), None),
             (Proposal::Group(group), Some(ticket)) if repo.owning_organization().is_none() => {
                 let (prepared, hints) = *group;
-                let reference = prepared.group_branch()?.to_owned();
+                prepared.group_branch()?;
                 (
                     git_publication::Update::Capsule(prepared.coordinated_publication()?),
-                    Some((ticket, reference, prepared, hints)),
+                    Some((ticket, prepared, hints)),
                 )
             }
             _ => return Err(crab_write::WriteError::Cancelled),
@@ -210,12 +210,12 @@ impl Fence {
         };
         let grouped = group.is_some();
         let accepted = match group {
-            Some((ticket, reference, prepared, hints)) => {
+            Some((ticket, prepared, hints)) => {
                 ticket
                     .submit(
                         git_publication::Member {
                             hints,
-                            reference,
+                            transaction: prepared.transaction().clone(),
                             decision,
                         },
                         prepared,
@@ -673,8 +673,8 @@ async fn recover_one(
             .await
         }
     };
-    // Share the plan lease with the original writer even when the existing
-    // intent makes that plan ineligible for fresh execution.
+    // Serialize with explicit plan holders even for an existing intent.
+    // Native branch-bound writers contend on the ref inside recovery.
     if let Some(plan) = transaction.plan_id() {
         crab_remote::publication::with_internal_lease(
             &repo.store,

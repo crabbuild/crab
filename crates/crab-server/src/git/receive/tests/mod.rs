@@ -1361,7 +1361,7 @@ async fn exercise_group(recover: bool) {
                     predecessors: BTreeMap::from([(reference.clone(), None)]),
                 }),
             },
-            reference,
+            transaction: plans[index].1.clone(),
             decision: decisions[index].clone(),
         }
     };
@@ -1571,16 +1571,16 @@ async fn exercise_group(recover: bool) {
         assert_eq!(latest, (i < 3).then_some([7; 32]));
     }
     let mut activations = std::collections::BTreeSet::new();
-    for (plan, transaction) in plans.into_iter().take(3) {
+    for (plan, transaction) in plans.iter().take(3) {
         let receipt = crab_metadata::capsule_protocol::read_capsule_plan_receipt(
             &repo.store,
             &repo.layout,
-            &plan,
+            plan,
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(receipt.transaction(), &transaction);
+        assert_eq!(receipt.transaction(), transaction);
         activations.insert(receipt.committed_activation_id().to_owned());
     }
     assert_eq!(activations.len(), 1);
@@ -1630,24 +1630,30 @@ async fn exercise_group(recover: bool) {
             Some(format!("{i:040x}"))
         );
     }
-    let duplicates = decisions
-        .into_iter()
-        .map(|decision| cell::Member {
-            hints: Default::default(),
-            reference: "refs/heads/duplicate".into(),
-            decision,
-        })
-        .collect();
-    assert!(
-        client
-            .command::<cell::DecideBatch>(
-                repo.id,
-                crate::app::mutation_identity().unwrap(),
-                duplicates
-            )
-            .await
-            .is_err()
-    );
+    // Isolate each violation from the others, including when there are no hints.
+    for (plan, edit, mismatched_id) in [(1, 0, false), (0, 1, false), (2, 1, true)] {
+        let mut second = member(1);
+        second.hints = Default::default();
+        second.transaction = CapsuleTransaction::for_plan_attempt(
+            base.record().digest(),
+            &plans[plan].0,
+            plans[edit].1.edits().to_vec(),
+        )
+        .unwrap();
+        if !mismatched_id && let cell::Update::Capsule(capsule) = &mut second.decision.update {
+            capsule.transaction_id = second.transaction.id().unwrap();
+        }
+        assert!(
+            client
+                .command::<cell::DecideBatch>(
+                    repo.id,
+                    crate::app::mutation_identity().unwrap(),
+                    vec![member(0), second],
+                )
+                .await
+                .is_err()
+        );
+    }
     assert!(pending().await.is_empty());
     fixtures::close(&server).await;
 }

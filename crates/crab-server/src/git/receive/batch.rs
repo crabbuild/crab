@@ -27,15 +27,19 @@ pub(crate) struct Queue {
     preparing: watch::Sender<()>,
 }
 
-pub(super) struct Candidate<'a> {
+pub(crate) struct Candidate<'a> {
     queue: &'a Queue,
     preparing: watch::Receiver<()>,
     started: Instant,
 }
 
 impl Queue {
+    pub(crate) fn has_peers(&self) -> bool {
+        self.preparing.receiver_count() > 1
+    }
+
     // Rejection or cancellation drops interest without an async cleanup.
-    pub(super) fn prepare(&self) -> Candidate<'_> {
+    pub(crate) fn prepare(&self) -> Candidate<'_> {
         Candidate {
             queue: self,
             preparing: self.preparing.subscribe(),

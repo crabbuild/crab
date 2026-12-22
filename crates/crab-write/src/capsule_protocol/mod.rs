@@ -620,6 +620,12 @@ impl PreparedCapsulePublication {
             .unwrap_or_default()
     }
 
+    /// Canonical plan and ref edits bound to the immutable publication descriptor.
+    #[must_use]
+    pub fn transaction(&self) -> &CapsuleTransaction {
+        &self.transaction
+    }
+
     /// Identify the existing branch bound to this planned group member.
     pub fn group_branch(&self) -> Result<&str> {
         let [edit] = self.transaction.edits() else {

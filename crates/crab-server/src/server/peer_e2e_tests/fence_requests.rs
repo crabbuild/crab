@@ -179,6 +179,23 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
     // independent authorization pins outlive the normal upload admission.
     success(path, &["push", &url, "HEAD:refs/heads/topic"]).await;
     let creation = requests.take();
+    let branch =
+        crab_coordination::push_lock_path(repo.layout.repo_prefix(), "refs/heads/main").unwrap();
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|(verb, path)| *verb == "PUT" && path == &branch)
+            .count(),
+        1
+    );
+    let plan_writes = |requests: &[(&str, String)]| {
+        requests
+            .iter()
+            .filter(|(verb, path)| *verb == "PUT" && path.contains("/internal/publication-plan-"))
+            .count()
+    };
+    assert_eq!(plan_writes(&paths), 0);
+    assert!(plan_writes(&creation) > 0);
     for domain in [repo.layout.global_prefix(), repo.layout.repo_prefix()] {
         let root = crab_coordination::push_locks_prefix(domain).unwrap();
         let fence = format!("{root}/internal/gc-fence/");

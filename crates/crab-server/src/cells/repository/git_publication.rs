@@ -141,7 +141,7 @@ pub(crate) const MAX_BATCH: usize = crab_metadata::capsule_protocol::MAX_CAPSULE
 #[serde(deny_unknown_fields)]
 pub(crate) struct Member {
     pub(crate) hints: Hints,
-    pub(crate) reference: String,
+    pub(crate) transaction: crab_metadata::capsule_protocol::CapsuleTransaction,
     pub(crate) decision: Decision,
 }
 
@@ -164,11 +164,11 @@ impl Mutation for DecideBatch {
         if !(1..=MAX_BATCH).contains(&batch.len()) {
             return Err(Error::Invalid("invalid Git publication batch size"));
         }
-        let mut transactions = std::collections::BTreeSet::new();
+        let mut plans = std::collections::BTreeSet::new();
         let mut attempts = std::collections::BTreeSet::new();
         let mut refs = std::collections::BTreeSet::new();
         for Member {
-            reference,
+            transaction,
             decision,
             hints,
         } in &batch
@@ -176,21 +176,35 @@ impl Mutation for DecideBatch {
             let Update::Capsule(capsule) = &decision.update else {
                 return Err(Error::Invalid("cannot batch HEAD changes"));
             };
-            if !reference.starts_with("refs/heads/")
+            // The durable descriptor commits to these exact plan and branch
+            // identities. Recovery extracts both from the immutable leaf.
+            let ([edit], Some(plan)) = (transaction.edits(), transaction.plan_id()) else {
+                return Err(Error::Invalid("expected a planned Git branch update"));
+            };
+            let reference = edit.ref_name();
+            let transaction_id = transaction
+                .id()
+                .map_err(|_| Error::Invalid("invalid Git publication transaction"))?;
+            if edit.expected_old().is_none()
+                || edit.new_oid().is_none()
+                || transaction.base_root_digest() != capsule.base_root_digest
+                || transaction_id != capsule.transaction_id
+                || !plans.insert(plan)
+                || !reference.starts_with("refs/heads/")
                 || crab_git::refname::validate_push_refname(reference).is_err()
                 || !refs.insert(reference)
                 || decision.epoch != batch[0].decision.epoch
                 || decision.placement != batch[0].decision.placement
                 || decision.billing_owner.is_some()
                 || !attempts.insert(decision.attempt)
-                || !transactions.insert(&capsule.transaction_id)
                 || hints.attribution.as_ref().is_some_and(|hint| {
                     hint.publication.transaction != capsule.transaction_id
                         || hint.predecessors.len() != 1
                         || !hint.predecessors.contains_key(reference)
                 })
                 || hints.recent.as_ref().is_some_and(|hint| {
-                    !matches!(hint.intent.branches.as_slice(), [branch] if &branch.name == reference)
+                    hint.intent.plan != plan
+                        || !matches!(hint.intent.branches.as_slice(), [branch] if branch.name == reference && Some(branch.oid.as_str()) == edit.new_oid())
                 })
             {
                 return Err(Error::Invalid("incompatible Git publication batch"));

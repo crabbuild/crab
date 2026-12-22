@@ -400,6 +400,7 @@ pub async fn acquire_ref_leases(
                         }
                         let claimed = match &name {
                             Some(name) => {
+                                crate::branch_lease::drain(store, layout, name).await;
                                 context
                                     .acquire_ref(layout.repo_prefix(), name, options.ttl)
                                     .await
@@ -701,7 +702,18 @@ where
 /// Share GC protection only across overlapping publishers on one Cell owner.
 #[derive(Default)]
 pub struct OwnerAdmission {
+    identity: Arc<()>,
     active: tokio::sync::Mutex<Option<Window>>,
+}
+
+/// One server-derived request identity bound to exactly one existing branch.
+/// The owner must drain the tracker on shutdown. Never use for caller-supplied plans.
+pub struct NativeBranch<'a> {
+    pub name: &'a str,
+    pub plan: &'a str,
+    pub ttl: Duration,
+    pub shutdown: &'a CancellationToken,
+    pub workers: &'a tokio_util::task::TaskTracker,
 }
 
 struct Window {
@@ -847,10 +859,107 @@ impl OwnerAdmission {
         let scope = cancel.child_token();
         let options = LeaseOptions::renewing(ttl);
         let refs = acquire_ref_leases(layout.store(), layout, names, options, &scope).await?;
+        self.run_admitted(
+            layout,
+            pin,
+            scope,
+            Arc::default(),
+            operation,
+            refs.release(),
+        )
+        .await
+    }
+
+    /// Serialize a native plan by its unique branch under a single storage grant.
+    /// The plan digest binds the complete wire edit. Check replay only after
+    /// winning the grant, including on handoff from a prior committed push.
+    pub async fn run_branch<T, E, F, Fut>(
+        &self,
+        layout: &StoreLayout<Store>,
+        pin: PublicationPin,
+        branch: NativeBranch<'_>,
+        cancel: &CancellationToken,
+        operation: F,
+    ) -> Result<T, E>
+    where
+        E: From<Error> + From<crab_metadata::error::MetadataError>,
+        F: FnOnce(GcWriters, CancellationToken) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        if cancel.is_cancelled() || !branch.name.starts_with("refs/heads/") {
+            return Err(Error::Cancelled.into());
+        }
+        let grant = crate::branch_lease::Grant::acquire(
+            layout,
+            branch.name,
+            &self.identity,
+            pin,
+            branch.ttl,
+            branch.shutdown,
+        )
+        .await?;
+        let rooted = Arc::new(AtomicBool::new(false));
+        let scope = cancel.child_token();
+        let work = async {
+            crab_metadata::capsule_protocol::ensure_capsule_plan_unattempted(
+                layout.store(),
+                layout,
+                branch.plan,
+            )
+            .await?;
+            self.run_admitted(
+                layout,
+                pin,
+                scope.clone(),
+                rooted.clone(),
+                operation,
+                std::future::ready(()),
+            )
+            .await
+        };
+        tokio::pin!(work);
+        // The renewing worker spans requests. Loss cancels only this operation
+        // and the granted scope must drain before any release or handoff.
+        let result = tokio::select! {
+            biased;
+            () = grant.lost.cancelled() => {
+                scope.cancel();
+                work.await
+            }
+            result = &mut work => result,
+        };
+        let committed = result.is_ok() && !scope.is_cancelled() && rooted.load(Ordering::Acquire);
+        grant
+            .finish(
+                layout,
+                branch.name,
+                &self.identity,
+                pin,
+                branch.workers,
+                committed,
+            )
+            .await;
+        result
+    }
+
+    async fn run_admitted<T, E, F, Fut>(
+        &self,
+        layout: &StoreLayout<Store>,
+        pin: PublicationPin,
+        scope: CancellationToken,
+        rooted: Arc<AtomicBool>,
+        operation: F,
+        release_refs: impl Future<Output = ()>,
+    ) -> Result<T, E>
+    where
+        E: From<Error>,
+        F: FnOnce(GcWriters, CancellationToken) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
         let (borrower, upload) = match self.join(layout, pin, &scope).await {
             Ok(active) => active,
             Err(error) => {
-                refs.release().await;
+                release_refs.await;
                 return Err(error.into());
             }
         };
@@ -861,7 +970,7 @@ impl OwnerAdmission {
             borrower: Arc::downgrade(&live),
             leases: Vec::new(),
             upload: Some(Arc::clone(&upload)),
-            rooted: Arc::default(),
+            rooted,
         };
         let result = if scope.is_cancelled() {
             Err(Error::Cancelled.into())
@@ -874,7 +983,7 @@ impl OwnerAdmission {
                 upload.release().await;
             }
         };
-        tokio::join!(release, refs.release());
+        tokio::join!(release, release_refs);
         result
     }
 }

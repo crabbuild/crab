@@ -713,6 +713,28 @@ async fn run_request(
     let entry = entry.as_ref();
     let request = &request;
     let lease_ttl = input.publication.lease_ttl();
+    // Native plan IDs hash the actor, repository and complete wire request.
+    // Two attempts at the same plan must acquire this very same branch.
+    // All other operations retain explicit plan-before-ref ordering.
+    let branch = match (
+        upload_pin,
+        attempt.batch.as_ref(),
+        plan_id.as_deref(),
+        request.updates.as_slice(),
+    ) {
+        (Some(pin), Some(_), Some(plan), [update]) if names.len() == 1 => Some((
+            pin,
+            crab_remote::publication::NativeBranch {
+                name: &update.name,
+                plan,
+                ttl: lease_ttl,
+                shutdown: &server.cancellation,
+                workers: &server.receives,
+            },
+        )),
+        _ => None,
+    };
+    let branch_bound = branch.is_some();
     let publish_destination = |cancel: CancellationToken| async move {
         let operation = move |writers: GcWriters, cancel: CancellationToken| async move {
             let run = |cancel| async move {
@@ -756,6 +778,16 @@ async fn run_request(
                 run(cancel).await
             }
         };
+        if let Some((pin, branch)) = branch {
+            return Box::pin(entry.git_admission.run_branch(
+                &entry.layout,
+                pin,
+                branch,
+                &cancel,
+                operation,
+            ))
+            .await;
+        }
         match upload_pin {
             Some(pin) => {
                 Box::pin(entry.git_admission.run(
@@ -798,17 +830,21 @@ async fn run_request(
             publish_destination(cancel).await
         }
     };
-    let result = match plan_id {
+    let result = match plan_id.as_deref() {
         Some(plan_id) => {
-            let result = crab_remote::publication::with_capsule_plan(
-                &entry.store,
-                &entry.layout,
-                &plan_id,
-                lease_ttl,
-                cancel,
-                publish,
-            )
-            .await;
+            let result = if branch_bound {
+                publish(cancel.child_token()).await
+            } else {
+                crab_remote::publication::with_capsule_plan(
+                    &entry.store,
+                    &entry.layout,
+                    plan_id,
+                    lease_ttl,
+                    cancel,
+                    publish,
+                )
+                .await
+            };
             match result {
                 Err(
                     error @ (ReceiveError::Write(_)
@@ -819,7 +855,7 @@ async fn run_request(
                     error @ ReceiveError::Metadata(
                         crab_metadata::error::MetadataError::PlanAlreadyAttempted { .. },
                     ),
-                ) => recover_native_plan(server, entry, request, &plan_id, recovery, error).await,
+                ) => recover_native_plan(server, entry, request, plan_id, recovery, error).await,
                 response => response,
             }
         }
@@ -1034,9 +1070,11 @@ async fn publish_attempt(
         return Ok(vec![]);
     }
     let defer_readiness = input.defer_readiness;
-    let (mut view, mut repository) = entry
-        .open_capsule_repository(server, repository_options(server)?, cancel)
-        .await?;
+    let mut view = if attempt.batch.is_some() {
+        entry.push_view().await?
+    } else {
+        Arc::new(entry.open_git_view().await?)
+    };
     view.root().root().require_current_format()?;
     for _ in 0..2 {
         if request.updates.iter().all(|update| {
@@ -1046,9 +1084,7 @@ async fn publish_attempt(
             break;
         }
         entry.checkpoint_now(server, cancel).await?;
-        (view, repository) = entry
-            .open_capsule_repository(server, repository_options(server)?, cancel)
-            .await?;
+        view = Arc::new(entry.open_git_view().await?);
     }
     if request.updates.iter().any(|update| {
         view.ref_capsule_count(&update.name)
@@ -1159,6 +1195,16 @@ async fn publish_attempt(
             return Err(ReceiveError::BranchChanged);
         }
     }
+    // Keep pack I/O and cancellation local even for a shared capture.
+    let repository = Repository::repository_for_view(
+        &view,
+        &entry.layout,
+        &entry.identity,
+        server,
+        repository_options(server)?,
+        cancel,
+    )
+    .await?;
     let visibility = view.git_visibility_index().await?;
     let restored_pack = if let (Publication::PullBranch(edit), [update]) =
         (&input.publication, request.updates.as_slice())

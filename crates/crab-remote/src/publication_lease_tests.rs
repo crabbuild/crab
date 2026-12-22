@@ -589,3 +589,85 @@ async fn only_a_complete_live_group_can_take_the_upload_pair_for_recovery() {
             .unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_committed_native_pushes_hand_off_the_same_owners_branch_lease() {
+    use object_store::ObjectStoreExt;
+    #[derive(Debug, thiserror::Error)]
+    enum Failure {
+        #[error(transparent)]
+        Remote(#[from] Error),
+        #[error(transparent)]
+        Metadata(#[from] crab_metadata::error::MetadataError),
+    }
+    let (store, layout) = fixture(&Arc::new(Requests::default()));
+    let owners = [OwnerAdmission::default(), OwnerAdmission::default()];
+    let shutdown = CancellationToken::new();
+    let workers = tokio_util::task::TaskTracker::new();
+    let name = "refs/heads/main";
+    let path = object_store::path::Path::from(
+        crab_coordination::push_lock_path(layout.repo_prefix(), name).unwrap(),
+    );
+    let (store, path) = (&store, &path);
+    let publish = async |owner: usize, epoch, committed: bool| {
+        let plan = "a".repeat(64);
+        let branch = NativeBranch {
+            name,
+            plan: &plan,
+            ttl: TTL,
+            shutdown: &shutdown,
+            workers: &workers,
+        };
+        owners[owner]
+            .run_branch(
+                &layout,
+                upload_pin(epoch),
+                branch,
+                &CancellationToken::new(),
+                |writers, _| async move {
+                    let bytes = store
+                        .inner()
+                        .get(path)
+                        .await
+                        .unwrap()
+                        .bytes()
+                        .await
+                        .unwrap();
+                    let record: crab_coordination::PushLockPayload =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert!(record.expires_at > 0);
+                    if committed {
+                        writers.mark_committed();
+                    }
+                    Ok::<_, Failure>(record.holder)
+                },
+            )
+            .await
+            .unwrap()
+    };
+    let first = publish(0, 1, true).await;
+    assert!(matches!(
+        PushLock::acquire_ref(store.inner(), layout.repo_prefix(), name, TTL).await,
+        Err(CoordinationError::PushLockHeld { .. })
+    ));
+    assert_eq!(first, publish(0, 1, true).await);
+    let next = publish(0, 2, true).await;
+    assert_ne!(first, next);
+    assert_ne!(next, publish(1, 2, false).await);
+    assert!(
+        !PushLock::ref_lease_is_claimed(store.inner(), layout.repo_prefix(), name)
+            .await
+            .unwrap()
+    );
+    publish(1, 2, true).await;
+    assert_free(store, &layout, &[name.to_owned()]).await;
+    publish(1, 2, true).await;
+    shutdown.cancel();
+    workers.close();
+    workers.wait().await;
+    assert!(
+        !PushLock::ref_lease_is_claimed(store.inner(), layout.repo_prefix(), name)
+            .await
+            .unwrap()
+    );
+}
