@@ -50,6 +50,31 @@ describe.skipIf(process.platform === "win32")("local terminal CLI presets", () =
     expect(existsSync(proof)).toBe(false);
   });
 
+  it("keeps native CLI discovery separate from managed ACP launches", async () => {
+    configure({});
+    const request = { agent: "claude", task: "hello", acp: true } as const;
+    await expect(helperLaunch(request, false)).rejects.toThrow("ACP adapter unavailable");
+    const file = path.join(root, "adapter");
+    writeFileSync(file, readFileSync(binary), { mode: 0o755 });
+    configure({ acpPath: file, acpArgs: ["acp"], extraArgs: ["--native-only"] });
+    expect((await terminal().list()).find(a => a.type === "claude-code")).toMatchObject({ available: true, acp: true });
+    expect(await helperLaunch(request, false)).toMatchObject({ file, args: ["acp"], acp: { prompt: expect.stringContaining("hello") } });
+    expect(existsSync(proof)).toBe(false);
+    configure({ enabled: false, acpPath: file });
+    await expect(helperLaunch(request, true)).rejects.toThrow("ACP adapter unavailable");
+  });
+
+  it.each([
+    ["codex", "codex-acp", []], ["claude", "claude-agent-acp", []], ["antigravity", "agy", ["acp", "--process-per-session"]],
+    ["opencode", "opencode", ["acp"]], ["pi", "pi-acp", []],
+  ] as const)("discovers and prepares %s through its ACP entry point", async (agent, binaryName, args) => {
+    const file = path.join(root, binaryName);
+    writeFileSync(file, readFileSync(binary), { mode: 0o755 });
+    expect((await terminal().list()).filter(item => item.acp).map(item => item.type)).toEqual([agent === "claude" ? "claude-code" : agent]);
+    expect(await helperLaunch({ agent, acp: true, task: "hi" }, false)).toMatchObject({ file, args, acp: { prompt: expect.stringContaining("hi") } });
+    expect(existsSync(proof)).toBe(false);
+  });
+
   it("respects a disabled CLI and never substitutes PATH for a missing override", async () => {
     const host = terminal();
     configure({ enabled: false });

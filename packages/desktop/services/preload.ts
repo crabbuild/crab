@@ -129,10 +129,13 @@ const api = {
   termReview: (id: string, base?: string, head?: string) => ipcRenderer.invoke("crab:term-review", id, base, head),
   termAgentMessage: (id: string, owner: string, text?: string, questionId?: string) => ipcRenderer.invoke("crab:term-agent-message", id, owner, text, questionId),
   termAgentAck: (id: string, owner: string) => ipcRenderer.invoke("crab:term-agent-ack", id, owner),
+  // JSON transport encodes an undefined array entry as null, which means delete.
+  termChatHistory: (key: unknown, turns?: unknown) => ipcRenderer.invoke("crab:term-chat-history", { key, turns }),
   termAgentResult: (id: string, owner: string, attach = false) => ipcRenderer.invoke("crab:term-agent-result", id, owner, attach),
+  termAcpCatalog: (agent: string, model?: string) => ipcRenderer.invoke("crab:term-acp-catalog", agent, model),
   termAgentModels: (agent: string) => ipcRenderer.invoke("crab:term-agent-models", agent),
   termAgentCheck: (agent: string, model?: string) => ipcRenderer.invoke("crab:term-agent-check", agent, model),
-  termAgentSteer: (id: string, owner: string, text: string) => ipcRenderer.invoke("crab:term-agent-steer", id, owner, text),
+  termAgentSteer: (id: string, owner: string, text: string, delivery?: import("./acp-chat").AcpDelivery) => ipcRenderer.invoke("crab:term-agent-steer", id, owner, text, delivery),
   termAgentList: () => ipcRenderer.invoke("crab:term-agent-list"),
   termAgentCommand: (type: string, args: string[]) => ipcRenderer.invoke("crab:term-agent-command", type, args),
   termSpawn: (

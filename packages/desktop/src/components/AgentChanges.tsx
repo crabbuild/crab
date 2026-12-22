@@ -1,4 +1,4 @@
-import { FileDiff, RefreshCw, X } from "lucide-react";
+import { FileDiff, GitBranch, RefreshCw, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useFileWatcher, useFileWatcherRoot } from "../hooks/useFileWatcher";
 import { onAgentEvent, rpc, type RepoHandle } from "../ipc";
@@ -142,21 +142,24 @@ export function AgentChanges({ repo, tab, run, reviewing, onReview, onClose }: {
   }, [selected, selection]);
 
   const target = handle && run ? { ...handle, path: run.cwd, label: run.name, openedAt: run.startedAt } : repo;
-  const files = <aside ref={sidebar} aria-label="Agent changes" className="flex h-full min-w-0 flex-col overflow-auto bg-card text-xs [body:has([data-agent-tray])_&]:pb-20">
-    <div className="flex flex-wrap items-center gap-0.5 px-2 py-1">
-      <strong className="mr-auto truncate">Changes {changes && new Set(rows.map(file => file.path)).size}</strong>
-      {!selected && <Button variant="ghost" size="xs" disabled={!rows.length} onClick={() => onReview(true)}><FileDiff />Review</Button>}
-      <Button variant="ghost" size="icon-xs" aria-label="Refresh agent changes" onClick={() => refresh.current()}><RefreshCw /></Button>
-      <Button variant="ghost" size="icon-xs" aria-label="Hide agent changes" onClick={onClose}><X /></Button>
+  const files = <aside ref={sidebar} aria-label="Agent changes" className="agent-changes flex h-full min-w-0 flex-col overflow-auto bg-card text-xs [body:has([data-agent-tray])_&]:pb-20">
+    <div className="flex shrink-0 items-center gap-0.5 px-2 py-1">
+      <strong className="mr-auto truncate pl-0.5 font-semibold">Changes <span className="font-normal tabular-nums text-muted-foreground">{changes && new Set(rows.map(file => file.path)).size}</span></strong>
+      {!selected && <Button variant="ghost" size="xs" title="Review" aria-label="Review" disabled={!rows.length} onClick={() => onReview(true)}>
+        <FileDiff /><span className="review-label">Review</span>
+      </Button>}
+      <Button variant="ghost" size="icon-xs" title="Refresh agent changes" onClick={() => refresh.current()}><RefreshCw /></Button>
+      <Button variant="ghost" size="icon-xs" title="Hide agent changes" onClick={onClose}><X /></Button>
     </div>
-    <div className="shrink-0 truncate border-b border-border px-2 pb-2 text-muted-foreground" title={cwd}>
-      {run?.name ?? tab.presetName} · {branch ?? "Shared checkout"}
+    <div className="flex shrink-0 items-center gap-1.5 border-b px-2.5 pb-2 text-muted-foreground" title={[branch, cwd].filter(Boolean).join(" · ")}>
+      <GitBranch size={13} aria-hidden className="shrink-0" />
+      <span className="truncate">{run?.name ?? tab.presetName} · {branch ?? "Shared checkout"}</span>
     </div>
     {error ? <p role="alert" className="break-words p-2 text-destructive">{error}</p> :
       !changes ? <p role="status" className="p-2">Reading changes…</p> : <>
         {!branch && <p className="p-2 text-muted-foreground">Anyone with access can edit this checkout.</p>}
         {(changes.truncated || baseline?.truncated) && <p className="p-2 text-warning">Partial file list</p>}
-        {!rows.length ? <p className="p-2 text-muted-foreground">No changes yet</p> :
+        {!rows.length ? <p className="flex items-center gap-2 px-3 py-4 text-muted-foreground"><FileDiff aria-hidden size={14} />No changes yet</p> :
           <AgentReviewFiles source={rows} selection={selected} select={file => {
             select({ path: file.path, committed: file.committed });
             onReview(true);

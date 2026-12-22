@@ -1,3 +1,4 @@
+import { acpFixture } from "./e2e/acp-fixture";
 import { socketAddress } from "../services/daemon/socket-address";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as net from "node:net";
@@ -850,6 +851,38 @@ describe("DaemonServer", () => {
       expect(onSessionExit).toHaveBeenCalledWith("sess-exit", 42);
 
       socket.destroy();
+    });
+
+    it("streams a durable ACP turn without spawning a PTY or replaying the prompt on attach", async () => {
+      vi.useRealTimers();
+      const paths = createServerPaths(tmpDir);
+      server = new DaemonServer({ ...paths, spawnSubprocess: spawner, idleTimeoutMs: 0 });
+      await server.start();
+      const socket = await connectSocket(paths.socketPath);
+      const sessionId = "agent-acp";
+      const file = acpFixture(tmpDir, "opaque", 'text("received " + prompt);');
+      try {
+        await sendHello(socket, server.authToken);
+        const start = await sendRequest(socket, { id: "1", type: "launchAcp",
+          payload: { sessionId, cols: 80, rows: 24, cwd: tmpDir, agent: "claude", command: process.execPath,
+            args: [file], acp: { conversationId: "chat", prompt: "hello" } } });
+        expect(start).toMatchObject({ ok: true });
+        await vi.waitFor(async () => {
+          const result = await sendRequest(socket, { id: "2", type: "agentResult", payload: { sessionId, attach: false } });
+          expect(result).toMatchObject({ ok: true, payload: { exitCode: 0, report: "received hello" } });
+        }, { timeout: 5000 });
+        const reply = await sendRequest(socket, { id: "3", type: "agentResult", payload: { sessionId, attach: true } });
+        expect(reply).toMatchObject({ ok: true, payload: { acp: { messages: [{ content: { text: "received hello" } }] } } });
+        const next = await sendRequest(socket, { id: "4", type: "launchAcp",
+          payload: { sessionId: "next", cols: 80, rows: 24, cwd: tmpDir, agent: "claude", command: process.execPath,
+            args: [file], acp: { conversationId: "chat", prompt: "again", session: "opaque" } } });
+        expect(next).toMatchObject({ ok: true });
+        await vi.waitFor(async () => {
+          const result = await sendRequest(socket, { id: "5", type: "agentResult", payload: { sessionId: "next", attach: false } });
+          expect(result).toMatchObject({ ok: true, payload: { exitCode: 0, report: "received again", acp: { warm: true } } });
+        }, { timeout: 5000 });
+        expect(spawned).toHaveLength(0);
+      } finally { socket.destroy(); }
     });
 
     it("keeps completed agents out of shell checkpoints and never restarts them on attach", async () => {

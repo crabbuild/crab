@@ -26,6 +26,7 @@ export interface AgentRun extends ModelChoice {
   taskBase?: string;
   tasks?: TaskRange[];
   keepReport?: boolean;
+  savedChat?: boolean;
   savedDraft?: string;
   runId: string;
   name: string;
@@ -106,7 +107,7 @@ export function readRuns(value: unknown): AgentRun[] {
       originalParentId: typeof item.originalParentId === "string" ? item.originalParentId.slice(0, 128) : undefined,
       seen: item.seen === true || undefined, parentLabel: typeof item.parentLabel === "string" ? item.parentLabel.slice(0, 100) : undefined,
       rebound: item.rebound === true || undefined, messagingFailed: item.messagingFailed === true || undefined, savedDraft, tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
-      keepReport: item.keepReport === true || undefined, runId, name, agent, model, effort, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
+      savedChat: item.savedChat === true || undefined, keepReport: item.keepReport === true || undefined, runId, name, agent, model, effort, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
   }
   return runs;
 }

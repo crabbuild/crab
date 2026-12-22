@@ -10,6 +10,30 @@ panes, and deep integration with the Crab workflow.
 - In a local editor, use the terminal icon on the tab strip or press Ctrl+Backtick to toggle the bottom panel. Drag its top edge or focus the separator and press the arrow keys to resize it. Maximize, restore or hide the panel without restarting the shell.
 - In the local Explorer, right-click a folder or file and choose **Open Terminal Here**. A new tab starts in that folder or the file’s containing folder.
 
+### Set up managed chat
+
+**New Agent** and **Ask Agent** use the [Agent Client Protocol](https://agentclientprotocol.com/get-started/agents) (ACP v1 over stdio) from the first prompt. Install and authenticate the agent and its adapter. Desktop checks for executables on your PATH without running them.
+
+| Agent | ACP command |
+| --- | --- |
+| Codex | `codex-acp` |
+| Claude Code | `claude-agent-acp` |
+| Antigravity | `agy acp --process-per-session` |
+| OpenCode | `opencode acp` |
+| Pi | `pi-acp` |
+
+For a different installation, set `acpPath` and an optional `acpArgs` array under the provider in `orchestratorAgentConfigs` in your user settings. Use a trusted executable. Windows requires a native executable. Native presets keep their own `binaryPath` and `extraArgs`.
+
+Choose **Session details** beside the agent name to inspect the mode, settings, commands and token usage the agent reported. The follow-up model and effort menus use session choices when available. Use **Model → Refresh from adapter** for current choices. This starts a temporary session outside the checkout, can contact the provider and sends no task. Refresh after changing models to check available effort levels.
+
+Desktop displays plans, notices, tool results, subagent activity and context compaction. Small inline images and audio can be previewed. Resource links stay inert. Desktop omits private thoughts, prompt echoes and raw tool payloads. The adapter manages its own filesystem and shell access. Desktop does not advertise ACP filesystem, terminal, sign-in or browser-based elicitation services.
+
+Expand a group of completed reads, searches, fetches or commands to inspect individual calls. Select a tool to see reported locations, copy text output or review an inline diff. A failed call shows a diagnostic when available. **Unfinished** means the run ended without a final tool status. Large results may be shortened. Use **Changes** to verify the actual checkout.
+
+While a tool waits for approval, its request replaces the reply box. Review the action and any reported paths before choosing an option. **Persistent** marks a decision the agent can reuse. **Cancel** dismisses the request without granting access.
+
+Without an adapter, use **Terminal presets** to launch the CLI interactively. The `crab agent` command family still uses the CLI directly.
+
 ### Run an agent while editing
 
 1. Open a local repository. Choose the robot icon in the title bar or **New Agent** in Terminal. In the editor, select text and press Cmd+L (Ctrl+L on Windows and Linux) to ask about it. With an empty selection the editor shares the current buffer, including unsaved edits.
@@ -32,11 +56,30 @@ Filter by path and press Enter to open the first match. **Diff** compares workin
 
 Type in the chat box below the conversation. Press **Enter** to review or send and **Shift+Enter** for a new line. Type **@** or choose **Attach context** for files, symbols, changes and saved collections. You can also drop a file into the box.
 
-During a run, messages go to the agent’s inbox unless you choose to steer Pi. After the run finishes, choose **Model** and **Effort** for the next turn. **CLI default** clears the corresponding override. The provider stays the same. Without a recorded session, **Continue in worktree** starts a fresh conversation in that checkout.
+Expand a tool card to inspect reported locations, output or edits. An agent can ask for permission in chat even when launch confirmation is off. Review each request before choosing an action.
+
+An agent can ask a question with text, numeric, yes/no or choice fields. Review your answers before sending them. Never enter secrets. You can decline or cancel. Desktop declines unsupported forms, including those requiring custom patterns or formats.
+
+During a managed run, choose how to deliver a message in the reply box.
+
+| Delivery | Behavior |
+| --- | --- |
+| **Queue after turn** | Send in order on this connection after the current prompt finishes. Stopping or losing the connection drops pending messages and marks them unsent. |
+| **Interrupt and send** | Cancel the active prompt and wait for it to stop before sending the next one. |
+| **Steer now** | Send a hint during the current prompt. Available when the adapter advertises steering. |
+| **Send to inbox** | Wait for the agent to check its Crab inbox. |
+
+Choose **Stop agent** to cancel the run. Stopping does not undo edits. Check **Changes** before retrying. If a connection drops, Desktop keeps the last known session ID and reconnects on your next follow-up. Desktop never resends an interrupted prompt automatically.
+
+After the run finishes, choose **Model** and **Effort** for the next turn. **CLI default** clears the corresponding override. The provider stays the same. Desktop resumes the exact ACP session when the adapter supports loading or resuming it. Otherwise **Continue in worktree** starts a fresh conversation in that checkout. When the adapter does not advertise the requested model or effort setting, select **CLI default** and retry.
 
 **Terminal output** shows the task log. **Show chat** returns to the conversation. These controls do not restart the agent. To take over in the provider’s interactive terminal, use its resume action after the task finishes.
 
-The chat view keeps up to eight recent turns in memory while the task tab stays open. Long responses and tool lists are bounded. Closing the tab or restarting Desktop clears this view. Provider session history and saved reports follow their own retention settings.
+Desktop keeps up to four idle adapter processes per terminal backend for two minutes. Reuse requires the same conversation, session, checkout, executable, arguments and launch environment. **Session details** shows reused connections, last reported background activity, token counts and cost when provided. **Compact context** prepares `/compact` for review when the adapter advertises that command.
+
+By default the last eight turns stay in memory while the tab is open. To retain them, open **Session details → Save chat on this device** after an isolated run finishes. Completed follow-ups update the encrypted copy. Messages and tool results can include sensitive data. Saving requires an unlocked device keyring. Long replies and tool lists are bounded.
+
+Choose **Agent runs → History → Open chat** with a local shell selected to restore a saved conversation. Opening it runs no task. **Delete saved chat** removes the local copy. Provider history and saved reports have their own retention settings.
 
 ### Choose a model and effort
 
@@ -50,7 +93,7 @@ Use the robot button below the task to choose an agent. The processor button ope
 | Pi | **Load models** or enter `provider/model` | Thinking level, disabled for models listed without thinking |
 | Antigravity | Custom model ID | Unavailable |
 
-For Claude Code, a versioned choice such as **Opus 5.5** sends `--model claude-opus-5-5`. Choose **opus** under **Provider aliases** to let your [Claude Code configuration](https://code.claude.com/docs/en/model-config) resolve the version. **CLI default** omits the model override.
+Desktop applies overrides through the adapter’s ACP session configuration before sending the prompt. For example, **Opus 5.5** requests `claude-opus-5-5`. An adapter may support different IDs or aliases. **CLI default** omits the override, including when resuming an existing session.
 
 **Load models** calls the selected CLI, which may contact its providers. Access and effort support depend on your CLI version and account.
 
@@ -75,7 +118,7 @@ Check files, diffs and logs for secrets. Desktop requires confirmation for likel
 
 ### Follow up and compare runs
 
-- Select a session to see its provider, branch, worktree and changed files. Queue a message for a running agent or steer Pi immediately. For a finished task, resume the recorded session or continue in its worktree with a fresh session.
+- Select a session to see its provider, branch, worktree and changed files. Queue a message for a running agent. For managed chat, open its tab to choose a delivery method. Pi CLI helpers can also accept immediate steering. For a finished task, resume the recorded session or continue in its worktree with a fresh session.
 - **Retrieved** means the agent checked its inbox. **Context read** requires the agent to acknowledge that attachment request. Neither confirms the agent acted on it. Run completion is separate.
 - **Parallel task** shares the snapshots with up to eight separately approved tasks in independent worktrees. Choose **Compare tasks** to review the latest group’s answers and file diffs side by side.
 - In a PR, attach a comment or thread. **Address unresolved comments** checks GitHub for resolution status and starts at the PR head, which must be available locally. **Draft reply** waits for a successful final answer. Choose **Insert agent draft**, review the text and submit it yourself.

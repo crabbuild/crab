@@ -1,19 +1,20 @@
 import type { ReactNode } from "react";
-import type { LucideIcon } from "lucide-react";
+import { ChevronDown, type LucideIcon } from "lucide-react";
 import { Button } from "./ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "./ui/dropdown-menu";
 import { ControlTooltip } from "./ui/tooltip";
 
-export function AgentMenu({ label, value, icon: Icon, children, disabled, onCloseAutoFocus }: {
-  label: string; value?: string; icon: LucideIcon; children: ReactNode; disabled?: boolean;
+export function AgentMenu({ label, value, icon: Icon, children, chevron, disabled, onCloseAutoFocus }: {
+  label: string; value?: string; icon: LucideIcon; children: ReactNode; disabled?: boolean; chevron?: boolean;
   onCloseAutoFocus?: (event: Event) => void;
 }) {
   return <DropdownMenu>
     <ControlTooltip title={value ? label + " · " + value : label}>
       <DropdownMenuTrigger asChild>
         <Button type="button" size={value ? "xs" : "icon-xs"} variant="ghost" aria-label={label} aria-description={value}
-          disabled={disabled} className="min-w-0 gap-1 px-1.5 data-[state=open]:bg-accent">
-          <Icon />{value && <span className="max-w-28 truncate">{value}</span>}
+          disabled={disabled} className="min-w-0 gap-1.5 px-1.5 text-muted-foreground [&[aria-description]]:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground">
+          <Icon />{value && <span className="max-w-24 truncate">{value}</span>}
+          {chevron && <ChevronDown className="text-muted-foreground" />}
         </Button>
       </DropdownMenuTrigger>
     </ControlTooltip>

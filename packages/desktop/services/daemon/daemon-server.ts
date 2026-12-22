@@ -1,3 +1,4 @@
+import { AcpSessions } from "../acp-session";
 import { AgentOutput } from "../terminal-agent-output";
 import { saveResult } from "../terminal-checkpoints";
 /**
@@ -137,6 +138,7 @@ interface ConnectedClient {
 // ---------------------------------------------------------------------------
 
 export class DaemonServer {
+  private readonly acpSessions = new AcpSessions();
   private readonly terminalKeys = new Map<string, string>();
   private readonly agents = new Map<string, AgentOutput>();
   private server: net.Server | null = null;
@@ -264,6 +266,7 @@ export class DaemonServer {
     this.clearIdleTimer();
     this.batcher.flushAll();
     for (const agent of this.agents.values()) agent.closeMailbox?.();
+    this.acpSessions.close();
     this.batcher.dispose();
     this.metrics.dispose();
 
@@ -632,7 +635,7 @@ export class DaemonServer {
       case "agentMessage": {
         const stream = this.agents.get(request.payload.sessionId);
         if (!stream) throw new Error("Agent unavailable");
-        if (request.type === "agentSteer") return stream.steer(request.payload.text);
+        if (request.type === "agentSteer") return stream.steer(request.payload.text, request.payload.delivery);
         return stream.message(request.payload.text, request.payload.questionId);
       }
       case "agentResult": {
@@ -648,12 +651,14 @@ export class DaemonServer {
         }
         return stream.read();
       }
+      case "launchAcp":
       case "launchAgent":
       case "createOrAttach": {
         const p = request.payload;
         const streamClient = this.createStreamClient(client, p.sessionId);
         const root = this.resultRoot;
-        const stream = request.type === "launchAgent" ? new AgentOutput(request.payload.agent, p.cwd,
+        if (request.type === "launchAcp" && (!request.payload.acp || !p.cwd)) throw new Error("Missing ACP task or checkout");
+        const stream = request.type !== "createOrAttach" ? new AgentOutput(request.payload.agent, p.cwd,
           root ? result => saveResult(root, p.sessionId, result, !!request.payload.keepReport) : undefined) : undefined;
         if (stream && this.agents.has(p.sessionId)) throw new Error("Duplicate agent session");
 
@@ -668,10 +673,15 @@ export class DaemonServer {
         if (stream) {
           // The bundled CLI requires a terminal ID even for file-only messaging.
           env.CRAB_DESKTOP_TERMINAL_ID = p.sessionId;
-          stream.startMailbox(env);
+          if (!("acp" in p && p.acp)) stream.startMailbox(env);
         }
         let result;
         try {
+          const acp = "acp" in p && p.acp;
+          const cwd = p.cwd;
+          const agent = stream && "args" in p && (acp && cwd
+            ? { spawn: () => this.acpSessions.spawn(p.command, p.args, cwd, env, acp, stream, stream.startQueue()) }
+            : { args: p.args, transform: (data: string) => stream.feed(data) });
           result = this.host.createOrAttach({
             sessionId: p.sessionId,
             cols: p.cols,
@@ -679,7 +689,7 @@ export class DaemonServer {
             cwd: p.cwd,
             env: stream ? env : p.env,
             command: p.command,
-            agent: stream && "args" in p ? { args: p.args, transform: data => stream.feed(data) } : undefined,
+            agent: agent || undefined,
             shell: p.shell,
             startupCommand: p.startupCommand,
             shellReadySupported: p.shellReadySupported,

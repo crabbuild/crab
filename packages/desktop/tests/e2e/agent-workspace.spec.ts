@@ -1,3 +1,4 @@
+import { acpFixture } from "./acp-fixture";
 import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -30,31 +31,66 @@ async function agentWorkspace(cold: boolean) {
   writeFileSync(path.join(repo, "local.txt"), "dirty");
 
   const session = randomUUID();
-  const fixture = path.join(root, "fixture-codex");
-  writeFileSync(fixture, `#!/bin/sh
-set -eu
-echo '{"type":"thread.started","thread_id":"${session}"}'
-case " $* " in
-  *" resume "*)
-    printf '%s\\n' "$@" > "${root}/resumed-args"
-    echo '{"type":"item.completed","item":{"type":"agent_message","text":"Resumed with context"}}'
-    echo '{"type":"turn.completed"}'
-    exit 0 ;;
-esac
-echo '{"type":"item.started","item":{"type":"command_execution","command":"cat src/note.txt"}}'
-echo '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"internal command output"}}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"Checking **the reference** before updating both files."}}'
-echo ${word} > src/note.txt
-echo ${word} > new.txt
-sleep 6
-printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Updated **both files** with ${word}.\\n\\n- [src/note.txt](/src/note.txt)\\n- [new.txt](/new.txt)"}}'
-echo '{"type":"turn.completed"}'
-`, { mode: 0o755 });
+  const fixture = acpFixture(root, session, `
+    if (resumed || calls.filter(c => c.method === "session/prompt").length > 1) {
+      writeFileSync(${JSON.stringify(path.join(root, "resumed-args"))}, JSON.stringify(calls));
+      text("Resumed with context");
+      if (prompt === "Queue this task") return;
+    } else {
+      update({ sessionUpdate: "tool_call", toolCallId: "call", title: "Read src/note.txt", kind: "read",
+        locations: [{ path: "src/note.txt", line: 1 }], status: "in_progress" });
+      if (${cold}) {
+        if (await requestPermission() !== "once") process.exit(5);
+        send({ method: "elicitation/create", id: "question", params: {
+          sessionId, mode: "form", message: "Which target?", requestedSchema: { type: "object", required: ["target"],
+            properties: { target: { title: "Target", type: "string", enum: ["Development", "Staging"] } } }
+        } });
+        const response = await new Promise(done => { permission = done; });
+        if (response.action !== "accept" || response.content.target !== "Development") process.exit(6);
+        update({ sessionUpdate: "subagent_update", sessionId: "child", title: "Inspect files", state: { state: "running" } });
+        update({ sessionUpdate: "subagent_update", sessionId: "child", state: { state: "idle" } });
+        update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", description: "Compact context" }] });
+      }
+      update({ sessionUpdate: "tool_call_update", toolCallId: "call", title: "cat src/note.txt", status: "completed",
+        locations: [{ path: "src/note.txt", line: 1 }], rawOutput: "internal command output" });
+      update({ sessionUpdate: "notice", severity: "info", title: "Ready to inspect" });
+      update({ sessionUpdate: "plan_update", plan: { type: "markdown", planId: "read", content: "Check snapshots" } });
+      update({ sessionUpdate: "usage_update", used: 24, size: 500 });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "resource_link", name: "Reference file", uri: "file:///note" } });
+      text("Checking **the ");
+      text("reference** before updating both files.");
+      writeFileSync("src/note.txt", "${word}\\n");
+      writeFileSync("new.txt", "${word}\\n");
+      if (!${cold}) {
+        const tool = (kind, title, status = "completed", content = []) =>
+          update({ sessionUpdate: "tool_call", toolCallId: kind, kind, title, status, content });
+        const output = text => ({ type: "content", content: { type: "text", text } });
+        update({ sessionUpdate: "tool_call", toolCallId: "ls", kind: "execute", title: "List files", status: "completed" });
+        update({ sessionUpdate: "tool_call", toolCallId: "pwd", kind: "execute", title: "Show directory", status: "completed" });
+        tool("search", "Find references");
+        tool("fetch", "Fetch docs");
+        tool("read", "Read reference");
+        tool("execute", "Check snapshot", "failed", [output("Check failed"), { type: "terminal", terminalId: "check-log" },
+          { type: "content", content: { type: "resource_link", name: "Check details", uri: "file:///check" } }]);
+        tool("edit", "Update note", "completed", [{ type: "diff", path: "src/note.txt", oldText: "original", newText: "${word}" }]);
+        for (const kind of ["move", "delete", "think", "switch_mode"]) tool(kind, "Example " + kind);
+        tool("other", "Waiting for index", "in_progress");
+      }
+      if (${cold}) {
+        while (!require("node:fs").existsSync(${JSON.stringify(path.join(root, "next-prompt"))})) await new Promise(done => setTimeout(done, 50));
+      } else execFileSync("sleep", ["6"]);
+      text("\\n\\nUpdated **both files** with ${word}.\\n\\n- [src/note.txt](/src/note.txt)\\n- [new.txt](/new.txt)");
+    }
+  `);
+  const native = path.join(root, "fixture-codex");
+  writeFileSync(native, "#!/bin/sh\necho native > new.txt\nsleep 6\n", { mode: 0o755 });
   const codex = live ? { binaryPath: execFileSync("which", ["codex"], { encoding: "utf8" }).trim(),
-    env: { HOME: homedir() }, extraArgs: ["--sandbox", "workspace-write"] } : { binaryPath: fixture };
+    env: { HOME: homedir() }, acpPath: execFileSync("which", ["codex-acp"], { encoding: "utf8" }).trim() } : { binaryPath: native, acpPath: fixture };
   writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex } }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CODEX_") || k === "CODEX_HOME"));
   const profile = path.join(root, "profile");
+  // Disposable HOME has no OS keychain. Opt in only on a host with an unlocked keyring.
+  const keyring = !live && !cold && process.env.CRAB_TEST_KEYRING === "1";
   const app = await desktopApp.launch({
     executablePath: packagedExecutable(), args: ["--user-data-dir=" + profile],
     env: { ...env, HOME: home, USERPROFILE: home, CRAB_DESKTOP_SETTINGS_PATH: settings, CRAB_PTY_MODE: "in-process", CRAB_CACHE_DIR: path.join(root, "cache") },
@@ -66,6 +102,15 @@ echo '{"type":"turn.completed"}'
   try {
     await button("Skip").click();
     await button("No thanks").click();
+    if (cold && !live) {
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.evaluate(() => {
+        const key = "crab.settings.v1";
+        localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key) || "{}"), theme: "light" }));
+      });
+      await page.reload();
+      await expect(page.locator("html")).toHaveClass(/theme-light/);
+    }
     const handle = await call(page, "open_local", { repo_id: "panel", path: repo });
     await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
     if (cold) {
@@ -105,16 +150,71 @@ exit 1
       await expect(page.locator("[data-terminal]")).toHaveCount(0);
       await page.screenshot({ path: test.info().outputPath("launching.png") });
       writeFileSync(release, "");
-      await expect(chat.getByLabel("Agent reply")).toBeVisible({ timeout: 30000 });
+      await expect(chat.getByLabel("Agent reply").or(chat.getByRole("group", { name: "Tool permission" }))).toBeVisible({ timeout: 30000 });
       await expect(chat.getByLabel("You")).toHaveCount(1);
-      await expect(chat.getByText(live ? /original/i : "the reference").last()).toBeVisible({ timeout: live ? 90000 : 15000 });
+      if (!live) {
+        const permission = chat.getByRole("group", { name: "Tool permission" });
+        await expect(permission).toContainText("Read src/note.txt");
+        await expect(permission.getByText("src/note.txt:1")).toBeInViewport();
+        await expect(chat.getByRole("status")).toHaveText("Waiting for permission");
+        await expect(permission.getByRole("button", { name: "Allow Persistent" })).toBeVisible();
+        await page.screenshot({ path: test.info().outputPath("permission.png") });
+        await permission.getByRole("button", { name: "Allow once" }).click();
+        await expect(permission).toBeHidden();
+        const form = chat.getByRole("form", { name: "Agent question" });
+        await expect(form).toContainText("Which target?");
+        await form.getByLabel("Target").selectOption("Development");
+        await form.getByRole("button", { name: "Send answers" }).click();
+        await expect(form).toBeHidden();
+        await expect(chat.getByLabel("Agent reply")).toBeVisible();
+      }
+      // Adapter commands can contain the same words in their descriptions.
+      const response = live ? chat.getByRole("paragraph").filter({ hasText: /^original$/i }) : chat.getByText("the reference", { exact: true });
+      await expect(response).toBeVisible({ timeout: live ? 90000 : 15000 });
       await expect(page.locator("[data-terminal]")).toHaveCount(0);
+      if (!live) {
+        await expect(chat.getByRole("note")).toContainText("Ready to inspect");
+        await expect(chat.getByText("Check snapshots")).toBeVisible();
+        const details = chat.getByRole("button", { name: "Session details" });
+        await details.focus();
+        await details.press("Enter");
+        const popover = page.getByRole("dialog", { name: "Session details" });
+        await expect(popover).toContainText("24 / 500 context tokens");
+        await expect(popover).toContainText("Inspect files");
+        await expect(popover).toContainText("idle");
+        await page.screenshot({ path: test.info().outputPath("session.png") });
+        await page.keyboard.press("Escape");
+        await expect(popover).toBeHidden();
+        await expect(details).toBeFocused();
+        const plan = chat.locator("summary").filter({ hasText: "Plan" });
+        await expect(plan).toHaveCSS("transition-duration", "0s");
+        await expect(chat).toHaveAttribute("data-acp-theme", "light");
+        await plan.press("Space");
+        await expect(chat.getByText("Check snapshots")).toBeHidden();
+        await plan.press("Enter");
+        await expect(chat.getByText("Check snapshots")).toBeVisible();
+        await expect(chat.getByText(/Reference file/)).toBeVisible();
+      }
       await page.screenshot({ path: test.info().outputPath("running.png") });
       await button("Terminal output").click();
       await expect(page.locator("[data-terminal] canvas").first()).toBeVisible();
       await button("Show chat").click();
       await expect(chat.getByLabel("Agent reply")).toBeVisible();
       if (!live) {
+        await expect(chat.getByLabel("Message delivery")).toHaveValue("queue");
+        const controls = chat.getByRole("group", { name: "Chat reply" });
+        await expect(controls.getByRole("button", { name: "Stop agent" })).toBeInViewport();
+        await chat.getByLabel("Agent reply").fill("Queue this task");
+        await chat.getByRole("button", { name: "Review message" }).click();
+        const confirm = page.getByRole("alertdialog");
+        await expect(confirm).toContainText("Queue after the current turn");
+        await confirm.getByRole("button", { name: "Confirm" }).click();
+        await expect(chat.getByText("Queued", { exact: true })).toBeVisible();
+        writeFileSync(path.join(root, "next-prompt"), "");
+        await expect(chat).toContainText("Resumed with context");
+        await button("Stop agent").click();
+        await expect(chat).toContainText("Exited with code 130");
+        await expect(chat.getByText("Sent", { exact: true })).toBeVisible();
         rmSync(release);
         await button("New Agent").click();
         const draft = composer.getByLabel("Agent task");
@@ -268,9 +368,11 @@ exit 1
     await expect(chat.getByRole("button", { name: "Model" })).toHaveCount(0);
     if (!live) {
       await expect(chat.getByText("the reference", { exact: true })).toBeVisible();
-      await chat.locator("summary").click();
+      await chat.getByRole("button", { name: "cat src/note.txt" }).click();
+      await expect(chat).toContainText("note.txt:1");
       await expect(chat.getByText("cat src/note.txt")).toBeVisible();
       await expect(chat).not.toContainText("internal command output");
+      await expect(chat.getByRole("group", { name: "Waiting for index · Running" })).toBeVisible();
       await page.screenshot({ path: test.info().outputPath("chat-working.png") });
     }
     await expect(aside).not.toContainText("local.txt");
@@ -325,6 +427,12 @@ exit 1
       await divider.press("ArrowUp");
       expect((await diff.boundingBox())!.height).toBeLessThan(height);
       await expect(diff.locator("diffs-container")).toContainText(word);
+      // At a narrow split width the reply actions should still share a single row.
+      const controls = chat.getByRole("group", { name: "Chat reply" });
+      const attach = controls.getByRole("button", { name: "Attach context" });
+      const submit = controls.locator('button[type="submit"]');
+      await expect(submit).toBeInViewport();
+      await expect.poll(async () => Math.abs((await attach.boundingBox())!.y - (await submit.boundingBox())!.y)).toBeLessThan(2);
       await page.screenshot({ path: test.info().outputPath("stacked.png") });
       await page.setViewportSize(size);
       await expect(divider).toHaveAttribute("aria-orientation", "vertical");
@@ -343,6 +451,31 @@ exit 1
     await expect(chat.getByRole("button", { name: "Copy response" }).last()).toBeVisible();
     if (!live) {
       await expect(chat.getByText("both files", { exact: true })).toBeVisible();
+      const group = chat.locator("summary").filter({ hasText: "2 commands · 1 search · 1 fetch · 1 read" });
+      const search = chat.getByRole("button", { name: "Find references" });
+      await expect(search).toBeHidden();
+      await group.press("Enter");
+      await expect(search).toBeVisible();
+      await group.press("Enter");
+      for (const kind of ["move", "delete", "think", "switch_mode"]) {
+        await expect(chat.getByRole("button", { name: "Example " + kind })).toBeVisible();
+      }
+      await expect(chat.getByRole("group", { name: "Waiting for index · Unfinished" })).toBeVisible();
+      const failure = chat.getByRole("group", { name: "Check snapshot · Failed" });
+      await expect(failure).toContainText("Check failed");
+      await failure.getByRole("button", { name: "Check snapshot" }).press("Enter");
+      await expect(failure).toContainText("check-log");
+      await expect(failure).toContainText("Check details");
+      await expect(failure.locator("a")).toHaveCount(0);
+      await expect(failure.getByRole("button", { name: "Copy tool output" })).toBeVisible();
+      const edit = chat.getByRole("button", { name: "Update note" });
+      await expect(chat.locator("diffs-container")).toHaveCount(0);
+      await edit.click();
+      await expect(chat.locator("diffs-container")).toContainText("original");
+      await expect(chat.locator("diffs-container")).toContainText(word);
+      await edit.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: test.info().outputPath("tool-details.png") });
+      await edit.click();
       await page.getByRole("button", { name: /^Agent runs\b/ }).click();
       await button("Review changes for demo").click();
       await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -373,6 +506,9 @@ exit 1
       await page.getByRole("dialog").filter({ has: search }).getByRole("button", { name: "src/note.txt", exact: true }).click();
       await expect(chat.getByRole("button", { name: /^Remove src\/note.txt/ })).toBeVisible();
       await chat.getByRole("button", { name: "Model" }).click();
+      await page.getByRole("menuitem", { name: "Refresh from adapter" }).click();
+      await expect(chat.getByText("Loading models…")).toBeHidden();
+      await chat.getByRole("button", { name: "Model" }).click();
       await page.getByRole("menuitemradio", { name: "Custom…" }).click();
       await chat.getByLabel("Custom model").fill("test-model");
     }
@@ -398,7 +534,13 @@ exit 1
       await chat.getByRole("button", { name: "Review follow-up" }).click();
       await approval.getByRole("button", { name: "Confirm" }).click();
       await expect(chat.locator("article").last()).toContainText("Resumed with context");
-      expect(readFileSync(path.join(root, "resumed-args"), "utf8")).toContain("--model\ntest-model\n-c\nmodel_reasoning_effort=medium\nexec\n--json\nresume\n" + session);
+      expect(JSON.parse(readFileSync(path.join(root, "resumed-args"), "utf8"))).toMatchObject([
+        { method: "initialize" }, { method: "session/new" }, { method: "session/prompt", params: { sessionId: session } },
+        { method: "session/set_config_option", params: { configId: "model", value: "test-model" } },
+        { method: "session/set_config_option", params: { configId: "thought_level", value: "medium" } },
+        { method: "session/prompt", params: { sessionId: session } },
+      ]);
+      await expect(chat).not.toContainText("do not duplicate history");
     }
     await expect(chat.locator("article").last()).toContainText("medium");
     await expect(chat.getByRole("button", { name: "Model" })).toBeVisible({ timeout: 90000 });
@@ -428,10 +570,35 @@ exit 1
       await aside.getByRole("button", { name: /new.txt/ }).click();
       await expect(diff.locator("diffs-container")).toContainText(word);
       await expect(aside).not.toContainText("local.txt");
+      if (!keyring) return;
+      await app.evaluate(async ({ safeStorage }, realHome) => {
+        const saved = process.env.HOME;
+        process.env.HOME = realHome;
+        try {
+          if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error("Keyring unavailable");
+        } finally { process.env.HOME = saved; }
+      }, homedir());
+      await chat.getByRole("button", { name: "Session details" }).last().click();
+      await button("Save chat on this device").click();
+      await expect(button("Delete saved chat")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await task.getByRole("button", { name: "Close terminal" }).click();
+      await expect(chat).toBeHidden();
+      await page.getByRole("button", { name: /^Agent runs/ }).first().click();
+      await button("Open chat").click();
+      await expect(chat.locator("article")).toHaveCount(2);
+      await expect(chat).toContainText("Resumed with context");
+      await chat.getByRole("button", { name: "Session details" }).last().click();
+      await button("Delete saved chat").click();
+      await expect(button("Save chat on this device")).toBeVisible();
     }
   } finally {
     if (!page.isClosed()) await page.screenshot({ path: test.info().outputPath("final.png") });
     await app.close();
+    if (keyring) {
+      const { AsyncEntry } = await import("@napi-rs/keyring");
+      await new AsyncEntry("dev.crab.desktop.native", profile).deletePassword();
+    }
     await closeFixtureDaemon(profile);
     rmSync(root, { recursive: true, force: true });
   }

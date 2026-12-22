@@ -4,7 +4,6 @@ import { providerFor, type ModelChoice, type Provider } from "../../services/ter
 import { detach, dragOut } from "../lib/detach";
 import { EditorTerminal, DockControls } from "../components/EditorTerminal";
 import { useAgent, type AgentComposerStore, type LaunchPhase, type Receipt, type Submission } from "../lib/agent-composer";
-import { AgentChat } from "../components/AgentChat";
 import { ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { AgentChanges } from "../components/AgentChanges";
 import { Bot, FileDiff, ExternalLink } from "lucide-react";
@@ -87,7 +86,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { useSyncExternalStore, useContext, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useSyncExternalStore, useContext, useCallback, useEffect, useRef, useState } from "react";
 import type { StartupCommand } from "../lib/terminal-presets";
 import { PresetDropdown } from "../components/PresetDropdown";
 import { PasteConfirmDialog } from "../components/PasteConfirmDialog";
@@ -272,6 +271,8 @@ interface ColdRestoreRequest {
   envValues: Record<string, string>;
 }
 
+// The ACP renderer is only needed when a managed conversation is open.
+const AgentChat = lazy(() => import("../components/AgentChat"));
 const LS_PROFILES_KEY = "crab.termProfiles";
 const LS_HISTORY_KEY = "crab.termHistory";
 const MAX_HISTORY = 50;
@@ -695,7 +696,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const [unreadReports, setUnreadReports] = useState(0);
   const [helpers] = useState(() => new TerminalHelpers(showProgramState, setUnreadReports,
     name => publishToast({ kind: "warning", title: "Inbox full", body: "Check the output of " + name }),
-    () => setRunVersion(value => value + 1)));
+    () => setRunVersion(value => value + 1),
+    () => publishToast({ kind: "error", title: "Could not update encrypted chat history" })));
   const updateProgramState = useCallback((id: string, state?: OscState, detail?: string) => helpers.signal(id, state, detail), [helpers]);
   useEffect(() => helpers.watchWorkflows(repo.repo_id), [helpers, repo.repo_id]);
   useEffect(() => {
@@ -1361,7 +1363,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
             // Pi requires its own live-session approval and acknowledges the steer.
             await send(["steer", target.runId, task]);
           } else {
-            if (!await requestConfirmation("Share with " + target.name + " in " + target.cwd + "?\n" + task + (contents ? "\n" + contents : ""))) {
+            const verb = submission.delivery === "interrupt" ? "Stop the current turn and send to " :
+              submission.delivery === "queue" ? "Queue after the current turn for " : submission.delivery === "steer" ? "Steer " : "Share with ";
+            if (!await requestConfirmation(verb + target.name + " in " + target.cwd + "?\n" + task + (contents ? "\n" + contents : ""))) {
               throw new Error("Sharing cancelled");
             }
             const token = attempt();
@@ -1369,13 +1373,16 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
             if (!prevVisibleRef.current || findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab !== (activeTab ?? owner)) {
               throw new Error("Parent terminal changed");
             }
-            await send(["send", target.runId, task + suffix], undefined, token);
+            if (submission.delivery) {
+              if (!activeTab || !("managedChat" in current) || !current.managedChat) throw new Error("Return to the active conversation");
+              await window.crab.termAgentSteer(activeTab, persistenceKey, task + suffix, { mode: submission.delivery, display: task });
+            } else await send(["send", target.runId, task + suffix], undefined, token);
           }
           if ("tabId" in current && helpers.conversation(current.tabId)) {
-            helpers.note(current.tabId, task, steer);
+            if (!submission.delivery) helpers.note(current.tabId, task, steer);
             if (!activeTab) selectTab(current.tabId);
           }
-        } else await send([target.session ? "resume" : "continue", target.runId, instructions[0]]);
+        } else await send([target.canResumeChat ? "resume" : "continue", target.runId, instructions[0]]);
       } else {
         if (!launch) throw new Error("Missing launch request");
         progress?.("checking");
@@ -1468,6 +1475,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           disposeTabView(tab.id);
           removeTabFromLayout(leaf.id, tab.id);
         }
+      }
+      for (const run of helpers.history) if (run.cwd === path && run.savedChat) {
+        void helpers.saveChat(persistenceKey, run, true).catch(error => publishToast({ kind: "error", title: "Cannot delete saved chat", body: String(error) }));
       }
       helpers.history = helpers.history.filter(item => item.cwd !== path);
       setRunVersion(n => n + 1);
@@ -2678,6 +2688,19 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     : cmdHistory;
   const leaves = getAllLeaves(splitTree);
   const tabs = leaves.flatMap(leaf => leaf.tabs);
+  async function chatHistory(run: AgentRun, action: "save" | "delete" | "open") {
+    try {
+      if (action !== "open") return await helpers.saveChat(persistenceKey, run, action === "delete");
+      if (!foreground) throw new Error("Select a local shell first");
+      const turns = await window.crab.termChatHistory({ owner: persistenceKey, runId: run.runId, cwd: run.cwd, agent: run.agent });
+      if (!turns || !restoreMountedRef.current || !findLeafByTab(splitTreeRef.current, foreground)) return;
+      const tab = helpers.reopen(run, persistenceKey, foreground, turns);
+      setRunReview(undefined);
+      setSplitTree(tree => updateLeaf(tree, activePaneId, leaf => ({ ...leaf, tabs: [...leaf.tabs, tab], activeTab: tab.id })));
+    } catch (error) {
+      publishToast({ kind: "error", title: "Cannot " + action + " chat", body: String(error) });
+    }
+  }
   const runs = hasHelpers || runReview !== undefined ? helpers.runs() : [];
   const tasks = runs.filter((run): run is OpenRun => "tabId" in run);
   const activeTask = tasks.find(task => task.tabId === pane?.activeTab);
@@ -2780,7 +2803,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         onVisit={onVisitTask && (() => { setPeek(undefined); void visitTask(preview); })}
         onReview={() => reviewOpenTask(preview)} />}
       {visible && runReview !== undefined && (
-        <TerminalRuns onReview={reviewOpenTask} onInteractive={(run, other) => void openInteractive(run, activePaneId, other)} onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
+        <TerminalRuns onChat={chatHistory} onReview={reviewOpenTask} onInteractive={(run, other) => void openInteractive(run, activePaneId, other)} onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
           onFocus={focusOpenTab} onVisit={onVisitTask && visitTask}
           reports={reportOwner ? helpers.reports(reportOwner) : []}
           onRead={id => { if (reportOwner) helpers.receive(reportOwner, id); }}
@@ -3311,8 +3334,10 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 onSplitDown={() => splitPane("vertical", leaf.id)}
                 onClose={getAllLeaves(splitTree).length > 1 ? () => removePane(leaf.id) : undefined}
                 onSetActiveTab={selectTab}
-                chat={task && turns && parent && <AgentChat key={task.tabId} run={task} turns={turns} owner={persistenceKey}
-                  composer={!task.interactiveTab && (task.branch || task.state === "running") ? composer : undefined} />}
+                chat={task && turns && parent && <Suspense fallback={<div role="status" className="p-4 text-muted-foreground">Opening conversation…</div>}>
+                  <AgentChat onSave={() => chatHistory(task, task.savedChat ? "delete" : "save")} key={task.tabId} run={task} turns={turns} owner={persistenceKey}
+                    composer={!task.interactiveTab && (task.branch || task.state === "running") ? composer : undefined} />
+                </Suspense>}
                 taskBreadcrumb={task && parent && (toggle => <TaskBreadcrumb toggle={toggle} run={task} parent={parent} interactive={task.tabId !== leaf.activeTab} onInteractive={(run, other) => void openInteractive(run, leaf.id, other)}
                   onVisit={onVisitTask && visitTask} onFocus={focusOpenTab} onSelect={setRunReview} onReview={reviewOpenTask} />)}
                 onRenameTab={renameTab}

@@ -31,6 +31,7 @@ interface Props {
   active?: string | null;
   onFocus: (id: string) => void;
   onPeek: (run: OpenRun) => void;
+  onChat?: (run: Run, action: "delete" | "open") => void;
   onReview: (run: OpenRun) => void;
   onInteractive: (run: Run, other?: DetectedAgent) => void;
   onDisposition?: (id: string, finding: Finding, state: Finding["state"]) => void;
@@ -143,7 +144,7 @@ export function TaskBreadcrumb({ toggle, run, parent, onFocus, onVisit, onSelect
   );
 }
 
-export function TerminalRuns({ repo, tabs, active, onReview, onInteractive, onFocus, onVisit, onPeek, onHandoff, onDisposition, runs: all, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
+export function TerminalRuns({ onChat, repo, tabs, active, onReview, onInteractive, onFocus, onVisit, onPeek, onHandoff, onDisposition, runs: all, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
   const [query, setQuery] = useState("");
   const catalog = useAvailableAgents(!selected && all.some(run => run.state === "exited" && !run.interactiveTab) ? "runs" : undefined);
   const runs = all.filter(run => [repo.label, run.branch, run.name, run.agent, run.parentLabel, run.runId, run.state,
@@ -191,6 +192,10 @@ export function TerminalRuns({ repo, tabs, active, onReview, onInteractive, onFo
             <span className="size-1.5 rounded-full bg-current" />{status}
           </span>
           {open && <Button size="icon-xs" variant="ghost" title={"Peek at " + run.name} onClick={() => onPeek(run)}><Eye /></Button>}
+          {!open && run.savedChat && onChat && <>
+            <Button size="xs" variant="outline" disabled={!canContinue || run.state !== "exited"} onClick={() => onChat(run, "open")}>Open chat</Button>
+            <Button size="xs" variant="ghost" onClick={() => onChat(run, "delete")}>Delete saved chat</Button>
+          </>}
           {run.draft && <Button size="xs" variant="ghost" disabled={!canContinue}
             onClick={() => onContinue?.(run, false, true)}>Clear draft</Button>}
           {run.state === "running" && run.durableId && (

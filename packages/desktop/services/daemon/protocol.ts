@@ -117,8 +117,8 @@ export interface ColdRestoreResumeResult {
 /** Union of all client → daemon requests on the control socket. */
 export type DaemonRequest =
   | { id: string; type: "createOrAttach"; payload: CreateOrAttachPayload }
-  | { id: string; type: "launchAgent"; payload: CreateOrAttachPayload & { agent: import("../terminal-providers").Provider; keepReport?: boolean; args: string[]; command: string } }
-  | { id: string; type: "agentSteer"; payload: { sessionId: string; text: string } }
+  | { id: string; type: "launchAgent" | "launchAcp"; payload: CreateOrAttachPayload & { agent: import("../terminal-providers").Provider; acp?: import("../acp-session").AcpTask; keepReport?: boolean; args: string[]; command: string } }
+  | { id: string; type: "agentSteer"; payload: { sessionId: string; text: string; delivery?: import("../acp-chat").AcpDelivery } }
   | { id: string; type: "agentMessage"; payload: { sessionId: string; text?: string; questionId?: string } }
   | { id: string; type: "agentResult"; payload: { sessionId: string; attach: boolean } }
   | { id: string; type: "write"; payload: { sessionId: string } }

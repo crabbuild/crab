@@ -14,13 +14,13 @@ function effortLabel(level: string) {
   return level === "xhigh" ? "Extra high" : level[0].toUpperCase() + level.slice(1);
 }
 
-export function AgentModelPicker({ store, agent, levels }: {
-  store: AgentComposerStore; agent: Provider; levels: string[];
+export function AgentModelPicker({ store, agent, levels, sessionModels }: {
+  store: AgentComposerStore; agent: Provider; levels: string[]; sessionModels?: { id: string; label: string }[];
 }) {
-  const { model, effort, custom, models } = store.snapshot().choices[agent] ?? {};
+  const { model, effort, custom, models, catalog } = store.snapshot().choices[agent] ?? {};
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
-  const discover = agent === "opencode" || agent === "pi";
+  const discover = !sessionModels && (agent === "opencode" || agent === "pi");
 
   // A catalog can arrive after a provider switch or a custom edit. Merge it
   // into the original provider's current selection without changing the draft.
@@ -29,12 +29,21 @@ export function AgentModelPicker({ store, agent, levels }: {
     store.set({ choices: { ...choices, [agent]: { ...choices[agent], ...patch } } });
   }
   useEffect(() => {
-    if (agent === "codex" && !models) {
+    if (!sessionModels && agent === "codex" && !models) {
       void window.crab.termAgentModels(agent).then(rows => update({ models: rows })).catch(() => setFailed(true));
     }
-  }, [agent, models, store]);
+  }, [agent, models, sessionModels, store]);
 
   function choose(value: string) {
+    if (value === "@acp") {
+      setLoading(true);
+      setFailed(false);
+      void window.crab.termAcpCatalog(agent, model || undefined).then(result => {
+        if (result.models?.length || result.levels?.length) update({ catalog: result });
+        else setFailed(true);
+      }).catch(() => setFailed(true)).finally(() => setLoading(false));
+      return;
+    }
     if (value === "@load") {
       setLoading(true);
       setFailed(false);
@@ -48,8 +57,8 @@ export function AgentModelPicker({ store, agent, levels }: {
     const customModel = value === "@custom";
     update({ custom: customModel, model: customModel ? "" : value || undefined, effort: undefined });
   }
-  const claude = agent === "claude";
-  const options: { id: string; label?: string }[] = claude ? claudeModels : models ?? [];
+  const claude = !sessionModels && !catalog?.models && agent === "claude";
+  const options: { id: string; label?: string }[] = catalog?.models ?? sessionModels ?? (claude ? claudeModels : models ?? []);
   const name = options.find(row => row.id === model)?.label ?? model;
   return <>
     <AgentMenu label="Model" value={custom ? "Custom" : name} icon={Cpu}>
@@ -71,6 +80,8 @@ export function AgentModelPicker({ store, agent, levels }: {
         </DropdownMenuSub>}
         <DropdownMenuRadioItem value="@custom">Custom…</DropdownMenuRadioItem>
       </DropdownMenuRadioGroup>
+      <DropdownMenuItem disabled={loading} title="Start a temporary adapter session outside this repository to check models and effort"
+        onSelect={() => choose("@acp")}><RefreshCw />Refresh from adapter</DropdownMenuItem>
       {discover && <DropdownMenuItem disabled={loading} onSelect={() => choose("@load")}>
         <RefreshCw />{models ? "Refresh models" : "Load models"}
       </DropdownMenuItem>}

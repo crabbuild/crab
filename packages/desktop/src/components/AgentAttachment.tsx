@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { RefreshCw, X } from "lucide-react";
+import { FileDiff, FileText, Paperclip, RefreshCw, TextSelect, X } from "lucide-react";
 import { fileBufferKey } from "../hooks/useFileBuffer";
 import { useFileWatcher, useFileWatcherRoot } from "../hooks/useFileWatcher";
 import { fileBuffers } from "../lib/file-buffer-store";
@@ -55,15 +55,18 @@ export function AgentAttachment({ item, warn, label, store, repo, expanded, prev
     setStatus("");
     preview(!!next && updated.includes(next));
   }
-  return <span className={"inline-flex max-w-full items-center rounded-md border bg-muted " + (warn || status ? "border-warning text-warning" : "")}>
+  const Icon = source?.staged !== undefined ? FileDiff : item.start ? TextSelect : item.path ? FileText : Paperclip;
+  return <span className={"inline-flex max-w-full items-center rounded-lg border " +
+    (warn || status ? "border-warning text-warning" : expanded ? "border-ring/60 bg-accent" : "bg-muted/60")}>
     <Button type="button" variant="ghost" size="xs" className="min-w-0" aria-expanded={expanded}
       title={[source?.root, item.label].filter(Boolean).join(" / ")} onClick={() => preview(!expanded)}>
-      <span className="truncate">{label}</span>{warn && "Sensitive"}{status && " · " + status}
+      <Icon aria-hidden className="text-muted-foreground" />
+      <span className="truncate" dir="rtl"><bdi>{label}</bdi></span>{warn && "Sensitive"}{status && " · " + status}
     </Button>
     {watch && status && <Button type="button" variant="ghost" size="icon-xs" title="Refresh snapshot"
       aria-label={"Refresh " + item.label} onClick={() => void currentSnapshot(watch, item).then(replace)
         .catch(error => store.set({ error: String(error) }))}><RefreshCw /></Button>}
-    <Button type="button" variant="ghost" size="icon-xs" aria-label={"Remove " + item.label}
+    <Button type="button" variant="ghost" size="icon-xs" className="text-muted-foreground" title="Remove attachment" aria-label={"Remove " + item.label}
       onClick={() => replace()}><X /></Button>
   </span>;
 }

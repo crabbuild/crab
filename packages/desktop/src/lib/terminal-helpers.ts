@@ -9,7 +9,8 @@ import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
 import type { DetectedAgent } from "../../services/terminal-agent-command";
 import type { AgentComposerStore, LaunchPhase } from "./agent-composer";
-import type { AgentMessage, AgentResult } from "../../services/terminal-agent-output";
+import type { AcpChat } from "../../services/acp-chat";
+import type { AgentResult } from "../../services/terminal-agent-output";
 import { roles, reviewTask, parseFindings, type Finding, fingerprint, currentFindings, reviewEvidence, integrateRun, isCommit, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
 
@@ -28,10 +29,9 @@ interface Activity {
   shown?: ProgramState | "quiet";
 }
 
-export interface ChatTurn extends ModelChoice {
+export interface ChatTurn extends ModelChoice, AcpChat {
   prompt: string;
   notes?: { at: number; kind: "inbox" | "steer"; text: string }[];
-  messages: AgentMessage[];
 }
 
 interface Helper extends AgentRun, Activity {
@@ -74,8 +74,8 @@ interface Owner {
   isolated?: { focus?: boolean; delegator?: string; head: string; file?: string; source?: AgentRun; sourceRepoId?: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
 }
 
-function record({ role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
-  return { role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode };
+function record({ savedChat, role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
+  return { savedChat, role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode };
 }
 
 export class LaunchDeclined extends Error {}
@@ -113,7 +113,9 @@ export class TerminalHelpers {
     const provider = other ?? providers[agent];
     const same = provider.type === providers[agent].type;
     // OpenCode accepts --variant only on "run", never in its interactive UI.
-    const args = same ? modelArgs(agent, agent === "opencode" ? { model: run.model } : run) : [];
+    // An ACP thought level need not be a valid native CLI flag.
+    const nativeEffort = run.effort && efforts[agent].includes(run.effort) && agent !== "opencode" ? run.effort : undefined;
+    const args = same ? modelArgs(agent, { model: run.model, effort: nativeEffort }) : [];
     if (same && session !== undefined) {
       if (!validSession(session, agent)) throw new Error("Invalid CLI session");
       args.push(resumeFlag[agent], session);
@@ -142,6 +144,7 @@ export class TerminalHelpers {
     private readonly reportsChanged?: (count: number) => void,
     private readonly inboxFull?: (name: string) => void,
     private readonly historyChanged?: () => void,
+    private readonly historyError?: () => void,
   ) {}
 
   private events(parent: string) {
@@ -331,7 +334,14 @@ export class TerminalHelpers {
     if (!job.branch) return;
     const rest = this.history.filter(item => item.runId !== job.runId);
     const active = rest.filter(item => item.durableId && this.owns(item.durableId) && item.exitCode === undefined);
-    this.history = [{ ...record(job), seen: job.seen, originalParentId: job.originalParentId, savedDraft: job.savedDraft }, ...active, ...rest.filter(item => !active.includes(item))].slice(0, runLimit);
+    // Adapter-only values belong to the in-memory conversation. The ledger
+    // is also used for native CLI retries, with a stricter effort vocabulary.
+    const effort = job.effort && efforts[job.agent].includes(job.effort) ? job.effort : undefined;
+    const before = this.history;
+    this.history = [{ ...record(job), effort, seen: job.seen, originalParentId: job.originalParentId, savedDraft: job.savedDraft }, ...active, ...rest.filter(item => !active.includes(item))].slice(0, runLimit);
+    for (const run of before) if (run.savedChat && !this.history.some(r => r.runId === run.runId)) {
+      void window.crab.termChatHistory({ ...run, owner: job.ownerPath }, null).catch(() => this.historyError?.());
+    }
     for (const id of this.findings.keys()) if (!this.history.some(item => item.runId === id)) this.findings.delete(id);
     this.historyChanged?.();
   }
@@ -374,9 +384,13 @@ export class TerminalHelpers {
   runs() {
     // Tab ownership outlives report acknowledgement and stays out of CLI responses.
     const live = Array.from(this.children, ([tabId, job]) => ({
-      ...this.describe(job), finalAnswer: job.finalAnswer, tabId, ownerTabId: job.parent, seen: job.seen,
+      ...this.describe(job), managedChat: !!job.conversation,
+      canResumeChat: job.conversation ? !!job.conversation.at(-1)?.session : !!job.session,
+      finalAnswer: job.finalAnswer, tabId, ownerTabId: job.parent, seen: job.seen,
     })).reverse();
-    return [...live, ...this.retained()].map(run => ({ ...run, interactiveTab: this.interactive.get(run.runId), findings: this.findings.get(run.runId) }));
+    return [...live, ...this.retained()].map(run => ({
+      ...run, canResumeChat: "canResumeChat" in run ? run.canResumeChat : !!run.session,
+      interactiveTab: this.interactive.get(run.runId), findings: this.findings.get(run.runId) }));
   }
 
   // A closed tab can leave a report behind, even after the name is reused.
@@ -557,14 +571,17 @@ export class TerminalHelpers {
       try {
         if (action !== "run") {
           if (!retained || (args.length !== 3 && !(action === "retry" && args.length === 4))) throw new Error("Choose a retained run ID from history and supply a new task");
-          if (action === "resume" && !retained.session) throw new Error("No CLI session was recorded. Use continue for a fresh task.");
+          // ACP IDs are opaque. Only reuse them inside the originating open
+          // chat, never as CLI arguments or keys in the persistent ledger.
+          const chatSession = owner.composer && followUp?.[1].conversation?.at(-1)?.session;
+          if (action === "resume" && !retained.session && !chatSession) throw new Error("No CLI session was recorded. Use continue for a fresh task.");
           this.continuing.add(retained.runId);
           if (action === "retry" && (retained.exitCode === undefined || runOutcome(retained) === "done" ||
               !retained.tip || this.reports(id).some(report => report.runId === retained?.runId))) {
             throw new Error("Retry requires a failed run with a verified tip. Read any pending report first.");
           }
           const model = args[3] ? ["--model", args[3]] : [];
-          const next = await this.run(id, [action, "--bg", "--name", retained.name, ...model, retained.agent, text], owner, retained);
+          const next = await this.run(id, [action, "--bg", "--name", retained.name, ...model, retained.agent, text], owner, retained, chatSession);
           if (followUp) owner.remove?.(followUp[0]);
           return next;
         }
@@ -814,7 +831,7 @@ export class TerminalHelpers {
     }
   }
 
-  private async run(parent: string, args: string[], owner: Owner, retained?: AgentRun) {
+  private async run(parent: string, args: string[], owner: Owner, retained?: AgentRun, chatSession?: string) {
     const [, bg, flag, name, ...rest] = args;
     if (bg !== "--bg" || flag !== "--name" || !name || !/^[a-zA-Z0-9][\w-]{0,31}$/.test(name) || name === "parent") {
       throw new Error("Expected run --bg --name <name> [--worktree <branch>|--shared] [--model <model>] [--effort <level>] <provider> <task>");
@@ -827,7 +844,7 @@ export class TerminalHelpers {
     if (durable && !retained) rest.shift();
     const keepReport = retained?.keepReport || (durable && rest[0] === "--keep-report") || undefined;
     if (keepReport && !retained) rest.shift();
-    const session = args[0] === "resume" ? retained?.session : undefined;
+    const session = args[0] === "resume" ? chatSession ?? retained?.session : undefined;
     const shared = rest[0] === "--shared";
     if (durable && shared) throw new Error("Durable helpers require an isolated worktree");
     if (durable && this.history.filter(run => run.durableId && run.exitCode === undefined && this.owns(run.durableId)).length >= runLimit) {
@@ -856,7 +873,7 @@ export class TerminalHelpers {
         !task.trim() || task.length > 600 || /[\p{Cc}\p{Bidi_Control}]/u.test(task)) {
       throw new Error("Choose a provider from capabilities --json and quote a task of up to 600 characters");
     }
-    if (effort !== undefined && !efforts[agent].includes(effort)) throw new Error("Unsupported effort for " + providers[agent].name);
+    if (effort !== undefined && !(owner.composer ? modelName.test(effort) : efforts[agent].includes(effort))) throw new Error("Unsupported effort for " + providers[agent].name);
     if (!shared && !retained) branch ??= agent + "/" + suffix;
     const check = () => {
       if (owner.controller.signal.aborted && owner.progress) throw new LaunchDeclined("Launch cancelled");
@@ -876,7 +893,8 @@ export class TerminalHelpers {
       branch ? window.crab.getCapabilities(owner.repoId) : undefined,
       direct && retained ? verifyRun(owner.repoId, retained) : undefined,
     ]);
-    if (agents && !installedProviders(agents).includes(agent)) throw new Error(agent + " CLI unavailable");
+    if (agents && !owner.composer && !installedProviders(agents).includes(agent)) throw new Error(agent + " CLI unavailable");
+    if (agents && owner.composer && !agents.some(a => a.type === providers[agent].type && a.acp)) throw new Error("ACP adapter unavailable");
     if (branch && !capabilities?.canWorktree) throw new Error("Worktrees unavailable");
     let base = retained?.base;
     let cwd = retained ? retained.cwd : shared ? owner.root : owner.root.replace(/[\\/]+$/, "") + "-crab-" + suffix;
@@ -888,8 +906,9 @@ export class TerminalHelpers {
         branch ? "New pointer-only worktree" : "Shared checkout including local changes";
       const options = [model, effort && effort + " effort"].filter(Boolean).join(" · ");
       const label = providers[agent].name + (options ? " (" + options + ")" : "");
-      const permissions = durable ? "This task keeps running after Desktop closes. The agent can receive messages and return one report on exit." : agent === "claude"
-        ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
+      const permissions = durable ? "This task keeps running after Desktop closes. The agent can receive messages and return one report on exit."
+        : owner.composer ? "The ACP agent may request permission for tools during this task."
+        : agent === "claude" ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
         : providers[agent].name + " uses its configured permissions and provider.";
       const retention = keepReport ? "\nSave the final report locally until read. It may contain sensitive data." : "";
       let remember = false;
@@ -941,23 +960,25 @@ export class TerminalHelpers {
       owner.progress?.("starting");
       const context = owner.attachments ? await attachmentInstruction(owner.repoId, owner.attachments, owner.contextId) : "";
       check();
+      const runId = retained?.runId ?? "@" + crypto.randomUUID();
       const { id } = await window.crab.termSpawn({
         cwd, ownerPath: owner.ownerPath, sessionType: durable ? "daemon" : "in-process",
-        helper: { agent, task: task + context, model, effort, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
+        helper: { agent, ...(owner.composer && { acp: true, conversationId: runId }), task: task + context, model, effort, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
       });
       if (owner.controller.signal.aborted || (source?.delegator && !owner.foreground())) {
         await window.crab.termKill(id);
         throw new Error("Parent terminal closed");
       }
       const startedAt = Date.now();
-      const job: Helper = { reviewOf, role, delegatorTab: source?.delegator, delegatedBy: source?.delegator ? source.source?.runId : undefined, runId: retained?.runId ?? "@" + crypto.randomUUID(), agent, model, effort, startedAt,
+      const job: Helper = { reviewOf, role, delegatorTab: source?.delegator, delegatedBy: source?.delegator ? source.source?.runId : undefined, runId, agent, model, effort, startedAt,
         tasks: retained?.tasks, taskBase: taskBase ?? base, keepReport, ownerPath: owner.ownerPath,
-        lastActivityAt: startedAt, parent, originalParentId: durable ? retained?.originalParentId ?? parent : undefined, parentLabel: owner.parentLabel?.slice(0, 100), name, cwd, branch, base, session, reported: false,
+        lastActivityAt: startedAt, parent, originalParentId: durable ? retained?.originalParentId ?? parent : undefined, parentLabel: owner.parentLabel?.slice(0, 100), name, cwd, branch, base, session: validSession(session, agent) ? session : undefined, reported: false,
         ...(durable ? { durableId: id, parentId: parent } : {}) };
       if (owner.composer) {
         // The previous tab is removed after a successful follow-up. Carry
         // turns across that handoff, never into the persisted run ledger.
         const previous = retained && [...this.children.values()].find(child => child.runId === retained.runId);
+        job.savedChat = previous?.savedChat;
         job.conversation = [...previous?.conversation?.slice(-7) ?? [], { prompt: task, model, effort, messages: [] }];
       }
       this.findings.delete(job.runId);
@@ -973,9 +994,31 @@ export class TerminalHelpers {
     }
   }
 
+  async saveChat(owner: string, run: AgentRun, remove: boolean) {
+    const job = [...this.children.values()].find(item => item.runId === run.runId);
+    const record = this.history.find(item => item.runId === run.runId);
+    if (!record || !remove && (!job?.conversation || job.exitCode === undefined)) throw new Error("Select a completed chat");
+    await window.crab.termChatHistory({ owner, cwd: run.cwd, runId: run.runId, agent: run.agent }, remove ? null : job!.conversation);
+    record.savedChat = !remove;
+    if (job) job.savedChat = !remove;
+    this.historyChanged?.();
+  }
+
+  reopen(run: AgentRun, ownerPath: string, parent: string, conversation: ChatTurn[]) {
+    if (this.continuing.has(run.runId) || [...this.children.values()].some(item => item.runId === run.runId) ||
+        !this.history.some(item => item.runId === run.runId && item.savedChat && item.startedAt === run.startedAt) ||
+        run.exitCode === undefined || !conversation.length) throw new Error("Conversation changed");
+    const id = "term-a-" + crypto.randomUUID();
+    const job: Helper = { ...run, ownerPath, parent, conversation, lastActivityAt: run.startedAt };
+    this.children.set(id, job);
+    return helperTab(id, job);
+  }
+
   restore(run: AgentRun, parent: string, result: AgentResult, ownerPath: string) {
     const id = run.durableId!;
     const job: Helper = { ...run, mail: result.mail, draft: run.savedDraft, ownerPath, reported: false, parent, parentId: parent, session: result.session ?? run.session, lastActivityAt: Date.now() };
+    // Reattached tasks can be waiting on a live ACP permission request.
+    if (result.acp) job.conversation = [{ prompt: run.name, model: run.model, effort: run.effort, ...result.acp }];
     this.remember(job);
     this.children.set(id, job);
     if (result.exitCode === undefined) {
@@ -1007,7 +1050,7 @@ export class TerminalHelpers {
     job.output = result?.output;
     job.finalAnswer = code === 0 ? result?.finalAnswer : undefined;
     const turn = job.conversation?.at(-1);
-    if (turn) turn.messages = result?.messages ?? (job.finalAnswer ? [{ at: Date.now(), kind: "assistant", text: job.finalAnswer }] : []);
+    if (turn && result?.acp) Object.assign(turn, result.acp);
     job.session = result?.session ?? job.session;
     // A successful final answer cannot acknowledge an unread parent message
     // or undo a failed tool call. Keep the report available for review.
@@ -1022,6 +1065,7 @@ export class TerminalHelpers {
     }
     this.events(job.parent).send({ type: "exit", name: job.name, runId: job.runId, branch: job.branch, reported: job.reported, exitCode: code, messagingFailed: job.messagingFailed, messageFailure: job.messageFailure });
     this.remember(job);
+    if (job.savedChat && job.conversation) void this.saveChat(job.ownerPath, job, false).catch(() => this.historyError?.());
     job.wake?.();
     this.inbox.delete(id);
     return runOutcome(job);
