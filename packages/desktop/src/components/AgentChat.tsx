@@ -1,5 +1,5 @@
 import {
-  Archive, ArchiveX, ArrowDown, Bot, ChartPie, ChevronsDownUp, CircleAlert, CircleX,
+  Archive, ArchiveX, ArrowDown, Bot, ChartPie, Check, ChevronsDownUp, CircleAlert, CircleX,
   FolderSearch, Info, ListChecks, Loader2, MessagesSquare, ShieldCheck, ShieldQuestion, ShieldX,
   Square, SquareTerminal, TriangleAlert, X,
 } from "lucide-react";
@@ -9,7 +9,8 @@ import "@hafbit/acp-components-react/styles.css";
 import type { ToolCall, ToolKind } from "@agentclientprotocol/sdk";
 import type { AcpChat } from "../../services/acp-chat";
 import { Answer, Content, Disclosure, ToolDetails } from "./AgentContent";
-import { AgentTurn } from "./AgentTurn";
+import { useEffectiveTheme } from "@/hooks/useEffectiveTheme";
+import { AgentTurn, UserMessage } from "./AgentTurn";
 import type { ChatTurn } from "@/lib/terminal-helpers";
 import type { OpenRun } from "./TerminalRuns";
 import { AgentComposer } from "./AgentComposer";
@@ -109,12 +110,11 @@ function ToolActivity({ tool, session, running, approval, open, onOpen }: {
   const unfinished = !running && (status === "pending" || status === "in_progress");
   const label = approval ? "Approval" : unfinished ? "Unfinished" : { pending: "Queued", in_progress: "Running", completed: "Done", failed: "Failed" }[status];
   const error = status === "failed" && !open && content?.slice().reverse().find(part => part.type === "content" && part.content.type === "text");
-  return <div className="acp-activity acp-tool overflow-hidden rounded-md border bg-card" role="group" aria-label={title + " · " + label}>
+  return <div className="acp-activity acp-tool overflow-hidden rounded-lg" data-state={label} data-open={open} role="group" aria-label={title + " · " + label}>
     <ToolCallCard sessionId={session ?? null} toolCall={{ toolCallId: tool.toolCallId, title, kind: kind ?? "other",
       status: approval ? "pending" : unfinished ? undefined : status }} expanded={open} onExpandedChange={onOpen} />
-    <span className={"pointer-events-none absolute right-8 top-0 flex h-[30px] items-center gap-1 text-[11px] " +
-      (status === "failed" ? "text-destructive" : unfinished ? "text-warning" : "text-muted-foreground")}>
-      {unfinished && <TriangleAlert size={12} aria-hidden />}{label}
+    <span aria-hidden className="pointer-events-none absolute right-8 top-0 flex h-8 items-center gap-1 text-[11px]">
+      {label === "Done" ? <Check size={14} /> : label}
     </span>
     {error && error.type === "content" && error.content.type === "text" &&
       <p className="truncate px-3 pb-2 text-xs text-destructive select-text">{error.content.text}</p>}
@@ -131,9 +131,10 @@ function Messages({ chat, notes, running }: { chat: AcpChat; notes: ChatTurn["no
   let groupedUntil = 0;
   return <>{rows.map((item, i) => {
     if (i < groupedUntil) return null;
-    if (!("sessionUpdate" in item)) return <div key={i} className="ml-auto w-fit max-w-[88%] rounded-xl rounded-br-sm bg-muted px-3 py-2 select-text">
-      <p className="text-xs text-muted-foreground">{"state" in item ? { queued: "Queued", failed: "Not sent", sent: "Sent" }[item.state] : item.kind === "steer" ? "Steering" : "Sent to inbox"}</p><p>{item.text}</p>
-    </div>;
+    if (!("sessionUpdate" in item)) return <UserMessage key={i}
+      state={"state" in item ? { queued: "Queued", failed: "Not sent", sent: "Sent" }[item.state] : item.kind === "steer" ? "Steering" : "Sent to inbox"}>
+      {item.text}
+    </UserMessage>;
     switch (item.sessionUpdate) {
       case "tool_call": {
         // Never fold a failure, approval, edit or running call into a completed group.
@@ -243,22 +244,26 @@ export default function AgentChat({ run, turns, owner, composer, onSave }: {
   const form = running && live.form;
   const permission = running && live.permission;
   const answer = (option = "") => permission && window.crab.termWrite(tabId, permission.id + ":" + option);
+  const theme = useEffectiveTheme();
+  const stop = running && <Button type="button" size="icon-xs" variant="secondary" className="rounded-full text-foreground hover:bg-destructive/10 hover:text-destructive"
+    title="Stop agent" onClick={() => void window.crab.termWrite(tabId, "\x03").catch(() => setStopError(true))}>
+    <Square className="fill-current" />
+  </Button>;
   return <PlatformContext.Provider value={platform}><I18nProvider>
-    <section aria-label="Agent conversation" data-acp-theme={document.documentElement.classList.contains("dark") ? "dark" : "light"} className="agent-chat relative flex min-h-0 min-w-0 flex-1 flex-col bg-background text-[13px]">
-    <div ref={scroll} tabIndex={0} className="min-h-0 flex-1 overflow-auto overscroll-contain focus-visible:outline-none"
+    <section aria-label="Agent conversation" data-acp-theme={theme} className="agent-chat relative flex min-h-0 min-w-0 flex-1 flex-col bg-background text-[13px]">
+    <div ref={scroll} tabIndex={0} className="min-h-0 flex-1 overflow-auto overscroll-contain focus-visible:outline-offset-[-2px]"
       onScroll={event => {
         const el = event.currentTarget;
         follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 32;
         setBehind(!follow.current);
       }}>
-      <div className="mx-auto max-w-3xl space-y-6 px-4 py-3 leading-5 [overflow-wrap:anywhere]">
+      <div className="mx-auto max-w-[46rem] space-y-7 px-4 py-5 leading-[1.65] [overflow-wrap:anywhere]">
         {turns.map((turn, index) => {
           const { prompt, notes, model, effort } = turn;
           const last = index === turns.length - 1;
           const chat = last && running ? live : turn;
           return <AgentTurn key={index} agent={agent} prompt={prompt} model={model} effort={effort} actions={<div className="flex items-center gap-1">
-            {last && running && <Button size="icon-xs" variant="ghost" aria-label="Stop agent" title="Stop agent"
-              onClick={() => void window.crab.termWrite(tabId, "\x03").catch(() => setStopError(true))}><Square /></Button>}
+            {last && !composer && !permission && !form && stop}
             <SessionDetails chat={chat} save={last && !running && run.branch ? onSave : undefined} saved={run.savedChat} />
           </div>}>
             <Messages chat={chat} notes={notes} running={last && running} />
@@ -274,35 +279,37 @@ export default function AgentChat({ run, turns, owner, composer, onSave }: {
         })}
       </div>
     </div>
-    <div className="relative mx-auto flex max-h-[70%] w-full max-w-3xl flex-col px-3">
-      {permission && <div key={permission.id} role="group" aria-label="Tool permission" className="mb-2 max-h-72 overflow-auto rounded-lg border bg-card p-2.5">
-        <p className="mb-1 flex items-center gap-2 text-xs font-medium"><ShieldQuestion size={14} className="text-warning" />Permission required</p>
-        <div className="mb-2 select-text [overflow-wrap:anywhere]">
+    <div className="relative mx-auto flex max-h-[70%] w-full max-w-[46rem] flex-col px-3">
+      {permission && <div key={permission.id} role="group" aria-label="Tool permission" className="mx-1 mb-3 max-h-72 overflow-auto rounded-xl border border-input bg-card px-3 py-2 shadow-sm">
+        <div className="mb-1 flex items-center gap-2 text-xs font-semibold"><ShieldQuestion size={16} className="text-warning" />Permission required
+          <div className="ml-auto">{stop}</div>
+        </div>
+        <div className="mb-1 select-text [overflow-wrap:anywhere]">
           <p className="whitespace-pre-wrap">{permission.title}</p>
           {permission.warning && <Notice severity="warning" title={permission.warning} />}
           {!!(permission.locations?.length || permission.content?.length || permission.execution) && <ToolDetails tool={permission} />}
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {permission.options.map(option => {
             const Icon = option.kind.startsWith("allow") ? ShieldCheck : ShieldX;
-            return <Button key={option.optionId} size="xs" variant="outline" className="h-auto min-h-7 max-w-full whitespace-normal [overflow-wrap:anywhere]"
+            return <Button key={option.optionId} size="xs" variant={option.kind === "allow_once" ? "default" : "outline"} className="h-auto min-h-7 max-w-full whitespace-normal [overflow-wrap:anywhere]"
               onClick={() => void answer(option.optionId)}><Icon />{option.name}{option.kind.endsWith("_always") && <span className="rounded bg-muted px-1 text-[11px] text-muted-foreground">Persistent</span>}</Button>;
           })}
-          <Button size="xs" variant="ghost" onClick={() => void answer()}><X />Cancel</Button>
+          <Button size="xs" variant="ghost" className="ml-auto" onClick={() => void answer()}><X />Cancel</Button>
         </div>
       </div>}
       {stopError && running && <Notice severity="error" title="Could not stop the agent. Check the terminal connection." />}
-      {form && <AgentQuestion key={form.id} form={form} answer={value => window.crab.termWrite(tabId, form.id + ":" + value)} />}
-      {composer && !permission && !form && <AgentComposer store={composer.forChat(run)} inline={run} session={running ? live : turns.at(-1)} />}
-      {behind && !form && !permission && <Button size="icon-xs" title="Latest message" className="absolute -top-8 left-1/2 -translate-x-1/2 rounded-full shadow motion-safe:hover:-translate-y-0.5"
+      {form && <AgentQuestion key={form.id} form={form} stop={stop} answer={value => window.crab.termWrite(tabId, form.id + ":" + value)} />}
+      {composer && !permission && !form && <AgentComposer store={composer.forChat(run)} inline={run} stop={stop} session={running ? live : turns.at(-1)} />}
+      {behind && !form && !permission && <Button size="icon-xs" title="Latest message" className="absolute -top-9 left-1/2 -translate-x-1/2 rounded-full border-input shadow-md"
         onClick={() => { if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; }}><ArrowDown /></Button>}
     </div>
   </section></I18nProvider></PlatformContext.Provider>;
 }
 
-function AgentQuestion({ form, answer }: { form: NonNullable<AcpChat["form"]>; answer: (value: string) => void }) {
+function AgentQuestion({ form, answer, stop }: { stop: React.ReactNode; form: NonNullable<AcpChat["form"]>; answer: (value: string) => void }) {
   const [error, setError] = useState("");
-  return <form className="mb-2 max-h-80 space-y-3 overflow-auto rounded-lg border bg-card p-3 text-xs [overflow-wrap:anywhere]"
+  return <form className="mx-1 mb-3 max-h-80 space-y-3 overflow-auto rounded-xl border border-input bg-card p-3 text-xs shadow-sm [overflow-wrap:anywhere]"
     aria-label="Agent question" onSubmit={e => {
       e.preventDefault();
       const data = new FormData(e.currentTarget);
@@ -324,10 +331,12 @@ function AgentQuestion({ form, answer }: { form: NonNullable<AcpChat["form"]>; a
       if (json.length > 32000) return setError("Shorten your answers before sending.");
       answer(json);
     }}>
-    <p className="flex gap-2 font-medium"><MessagesSquare size={14} className="shrink-0" />{form.message}</p>
+    <div className="flex items-center gap-2 text-[13px] font-semibold"><MessagesSquare size={16} className="shrink-0 text-info" />{form.message}
+      <div className="ml-auto">{stop}</div>
+    </div>
     <p className="text-muted-foreground">Answers go to the agent. Never enter passwords or access tokens.</p>
     {form.fields.map(({ key, label, description, required, type, min, max, initial, choices }) => {
-      const attrs = { name: key, required, className: "block w-full rounded-md border bg-background p-1.5" };
+      const attrs = { name: key, required, className: "block w-full rounded-md border border-input bg-background p-2" };
       return <label key={key} className="block space-y-1">
         <span>{label}{required ? " *" : ""}</span>
         {description && <span className="block text-muted-foreground">{description}</span>}
@@ -342,7 +351,7 @@ function AgentQuestion({ form, answer }: { form: NonNullable<AcpChat["form"]>; a
           <input {...attrs} type="number" step={type === "integer" ? 1 : "any"} min={min} max={max} defaultValue={String(initial ?? "")} />}
       </label>;
     })}
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert" className="text-destructive">{error}</p>}
     <div className="flex items-center justify-end gap-2">
       <Button type="button" size="xs" variant="ghost" onClick={() => answer("")}>Cancel</Button>
       <Button type="button" size="xs" variant="outline" onClick={() => answer("decline")}>Decline</Button>

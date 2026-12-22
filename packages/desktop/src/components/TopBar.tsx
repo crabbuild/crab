@@ -338,7 +338,8 @@ export function TopBar({
           {quick ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
         </Button>}
         {activeRepo?.path && !activeRepo.is_remote && !activeRepo.deferred && <Button variant="ghost" size="icon-xs"
-          title="Open agent composer" aria-label="Open agent composer"
+          title={navigator.platform?.includes("Mac") ? "Open agent composer · ⌘L for editor context" : "Open agent composer · Ctrl+L for editor context"}
+          aria-label="Open agent composer"
           onClick={() => window.dispatchEvent(new Event("crab:open-composer"))}><Bot /></Button>}
         <TerminalSplitButton
           repoId={activeRepo?.repo_id}

@@ -4,14 +4,22 @@ import { providers, type ModelChoice, type Provider } from "../../services/termi
 import type { AgentComposerStore } from "../lib/agent-composer";
 import { Button } from "./ui/button";
 
+export function UserMessage({ children, state }: { children: string; state?: string }) {
+  return <div aria-label="You" className="ml-auto w-fit max-w-[88%] select-text rounded-2xl rounded-br-md bg-info/10 px-3.5 py-2.5">
+    {state && <p className="mb-0.5 text-xs font-medium text-muted-foreground">{state}</p>}
+    <p className="whitespace-pre-wrap">{children}</p>
+  </div>;
+}
+
 export function AgentTurn({ agent, prompt, model, effort, actions, children }: ModelChoice & {
   agent: Provider; prompt: string; actions?: ReactNode; children: ReactNode;
 }) {
-  return <article className="min-w-0 space-y-1.5">
-    <p aria-label="You" className="mb-3 ml-auto w-fit max-w-[88%] select-text whitespace-pre-wrap rounded-xl rounded-br-sm bg-muted px-3 py-2">{prompt}</p>
-    <div className="flex min-h-7 items-center gap-2 text-xs">
-      <Bot aria-hidden size={16} /><strong className="font-medium">{providers[agent].name}</strong>
-      <span className="truncate text-muted-foreground">{[model, effort].filter(Boolean).join(" · ")}</span>
+  return <article className="min-w-0 space-y-2">
+    <UserMessage>{prompt}</UserMessage>
+    <div className="flex min-h-7 items-center gap-2 pt-1.5 text-xs">
+      <span className="grid size-6 shrink-0 place-items-center rounded-lg bg-muted"><Bot aria-hidden size={15} /></span>
+      <strong className="shrink-0 font-semibold">{providers[agent].name}</strong>
+      <span className="truncate text-muted-foreground" title={model}>{[model, effort].filter(Boolean).join(" · ")}</span>
       {actions && <div className="ml-auto shrink-0">{actions}</div>}
     </div>
     {children}
@@ -32,7 +40,7 @@ export function AgentLaunchProgress({ store }: { store: AgentComposerStore }) {
     : "Opening terminal…";
   return <section aria-label="Agent conversation"
     className="absolute inset-0 z-[1] overflow-auto bg-background text-[13px]">
-    <div className="mx-auto max-w-3xl p-4 leading-5 [overflow-wrap:anywhere]">
+    <div className="mx-auto max-w-[46rem] px-4 py-5 leading-[1.65] [overflow-wrap:anywhere]">
       <AgentTurn agent={agent} model={model} effort={effort} prompt={instructions[0]}>
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <span role="status" className="flex items-center gap-2"><Loader2 size={13} className="motion-safe:animate-spin" />{status}</span>

@@ -25,13 +25,14 @@
 
 .agent-chat .acp-activity > div:first-child {
   margin: 0;
-  background: rgb(var(--card));
+  background: transparent;
 }
 .agent-chat .acp-activity button[aria-expanded],
 .agent-chat .acp-disclosure > summary {
-  min-height: 30px;
-  padding: 5px 9px;
+  min-height: 32px;
+  padding: 6px 8px;
   gap: 8px;
+  border-radius: var(--acp-radius-md);
   cursor: pointer;
   transition: background-color 120ms ease-out;
 }
@@ -45,22 +46,37 @@
 }
 .agent-chat .acp-disclosure > summary::-webkit-details-marker { display: none; }
 .agent-chat .acp-disclosure[open] > summary > svg:last-child { transform: rotate(90deg); }
-.agent-chat .acp-disclosure[open] > summary { border-bottom: 1px solid rgb(var(--border)); }
+.agent-chat .acp-disclosure[open] > summary { box-shadow: 0 1px rgb(var(--border) / 0.6); }
+
+/* Adjacent tools read as one activity list. Keep the SDK's kind icon and
+   disclosure control, with a single status in the right-hand column. */
+.agent-chat :is(.acp-tool, .acp-disclosure) + :is(.acp-tool, .acp-disclosure) { margin-top: 2px; }
+.agent-chat .acp-tool {
+  position: relative;
+  color: rgb(var(--muted-foreground));
+}
+.agent-chat .acp-tool[data-open="true"] { background: rgb(var(--card)); }
+.agent-chat .acp-tool[data-state="Done"] > span { color: rgb(var(--success)); }
+.agent-chat .acp-tool[data-state="Running"] > span { color: rgb(var(--info)); }
+.agent-chat .acp-tool:is([data-state="Unfinished"], [data-state="Approval"]) > span { color: rgb(var(--warning)); }
+.agent-chat .acp-tool[data-state="Failed"] { background: rgb(var(--destructive) / 0.06); }
+.agent-chat .acp-tool[data-state="Failed"] > span { color: rgb(var(--destructive)); }
+.agent-chat .acp-tool > div:first-child { border: 0; }
+.agent-chat .acp-tool button[aria-expanded] > span:first-child { display: none; }
+.agent-chat .acp-tool button[aria-expanded] > span:nth-last-child(2) {
+  padding-right: 68px;
+  font-weight: 500;
+}
+.agent-chat .acp-tool[data-state="Done"] button[aria-expanded] > span:nth-last-child(2) { padding-right: 20px; }
+.agent-chat .acp-tool button[aria-expanded="true"] > span:nth-last-child(2) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.agent-chat .acp-tool > div:nth-child(n+2) { color: rgb(var(--foreground)); }
 
 @media (prefers-reduced-motion: reduce) {
   .agent-chat *, .agent-chat *::before, .agent-chat *::after {
     transition-duration: 0s !important;
     animation: none !important;
   }
-}
-
-.agent-chat .acp-tool { position: relative; }
-.agent-chat .acp-tool > div:first-child { border: 0; }
-.agent-chat .acp-tool button[aria-expanded] > span:nth-last-child(2) {
-  padding-right: 76px;
-  font-weight: 500;
-}
-.agent-chat .acp-tool button[aria-expanded="true"] > span:nth-last-child(2) {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }

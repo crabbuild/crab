@@ -1,3 +1,4 @@
+import { FileDiff, Files, FolderOpen, Shapes } from "lucide-react";
 import { suggested } from "../lib/agent-context";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { rpc } from "../ipc";
@@ -13,6 +14,8 @@ export async function changeSnapshot(repo: OpenRepo, path: string, staged: boole
   if (!patch) throw new Error("No text patch available for " + path);
   return { [origin]: { ...snapshotOrigin(repo), staged }, repository: repo.label, label: (staged ? "Staged · " : "Unstaged · ") + path, path, text: patch };
 }
+
+const categories = { Files, Symbols: Shapes, Changes: FileDiff, Collections: FolderOpen };
 
 type Choice = { label: string; source: ContextSource };
 export function AgentContextPicker({ store, repos, close, literal }: {
@@ -83,6 +86,9 @@ export function AgentContextPicker({ store, repos, close, literal }: {
       if (tab === "Symbols") {
         const local = repo.repo_id === store.repo.repo_id ? await workspace.symbols?.() ?? [] : [];
         const result: Choice[] = local.filter(item => matches(item.label)).map(item => ({ label: item.label, source: () => item }));
+        // Local matches can be attached while the language servers search the rest of the checkout.
+        if (!active || !query.trim()) return result;
+        if (result.length) setChoices([...result]);
         const root = repo.path!.replaceAll("\\", "/").replace(/\/$/, "") + "/";
         const { searchWorkspaceSymbols } = await import("../lib/lsp-workspace-symbols");
         for (const symbol of await searchWorkspaceSymbols(query, 60, repo.path!)) {
@@ -112,11 +118,11 @@ export function AgentContextPicker({ store, repos, close, literal }: {
     void store.open(source);
     close();
   }
-  return <div className="grid min-w-0 gap-2 border-y py-2">
-    <div className="flex flex-wrap gap-1">
-      {["Files", "Symbols", "Changes", "Collections"].map(name =>
-        <Button key={name} type="button" size="xs" variant={tab === name ? "secondary" : "ghost"}
-          aria-pressed={tab === name} onClick={() => { setTab(name); setError(""); setQuery(""); }}>{name}</Button>)}
+  return <div className="grid min-w-0 gap-2 py-1">
+    <div className="flex flex-wrap gap-0.5 text-muted-foreground">
+      {Object.entries(categories).map(([name, Icon]) =>
+        <Button key={name} type="button" size="xs" variant="ghost" className="px-1.5 aria-pressed:bg-accent aria-pressed:text-foreground"
+          aria-pressed={tab === name} onClick={() => { setTab(name); setError(""); setQuery(""); }}><Icon aria-hidden />{name}</Button>)}
     </div>
     {tab === "Collections" ? <>
       <div className="flex gap-1">
@@ -135,7 +141,7 @@ export function AgentContextPicker({ store, repos, close, literal }: {
         }}>Delete</Button>
       </div>)}
     </> : <>
-      {repos.length > 1 && <select className="min-w-0 bg-card" aria-label="Source repository" value={repoId}
+      {repos.length > 1 && <select className="h-8 min-w-0 truncate rounded-md border border-input bg-background px-2" aria-label="Source repository" value={repoId}
         onChange={e => { setRepoId(e.target.value); setError(""); }}>
         {repos.map(r => <option key={r.repo_id} value={r.repo_id}>{r.label} · {r.path}</option>)}
       </select>}
@@ -155,7 +161,7 @@ export function AgentContextPicker({ store, repos, close, literal }: {
           }
         }}
         onChange={e => setQuery(e.target.value)} />
-      <div ref={results} className="max-h-40 overflow-auto">
+      <div ref={results} className="min-w-0 max-h-40 overflow-auto">
         {error || (!repo ? "Repository closed" : !choices ? "Searching…" : !choices.length ? "No matches" :
           choices.slice(0, 60).map(({ label, source }, i) => <Button type="button" key={i} id={"context-option-" + i} className="flex w-full justify-start"
             size="xs" variant={index === i ? "secondary" : "ghost"} onClick={() => attach(source)}><span className="truncate">{label}</span></Button>))}

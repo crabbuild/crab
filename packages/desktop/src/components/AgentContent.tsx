@@ -22,32 +22,32 @@ export const Answer = memo(function Answer({ text, output = false }: { text: str
     const timer = setTimeout(() => setCopy(undefined), 1800);
     return () => clearTimeout(timer);
   }, [copy]);
-  return <div className="group/answer relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-1">
+  return <div className="group/answer relative grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-1">
     {output ? <pre className="select-text whitespace-pre-wrap font-mono text-xs">{text}</pre> :
-      <Streamdown className="prose-review !text-[13px] select-text [overflow-wrap:anywhere] [&_li]:my-1 [&_p]:my-1"
+      <Streamdown className="prose-review min-w-0 overflow-x-auto py-0.5 !text-[13px] select-text [overflow-wrap:anywhere] [&_li]:my-1"
         mode="static" skipHtml rehypePlugins={[]} components={markdown}>
         {text}
       </Streamdown>}
     <Button variant="ghost" size="icon-xs" aria-label={label} title={copy ?? label}
-      className="text-muted-foreground opacity-50 transition-opacity group-hover/answer:opacity-100 hover:text-foreground focus-visible:opacity-100" onClick={() => void navigator.clipboard.writeText(text)
+      className="text-muted-foreground motion-safe:transition-opacity [@media(hover:hover)]:opacity-0 group-hover/answer:opacity-100 focus-visible:opacity-100" onClick={() => void navigator.clipboard.writeText(text)
         .then(() => setCopy("Copied"), () => setCopy("Copy failed"))}>
       {copy === "Copied" ? <Check /> : <Copy />}
     </Button>
-    {copy && <span role="status" className="col-span-2 text-right text-xs text-muted-foreground">{copy}</span>}
+    {copy && <span role="status" className="pointer-events-none absolute right-8 top-0 rounded-md border bg-card px-2 py-1 text-xs shadow-sm">{copy}</span>}
   </div>;
 });
 
 export function Disclosure({ icon: Icon, label, detail, children, open }: {
   icon: LucideIcon; label: string; detail?: string; children: React.ReactNode; open?: boolean;
 }) {
-  return <details open={open} className="acp-disclosure overflow-hidden rounded-md border bg-card text-xs">
+  return <details open={open} className="acp-disclosure overflow-hidden rounded-lg text-xs open:bg-card">
     <summary className="flex list-none items-center">
       <Icon size={14} aria-hidden className="shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1 truncate font-medium" title={label}>{label}</span>
       {detail && <span className="text-muted-foreground">{detail}</span>}
       <ChevronRight size={14} aria-hidden className="shrink-0 text-muted-foreground motion-safe:transition-transform" />
     </summary>
-    <div className="max-h-64 space-y-1 overflow-auto px-3 py-2 select-text">{children}</div>
+    <div className="max-h-64 space-y-1 overflow-auto px-2 py-2 select-text">{children}</div>
   </details>;
 }
 
@@ -71,7 +71,7 @@ export function Content({ block }: { block: ContentBlock }) {
 // The shared card treats every content block as text. Dispatch ACP content in
 // wire order and mount the repository diff viewer only for an expanded edit.
 export function ToolDetails({ tool }: { tool: DisplayTool }) {
-  return <div className="max-h-64 space-y-2 overflow-auto overscroll-contain border-t px-3 py-2 text-xs select-text [overflow-wrap:anywhere]">
+  return <div className="max-h-64 space-y-2 overflow-auto overscroll-contain border-t border-border/60 px-3 py-2.5 text-xs select-text [overflow-wrap:anywhere]">
     {tool.name && tool.name !== tool.title && <code className="text-muted-foreground">{tool.name}</code>}
     {tool.execution && <div className="space-y-1">
       {tool.execution.command && tool.execution.command !== tool.title && <code className="block whitespace-pre-wrap">{tool.execution.command}</code>}

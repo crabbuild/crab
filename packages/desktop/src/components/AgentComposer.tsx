@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ArrowUp, ArrowUpRight, Bot, ChevronDown, ChevronsDownUp, GitBranch, LayoutTemplate, Loader2, Paperclip, Plus, SlidersHorizontal, SquarePlus, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { ArrowUp, ArrowUpRight, Bot, ChevronDown, ChevronsDownUp, GitBranch, LayoutTemplate, ListEnd, Loader2, Paperclip, Plus, SlidersHorizontal, SquarePlus, X } from "lucide-react";
 import { preloadTerminal } from "./TerminalKeepAlive";
 import { AgentMenu } from "./AgentMenu";
 import { DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem } from "./ui/dropdown-menu";
@@ -19,13 +19,20 @@ import { Checkbox } from "./ui/checkbox";
 import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
 
+const deliveries = {
+  queue: "Queue after turn",
+  steer: "Steer now",
+  interrupt: "Interrupt and send",
+  inbox: "Send to inbox",
+};
+
 export function ContextActions({ source, instruction, target, onCompose, task, prepare, label = "Ask Agent" }: {
   task?: TerminalPresetContext["task"]; prepare?: () => void;
   source: ContextSource; instruction?: string; target?: string; label?: string; onCompose?: () => void;
 }) {
   const store = useAgent();
   if (!store) return null;
-  return <div className="inline-flex items-center gap-0.5">
+  return <div className="inline-flex items-center">
     <Button type="button" variant="ghost" size="xs" onClick={() => {
       prepare?.();
       const preset = task && { task, selection: currentSelection(store.repo.repo_id) };
@@ -35,6 +42,7 @@ export function ContextActions({ source, instruction, target, onCompose, task, p
     }}>
       <Bot />{label}
     </Button>
+    <span className="mx-0.5 h-3 w-px bg-border" />
     <Button type="button" size="icon-xs" variant="ghost" title="Add to Agent Context" aria-label="Add to Agent Context"
       onClick={() => {
         const reply = target && !onCompose ? store.visibleReply(target) : undefined;
@@ -43,10 +51,10 @@ export function ContextActions({ source, instruction, target, onCompose, task, p
   </div>;
 }
 
-export function AgentComposer({ store, activate, inline, session }: {
+export function AgentComposer({ store, activate, inline, session, stop }: {
   store: AgentComposerStore; session?: import("../../services/acp-chat").AcpChat;
 } & (
-  { activate: () => void; inline?: undefined } | { inline: Destination; activate?: undefined }
+  { activate: () => void; inline?: undefined; stop?: never } | { inline: Destination; activate?: undefined; stop?: ReactNode }
 )) {
   const draft = useSyncExternalStore(store.subscribe, store.snapshot);
   const { open, focus, loading, items, instructions, target, pending, targets } = draft;
@@ -57,7 +65,7 @@ export function AgentComposer({ store, activate, inline, session }: {
   const { durable = false, steer = false, provider: agent } = draft;
   const selected = inline ?? targets.find(run => run.runId === target);
   const running = selected?.state === "running";
-  const [delivery, setDelivery] = useState<"queue" | "interrupt" | "steer" | "inbox">("queue");
+  const [delivery, setDelivery] = useState<keyof typeof deliveries>("queue");
   const managed = inline && running && selected.managedChat;
   const mode = delivery === "steer" && !session?.steering ? "queue" : delivery;
   const choice = (!target || inline && !running) && agent ? draft.choices[agent] : undefined;
@@ -192,13 +200,13 @@ export function AgentComposer({ store, activate, inline, session }: {
     <AgentContextPicker store={store} repos={repos} close={closePicker} literal={literal ? insertLiteral : undefined} />
   </>;
   const settings = canSkip && <Button type="button" size="icon-xs" variant="ghost" title="Run options" aria-expanded={options}
-    className={options || durable || draft.name ? "bg-accent" : ""} onClick={() => setOptions(!options)}><SlidersHorizontal /></Button>;
+    className={options || durable || draft.name || direct ? "bg-accent text-foreground" : "text-muted-foreground"} onClick={() => setOptions(!options)}><SlidersHorizontal /></Button>;
   const disabled = !!pending || !!loading || !valid || (target ? !selected : !agent || !available?.includes(agent));
   const spinner = pending && <Loader2 aria-hidden className="motion-safe:animate-spin" />;
   return <aside data-agent-reply={!!inline || undefined} data-agent-composer={(!inline && open) || undefined} data-agent-tray={!open || undefined}
     role={inline ? "group" : open ? "dialog" : "region"} aria-label={inline ? "Chat reply" : open ? title : "Agent context tray"} aria-modal={open && !inline ? false : undefined}
-    className={(inline ? "min-h-0 overflow-auto px-1 pb-2 pt-1 text-xs " : "absolute bottom-8 right-3 z-30 max-h-[calc(100%-3rem)] max-w-[calc(100%-1.5rem)] overflow-auto rounded-lg border bg-card text-xs shadow-xl " +
-      (open ? "w-[28rem] " : "flex items-center gap-1 p-1 ")) + (dragging ? "ring-2 ring-ring" : "")}
+    className={(inline ? "min-h-0 overflow-auto px-1 pb-3 pt-1 text-xs " : "absolute bottom-8 right-3 z-30 max-h-[calc(100%-3rem)] max-w-[calc(100%-1.5rem)] overflow-auto rounded-xl border border-input bg-card text-xs shadow-xl " +
+      (open ? "w-[30rem] " : "flex items-center gap-1 p-1 ")) + (dragging ? "ring-2 ring-ring" : "")}
     onDragOver={e => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; setDragging(true); }}
     onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
     onDrop={e => {
@@ -226,14 +234,14 @@ export function AgentComposer({ store, activate, inline, session }: {
     {!open ? <>
       <Button variant="ghost" size="xs" aria-label="Expand agent composer" onClick={() => void store.open()}>
         <Bot /><span className="max-w-40 truncate">{selected?.name ?? receipt?.name ?? "Agent"}</span>
-        <Paperclip />{loading ? "…" : items.length}
+        {(loading || items.length > 0) && <><Paperclip />{loading ? "…" : items.length}</>}
       </Button>
       <CompareTasks batch={draft.batch} targets={targets} repoId={store.repo.repo_id} />
       <Button variant="ghost" size="icon-xs" aria-label="Dismiss context tray" onClick={() => store.set({ tray: false })}><X /></Button>
     </> : <>
-    {!inline && <header className="flex items-center gap-1 px-2 py-1.5 text-muted-foreground">
-      <strong className="ml-1 shrink-0 text-foreground">{title}</strong>
-      <span className="ml-1 truncate">{store.repo.label}</span>
+    {!inline && <header className="flex items-center gap-1 px-2.5 py-2 text-muted-foreground">
+      <strong className="ml-0.5 flex shrink-0 items-center gap-1.5 font-semibold text-foreground"><Bot size={15} aria-hidden />{title}</strong>
+      <span className="ml-1 truncate" title={store.repo.label}>{store.repo.label}</span>
       <label className="relative ml-auto flex min-w-0 max-w-[45%] items-center gap-1 rounded-md px-1.5 py-1 focus-within:ring-1 focus-within:ring-ring hover:bg-accent"
         title={target ? "Agent session" : "New session in an isolated worktree"}>
         <GitBranch size={13} className="shrink-0" /><span className="truncate">{destination}</span>
@@ -250,7 +258,7 @@ export function AgentComposer({ store, activate, inline, session }: {
         onClick={() => store.newTask()}><Plus /></Button>
       <Button variant="ghost" size="icon-xs" title="Hide agent composer" onClick={minimize}><ChevronDown /></Button>
     </header>}
-    <form className={inline ? "" : "grid min-w-0 gap-2 px-2 pb-2"} onSubmit={e => { e.preventDefault(); submit(); }}
+    <form className={inline ? "" : "grid min-w-0 gap-2 px-3 pb-3"} onSubmit={e => { e.preventDefault(); submit(); }}
       onKeyDown={e => {
         const quickReply = (inline || direct) && target && e.target === input.current && !picker && !e.shiftKey && !e.altKey;
         if (inline && e.key === "Enter" && e.target instanceof HTMLInputElement) {
@@ -262,7 +270,7 @@ export function AgentComposer({ store, activate, inline, session }: {
         }
       }}>
       <fieldset disabled={!!pending} className="grid min-w-0 gap-2">
-        {!!items.length && <div className="flex flex-wrap items-center gap-1 px-1">
+        {!!items.length && <div className="flex max-h-28 flex-wrap items-center gap-1.5 overflow-y-auto p-0.5">
           {items.map((item, i) => {
             const root = item[origin]?.root;
             const name = shared[i].repository;
@@ -276,10 +284,10 @@ export function AgentComposer({ store, activate, inline, session }: {
           <span className="break-all font-mono text-muted-foreground">{items[preview][origin]?.root}</span>
           <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2">{items[preview].text}</pre></>}
         {!inline && context}
-        {instructions.map((instruction, i) => <div key={i} className="grid min-w-0 rounded-lg border bg-background focus-within:border-ring/70">
+        {instructions.map((instruction, i) => <div key={i} className={"grid min-w-0 rounded-xl border border-input motion-safe:transition-colors focus-within:border-ring/70 focus-within:shadow-sm " + (inline ? "bg-card" : "bg-background")}>
           <Textarea ref={i ? undefined : input} required aria-label={inline ? "Agent reply" : i ? "Parallel task " + (i + 1) : "Agent task"}
             className={"w-full border-0 bg-transparent px-3 text-[13px] leading-5 focus-visible:ring-0 " +
-              (inline ? "max-h-32 min-h-9 resize-none py-2 [field-sizing:content]" : "resize-y py-3")}
+              (inline ? "max-h-32 min-h-10 resize-none py-2.5 [field-sizing:content]" : "max-h-[40vh] resize-y py-3")}
             placeholder={inline ? running ? "Message agent…" : inline.canResumeChat ? "Ask a follow-up… Type @ for context" : "Continue in worktree… Type @ for context" : target ? direct ? "Reply… Enter to send, Shift+Enter for a new line" : "Reply or type @ for context…" : "Describe the task or type @ for context…"} rows={inline ? 1 : target ? 2 : parallel ? 3 : 4} value={instruction}
             onKeyDown={e => { if (e.key === "@" && !e.nativeEvent.isComposing && !/\S$/.test(instruction.slice(0, e.currentTarget.selectionStart))) {
               e.preventDefault();
@@ -287,7 +295,7 @@ export function AgentComposer({ store, activate, inline, session }: {
               setPicker(true);
             } }}
             onChange={e => store.set({ instructions: instructions.map((t,j) => j === i ? e.target.value : t) })} />
-          <div className="flex flex-wrap items-center gap-0.5 px-1.5 pb-1 text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-0.5 px-1.5 pb-1.5 text-muted-foreground">
             {inline ? <Popover open={picker} onOpenChange={value => value ? setPicker(true) : closePicker()}>
               <PopoverTrigger asChild><Button type="button" size="icon-xs" variant="ghost" title="Attach context" aria-label="Attach context"><Paperclip /></Button></PopoverTrigger>
               <PopoverContent side="top" align="start" collisionPadding={8} className="max-h-[70vh] w-[min(26rem,90vw)] overflow-auto p-2 text-xs"
@@ -311,24 +319,32 @@ export function AgentComposer({ store, activate, inline, session }: {
             {inline && !running && session?.commands?.some(command => command.name === "compact") &&
               <Button type="button" size="icon-xs" variant="ghost" title="Compact context" disabled={!!instructions[0] || !!items.length}
                 onClick={() => { store.set({ instructions: ["/compact"] }); input.current?.focus(); }}><ChevronsDownUp /></Button>}
+            {inline && <span className="mx-1 h-3.5 w-px bg-border" />}
             {inline && !running && <AgentModelPicker store={store} agent={inline.agent} levels={levels} sessionModels={session?.models} />}
-            {managed && <select aria-label="Message delivery" className="h-6 max-w-40 rounded bg-transparent px-1 text-xs text-muted-foreground"
-              value={mode} onChange={e => setDelivery(e.target.value as typeof delivery)}>
-              <option value="queue">Queue after turn</option>
-              {session?.steering && <option value="steer">Steer now</option>}
-              <option value="interrupt">Interrupt and send</option>
-              <option value="inbox">Send to inbox</option>
-            </select>}
+            {managed && <label className="relative flex h-7 items-center gap-1 rounded-md px-1.5 hover:bg-accent hover:text-foreground focus-within:ring-1 focus-within:ring-ring">
+              <ListEnd size={14} aria-hidden />
+              <span aria-hidden className="delivery-label">{deliveries[mode]}</span>
+              <span aria-hidden className="delivery-short capitalize">{mode}</span>
+              <select aria-label="Message delivery" className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                value={mode} onChange={e => setDelivery(e.target.value as typeof delivery)}>
+                {Object.entries(deliveries).map(([id, label]) => id === "steer" && !session?.steering ? null :
+                  <option key={id} value={id}>{label}</option>)}
+              </select>
+              <ChevronDown size={12} aria-hidden />
+            </label>}
             {inline && settings}
-            <div className="ml-auto flex flex-wrap items-center gap-3 pr-1.5 text-[11px] tabular-nums">
+            <div className="ml-auto flex flex-wrap items-center gap-2.5 text-[11px] tabular-nums">
               {!inline && !i && !!size && <span title="Attachments">{size.toLocaleString()} B · ~{Math.ceil(contents!.length / 4).toLocaleString()} tokens</span>}
               {(!inline || tasks[i].length > 500) && <span className={tasks[i].length > 600 ? "text-destructive" : ""}>{tasks[i].length}/600</span>}
             </div>
-            {inline && <Button type="submit" variant="default" size="icon-xs" className="rounded-full" title={action} aria-label={action}
-              disabled={disabled} aria-busy={!!pending}>{spinner || <ArrowUp />}</Button>}
+            {inline && <div className="flex items-center gap-1">
+              {stop}
+              <Button type="submit" variant="default" size="icon-xs" className="rounded-full disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100" title={action} aria-label={action}
+                disabled={disabled} aria-busy={!!pending}>{spinner || <ArrowUp />}</Button>
+            </div>}
           </div>
         </div>)}
-        {options && canSkip && <div className="grid gap-2 rounded-md border p-2">
+        {options && canSkip && <div className="grid gap-2.5 rounded-lg bg-muted/60 p-3">
           {provider && <label className="flex cursor-pointer items-center gap-2">
             <Checkbox checked={!!direct} onCheckedChange={v => store.setDirectLaunch(provider, v === true)} />
             Skip confirmation for {providers[provider].name} tasks and follow-ups in this repository
@@ -361,10 +377,10 @@ export function AgentComposer({ store, activate, inline, session }: {
         {invalidModel && <p role="alert" className="text-destructive">Enter a model ID starting with a letter or number. Use letters, numbers, dots, underscores, slashes, colons or hyphens.</p>}
         {invalidEffort && <p role="alert" className="text-destructive">Choose an effort supported by this model.</p>}
         {(loading || ((!receipt || !target) && draft.status)) ? <span role="status">{loading ? "Reading context…" : draft.status}</span> : null}
-        {!inline && <footer className="flex min-w-0 flex-wrap items-center gap-1">
+        {!inline && <footer className="flex min-w-0 flex-wrap items-center gap-0.5 pt-0.5">
           {!target && <>
             {!available ? "Checking installed agents…" : !available.length ? "Install an ACP adapter (codex-acp or claude-agent-acp), or open a native terminal preset." : <>
-              <AgentMenu label="Agent provider" icon={Bot} value={agent && providers[agent].name}>
+              <AgentMenu label="Agent provider" chevron icon={Bot} value={agent && providers[agent].name}>
                 <DropdownMenuLabel>Agent provider</DropdownMenuLabel>
                 <DropdownMenuRadioGroup value={agent} onValueChange={id => {
                   if (!isProvider(id)) return;
@@ -376,12 +392,13 @@ export function AgentComposer({ store, activate, inline, session }: {
                 {nativeOnly.length > 0 && <DropdownMenuLabel>Terminal only · ACP adapter required</DropdownMenuLabel>}
                 {nativeOnly.map(id => <DropdownMenuItem disabled key={id}>{providers[id].name}</DropdownMenuItem>)}
               </AgentMenu>
-              <span className="h-4 w-px bg-border" />
+              <span className="mx-1 h-3.5 w-px bg-border" />
               {agent && <AgentModelPicker key={agent} store={store} agent={agent} levels={levels} />}
             </>}
           </>}
           {settings}
-          <Button className="ml-auto" variant="default" size="xs" type="submit" aria-busy={!!pending} disabled={disabled}>
+          <Button className="ml-auto rounded-lg" variant="default" size="sm" type="submit"
+            title={action + (navigator.platform?.includes("Mac") ? " (⌘Enter)" : " (Ctrl+Enter)")} aria-busy={!!pending} disabled={disabled}>
             {pending && direct ? target ? "Sending…" : "Launching…" : action}
             {spinner || <ArrowUpRight />}
           </Button>

@@ -202,6 +202,8 @@ exit 1
       await expect(chat.getByLabel("Agent reply")).toBeVisible();
       if (!live) {
         await expect(chat.getByLabel("Message delivery")).toHaveValue("queue");
+        const controls = chat.getByRole("group", { name: "Chat reply" });
+        await expect(controls.getByRole("button", { name: "Stop agent" })).toBeInViewport();
         await chat.getByLabel("Agent reply").fill("Queue this task");
         await chat.getByRole("button", { name: "Review message" }).click();
         const confirm = page.getByRole("alertdialog");
@@ -425,6 +427,12 @@ exit 1
       await divider.press("ArrowUp");
       expect((await diff.boundingBox())!.height).toBeLessThan(height);
       await expect(diff.locator("diffs-container")).toContainText(word);
+      // At a narrow split width the reply actions should still share a single row.
+      const controls = chat.getByRole("group", { name: "Chat reply" });
+      const attach = controls.getByRole("button", { name: "Attach context" });
+      const submit = controls.locator('button[type="submit"]');
+      await expect(submit).toBeInViewport();
+      await expect.poll(async () => Math.abs((await attach.boundingBox())!.y - (await submit.boundingBox())!.y)).toBeLessThan(2);
       await page.screenshot({ path: test.info().outputPath("stacked.png") });
       await page.setViewportSize(size);
       await expect(divider).toHaveAttribute("aria-orientation", "vertical");
