@@ -364,9 +364,11 @@ impl Epoch<'_> {
         operation: u8,
         rows: usize,
         value: &T,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<projection::ProjectionAck> {
         let kind = match operation {
-            projection::OP_REFS => crate::metrics::ProjectionBatchKind::Refs,
+            projection::OP_REFS | projection::OP_PROMOTE_WITH_REFS => {
+                crate::metrics::ProjectionBatchKind::Refs
+            }
             projection::OP_LAYER => crate::metrics::ProjectionBatchKind::Layers,
             _ => return Err(crate::Error::Config("invalid projection batch operation")),
         };
@@ -382,7 +384,6 @@ impl Epoch<'_> {
             payload,
         )
         .await
-        .map(|_| ())
     }
 }
 
@@ -455,10 +456,13 @@ async fn build_epoch(
         cancellation,
     )
     .await;
-    if let Err(error) = result {
-        let _ = epoch.apply(projection::OP_SUPERSEDE).await;
-        return Err(error);
-    }
+    let last_refs = match result {
+        Ok(rows) => rows,
+        Err(error) => {
+            let _ = epoch.apply(projection::OP_SUPERSEDE).await;
+            return Err(error);
+        }
+    };
 
     let latest = read_snapshot(store, layout).await?;
     let unchanged = latest.journal.transactions.is_empty()
@@ -470,7 +474,18 @@ async fn build_epoch(
         epoch.apply(projection::OP_SUPERSEDE).await?;
         return Ok(None);
     }
-    match epoch.apply(projection::OP_PROMOTE).await? {
+    let ack = if last_refs.is_empty() {
+        epoch.apply(projection::OP_PROMOTE).await?
+    } else {
+        epoch
+            .send(
+                projection::OP_PROMOTE_WITH_REFS,
+                last_refs.len(),
+                &last_refs,
+            )
+            .await?
+    };
+    match ack {
         projection::ProjectionAck::Ready { pending } => Ok(Some(pending)),
         _ => Err(crate::Error::Config(
             "projection promotion returned an invalid acknowledgement",
@@ -530,19 +545,22 @@ async fn build_epoch_contents(
     layers: &[projection::LayerSlot],
     index: Option<&(SplitCommitGraph, PathStateReader)>,
     cancellation: &CancellationToken,
-) -> crate::Result<()> {
-    let refs = reference_rows(snapshot)?;
+) -> crate::Result<Vec<projection::RefRow>> {
+    // Hold one bounded batch for the promotion after the origin recheck.
+    // Larger snapshots still stream the earlier batches at the same limit.
+    let mut refs = reference_rows(snapshot)?;
+    let split = refs.len().saturating_sub(1) / REF_BATCH * REF_BATCH;
+    let last_refs = refs.split_off(split);
     for batch in refs.chunks(REF_BATCH) {
         epoch.send(projection::OP_REFS, batch.len(), &batch).await?;
     }
-    let Some((graph, reader)) = index else {
-        return Ok(());
-    };
-    // Ready layers are shared with earlier epochs; only the rest are read.
-    for position in (0..layers.len()).filter(|position| !layers[*position].ready) {
-        import_layer(store, graph, reader, epoch, layers, position, cancellation).await?;
+    if let Some((graph, reader)) = index {
+        // Ready layers are shared with earlier epochs.
+        for position in (0..layers.len()).filter(|position| !layers[*position].ready) {
+            import_layer(store, graph, reader, epoch, layers, position, cancellation).await?;
+        }
     }
-    Ok(())
+    Ok(last_refs)
 }
 
 /// One projected row, sized before it joins a batch.
@@ -674,6 +692,7 @@ async fn import_layer(
     epoch
         .send(projection::OP_LAYER, layer_rows(&batch), &batch)
         .await
+        .map(drop)
 }
 
 fn layer_rows(batch: &projection::LayerBatch) -> usize {
@@ -781,7 +800,7 @@ async fn read_snapshot(
 pub(crate) async fn open_view(
     layout: &StoreLayout<Store>,
 ) -> crate::Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
-    let (capture, indexes) = capture(layout).await?;
+    let (capture, indexes) = capture(layout, None).await?;
     Ok(capture
         .git_view(super::GIT_VIEW_LIMITS)
         .await?
@@ -790,6 +809,7 @@ pub(crate) async fn open_view(
 
 pub(super) async fn capture(
     layout: &StoreLayout<Store>,
+    recent: Option<&crab_metadata::capsule_protocol::CommittedActivations>,
 ) -> crate::Result<(
     crab_read::capsule_protocol::CapsuleRepositoryCapture,
     Option<crab_metadata::capsule_protocol::BrowseIndexes>,
@@ -798,7 +818,7 @@ pub(super) async fn capture(
         let root = crab_metadata::capsule_protocol::load_root(layout)
             .await
             .map_err(metadata_error)?;
-        crab_read::capsule_protocol::CapsuleRepositoryCapture::from_root(layout.clone(), root)
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(layout.clone(), root, recent)
             .await
             .map_err(crate::Error::from)
     };

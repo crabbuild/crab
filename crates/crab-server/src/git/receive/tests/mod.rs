@@ -1252,3 +1252,408 @@ async fn exercise(server: Arc<Server>, branch: &str) {
     server.finish_maintenance().await.unwrap();
     server.shutdown_runtimes().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_publication_batch_is_invisible_until_the_shared_commit() {
+    exercise_group(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_publication_batch_recovers_a_whole_decision_after_owner_loss() {
+    exercise_group(true).await;
+}
+
+async fn exercise_group(recover: bool) {
+    use crate::cells::directory::IdentityKey;
+    use crate::cells::repository::{git_publication as cell, push_attribution, recent_pushes};
+    use crab_metadata::capsule_protocol::{Capsule, CapsuleRefEdit, CapsuleTransaction};
+    use crab_write::capsule_protocol::{open_root, prepare_publication};
+    use uuid::Uuid;
+
+    let (store, hold) = hold_activation_commit();
+    let mut server = catalogued_server(StorageRoot::memory(store, "batch")).await;
+    let repo = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    let client = server.cells().unwrap();
+    let proof = client.repository_owner(repo.id).await.unwrap();
+    let epoch = proof.epoch;
+    Arc::get_mut(&mut server)
+        .unwrap()
+        .route_test_repository_owners(proof.node);
+    let cancel = CancellationToken::new();
+    let base = open_root(&repo.layout).await.unwrap();
+    let mut decisions = Vec::new();
+    let mut plans = Vec::new();
+    let mut prepared_moves = Vec::new();
+    for i in 1..=4 {
+        let branch = format!("refs/heads/topic-{i}");
+        let old = format!("{:040x}", i + 10);
+        let initial = CapsuleTransaction::new(
+            base.record().digest(),
+            vec![CapsuleRefEdit::new(
+                branch.clone(),
+                None,
+                Some(old.clone()),
+                None,
+            )],
+        )
+        .unwrap();
+        let capsule = Capsule::build(&initial, Vec::new(), Vec::new()).unwrap();
+        crab_write::capsule_protocol::publish(&repo.layout, base.clone(), &initial, capsule)
+            .await
+            .unwrap();
+        let edit = CapsuleRefEdit::new(branch, Some(old), Some(format!("{i:040x}")), None);
+        let plan = blake3::hash(Uuid::now_v7().as_bytes()).to_hex().to_string();
+        let transaction =
+            CapsuleTransaction::for_plan_attempt(base.record().digest(), &plan, vec![edit])
+                .unwrap();
+        let capsule = Capsule::build(&transaction, Vec::new(), Vec::new()).unwrap();
+        let prepared = prepare_publication(&repo.layout, base.clone(), &transaction, capsule)
+            .await
+            .unwrap();
+        decisions.push(cell::Decision {
+            policy: Some(cell::PolicyVersion {
+                protections: 0,
+                rulesets: 0,
+            }),
+            attempt: Uuid::now_v7(),
+            epoch,
+            placement: repo.identity.placement_generation(),
+            update: cell::Update::Capsule(prepared.coordinated_publication().unwrap()),
+            materialized: false,
+            billing_owner: None,
+            billing_acknowledged_at_ms: None,
+            billing_sequence: None,
+            billing_activation: None,
+        });
+        plans.push((plan, transaction));
+        prepared_moves.push(prepared);
+    }
+    let actor = IdentityKey {
+        issuer: "fixture".into(),
+        subject: "writer".into(),
+    };
+    let version = |index: usize| push_attribution::RefVersion {
+        epoch: base.record().root().ref_epoch().to_owned(),
+        transaction: plans[index].1.id().unwrap(),
+    };
+    let member = |index: usize| {
+        let reference = format!("refs/heads/topic-{}", index + 1);
+        let edit = &plans[index].1.edits()[0];
+        cell::Member {
+            hints: cell::Hints {
+                recent: Some(recent_pushes::RecordInput {
+                    actor: actor.clone(),
+                    intent: recent_pushes::Intent {
+                        plan: plans[index].0.clone(),
+                        branches: vec![recent_pushes::Branch {
+                            name: reference.clone(),
+                            oid: edit.new_oid().unwrap().to_owned(),
+                        }],
+                    },
+                }),
+                attribution: Some(push_attribution::Attribution {
+                    publication: version(index),
+                    authority: None,
+                    actor: [7; 32],
+                    predecessors: BTreeMap::from([(reference.clone(), None)]),
+                }),
+            },
+            transaction: plans[index].1.clone(),
+            decision: decisions[index].clone(),
+        }
+    };
+    let recent = async || {
+        client
+            .query::<recent_pushes::List>(repo.id, None, actor.clone())
+            .await
+            .unwrap()
+            .output
+    };
+    let pins = async || {
+        crab_coordination::PublicationPin::displaced(
+            repo.store.inner(),
+            repo.layout.global_prefix(),
+            repo.id,
+            epoch + 1,
+        )
+        .await
+        .unwrap()
+    };
+    let pending = async || {
+        client
+            .query::<cell::GetPending>(repo.id, None, ())
+            .await
+            .unwrap()
+            .output
+            .pending
+    };
+    let mut stale = vec![member(0), member(1)];
+    stale[0].decision.policy = Some(cell::PolicyVersion {
+        protections: 1,
+        rulesets: 0,
+    });
+    assert!(
+        !client
+            .command::<cell::DecideBatch>(repo.id, crate::app::mutation_identity().unwrap(), stale)
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(recent().await.is_empty());
+    let mut mismatched = member(0);
+    mismatched.hints.attribution.as_mut().unwrap().publication = version(1);
+    assert!(
+        client
+            .command::<cell::DecideBatch>(
+                repo.id,
+                crate::app::mutation_identity().unwrap(),
+                vec![mismatched]
+            )
+            .await
+            .is_err()
+    );
+    assert!(pending().await.is_empty());
+    if recover {
+        assert!(
+            client
+                .command::<cell::DecideBatch>(
+                    repo.id,
+                    crate::app::mutation_identity().unwrap(),
+                    (0..3).map(member).collect()
+                )
+                .await
+                .unwrap()
+                .output
+        );
+        let group = pending().await;
+        let id = group[1].attempt;
+        for (attempts, retired) in [
+            (vec![id], None),
+            (
+                group.iter().map(|m| m.attempt).collect(),
+                Some(Uuid::now_v7()),
+            ),
+        ] {
+            assert!(
+                client
+                    .command::<cell::Finish>(
+                        repo.id,
+                        crate::app::mutation_identity().unwrap(),
+                        cell::Completion::Published { attempts, retired }
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(pending().await, group);
+        }
+        for completion in [
+            cell::Completion::Materialized(id),
+            cell::Completion::PinsRetired(id),
+            cell::Completion::GroupMaterialized(vec![id]),
+            cell::Completion::GroupPinsRetired(group.iter().map(|m| m.attempt).collect()),
+        ] {
+            client
+                .command::<cell::Finish>(
+                    repo.id,
+                    crate::app::mutation_identity().unwrap(),
+                    completion,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(pending().await, group);
+        assert!(
+            client
+                .query::<cell::BillingPosition>(repo.id, None, ())
+                .await
+                .unwrap()
+                .output
+                .is_none()
+        );
+        assert!(
+            !client
+                .command::<cell::DecideBatch>(
+                    repo.id,
+                    crate::app::mutation_identity().unwrap(),
+                    (1..4).map(member).collect()
+                )
+                .await
+                .unwrap()
+                .output
+        );
+        super::fence::recover(&server, &repo, &cancel)
+            .await
+            .unwrap();
+    } else {
+        let leases = crab_remote::publication::acquire_leases(
+            &repo.store,
+            &repo.layout,
+            ["refs/heads/topic-1".to_owned()],
+            crab_remote::publication::LeaseOptions::renewing(super::publish::TTL),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let writers = &leases.gc_writers();
+        let submit = |candidate: Option<(
+            cell::Member,
+            crab_write::capsule_protocol::PreparedCapsulePublication,
+        )>,
+                      lose_lease: bool| {
+            repo.git_batches.prepare().run(
+                &server,
+                &repo,
+                &cancel,
+                move |ticket, _, scope| async move {
+                    let (candidate, prepared) = candidate.ok_or(super::ReceiveError::Locked)?;
+                    if lose_lease {
+                        scope.cancel();
+                    }
+                    Ok(ticket.submit(candidate, prepared, writers.clone()).await?)
+                },
+            )
+        };
+        let mut moves = prepared_moves.into_iter();
+        let mut proposal = |i| Some((member(i), moves.next().unwrap()));
+        let turn = repo.git_publication.lock().await;
+        hold.arm();
+        let (first, denied, second, third, cancelled, (), ()) = tokio::join!(
+            biased;
+            submit(proposal(0), false),
+            submit(None, false),
+            submit(proposal(1), false),
+            submit(proposal(2), false),
+            submit(proposal(3), true),
+            async { drop(turn) },
+            async {
+                hold.reached().await;
+                let accepted = pending().await;
+                assert_eq!(accepted.len(), 3);
+                let protected = pins().await;
+                assert_eq!(protected.len(), 1);
+                assert_eq!(protected[0].attempt, accepted[0].attempt);
+                let view = repo.open_ref_view().await.unwrap();
+                for i in 1..=4 {
+                    assert_eq!(view.refs().get(&format!("refs/heads/topic-{i}")), Some(&format!("{:040x}", i+10)));
+                }
+                hold.resume();
+            },
+        );
+        assert!(first.unwrap() && second.unwrap() && third.unwrap());
+        assert!(matches!(denied, Err(super::ReceiveError::Locked)));
+        assert!(!cancelled.unwrap());
+        leases.release().await;
+    }
+    assert!(pending().await.is_empty());
+    super::fence::recover(&server, &repo, &cancel)
+        .await
+        .unwrap();
+    assert!(pins().await.is_empty());
+    let recorded = recent().await;
+    assert_eq!(recorded.len(), 3);
+    for (i, (plan, _)) in plans.iter().enumerate() {
+        assert_eq!(recorded.iter().any(|intent| intent.plan == *plan), i < 3);
+        let latest = client
+            .query::<push_attribution::Latest>(
+                repo.id,
+                None,
+                push_attribution::LatestInput {
+                    reference: format!("refs/heads/topic-{}", i + 1),
+                    visible: version(i),
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(latest, (i < 3).then_some([7; 32]));
+    }
+    let mut activations = std::collections::BTreeSet::new();
+    for (plan, transaction) in plans.iter().take(3) {
+        let receipt = crab_metadata::capsule_protocol::read_capsule_plan_receipt(
+            &repo.store,
+            &repo.layout,
+            plan,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(receipt.transaction(), transaction);
+        activations.insert(receipt.committed_activation_id().to_owned());
+    }
+    assert_eq!(activations.len(), 1);
+    let admission = client
+        .query::<cell::Admit>(repo.id, None, ())
+        .await
+        .unwrap()
+        .output;
+    assert!(!admission.pending);
+    if !recover {
+        // Lose the in-memory confirmation and replay the storage state
+        // just after Cell completion, before either delete succeeded.
+        let cleanup = admission.cleanup.unwrap();
+        let pin = crab_coordination::PublicationPin {
+            repository: repo.id,
+            epoch: cleanup.epoch,
+            attempt: cleanup.attempt,
+        };
+        assert_eq!(*repo.retired_git_pin.borrow(), Some(pin.attempt));
+        repo.retired_git_pin.send_replace(None);
+        pin.protect(
+            repo.store.inner(),
+            repo.layout.global_prefix(),
+            repo.layout.repo_prefix(),
+        )
+        .await
+        .unwrap();
+        super::fence::recover_on_owner(&server, &repo, &cancel)
+            .await
+            .unwrap();
+        assert!(pins().await.is_empty());
+        assert_eq!(*repo.retired_git_pin.borrow(), Some(pin.attempt));
+        assert_eq!(
+            admission.recent,
+            activations.iter().cloned().collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        repo.ref_oid("refs/heads/topic-4").await.unwrap(),
+        Some(format!("{:040x}", 14))
+    );
+    for i in 1..=3 {
+        assert_eq!(
+            repo.ref_oid(&format!("refs/heads/topic-{i}"))
+                .await
+                .unwrap(),
+            Some(format!("{i:040x}"))
+        );
+    }
+    // Isolate each violation from the others, including when there are no hints.
+    for (plan, edit, mismatched_id) in [(1, 0, false), (0, 1, false), (2, 1, true)] {
+        let mut second = member(1);
+        second.hints = Default::default();
+        second.transaction = CapsuleTransaction::for_plan_attempt(
+            base.record().digest(),
+            &plans[plan].0,
+            plans[edit].1.edits().to_vec(),
+        )
+        .unwrap();
+        if !mismatched_id && let cell::Update::Capsule(capsule) = &mut second.decision.update {
+            capsule.transaction_id = second.transaction.id().unwrap();
+        }
+        assert!(
+            client
+                .command::<cell::DecideBatch>(
+                    repo.id,
+                    crate::app::mutation_identity().unwrap(),
+                    vec![member(0), second],
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert!(pending().await.is_empty());
+    fixtures::close(&server).await;
+}

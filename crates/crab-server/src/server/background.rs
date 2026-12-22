@@ -57,7 +57,10 @@ pub(super) async fn sweep_git_publications(server: Arc<Server>) -> Result<()> {
                         continue;
                     }
                 };
+                // An active local leader still holds the plan leases. Leave its
+                // pins to that turn or the next sweep after an interrupted commit.
                 if let Some(repo) = server.repositories.by_id(id)
+                    && repo.git_publication.try_lock().is_ok()
                     && let Err(error) = crate::git::receive::fence::recover_on_owner(
                         &server,
                         &repo,
@@ -326,6 +329,11 @@ async fn poll_projection(
     }
     if let Err(error) = local {
         tracing::warn!(repository_id = %repository.id, %error, "Projection owner lookup will retry");
+        return;
+    }
+    // A queued or running build opens its own source and invalidates probes
+    // on exit. Keep outbox recovery above independent of that build.
+    if repository.maintenance_running().await {
         return;
     }
     let now = Instant::now();

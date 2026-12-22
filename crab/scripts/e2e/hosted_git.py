@@ -176,16 +176,15 @@ class Browser:
 
 
 def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run,
-                      benchmark=None, observe=None):
+                      benchmark=None, observe=None, server_stderr=subprocess.DEVNULL):
     with contextlib.ExitStack() as stack:
         def run(*args, cwd=root, data=None):
             runner = run_client if args[0] == "crab" else subprocess.run
             return runner(args, cwd=cwd, env=env, input=data, capture_output=True,
                           timeout=120, check=True).stdout
 
-        def start(*args, stdout=subprocess.DEVNULL):
-            child = subprocess.Popen(args, cwd=root, env=env, stdout=stdout,
-                                     stderr=subprocess.DEVNULL)
+        def start(*args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
+            child = subprocess.Popen(args, cwd=root, env=env, stdout=stdout, stderr=stderr)
 
             def stop():
                 if child.poll() is None:
@@ -359,7 +358,7 @@ state_key_file = "{root}/state"
         browser = Browser(root, host)
 
         def serve(executable=binary):
-            app = start(executable, *server[1:], "serve")
+            app = start(executable, *server[1:], "serve", stderr=server_stderr)
             deadline = time.monotonic() + 60
             while True:
                 if app.poll() is not None or proxy.poll() is not None:

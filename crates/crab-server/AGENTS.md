@@ -478,6 +478,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Stock Git and the branch list resolve a stacked base only from same-repository merges of the branch and exact commit being deleted. The branch list uses the existing pull request deletion action with its confirmed impact.
 - Git pushes lease the combined ref set and commit all dependent comparisons together.
 - On one owner, queue receive recovery and final publication separately. Release the local turn before taking ref leases or preparing packs. The Repository Cell epoch and storage leases still fence publication across owners.
+- Share GC admission only within the same physical repository and owner epoch. Pin uploads before checking both gates. Keep separate decision pins until durable materialization. Recheck policy versions in the Cell decision. See [managed push admission](DESIGN.md#admit-managed-git-pushes).
 - Only share Git advertisements between callers admitted before the origin read starts. A new head can be visible under an unchanged root.
 - Renames and name-changing transfers check the current name's active rules under the source policy lease before catalog publication.
 - `server/repository_route.rs` rechecks current authority before serving a historical address.

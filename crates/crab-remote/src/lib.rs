@@ -1,6 +1,8 @@
 //! Shared remote operation orchestration; callers retain authorization and policy.
 
 #[cfg(feature = "publication")]
+mod branch_lease;
+#[cfg(feature = "publication")]
 pub mod browse_indexes;
 #[cfg(feature = "publication")]
 pub mod checkpoint;

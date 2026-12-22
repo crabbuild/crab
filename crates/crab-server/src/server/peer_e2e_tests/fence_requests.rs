@@ -10,19 +10,22 @@ use object_store::{
 use super::{Bucket, Host, ShutdownMode};
 use crate::{storage_root::StorageRoot, tests::git::success};
 
-/// In-memory provider that records the location of every request.
+/// In-memory provider that records every request by operation and key.
 #[derive(Debug, Default)]
 struct Requests {
     inner: InMemory,
-    paths: Arc<Mutex<Vec<String>>>,
+    paths: Arc<Mutex<Vec<(&'static str, String)>>>,
 }
 
 impl Requests {
-    fn record(&self, location: &Path) {
-        self.paths.lock().unwrap().push(location.to_string());
+    fn record(&self, verb: &'static str, location: &Path) {
+        self.paths
+            .lock()
+            .unwrap()
+            .push((verb, location.to_string()));
     }
 
-    fn take(&self) -> Vec<String> {
+    fn take(&self) -> Vec<(&'static str, String)> {
         std::mem::take(&mut *self.paths.lock().unwrap())
     }
 }
@@ -41,7 +44,7 @@ impl ObjectStore for Requests {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.record(location);
+        self.record("PUT", location);
         self.inner.put_opts(location, payload, options).await
     }
 
@@ -50,7 +53,7 @@ impl ObjectStore for Requests {
         location: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.record(location);
+        self.record("MULTIPART", location);
         self.inner.put_multipart_opts(location, options).await
     }
 
@@ -59,7 +62,7 @@ impl ObjectStore for Requests {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.record(location);
+        self.record("GET", location);
         self.inner.get_opts(location, options).await
     }
 
@@ -70,19 +73,19 @@ impl ObjectStore for Requests {
         let paths = Arc::clone(&self.paths);
         let locations = locations.inspect(move |location| {
             if let Ok(location) = location {
-                paths.lock().unwrap().push(location.to_string());
+                paths.lock().unwrap().push(("DELETE", location.to_string()));
             }
         });
         self.inner.delete_stream(locations.boxed())
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.record(prefix.unwrap_or(&Path::default()));
+        self.record("LIST", prefix.unwrap_or(&Path::default()));
         self.inner.list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.record(prefix.unwrap_or(&Path::default()));
+        self.record("LIST", prefix.unwrap_or(&Path::default()));
         self.inner.list_with_delimiter(prefix).await
     }
 
@@ -92,7 +95,7 @@ impl ObjectStore for Requests {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.record(to);
+        self.record("COPY", to);
         self.inner.copy_opts(from, to, options).await
     }
 }
@@ -162,25 +165,75 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
     success(path, &["push", &url, "main"]).await;
 
     let paths = requests.take();
-    let fence_requests = |domain: &str| {
-        let fence = format!(
-            "{}/internal/gc-fence/",
-            crab_coordination::push_locks_prefix(domain).unwrap()
-        );
-        let requests = paths.iter().filter(|path| path.starts_with(&fence));
-        let clocks = requests.clone().filter(|path| path.ends_with("/clock"));
-        (requests.count(), clocks.count())
-    };
-    // Count (all requests, clock requests). Both writers share the global
-    // clock twice at admission and once at pinning. Each probe costs a PUT
-    // and a HEAD. Committed release needs no further clock check.
+    let cleanup = server
+        .cells()
+        .unwrap()
+        .query::<crate::cells::repository::git_publication::Admit>(repo.id, None, ())
+        .await
+        .unwrap()
+        .output
+        .cleanup
+        .unwrap();
+    let decision_key = format!("{}/{}", cleanup.epoch, cleanup.attempt);
+    // Creating a branch cannot use the group path. Keep proving that
+    // independent authorization pins outlive the normal upload admission.
+    success(path, &["push", &url, "HEAD:refs/heads/topic"]).await;
+    let creation = requests.take();
+    let branch =
+        crab_coordination::push_lock_path(repo.layout.repo_prefix(), "refs/heads/main").unwrap();
     assert_eq!(
-        (
-            fence_requests(repo.layout.global_prefix()),
-            fence_requests(repo.layout.repo_prefix())
-        ),
-        ((14, 6), (8, 0))
+        paths
+            .iter()
+            .filter(|(verb, path)| *verb == "PUT" && path == &branch)
+            .count(),
+        1
     );
+    let plan_writes = |requests: &[(&str, String)]| {
+        requests
+            .iter()
+            .filter(|(verb, path)| *verb == "PUT" && path.contains("/internal/publication-plan-"))
+            .count()
+    };
+    assert_eq!(plan_writes(&paths), 0);
+    assert!(plan_writes(&creation) > 0);
+    for domain in [repo.layout.global_prefix(), repo.layout.repo_prefix()] {
+        let root = crab_coordination::push_locks_prefix(domain).unwrap();
+        let fence = format!("{root}/internal/gc-fence/");
+        let pins = format!("{root}/internal/publication-pins/{}/", repo.id);
+        // Managed admission reads the sweep gate once, without a writer ledger
+        // or clock probe. The pair becomes the exact durable cleanup token.
+        let gates: Vec<_> = paths
+            .iter()
+            .filter_map(|(verb, path)| path.strip_prefix(&fence).map(|key| (*verb, key)))
+            .collect();
+        assert_eq!(gates, [("GET", "state")]);
+        let attempts: Vec<_> = paths
+            .iter()
+            .filter_map(|(verb, path)| path.strip_prefix(&pins).map(|key| (*verb, key)))
+            .collect();
+        assert_eq!(
+            attempts,
+            [
+                ("PUT", decision_key.as_str()),
+                ("DELETE", decision_key.as_str())
+            ]
+        );
+        let attempts: Vec<_> = creation
+            .iter()
+            .filter_map(|(verb, path)| path.strip_prefix(&pins).map(|key| (*verb, key)))
+            .collect();
+        let [
+            ("PUT", upload),
+            ("PUT", decision),
+            ("DELETE", retired),
+            ("DELETE", released),
+        ] = attempts.as_slice()
+        else {
+            panic!("unexpected pin operations: {attempts:?}");
+        };
+        assert_ne!(upload, decision);
+        assert_eq!((retired, released), (decision, upload));
+    }
     drop(maintenance);
     host.stop(ShutdownMode::Preserve).await;
 }

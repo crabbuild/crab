@@ -207,6 +207,13 @@ immutable verified fields; runtime session revocation flags keep their existing
 per-lookup/cache ownership. A bounded weak registry lets the last departing
 caller cancel unfinished work. Batch size is opportunistic.
 
+[Personal token checks](src/auth/personal_tokens.rs) can enroll together
+for two milliseconds on one replica, keyed only by public credential ID.
+The group closes before reading preparation, primary, inventory, account
+and material. Inventory and account checks run concurrently. Each caller
+verifies its own secret, expiry and access. No later request can reuse
+the result. Revocation and suspension still take effect through storage.
+
 Logout deletes the durable parent session. Subsequent browser and Git-token
 requests therefore fail on every replica even when token objects remain for
 bounded lifecycle collection.
@@ -424,10 +431,12 @@ The HTTP worker owns the request after admission. A disconnected handler cannot 
 | Report | Invalidate local probes and request maintenance, then return Git `report-status`. |
 
 All replicas contend for the same fixed slots beneath the deployment root at
-`.crab/http-server/v1/admission`. Each five-minute slot lease renews every
-third of its lifetime. Response-body or worker completion releases it;
-renewal failure cancels the owned transfer; an abrupt process loss makes the
-slot reusable after its lease expires.
+`.crab/http-server/v1/admission`. [Transfer admission](src/transfer_admission.rs)
+reserves a candidate locally before the provider CAS. Neighboring workers
+skip it through negotiation handoff and release. Only a successful provider
+claim grants capacity. Each five-minute slot lease renews every third of
+its lifetime. Renewal failure cancels the transfer. A crash leaves the
+slot reclaimable after expiry.
 
 This covers Git fetch and push, LFS
 upload and download, archives, and release assets without repository-specific
@@ -747,6 +756,159 @@ Each wait is cancellable and bounded to 30 seconds. Reads never take this
 mutex. A catalog replacement or owner handoff can create another queue, so
 every writer still needs the storage leases and the managed Cell decision.
 
+### Admit managed Git pushes
+
+For native pushes to personal repositories without a fork or import grant,
+[admission](src/git/receive/fence.rs) reads the owner epoch, pending work,
+branch protections, rulesets and recent transaction IDs in one Repository
+Cell snapshot. Independent validation can overlap a publication turn.
+When admission finds pending work it waits for the turn, then rereads
+the decision before recovery.
+The [owner sweep](src/server/background.rs) checks for displaced pins every
+ten seconds. It skips a busy publication turn and reads the cleanup token
+and pending decisions in one Cell snapshot. The next sweep retries work
+left by an interrupted leader. Deployment-wide HTTP capacity still covers all transfer types.
+
+| Operation | Owner reuse | Required origin evidence |
+| --- | --- | --- |
+| Discover refs | Up to 64 recent activation IDs select terminal records for reuse | Fresh matching head inventories and a verified committed record for each hit, including ref membership |
+| Protect uploads | Overlapping writers on one placement and owner epoch share GC claims for up to ten seconds of admissions | Upload pins in both domains before checking either gate, separate ref leases and an exclusive pin pair per decision |
+| Authorize refs | The Cell checks archive state and both policy versions inside the decision | Retain policy leases for concurrent catalog, membership and default branch changes |
+
+[Ref capture](../crab-metadata/src/capsule_protocol/store.rs) always reads
+unresolved records again. Concurrent readers share the first verified
+read of a selected terminal record. An empty projection costs extra reads. It cannot
+change the visibility of a push.
+
+After group publication, the owner retains the last transaction record
+confirmed by the storage CAS, exact marker and epoch check. It can answer
+discovery and the next predecessor check for a matching store, prefix,
+ref epoch, activation and member transaction. The writer always reads the
+current branch and obtains its CAS token from storage. A cold or mismatched
+projection uses ordinary record and marker resolution. Cellar selection
+can evict this evidence but cannot create it.
+
+[Managed admission](../crab-remote/src/publication.rs) pins the global and
+repository domains before checking either sweep gate and the storage binding.
+The first admission after a sweep records writer history in each domain.
+A sweep must see a pin or finish before the publisher captures state.
+The last borrower retires the upload pins unless the decision has taken
+exclusive ownership. Displaced
+owners cannot authorize new decisions. After recovery the owner sweep can
+reap orphaned pairs from older epochs. A failed upload cleanup can block
+GC and handoff until the owner epoch changes.
+
+[Webhook reservation](src/server/webhooks.rs) checks for active local
+subscriptions in the Repository Cell before queuing public ref events.
+A fork's upstream reservations remain independent. Discovery checks for
+due deliveries before issuing a durable claim. The claim still rechecks
+delivery state and current subscriptions. An empty queue needs no write.
+
+### Group independent Git pushes
+
+After immutable upload, [the receive queue](src/git/receive/batch.rs) can group
+up to 16 ready pushes to different existing branches of one personal repository.
+Each push must change paths. The first writer collects waiters while acquiring
+the LFS and ruleset leases. It checks the queue again after the first
+writers prepare their capsules. A lone writer proceeds immediately.
+
+An eligible native request to move one existing branch gets a plan ID
+derived from the repository, actor and exact wire request. Every attempt
+of this plan contends on the same branch. The owner checks the plan intent
+and terminal receipt under the branch lease, without writing a second lease
+for the plan. Recovery and callers with independently supplied plans still
+acquire the plan lease before the branch lease.
+
+After proven publication, the [branch owner](../crab-remote/src/branch_lease.rs)
+can lend the renewing storage lease exclusively to the next push on the
+same store, repository, branch, owner and Cell epoch. Up to 256 idle grants
+can wait 250 ms each. Handoffs stop five seconds after acquisition begins,
+or sooner for a short lease. An external writer can encounter a busy branch
+during this interval. A local ordinary writer drains an idle grant before
+claiming. Failed or uncertain pushes release the lease. A process crash
+leaves the storage TTL in force. Each request checks authorization, GC
+admission, policy and the expected ref independently.
+
+A prospective member registers before claiming the branch. Concurrent
+candidates with ref and GC protection can share a repository view. Enrollment
+closes after three milliseconds and before any origin read. A lone writer
+skips this wait. Checkpointing always forces a new read.
+
+Only a validated lease holder enters the ready queue. If peers
+are still preparing when the first wave finishes, the leader can wait once
+before the final queue check. The limit is the leader's own preparation
+time before queuing, capped at two seconds. Enqueuing or abandoning the last
+candidate wakes the leader. Later arrivals cannot extend the deadline.
+A writer that misses this turn can lead the next one.
+
+Single-leaf uploads use the [direct capsule integrity checks](../crab-storage/docs/integrity.md).
+A successful write of up to 64 KiB can populate the existing bounded
+verified cache. Reusing a section requires a matching transport and path,
+current read authorization and a fresh section verification. Strict origin
+proofs bypass this cache.
+
+Imports, organization billing, branch creation or deletion, tags, HEAD
+changes, API writes and multi-ref requests keep individual publication turns.
+
+1. Writers retain exclusive ref leases and GC protection. They read
+   LFS locks once and individually check authorization, paths and rulesets
+   and reserve events. When all borrowers of one upload pair are in the
+   decision, the queue seals admission and transfers the pair to the first
+   attempt. The new attempt ID is the pin's ID. No further upload can borrow
+   that pair. This saves two creates and two retirements per complete group.
+   If other borrowers remain or the window changed, the queue
+   [creates separate decision pins](../crab-coordination/src/gc_fence/publication_pin.rs)
+   after validating the claims. If the first attempt cancels during those
+   writes, the queue retires its pins and retries with the survivors.
+2. The [Repository Cell](src/cells/repository/git_publication.rs) checks the
+   owner epoch, placement agreement and distinct refs, attempts and plans.
+   It hashes each submitted transaction and checks the prepared descriptor,
+   base root, existing branch edit and any recent push or attribution hints.
+   One durable decision records the prepared descriptors and applies recent
+   push and attribution hints once, including for a single survivor. Readers
+   still require the matching receipt or visible transaction. Writers that
+   fail validation drop out before the decision.
+3. [Group publication](../crab-write/src/capsule_protocol/group.rs) writes one
+   intent per plan concurrently with the preparing record. All must succeed
+   before any conditional ref head is staged. A single conditional
+   update of the transaction record from preparing to committed makes every
+   successor visible. Each ref digest maps to its own capsule transaction ID.
+   A reader of one branch checks that binding without loading sibling refs.
+4. The server waits for the shared immutable marker and verifies the ref epoch.
+   Each intent plus that marker proves the individual push. Receipt resolution
+   can persist a terminal copy later. [Receipt recovery](../crab-metadata/src/capsule_protocol/plan.rs)
+   repairs a missing marker only from a matching committed coordinator.
+   A verified immutable marker needs no second conditional create.
+   One Cellar command records
+   the activation and a cleanup token and clears the pending decision.
+   Only then can the server delete the decision pins, repository first.
+   The next completion must acknowledge that exact token. A cold owner
+   retries both deletes from the saved identity. A lost acknowledgement
+   leaves either the pending decision or its cleanup token recoverable.
+   Single survivors keep their original activation and version-one record.
+5. [Recovery](src/git/receive/fence.rs) takes plan locks in order, then ref and
+   GC leases, and rechecks the exact pending decision. It verifies an existing
+   commit or aborts abandoned preparations and retries the entire group.
+   A replacement activation requires durable receipts for every original plan
+   before cleanup. Uncertain outcomes keep the decision and pins for retry.
+
+Managed branch moves leave optional run folding to background checkpoints.
+[Preparation](../crab-write/docs/publication.md#compact-the-ref-frontier)
+still enforces the 64-segment limit and uploads each recovery leaf.
+
+The object store remains authoritative for committed Git refs, Xet and LFS.
+Retain the full storage root including shared Xet objects. Pending decisions
+and collaboration still require durable Cellar data. A copy of the Git prefix
+alone cannot restore a managed service.
+
+**Upgrade readers first.** Single publications keep version 1 transaction
+records. Groups use version 2. Deploy compatible server owners, CLI, readers
+and maintenance workers before grouped writes. Earlier readers reject group
+records. Draining pending Cell decisions alone cannot downgrade stored records.
+The Cell keeps the existing singleton shape and an ordered array for a group.
+Upgrade peers together. The batch command now sends the canonical transaction
+in place of a ref name. Mixed peers reject mismatched command inputs.
+
 ### Acquire resources in one order
 
 The order is fixed:
@@ -757,7 +919,7 @@ The order is fixed:
 4. Acquire the repository GC writer fence
 5. Run the publication callback
 6. Stop heartbeats and release fences in reverse order
-7. Stop ref renewal and release ref leases in reverse order
+7. Release ref leases in reverse order unless handed off as described above
 
 An empty ref set uses the shared batch resource. Partial admission always releases earlier resources before returning or retrying.
 
@@ -904,6 +1066,18 @@ defers that work. Maintenance opens its own view, and scheduling failures
 cannot reject or undo accepted refs. A subsequent Git fetch independently
 opens a verified snapshot. The separate default-branch operation still
 attempts a readiness reopen after changing symbolic HEAD.
+
+For moves of one existing personal branch, the first request can start
+maintenance immediately. Subsequent moves share a rebuild scheduled up to
+30 seconds later per repository. Further pushes do not extend that timer.
+Background polls respect the same deadline. They continue outbox recovery
+but skip source probes while a rebuild is queued or running. A waiting job
+holds no admission permit and opens its view when it runs.
+Explicit repair and shutdown wake the timer. Branch creation and deletion,
+tags, multi-ref updates and organization repositories keep normal scheduling.
+Active builds still finish under the existing worker and sweep rules.
+A busy repository can therefore show pending browse indexes for longer.
+Foreground checkpoints and publication fencing are independent of this timer.
 
 The three-minute maintenance budget applies only to catalog-only publication.
 When Cell-backed Git browsing is enabled, the worker keeps one immutable

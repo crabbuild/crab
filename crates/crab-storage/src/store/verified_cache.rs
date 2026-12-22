@@ -228,6 +228,18 @@ impl Store {
         self.transport_key(path, Unit::Capsule)
     }
 
+    // The conditional create proved these exact bytes at the origin. Bind
+    // them to a content address too, so no mutable key can seed range reads.
+    pub(super) fn retain_uploaded_capsule(&self, path: &Path, bytes: &Bytes) {
+        if let Some(cache) = &self.verified_reads
+            && bytes.len() as u64 <= MAX_UNIT_BYTES
+            && let Some(key) = self.capsule_key(path)
+            && path.filename() == Some(blake3::hash(bytes).to_hex().as_str())
+        {
+            cache.insert(key, bytes, None);
+        }
+    }
+
     /// Return a hash-verified body retained by this operation after checking current authority.
     /// Consumers must still validate their own source size and section descriptors.
     pub async fn retained_capsule(&self, path: &Path) -> crate::Result<Option<Bytes>> {
@@ -331,7 +343,7 @@ impl Store {
         })
     }
 
-    /// Verify bytes retained for one exact immutable range.
+    /// Verify an exact immutable range from a retained range or verified capsule.
     ///
     /// Returns `None` when nothing is retained or the retained bytes no longer
     /// verify; the caller then reads the origin and calls
@@ -347,7 +359,7 @@ impl Store {
         F: Fn(Bytes) -> Fut,
         Fut: Future<Output = std::result::Result<T, E>>,
     {
-        let Some((cache, key)) = self.verified_read_key(path, range) else {
+        let Some((cache, key)) = self.verified_read_key(path, range.clone()) else {
             return Ok(None);
         };
         self.check_cached_read(path).await?;
@@ -356,6 +368,15 @@ impl Store {
                 return Ok(Some(value));
             }
             cache.remove(&key);
+        } else if let Some(capsule) = self.capsule_key(path)
+            && let Some(body) = cache.get(&capsule)
+            && range.end <= body.bytes.len() as u64
+        {
+            let section = body.bytes.slice(range.start as usize..range.end as usize);
+            if let Ok(value) = verify(section).await {
+                return Ok(Some(value));
+            }
+            cache.remove(&capsule);
         } else if let Some((local, digest, length)) = self.local_capsule(cache, &key)
             && let Some(bytes) = local.read(&digest, length).await
             && bytes.len() as u64 == length

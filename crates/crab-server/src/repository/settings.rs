@@ -471,6 +471,15 @@ pub(crate) async fn load_ref_policy(server: &Server, repo: &Repository) -> Resul
         },
         inherited_rulesets(server, repo),
     )?;
+    assemble_ref_policy(repo, classic, rulesets, inherited)
+}
+
+pub(crate) fn assemble_ref_policy(
+    repo: &Repository,
+    classic: Option<BranchProtectionSettings>,
+    rulesets: Rulesets,
+    inherited: Rulesets,
+) -> Result<RefPolicy> {
     Ok(RefPolicy {
         protections: match classic {
             Some(settings) => branch_protections(settings)?,
@@ -547,6 +556,13 @@ pub(crate) struct MergePolicy {
 }
 
 impl RefPolicy {
+    pub(crate) fn version(&self) -> crate::cells::repository::git_publication::PolicyVersion {
+        crate::cells::repository::git_publication::PolicyVersion {
+            protections: self.protections.version,
+            rulesets: self.rulesets.version,
+        }
+    }
+
     pub(crate) async fn review_dismissal(
         &self,
         server: &Server,
@@ -663,7 +679,7 @@ impl RefPolicy {
     pub(crate) async fn default_ref(&self, repo: &Repository) -> Result<String> {
         Ok(
             if self.rulesets.uses_default_branch() || self.inherited.uses_default_branch() {
-                repo.open_ref_view().await?.head().to_owned()
+                repo.default_ref().await?
             } else {
                 String::new()
             },

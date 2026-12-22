@@ -602,3 +602,40 @@ async fn maximum_identity_and_each_legal_negative_fit_reserved_source_and_sink_c
     }
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_pat_checks_share_fresh_reads_but_never_share_credentials() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = Arc::new(AtomicUsize::new(0));
+    let reads = count.clone();
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_read_request_observer(Arc::new(move |_| {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }));
+    let h = Harness::with_ci_key_store("credential-sharing", store).await;
+    let session = actor(&h, &h.login().await).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let authority::Creation::Issued(issued) = auth
+        .issue_credential(&session.identity, &session, input(&session), material)
+        .await
+        .unwrap()
+    else {
+        panic!("not issued")
+    };
+    let id = issued.summary.id;
+    let (_, wrong) = material(id);
+    count.store(0, Ordering::Relaxed);
+    let (valid, denied, sibling) = tokio::join!(
+        auth.verify_personal_token(&issued.secret),
+        auth.verify_personal_token(&wrong),
+        auth.verify_personal_token(&issued.secret),
+    );
+    assert!(valid.is_some() && denied.is_none() && sibling.is_some());
+    // Preparation, primary, inventory, account and material exactly once.
+    assert_eq!(count.load(Ordering::Relaxed), 5);
+    auth.delete_credential(&session.identity, &session, Family::PersonalToken, id)
+        .await
+        .unwrap();
+    assert!(auth.verify_personal_token(&issued.secret).await.is_none());
+    h.close().await;
+}

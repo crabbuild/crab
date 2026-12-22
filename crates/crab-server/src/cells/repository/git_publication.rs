@@ -7,6 +7,63 @@ use crate::cells::{
     application::{Mutation, MutationResult, Read, Transaction},
 };
 
+const CLEANUP: &str = "git/publication/cleanup";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Cleanup {
+    pub(crate) attempt: Uuid,
+    pub(crate) epoch: u64,
+}
+
+const RECENT: &str = "git/publication/recent";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct PolicyVersion {
+    pub(crate) protections: u64,
+    pub(crate) rulesets: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Admission {
+    pub(crate) epoch: u64,
+    pub(crate) pending: bool,
+    pub(crate) cleanup: Option<Cleanup>,
+    pub(crate) protections: Option<super::BranchProtectionSettings>,
+    pub(crate) rulesets: super::rulesets::Rulesets,
+    pub(crate) recent: Vec<String>,
+}
+
+pub(crate) struct Admit;
+
+impl Read for Admit {
+    const CLASS: &'static str = super::CLASS;
+    const ID: u32 = 515;
+    type Input = ();
+    type Output = Admission;
+
+    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
+        let (protections, rulesets) = super::rulesets::GetRefPolicy::execute(context, ())?;
+        Ok(Admission {
+            epoch: context.owner_epoch()?,
+            pending: !pending(context)?.is_empty(),
+            cleanup: context.document(CLEANUP)?,
+            protections,
+            rulesets,
+            recent: context.document(RECENT)?.unwrap_or_default(),
+        })
+    }
+}
+
+// Only select candidates for verified origin reads. Recovery may have used
+// another activation, and a stale or missing hint cannot make a ref visible.
+fn remember(context: &Transaction<'_>, id: String) -> Result<()> {
+    let mut recent: Vec<String> = context.document(RECENT)?.unwrap_or_default();
+    recent.retain(|old| old != &id);
+    recent.insert(0, id);
+    recent.truncate(64);
+    context.put_document(RECENT, &recent)
+}
+
 const PENDING: &str = "git/publication/pending";
 const PENDING_ROOT: &str = "git/publication/pending-root";
 const BILLING_SEQUENCE: &str = "git/publication/billing-sequence";
@@ -19,6 +76,8 @@ pub(crate) struct Decision {
     pub(crate) placement: u64,
     pub(crate) update: Update,
     pub(crate) materialized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) policy: Option<PolicyVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) billing_owner: Option<BillingOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +131,122 @@ impl Mutation for Decide {
     type Output = bool;
 
     fn execute(context: &mut Transaction<'_>, decision: Decision) -> Result<MutationResult<bool>> {
+        decide(context, vec![decision], Vec::new())
+    }
+}
+
+pub(crate) const MAX_BATCH: usize = crab_metadata::capsule_protocol::MAX_CAPSULE_GROUP_SIZE;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Member {
+    pub(crate) hints: Hints,
+    pub(crate) transaction: crab_metadata::capsule_protocol::CapsuleTransaction,
+    pub(crate) decision: Decision,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Hints {
+    pub(crate) recent: Option<super::recent_pushes::RecordInput>,
+    pub(crate) attribution: Option<super::push_attribution::Attribution>,
+}
+
+pub(crate) struct DecideBatch;
+
+impl Mutation for DecideBatch {
+    const CLASS: &'static str = super::CLASS;
+    const ID: u32 = 513;
+    type Input = Vec<Member>;
+    type Output = bool;
+
+    fn execute(context: &mut Transaction<'_>, batch: Vec<Member>) -> Result<MutationResult<bool>> {
+        if !(1..=MAX_BATCH).contains(&batch.len()) {
+            return Err(Error::Invalid("invalid Git publication batch size"));
+        }
+        let mut plans = std::collections::BTreeSet::new();
+        let mut attempts = std::collections::BTreeSet::new();
+        let mut refs = std::collections::BTreeSet::new();
+        for Member {
+            transaction,
+            decision,
+            hints,
+        } in &batch
+        {
+            let Update::Capsule(capsule) = &decision.update else {
+                return Err(Error::Invalid("cannot batch HEAD changes"));
+            };
+            // The durable descriptor commits to these exact plan and branch
+            // identities. Recovery extracts both from the immutable leaf.
+            let ([edit], Some(plan)) = (transaction.edits(), transaction.plan_id()) else {
+                return Err(Error::Invalid("expected a planned Git branch update"));
+            };
+            let reference = edit.ref_name();
+            let transaction_id = transaction
+                .id()
+                .map_err(|_| Error::Invalid("invalid Git publication transaction"))?;
+            if edit.expected_old().is_none()
+                || edit.new_oid().is_none()
+                || transaction.base_root_digest() != capsule.base_root_digest
+                || transaction_id != capsule.transaction_id
+                || !plans.insert(plan)
+                || !reference.starts_with("refs/heads/")
+                || crab_git::refname::validate_push_refname(reference).is_err()
+                || !refs.insert(reference)
+                || decision.epoch != batch[0].decision.epoch
+                || decision.placement != batch[0].decision.placement
+                || decision.billing_owner.is_some()
+                || !attempts.insert(decision.attempt)
+                || hints.attribution.as_ref().is_some_and(|hint| {
+                    hint.publication.transaction != capsule.transaction_id
+                        || hint.predecessors.len() != 1
+                        || !hint.predecessors.contains_key(reference)
+                })
+                || hints.recent.as_ref().is_some_and(|hint| {
+                    hint.intent.plan != plan
+                        || !matches!(hint.intent.branches.as_slice(), [branch] if branch.name == reference && Some(branch.oid.as_str()) == edit.new_oid())
+                })
+            {
+                return Err(Error::Invalid("incompatible Git publication batch"));
+            }
+        }
+        let (members, hints) = batch.into_iter().map(|m| (m.decision, m.hints)).unzip();
+        decide(context, members, hints)
+    }
+}
+
+// Keep the on-disk singleton shape. A server without batch support fails
+// closed on an outstanding group instead of retiring another member's pins.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Pending {
+    Single(Box<Decision>),
+    Batch(Vec<Decision>),
+}
+
+fn pending(context: &Transaction<'_>) -> Result<Vec<Decision>> {
+    match context.document(PENDING)? {
+        None => Ok(Vec::new()),
+        Some(Pending::Single(decision)) => Ok(vec![*decision]),
+        Some(Pending::Batch(batch)) if (2..=MAX_BATCH).contains(&batch.len()) => Ok(batch),
+        Some(Pending::Batch(_)) => Err(Error::Invalid("invalid pending Git batch")),
+    }
+}
+
+fn save(context: &Transaction<'_>, members: &[Decision]) -> Result<()> {
+    match members {
+        [] => context.delete_document(PENDING).map(drop),
+        [one] => context.put_document(PENDING, one),
+        _ => context.put_document(PENDING, &members),
+    }
+}
+
+fn decide(
+    context: &mut Transaction<'_>,
+    members: Vec<Decision>,
+    hints: Vec<Hints>,
+) -> Result<MutationResult<bool>> {
+    for decision in &members {
         if decision.attempt.is_nil()
             || decision.placement == 0
             || decision.materialized
@@ -85,22 +260,65 @@ impl Mutation for Decide {
         {
             return Err(Error::Invalid("invalid Git publication decision"));
         }
-        if context.owner_epoch()? != decision.epoch
-            || context.document::<RootReservation>(PENDING_ROOT)?.is_some()
+    }
+    if context.owner_epoch()? != members[0].epoch
+        || context.document::<RootReservation>(PENDING_ROOT)?.is_some()
+    {
+        return Ok(MutationResult::Rejected(false));
+    }
+    let existing = pending(context)?;
+    if !existing.is_empty() {
+        return Ok(if existing == members {
+            MutationResult::Success(true)
+        } else {
+            MutationResult::Rejected(false)
+        });
+    }
+    // A queued owner may only commit the exact policy it evaluated. Receipt
+    // replay above must still finish if the repository has since been archived.
+    if members.iter().any(|m| m.policy.is_some()) {
+        let (protections, rulesets) = super::rulesets::GetRefPolicy::execute(context, ())?;
+        let current = PolicyVersion {
+            protections: protections.map_or(0, |p| p.version),
+            rulesets: rulesets.version,
+        };
+        if super::settings::archived(context)? || members.iter().any(|m| m.policy != Some(current))
         {
             return Ok(MutationResult::Rejected(false));
         }
-        if let Some(pending) = context.document::<Decision>(PENDING)? {
-            return Ok(if pending == decision {
-                MutationResult::Success(true)
-            } else {
-                MutationResult::Rejected(false)
-            });
+    }
+    // One native output gate covers every prepared capsule. Provider writes
+    // that make refs visible are forbidden until the command succeeds.
+    save(context, &members)?;
+    // Apply the advisory indexes only on first acceptance, within this same
+    // durable command. Readers still require the visible transaction or receipt.
+    for hint in hints {
+        if let Some(recent) = hint.recent
+            && let Err(error) = super::recent_pushes::Record::execute(context, recent)
+        {
+            tracing::debug!(?error, "Recent push hint was not recorded");
         }
-        // The native output gate must acknowledge this decision before the
-        // publisher can issue any provider request that makes refs visible.
-        context.put_document(PENDING, &decision)?;
-        Ok(MutationResult::Success(true))
+        if let Some(attribution) = hint.attribution
+            && let Err(error) = super::push_attribution::Record::execute(context, attribution)
+        {
+            tracing::warn!(?error, "Git push attribution was not recorded");
+        }
+    }
+    Ok(MutationResult::Success(true))
+}
+
+fn activation(members: &[Decision]) -> Result<String> {
+    let capsules = members
+        .iter()
+        .map(|m| match &m.update {
+            Update::Capsule(capsule) => Ok(capsule.clone()),
+            Update::Head(_) => Err(Error::Invalid("expected Git capsule decision")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    match capsules.as_slice() {
+        [only] => Ok(only.activation_id.clone()),
+        _ => crab_write::capsule_protocol::group_activation_id(&capsules)
+            .map_err(|_| Error::Invalid("invalid Git group activation")),
     }
 }
 
@@ -109,9 +327,18 @@ pub(crate) struct Finish;
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Completion {
+    Published {
+        attempts: Vec<Uuid>,
+        retired: Option<Uuid>,
+    },
     Materialized(Uuid),
-    Repaired { attempt: Uuid, activation: String },
+    Repaired {
+        attempt: Uuid,
+        activation: String,
+    },
     PinsRetired(Uuid),
+    GroupMaterialized(Vec<Uuid>),
+    GroupPinsRetired(Vec<Uuid>),
 }
 
 impl Mutation for Finish {
@@ -124,76 +351,137 @@ impl Mutation for Finish {
         context: &mut Transaction<'_>,
         input: Completion,
     ) -> Result<MutationResult<Self::Output>> {
-        if let Some(mut pending) = context.document::<Decision>(PENDING)? {
-            let (attempt, repaired_activation) = match input {
-                Completion::Materialized(attempt) => (attempt, None),
-                Completion::Repaired {
-                    attempt,
-                    activation,
-                } => (attempt, Some(activation)),
-                Completion::PinsRetired(attempt) => {
-                    if pending.attempt == attempt && pending.materialized {
-                        context.delete_document(PENDING)?;
-                    }
-                    return Ok(MutationResult::Success(None));
+        let mut members = pending(context)?;
+        // A group must stay intact for recovery, even after some pins retire.
+        // Stale completions cannot advance a different decision.
+        let retire = matches!(&input, Completion::GroupPinsRetired(_));
+        let (attempt, repaired_activation) = match input {
+            Completion::Published { attempts, retired } => {
+                let Some(first) = members.first() else {
+                    return Err(Error::Invalid("no pending Git decision"));
+                };
+                if !members.iter().map(|m| m.attempt).eq(attempts)
+                    || members
+                        .iter()
+                        .any(|m| m.billing_owner.is_some() || m.materialized)
+                {
+                    return Err(Error::Invalid("mismatched Git publication completion"));
                 }
-            };
-            if pending.attempt != attempt {
+                // Never overwrite the only durable cleanup identity until a
+                // publisher has confirmed both deletes. A stale acknowledgement
+                // leaves the full pending decision for ordinary recovery.
+                if context.document::<Cleanup>(CLEANUP)?.map(|c| c.attempt) != retired {
+                    return Err(Error::Invalid("unconfirmed Git publication cleanup"));
+                }
+                remember(context, activation(&members)?)?;
+                context.put_document(
+                    CLEANUP,
+                    &Cleanup {
+                        attempt: first.attempt,
+                        epoch: first.epoch,
+                    },
+                )?;
+                save(context, &[])?;
                 return Ok(MutationResult::Success(None));
             }
-            // Persist visibility proof before touching retention. Recovery can
-            // then finish cleaning pins even if the committed run was compacted.
-            if !pending.materialized {
-                pending.materialized = true;
-                if pending.billing_owner.is_some()
-                    && let Update::Capsule(capsule) = &pending.update
+            Completion::GroupMaterialized(ids) | Completion::GroupPinsRetired(ids) => {
+                if members.len() > 1
+                    && members.iter().map(|m| m.attempt).eq(ids)
+                    && members.iter().all(|m| {
+                        m.billing_owner.is_none() && matches!(m.update, Update::Capsule(_))
+                    })
                 {
-                    let activation =
-                        repaired_activation.unwrap_or_else(|| capsule.activation_id.clone());
-                    crab_metadata::capsule_protocol::CapsuleTransactionRecord::preparing(
-                        activation.clone(),
-                        capsule.transaction_id.clone(),
-                    )
-                    .map_err(|_| Error::Invalid("invalid Git publication activation"))?;
-                    let sequence = context
-                        .document::<i64>(BILLING_SEQUENCE)?
-                        .unwrap_or(0)
-                        .checked_add(1)
-                        .ok_or(Error::Invalid("Git billing source sequence overflowed"))?;
-                    context.put_document(BILLING_SEQUENCE, &sequence)?;
-                    pending.billing_sequence = Some(sequence);
-                    pending.billing_acknowledged_at_ms = Some(context.now_ms());
-                    pending.billing_activation = Some(activation);
+                    if !retire {
+                        remember(context, activation(&members)?)?;
+                        for member in &mut members {
+                            member.materialized = true;
+                        }
+                        save(context, &members)?;
+                    } else if members.iter().all(|m| m.materialized) {
+                        save(context, &[])?;
+                    }
                 }
-                context.put_document(PENDING, &pending)?;
-            } else if let (Some(repaired), Some(saved)) =
-                (&repaired_activation, &pending.billing_activation)
-                && repaired != saved
+                return Ok(MutationResult::Success(None));
+            }
+            _ if members.len() > 1 => return Ok(MutationResult::Success(None)),
+            Completion::Materialized(attempt) => (attempt, None),
+            Completion::Repaired {
+                attempt,
+                activation,
+            } => (attempt, Some(activation)),
+            Completion::PinsRetired(attempt) => {
+                if let Some(index) = members
+                    .iter()
+                    .position(|p| p.attempt == attempt && p.materialized)
+                {
+                    members.remove(index);
+                    save(context, &members)?;
+                }
+                return Ok(MutationResult::Success(None));
+            }
+        };
+        let Some(index) = members.iter().position(|p| p.attempt == attempt) else {
+            return Ok(MutationResult::Success(None));
+        };
+        let pending = &mut members[index];
+        // Persist visibility proof before touching retention. Recovery can
+        // then finish cleaning pins even if the committed run was compacted.
+        if !pending.materialized {
+            pending.materialized = true;
+            if pending.policy.is_some()
+                && let Update::Capsule(capsule) = &pending.update
             {
-                return Err(Error::Invalid(
-                    "Git publication activation changed after acknowledgement",
-                ));
+                remember(
+                    context,
+                    repaired_activation
+                        .clone()
+                        .unwrap_or_else(|| capsule.activation_id.clone()),
+                )?;
             }
-            if let (
-                Some(owner),
-                Some(acknowledged_at_ms),
-                Some(sequence),
-                Update::Capsule(capsule),
-            ) = (
-                pending.billing_owner,
-                pending.billing_acknowledged_at_ms,
-                pending.billing_sequence,
-                pending.update,
-            ) {
-                return Ok(MutationResult::Success(Some(BillingCommit {
-                    owner,
-                    placement: pending.placement,
-                    acknowledged_at_ms,
-                    sequence,
-                    capsule,
-                    activation: pending.billing_activation,
-                })));
+            if pending.billing_owner.is_some()
+                && let Update::Capsule(capsule) = &pending.update
+            {
+                let activation =
+                    repaired_activation.unwrap_or_else(|| capsule.activation_id.clone());
+                crab_metadata::capsule_protocol::CapsuleTransactionRecord::preparing(
+                    activation.clone(),
+                    capsule.transaction_id.clone(),
+                )
+                .map_err(|_| Error::Invalid("invalid Git publication activation"))?;
+                let sequence = context
+                    .document::<i64>(BILLING_SEQUENCE)?
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or(Error::Invalid("Git billing source sequence overflowed"))?;
+                context.put_document(BILLING_SEQUENCE, &sequence)?;
+                pending.billing_sequence = Some(sequence);
+                pending.billing_acknowledged_at_ms = Some(context.now_ms());
+                pending.billing_activation = Some(activation);
             }
+            save(context, &members)?;
+        } else if let (Some(repaired), Some(saved)) =
+            (&repaired_activation, &pending.billing_activation)
+            && repaired != saved
+        {
+            return Err(Error::Invalid(
+                "Git publication activation changed after acknowledgement",
+            ));
+        }
+        let pending = members.swap_remove(index);
+        if let (Some(owner), Some(acknowledged_at_ms), Some(sequence), Update::Capsule(capsule)) = (
+            pending.billing_owner,
+            pending.billing_acknowledged_at_ms,
+            pending.billing_sequence,
+            pending.update,
+        ) {
+            return Ok(MutationResult::Success(Some(BillingCommit {
+                owner,
+                placement: pending.placement,
+                acknowledged_at_ms,
+                sequence,
+                capsule,
+                activation: pending.billing_activation,
+            })));
         }
         Ok(MutationResult::Success(None))
     }
@@ -208,7 +496,29 @@ impl Read for Get {
     type Output = Option<Decision>;
 
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Option<Decision>> {
-        context.document(PENDING)
+        Ok(pending(context)?.into_iter().next())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Recovery {
+    pub(crate) pending: Vec<Decision>,
+    pub(crate) cleanup: Option<Cleanup>,
+}
+
+pub(crate) struct GetPending;
+
+impl Read for GetPending {
+    const CLASS: &'static str = super::CLASS;
+    const ID: u32 = 514;
+    type Input = ();
+    type Output = Recovery;
+
+    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
+        Ok(Recovery {
+            pending: pending(context)?,
+            cleanup: context.document(CLEANUP)?,
+        })
     }
 }
 
@@ -223,7 +533,7 @@ impl Read for BillingPosition {
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
         // Native visibility can precede receipt acknowledgement, including when
         // recovery has to finish a prepared activation on another replica.
-        if context.document::<Decision>(PENDING)?.is_some()
+        if context.document::<Pending>(PENDING)?.is_some()
             || context.document::<RootReservation>(PENDING_ROOT)?.is_some()
         {
             return Ok(None);
@@ -293,7 +603,7 @@ impl Mutation for ReserveRoot {
                 MutationResult::Rejected(None)
             });
         }
-        if context.document::<Decision>(PENDING)?.is_some() {
+        if context.document::<Pending>(PENDING)?.is_some() {
             return Ok(MutationResult::Rejected(None));
         }
         // The checkpoint CAS and Git activation have independent storage keys.

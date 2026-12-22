@@ -267,8 +267,11 @@ waits before reading or staging the pack. Exhausting either wait returns HTTP 42
 
 For successive fetch requests on the same replica, a released ticket can
 remain available locally for 150 ms, within two seconds of acquisition.
-It still counts against the deployment limit. Each request checks the
-caller's access independently. Discovery uses no transfer tickets.
+After a receive worker returns its report, the replica can offer one final
+handoff for up to 500 ms. This window ends by the original ticket's first
+renewal deadline. The next holder releases it to the deployment.
+Parked tickets count against deployment capacity. Each request checks
+access independently. Discovery uses no transfer tickets.
 
 When validating a push, Crab checks that existing objects are visible
 before looking up their Git types. For a pack with an authenticated kind

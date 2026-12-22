@@ -78,9 +78,18 @@ async fn git_discovery_reads_only_the_root_and_visible_head() {
     }
     assert_eq!(reads.load(Ordering::Relaxed), 2);
 
+    let _first = repo.git_batches.prepare();
+    let _second = repo.git_batches.prepare();
+    let (a, b) = tokio::join!(repo.push_view(), repo.push_view());
+    let initial = a.unwrap();
+    assert!(Arc::ptr_eq(&initial, &b.unwrap()));
+
     // A new head can become visible without changing the root ETag or
     // invalidating this process's browse cache.
     publish_next(&repo, root, Some(old), history.oids[1].clone(), None).await;
+    let next = repo.push_view().await.unwrap();
+    assert_eq!(next.refs()["refs/heads/main"], history.oids[1]);
+    assert!(!Arc::ptr_eq(&initial, &next));
     for (method, path, body) in [
         ("GET", "info/refs?service=git-receive-pack", ""),
         ("POST", "git-upload-pack", "0014command=ls-refs\n00010000"),

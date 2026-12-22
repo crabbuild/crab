@@ -86,6 +86,11 @@ pre-encoded streamed server imports require format 2.
 
 ## Compact the format-2 ref frontier
 
+For managed branch moves, `prepare_group_member` appends the new leaf and
+leaves optional folding to background checkpoints. A full frontier still
+requires foreground compaction and retention of the replaced sources.
+Standalone pushes and coordinated repair retain their ordinary fold policy.
+
 Ref-frontier compaction gathers one selected contiguous window, then
 performs one final `CapsuleRun::compact` on a blocking worker. Ordinary push and
 coordinated repair share this path. Four equal-level tail runs can fold early

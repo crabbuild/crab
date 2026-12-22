@@ -307,3 +307,367 @@ async fn visible_commit_reclaims_a_stale_holder_inside_overlapping_admission() {
     assert_eq!((leases.len(), announced), (names.len(), true));
     leases.release().await;
 }
+
+fn upload_pin(epoch: u64) -> PublicationPin {
+    PublicationPin {
+        repository: "0195d7c0-0000-7000-8000-000000000001".parse().unwrap(),
+        epoch,
+        attempt: format!("{:032x}", rand::random::<u128>()).parse().unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_overlapping_writers_on_one_owner_share_gc_claims() {
+    let (store, layout) = fixture(&Arc::new(Requests::default()));
+    let owner = OwnerAdmission::default();
+    let cancel = CancellationToken::new();
+    let barrier = &tokio::sync::Barrier::new(2);
+    let run = |name: &str| {
+        owner.run(
+            &layout,
+            upload_pin(1),
+            [name.to_owned()],
+            TTL,
+            &cancel,
+            |writers, scope| async move {
+                let holder = writers.upload.as_ref().unwrap().pin.attempt;
+                barrier.wait().await;
+                assert!(!scope.is_cancelled());
+                Ok::<_, Error>(holder)
+            },
+        )
+    };
+    let (one, two) = tokio::join!(run("refs/heads/a"), run("refs/heads/b"));
+    let holder = one.unwrap();
+    assert_eq!(holder, two.unwrap());
+    owner
+        .run(
+            &layout,
+            upload_pin(1),
+            ["refs/heads/a".to_owned()],
+            TTL,
+            &cancel,
+            |writers, _| async move {
+                assert_ne!(holder, writers.upload.as_ref().unwrap().pin.attempt);
+                Ok::<_, Error>(())
+            },
+        )
+        .await
+        .unwrap();
+    for domain in [layout.global_prefix(), layout.repo_prefix()] {
+        GcFenceLease::acquire_sweep(store.inner(), domain, TTL)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admission_isolates_epoch_changes_and_borrower_cancellation() {
+    let (_, layout) = fixture(&Arc::new(Requests::default()));
+    let owner = OwnerAdmission::default();
+    let cancel = CancellationToken::new();
+    let (owner, layout, cancel) = (&owner, &layout, &cancel);
+    owner
+        .run(
+            layout,
+            upload_pin(1),
+            ["refs/heads/a".to_owned()],
+            TTL,
+            cancel,
+            |first, scope| async move {
+                let cancelled = CancellationToken::new();
+                let cancelled = &cancelled;
+                let first_holder = first.upload.as_ref().unwrap().pin.attempt;
+                owner
+                    .run(
+                        layout,
+                        upload_pin(1),
+                        ["refs/heads/b".to_owned()],
+                        TTL,
+                        cancelled,
+                        |second, child| async move {
+                            assert_eq!(first_holder, second.upload.as_ref().unwrap().pin.attempt);
+                            cancelled.cancel();
+                            assert!(child.is_cancelled());
+                            Ok::<_, Error>(())
+                        },
+                    )
+                    .await?;
+                assert!(!scope.is_cancelled());
+                owner
+                    .run(
+                        layout,
+                        upload_pin(2),
+                        ["refs/heads/c".to_owned()],
+                        TTL,
+                        cancel,
+                        |third, _| async move {
+                            assert_ne!(
+                                first.upload.as_ref().unwrap().pin.attempt,
+                                third.upload.as_ref().unwrap().pin.attempt
+                            );
+                            Ok::<_, Error>(())
+                        },
+                    )
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_upload_cleanup_preserves_uncertain_decisions_and_closes_lent_writers() {
+    let (store, layout) = fixture(&Arc::new(Requests::default()));
+    let owner = OwnerAdmission::default();
+    let cancel = CancellationToken::new();
+    let decision = upload_pin(1);
+    let mut lent = None;
+    let result = owner
+        .run(
+            &layout,
+            upload_pin(1),
+            ["refs/heads/a".to_owned()],
+            TTL,
+            &cancel,
+            |writers, _| {
+                lent = Some(writers.clone());
+                async move {
+                    writers.pin_publication(decision).await?;
+                    Err::<(), _>(Error::Cancelled)
+                }
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(
+        lent.take()
+            .unwrap()
+            .pin_publication(upload_pin(1))
+            .await
+            .is_err()
+    );
+    for domain in [layout.repo_prefix(), layout.global_prefix()] {
+        assert_eq!(
+            PublicationPin::displaced(store.inner(), domain, decision.repository, 2)
+                .await
+                .unwrap(),
+            vec![decision]
+        );
+        assert!(
+            GcFenceLease::acquire_sweep(store.inner(), domain, TTL)
+                .await
+                .is_err()
+        );
+    }
+    decision
+        .retire_pair(store.inner(), layout.global_prefix(), layout.repo_prefix())
+        .await
+        .unwrap();
+    for domain in [layout.repo_prefix(), layout.global_prefix()] {
+        GcFenceLease::acquire_sweep(store.inner(), domain, TTL)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renewable_cleanup_requires_a_confirmed_commit() {
+    let requests = Arc::new(Requests::default());
+    let (store, layout) = fixture(&requests);
+    let cancel = CancellationToken::new();
+    let run = async |committed: bool| {
+        let requests = &requests;
+        with_leases(
+            &store,
+            &layout,
+            ["refs/heads/a".to_owned()],
+            TTL,
+            &cancel,
+            |writers, _| async move {
+                if committed {
+                    writers.mark_committed();
+                }
+                // Git can report a rejection inside a successful HTTP response.
+                requests.started.store(0, Ordering::Relaxed);
+                Ok::<_, Error>(())
+            },
+        )
+        .await
+        .unwrap();
+        requests.started.load(Ordering::Relaxed)
+    };
+    let conservative = run(false).await;
+    let rooted = run(true).await;
+    assert_eq!(conservative, rooted + 8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_complete_live_group_can_take_the_upload_pair_for_recovery() {
+    let requests = Arc::new(Requests::default());
+    let (store, layout) = fixture(&requests);
+    let owner = OwnerAdmission::default();
+    let cancel = CancellationToken::new();
+    let first = upload_pin(1);
+    let decision = upload_pin(1);
+    let (owner, layout, cancel, requests) = (&owner, &layout, &cancel, &requests);
+    let outcome = owner
+        .run(
+            layout,
+            first,
+            ["refs/heads/a".into()],
+            TTL,
+            cancel,
+            |a, _| async move {
+                owner
+                    .run(
+                        layout,
+                        upload_pin(1),
+                        ["refs/heads/b".into()],
+                        TTL,
+                        cancel,
+                        |b, _| async move {
+                            assert_eq!(owner.take_group_pin(&[&a], decision), None);
+                            assert_eq!(owner.take_group_pin(&[&a, &a.clone()], decision), None);
+                            assert_eq!(owner.take_group_pin(&[&a, &b], upload_pin(2)), None);
+                            let before = requests.started.load(Ordering::Relaxed);
+                            assert_eq!(owner.take_group_pin(&[&b, &a], decision), Some(first));
+                            assert_eq!(requests.started.load(Ordering::Relaxed), before);
+                            assert_eq!(owner.take_group_pin(&[&a, &b], decision), None);
+                            assert!(a.pin_publication(decision).await.is_err());
+                            owner
+                                .run(
+                                    layout,
+                                    upload_pin(1),
+                                    ["refs/heads/c".into()],
+                                    TTL,
+                                    cancel,
+                                    |c, _| async move {
+                                        assert_ne!(c.upload.as_ref().unwrap().pin, first);
+                                        Ok::<_, Error>(())
+                                    },
+                                )
+                                .await?;
+                            // No definitive reply. Draining every borrower must leave both pins.
+                            Err::<(), _>(Error::Cancelled)
+                        },
+                    )
+                    .await
+            },
+        )
+        .await;
+    assert!(matches!(outcome, Err(Error::Cancelled)));
+    for domain in [layout.repo_prefix(), layout.global_prefix()] {
+        assert_eq!(
+            PublicationPin::displaced(store.inner(), domain, first.repository, 2)
+                .await
+                .unwrap(),
+            vec![first]
+        );
+        assert!(
+            GcFenceLease::acquire_sweep(store.inner(), domain, TTL)
+                .await
+                .is_err()
+        );
+    }
+    first
+        .retire_pair(store.inner(), layout.global_prefix(), layout.repo_prefix())
+        .await
+        .unwrap();
+    for domain in [layout.repo_prefix(), layout.global_prefix()] {
+        GcFenceLease::acquire_sweep(store.inner(), domain, TTL)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_committed_native_pushes_hand_off_the_same_owners_branch_lease() {
+    use object_store::ObjectStoreExt;
+    #[derive(Debug, thiserror::Error)]
+    enum Failure {
+        #[error(transparent)]
+        Remote(#[from] Error),
+        #[error(transparent)]
+        Metadata(#[from] crab_metadata::error::MetadataError),
+    }
+    let (store, layout) = fixture(&Arc::new(Requests::default()));
+    let owners = [OwnerAdmission::default(), OwnerAdmission::default()];
+    let shutdown = CancellationToken::new();
+    let workers = tokio_util::task::TaskTracker::new();
+    let name = "refs/heads/main";
+    let path = object_store::path::Path::from(
+        crab_coordination::push_lock_path(layout.repo_prefix(), name).unwrap(),
+    );
+    let (store, path) = (&store, &path);
+    let publish = async |owner: usize, epoch, committed: bool| {
+        let plan = "a".repeat(64);
+        let branch = NativeBranch {
+            name,
+            plan: &plan,
+            ttl: TTL,
+            shutdown: &shutdown,
+            workers: &workers,
+        };
+        owners[owner]
+            .run_branch(
+                &layout,
+                upload_pin(epoch),
+                branch,
+                &CancellationToken::new(),
+                |writers, _| async move {
+                    let bytes = store
+                        .inner()
+                        .get(path)
+                        .await
+                        .unwrap()
+                        .bytes()
+                        .await
+                        .unwrap();
+                    let record: crab_coordination::PushLockPayload =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert!(record.expires_at > 0);
+                    if committed {
+                        writers.mark_committed();
+                    }
+                    Ok::<_, Failure>(record.holder)
+                },
+            )
+            .await
+            .unwrap()
+    };
+    let first = publish(0, 1, true).await;
+    assert!(matches!(
+        PushLock::acquire_ref(store.inner(), layout.repo_prefix(), name, TTL).await,
+        Err(CoordinationError::PushLockHeld { .. })
+    ));
+    assert_eq!(first, publish(0, 1, true).await);
+    let next = publish(0, 2, true).await;
+    assert_ne!(first, next);
+    assert_ne!(next, publish(1, 2, false).await);
+    assert!(
+        !PushLock::ref_lease_is_claimed(store.inner(), layout.repo_prefix(), name)
+            .await
+            .unwrap()
+    );
+    publish(1, 2, true).await;
+    assert_free(store, &layout, &[name.to_owned()]).await;
+    publish(1, 2, true).await;
+    shutdown.cancel();
+    workers.close();
+    workers.wait().await;
+    assert!(
+        !PushLock::ref_lease_is_claimed(store.inner(), layout.repo_prefix(), name)
+            .await
+            .unwrap()
+    );
+}

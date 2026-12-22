@@ -668,8 +668,13 @@ impl AuthState {
         if primary.phase != CredentialRequestState::Active || primary.target.issuer != issuer {
             return Ok(None);
         }
-        self.require_inventory(&primary).await?;
-        if self.credential_retirement_reason(&primary).await?.is_some() {
+        // Both checks bind to this primary. Keep material behind both fences.
+        let (inventory, retirement) = tokio::join!(
+            self.require_inventory(&primary),
+            self.credential_retirement_reason(&primary),
+        );
+        inventory?;
+        if retirement?.is_some() {
             return Ok(None);
         }
         let material = self.bound_material(&primary).await?;

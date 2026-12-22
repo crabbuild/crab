@@ -10,6 +10,12 @@ Origin GET → check response size → stream and verify bytes
 
 ## Preserve object identity
 
+[`create_strict` and `create_strict_with_etag`](../src/store/mod.rs) return
+`StateConflict` on the first occupied-key response, even for identical
+content. Transient transport errors retain their retry budget. After a
+conflict, the caller must inspect the current object before deciding
+whether to accept its bytes or attempt another conditional write.
+
 `create_or_read_immutable` retains both ETag and version from the successful
 PUT, verified readback, or occupied-key GET alongside its outcome. Origin proof
 consumers must carry that identity with the verified bytes; a later HEAD may

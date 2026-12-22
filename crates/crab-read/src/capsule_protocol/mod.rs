@@ -195,7 +195,19 @@ impl CapsuleRepositoryCapture {
         layout: StoreLayout<Store>,
         root: crab_metadata::capsule_protocol::RootSnapshot,
     ) -> Result<Self> {
-        let heads = capture_ref_head_snapshot(&layout, root.record().root()).await?;
+        Self::capture(layout, root, None).await
+    }
+
+    /// Capture current origin heads with optional reuse of proven terminal transactions.
+    pub async fn capture(
+        layout: StoreLayout<Store>,
+        root: crab_metadata::capsule_protocol::RootSnapshot,
+        recent: Option<&crab_metadata::capsule_protocol::CommittedActivations>,
+    ) -> Result<Self> {
+        let heads = match recent {
+            Some(recent) => recent.capture(&layout, root.record().root()).await?,
+            None => capture_ref_head_snapshot(&layout, root.record().root()).await?,
+        };
         Ok(Self {
             layout,
             root,
