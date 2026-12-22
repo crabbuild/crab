@@ -52,6 +52,7 @@ struct TrustedBranch {
     on_pull_request: bool,
     #[serde(default)]
     include_updates: bool,
+    push_plan_digest: Option<String>,
     merge_group_plan_digest: Option<String>,
 }
 
@@ -60,13 +61,20 @@ impl Approval {
         match (&self.commit, &self.trusted_branch) {
             (Some(commit), None) => hex(commit, 40),
             (None, Some(branch)) => {
-                !(branch.on_push && branch.on_pull_request)
+                // Keep the primary digest on the PR whenever it is enabled.
+                // Each additional event must have its own reviewed plan.
+                let combined = branch.on_push && branch.on_pull_request;
+                let distinct = |digest: &String| hex(digest, 64) && digest != &self.plan_digest;
+                branch.push_plan_digest.is_some() == combined
+                    && branch.push_plan_digest.as_ref().is_none_or(distinct)
                     && (!branch.include_updates || branch.on_pull_request)
                     && branch
                         .merge_group_plan_digest
                         .as_ref()
                         .is_none_or(|digest| {
-                            branch.include_updates && hex(digest, 64) && digest != &self.plan_digest
+                            branch.include_updates
+                                && distinct(digest)
+                                && Some(digest) != branch.push_plan_digest.as_ref()
                         })
                     && branch.reference.starts_with("refs/heads/")
                     && crab_git::validate_push_refname(&branch.reference).is_ok()
@@ -79,28 +87,45 @@ impl Approval {
         }
     }
 
-    fn covers(&self, run: &Run) -> bool {
-        // A branch grant deliberately trusts the code at successive tips.
+    fn plan_for(&self, run: &Run) -> Option<&str> {
+        let Some(branch) = &self.trusted_branch else {
+            return (!run.automatic() && self.commit.as_ref() == Some(&run.commit))
+                .then_some(&self.plan_digest);
+        };
+        if run.path != branch.path || !hex(&run.commit, 40) {
+            return None;
+        }
         // Match the captured full ref, never a prefix or a live branch lookup.
-        match (&self.commit, &self.trusted_branch) {
-            (Some(commit), None) => !run.automatic() && run.commit == *commit,
-            (None, Some(branch)) => {
-                run.push.is_some() == branch.on_push
-                    && run.pull.is_some() == branch.on_pull_request
-                    && match &run.pull {
-                        Some(pull) => {
-                            (branch.include_updates
-                                || pull.activity
-                                    == super::repository::actions::pull::Activity::Opened)
-                                && pull.base_ref == branch.reference
-                                && run.reference == pull.reference()
-                        }
-                        None => run.reference == branch.reference,
-                    }
-                    && run.path == branch.path
-                    && hex(&run.commit, 40)
+        // Reject mixed provenance even when both events have signed plans.
+        match (&run.push, &run.pull) {
+            (Some(_), None) if branch.on_push && run.reference == branch.reference => {
+                if branch.on_pull_request {
+                    branch.push_plan_digest.as_deref()
+                } else {
+                    Some(&self.plan_digest)
+                }
             }
-            _ => false,
+            (None, Some(pull))
+                if branch.on_pull_request
+                    && pull.base_ref == branch.reference
+                    && run.reference == pull.reference()
+                    && (branch.include_updates
+                        || pull.activity == super::repository::actions::pull::Activity::Opened) =>
+            {
+                if pull.group().is_some() {
+                    branch.merge_group_plan_digest.as_deref()
+                } else {
+                    Some(&self.plan_digest)
+                }
+            }
+            (None, None)
+                if !branch.on_push
+                    && !branch.on_pull_request
+                    && run.reference == branch.reference =>
+            {
+                Some(&self.plan_digest)
+            }
+            _ => None,
         }
     }
 }
@@ -263,6 +288,7 @@ impl Enrollment {
             .as_ref()
             .filter(|b| b.on_push || b.on_pull_request)?;
         Some(super::repository::actions::push::Policy {
+            on_push: branch.on_push,
             on_pull_request: branch.on_pull_request,
             include_updates: branch.include_updates,
             merge_group: branch.merge_group_plan_digest.is_some(),
@@ -277,19 +303,9 @@ impl Enrollment {
 
     pub fn approve(&self, run: &Run, now: i64) -> Option<&str> {
         let policy = &self.approval;
-        let digest = if run.pull.as_ref().is_some_and(|p| p.group().is_some()) {
-            policy
-                .trusted_branch
-                .as_ref()?
-                .merge_group_plan_digest
-                .as_ref()?
-        } else {
-            &policy.plan_digest
-        };
         (run.key.repository == policy.repository
             && run.owner_epoch == policy.owner_epoch
-            && policy.covers(run)
-            && &run.plan_digest == digest
+            && policy.plan_for(run) == Some(run.plan_digest.as_str())
             && policy.expires_ms > now)
             .then_some(&self.digest)
     }

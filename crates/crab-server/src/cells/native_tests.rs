@@ -1435,6 +1435,57 @@ jobs:
     );
     policy["trusted_branch"]["on_push"] = true.into();
     assert!(load(&policy).await.is_err());
+
+    // A second event requires explicit opt-in and an independent plan.
+    let push_digest = "7".repeat(64);
+    for invalid in [row.run.plan_digest.clone(), "x".repeat(64), "a".repeat(63)] {
+        policy["trusted_branch"]["push_plan_digest"] = invalid.into();
+        assert!(load(&policy).await.is_err());
+    }
+    policy["trusted_branch"]["push_plan_digest"] = push_digest.clone().into();
+    policy["trusted_branch"]["on_push"] = false.into();
+    assert!(load(&policy).await.is_err());
+    policy["trusted_branch"]["on_push"] = true.into();
+    policy["trusted_branch"]["merge_group_plan_digest"] = push_digest.clone().into();
+    assert!(load(&policy).await.is_err());
+    policy["trusted_branch"]["merge_group_plan_digest"] = "8".repeat(64).into();
+    let combined = load(&policy).await.unwrap();
+    let events = combined.automatic_policy().unwrap();
+    assert!(
+        events.on_push && events.on_pull_request && events.include_updates && events.merge_group
+    );
+    let mut event = row.run.clone();
+    assert!(combined.approve(&event, now).is_none());
+    event.push = Some(super::repository::actions::push::Origin {
+        plan: "e".repeat(64),
+        previous: None,
+        comparison: None,
+    });
+    assert!(combined.approve(&event, now).is_none());
+    event.plan_digest = push_digest;
+    event.enrollment = Some(combined.approve(&event, now).unwrap().to_owned());
+    assert!(combined.authorizes(&event, now));
+    event.pull = Some(super::repository::actions::pull::Origin {
+        activity: super::repository::actions::pull::Activity::Opened,
+        policy_revision: None,
+        parents: None,
+        transaction: None,
+        number: 5,
+        version: 1,
+        base_ref: row.run.reference.clone(),
+        base_oid: "c".repeat(40),
+        head_ref: "refs/heads/topic".into(),
+        head_oid: "b".repeat(40),
+    });
+    event.reference = "refs/pull/5/merge".into();
+    event.plan_digest = row.run.plan_digest.clone();
+    assert!(!combined.authorizes(&event, now));
+    event.push = None;
+    assert!(combined.authorizes(&event, now));
+    for other_event in ["7", "8"] {
+        event.plan_digest = other_event.repeat(64);
+        assert!(!combined.authorizes(&event, now));
+    }
     for (reference, path) in [
         ("refs/tags/main", ".github/workflows/ci.yml"),
         ("refs/heads/*", ".github/workflows/ci.yml"),
