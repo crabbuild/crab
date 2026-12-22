@@ -2776,6 +2776,12 @@ was not recorded. Keep unexpected drops visible on long-running hosts.
 
 Use a disposable Linux VM with the images installed above, an otherwise
 empty Docker daemon, Git, Python, OpenSSL 3 and the Linux server binary.
+Persist the `runsc` registration with `--overlay2=root:self,size=134217728`
+in the host's Docker daemon configuration. Verify it again after a reboot.
+A runtime binary and loaded images alone cannot start an executor.
+The probe checks the active daemon before creating replacement Cellar
+state and when confirming runtime restoration.
+
 Follow [executor enrollment](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
 to embed the source revision during the build. On a fresh trial the
 probe checks `cells runtime` against the verified catalog before creating
@@ -3563,7 +3569,9 @@ disposable data and a private, persistent `TMPDIR`. Keep the VM clock
 synchronized and the original Docker and server data disks attached.
 
 1. Add `--host-loss`. Wait for `Power off disposable host TRIAL`.
-   The probe has recorded one live sandbox and its original submission.
+   The probe records the live sandbox IDs and their submission. For
+   two concurrent jobs, add `--parallel` on both boots and copy
+   `parallel.yml` beside the probe if running without a checkout.
 2. Within 15 seconds, cut power to that VM without a guest shutdown.
    Leave it off for at least 65 seconds. Boot it with the original disks.
 3. Restore the storage tunnel and qualified runtime registration.
@@ -3684,8 +3692,9 @@ The continuous writer completed 6,316 syncs over 297.55 s with 15.5%
 I/O stall time. The one Repository ingress failure carried a retry
 hint. All three trials recorded zero ingress failures from recovery
 reads through replay. This covers one local storage provider and one
-runner host. Cross-host takeover, other providers and delayed mutations
-outside the node lease still need fault tests.
+runner host. See [replacement after disk loss](#replacement-after-disk-loss)
+for the two-VM test. Other providers and delayed mutations outside the
+node lease still need fault tests.
 
 #### Replacement after disk loss
 
@@ -3701,21 +3710,24 @@ the same logical node identity could run work concurrently.
    and traversal. Cellar syncs these directories at startup. Keep
    the scratch directory and its trial subdirectory at mode 0700.
 2. Start the [power loss trial](#power-loss-and-storage-isolation).
-   On `Power off disposable host TRIAL`, transfer only the files below
-   over a private channel to a new mode-0700 directory named `TRIAL`
-   under the second VM's `TMPDIR`. Automate the transfer to stay within
-   the 15-second power cut window.
-3. Cut power to the first VM and destroy its disposable disks. Verify
-   disposal externally and wait at least 65 seconds from the power cut.
-4. Restore the same storage tunnel on the second VM. Run the original
-   command with `--replace-host TRIAL` in place of `--host-loss`. This
-   preserves the advertised address. Add `--new-peer` to test recovery
+   On `Power off disposable host TRIAL`, collect only the files below
+   over a private channel. Hold them in memory outside both VMs.
+   Automate collection and cut power within 15 seconds of the prompt.
+3. Destroy the first VM's disposable disks. Verify disposal externally.
+   On the second VM, restore the storage tunnel and transfer the files
+   to a new mode-0700 directory named `TRIAL` under `TMPDIR`.
+4. Wait at least 65 seconds from the cut before starting Crab. Run the
+   original command with `--replace-host TRIAL` in place of `--host-loss`.
+   Keep `--parallel` if used on the first VM. The advertised address stays
+   the same by default. Add `--new-peer` to test recovery
    under a different logical peer. Both modes require a new boot and
    daemon, disjoint network IDs, no containers or volumes and a previously
    absent Cellar directory.
 5. Expect the original cancelled run without an artifact or a claim.
-   A fresh submission must complete both jobs and replay the ZIP after
-   restart. Dispose of both private trial directories and the bucket.
+   Require zero sandbox starts before the fresh dispatch. A fresh
+   submission must complete two jobs (three with `--parallel`) and replay
+   the ZIP after restart. Dispose of both private trial directories and
+   the bucket.
 
 | Private trial files | Purpose |
 | --- | --- |
@@ -3732,6 +3744,42 @@ the serving lease PUTs under `.crab/cellar/nodes/`. With `--new-peer`, expect a
 different `crab-<digest>.json` on the replacement. Compute the BLAKE3 digest
 over the parsed URL including the trailing slash, without a newline.
 Exclude the `crab-maintenance-` lease written by repository creation.
+
+To test a pending lease write across disk loss, run the
+[renewal proxy](../../../crates/crab-server/tests/actions/qualify_renewal.py)
+on the external storage host. Use `--parallel` with the same advertised
+address on both VMs. A different address writes a different lease key.
+Keep a single Python `qualify_renewal.faults(endpoint)` context open
+throughout. Its two values are the renewal controller and the loopback
+URL to forward to each VM. The endpoint must target a disposable local
+RustFS instance.
+
+| Probe output | External controller action |
+| --- | --- |
+| `Power off disposable host TRIAL` | Collect the listed files in memory. Call `renewal.interrupt()`. Check that both recorded sandbox IDs still run. Force the power cut within 15 seconds of the prompt. |
+| `Recovered and released the previous claim` | Call `renewal.deliver()`. Require HTTP 412 for the old conditional PUT. |
+| `Two sandbox commands running concurrently` | Call `renewal.lose_reply()`. Require a readback and renewal by the replacement generation. |
+
+Follow the same external fencing and waiting steps before starting Crab
+on the replacement. Automate the callbacks and fail the trial if any signal
+is missing. Never copy the signed lease request to either VM.
+
+On 2026-12-21 the first two-slot replacement failed at startup. Its
+Docker daemon had lost the runsc registration on reboot. Restoring
+the registration let the server open the retained bucket. For the
+repeat, the replacement passed the overlay check after a test reboot.
+
+The repeat used two new Linux ARM64 VMs on one Mac, the same logical
+peer, Cellar 0.3.0, test-signed media and the `ff519196a75` debug
+server with an 11,520 MiB memory limit. Both sandboxes were live at
+46.0 seconds. The source VM and disks were gone at 48.4 seconds.
+The replacement started at 118.5 seconds and released the cancelled
+claim at 137.5 seconds without starting either job. RustFS rejected
+the delayed PUT with HTTP 412. The new generation read back and
+renewed its lease after losing a successful reply. Three fresh jobs
+finished. A restart restored eight log pages and the 300,206-byte ZIP.
+At 293.3 seconds all 59 storage health samples had passed. No job
+cgroups, containers or volumes remained on the replacement.
 
 On 2026-12-20 two Linux ARM64 VMs on one Mac ran the same
 `96b45d810a4` debug binary with Cellar 0.2.4, gVisor and the 6,400 MiB

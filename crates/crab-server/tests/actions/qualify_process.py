@@ -80,16 +80,27 @@ def wait_for_exit(supervisor, original):
     raise TimeoutError("supervised server did not exit")
 
 
+def runsc_available():
+    runtimes = json.loads(subprocess.check_output([
+        *DOCKER, "info", "--format", "{{json .Runtimes}}",
+    ], timeout=5))
+    if "runsc" not in runtimes:
+        return False
+    # A daemon reboot can discard the overlay even when runsc is installed.
+    # Match the server watchdog before consuming a replacement's empty disk.
+    args = runtimes["runsc"].get("runtimeArgs") or []
+    if [arg for arg in args if arg.startswith("--overlay")] != ["--overlay2=root:self,size=134217728"]:
+        raise RuntimeError("restore the 128 MiB runsc root overlay in the Docker daemon")
+    return True
+
+
 def wait_runtime(available):
     # The test never reconfigures a daemon. An operator controls the
     # outage on the dedicated host and the probe checks the live result.
     print("Restore runsc" if available else "Withdraw runsc", flush=True)
     deadline = time.monotonic() + (30 if available else 90)
     while time.monotonic() < deadline:
-        runtimes = json.loads(subprocess.check_output([
-            *DOCKER, "info", "--format", "{{json .Runtimes}}",
-        ], timeout=5))
-        if ("runsc" in runtimes) == available:
+        if runsc_available() == available:
             return
         time.sleep(1)
     raise TimeoutError("Docker runtime registration")
@@ -196,6 +207,15 @@ def default_bridge():
     ], text=True, timeout=5).strip()
 
 
+def interrupted_children(children, parallel):
+    # Docker loses its journal on reboot. The witness must cover each slot
+    # exactly once before we can rule out a replay on the next boot.
+    ids = set(children)
+    if len(ids) != len(children) or len(ids) != (2 if parallel else 1):
+        raise ValueError("interrupted sandboxes do not match the selected workflow")
+    return ids
+
+
 def await_power_cut(root, state):
     with (root / "interrupted.json").open("x") as witness:
         json.dump(state, witness)
@@ -277,6 +297,8 @@ def check_rerun(original, rerun):
 
 
 def qualify(args, root, log):
+    if not runsc_available():
+        raise RuntimeError("register runsc with the 128 MiB root overlay in the Docker daemon")
     media = args.media.resolve()
     binary = args.binary.resolve()
     target = {"aarch64": "linux/arm64", "x86_64": "linux/amd64"}[platform.machine()]
@@ -315,6 +337,7 @@ def qualify(args, root, log):
     config = root / "server.toml"
     if resuming:
         state = json.loads((root / "interrupted.json").read_bytes())
+        previous_children = interrupted_children(state["children"], args.parallel)
         if state["boot"] == boot_id():
             raise RuntimeError("host has not rebooted")
         assert state["bucket"] == args.bucket and state["receipt"] == receipt
@@ -337,7 +360,7 @@ def qualify(args, root, log):
             (root / "cells").mkdir()
         else:
             assert daemon_id() == state["daemon"]
-            assert not containers - {state["child"]}
+            assert containers <= previous_children
             assert not subprocess.check_output([*DOCKER, "ps", "-q"], timeout=5)
             # Docker recreates its built-in bridge at boot. Both Cellar
             # networks and all other networks must retain their original IDs.
@@ -681,14 +704,14 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 if args.host_loss:
                     # Docker's event journal does not survive a VM power cut.
                     # Save the live witness and replay inputs before signalling.
-                    child, = lost_children
-                    assert verified_starts(since) == [child]
+                    children = interrupted_children(lost_children, args.parallel)
+                    assert Counter(verified_starts(since)) == Counter(lost_children)
                     active, retained, _ = inventory()
-                    assert active == {child}
+                    assert active == children
                     assert networks < retained and len(retained - networks) == 2
                     await_power_cut(root, dict(
                         boot=boot_id(), daemon=daemon_id(), bridge=default_bridge(), root=str(root),
-                        repo=repo, child=child, port=public, private=private, since=since,
+                        repo=repo, children=sorted(children), port=public, private=private, since=since,
                         submission=[lost_body, lost, previous], networks=sorted(networks), retained=sorted(retained),
                         bucket=args.bucket, receipt=receipt, binary=binary_digest, volumes=sorted(volumes),
                         config=hashlib.sha256(config.read_bytes()).hexdigest(),
@@ -734,6 +757,8 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             stopped = terminal(request, previous, 120)
             assert stopped["status"] == "cancelled" and not stopped["artifacts"]
             idle_networks(volumes)
+            if resuming:
+                assert not verified_starts(since), "a sandbox started before the fresh dispatch"
             print("Recovered and released the previous claim", flush=True)
         if args.runtime_outage:
             wait_runtime(False)
@@ -919,7 +944,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 
     starts = verified_starts(since)
     if resuming:
-        assert state["child"] not in starts
+        assert previous_children.isdisjoint(starts)
     jobs = len(expected_jobs) * len(results)
     assert len(starts) == len(set(starts)) == jobs + len(lost_children), starts
     assert set(starts[:len(lost_children)]) == set(lost_children)
@@ -1014,8 +1039,7 @@ def options(argv):
         parser.error("--startup-pressure requires --parallel")
     if args.split == "partition" and not (args.api_host and args.parallel):
         parser.error("--split partition requires --api-host and --parallel")
-    if args.parallel and any((args.runtime_outage, args.split not in (None, "partition"),
-                              args.host_loss, args.resume_host, args.replace_host)):
+    if args.parallel and (args.runtime_outage or args.split not in (None, "partition")):
         parser.error("--parallel requires combined execution or --split partition")
     if args.startup_pressure and args.split:
         parser.error("--startup-pressure requires combined execution")

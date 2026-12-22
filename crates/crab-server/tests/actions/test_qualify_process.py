@@ -3,6 +3,7 @@
 import hashlib
 from http.client import HTTPConnection, RemoteDisconnected
 import io
+import json
 import os
 import sys
 from pathlib import Path
@@ -13,14 +14,32 @@ from unittest.mock import Mock, patch
 import qualify_api
 import qualify_renewal
 from qualify_process import (
-    check_rerun, idle_networks, ingress_failures, main, object_status, options, partition_jobs, peer_config,
-    running_jobs, terminal, verified_starts, wait_for_exit, wait_stopped,
+    check_rerun, idle_networks, ingress_failures, interrupted_children, main, object_status, options,
+    partition_jobs, peer_config, qualify, running_jobs, runsc_available, terminal, verified_starts,
+    wait_for_exit, wait_stopped,
 )
 
 
 class ProcessEvidence(unittest.TestCase):
     base = ["--binary", "server", "--media", "media", "--key", "key",
             "--source", "source", "--bucket", "trial"]
+
+    def test_replacement_checks_daemon_before_initializing_local_state(self):
+        args = options(self.base + ["--replace-host", "tmpabc"])
+        with tempfile.TemporaryDirectory() as root, patch("qualify_process.subprocess.check_output", return_value=b"{}"):
+            with self.assertRaisesRegex(RuntimeError, "register runsc"):
+                qualify(args, Path(root), None)
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_runtime_restore_requires_exactly_one_qualified_overlay(self):
+        quota = "--overlay2=root:self,size=134217728"
+        with patch("qualify_process.subprocess.check_output") as docker:
+            for args in (None, [], ["--overlay"], [quota, quota], [quota, "--overlay2=none"]):
+                docker.return_value = json.dumps({"runsc": {"runtimeArgs": args}})
+                with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, "128 MiB"):
+                    runsc_available()
+            docker.return_value = json.dumps({"runsc": {"runtimeArgs": ["--debug=false", quota]}})
+            self.assertTrue(runsc_available())
 
     def test_cleanup_preserves_only_original_volumes(self):
         networks = {"bridge", "internal"}
@@ -249,6 +268,16 @@ class ProcessEvidence(unittest.TestCase):
         for port in (1200, 12001):
             with self.assertRaises(AssertionError):
                 peer_config(config, port, 1200)
+
+    def test_power_cut_and_recovery_agree_on_the_number_of_slots(self):
+        for mode in (["--host-loss"], ["--resume-host", "tmpabc"], ["--replace-host", "tmpabc", "--new-peer"]):
+            with self.subTest(mode=mode):
+                self.assertTrue(options(self.base + mode + ["--parallel"]).parallel)
+        self.assertEqual(interrupted_children(["b", "a"], True), {"a", "b"})
+        self.assertEqual(interrupted_children(["a"], False), {"a"})
+        for children, parallel in (([], False), (["a"], True), (["a", "b"], False), (["a", "a"], True)):
+            with self.subTest(children=children), self.assertRaisesRegex(ValueError, "interrupted"):
+                interrupted_children(children, parallel)
 
     def test_new_peer_requires_a_fenced_replacement(self):
         self.assertTrue(options(self.base + ["--replace-host", "tmpabc", "--new-peer"]).new_peer)
