@@ -103,12 +103,15 @@ http://{address} {{
             # fixed category names, never provider keys or query strings.
             key = parse_qs(uri.query).get("prefix", [""])[0] if method == "LIST" else unquote(uri.path)
             for part, category in (
+                ("/http-server/v1/auth/", "auth"),
+                ("/http-server/v1/accounts/", "accounts"),
                 ("http-transfer-admission", "transfer"),
                 ("internal/gc-fence", "gc"),
                 ("internal/publication-pins", "pins"),
                 ("internal/branch-rulesets", "policy"),
                 ("internal/lfs-locks", "lfs_lock"),
                 ("internal/publication-plan-", "plan_lock"),
+                ("/locks/refs/", "ref_lock"),
                 ("/locks/", "other_lock"),
                 ("/manifests/", "manifests"),
                 ("/metadata/", "metadata"),
