@@ -1,3 +1,4 @@
+import { EditorTerminal } from "./EditorTerminal";
 import { Button } from "@/components/ui/button";
 import { repositoryTreeTheme } from "@/lib/repository-tree-theme";
 import type { GitStatus, GitStatusEntry } from "@pierre/trees";
@@ -5,6 +6,8 @@ import { prepareFileTreeInput } from "@pierre/trees";
 import { FileTree as PierreFileTree, useFileTree, useFileTreeSelection } from "@pierre/trees/react";
 import clsx from "clsx";
 import {
+  Bot,
+  Terminal,
   Clipboard,
   ClipboardPaste,
   Clock,
@@ -19,7 +22,7 @@ import {
   Scissors,
   Trash2,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useEffectiveTheme } from "../hooks/useEffectiveTheme";
 import { DirEntry, HydrationEntry, mainProcess } from "../ipc";
 import { isEligible, type HydrateVerb } from "../lib/hydrateScope";
@@ -29,6 +32,7 @@ let clipboardPath: string | null = null;
 let clipboardOp: "cut" | "copy" | null = null;
 
 interface Props {
+  localExplorer?: boolean;
   entries: DirEntry[];
   /** Map of path → git status letter (M, A, D, ...). */
   gitStatus?: Record<string, string>;
@@ -131,6 +135,7 @@ const TREE_CUSTOM_CSS = `
  */
 export const FileTree = memo(function FileTree({
   entries,
+  localExplorer,
   gitStatus,
   hydrationByPath,
   fileTransfers,
@@ -144,6 +149,7 @@ export const FileTree = memo(function FileTree({
   onRefresh,
   scrollContainerRef,
 }: Props) {
+  const terminal = useContext(EditorTerminal);
   const [transferError, setTransferError] = useState<string | null>(null);
   const paths = useMemo(
     () =>
@@ -378,6 +384,18 @@ export const FileTree = memo(function FileTree({
 
       return (
         <ContextMenuBody>
+          {localExplorer && terminal && workspacePath && <>
+            <MenuItem icon={<Terminal size={12} />} label="Open Terminal Here" onClick={() => {
+              context.close();
+              const dir = isDir ? item.path.replace(/\/$/, "") : item.path.split("/").slice(0, -1).join("/");
+              terminal.open({ cwd: dir ? workspacePath + "/" + dir : workspacePath });
+            }} />
+            {!isDir && <MenuItem icon={<Bot size={12} />} label="Ask Agent" onClick={() => {
+              context.close();
+              terminal.open({ source: { path: item.path } });
+            }} />}
+            <Divider />
+          </>}
           {/* File operations */}
           {canEdit && workspacePath && (
             <>
@@ -576,7 +594,7 @@ export const FileTree = memo(function FileTree({
         </ContextMenuBody>
       );
     },
-    [entryByPath, fileTransfers, hydrationByPath, runHydrate, workspacePath, repoId, canEdit, onRefresh],
+    [entryByPath, fileTransfers, hydrationByPath, runHydrate, workspacePath, repoId, canEdit, onRefresh, terminal, localExplorer],
   );
 
   return (

@@ -13,6 +13,8 @@ afterEach(() => {
 
 function setup() {
   const crab = {
+    termReview: vi.fn(async () => ({ snapshot: { head: "0".repeat(40), branch: "main",
+      files: [{ path: "user.txt", code: " M" }], truncated: false } })),
     termAgentList: async () => [{ binary: "claude", available: true }],
     getCapabilities: async () => ({ canWorktree: true }),
     rpc: vi.fn(async (): Promise<unknown> => ({ path: "/isolated", created: true, worktree: { head: "0".repeat(40) } })),
@@ -28,6 +30,48 @@ function setup() {
   const launch = (...options: string[]) => command("one", "run", "--bg", "--name", "worker", ...options, "claude", "inspect");
   return { crab, helpers, command, launch, owner, changed };
 }
+
+it.each([
+  ["codex", "codex", "resume"], ["claude", "claude-code", "--resume"], ["pi", "pi", "--session"],
+  ["opencode", "opencode", "--session"], ["antigravity", "antigravity", "--conversation"],
+] as const)("opens the exact %s conversation once, without replaying its prompt", async (agent, type, flag) => {
+  const { crab, helpers, launch, command } = setup();
+  await launch("--worktree", "work");
+  const session = agent === "opencode" ? "ses_0123456789abcdef" : crypto.randomUUID();
+  helpers.exit("child", 0, { session, output: "" });
+  const run = { ...helpers.runs()[0], agent, model: "model-a" };
+  const termAgentCommand = vi.fn().mockResolvedValue({ command: "interactive" });
+  Object.assign(crab, { termAgentCommand });
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "work", head: "a".repeat(40) }] });
+  const spawn = vi.fn().mockResolvedValue("native");
+  const open = () => helpers.openInteractive(run, "repo", "/repo", undefined, spawn);
+  await expect(open()).resolves.toBe("native");
+  await expect(open()).resolves.toBe("native");
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(spawn).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/isolated", startupCommand: "interactive", agentType: type }));
+  expect(termAgentCommand).toHaveBeenCalledWith(type, ["--model", "model-a", flag, session]);
+  await expect(command("one", "resume", "worker", "again")).rejects.toThrow("in use");
+  helpers.close("native");
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "other", head: "a".repeat(40) }] });
+  await expect(open()).rejects.toThrow("unavailable");
+  expect(spawn).toHaveBeenCalledTimes(1);
+});
+
+it("starts fresh without a session or when changing providers", async () => {
+  const { crab, helpers, launch } = setup();
+  await launch("--shared");
+  helpers.exit("child", 0, { output: "" });
+  const termAgentCommand = vi.fn().mockResolvedValue({ command: "interactive" });
+  Object.assign(crab, { termAgentCommand });
+  const run = helpers.runs()[0];
+  const spawn = vi.fn().mockResolvedValue("new");
+  await helpers.openInteractive(run, "repo", "/repo", undefined, spawn);
+  expect(termAgentCommand).toHaveBeenCalledWith("claude-code", []);
+  helpers.finishPreset("new", 0);
+  await helpers.openInteractive({ ...run, model: "private", session: crypto.randomUUID() }, "repo", "/repo",
+    { type: "pi", name: "Pi", binary: "pi", available: true }, spawn);
+  expect(termAgentCommand).toHaveBeenLastCalledWith("pi", []);
+});
 
 it("declining a launch creates neither a worktree nor a process", async () => {
   const { launch, crab } = setup();
@@ -59,6 +103,16 @@ it("shares the owning checkout only on explicit request", async () => {
   expect(crab.termSpawn).toHaveBeenCalledWith({
     cwd: "/repo", ownerPath: "/repo", sessionType: "in-process", helper: { agent: "claude", task: "inspect" },
   });
+});
+
+it("captures shared edits before the process can write, keeping the baseline out of history", async () => {
+  const { launch, crab, owner, helpers } = setup();
+  await launch("--shared");
+  expect(crab.termReview).toHaveBeenCalledBefore(crab.termSpawn);
+  expect(owner.append).toHaveBeenCalledWith(expect.objectContaining({
+    baseline: expect.objectContaining({ files: [{ path: "user.txt", code: " M" }] }),
+  }));
+  expect(helpers.runs()[0]).not.toHaveProperty("baseline");
 });
 
 it("restricts discovery, delivery and cancellation to direct family", async () => {
@@ -151,7 +205,9 @@ it("distinguishes an exit without a report from successful message delivery", as
 it("includes a per-task model choice in the confirmation and CLI launch", async () => {
   const { launch, crab } = setup();
   await launch("--model", "test-model");
-  expect(requestConfirmation).toHaveBeenCalledWith(expect.stringContaining("claude (test-model)"), expect.any(AbortSignal));
+  expect(requestConfirmation).toHaveBeenCalledWith(expect.objectContaining({
+    title: "Run worker with Claude Code (test-model)?", task: "inspect",
+  }), expect.any(AbortSignal));
   expect(crab.termSpawn).toHaveBeenCalledWith(expect.objectContaining({
     helper: { agent: "claude", task: "inspect", model: "test-model" },
   }));

@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef } from "react";
+import { EditorTerminal } from "./EditorTerminal";
+import { useContext, useEffect, useId, useRef } from "react";
 import * as monaco from "monaco-editor";
 import { languageForPath } from "../lib/language";
 import { useSettings } from "../settings";
@@ -79,6 +80,7 @@ function forceTokenizeVisible(editor: monaco.editor.IStandaloneCodeEditor) {
  * 5. Shiki loads in background; once ready, Monaco auto-retokenizes
  */
 export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onChange, onSave, onBlur, repoRoot }: Props) {
+  const openTerminal = useContext(EditorTerminal)?.open;
   const { settings } = useSettings();
   const effective = useEffectiveTheme();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -181,6 +183,23 @@ export function CodeEditor({ path, cacheKey, value, readOnly = true, line, onCha
       editorRef.current = null;
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !openTerminal || !repoRoot) return;
+    const action = editor.addAction({
+      id: "crab.askAgent", label: "Ask Agent", contextMenuGroupId: "navigation", contextMenuOrder: 1,
+      run: current => {
+        const range = current.getSelection();
+        const model = current.getModel();
+        const selection = range && !range.isEmpty() && model ? {
+          start: range.startLineNumber, end: range.endLineNumber, text: model.getValueInRange(range),
+        } : undefined;
+        openTerminal({ source: { path, selection } });
+      },
+    });
+    return () => action.dispose();
+  }, [openTerminal, repoRoot, path]);
 
   // Swap model when path/value changes (the fast path — no remount).
   useEffect(() => {

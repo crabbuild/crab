@@ -1,3 +1,4 @@
+import { EditorTerminal } from "./EditorTerminal";
 import { Toggle } from "@/components/ui/toggle";
 import { tabVariants } from "@/components/ui/tabs";
 import { ResizableHandle } from "@/components/ui/resizable";
@@ -64,6 +65,7 @@ export function WorkspaceShell({
     "files" | "git",
     SidebarView
   >);
+  const dock = useContext(EditorTerminal);
   const group = navigationGroup(activeView);
   const [explorerActions, setExplorerActions] = useState<HTMLDivElement | null>(null);
   if (group) lastGroupView.current[group] = activeView;
@@ -188,7 +190,8 @@ export function WorkspaceShell({
           badges={badges}
         />
       )}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className={clsx("isolate flex min-h-0 min-w-0 flex-1 flex-col", dock?.active?.maximized && "invisible")}
+        style={{ height: "calc(100% - var(--terminal-panel-height, 0%))" }}>
         {group === "git" && groupNavigation}
         <PanelGroup direction="horizontal" className="flex min-h-0 flex-1">
           <Panel

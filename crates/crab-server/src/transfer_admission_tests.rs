@@ -110,6 +110,30 @@ async fn independent_instances_share_capacity_and_release() {
     second.wait().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_nonqueued_transfers_share_capacity_but_cannot_bypass_a_waiter() {
+    let admission = fixture(2);
+    let cancel = CancellationToken::new();
+    // Pause one immediate request as it selects a ticket. A second
+    // immediate request still has capacity without joining the Git queue.
+    let selecting = admission.handoff.turn.read().await;
+    let permit = admission.try_acquire(&cancel).await.unwrap();
+    let queued = admission.wait_for_capacity(&cancel);
+    tokio::pin!(queued);
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    assert!(matches!(
+        admission.try_acquire(&cancel).await,
+        Err(Error::Busy)
+    ));
+    drop(selecting);
+    let second = queued.await.unwrap();
+    assert_eq!(admission.available_permits(), 0);
+    permit.release().await;
+    second.release().await;
+    admission.close();
+    admission.wait().await;
+}
+
 #[tokio::test]
 async fn interactive_capacity_wait_shares_the_existing_transfer_slot() {
     let admission = fixture(1);

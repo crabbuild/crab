@@ -5,6 +5,7 @@ import type { NavEntry } from "../hooks/useNavHistory";
 export interface RepoSession {
   repoPath: string;
   activeView: string;
+  terminalPanel?: boolean;
   activeFile?: string;
   navHistory: NavEntry[];
   navIndex: number;

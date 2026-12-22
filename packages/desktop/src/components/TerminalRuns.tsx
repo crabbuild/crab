@@ -1,7 +1,9 @@
+import type { DetectedAgent } from "../../services/terminal-agent-command";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "./ui/dropdown-menu";
 import { deliveryFailures } from "../../services/terminal-delivery";
 import { installedProviders, providers, type Provider } from "../../services/terminal-providers";
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowUpRight, ChevronRight, CircleAlert, Eye, FileDiff, GitBranch, GitMerge, GitPullRequest,
+import { ArrowLeft, ArrowUpRight, ChevronDown, ChevronRight, CircleAlert, Eye, FileDiff, GitBranch, GitMerge, GitPullRequest,
   History, ListChecks, MessageSquare, Network, Play, RefreshCw, Search, SendToBack, Terminal, Trash2 } from "lucide-react";
 import { cn } from "../lib/utils";
 import type { LeafTab } from "../lib/terminal-split-tree";
@@ -17,6 +19,8 @@ import type { TerminalHelpers } from "../lib/terminal-helpers";
 import type { OpenRepo } from "../state";
 import { CreatePrDialog } from "./CreatePrDialog";
 import { PointerChecks, pointerKey } from "./PointerChecks";
+import { AgentReviewFiles } from "./AgentReviewFiles";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 import { DiffView } from "../views/DiffView";
 
 type Run = ReturnType<TerminalHelpers["runs"]>[number];
@@ -27,6 +31,7 @@ interface Props {
   active?: string | null;
   onFocus: (id: string) => void;
   onPeek: (run: OpenRun) => void;
+  onInteractive: (run: Run, other?: DetectedAgent) => void;
   onDisposition?: (id: string, finding: Finding, state: Finding["state"]) => void;
   onHandoff?: (run: AgentRun, agent: Provider, file?: string, committed?: boolean) => void;
   onVisit?: (run: OpenRun) => void;
@@ -54,9 +59,68 @@ function Branch({ run, onVisit }: { run: Run; onVisit?: Props["onVisit"] }) {
   );
 }
 
-export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect }: Pick<Props, "onFocus" | "onVisit" | "onSelect"> & {
-  run: OpenRun; parent: LeafTab;
+// Share one local executable lookup across the run list, including history.
+function useAvailableAgents(scope?: string) {
+  const [agents, setAgents] = useState<DetectedAgent[]>();
+  const [revision, setRevision] = useState(0);
+  const refresh = () => setRevision(n => n + 1);
+  useEffect(() => {
+    if (!scope) return;
+    let active = true;
+    void window.crab.termAgentList().then(list => {
+      if (active) setAgents(list.filter(agent => agent.available));
+    }).catch(() => { if (active) setAgents([]); });
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [scope, revision]);
+  return { agents, refresh };
+}
+
+function InteractiveAction({ run, onInteractive, catalog }: {
+  run: Run; onInteractive: Props["onInteractive"]; catalog: ReturnType<typeof useAvailableAgents>;
 }) {
+  if (run.state !== "exited") return null;
+  if (run.interactiveTab) return (
+    <Button size="xs" variant="outline" onClick={() => onInteractive(run)} title={run.cwd}>
+      <Terminal />Show {run.interactiveTab.name}
+    </Button>
+  );
+  const { agents, refresh } = catalog;
+  if (!agents) return null;
+  if (!agents.length) return (
+    <Button size="icon-xs" variant="ghost" title="No agents available. Check again" onClick={refresh}><RefreshCw /></Button>
+  );
+  const original = agents.find(agent => agent.type === providers[run.agent].type);
+  const others = agents.filter(agent => agent !== original);
+  return <div className="flex shrink-0 items-center">
+    {original && <Button size="xs" variant="outline" onClick={() => onInteractive(run)}
+      title={run.session ? run.cwd : "No session recorded. Start fresh in " + run.cwd}>
+      <Terminal />{run.session ? "Resume in " + original.name : "New " + original.name + " session"}
+    </Button>}
+    {!!others.length && <DropdownMenu onOpenChange={open => { if (open) refresh(); }}>
+      <DropdownMenuTrigger asChild>
+        <Button variant={original ? "ghost" : "outline"} size={original ? "icon-xs" : "xs"}
+          aria-label={"Open " + run.name + " with another agent"}>
+          {!original && <><Terminal />Open in</>}<ChevronDown />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuLabel>Same checkout · new conversation</DropdownMenuLabel>
+        {others.map(agent => <DropdownMenuItem key={agent.type} onSelect={() => onInteractive(run, agent)}>
+          {agent.name}
+        </DropdownMenuItem>)}
+      </DropdownMenuContent>
+    </DropdownMenu>}
+  </div>;
+}
+
+export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect, onInteractive, interactive }: Pick<Props, "onFocus" | "onVisit" | "onSelect" | "onInteractive"> & {
+  run: OpenRun; parent: LeafTab; interactive: boolean;
+}) {
+  const catalog = useAvailableAgents(!interactive && run.state === "exited" && !run.interactiveTab ? run.runId : undefined);
   return (
     <nav aria-label="Agent task" className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-card px-2 py-0.5 text-xs">
       <Button variant="ghost" size="xs" className="max-w-[28%] shrink-0" aria-label="Back to parent terminal"
@@ -64,17 +128,22 @@ export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect }: Pick
         <Terminal /><span className="truncate">{parent.presetName || parent.title}</span>
       </Button>
       <ChevronRight size={14} className="shrink-0 text-muted-foreground" />
-      <Button size="xs" variant="ghost" className="max-w-[30%] shrink-0" title="Switch agent task" onClick={() => onSelect(null)}>
+      <Button size="xs" variant="ghost" className="max-w-[30%] shrink-0" title={interactive ? "Back to task report" : "Switch agent task"}
+        onClick={() => interactive ? onFocus(run.tabId) : onSelect(null)}>
         <Network /><span className="truncate">{run.name}</span>
       </Button>
       <Branch run={run} onVisit={onVisit} />
-      <Button variant="ghost" size="xs" className="ml-auto shrink-0" onClick={() => onSelect(run)}><FileDiff />Changes</Button>
+      <div className="ml-auto flex shrink-0 items-center gap-1">
+        <Button variant="ghost" size="xs" onClick={() => onSelect(run)}><FileDiff />Changes</Button>
+        {!interactive && <InteractiveAction run={run} onInteractive={onInteractive} catalog={catalog} />}
+      </div>
     </nav>
   );
 }
 
-export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onHandoff, onDisposition, runs: all, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
+export function TerminalRuns({ repo, tabs, active, onInteractive, onFocus, onVisit, onPeek, onHandoff, onDisposition, runs: all, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
   const [query, setQuery] = useState("");
+  const catalog = useAvailableAgents(!selected && all.some(run => run.state === "exited" && !run.interactiveTab) ? "runs" : undefined);
   const runs = all.filter(run => [repo.label, run.branch, run.name, run.agent, run.parentLabel, run.runId, run.state,
     "activity" in run && run.activity, "unread" in run && run.unread && "unread"].filter(Boolean)
     .join(" ").toLowerCase().includes(query.trim().toLowerCase()));
@@ -82,7 +151,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
   function row(run: Run) {
     const open = "tabId" in run;
     const current = open && run.tabId === active;
-    const canContinue = onContinue && (!open || run.ownerTabId === active);
+    const canContinue = !run.interactiveTab && onContinue && (!open || run.ownerTabId === active);
     const state = run.state === "running" ? run.activity ?? "working" : run.state === "interrupted" ? "interrupted"
       : runOutcome(run);
     const status = state === "interrupted" ? "Interrupted"
@@ -127,9 +196,10 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
               {run.draft ? "Edit draft" : "Draft follow-up"}
             </Button>
           )}
+          <InteractiveAction run={run} onInteractive={onInteractive} catalog={catalog} />
           {run.branch && run.state !== "running" && run.session && (
             <Button size="xs" variant="outline" disabled={!canContinue}
-              aria-label={`Resume ${run.name}`} onClick={() => onContinue?.(run, true)}>{run.draft ? "Review draft" : "Resume"}</Button>
+              aria-label={`Follow up on ${run.name}`} onClick={() => onContinue?.(run, true)}>{run.draft ? "Review draft" : "Follow up"}</Button>
           )}
           {run.branch && run.tip && run.exitCode !== undefined && runOutcome(run) !== "done" && (
             <Button size="xs" variant="outline" disabled={!canContinue}
@@ -148,9 +218,9 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
       <DialogContent aria-describedby={undefined} className={selected
-        ? "flex h-[85vh] max-w-[92vw] flex-col gap-3 p-4" : "max-w-2xl grid-cols-1 gap-3 p-0"}>
+        ? "flex max-h-[92vh] max-w-[94vw] flex-col gap-0 overflow-hidden p-0 transition-none has-[[data-empty-review]]:max-w-2xl" : "max-w-2xl grid-cols-1 gap-3 p-0"}>
         <DialogTitle className={cn("min-w-0 pr-8 text-sm", !selected && "flex items-center gap-2 border-b border-border px-6 py-4")}>
-          {selected ? <span className="flex items-center gap-2">
+          {selected ? <span className="flex h-11 min-w-0 items-center gap-2 pl-2">
             <Button size="xs" variant="ghost" className="shrink-0 text-muted-foreground" onClick={() => onSelect(null)}><ArrowLeft />All runs</Button>
             <span className="truncate">{selected.name}</span>
             <span className="shrink-0 text-xs font-normal text-muted-foreground">{providers[selected.agent].name}</span>
@@ -160,7 +230,13 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
           </span> : <><Network size={15} aria-hidden="true" />Agent runs</>}
         </DialogTitle>
         {selected ? (
-          <RunReview onDisposition={onDisposition} onContinue={onContinue} onHandoff={onHandoff} runs={all} key={selected.runId} run={selected} repo={repo} onCheck={onCheck} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} />
+          <RunReview report={reports.filter(item => item.runId === selected.runId).at(-1)?.text}
+            onReturn={() => {
+              const task = all.find(item => item.runId === selected.runId);
+              if (task && "tabId" in task) onFocus(task.tabId);
+              else onClose();
+            }}
+            onDisposition={onDisposition} onContinue={onContinue} onHandoff={onHandoff} runs={all} key={selected.runId} run={selected} repo={repo} onCheck={onCheck} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} />
         ) : (
           <div className="max-h-[70vh] space-y-3 overflow-auto px-4 pb-4">
             <div className="relative">
@@ -174,6 +250,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
                   else onSelect(first);
                 }} />
             </div>
+            {!all.length && <p className="py-4 text-center text-xs text-muted-foreground">No managed runs yet. Choose New Agent in the terminal toolbar to start a task.</p>}
             {!runs.length && query && <p className="text-xs text-muted-foreground">No matching tasks</p>}
             {tabs.map(tab => {
               const children = runs.filter(run => "tabId" in run && run.ownerTabId === tab.id);
@@ -204,7 +281,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
               <ul>{history.map(row)}</ul>
             </section>}
             {!onContinue && history.length < runs.length && <p className="border-t border-border px-2 pt-3 text-xs text-muted-foreground">
-              Select a parent terminal to resume or integrate changes.
+              Select the parent terminal for managed follow-ups or integration.
             </p>}
           </div>
         )}
@@ -213,7 +290,8 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
   );
 }
 
-function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onDisposition, onContinue }: { onDisposition?: Props["onDisposition"]; onContinue?: Props["onContinue"]; onHandoff?: Props["onHandoff"]; onCheck?: Props["onCheck"]; runs: Props["runs"]; repo: OpenRepo; run: AgentRun; integrate?: Props["onIntegrate"] }) {
+function RunReview({ repo, run, runs, report, onReturn, integrate, onCheck, onHandoff, onDisposition, onContinue }: {
+  report?: string; onReturn: () => void; onDisposition?: Props["onDisposition"]; onContinue?: Props["onContinue"]; onHandoff?: Props["onHandoff"]; onCheck?: Props["onCheck"]; runs: Props["runs"]; repo: OpenRepo; run: AgentRun; integrate?: Props["onIntegrate"] }) {
   const [reviewers, setReviewers] = useState<Provider[]>([]);
   const [choice, setChoice] = useState<Provider>();
   const reviewer = choice && reviewers.includes(choice) ? choice : reviewers[0];
@@ -231,14 +309,29 @@ function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onDispositi
   const [result, setResult] = useState<Awaited<ReturnType<typeof runChanges>>>();
   const [error, setError] = useState<string>();
   const [pointerResults, setPointerResults] = useState<Record<string, string>>({});
-  const [selection, select] = useState<{ path: string; committed: boolean }>();
+  const [summary, showSummary] = useState(false);
+  const [split, setSplit] = useState(false);
+  const [viewed, setViewed] = useState(new Set<string>());
+  const [chosen, choose] = useState<{ path: string; committed: boolean }>();
+  const changes = result?.changes;
+  const empty = changes?.summary.files === 0;
+  // A file can exist in both scopes. Never carry its revision or review
+  // request across scopes just because the paths happen to match.
+  const first = changes?.working[0] ?? changes?.committed[0];
+  const selection = !summary && first ? chosen ?? { path: first.path, committed: !changes?.working.length } : undefined;
+  function select(file: { path: string; committed: boolean }) {
+    choose({ path: file.path, committed: file.committed });
+    showSummary(false);
+  }
   useEffect(() => {
     let disposed = false;
     let owned: string | undefined;
     setResult(undefined);
     setPointerResults({});
     setError(undefined);
-    select(undefined);
+    choose(undefined);
+    // Viewed markers belong to this exact capture, never to a refreshed file.
+    setViewed(new Set());
     const release = (id: string) => void rpc.close(id).catch(error => console.error("Closing agent worktree failed", error));
     void runChanges(repo.repo_id, rangeFor(run, latest), true, peers.current.filter(peer => "unread" in peer && peer.cwd !== run.cwd)).then(next => {
       owned = next.handle?.repo_id;
@@ -302,7 +395,7 @@ function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onDispositi
   }
   const annotations = new Map<number, React.ReactNode>();
   for (const row of findings) {
-    if (row.item.path === selection?.path && selection.committed === row.committed) {
+    if (chosen && row.item.path === selection?.path && selection.committed === row.committed) {
       annotations.set(row.item.line, <>{annotations.get(row.item.line)}{findingRow(row, true)}</>);
     }
   }
@@ -355,9 +448,21 @@ function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onDispositi
           setPr(undefined);
           setNotice("Pull request #" + created.number + " created");
         }} />}
-      <div className="max-h-[45%] shrink-0 space-y-2 overflow-y-auto text-xs text-muted-foreground">
-        <div className="flex flex-wrap items-center gap-1.5 border-y border-border py-1.5">
-          {readiness && <strong className="mr-1 px-1 font-medium text-foreground">{readiness}</strong>}
+      <Tabs value={summary || empty ? "summary" : "changes"} onValueChange={value => showSummary(value === "summary")}
+        className="flex min-h-0 flex-col" data-empty-review={empty ? "" : undefined}>
+      <div className={cn("max-h-[36vh] shrink-0 overflow-y-auto px-3 text-xs text-muted-foreground",
+        empty ? "flex flex-wrap items-center gap-2 border-t border-border py-1" : "space-y-1 pb-1")}>
+        <div className={cn("flex flex-wrap items-center gap-1.5", !empty && "border-y border-border py-1")}>
+          {changes && !empty && <TabsList aria-label="Task review">
+            <TabsTrigger value="summary">Summary</TabsTrigger>
+            <TabsTrigger value="changes">Changes <span className="tabular-nums">{changes.summary.files}</span>
+              {!!changes.committed.length && !changes.working.length && <span className="font-mono text-[11px] tabular-nums" title="Committed lines">
+                <span className="text-success">+{changes.summary.added}</span>{" "}
+                <span className="text-destructive">−{changes.summary.deleted}</span>
+              </span>}
+            </TabsTrigger>
+          </TabsList>}
+          {readiness && readiness !== "No changes" && <strong className="mr-1 px-1 font-medium text-foreground">{readiness}</strong>}
           <Button size="icon-xs" variant="ghost" title="Refresh changes" disabled={!result && !error} onClick={() => refresh(n => n + 1)}><RefreshCw /></Button>
           {run.taskBase && run.taskBase !== run.base && (
             <Button size="xs" variant="ghost" onClick={() => setLatest(value => !value)}>
@@ -386,7 +491,7 @@ function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onDispositi
                 aria-label={`Ask ${providers[reviewer].name} to review ${selection ? "file" : "commits"}`} disabled={!onHandoff}
                 title={!onHandoff ? "Select the parent terminal first" : selection?.path ?? "Committed changes only"}
                 onClick={() => onHandoff?.(rangeFor(run, latest), reviewer, selection?.path, selection?.committed)}>
-                <MessageSquare />{reviewers.length > 1 ? "Ask" : "Ask " + providers[reviewer].name}
+                <MessageSquare />{selection ? "Review file" : "Review commits"}
               </Button></>}
             {result && !latest && integrate && result.changes.current === result.changes.head && <>
               {!!result.changes.commits.length && <Button variant="ghost" size="xs" disabled={!checks}
@@ -402,15 +507,9 @@ function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onDispositi
         {result && result.changes.current !== result.changes.head && <p className="text-warning">Branch changed since exit. Review in Git → Worktrees.</p>}
         {latest && <p>Latest task · switch to all tasks to merge</p>}
         {notice && <p role="alert" className="text-warning">{notice}</p>}
-        {result && <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 [overflow-wrap:anywhere]">
-          {readiness !== "Checks " + checks?.status &&
+        {result && <div className="flex flex-1 flex-wrap items-center gap-x-4 gap-y-1 px-1 [overflow-wrap:anywhere]">
+          {(!empty || !!checks?.checks.length) && readiness !== "Checks " + checks?.status &&
             <span className="inline-flex items-center gap-1.5"><ListChecks size={14} />Checks {checks?.status ?? "unverified"}</span>}
-          <span className="tabular-nums">{result.changes.summary.files} {result.changes.summary.files === 1 ? "path" : "paths"}
-            {!!result.changes.commits.length && <span title="Committed lines" className="ml-2">
-              <span className="text-success">+{result.changes.summary.added}</span>
-              <span className="ml-1 text-destructive">−{result.changes.summary.deleted}</span>
-            </span>}
-          </span>
           {result.changes.changedAfterExit && <span className="inline-flex items-center gap-1.5 text-warning">
             <CircleAlert size={14} />{result.changes.incomplete ? "Partial snapshot" : "Changed since exit"}
           </span>}
@@ -423,7 +522,7 @@ function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onDispositi
             {review.status === "Outdated" && onHandoff && run.tip === result.changes.current &&
               <Button variant="link" size="compact" onClick={() => onHandoff(run, review.agent, review.file, review.scope !== "Working patch")}>Request re-review</Button>}
           </span>)}
-          {!!findings.length && <details className="w-full" open={!selection}>
+          {!!findings.length && <details className="w-full" open={!chosen || summary}>
             <summary className="cursor-pointer">Review findings · {open} open</summary>
             {findings.map((row, i) => <div key={i}>{findingRow(row)}</div>)}
           </details>}
@@ -470,43 +569,54 @@ function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onDispositi
           </details>}
         </div>}
       </div>
-      {!run.branch && <p className="text-xs text-warning">Shared checkout. Changes can include your edits and work by other agents.</p>}
-      {error ? <p role="alert" className="break-words text-xs text-destructive">{error}</p> : !result
-        ? <p role="status" className="text-xs">Checking worktree…</p>
-        : <div className="flex min-h-0 flex-1 overflow-hidden rounded border border-border">
-            <div className="w-1/4 min-w-40 overflow-auto border-r border-border p-2">
-              {result.changes.commits.map(commit => (
-                <div key={commit.sha} className="flex items-center gap-1 py-1 text-xs" title={commit.sha + " " + commit.subject}>
-                  <span className="min-w-0 flex-1 truncate"><code>{commit.sha.slice(0, 8)}</code> {commit.subject}</span>
-                  {integrate && result.changes.current === result.changes.head && <Button variant="outline" size="compact" onClick={() => integrate("cherry-pick", commit.sha)}>Cherry-pick</Button>}
+      {!run.branch && <p className="px-4 py-1 text-xs text-warning">Shared checkout. Changes can include your edits and work by other agents.</p>}
+      {error ? <p role="alert" className="break-words p-5 text-sm text-destructive">{error}</p> : !result
+        ? <p role="status" className="p-5 text-sm text-muted-foreground">Checking worktree…</p>
+        : <>
+          <TabsContent value="summary" className={cn("mt-0 min-h-0 overflow-auto border-t border-border", !empty && "h-[72vh]")}>
+            <div className="mx-auto max-w-3xl space-y-4 p-6 text-sm">
+              <div className="flex items-center gap-3">
+                <FileDiff size={18} className="shrink-0 text-muted-foreground" />
+                <div>
+                  <h3 className="font-medium">{empty ? (task?.state === "running" ? "No changes yet" : "No file changes") :
+                    result.changes.summary.files + (result.changes.summary.files === 1 ? " file changed" : " files changed")}</h3>
+                  <p className="text-xs text-muted-foreground">
+                    {empty ? (run.branch ? "No working edits or committed differences in this range." : "No working edits in the shared checkout.") :
+                      result.changes.working.length + " working · " + result.changes.committed.length + " committed"}
+                  </p>
                 </div>
-              ))}
-              {[false, true].map(committed => {
-                const files = committed ? result.changes.committed : result.changes.working;
-                if (committed && !run.base) return null;
-                return <div key={String(committed)} className="mb-3 text-xs">
-                  <h3 className="px-1 py-2 font-medium">{committed ? "Committed since launch" : "Working changes"} · {files.length}</h3>
-                  {files.map((file, index) => (
-                    <Button key={index} size="compact" variant="ghost" title={file.path}
-                      aria-pressed={selection?.path === file.path && selection.committed === committed}
-                      className="w-full justify-start gap-2 px-1 font-mono aria-pressed:bg-accent"
-                      onClick={() => select({ path: file.path, committed })}>
-                      <span className="whitespace-pre text-muted-foreground">{"code" in file ? file.code : file.status}</span>
-                      <span className="truncate">{file.path}</span>
-                    </Button>
-                  ))}
-                </div>;
-              })}
+              </div>
+              {report && <div className="space-y-1 border-t border-border pt-3">
+                <h3 className="text-xs font-medium text-muted-foreground">Agent report</h3>
+                <p className="whitespace-pre-wrap text-sm leading-relaxed select-text [overflow-wrap:anywhere]">{report}</p>
+              </div>}
+              {!!result.changes.commits.length && <section className="space-y-1">
+                <h3 className="text-xs font-medium text-muted-foreground">Commits since {result.changes.base?.slice(0, 8)}
+                  <span className="ml-2 font-mono text-success">+{result.changes.summary.added}</span>{" "}
+                  <span className="font-mono text-destructive">−{result.changes.summary.deleted}</span>
+                </h3>
+                {result.changes.commits.map(commit => (
+                  <div key={commit.sha} className="flex items-center gap-2 py-1 text-xs" title={commit.sha}>
+                    <code className="text-muted-foreground">{commit.sha.slice(0, 8)}</code>
+                    <span className="min-w-0 flex-1 truncate">{commit.subject}</span>
+                    {integrate && result.changes.current === result.changes.head &&
+                      <Button variant="outline" size="xs" onClick={() => integrate("cherry-pick", commit.sha)}>Cherry-pick</Button>}
+                  </div>
+                ))}
+              </section>}
+              <Button size="xs" onClick={onReturn}><Terminal />Back to terminal</Button>
             </div>
+          </TabsContent>
+          {selection && <TabsContent value="changes" className="mt-0 flex h-[72vh] min-h-0 border-t border-border">
             <div className="min-w-0 flex-1">
-              {selection ? <DiffView annotations={annotations} key={selection.committed ? "committed:" + selection.path : selection.path} repo={target} contextRepoId={repo.repo_id} path={selection.path}
+              <DiffView annotations={annotations} key={JSON.stringify([selection.committed, selection.path])}
+                diffStyle={split ? "split" : "unified"} repo={target} contextRepoId={repo.repo_id} path={selection.path}
                 base={selection.committed ? result.changes.base : undefined} head={selection.committed ? result.changes.head : undefined} />
-                : <div className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center text-xs text-muted-foreground">
-                    <FileDiff size={22} strokeWidth={1.5} />
-                    {result.changes.working.length || result.changes.committed.length ? "Select a file to compare versions." : "No changes in this checkout."}
-                  </div>}
             </div>
-          </div>}
+            <AgentReviewFiles result={result} viewed={viewed} setViewed={setViewed} selection={selection} select={select} split={split} onSplit={() => setSplit(value => !value)} />
+          </TabsContent>}
+        </>}
+      </Tabs>
     </>
   );
 }

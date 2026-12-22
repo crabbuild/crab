@@ -6,7 +6,7 @@ use std::{
 use crab_coordination::{CoordinationError, FixedSlotAdmissionTicket};
 use crab_storage::Store;
 use tokio::{
-    sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, oneshot},
+    sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, oneshot},
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -112,7 +112,10 @@ impl TransferAdmission {
         &self,
         cancellation: &CancellationToken,
     ) -> Result<TransferPermit, Error> {
-        let turn = self.handoff.turn.try_lock().map_err(|_| Error::Busy)?;
+        // Immediate requests can select distinct tickets at the same time.
+        // A queued Git transfer takes the exclusive turn, blocking new readers
+        // until it has selected a parked ticket or a local slot.
+        let turn = self.handoff.turn.try_read().map_err(|_| Error::Busy)?;
         // A non-queued transfer can consume a parked Git slot but keeps its
         // original synchronous local release on drop.
         let recycle = self.resource_prefix == DATASET_PROJECTION_RESOURCE_PREFIX;
@@ -177,7 +180,7 @@ impl TransferAdmission {
         let pool = &self.handoff;
         // A single replica-local queue selects either source of capacity.
         // Returning a local permit releases the turn before the provider CAS.
-        let _turn = pool.turn.lock().await;
+        let _turn = pool.turn.write().await;
         loop {
             // Register first so a ticket parked before the first poll can
             // still wake this reader after it has looked at the pool.
@@ -279,7 +282,7 @@ struct IdleTicket {
 struct TicketHandoff {
     idle: Mutex<Vec<IdleTicket>>,
     ready: Notify,
-    turn: AsyncMutex<()>,
+    turn: RwLock<()>,
     closed: CancellationToken,
 }
 

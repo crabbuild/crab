@@ -15,6 +15,17 @@ it("reads a split Codex stream and reports only a completed turn's last answer",
   expect(stream.result).toMatchObject({ session, report: "final", exitCode: 0 });
 });
 
+it("keeps tool diagnostics available to read without flooding the task terminal", () => {
+  const stream = new AgentOutput("codex");
+  const event = (type: string, item: object) => stream.feed(JSON.stringify({ type, item: { type: "command_execution", ...item } }) + "\n");
+  const start = event("item.started", { command: "cat manifest" });
+  const output = event("item.completed", { aggregated_output: "first\nnext\nanother\nlast\u001b]0;injected\u0007" });
+  expect(start).toContain("cat manifest");
+  expect(output).toContain("last");
+  expect(output).not.toMatch(/first|injected/);
+  expect(stream.result.output).toContain("first\r\nnext\r\nanother\r\nlast");
+});
+
 it("does not treat command output or an unfinished turn as a conversation or report", () => {
   const stream = new AgentOutput("codex");
   const output = JSON.stringify({ type: "thread.started", thread_id: crypto.randomUUID() });
@@ -22,6 +33,14 @@ it("does not treat command output or an unfinished turn as a conversation or rep
   stream.feed('{"type":"item.completed","item":{"type":"agent_message","text":"interim"}}\n{"type":"turn.failed"}');
   stream.finish(0);
   expect([stream.result.session, stream.result.report]).toEqual([undefined, undefined]);
+});
+
+it("displays Claude's answer once while retaining its final report", () => {
+  const stream = new AgentOutput("claude");
+  const preview = stream.feed('{"type":"assistant","message":{"content":[{"type":"text","text":"ready"}]}}\n');
+  const result = stream.feed('{"type":"result","result":"ready"}\n');
+  stream.finish(0);
+  expect([preview + result, stream.result.report]).toEqual(["ready\r\n", "ready"]);
 });
 
 it("retains Claude's init ID on failure without delivering an error as an answer", () => {

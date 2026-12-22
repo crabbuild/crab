@@ -1,4 +1,4 @@
-import { installedProviders, isProvider, providers } from "../../services/terminal-providers";
+import { installedProviders, isProvider, providers, resumeFlag, validSession } from "../../services/terminal-providers";
 import { attentionReason, priority } from "./terminal-attention";
 import { DeliveryQueue, type Question } from "../../services/terminal-delivery";
 import { checkResults, reviewReadiness, terminalCheck } from "./terminal-checks";
@@ -7,6 +7,7 @@ import { rpc } from "../ipc";
 import { requestConfirmation } from "./application-dialogs";
 import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
+import type { DetectedAgent } from "../../services/terminal-agent-command";
 import type { AgentResult } from "../../services/terminal-agent-output";
 import { roles, reviewTask, parseFindings, type Finding, fingerprint, currentFindings, reviewEvidence, integrateRun, isCommit, modelName, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
@@ -48,7 +49,7 @@ interface Owner {
   parentLabel?: string;
   navigate?: (action: "focus" | "peek" | "worktree", id: string) => Promise<void>;
   review?: (run: AgentRun) => void;
-  isolated?: { delegator?: string; head: string; file?: string; source?: AgentRun; sourceRepoId?: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
+  isolated?: { focus?: boolean; delegator?: string; head: string; file?: string; source?: AgentRun; sourceRepoId?: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
 }
 
 function record({ role, delegatedBy, reviewOf, runId, name, agent, model, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
@@ -77,6 +78,39 @@ export class TerminalHelpers {
   history: AgentRun[] = [];
   private tracking = new Map<string, Activity>();
   private continuing = new Set<string>();
+  private interactive = new Map<string, { id: string; name: string }>();
+
+  async openInteractive(run: AgentRun, repoId: string, root: string, other: DetectedAgent | undefined,
+    launch: (profile: { name: string; cwd: string; agentType: string; startupCommand: string; env?: Record<string, string> }) => Promise<string | undefined>) {
+    const previous = this.interactive.get(run.runId);
+    if (previous) return previous.id;
+    if (run.exitCode === undefined || this.continuing.has(run.runId)) throw new Error("Task still in use");
+    const { agent, session, model } = run;
+    const provider = other ?? providers[agent];
+    const same = provider.type === providers[agent].type;
+    const args = same && model ? ["--model", model] : [];
+    if (same && session !== undefined) {
+      if (!validSession(session, agent)) throw new Error("Invalid CLI session");
+      args.push(resumeFlag[agent], session);
+    }
+    // Hand the conversation to the provider. Never replay the task, its
+    // mailbox or the headless flags, even when the provider has no history.
+    this.continuing.add(run.runId);
+    try {
+      const { command, env } = await window.crab.termAgentCommand(provider.type, args);
+      if (run.branch) await verifyRun(repoId, run);
+      else if (run.cwd !== root) throw new Error("The original checkout is unavailable");
+      const id = await launch({ name: provider.name + " · " + run.name, cwd: run.cwd, agentType: provider.type, startupCommand: command, env });
+      if (id) this.interactive.set(run.runId, { id, name: provider.name });
+      return id;
+    } finally {
+      this.continuing.delete(run.runId);
+    }
+  }
+
+  private releaseInteractive(id: string) {
+    for (const [runId, tab] of this.interactive) if (tab.id === id) this.interactive.delete(runId);
+  }
 
   constructor(
     private readonly changed?: (id: string, state?: ProgramState | "quiet", detail?: string) => void,
@@ -254,6 +288,7 @@ export class TerminalHelpers {
   }
 
   finishPreset(id: string, code: number) {
+    this.releaseInteractive(id);
     if (!this.children.has(id) && this.tracking.delete(id)) this.changed?.(id, code ? "error" : "done", code ? "Exit " + code : undefined);
   }
 
@@ -306,7 +341,7 @@ export class TerminalHelpers {
     const live = Array.from(this.children, ([tabId, job]) => ({
       ...this.describe(job), tabId, ownerTabId: job.parent, seen: job.seen,
     })).reverse();
-    return [...live, ...this.retained()].map(run => ({ ...run, findings: this.findings.get(run.runId) }));
+    return [...live, ...this.retained()].map(run => ({ ...run, interactiveTab: this.interactive.get(run.runId), findings: this.findings.get(run.runId) }));
   }
 
   // A closed tab can leave a report behind, even after the name is reused.
@@ -482,7 +517,7 @@ export class TerminalHelpers {
     if (action === "run" || action === "continue" || action === "resume" || action === "retry") {
       if (!selectedParent) throw new Error("Select the parent terminal to launch a helper");
       if (this.launching.has(id) || (!followUp && jobs.length >= 8)) throw new Error("Finish the launch or close a helper tab first");
-      if (retained && this.continuing.has(retained.runId)) throw new Error("Run already in use");
+      if (retained && (this.continuing.has(retained.runId) || this.interactive.has(retained.runId))) throw new Error("Run already in use");
       this.launching.set(id, owner.controller);
       try {
         if (action !== "run") {
@@ -559,6 +594,7 @@ export class TerminalHelpers {
       if (action === "commits") return runCommits(owner.repoId, run);
       if (action === "diff") return runDiff(owner.repoId, run, args.slice(2), owner.controller.signal, owner.nativeSession);
       if (action === "merge" || action === "cherry-pick" || action === "discard") {
+        if (this.interactive.has(run.runId)) throw new Error("Close the interactive agent terminal before integrating");
         if (!selectedParent || run.exitCode === undefined || this.continuing.has(run.runId) || this.integrating) throw new Error("Select the parent and finish the run before integrating");
         this.integrating = true;
         this.continuing.add(run.runId);
@@ -784,9 +820,11 @@ export class TerminalHelpers {
     if (branch && !(await window.crab.getCapabilities(owner.repoId)).canWorktree) throw new Error("Worktrees unavailable");
     let base = retained?.base;
     let cwd = retained ? retained.cwd : shared ? owner.root : owner.root.replace(/[\\/]+$/, "") + "-crab-" + suffix;
-    const destination = session ? "the existing worktree on " + branch + " using CLI session " + session : retained ? "the existing worktree on " + branch + " with a new task and no prior conversation" : branch ? "a new pointer-only worktree at " + (owner.isolated?.head ?? "HEAD") + " on " + branch : "your current checkout including local changes";
+    const destination = session ? "Existing worktree · resume session " + session :
+      retained ? "Existing worktree · new conversation" :
+      branch ? "New pointer-only worktree" : "Shared checkout including local changes";
     check();
-    const label = model ? agent + " (" + model + ")" : agent;
+    const label = providers[agent].name + (model ? " (" + model + ")" : "");
     const permissions = durable ? "This task keeps running after Desktop closes. The agent can receive messages and return one report on exit." : agent === "claude"
       ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
       : providers[agent].name + " uses its configured permissions and provider.";
@@ -795,11 +833,12 @@ export class TerminalHelpers {
     const retry = args[0] === "retry" ? retained : undefined;
     if (retry) await this.verifyRetry(owner.repoId, retry);
     check();
-    const requester = source?.delegator ? "Requested by " + source.source?.name + " · isolated specialist\n" : "";
-    const preview = source ? "\nRevision " + source.head + (source.patch ? "\nCopy this patch into the new worktree only?\n" + source.patch.text : "") : "";
-    const approved = await requestConfirmation(
-      requester + "Run " + label + " as " + name + " in " + destination + "?\n" + cwd + "\n" + permissions + retention + "\nTask: " + task + preview, owner.controller.signal,
-    );
+    const approved = await requestConfirmation({
+      title: "Run " + name + " with " + label + "?",
+      requester: source?.delegator ? source.source?.name : undefined,
+      task, destination, branch, cwd, revision: source?.head,
+      permissions: permissions + retention, patch: source?.patch?.text,
+    }, owner.controller.signal);
     if (!approved) throw new Error("Launch declined or expired");
     check();
     if (source?.source && await verifyRun(owner.repoId, source.source) !== source.head) {
@@ -828,6 +867,8 @@ export class TerminalHelpers {
         await window.crab.termPatch(source.sourceRepoId ?? owner.repoId, source.patch.selection, { cwd, branch, patch: source.patch.text });
         check();
       }
+      const baseline = shared ? (await window.crab.termReview(owner.repoId)).snapshot : undefined;
+      check();
       const { id } = await window.crab.termSpawn({
         cwd, ownerPath: owner.ownerPath, sessionType: durable ? "daemon" : "in-process",
         helper: { agent, task, model, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
@@ -845,7 +886,7 @@ export class TerminalHelpers {
       this.remember(job);
       this.children.set(id, job);
       this.track(id, job);
-      owner.append(helperTab(id, job));
+      owner.append({ ...helperTab(id, job), baseline });
       return this.describe(job);
     } catch (error) {
       if (!branch) throw error;
@@ -923,6 +964,7 @@ export class TerminalHelpers {
   }
 
   close(id: string, detach = false) {
+    this.releaseInteractive(id);
     this.streams.get(id)?.close();
     this.streams.delete(id);
     this.tracking.delete(id);

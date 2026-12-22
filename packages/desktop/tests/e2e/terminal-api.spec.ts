@@ -7,7 +7,10 @@ import path from "node:path";
 import { desktopApp } from "./native-app";
 import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
 
-test("terminal API launches isolated providers and resumes only the recorded conversation", async () => {
+test("terminal API launches isolated providers and resumes only the recorded conversation", () => terminalApi());
+test("agent review follows working and committed versions of the same file", () => terminalApi(true));
+
+async function terminalApi(reviewOnly = false) {
   test.skip(process.platform === "win32", "POSIX CLI fixtures");
   test.setTimeout(180_000);
   const root = mkdtempSync(path.join(tmpdir(), "crab-api-"));
@@ -20,6 +23,10 @@ test("terminal API launches isolated providers and resumes only the recorded con
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
   git("init", "-q", "--initial-branch=main");
   writeFileSync(path.join(repo, "marker"), "clean");
+  if (reviewOnly) {
+    mkdirSync(path.join(repo, "src"));
+    writeFileSync(path.join(repo, "src/tracking.ts"), "export function storageFor(path: string) {\n  return 'git';\n}\n");
+  }
   git("add", ".");
   git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "-c", "commit.gpgsign=false", "commit", "-qm", "base");
   writeFileSync(path.join(repo, "marker"), "dirty");
@@ -45,10 +52,43 @@ case "$*" in
   "run --help") echo "--format json"; exit ;;
 esac
 test "$(cat marker)" = clean
+if test "$#" -eq 0 || test "$#" -eq 2 && test -t 0; then
+  pwd > ../native-dir
+  echo "$*" > ../native-args
+  read -r line
+  echo "$line" > ../native-input
+  exit
+fi
 test "$(echo '{"method":"receive"}' | crab agent api)" = "[]"
 case "$*" in
   *"${option} ${id}"*)
     ${events("resumed")}
+    ;;
+  *"Inspect the storage rules"*) ${events("All files currently use Git storage.")} ;;
+  *"Route model weights"*)
+    mkdir -p docs
+    echo 'Track model weights with Xet.' > docs/storage.md
+    cat > src/tracking.ts <<'END'
+export function storageFor(path: string) {
+  if (path.endsWith(".safetensors")) return "xet";
+  return "git";
+}
+END
+    git add docs src
+    git -c user.name=Fixture -c user.email=test@example.invalid -c commit.gpgsign=false commit -qm "Route model weights to Xet"
+    cat > src/tracking.ts <<'END'
+const modelExtensions = [".safetensors", ".onnx"];
+
+export function storageFor(path: string) {
+  const name = path.toLowerCase();
+  if (modelExtensions.some(ext => name.endsWith(ext))) {
+    return "xet";
+  }
+
+  return "git";
+}
+END
+    ${events("Committed Xet tracking for model weights. Added local ONNX support for review.")}
     ;;
   *"ask about tracking"*)
     question=$(crab agent ask parent "LFS or Xet?" | sed -E 's/.*"id":[ ]*"([^"]+)".*/\\1/')
@@ -106,10 +146,54 @@ esac
       if (approve) {
         const dialog = page.getByRole("alertdialog");
         await expect.poll(async () => existsSync(file) || await dialog.isVisible(), { timeout: 20000 }).toBe(true);
+        if (reviewOnly && await dialog.isVisible()) {
+          await expect(dialog).toContainText("New pointer-only worktree");
+          await dialog.screenshot({ path: test.info().outputPath("launch.png") });
+        }
         if (await dialog.isVisible()) await dialog.getByRole("button", { name: "Confirm" }).click();
       }
       await expect.poll(() => existsSync(file), { timeout: 30000 }).toBe(true);
       return JSON.parse(readFileSync(file, "utf8"));
+    }
+    if (reviewOnly) {
+      const launch = async (name: string, task: string) => {
+        const { runId } = await api("run", { name, task, agent: "opencode" }, true);
+        // Leave the report unread so the task summary can show it.
+        await expect(page.locator("[data-tab-id]").filter({ hasText: name }).locator('[data-program-state="done"]')).toBeVisible();
+        expect(await api("review", { target: runId })).toMatchObject({ opened: runId });
+        return page.getByRole("dialog", { name: new RegExp(name) });
+      };
+      const clean = await launch("audit", "Inspect the storage rules");
+      await expect(clean).toContainText("No file changes");
+      await expect(clean.getByRole("complementary")).toHaveCount(0);
+      await expect(clean).toContainText("All files currently use Git storage.");
+      await expect.poll(async () => (await clean.boundingBox())?.width).toBeLessThan(800);
+      await page.screenshot({ path: test.info().outputPath("clean.png") });
+      await page.keyboard.press("Escape");
+      const review = await launch("models", "Route model weights to Xet and update the storage guide");
+      const patch = review.locator("diffs-container");
+      await expect(patch).toContainText("modelExtensions");
+      const files = review.getByRole("complementary", { name: "Changed files" });
+      await expect(files.getByRole("button", { name: "src/tracking.ts" })).toHaveCount(2);
+      await page.screenshot({ path: test.info().outputPath("changes.png") });
+      await files.getByRole("button", { name: "Mark viewed" }).click();
+      await expect(files.getByRole("button", { name: "Mark unseen" })).toBeVisible();
+      const filter = files.getByRole("searchbox");
+      await filter.fill("tracking");
+      await files.getByRole("button", { name: "Next file" }).click();
+      await expect(patch).toContainText("safetensors");
+      await expect(patch).not.toContainText("modelExtensions");
+      await expect(files.getByRole("button", { name: "Mark viewed" })).toBeVisible();
+      await files.getByRole("button", { name: "Show split diff" }).click();
+      await expect(files.getByRole("button", { name: "Show unified diff" })).toBeVisible();
+      await expect(patch).toContainText("safetensors");
+      await page.screenshot({ path: test.info().outputPath("split.png") });
+      await review.getByRole("tab", { name: "Summary" }).click();
+      await expect(review).toContainText("Route model weights to Xet");
+      await page.screenshot({ path: test.info().outputPath("summary.png") });
+      await review.getByRole("button", { name: "Back to terminal" }).click();
+      await expect(review).toHaveCount(0);
+      return;
     }
     expect(await api("schema")).toMatchObject({ version: 1, methods: expect.arrayContaining([expect.objectContaining({ name: "run" })]) });
     expect(await api("capabilities")).toMatchObject({ agents: expect.arrayContaining(agents) });
@@ -161,6 +245,60 @@ esac
     const snapshot = await api("events", { once: true, snapshot: true });
     expect(snapshot.snapshot.children).toContainEqual(expect.objectContaining({ name: "specialist", delegatedBy: lead.runId, cwd: expect.not.stringMatching(lead.cwd) }));
     const { cursor } = snapshot;
+    const tabs = page.locator("[data-tab-id][data-session-type]");
+    const names = { antigravity: "Antigravity", opencode: "OpenCode", pi: "Pi" };
+    const proof = (file: string) => path.join(root, "native-" + file);
+    async function nativeSession(name: string, agent: keyof typeof sessions, cwd: string, change = false) {
+      for (const file of ["dir", "args", "input"]) rmSync(proof(file), { force: true });
+      await tabs.filter({ hasText: name }).last().click();
+      const header = page.getByRole("navigation", { name: "Agent task" });
+      if (change) {
+        const list = await page.evaluate(() => window.crab.termAgentList());
+        const changeAvailability = async (...enabled: string[]) => {
+          const configs = list.map(({ type }) => [type, { ...orchestratorAgentConfigs[type], enabled: enabled.includes(type) }]);
+          writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: Object.fromEntries(configs) }));
+          await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        };
+        const choose = header.getByRole("button", { name: "Open " + name + " with another agent" });
+        await expect(choose).toBeVisible();
+        await changeAvailability(name);
+        await expect(choose).toBeHidden();
+        await expect(header.getByRole("button", { name: "Resume in OpenCode" })).toBeVisible();
+        await changeAvailability();
+        await expect(header.getByRole("button", { name: /No agents available/ })).toBeVisible();
+        await changeAvailability(agent);
+        await expect(choose).toHaveText("Open in");
+        await expect(header.getByRole("button", { name: /Resume in/ })).toHaveCount(0);
+        await choose.click();
+        await expect(page.getByRole("menuitem")).toHaveCount(1);
+        await page.getByRole("menuitem", { name: names[agent], exact: true }).click();
+        writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs }));
+      } else {
+        await header.getByRole("button", { name: "Resume in " + names[agent] }).click();
+      }
+      const native = tabs.filter({ hasText: names[agent] + " · " + name });
+      await expect(native).toHaveCount(1);
+      await expect.poll(() => existsSync(proof("args"))).toBe(true);
+      expect(readFileSync(proof("dir"), "utf8").trim()).toBe(cwd);
+      const flag = agent === "antigravity" ? "--conversation" : "--session";
+      expect(readFileSync(proof("args"), "utf8").trim()).toBe(change ? "" : flag + " " + sessions[agent]);
+      await header.getByRole("button", { name, exact: true }).click();
+      await header.getByRole("button", { name: "Show " + names[agent] }).click();
+      await expect(native).toHaveCount(1);
+      await terminal.focus();
+      await page.keyboard.type("continue here");
+      await page.keyboard.press("Enter");
+      await expect.poll(() => existsSync(proof("input")) && readFileSync(proof("input"), "utf8").trim()).toBe("continue here");
+      await native.hover();
+      await native.getByRole("button", { name: "Close terminal" }).click();
+      const confirmClose = page.getByRole("alertdialog").filter({ hasText: "A command is still running" });
+      await expect.poll(async () => !await native.count() || await confirmClose.isVisible()).toBe(true);
+      if (await confirmClose.isVisible()) await confirmClose.getByRole("button", { name: "Confirm" }).click();
+      await expect(native).toHaveCount(0);
+      await tabs.filter({ hasText: name }).last().click();
+      await header.getByRole("button", { name: "Back to parent terminal" }).click();
+      await expect(header).toBeHidden();
+    }
     for (const agent of agents) {
       const job = await api("run", { name: agent, agent, task: "first task", durable: agent === "opencode" }, true);
       expect(job).toMatchObject({ agent, name: agent, state: "running", branch: expect.stringMatching("^" + agent + "/") });
@@ -168,6 +306,8 @@ esac
       expect(await api("wait", { target })).toMatchObject({ text: "first" });
       expect(await api("status", { target })).toMatchObject({ session: sessions[agent], exitCode: 0 });
       expect(await api("changes", { target })).toMatchObject({ untracked: [{ path: "change" }] });
+      await nativeSession(agent, agent, job.cwd);
+      if (agent === "opencode") await nativeSession(agent, "pi", job.cwd, true);
       expect(await api("resume", { target, task: "second task" }, true)).toMatchObject({ agent, cwd: job.cwd });
       expect(await api("wait", { target })).toMatchObject({ text: "resumed" });
     }
@@ -198,4 +338,4 @@ esac
     await closeFixtureDaemon(profile);
     rmSync(root, { recursive: true, force: true });
   }
-});
+}

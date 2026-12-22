@@ -1,6 +1,10 @@
+import type { DetectedAgent } from "../../services/terminal-agent-command";
 import { providerFor, type Provider } from "../../services/terminal-providers";
 import { detach, dragOut } from "../lib/detach";
-import { ExternalLink } from "lucide-react";
+import { EditorTerminal, DockControls, type AgentSource } from "../components/EditorTerminal";
+import { NewAgentDialog } from "../components/NewAgentDialog";
+import { AgentChanges } from "../components/AgentChanges";
+import { Bot, FileDiff, ExternalLink } from "lucide-react";
 import { rpc } from "../ipc";
 import { parseRepoId } from "../../services/ssh-types";
 import { AgentNavigator, AgentPeek } from "../components/AgentNavigator";
@@ -80,7 +84,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useContext, useCallback, useEffect, useRef, useState } from "react";
 import type { StartupCommand } from "../lib/terminal-presets";
 import { PresetDropdown } from "../components/PresetDropdown";
 import { PasteConfirmDialog } from "../components/PasteConfirmDialog";
@@ -235,6 +239,13 @@ interface TermInstance {
   setScrollbar: (mode: ScrollbarMode) => void;
   fit: FitAddon;
   search: SearchAddon;
+}
+
+// FitAddon.fit() drops requests for 50 ms, including the last drag position.
+// Use its cell metrics directly. Ghostty skips unchanged sizes in resize().
+function fitTerminal({ fit, vt }: TermInstance) {
+  const size = fit.proposeDimensions();
+  if (size) vt.resize(size.cols, size.rows);
 }
 
 /** Saved terminal profile. */
@@ -599,12 +610,17 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     x: number; y: number; termId: string; paneId: string;
   } | null>(null);
   const [renamingTab, setRenamingTab] = useState<string | null>(null);
+  const dock = useContext(EditorTerminal);
+  const request = visible ? dock?.active?.request : undefined;
+  const local = !!repo.path && !repo.is_remote;
+  const [composer, setComposer] = useState<{ source?: AgentSource }>();
+  const [showChanges, setShowChanges] = useState(true);
   const [runReview, setRunReview] = useState<AgentRun | null>();
   const visiting = useRef(false);
   const [peek, setPeek] = useState<string>();
   const attention = useAllAttention();
   const [runVersion, setRunVersion] = useState(0);
-  useEffect(() => { if (!visible) setRunReview(undefined); }, [visible]);
+  useEffect(() => { if (!visible) { setRunReview(undefined); setComposer(undefined); } }, [visible]);
   const hasHelpers = getAllLeaves(splitTree).some(leaf => leaf.tabs.some(tab => tab.helper));
   const [broadcastMode, setBroadcastMode] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -797,7 +813,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         for (const [id, inst] of terminalsRef.current.entries()) {
           const wrapper = inst.vt.element;
           if (!wrapper || wrapper.offsetWidth <= 0 || wrapper.offsetHeight <= 0) continue;
-          inst.fit.fit();
+          fitTerminal(inst);
           replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, inst.vt);
           const pending = pendingDataRef.current.get(id);
           if (pending && pending.length > 0) {
@@ -1127,7 +1143,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   // must leave the pane empty rather than immediately replacing its process.
   const spawningRef = useRef(false);
   useEffect(() => {
-    if (!initialRestoreComplete || !visible || startupRequest || sshRequest) return;
+    if (!initialRestoreComplete || !visible || request || startupRequest || sshRequest) return;
     const activeLeaf = findLeaf(splitTree, activePaneId);
     if (activeLeaf && activeLeaf.tabs.length === 0 && pendingSpawnPaneIdsRef.current.has(activeLeaf.id) && !spawningRef.current) {
       pendingSpawnPaneIdsRef.current.delete(activeLeaf.id);
@@ -1139,7 +1155,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [splitTree, activePaneId, initialRestoreComplete, visible, startupRequest, sshRequest]);
+  }, [splitTree, activePaneId, initialRestoreComplete, visible, startupRequest, sshRequest, request]);
 
   // A top-bar launch owns the initial tab. Wait for layout recovery so a late
   // restore cannot discard the requested session or open a second shell.
@@ -1242,13 +1258,55 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         setSplitTree(tree => {
           const parent = findLeafByTab(tree, parentId);
           if (!parent) return tree;
-          return updateLeaf(tree, parent.id, pane => ({ ...pane, tabs: [...pane.tabs, tab] }));
+          return updateLeaf(tree, parent.id, pane => ({ ...pane, tabs: [...pane.tabs, tab],
+            activeTab: isolated?.focus ? tab.id : pane.activeTab }));
         });
       },
     };
     return review ? helpers.handoff(id, review.run, review.agent, review.task, review.file, review.committed, review.durable, owner)
       : helpers.handle(id, args, owner);
   }, [helpers, repo.path, repo.repo_id, repo.native_session_id, repo.is_remote, persistenceKey]);
+
+  function newAgent(source?: AgentSource) {
+    if (!foreground) {
+      if (reportOwner && reportOwner !== pane?.activeTab) selectTab(reportOwner);
+      else if (!spawningRef.current) {
+        spawningRef.current = true;
+        void spawnTab(activePaneId, undefined, { name: repo.label, shell: "", cwd: repo.path }, "in-process")
+          .finally(() => { spawningRef.current = false; });
+      }
+    }
+    setComposer({ source });
+  }
+
+  useEffect(() => {
+    if (!request || !initialRestoreComplete || !local) return;
+    dock?.consume();
+    if ("source" in request) newAgent(request.source);
+    else {
+      // Claim the empty pane before consuming the request triggers auto-spawn.
+      spawningRef.current = true;
+      void spawnTab(activePaneId, undefined, { name: request.cwd.split("/").at(-1) || repo.label, shell: "", cwd: request.cwd })
+        .finally(() => { spawningRef.current = false; });
+    }
+    // Consume each editor request once, after the saved split tree is ready.
+  }, [request, initialRestoreComplete, local]);
+
+  async function startAgent(agent: Provider, name: string, task: string, durable: boolean) {
+    if (!foreground) return;
+    setComposer(undefined);
+    try {
+      const { sha: head } = await rpc.resolveRef(repo.repo_id, "HEAD");
+      if (!isCommit(head)) throw new Error("A starting commit is required.");
+      const args = ["run", "--bg", "--name", name, ...(durable ? ["--durable"] : []), agent, task];
+      const pending = handleHelper(foreground, args, new AbortController(), { head, focus: true });
+      if (!pending) throw new Error("Parent terminal unavailable");
+      await pending;
+      setShowChanges(true);
+    } catch (err) {
+      publishToast({ kind: "error", title: "Cannot start agent", body: String(err) });
+    }
+  }
 
   useEffect(() => {
     const source = startupRequest?.isolated;
@@ -1365,7 +1423,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     const activeLeaf = findLeaf(splitTree, paneId) ?? findLeaf(splitTree, activePaneId);
     const activeTabId = activeLeaf?.activeTab;
     const trackedCwd = activeTabId ? shellIntegrationRef.current.get(activeTabId)?.state.cwd : null;
-    const cwd = profile?.cwd || trackedCwd || repo.path || process.env.HOME || "/";
+    const cwd = profile?.cwd || (profile?.agentType ? repo.path : trackedCwd) || repo.path || process.env.HOME || "/";
     const shellPath = profile?.shell || shell;
     const extraEnv: Record<string, string> = {
       CRAB_REPO_ID: repo.repo_id || "",
@@ -1377,6 +1435,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       if (profile?.startupCommand && !repo.is_remote && repo.path && repo.native_session_id) {
         await rpc.checkpoint(repo.repo_id, true);
       }
+      const baseline = profile?.agentType && local && repo.native_session_id && cwd === repo.path
+        ? (await window.crab.termReview(repo.repo_id)).snapshot : undefined;
       const result = await ptyIpc.spawn(cwd, shellPath, extraEnv, sessionTypeOverride ?? requestedSessionType, persistenceKey, profile?.startupCommand);
       const { id, resolvedSessionType } = result;
       if (profile?.agentType) helpers.track(id);
@@ -1391,7 +1451,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       // must never replay a startup command or its environment overrides.
       const tab: LeafTab = {
         id, title, shell: shellPath ?? "", cwd, resolvedSessionType,
-        presetName: profile?.startupCommand ? profile.name : undefined,
+        baseline, presetName: profile?.startupCommand ? profile.name : undefined,
       };
       setSplitTree((prev) =>
         updateLeaf(prev, paneId, (leaf) => ({
@@ -1581,6 +1641,19 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     selectTab(tabId);
     setRunReview(undefined);
     setSessionsManagerOpen(false);
+  }
+
+  async function openInteractive(run: AgentRun, paneId: string, other?: DetectedAgent) {
+    if (!repo.path || repo.is_remote) return;
+    try {
+      const id = await helpers.openInteractive(run, repo.repo_id, repo.path, other, profile => {
+        if (!prevVisibleRef.current || !findLeaf(splitTreeRef.current, paneId)) throw new Error("Terminal pane closed");
+        return spawnTab(paneId, undefined, { ...profile, shell: "" }, "in-process");
+      });
+      if (id) focusOpenTab(id);
+    } catch (error) {
+      publishToast({ kind: "error", title: "Cannot open interactive session", body: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   async function visitTask(run: OpenRun) {
@@ -2037,7 +2110,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     setFontConfig(config);
     for (const inst of terminalsRef.current.values()) {
       applyFontConfig(inst.vt, config);
-      inst.fit.fit();
+      fitTerminal(inst);
     }
   }
 
@@ -2061,6 +2134,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   useEffect(() => {
     if (!visible) return;
     function handleKeyDown(e: KeyboardEvent) {
+      if (dock?.active && !(e.target instanceof Element && e.target.closest("[data-terminal-host]"))) return;
       const meta = e.metaKey || e.ctrlKey;
 
       if (meta && e.shiftKey && e.key === "`") { e.preventDefault(); void spawnTab(activePaneId); return; }
@@ -2112,7 +2186,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePaneId, splitTree, searchVisible, quickCmdOpen, visible, requestedSessionType]);
+  }, [activePaneId, splitTree, searchVisible, quickCmdOpen, visible, requestedSessionType, dock?.active]);
 
   function switchTab(direction: number) {
     const activeLeaf = findLeaf(splitTree, activePaneId);
@@ -2369,7 +2443,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   useEffect(() => {
     const off = ptyIpc.onExit(async ({ id, exitCode }) => {
       const t = terminalsRef.current.get(id);
-      const message = "\r\n\x1b[90m[Process exited with code " + exitCode + "]\x1b[0m\r\n";
+      const message = helpers.owns(id) && exitCode === 0 ? "" :
+        "\r\n\x1b[90m[Process exited with code " + exitCode + "]\x1b[0m\r\n";
       t?.status.prompt();
       t?.vt.write(message);
       helpers.finishPreset(id, exitCode);
@@ -2486,6 +2561,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   const tabs = leaves.flatMap(leaf => leaf.tabs);
   const runs = hasHelpers || runReview !== undefined ? helpers.runs() : [];
   const tasks = runs.filter((run): run is OpenRun => "tabId" in run);
+  const activeTask = tasks.find(task => task.tabId === pane?.activeTab);
+  const tracked = activeTask ?? tasks.find(task => task.ownerTabId === pane?.activeTab);
+  const changesTab = tabs.find(tab => tracked ? tab.id === tracked.tabId : tab.id === pane?.activeTab && tab.baseline);
   const preview = tasks.find(task => task.tabId === peek);
   useEffect(() => {
     if (visible && pane?.activeTab) helpers.markSeen(pane.activeTab);
@@ -2493,13 +2571,14 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   useEffect(() => {
     if (!visible) return;
     function jump(event: KeyboardEvent) {
+      if (dock?.active && !(event.target instanceof Element && event.target.closest("[data-terminal-host]"))) return;
       if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.altKey ||
           document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       const current = pane?.activeTab;
       const parent = tasks.find(task => task.tabId === current)?.ownerTabId ?? current;
       const siblings = tasks.filter(task => task.ownerTabId === parent);
       const index = siblings.findIndex(task => task.tabId === current);
-      if (event.code === "KeyF" && (tasks.length || helpers.history.length)) setRunReview(null);
+      if (event.code === "KeyF" && local) setRunReview(null);
       else if (event.code === "KeyK" && tasks.length) setNavigatorOpen(open => !open);
       else if (event.code === "KeyJ") {
         const urgent = attention.filter(item => item.urgent);
@@ -2516,9 +2595,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     }
     window.addEventListener("keydown", jump, true);
     return () => window.removeEventListener("keydown", jump, true);
-  }, [visible, pane, tasks, attention, repo.repo_id]);
+  }, [visible, pane, tasks, attention, repo.repo_id, dock?.active, local]);
   const reviewing = runs.find(run => run.runId === runReview?.runId);
-  const canAct = foreground && (!reviewing || !("ownerTabId" in reviewing) || reviewing.ownerTabId === foreground);
+  const canAct = foreground && !reviewing?.interactiveTab && (!reviewing || !("ownerTabId" in reviewing) || reviewing.ownerTabId === foreground);
   const openTerminalTabs = leaves.flatMap((leaf) =>
     leaf.tabs.map((tab) => ({ paneId: leaf.id, tab: tab as TermTab })),
   );
@@ -2551,10 +2630,12 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   );
 
   return (
-    <div className="flex h-full w-full min-w-0 flex-col bg-background">
+    <div data-terminal-host className="flex h-full w-full min-w-0 flex-col bg-background">
+      {visible && composer && <NewAgentDialog source={composer.source} ready={!!foreground}
+        onStart={startAgent} onClose={() => setComposer(undefined)} />}
       {visible && preview && runReview === undefined && <AgentPeek key={preview.tabId} run={preview} owner={persistenceKey}
         mailbox={reportOwner === preview.ownerTabId ? helpers : undefined}
-        onResume={foreground === preview.ownerTabId && preview.state === "exited" && preview.session && preview.branch
+        onResume={!preview.interactiveTab && foreground === preview.ownerTabId && preview.state === "exited" && preview.session && preview.branch
           ? text => { setPeek(undefined); void continueRun(preview, true, false, text?.slice(0, 600)); } : undefined}
         onMessage={foreground === preview.ownerTabId && preview.state === "running" ? async (action, questionId) => {
           setPeek(undefined);
@@ -2576,7 +2657,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         onVisit={onVisitTask && (() => { setPeek(undefined); void visitTask(preview); })}
         onReview={() => { setPeek(undefined); setRunReview(preview); }} />}
       {visible && runReview !== undefined && (
-        <TerminalRuns onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
+        <TerminalRuns onInteractive={(run, other) => void openInteractive(run, activePaneId, other)} onDisposition={(id, item, state) => helpers.setDisposition(id, item, state)} onHandoff={canAct ? handoff : undefined} onPeek={previewTask} repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
           onFocus={focusOpenTab} onVisit={onVisitTask && visitTask}
           reports={reportOwner ? helpers.reports(reportOwner) : []}
           onRead={id => { if (reportOwner) helpers.receive(reportOwner, id); }}
@@ -2751,8 +2832,11 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
               <ArrowLeft /><span className="truncate">Back to {taskReturn.name}</span>
             </Button>
           )}
-          {(hasHelpers || helpers.history.length > 0 || unreadReports > 0) && (
+          {local && (
             <div role="group" aria-label="Agent tools" className="flex items-center gap-1 border-x border-border px-1.5">
+              <Button size="xs" variant="outline" disabled={!initialRestoreComplete} onClick={() => newAgent()}>
+                <Bot />New Agent
+              </Button>
               {tasks.length > 0 && <Button size="icon-xs" variant="ghost" aria-pressed={navigatorOpen}
                 className="aria-pressed:bg-accent" aria-label="Toggle agent navigator" title="Agent navigator (⌘⇧K)"
                 onClick={() => setNavigatorOpen(open => !open)}><ListTree /></Button>}
@@ -2760,6 +2844,10 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 <Network aria-hidden="true" />Agent runs
                 {unreadReports > 0 && <span className="font-semibold tabular-nums text-info">{unreadReports}<span className="sr-only"> unread</span></span>}
               </Button>
+              {changesTab && <Button size="xs" variant="ghost" aria-pressed={showChanges}
+                aria-label="Toggle agent changes" className="aria-pressed:bg-accent" onClick={() => setShowChanges(value => !value)}>
+                <FileDiff />Changes
+              </Button>}
             </div>
           )}
           <Button
@@ -2808,6 +2896,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
             >
               <Settings2 />
             </Button>
+            <DockControls />
           </div>
         </div>
         {cannotSpawn && !ptyModeLoading && (
@@ -3066,7 +3155,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
             onResize={(id, sizes) => setSplitTree(tree => updateBranchSizes(tree, id, sizes))}
             root={splitTree}
             renderLeaf={(leaf) => {
-              const task = runs.find((run): run is OpenRun => "tabId" in run && run.tabId === leaf.activeTab);
+              const task = tasks.find(run => run.tabId === leaf.activeTab || run.interactiveTab?.id === leaf.activeTab);
               const parent = task && tabs.find(tab => tab.id === task.ownerTabId);
               // Build a map of tab ID → resolvedSessionType for this leaf's tabs.
               const sessionTypes = new Map<string, "daemon" | "in-process">();
@@ -3095,7 +3184,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
                 onSplitDown={() => splitPane("vertical", leaf.id)}
                 onClose={getAllLeaves(splitTree).length > 1 ? () => removePane(leaf.id) : undefined}
                 onSetActiveTab={selectTab}
-                taskBreadcrumb={task && parent && <TaskBreadcrumb run={task} parent={parent}
+                taskBreadcrumb={task && parent && <TaskBreadcrumb run={task} parent={parent} interactive={task.tabId !== leaf.activeTab} onInteractive={(run, other) => void openInteractive(run, leaf.id, other)}
                   onVisit={onVisitTask && visitTask} onFocus={focusOpenTab} onSelect={setRunReview} />}
                 onRenameTab={renameTab}
                 renamingTab={renamingTab}
@@ -3141,6 +3230,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           />
         </div>
 
+        {visible && local && changesTab && showChanges && <AgentChanges key={changesTab.id}
+          repo={repo} tab={changesTab} run={tracked} onReview={() => setRunReview(tracked)} onClose={() => setShowChanges(false)} />}
         {sessionSidebarSide === "right" && sessionManager}
       </div>
 
@@ -3401,7 +3492,7 @@ function TerminalPane({
       if (inst) {
         requestAnimationFrame(() => {
           if (container.offsetWidth > 0 && container.offsetHeight > 0) {
-            inst.fit.fit();
+            fitTerminal(inst);
             replayRestoreThenBufferedData(pane.activeTab!, inst.vt);
           }
         });
@@ -3659,12 +3750,16 @@ function TerminalPane({
       requestAnimationFrame(() => {
         if (!visibleRef.current) return;
         if (container.offsetWidth <= 0 || container.offsetHeight <= 0) return;
-        activeInst.fit.fit();
+        fitTerminal(activeInst);
         replayRestoreThenBufferedData(pane.activeTab!, activeInst.vt);
       });
     }
 
-    const obs = new ResizeObserver(() => { if (!visibleRef.current) return; if (!pane.activeTab) return; const t = terminalsRef.current.get(pane.activeTab); if (t && container.offsetWidth > 0 && container.offsetHeight > 0) t.fit.fit(); });
+    const obs = new ResizeObserver(() => {
+      if (!visibleRef.current || !pane.activeTab) return;
+      const terminal = terminalsRef.current.get(pane.activeTab);
+      if (terminal) fitTerminal(terminal);
+    });
     obs.observe(container);
     return () => { obs.disconnect(); clearTimeout(focusTimer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -8,6 +8,11 @@ export const providers = {
 } as const;
 
 export type Provider = keyof typeof providers;
+// Exact session selectors for interactive CLIs. Never use a provider's
+// most-recent-session shortcut in a workspace with parallel tasks.
+export const resumeFlag: Record<Provider, string> = {
+  codex: "resume", claude: "--resume", pi: "--session", opencode: "--session", antigravity: "--conversation",
+};
 export const providerIds = Object.keys(providers) as Provider[];
 
 export function isProvider(value: unknown): value is Provider {

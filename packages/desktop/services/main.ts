@@ -44,7 +44,7 @@ import { registerSshIpcHandlers } from "./ssh-ipc";
 import { RemoteTerminalManager } from "./ssh-terminal";
 import { PortForwardManager } from "./ssh-port-forward";
 import { SshDatabase } from "./ssh-database";
-import { checkRemoval, compareStorage, previewIntegration, selectedPatch, reviewCheckout, worktreeStates } from "./terminal-worktrees";
+import { checkRemoval, compareStorage, previewIntegration, selectedPatch, liveChanges, reviewCheckout, worktreeStates } from "./terminal-worktrees";
 import { parseRepoId } from "./ssh-types";
 import { RpcRouter } from "./ssh-router";
 import { getProviderRegistry } from "./provider-registry";
@@ -449,6 +449,8 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
   ipcMain.handle("crab:term-storage", async (_, repoId: string, file: string) => compareStorage(await checkout(repoId), file));
   ipcMain.handle("crab:term-patch", async (_, repoId: string, selection: Parameters<typeof selectedPatch>[1], apply?: Parameters<typeof selectedPatch>[2]) =>
     selectedPatch(await checkout(repoId), selection, apply));
+  ipcMain.handle("crab:term-live-changes", async (_, repoId: string, base?: string) =>
+    liveChanges(await checkout(repoId), base));
   ipcMain.handle("crab:term-review", async (_, repoId: string, base?: string, head?: string) =>
     reviewCheckout(await checkout(repoId), base, head));
   ipcMain.handle("crab:rpc", (event, method: string, params: unknown) => rpcReply(async () => {
