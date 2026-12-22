@@ -118,6 +118,9 @@ impl Plan {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Job {
+    // Copy the definition location into display metadata before signing.
+    #[serde(skip)]
+    pub definition_line: usize,
     pub id: String,
     workflow: String,
     runner: String,
@@ -988,6 +991,7 @@ impl Builder<'_> {
                         self.plan.job_groups.insert(self.plan.jobs.len(), policy);
                     }
                     self.plan.jobs.push(Job {
+                        definition_line: location.line,
                         id,
                         workflow: path.into(),
                         runner: runner.into(),

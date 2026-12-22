@@ -101,6 +101,16 @@ async fn artifact_storage_is_immutable_scoped_verified_and_collected_by_exact_ke
     );
     upload.sealed = true;
     assert!(upload.read(&repo, Key { attempt: 2, ..key }).await.is_err());
+    let mut borrowed = upload.clone();
+    borrowed.source_attempt = Some(key.attempt);
+    assert!(borrowed.read(&repo, key).await.is_err());
+    assert_eq!(
+        borrowed
+            .read(&repo, Key { attempt: 2, ..key })
+            .await
+            .unwrap(),
+        body
+    );
     let mut bad = upload.clone();
     bad.sha256 = "0".repeat(64);
     assert!(bad.read(&repo, key).await.is_err());

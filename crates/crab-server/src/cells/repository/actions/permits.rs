@@ -202,6 +202,13 @@ impl Mutation for ExecutorPermit {
                     .executor
                     .map_or(run.deadline_ms, |host| host.expires_ms());
                 row.renew(ctx, job, 0, expiry)?;
+                row.timings.insert(
+                    job,
+                    super::JobTiming {
+                        started_ms: ctx.now_ms(),
+                        finished_ms: None,
+                    },
+                );
                 if let Some(number) = row.check {
                     native::publish(ctx, run, number, native::Phase::Running)?;
                 }
@@ -247,6 +254,9 @@ impl Mutation for ExecutorPermit {
             _ => return Err(Error::RequestConflict),
         }
         let released = input.evidence.released() && row.executing.remove(&job);
+        if released && let Some(timing) = row.timings.get_mut(&job) {
+            timing.finished_ms = Some(ctx.now_ms());
+        }
         if released && row.leases.contains_key(&job) {
             // An open refusal or lost result cannot leave a granted job
             // permanently waiting for an executor that no longer exists.

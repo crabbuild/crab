@@ -758,3 +758,70 @@ jobs:
         }
     }
 }
+
+#[test]
+fn failed_job_retry_includes_transitive_cleanup_and_keeps_matrix_provenance() {
+    let plan = fixture(
+        r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy: {fail-fast: false, matrix: {x: [1, 2]}}
+    steps: [{run: echo build}]
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps: [{run: echo publish}]
+  cleanup:
+    needs: publish
+    if: always()
+    runs-on: ubuntu-latest
+    steps: [{run: echo cleanup}]
+"#,
+    )
+    .unwrap();
+    let success = Change::Completed(Observation::default());
+    let failure = Change::Completed(Observation {
+        failed: true,
+        ..Default::default()
+    });
+    let first = [
+        (0, success.clone()),
+        (1, failure.clone()),
+        (3, success.clone()),
+    ]
+    .into();
+    assert_eq!(
+        plan.schedule(&first).unwrap(),
+        ["success", "failure", "skipped", "success"]
+    );
+    let selected = plan
+        .reuse_other_jobs(&first, 1, Some(&plan.jobs[0].id))
+        .unwrap();
+    assert_eq!(
+        plan.schedule(&selected).unwrap(),
+        ["queued", "failure", "blocked", "blocked"]
+    );
+    assert!(plan.reuse_other_jobs(&first, 1, Some("missing")).is_err());
+    assert!(
+        plan.reuse_other_jobs(&first, 1, Some(&plan.jobs[2].id))
+            .is_err()
+    );
+    let mut second = plan.reuse_other_jobs(&first, 1, None).unwrap();
+    assert_eq!(
+        plan.schedule(&second).unwrap(),
+        ["success", "queued", "blocked", "blocked"]
+    );
+    second.extend([(1, failure), (3, success.clone())]);
+    let mut third = plan.reuse_other_jobs(&second, 2, None).unwrap();
+    assert!(matches!(
+        third.get(&0),
+        Some(Change::Reused { attempt: 1, .. })
+    ));
+    third.insert(1, success);
+    assert_eq!(
+        plan.schedule(&third).unwrap(),
+        ["success", "success", "queued", "blocked"]
+    );
+    assert!(plan.reuse_other_jobs(&third, 3, None).is_err());
+}

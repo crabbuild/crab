@@ -74,7 +74,7 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
             (
                 key,
                 None,
-                command_from_alarm::<actions::Start>(context, Address::ActionRun(key), capture)
+                command_from_alarm::<actions::Start>(context, Address::ActionRun(key), *capture)
                     .await,
             )
         }

@@ -684,12 +684,20 @@ Neither push nor PR runs satisfy a required check.
 
 ### Browse native runs
 
-Open **Actions** and expand a workflow. Writers can select **Manual
-dispatch** when the workflow declares `workflow_dispatch`. Fill the
-required fields and review defaults for the displayed default-branch
-commit. Crab supports strings, numbers, booleans and choices. A manual
+Open **Actions**, select a workflow and open **Run workflow**. Writers
+can use **Manual dispatch** when the workflow declares `workflow_dispatch`.
+Choose a branch under **Use workflow from**. Changing branches reloads
+the input definitions and clears edits. Review the displayed commit and
+defaults before submitting. Crab supports strings, numbers, booleans and
+choices. A manual
 input without a type is a string. Select **Preview jobs** to check the
 dependencies and plan digest, then **Run workflow** to submit.
+
+API clients can select the branch with `?ref=refs%2Fheads%2Frelease`
+on both `GET /api/repos/{owner}/{name}/actions/workflows` and
+`POST /api/repos/{owner}/{name}/actions/workflows/{filename}/plan`.
+Omitting the query uses the default branch. Dispatch still verifies the
+selected branch tip and requires the path on the default branch.
 
 Use **Workflow event** to preview a push, pull request or merge queue
 candidate without submitting a run. Enter the pushed branch or the base
@@ -710,7 +718,8 @@ account and repository in local storage. The workflow path, commit and
 inputs stay in the tab. Both saves must succeed before dispatch.
 
 After a lost reply, return to **Actions** in the same tab and account.
-Check run history and review the saved JSON. Use **Retry submission**
+Choose the **Unconfirmed** workflow and review the saved branch and JSON.
+Use **Retry submission**
 to send the original request. Reloading never starts a run. Even if the
 file disappeared, Crab can return a run it already accepted. A confirmed
 run opens its detail page and clears the saved request.
@@ -742,9 +751,31 @@ automatic push or pull request execution or publish a required check.
 `GET /api/repos/{owner}/{name}/actions/runs` returns `runs` in descending
 run UUID order and `next`. Pass the last page's non-null `next` as
 `before` to continue. The optional `limit` accepts 1–20 and defaults to 20.
+Select a workflow or **All workflows**. Filter by event, status or branch
+and search for a title, workflow path or commit prefix. The URL keeps the filters
+when you choose **Older runs**. The API accepts `workflow` (full path),
+`event`, `status`, `branch` (short name or full ref) and `q` (search).
+Open **Actor and date filters** to match the recorded account by its
+current handle (`actor`, case-insensitive, optional `@`). The filter
+excludes runs with unavailable profiles. The `from` and `to` dates use
+`YYYY-MM-DD` and include both UTC days by attempt queue time.
+Filters apply to a single index page. Follow `next` even on an empty page.
+
 The response excludes prior ownership epochs. Each summary includes
-the trigger (`push`, `pull_request` or `workflow_dispatch`), workflow path, ref, exact commit, admission time, attempt, status
-and execution eligibility. `executing` means the executor holds a claim.
+the trigger (`push`, `pull_request`, `merge_group` or `workflow_dispatch`),
+workflow path, ref, exact commit, admission time, finish time when available,
+attempt, status and execution eligibility. New runs include the commit
+title and Git author name. For signed-in viewers, Crab looks up the account
+recorded at admission. A pull request can show the pull author. The public
+handle and photo are independent of the unverified Git author. When a
+profile is unavailable, Crab shows the author’s initials.
+
+Under **Public profile**, choose **Edit Actions photo** to upload, preview
+or remove a picture. The browser converts a PNG, JPEG or WebP of at most
+5 MiB to a 40 × 40 square. Only the RGB pixels are saved. Changes appear
+on prior runs after refresh. Without a photo, Crab uses the profile avatar.
+
+`executing` means the executor holds a claim.
 A terminal outcome appears in history after the Repository accepts the
 retirement receipt, which can follow the job detail update.
 
@@ -885,9 +916,15 @@ steps:
    Use **Previous attempt** and **Latest attempt** to compare job results.
    Both attempts share the original source expiration date.
 
+For a failed manual run, **Re-run failed jobs** retries the failed jobs
+and their dependents, including downstream cleanup steps. Other successful
+jobs keep their evaluated outputs and link to the original logs. Their
+sealed artifacts retain the original expiry. Choose **Re-run jobs** if
+you need to refresh expired artifacts or repeat independent cancelled jobs.
+
 If the response is lost, reload the same tab. If the old attempt is still
-current, choose **Re-run jobs** again. Crab reuses the saved submission ID
-for that account, repository, run and attempt. Closing the tab or clearing
+current, choose the same rerun option again. Crab reuses the saved submission ID
+for that account, repository, run, attempt and rerun option. Closing the tab or clearing
 session storage discards the ID. Check the latest attempt before retrying.
 
 For an API rerun, send a fresh UUID and the displayed attempt number to
@@ -896,6 +933,14 @@ For an API rerun, send a fresh UUID and the displayed attempt number to
 ```json
 {"submission_id":"f33b6a2b-64a8-4883-9e01-0169cc993129","expected_attempt":1}
 ```
+
+Add `"failed_only": true` for **Re-run failed jobs**, or `"job": "test[1]"`
+for **Re-run job** on a completed successful or failed manual run.
+Use the exact expanded job ID. Crab reruns the selected job and its
+dependents, preserving independent failures, outputs and original logs.
+A skipped job or a job blocked by matrix fail-fast cannot run independently.
+Omit both fields for the whole workflow. Changing scope or job requires a
+fresh submission ID.
 
 HTTP 202 returns the same `run.key.run` and a new `run.key.attempt`.
 Retry an uncertain submission with the same body and account. A competing
@@ -923,7 +968,12 @@ returns 204. Unknown runs and runs from a previous ownership epoch return
 
 #### Workflow artifacts
 
-Open a run in **Actions** and choose **Download** beside a named artifact.
+Open **Actions → Artifacts** to browse each run's latest attempt, five runs
+per page. Filter the page by archive name, title, workflow path or commit.
+Sort by size or expiration, copy a SHA-256 digest, or download a ZIP.
+Open an individual run to browse earlier attempts. Archives expire on their
+original schedule. **Caches** reports that the native catalog currently
+has no `actions/cache` service.
 Check the ZIP against the displayed SHA-256. Repository readers can fetch
 the same bytes with
 `GET /api/repos/{owner}/{name}/actions/runs/{run}/artifacts/{artifact}?attempt=N`.
@@ -979,7 +1029,26 @@ artifact actions and cross-run downloads are outside this profile.
 
 #### Execution logs
 
-In **Actions**, open a run and select a job. Writers can choose **Follow
+Open a run in **Actions** to see its summary, job graph and artifacts.
+Use the plus and minus buttons to zoom and the percentage to reset.
+Job durations measure the time from executor claim through release.
+**Annotations** links each failed job to its workflow definition at the
+run commit when the source position is available. Choose **View logs** to
+inspect a job. For repository writers, approved error commands such as
+`::error file=src/lib.rs,line=12,col=4::Unexpected value` link to the
+reported source line in the same revision. Only a repository-relative
+path and a positive line number produce a link. A reported location is
+a claim by the workflow. Crab does not fetch the file until you open it.
+
+Expand a step to inspect its output. **Jump to failure** opens a page
+with a nonzero exit code. UTC timestamps mark when the runner received
+each complete line, including redacted lines. Older pages can instead
+show a single page recording time. **Search job** and **Download job log**
+read all pages of a sealed job in order, up to 64 pages. Searches count
+all matching lines and display 100 links at a time. Downloads include UTC times
+where recorded. A rejected or incomplete read discards the entire result.
+The in-step search and **Download page** cover the displayed page only. Select another step to jump to
+its first page. Writers can choose **Follow
 output** once the first page arrives. The viewer keeps the last page
 visible until the next one arrives. Use **Pause** to read at your own pace
 or **Previous** to review earlier output. If collection ends early, the
@@ -990,7 +1059,14 @@ Repository writers can read one page at a time with
 URL-encode the expanded ID from `jobs[].id` as one path segment.
 For example, `build[0]` becomes `build%5B0%5D`. Continue with the returned
 `next` cursor. A page contains `job`, `cursor`, `next`, `step`, `complete`,
-`eof`, `expires_ms` and the job log's current `sha256`.
+`eof`, `expires_ms` and the job log's current `sha256`. The `steps` list
+contains pairs of zero-based step index and first page cursor.
+`labels` provides static step names, action references or step IDs when
+available. `failures` maps a step index to the page cursor and exit code.
+Each stream’s `times_ms` contains one Unix millisecond timestamp per line,
+or null on earlier pages. `step.recorded_ms` is the separate page time.
+The `annotations` map records the first page cursor for each observed
+approved error command. Redaction still applies before indexing.
 
 A step can span multiple pages. Group them by the zero-based `step.index`
 and append each stream in `step.part` order. A full group of 256 lines

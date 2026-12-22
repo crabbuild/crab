@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::app::Error;
 use crate::cells::{
     Address,
-    actions::Inspect,
+    actions::{Inspect, RerunScope},
     application::Mutation,
     directory::IdentityKey,
     repository::actions::{self as queue, Decision},
@@ -40,27 +40,43 @@ struct Listing {
     discovery: actions::Discovery,
 }
 
+#[derive(Deserialize)]
+pub(super) struct WorkflowQuery {
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+}
+
 pub(super) async fn workflows(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(key): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<WorkflowQuery>,
 ) -> Result<Response> {
-    inspect(&server, &principal, &key, None).await
+    inspect(&server, &principal, &key, query.reference, None).await
 }
 
 pub(super) async fn preview(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, filename)): Path<(String, String, String)>,
+    axum::extract::Query(query): axum::extract::Query<WorkflowQuery>,
     Json(event): Json<actions::plan::Event>,
 ) -> Result<Response> {
-    inspect(&server, &principal, &(owner, name), Some((filename, event))).await
+    inspect(
+        &server,
+        &principal,
+        &(owner, name),
+        query.reference,
+        Some((filename, event)),
+    )
+    .await
 }
 
 async fn inspect(
     server: &Server,
     principal: &Principal,
     key: &(String, String),
+    selected: Option<String>,
     preview: Option<(String, actions::plan::Event)>,
 ) -> Result<Response> {
     let repo = app::repository(server, principal, key)?;
@@ -72,8 +88,18 @@ async fn inspect(
     let git = repo
         .open_current(server, RepositoryOptions::default(), &cancel)
         .await?;
-    let (commit, discovery) = if let Some(head) = git.refs().head.as_ref() {
-        let revision = Revision::Reference(head.name.clone());
+    // Branch previews must read the same named branch as dispatch. Do not
+    // allow arbitrary object IDs or private event references here.
+    if let Some(reference) = &selected
+        && (!reference.starts_with("refs/heads/") || git.refs().find(reference).is_none())
+    {
+        return Err(Error::NotFound);
+    }
+    let branch = selected
+        .as_ref()
+        .or_else(|| git.refs().head.as_ref().map(|h| &h.name));
+    let (commit, discovery) = if let Some(name) = branch {
+        let revision = Revision::Reference(name.clone());
         let operation = git
             .operation(OperationKind::Tree, &cancel)
             .await
@@ -96,13 +122,7 @@ async fn inspect(
         if !discovery.contains(&path) {
             return Err(Error::NotFound);
         }
-        let reference = git
-            .refs()
-            .head
-            .as_ref()
-            .ok_or(Error::NotFound)?
-            .name
-            .clone();
+        let reference = branch.ok_or(Error::NotFound)?.clone();
         let plan = tokio::task::spawn_blocking(move || {
             actions::plan::preview(&discovery, &path, event, &reference)
         })
@@ -125,7 +145,8 @@ async fn inspect(
             Err(problem) => (StatusCode::UNPROCESSABLE_ENTITY, Json(problem)).into_response(),
         }
     } else {
-        let pull_request_workflow = if principal.can_admin(repo.id)
+        let pull_request_workflow = if selected.is_none()
+            && principal.can_admin(repo.id)
             && server
                 .actions_policy
                 .as_ref()
@@ -341,7 +362,7 @@ pub(super) async fn dispatch(
         }
         let paths = default.paths();
         if selected == head.name {
-            return Ok(Some((paths, default)));
+            return Ok(Some((paths, default, snapshot.commit(&operation).await?)));
         }
         let selected = git
             .snapshot(&Revision::Reference(selected.into()), &operation)
@@ -349,10 +370,11 @@ pub(super) async fn dispatch(
         Ok(Some((
             paths,
             actions::discover(&selected, &operation).await?,
+            selected.commit(&operation).await?,
         )))
     }
     .await;
-    let (paths, discovery) = operation
+    let (paths, discovery, revision) = operation
         .finish(outcome)
         .await
         .map_err(crate::Error::from)?
@@ -383,6 +405,7 @@ pub(super) async fn dispatch(
         reference: selected.to_owned(),
         path,
         commit: request.expected_commit,
+        revision: Some(actions::RevisionInfo::from_commit(&revision).with_jobs(&plan)),
         plan,
     };
     let head = head.clone();
@@ -554,6 +577,9 @@ async fn admit(
 pub(super) struct Rerun {
     submission_id: Uuid,
     expected_attempt: u32,
+    #[serde(default)]
+    failed_only: bool,
+    job: Option<String>,
 }
 
 pub(super) async fn rerun(
@@ -572,12 +598,18 @@ pub(super) async fn rerun(
         run: id,
         attempt: request.expected_attempt,
     };
+    let (mode, scope) = match (request.failed_only, request.job) {
+        (false, None) => (String::from("rerun"), RerunScope::All),
+        (true, None) => (String::from("rerun-failed"), RerunScope::Failed),
+        (false, Some(job)) if !job.is_empty() => (format!("rerun-job:{job}"), RerunScope::Job(job)),
+        _ => return Err(Error::Invalid("Choose one rerun scope")),
+    };
     let binding = queue::Binding {
         repository: repo.id,
         owner_epoch: repo.ownership_epoch,
         actor,
         submission: request.submission_id,
-        fingerprint: blake3::hash(format!("rerun:{id}:{}", previous.attempt).as_bytes())
+        fingerprint: blake3::hash(format!("{mode}:{id}:{}", previous.attempt).as_bytes())
             .to_string(),
     };
     let cell = app::repository_cell(&server, &repo)?;
@@ -591,15 +623,18 @@ pub(super) async fn rerun(
     // An identical submission may have won after our first receipt read.
     // Load the exact attempt so the command can still resolve its receipt.
     let entry = load_attempt(&cell, &repo, id, Some(previous.attempt)).await?;
-    if !entry.finished() || entry.run.automatic() {
+    if !entry.finished()
+        || entry.run.automatic()
+        || (request.failed_only && entry.phase() != "failure")
+    {
         return Err(Error::Conflict);
     }
-    let plan = app::query_output(
+    let (plan, replay) = app::query_output(
         cell.client
             .query::<crate::cells::actions::RetainedPlan>(
                 Address::ActionRun(previous),
                 None,
-                entry.run,
+                (entry.run, scope),
             )
             .await,
     )?
@@ -608,6 +643,7 @@ pub(super) async fn rerun(
         binding,
         previous,
         plan,
+        replay,
     };
     let tracker = server.receives.clone();
     let result = tracker
@@ -802,6 +838,58 @@ pub(super) async fn artifact(
 pub(super) struct HistoryPage {
     before: Option<Uuid>,
     limit: Option<usize>,
+    workflow: Option<String>,
+    event: Option<String>,
+    status: Option<String>,
+    branch: Option<String>,
+    q: Option<String>,
+    actor: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+// Author names in Git are unverified. Only the admission identity may select
+// a Crab profile. Directory outages must not hide cancellation controls.
+async fn portraits(
+    server: &Server,
+    principal: &Principal,
+    actors: &[Option<IdentityKey>],
+) -> Vec<Value> {
+    use crate::cells::directory::avatar::Portraits;
+    let mut keys = Vec::new();
+    let positions: Vec<_> = actors
+        .iter()
+        .map(|actor| {
+            actor.as_ref().map(|actor| {
+                keys.iter().position(|key| key == actor).unwrap_or_else(|| {
+                    keys.push(actor.clone());
+                    keys.len() - 1
+                })
+            })
+        })
+        .collect();
+    let missing = || vec![Value::Null; actors.len()];
+    if keys.is_empty() || app::account(principal).is_err() {
+        return missing();
+    }
+    let Some(cells) = server.cells() else {
+        return missing();
+    };
+    let count = keys.len();
+    let Ok(reply) = cells
+        .query::<Portraits>(Address::Directory, None, keys)
+        .await
+    else {
+        tracing::warn!("Actions profile lookup unavailable");
+        return missing();
+    };
+    if reply.output.len() != count {
+        return missing();
+    }
+    positions
+        .into_iter()
+        .map(|pos| pos.map_or(Value::Null, |i| json!(reply.output[i])))
+        .collect()
 }
 
 pub(super) async fn history(
@@ -811,6 +899,30 @@ pub(super) async fn history(
     axum::extract::Query(page): axum::extract::Query<HistoryPage>,
 ) -> Result<Response> {
     let repo = app::repository(&server, &principal, &path)?;
+    let midnight = |day: &str| {
+        time::Date::parse(day, &time::format_description::well_known::Iso8601::DATE)
+            .map(|date| date.midnight().assume_utc().unix_timestamp() * 1000)
+            .map_err(|_| Error::Invalid("Use YYYY-MM-DD for workflow dates"))
+    };
+    let from = page
+        .from
+        .as_deref()
+        .map(midnight)
+        .transpose()?
+        .unwrap_or(i64::MIN);
+    let through = page
+        .to
+        .as_deref()
+        .map(midnight)
+        .transpose()?
+        .map_or(i64::MAX, |day| day + 86_399_999);
+    let handle = page
+        .actor
+        .as_deref()
+        .map(|v| v.trim().trim_start_matches('@'));
+    if from > through || handle.is_some_and(str::is_empty) {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    }
     let limit = page.limit.unwrap_or(20);
     if !(1..=20).contains(&limit) {
         return Ok(StatusCode::BAD_REQUEST.into_response());
@@ -821,12 +933,42 @@ pub(super) async fn history(
         epoch: repo.ownership_epoch,
         before: page.before,
         limit,
+        workflow: page.workflow,
+        event: page.event,
+        status: page.status,
+        branch: page.branch,
+        q: page.q,
     };
-    let value = app::query_output(
+    let (mut value, actors) = app::query_output(
         cell.client
             .query::<queue::History>(repo.id, None, request)
             .await,
     )?;
+    if let Some(runs) = value["runs"]
+        .as_array_mut()
+        .filter(|r| r.len() == actors.len())
+    {
+        for (run, portrait) in runs
+            .iter_mut()
+            .zip(portraits(&server, &principal, &actors).await)
+        {
+            run["actor"] = portrait;
+        }
+        // Filter the bounded page after the single Directory lookup. The cursor
+        // still advances across nonmatches, including missing profiles.
+        runs.retain(|run| {
+            run["queued_ms"]
+                .as_i64()
+                .is_some_and(|at| (from..=through).contains(&at))
+                && handle.is_none_or(|name| {
+                    run["actor"]["profile"]["handle"]
+                        .as_str()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(name))
+                })
+        });
+    } else {
+        return Err(Error::CellUnavailable);
+    }
     let current = app::repository(&server, &principal, &path)?;
     if current.id != repo.id || current.ownership_epoch != repo.ownership_epoch {
         return Err(Error::NotFound);
@@ -853,21 +995,24 @@ pub(super) async fn run(
     };
     let cell = app::repository_cell(&server, &repo)?;
     let entry = load_attempt(&cell, &repo, id, query.attempt).await?;
+    let actor = portraits(&server, &principal, std::slice::from_ref(&entry.actor))
+        .await
+        .pop();
     check_owner()?;
     if entry.phase() == "check_limit" {
         return Ok(Json(json!({
-            "run":entry.run, "status":entry.phase(), "source":entry.source, "execution_enabled":false
+            "actor":actor, "revision":entry.revision, "run":entry.run, "status":entry.phase(), "source":entry.source, "execution_enabled":false
         })));
     }
     let superseded_by = entry.superseded_by();
     if entry.cancelling() {
         return Ok(Json(
-            json!({"run":entry.run,"status":"cancelling","superseded_by":superseded_by,"execution_enabled":false}),
+            json!({"actor":actor,"revision":entry.revision,"run":entry.run,"status":"cancelling","superseded_by":superseded_by,"execution_enabled":false}),
         ));
     }
     if entry.pending {
         return Ok(Json(
-            json!({"run":entry.run,"status":"pending","execution_enabled":entry.run.enrollment.is_some()}),
+            json!({"actor":actor,"revision":entry.revision,"run":entry.run,"status":"pending","execution_enabled":entry.run.enrollment.is_some()}),
         ));
     }
     let target = Address::ActionRun(entry.run.key);
@@ -889,8 +1034,8 @@ pub(super) async fn run(
         .collect();
     let pending = view.status == "queued" && !entry.permitted.is_subset(&view.permits);
     Ok(Json(json!({
-        "run":view.run, "status":view.status, "superseded_by":superseded_by,
-        "jobs":view.jobs, "artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
+        "actor":actor, "run":view.run, "status":view.status, "superseded_by":superseded_by,
+        "jobs":view.jobs, "timings":entry.timings, "revision":entry.revision, "reused_jobs":view.reused_jobs,"finished_ms":entry.finished_ms,"artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
         "executor_jobs":executor_jobs, "source":entry.source,
         "execution_enabled":view.run.enrollment.is_some()
     })))

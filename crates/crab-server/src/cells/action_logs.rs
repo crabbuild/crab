@@ -6,6 +6,7 @@ use super::{
     application::{Read, Transaction},
 };
 use crate::{repository::Repository, server::Server};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,19 +26,51 @@ const RETENTION_MS: i64 = 12_000;
 #[serde(deny_unknown_fields)]
 struct Stream {
     bytes: u32,
-    lines: Vec<Option<u8>>,
+    lines: Lines,
+}
+
+// Retained pages without capture times must keep their exact serialized digest.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(untagged, deny_unknown_fields)]
+enum Lines {
+    Plain(Vec<Option<u8>>),
+    Timed { epoch: u64, data: String },
 }
 
 impl Stream {
     fn render(&self, approved: &[String]) -> Result<Value> {
+        let invalid = Error::Invalid("Invalid Actions log timestamps");
+        let (indices, times) = match &self.lines {
+            Lines::Plain(lines) => (lines.clone(), None),
+            Lines::Timed { epoch, data } => {
+                if *epoch > 253_402_300_799_999 - u64::from(u32::MAX) || data.len() > 1708 {
+                    return Err(invalid);
+                }
+                let bytes = STANDARD
+                    .decode(data)
+                    .map_err(|_| Error::Invalid("Invalid Actions log encoding"))?;
+                if bytes.is_empty() || !bytes.len().is_multiple_of(5) {
+                    return Err(invalid);
+                }
+                let mut indices = Vec::new();
+                let mut times = Vec::new();
+                for &[index, a, b, c, d] in bytes.as_chunks::<5>().0 {
+                    indices.push((index != 255).then_some(index));
+                    times.push(*epoch + u64::from(u32::from_le_bytes([a, b, c, d])));
+                }
+                if !times.is_sorted() {
+                    return Err(invalid);
+                }
+                (indices, Some(times))
+            }
+        };
         if self.bytes > STREAM_BYTES
-            || self.lines.len() > 256
-            || (self.bytes == 0) != self.lines.is_empty()
+            || indices.len() > 256
+            || (self.bytes == 0) != indices.is_empty()
         {
             return Err(Error::Invalid("Invalid Actions log size"));
         }
-        let lines = self
-            .lines
+        let lines = indices
             .iter()
             .map(|line| match line {
                 None => Ok("[redacted]"),
@@ -47,7 +80,7 @@ impl Stream {
                     .ok_or(Error::Invalid("Unknown Actions log line")),
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"bytes":self.bytes,"lines":lines}))
+        Ok(json!({"bytes":self.bytes,"lines":lines,"times_ms":times}))
     }
 }
 
@@ -70,6 +103,14 @@ impl Step {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Chunk {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    annotations: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recorded_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_exit: Option<u8>,
     bytes: u64,
     index: usize,
     part: usize,
@@ -155,6 +196,7 @@ pub(super) struct Record<'a> {
     pub run: &'a Run,
     pub job: usize,
     pub index: usize,
+    pub label: Option<&'a str>,
     pub approved: &'a [String],
     pub partial: bool,
     pub seal: bool,
@@ -163,7 +205,7 @@ pub(super) struct Record<'a> {
 impl Record<'_> {
     pub(super) fn reserve(&self, ctx: &Transaction<'_>, value: Value) -> Result<Publication> {
         let step: Step = serde_json::from_value(value)?;
-        step.render(self.approved)?;
+        let rendered = step.render(self.approved)?;
         let mut log = Log::load(ctx, self.run, self.job)?.unwrap_or_else(|| Log {
             approved: self.approved.to_vec(),
             pages: vec![],
@@ -180,7 +222,8 @@ impl Record<'_> {
         {
             return Err(Error::RequestConflict);
         }
-        let sizes = (step.stdout.lines.len(), step.stderr.lines.len());
+        let count = |stream: &str| rendered[stream]["lines"].as_array().map_or(0, Vec::len);
+        let sizes = (count("stdout"), count("stderr"));
         if self.partial
             && (step.exit.is_some()
                 || self.seal
@@ -223,7 +266,27 @@ impl Record<'_> {
             stderr += p.stderr;
         }
         log.check_bytes(stdout, stderr)?;
-        let chunk = Chunk {
+        // Index only observed, approved commands. The checked job manifest
+        // can then locate diagnostics without downloading every log page.
+        let annotations = self
+            .approved
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                (line.starts_with("::error ")
+                    && ["stdout", "stderr"].iter().any(|stream| {
+                        rendered[*stream]["lines"].as_array().is_some_and(|lines| {
+                            lines.iter().any(|v| v.as_str() == Some(line.as_str()))
+                        })
+                    }))
+                .then_some(i as u8)
+            })
+            .collect();
+        let mut chunk = Chunk {
+            annotations,
+            failed_exit: step.exit.filter(|code| *code != 0),
+            recorded_ms: Some(ctx.now_ms()),
+            label: self.label.filter(|_| step.part == 0).map(str::to_owned),
             bytes,
             index: self.index,
             part: step.part,
@@ -233,6 +296,11 @@ impl Record<'_> {
             stderr,
         };
         if let Some(prior) = &log.pending {
+            // On a lost write, preserve the first reservation's display data.
+            // The digest comparison below still verifies the full step body.
+            chunk.recorded_ms = prior.recorded_ms;
+            chunk.label.clone_from(&prior.label);
+            chunk.failed_exit = prior.failed_exit;
             if *prior != chunk {
                 return Err(Error::RequestConflict);
             }
@@ -355,6 +423,7 @@ impl Receipt {
         let mut value = step.render(&approved)?;
         value["index"] = json!(chunk.index);
         value["partial"] = json!(chunk.partial);
+        value["recorded_ms"] = json!(chunk.recorded_ms);
         self.value["step"] = value;
         Ok(self.value)
     }
@@ -399,6 +468,14 @@ impl Read for Page {
         if log.pages.is_empty() || page.cursor > log.pages.len() {
             return Ok(None);
         }
+        let mut annotations = std::collections::BTreeMap::new();
+        for (cursor, chunk) in log.pages.iter().enumerate() {
+            for index in &chunk.annotations {
+                if let Some(command) = log.approved.get(*index as usize) {
+                    annotations.entry(command.clone()).or_insert(cursor);
+                }
+            }
+        }
         let object = log.pages.get(page.cursor).cloned().map(|chunk| StoredPage {
             job: index,
             cursor: page.cursor,
@@ -406,7 +483,21 @@ impl Read for Page {
             approved: log.approved,
         });
         let next = page.cursor + usize::from(object.is_some());
-        let value = json!({"job":page.job,"cursor":page.cursor,"step":null,"next":next,
+        // Step navigation comes from the checked manifest. Do not read log
+        // objects until the caller selects a page.
+        let mut steps = Vec::new();
+        let mut labels = Vec::new();
+        let mut failures = std::collections::BTreeMap::new();
+        for (cursor, chunk) in log.pages.iter().enumerate() {
+            if let Some(exit) = chunk.failed_exit {
+                failures.insert(chunk.index, (cursor, exit));
+            }
+            if steps.last().map(|&(index, _)| index) != Some(chunk.index) {
+                steps.push((chunk.index, cursor));
+                labels.push(chunk.label.as_deref());
+            }
+        }
+        let value = json!({"job":page.job,"annotations":annotations,"steps":steps,"labels":labels,"failures":failures,"cursor":page.cursor,"step":null,"next":next,
             "complete":log.sealed,"eof":log.sealed && next==log.pages.len(),"sha256":log.digest,
             "expires_ms":expires});
         Ok(Some(Receipt { value, object }))
@@ -501,6 +592,10 @@ mod tests {
     #[test]
     fn output_budget_counts_completed_steps_and_each_partial_byte_once() {
         let page = |index, part, partial| Chunk {
+            label: None,
+            failed_exit: None,
+            annotations: Vec::new(),
+            recorded_ms: None,
             bytes: 1,
             index,
             part,
@@ -525,29 +620,55 @@ mod tests {
     }
 
     #[test]
+    fn capture_times_preserve_redaction_and_reject_malformed_records() {
+        let stream = |data: &[u8]| Stream {
+            bytes: 12,
+            lines: Lines::Timed {
+                epoch: 1000,
+                data: STANDARD.encode(data),
+            },
+        };
+        let render = |data: &[u8]| stream(data).render(&["ok".into()]);
+        let output = render(&[0, 1, 0, 0, 0, 255, 0, 1, 0, 0]).unwrap();
+        assert_eq!(output["times_ms"], json!([1001, 1256]));
+        assert_eq!(output["lines"], json!(["ok", "[redacted]"]));
+        assert!(render(&[0; 4]).is_err());
+        assert!(render(&[1, 0, 0, 0, 0]).is_err());
+        assert!(render(&[0, 2, 0, 0, 0, 0, 1, 0, 0, 0]).is_err());
+        let full = [0; 255 * 5];
+        let page = Step {
+            part: 7,
+            exit: Some(255),
+            stdout: stream(&full),
+            stderr: stream(&full),
+        };
+        assert!(serde_json::to_vec(&page).unwrap().len() <= PAGE_BYTES as usize);
+    }
+
+    #[test]
     fn unapproved_text_cannot_enter_a_log_page() {
         let approved = vec!["build ready".to_owned()];
         assert!(serde_json::from_value::<Stream>(json!({"bytes":3,"lines":["raw"]})).is_err());
         for invalid in [
             Stream {
                 bytes: 1,
-                lines: vec![Some(1)],
+                lines: Lines::Plain(vec![Some(1)]),
             },
             Stream {
                 bytes: 1,
-                lines: vec![],
+                lines: Lines::Plain(vec![]),
             },
             Stream {
                 bytes: 0,
-                lines: vec![None],
+                lines: Lines::Plain(vec![None]),
             },
             Stream {
                 bytes: STREAM_BYTES + 1,
-                lines: vec![None],
+                lines: Lines::Plain(vec![None]),
             },
             Stream {
                 bytes: 257,
-                lines: vec![None; 257],
+                lines: Lines::Plain(vec![None; 257]),
             },
         ] {
             assert!(invalid.render(&approved).is_err());

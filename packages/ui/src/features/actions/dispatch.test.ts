@@ -38,6 +38,38 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+it("pins a recovered dispatch to the selected branch and commit", () => {
+  const selected = {
+    ...request,
+    body: { ...request.body, ref: "refs/heads/release/next" },
+  };
+  journal.change(selected, "save");
+  expect(journal.read()).toEqual([selected]);
+  const key = { repository: "project", run: crypto.randomUUID(), attempt: 1 };
+  const run = {
+    key,
+    path: selected.path,
+    commit: selected.body.expected_commit,
+    event: selected.body.submission_id,
+    reference: "refs/heads/main",
+  };
+  expect(confirmedRun({ run }, "project", selected)).toBeUndefined();
+  expect(
+    confirmedRun(
+      { run: { ...run, reference: selected.body.ref } },
+      "project",
+      selected,
+    ),
+  ).toBe(key.run);
+  journal.change(selected, "remove");
+  expect(() =>
+    journal.change(
+      { ...request, body: { ...request.body, ref: "refs/tags/v1" } },
+      "save",
+    ),
+  ).toThrow();
+});
+
 it("recovers only the exact workflow request for this account and repository", () => {
   const other = {
     path: ".github/workflows/check.yaml",
@@ -168,6 +200,8 @@ it("scopes uncertain reruns to the account, repository, run and expected attempt
     retainedRerun("alice", "other", run, 1),
     retainedRerun("alice", "project", crypto.randomUUID(), 1),
     retainedRerun("alice", "project", run, 2),
+    retainedRerun("alice", "project", run, 1, "failed"),
+    retainedRerun("alice", "project", run, 1, { job: "test[0]" }),
   ])
     expect(other.body.submission_id).not.toBe(saved.body.submission_id);
   const confirm = (attempt: number) =>
@@ -179,4 +213,13 @@ it("scopes uncertain reruns to the account, repository, run and expected attempt
   expect(next.body).not.toEqual(saved.body);
   confirm(2);
   expect(begin().body).toEqual(next.body);
+});
+
+it("reuses only the submission for the requested matrix leg", () => {
+  const begin = (job: string) =>
+    retainedRerun("alice", "project", request.body.submission_id, 1, { job })
+      .body;
+  const first = begin("test[0]");
+  expect(begin("test[0]")).toEqual(first);
+  expect(begin("test[1]").submission_id).not.toBe(first.submission_id);
 });

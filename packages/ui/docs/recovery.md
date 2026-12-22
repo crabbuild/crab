@@ -48,6 +48,9 @@ Credential issuance has [separate rules](#credentials).
 After closing a tab, open **Actions** with the same account and browser
 profile. **Check submission** uses the saved ID to find the accepted run.
 Only the original tab keeps the inputs for **Retry submission**.
+For a lost rerun reply, check the latest attempt. If it has not advanced,
+retry in the original tab with the same option. **Re-run jobs** and
+**Re-run failed jobs** use separate submission IDs.
 See [manual workflows](../../../crates/crab-server/docs/checks.md#browse-native-runs).
 
 ## Issues and pull requests

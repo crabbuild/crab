@@ -97,7 +97,14 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let h = Harness::new(false).await;
     let alice = h.login().await;
     assert_eq!(h.json(RUNS, &alice).await, json!({"runs":[],"next":null}));
-    for query in ["limit=0", "limit=21", "before=broken"] {
+    for query in [
+        "limit=0",
+        "limit=21",
+        "before=broken",
+        "from=2025-02-30",
+        "from=2026-01-03&to=2026-01-02",
+        "actor=%40",
+    ] {
         let response = h
             .http
             .get(format!("{}{RUNS}?{query}", h.origin))
@@ -131,6 +138,14 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let blob = git::success(path, &["rev-parse", "HEAD:.github/workflows/node.yml"]).await;
     let push = async || git::with_http_token(path, &token, &["push", &remote, "main"]).await;
     assert!(push().await);
+    assert!(
+        git::with_http_token(
+            path,
+            &token,
+            &["push", &remote, "HEAD:refs/heads/release/test"]
+        )
+        .await
+    );
     let result = h.json(ROUTE, &alice).await;
     assert_eq!(result["commit"], commit);
     assert_eq!(result["execution_enabled"], false);
@@ -169,6 +184,29 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let changed = h.json(ROUTE, &alice).await;
     assert_ne!(changed["commit"], commit);
     assert_eq!(changed["workflows"].as_array().unwrap().len(), 1);
+    let query = "ref=refs%2Fheads%2Frelease%2Ftest";
+    assert_eq!(
+        h.json(&format!("{ROUTE}?{query}"), &alice).await["commit"],
+        commit
+    );
+    let preview = h
+        .write(
+            Method::POST,
+            &format!("{ROUTE}/node.yml/plan?{query}"),
+            &alice,
+            json!({"event":"push","branch":"main"}),
+        )
+        .await;
+    assert_eq!(preview.json::<Value>().await.unwrap()["commit"], commit);
+    let private = h
+        .write(
+            Method::POST,
+            &format!("{ROUTE}/node.yml/plan?ref=refs%2Ftags%2Fprivate"),
+            &alice,
+            json!({"event":"push","branch":"main"}),
+        )
+        .await;
+    assert_eq!(private.status(), StatusCode::NOT_FOUND);
     let matrix = include_str!("../../tests/actions/language/matrix.yml");
     for (source, problem) in [
         (matrix.to_owned(), None),
@@ -300,12 +338,29 @@ jobs:
     browser
         .run(&["find", "text", "build.yaml", "click", "--exact"])
         .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Run workflow options",
+            "--exact",
+        ])
+        .await;
     browser.run(&["fill", "textarea[name=label]", "Test"]).await;
     browser.run(&["fill", "input[name=copies]", "3"]).await;
-    browser.run(&["select", "select[name=lint]", "false"]).await;
-    browser
-        .run(&["select", "select[name=runner]", "ubuntu-24.04"])
-        .await;
+    for (name, value) in [("lint", "false"), ("runner", "ubuntu-24.04")] {
+        browser
+            .run(&["find", "role", "combobox", "click", "--name", name])
+            .await;
+        browser
+            .run(&[
+                "find", "role", "option", "click", "--name", value, "--exact",
+            ])
+            .await;
+    }
     let click = async |label: &str| {
         browser.run(&["wait", "--text", label]).await;
         browser
@@ -682,12 +737,74 @@ jobs:
         .unwrap();
     };
     wait_finished(id).await;
+    h.initialize_directory().await;
+    h.choose_username(&alice, "runner-alice").await;
+    let rgb = "AAEC".repeat(1600);
+    h.write(
+        Method::PUT,
+        "/api/profile/photo",
+        &alice,
+        json!({"rgb":rgb}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
     let page = h.json(&format!("{RUNS}?limit=2"), &alice).await;
+    let portrait = &page["runs"][0]["actor"];
+    assert_eq!(portrait["profile"]["handle"], "runner-alice");
+    assert_eq!(portrait["rgb"], rgb);
+    let day = time::OffsetDateTime::from_unix_timestamp(
+        page["runs"][0]["queued_ms"].as_i64().unwrap() / 1000,
+    )
+    .unwrap()
+    .date();
+    let by_actor = h
+        .json(
+            &format!("{RUNS}?actor=%40Runner-Alice&from={day}&to={day}"),
+            &alice,
+        )
+        .await;
+    assert_eq!(by_actor["runs"][0], page["runs"][0]);
+    for filter in ["actor=other", "to=1970-01-01"] {
+        let skipped = h.json(&format!("{RUNS}?limit=2&{filter}"), &alice).await;
+        assert_eq!(skipped["runs"], json!([]));
+        assert_eq!(skipped["next"], page["next"]);
+    }
+    assert!(!page.to_string().contains("\"issuer\""));
+    assert_eq!(
+        h.json(&format!("{RUNS}/{}", id.as_str().unwrap()), &alice)
+            .await["actor"],
+        *portrait
+    );
     assert_eq!(page["runs"][0]["id"], *id);
     assert_eq!(page["runs"][0]["status"], "invalid_workflow");
     assert_eq!(page["runs"][0]["commit"], skipped_commit);
+    assert_eq!(page["runs"][0]["revision"]["title"], "capture");
+    assert!(
+        page["runs"][0]["revision"]["author"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    );
     assert_eq!(page["runs"][1]["id"], third);
     assert_eq!(page["next"], third);
+    let filtered = h
+        .json(
+            &format!(
+                "{RUNS}?event=workflow_dispatch&status=invalid_workflow&branch=main&q={}",
+                &skipped_commit[..8]
+            ),
+            &alice,
+        )
+        .await;
+    assert_eq!(filtered["runs"], json!([page["runs"][0]]));
+    let sparse = h
+        .json(
+            &format!("{RUNS}?limit=2&workflow=.github%2Fworkflows%2Fmissing.yml"),
+            &alice,
+        )
+        .await;
+    assert_eq!(sparse["runs"], json!([]));
+    assert_eq!(sparse["next"], third);
     let previous = h
         .json(
             &format!("{RUNS}?before={}", page["next"].as_str().unwrap()),
@@ -709,12 +826,18 @@ jobs:
                     repository: repo.id,
                     epoch: repo.ownership_epoch + 1,
                     before: None,
+                    workflow: None,
+                    event: None,
+                    status: None,
+                    branch: None,
+                    q: None,
                     limit: 20
                 }
             )
             .await
             .unwrap()
-            .output,
+            .output
+            .0,
         json!({"runs":[],"next":null})
     );
     assert_eq!(cancel(id).await, StatusCode::NO_CONTENT);
@@ -2838,6 +2961,12 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
         StatusCode::ACCEPTED
     );
     wait("cancelled").await;
+    let failed =
+        json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1,"failed_only":true});
+    let mut mixed = failed.clone();
+    mixed["job"] = json!("original[0]");
+    assert_eq!(again(mixed).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(again(failed).await.status(), StatusCode::CONFLICT);
     assert_ne!(push("changed").await, commit);
     let rival = json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1});
     let _ = calls();
@@ -2875,6 +3004,9 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
     assert_eq!(accepted["run"]["key"]["run"], id);
     wait("queued").await;
     check_submission_receipts(&h, &alice, [(&body, &first), (&replay, &accepted)], calls).await;
+    let changed_scope =
+        json!({"submission_id":replay["submission_id"], "expected_attempt":1, "failed_only":true});
+    assert_eq!(again(changed_scope).await.status(), StatusCode::CONFLICT);
     assert_eq!(again(replay).await.json::<Value>().await.unwrap(), accepted);
     assert_eq!(
         h.write(Method::POST, &dispatch, &alice, body)

@@ -6,6 +6,7 @@ export interface Submission {
   body: {
     submission_id: string;
     expected_commit: string;
+    ref?: string;
     inputs: object;
   };
 }
@@ -34,7 +35,10 @@ function valid(value: unknown): value is Submission {
     typeof path === "string" &&
     /^\.github\/workflows\/[^/\\\0]*\.ya?ml$/.test(path) &&
     bytes.encode(path.slice(".github/workflows/".length)).length <= 255 &&
-    Object.keys(body).length === 3 &&
+    Object.keys(body).length === (body.ref === undefined ? 3 : 4) &&
+    (body.ref === undefined ||
+      (typeof body.ref === "string" &&
+        /^refs\/heads\/[^\s\0]+$/.test(body.ref))) &&
     uuid(body.submission_id) &&
     typeof body.expected_commit === "string" &&
     /^[0-9a-f]{40}$/.test(body.expected_commit) &&
@@ -144,7 +148,8 @@ export function confirmedRun(
     uuid(key.run) &&
     event === submission.body.submission_id &&
     path === submission.path &&
-    commit === submission.body.expected_commit
+    commit === submission.body.expected_commit &&
+    (!submission.body.ref || result.run.reference === submission.body.ref)
   )
     return key.run;
 }
@@ -156,17 +161,31 @@ export function retainedRerun(
   repository: string,
   run: string,
   attempt: number,
+  scope: "all" | "failed" | { job: string } = "all",
 ) {
   if (!account || !uuid(run) || !Number.isSafeInteger(attempt) || attempt < 1)
     throw new Error("Invalid rerun scope");
   const key =
     "crab.actions.rerun.v1:" +
-    JSON.stringify([account, repository, run, attempt]);
+    JSON.stringify([account, repository, run, attempt]) +
+    (typeof scope === "object"
+      ? ":job:" + scope.job
+      : scope === "failed"
+        ? ":failed"
+        : "");
   const submission = sessionStorage.getItem(key) ?? crypto.randomUUID();
   if (!uuid(submission)) throw new Error("Invalid rerun request");
   sessionStorage.setItem(key, submission);
   return {
-    body: { submission_id: submission, expected_attempt: attempt },
+    body: {
+      submission_id: submission,
+      expected_attempt: attempt,
+      ...(typeof scope === "object"
+        ? { job: scope.job }
+        : scope === "failed"
+          ? { failed_only: true }
+          : {}),
+    },
     confirm(result: unknown) {
       if (!object(result) || !object(result.run) || !object(result.run.key))
         throw new Error("Missing run");
