@@ -1636,7 +1636,7 @@ async fn prepare_and_upload_batch(
         current_view = None;
         base = Box::new(crab_metadata::capsule_protocol::load_root(&repository.layout).await?);
         if let Some((scheduler, retained)) = physical {
-            scheduler.schedule_physical(repository, (*base).clone(), retained);
+            scheduler.schedule_physical(repository, retained);
         }
         cached = revalidate_cached_branch(
             repository,

@@ -58,7 +58,6 @@ impl CheckpointScheduler {
     pub(super) fn schedule_physical(
         self: &Arc<Self>,
         repository: &Repository,
-        root: crab_metadata::capsule_protocol::RootSnapshot,
         retained: Option<RetainedPhysicalCheckpoint>,
     ) {
         let key = repository.config.name.clone();
@@ -93,6 +92,9 @@ impl CheckpointScheduler {
                 let result = tokio::task::spawn_blocking(move || {
                     handle.block_on(async {
                         let maximum_scratch_bytes = background_scratch(&metrics)?;
+                        // Writes may have published newer checkpoints while this job
+                        // waited. A merge of the older one could not be published.
+                        let root = crab_metadata::capsule_protocol::load_root(&repository.layout).await?;
                         let fences = GcWriterFences::acquire(&repository, &cancellation).await?;
                         let retained = retained.filter(|retained| {
                             root.record().root().checkpoint().is_some_and(|pointer| {

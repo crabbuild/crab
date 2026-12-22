@@ -263,7 +263,7 @@ async fn retained_checkpoint_shares_the_existing_manifest_budget() {
     );
     coordinated_put(&coordinator, &repository, &cancel, "retained", b"data").await;
     coordinator.shutdown().await;
-    let (root, checkpoint) = crab_remote::checkpoint::publish_capsule_checkpoint_with_receipt(
+    let (_, checkpoint) = crab_remote::checkpoint::publish_capsule_checkpoint_with_receipt(
         &repository.layout,
         1,
         MAX_CAPSULE_READ_BYTES,
@@ -300,7 +300,7 @@ async fn retained_checkpoint_shares_the_existing_manifest_budget() {
         .await
         .unwrap();
     let retained = scheduler.retain_checkpoint(checkpoint).unwrap();
-    scheduler.schedule_physical(&repository, root, Some(retained));
+    scheduler.schedule_physical(&repository, Some(retained));
     assert_eq!(
         scheduler.manifest_bytes.available_permits(),
         MAX_WARM_BRANCH_STATE_BYTES - bytes
@@ -316,21 +316,18 @@ async fn retained_checkpoint_shares_the_existing_manifest_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn physical_jobs_coalesce_bound_admission_and_drain_on_shutdown() {
     let (repository, runtime, cancel) = capsule_fixture().await;
-    let root = crab_metadata::capsule_protocol::load_root(&repository.layout)
-        .await
-        .unwrap();
     let scheduler = Arc::new(CheckpointScheduler::new(cancel, Metrics::new().unwrap()));
     let _blocked = Arc::clone(&scheduler.physical_permits)
         .acquire_owned()
         .await
         .unwrap();
-    scheduler.schedule_physical(&repository, root.clone(), None);
-    scheduler.schedule_physical(&repository, root.clone(), None);
+    scheduler.schedule_physical(&repository, None);
+    scheduler.schedule_physical(&repository, None);
     assert_eq!(scheduler.active.load(Ordering::Acquire), 1);
     for index in 0..MAX_TRACKED_REFS {
         let mut other = repository.clone();
         other.config.name = format!("physical-job-{index}");
-        scheduler.schedule_physical(&other, root.clone(), None);
+        scheduler.schedule_physical(&other, None);
     }
     assert_eq!(scheduler.active.load(Ordering::Acquire), MAX_TRACKED_REFS);
     tokio::time::timeout(Duration::from_secs(5), scheduler.shutdown())
@@ -338,7 +335,7 @@ async fn physical_jobs_coalesce_bound_admission_and_drain_on_shutdown() {
         .unwrap();
     assert_eq!(scheduler.active.load(Ordering::Acquire), 0);
     assert!(scheduler.physical_repositories.lock().unwrap().is_empty());
-    scheduler.schedule_physical(&repository, root, None);
+    scheduler.schedule_physical(&repository, None);
     assert_eq!(scheduler.active.load(Ordering::Acquire), 0);
     runtime.shutdown().await;
 }
@@ -379,7 +376,7 @@ async fn pinned_physical_checkpoint_preserves_newer_writes_and_cold_reads() {
         .unwrap();
     coordinator
         .checkpoints
-        .schedule_physical(&repository, root.clone(), Some(retained));
+        .schedule_physical(&repository, Some(retained));
     for index in 64..104_u32 {
         coordinated_put(
             &coordinator,
@@ -432,7 +429,7 @@ async fn pinned_physical_checkpoint_preserves_newer_writes_and_cold_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_physical_job_cannot_replace_a_newer_logical_checkpoint() {
+async fn queued_physical_job_merges_the_newest_checkpoint() {
     let (repository, runtime, cancel) = capsule_fixture().await;
     let coordinator = Coordinator::new(
         Arc::clone(&runtime),
@@ -450,22 +447,33 @@ async fn stale_physical_job_cannot_replace_a_newer_logical_checkpoint() {
         )
         .await;
     }
-    let old_root = checkpoint(&repository, &cancel).await;
+    let queued = checkpoint(&repository, &cancel).await;
+    let retained = coordinator.checkpoints.retain_checkpoint(
+        crab_metadata::capsule_protocol::load_layered_checkpoint(
+            &repository.layout,
+            queued.record().root().checkpoint().unwrap(),
+            MAX_CAPSULE_READ_BYTES,
+        )
+        .await
+        .unwrap(),
+    );
     let blocked = Arc::clone(&coordinator.checkpoints.physical_permits)
         .acquire_owned()
         .await
         .unwrap();
     coordinator
         .checkpoints
-        .schedule_physical(&repository, old_root, None);
+        .schedule_physical(&repository, retained);
     coordinated_put(&coordinator, &repository, &cancel, "newer", b"retained").await;
-    let new_root = checkpoint(&repository, &cancel).await;
+    let newest = checkpoint(&repository, &cancel).await;
     drop(blocked);
     coordinator.checkpoints.wait_idle().await;
     let observed = crab_metadata::capsule_protocol::load_root(&repository.layout)
         .await
         .unwrap();
-    assert_eq!(observed.record().digest(), new_root.record().digest());
+    let [before, after] = [&newest, &observed].map(|root| root.record().root());
+    assert_eq!(after.refs(), before.refs());
+    assert!(after.checkpoint().unwrap().pack_count() < before.checkpoint().unwrap().pack_count());
     assert_eq!(
         read(&repository, Arc::clone(&runtime), &cancel, "newer").await,
         Bytes::from_static(b"retained")
