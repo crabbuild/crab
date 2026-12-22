@@ -105,7 +105,8 @@ extra bytes. Larger capsules retain range reads. The cache expires with the
 operation and never supplies mutable refs or credentials.
 
 **Older clients cannot open format 3.** Keep managed, protected and replicated
-repositories on format 2. There is no in-place downgrade.
+repositories on format 2. Initialization, upgrade preview and apply reject
+configured replication, including read replicas. There is no in-place downgrade.
 
 For a new standalone test remote, run the following from a Git checkout,
 replacing the bucket and prefix with an unused location.

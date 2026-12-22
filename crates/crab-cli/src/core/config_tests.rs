@@ -873,6 +873,23 @@ fn resolve_for_repo_uses_shared_config_for_no_checkout_linked_worktree() {
 }
 
 #[test]
+fn linked_ref_format_requires_a_direct_unreplicated_origin() {
+    let mut config = Config::default();
+    config.check_linked_ref_authority().unwrap();
+    config.replication = Some(ReplicationConfig::default());
+    assert!(matches!(
+        config.check_linked_ref_authority(),
+        Err(CrabError::Configuration { key, .. }) if key == "--linked-refs"
+    ));
+    config.replication = None;
+    config.auth.provider = AuthProvider::CrabAuth;
+    assert!(matches!(
+        config.check_linked_ref_authority(),
+        Err(CrabError::Configuration { key, .. }) if key == "--linked-refs"
+    ));
+}
+
+#[test]
 fn project_config_replication_augments_local_config() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");

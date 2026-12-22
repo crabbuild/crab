@@ -113,14 +113,8 @@ async fn initialize_remote(
     check_cancelled(cancel)?;
     let remote = parse_init_remote(url)?;
     let config = Config::resolve_for_repo(root)?;
-    if linked_refs
-        && (config.replication.is_some()
-            || config.auth.provider == crate::core::config::AuthProvider::CrabAuth)
-    {
-        return Err(CrabError::Configuration {
-            key: "--linked-refs".into(),
-            origin: "format 3 requires direct, unreplicated object storage".into(),
-        });
+    if linked_refs {
+        config.check_linked_ref_authority()?;
     }
     let repo_prefix = remote.parsed.repo_path.clone();
     let store = crate::auth::build_store(&config, remote.parsed, "repo-create", cancel).await?;

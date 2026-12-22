@@ -6,6 +6,31 @@ load. The results cover direct Git-only pushes with registered grants,
 local RustFS and checksum receipts. They do not establish remote-cloud,
 large-file transfer or periodic-maintenance latency.
 
+## Verify publication and recovery together
+
+On macOS or Linux, build the CLI and put Git, Git LFS, RustFS and
+the AWS CLI on PATH. Point `TMPDIR` at a scratch directory on the build
+volume. The [qualification script](../../scripts/e2e/run_linked_refs_rustfs.py)
+starts a private loopback RustFS with disposable credentials. Run from
+the repository root.
+
+```sh
+python3 crab/scripts/e2e/run_linked_refs_rustfs.py target/debug/crab
+```
+
+The test upgrades a populated standalone repository offline. It checks
+128 consecutive one-shot pushes for two GETs, two PUTs and a ref body
+of at most 4 KiB each. This budget excludes registration, large files
+and maintenance. After the burst, a background checkpoint must clear
+the pending updates and preserve the last tip. The proxy reports request
+counts and body bytes separately for pushes and the full maintenance pass.
+
+A competing push, repository GC and an in-place storage handoff each
+invalidate a paused ref update. After the reverse handoff, explicit repack
+and GC, a fresh clone must recover the final tip and exact Xet and LFS
+bytes. The handoff uses two storage roots in the same bucket. It does
+not qualify serving format 3 through Crab Server.
+
 ## December 21 release replays
 
 | Repository | Requests per push | Median | p95 | p99 | Largest ref | Updates/s |

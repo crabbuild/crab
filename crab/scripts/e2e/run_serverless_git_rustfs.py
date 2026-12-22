@@ -237,7 +237,7 @@ def round_trip(root, env):
     assert run("git", "ls-remote", "origin", "refs/heads/main", cwd=writer).split()[0] == tip
 
 
-def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run, *, hosted=None):
+def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run, *, hosted=None, standalone=round_trip):
     (root / "crab").symlink_to(binary)
     (root / "git-remote-crab").symlink_to(binary)
     data = root / "store"
@@ -276,7 +276,7 @@ def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client
                 from hosted_git import hosted_round_trip
                 (hosted or hosted_round_trip)(root, env, hosted_server, scenario=scenario, run_client=run_client)
             else:
-                round_trip(root, env)
+                standalone(root, env)
         finally:
             server.terminate()
             try:
