@@ -8,7 +8,10 @@ import {
   EmptyTitle,
   EmptyDescription,
 } from "@/components/ui/empty";
-import { cn } from "@/lib/utils";
+import {
+  RepositoryWorkspace,
+  WorkspaceItem,
+} from "@/components/navigation/workspace";
 import { RunMenu, useCopy } from "./run-menu";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Field, FieldLabel, FieldSet } from "@/components/ui/field";
@@ -915,21 +918,106 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
   const commit = submission?.body.expected_commit ?? discovery?.commit;
   const manual = !!(form && "inputs" in form);
   return (
-    <div className="grid min-w-0 grid-cols-1 items-start gap-4 max-sm:px-2 md:grid-cols-[13rem_minmax(0,1fr)] lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-8">
-      <section className="grid min-w-0 gap-1">
-        <div className="flex items-center justify-between gap-2 md:mb-1 md:grid md:justify-stretch">
-          <h1 className="flex h-8 items-center gap-2 text-lg font-semibold tracking-tight">
-            <Workflow className="size-5" aria-hidden />
-            Actions
-          </h1>
-          <Link
-            href={filters.href({ workflow: undefined })}
-            aria-current={selectedPath || filters.storage ? undefined : "page"}
-            className="flex items-center gap-2 rounded-md border-l-3 border-transparent px-2.5 py-2 text-sm font-medium hover:bg-muted aria-[current=page]:border-info aria-[current=page]:bg-secondary aria-[current=page]:text-foreground"
+    <RepositoryWorkspace
+      label="Actions navigation"
+      current={
+        filters.storage === "artifacts"
+          ? "Artifacts"
+          : filters.storage === "caches"
+            ? "Caches"
+            : (selectedPath?.split("/").at(-1) ?? "All workflows")
+      }
+      navigation={
+        <>
+          <div className="discussion-sidebar-group">
+            <WorkspaceItem
+              icon={<List size={16} aria-hidden />}
+              label="All workflows"
+              href={filters.href({ workflow: undefined })}
+              active={!selectedPath && !filters.storage}
+            />
+          </div>
+          {!!workflows.size && (
+            <div
+              role="group"
+              aria-label="Workflow files"
+              className="discussion-sidebar-group"
+            >
+              <div className="discussion-sidebar-label col-span-full px-4 pb-1">
+                <h2 className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+                  Workflows<Badge variant="secondary">{workflows.size}</Badge>
+                </h2>
+                {(workflows.size > 6 || find) && (
+                  <Input
+                    className="mt-2"
+                    type="search"
+                    aria-label="Find a workflow file"
+                    placeholder="Find a workflow…"
+                    value={find}
+                    onChange={(e) => setFind(e.target.value)}
+                  />
+                )}
+                {find && !visiblePaths.length && (
+                  <p className="pt-2 text-xs text-muted-foreground">
+                    No matching workflow files.
+                  </p>
+                )}
+              </div>
+              {visiblePaths.map((path) => {
+                const name = path.split("/").at(-1) ?? path;
+                return (
+                  <WorkspaceItem
+                    key={path}
+                    label={name}
+                    description={saved.has(path) ? "Unconfirmed" : undefined}
+                    active={selected === path}
+                    icon={<FileCode2 size={16} aria-hidden />}
+                    onSelect={() =>
+                      navigate(
+                        filters.href({
+                          workflow: selected === path ? undefined : path,
+                        }),
+                      )
+                    }
+                  >
+                    <span className="flex min-w-0 flex-wrap gap-1 items-center">
+                      <span className="truncate" title={path}>
+                        {name}
+                      </span>
+                      {saved.has(path) && (
+                        <span className="text-xs text-info">Unconfirmed</span>
+                      )}
+                    </span>
+                  </WorkspaceItem>
+                );
+              })}
+            </div>
+          )}
+          <div
+            role="group"
+            aria-label="Workflow storage"
+            className="discussion-sidebar-group"
           >
-            <List className="size-4" aria-hidden /> All workflows
-          </Link>
-        </div>
+            {(
+              [
+                ["artifacts", "Artifacts", Package],
+                ["caches", "Caches", Database],
+              ] as const
+            ).map(([key, title, Icon]) => (
+              <WorkspaceItem
+                key={key}
+                label={title}
+                active={filters.storage === key}
+                icon={<Icon size={16} aria-hidden />}
+                href={repoHref(repo, { view: "actions", storage: key })}
+              />
+            ))}
+          </div>
+        </>
+      }
+    >
+      <div className="actions-page grid min-w-0 grid-cols-1 gap-4">
+        <h1 className="sr-only">Actions</h1>
         {writer &&
           receipts?.map((id) =>
             records?.some((entry) => entry.body.submission_id === id) ? null : (
@@ -964,348 +1052,277 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
             ) : null
           }
         </Result>
-        <h2 className="flex items-center justify-between border-t px-2.5 pt-2 pb-1 md:mt-2 md:pt-3 text-xs font-medium text-muted-foreground">
-          Workflows
-          {!!workflows.size && (
-            <Badge variant="secondary">{workflows.size}</Badge>
-          )}
-        </h2>
-        {(workflows.size > 6 || find) && (
-          <Input
-            type="search"
-            aria-label="Find a workflow file"
-            placeholder="Find a workflow…"
-            value={find}
-            onChange={(e) => setFind(e.target.value)}
-          />
-        )}
-        <nav
-          aria-label="Workflow files"
-          className={cn(
-            "grid max-h-32 min-w-0 auto-rows-max gap-0.5 overflow-y-auto md:max-h-[60vh]",
-            !saved.size &&
-              workflows.size > 1 &&
-              "min-[360px]:max-md:grid-cols-2",
-          )}
-        >
-          {find && !visiblePaths.length && (
-            <p className="p-2 text-xs text-muted-foreground">
-              No matching workflow files.
-            </p>
-          )}
-          {visiblePaths.map((path) => (
-            <Button
-              variant="ghost"
-              key={path}
-              type="button"
-              aria-pressed={selected === path}
-              className="h-auto w-full min-w-0 justify-start gap-2 border-l-3 border-transparent px-2.5 py-2 text-left text-sm hover:bg-muted aria-pressed:border-l-info aria-pressed:bg-secondary aria-pressed:font-semibold"
-              onClick={() =>
-                navigate(
-                  filters.href({
-                    workflow: selected === path ? undefined : path,
-                  }),
-                )
-              }
-            >
-              <FileCode2
-                size={16}
-                className="shrink-0 text-muted-foreground"
-                aria-hidden
-              />
-              <span className="truncate" title={path}>
-                {path.split("/").at(-1)}
-              </span>
-              {saved.has(path) && (
-                <span className="text-xs text-info">Unconfirmed</span>
-              )}
-            </Button>
-          ))}
-        </nav>
-        <nav
-          aria-label="Workflow storage"
-          className="mt-2 flex flex-wrap gap-1 border-t pt-3 md:grid"
-        >
-          {(
-            [
-              ["artifacts", "Artifacts", Package],
-              ["caches", "Caches", Database],
-            ] as const
-          ).map(([key, title, Icon]) => (
-            <Button
-              key={key}
-              variant="ghost"
-              asChild
-              className="justify-start border-l-3 aria-[current=page]:border-l-info aria-[current=page]:bg-secondary"
-            >
-              <Link
-                href={repoHref(repo, { view: "actions", storage: key })}
-                aria-current={filters.storage === key ? "page" : undefined}
-              >
-                <Icon />
-                {title}
-              </Link>
-            </Button>
-          ))}
-        </nav>
-      </section>
-      {filters.storage === "artifacts" ? (
-        <Artifacts repo={repo} before={before} />
-      ) : filters.storage === "caches" ? (
-        <section className="grid min-w-0 content-start gap-3">
-          <h2 className="flex h-8 items-center gap-2 text-lg font-semibold">
-            <Database className="size-5" />
-            Caches
-          </h2>
-          <Empty className="border border-solid">
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <Database />
-              </EmptyMedia>
-              <EmptyTitle>Dependency caching is unavailable</EmptyTitle>
-              <EmptyDescription>
-                This server’s action catalog does not support{" "}
-                <code>actions/cache</code>. There are no dependency cache
-                entries to manage here.
-              </EmptyDescription>
-            </EmptyHeader>
-            <Button asChild variant="outline">
-              <Link
-                href={repoHref(repo, { view: "actions", storage: "artifacts" })}
-              >
-                <Package />
-                Browse workflow artifacts
-              </Link>
-            </Button>
-          </Empty>
-        </section>
-      ) : (
-        <section className="grid min-w-0 gap-3">
-          <div className="flex min-h-8 items-center justify-between gap-2">
-            <h2 className="text-lg font-semibold tracking-tight wrap-anywhere">
-              {selectedPath
-                ? "Runs for " + selectedPath.split("/").at(-1)
-                : "Workflow runs"}
+        {filters.storage === "artifacts" ? (
+          <Artifacts repo={repo} before={before} />
+        ) : filters.storage === "caches" ? (
+          <section className="grid min-w-0 content-start gap-3">
+            <h2 className="flex h-8 items-center gap-2 text-lg font-semibold">
+              <Database className="size-5" />
+              Caches
             </h2>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                history.retry();
-                files.retry();
-              }}
-            >
-              <RefreshCw data-icon="inline-start" /> Refresh
-            </Button>
-          </div>
-          {selected &&
-            (workflows.get(selected) ? (
-              <p role="alert">
-                {workflows.get(selected)?.replaceAll("_", " ")}
-              </p>
-            ) : writer && commit ? (
-              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-info/25 bg-info/5 px-3 py-2.5 text-sm">
-                <span className="inline-flex min-w-0 items-center gap-2">
-                  <Play size={15} className="shrink-0 text-info" aria-hidden />
-                  {submission ? (
-                    "Check the last submission before running again."
-                  ) : manual ? (
-                    "This workflow supports manual dispatch."
-                  ) : form && "invalid" in form ? (
-                    <span role="alert">{form.invalid}</span>
-                  ) : (
-                    "Preview which jobs run for an event."
-                  )}
-                </span>
-                <Popover key={selected} defaultOpen={!!submission}>
-                  <PopoverTrigger asChild>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      aria-label={
-                        submission
+            <Empty className="border border-solid">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <Database />
+                </EmptyMedia>
+                <EmptyTitle>Dependency caching is unavailable</EmptyTitle>
+                <EmptyDescription>
+                  This server’s action catalog does not support{" "}
+                  <code>actions/cache</code>. There are no dependency cache
+                  entries to manage here.
+                </EmptyDescription>
+              </EmptyHeader>
+              <Button asChild variant="outline">
+                <Link
+                  href={repoHref(repo, {
+                    view: "actions",
+                    storage: "artifacts",
+                  })}
+                >
+                  <Package />
+                  Browse workflow artifacts
+                </Link>
+              </Button>
+            </Empty>
+          </section>
+        ) : (
+          <section className="grid min-w-0 gap-3">
+            <div className="flex min-h-8 items-center justify-between gap-2">
+              <h2 className="text-2xl max-sm:text-xl font-semibold tracking-tight wrap-anywhere">
+                {selectedPath
+                  ? "Runs for " + selectedPath.split("/").at(-1)
+                  : "Workflow runs"}
+              </h2>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  history.retry();
+                  files.retry();
+                }}
+              >
+                <RefreshCw data-icon="inline-start" /> Refresh
+              </Button>
+            </div>
+            {selected &&
+              (workflows.get(selected) ? (
+                <p role="alert">
+                  {workflows.get(selected)?.replaceAll("_", " ")}
+                </p>
+              ) : writer && commit ? (
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-info/25 bg-info/5 px-3 py-2.5 text-sm">
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <Play
+                      size={15}
+                      className="shrink-0 text-info"
+                      aria-hidden
+                    />
+                    {submission ? (
+                      "Check the last submission before running again."
+                    ) : manual ? (
+                      "This workflow supports manual dispatch."
+                    ) : form && "invalid" in form ? (
+                      <span role="alert">{form.invalid}</span>
+                    ) : (
+                      "Preview which jobs run for an event."
+                    )}
+                  </span>
+                  <Popover key={selected} defaultOpen={!!submission}>
+                    <PopoverTrigger asChild>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        aria-label={
+                          submission
+                            ? "Review saved submission"
+                            : manual
+                              ? "Run workflow options"
+                              : "Preview workflow options"
+                        }
+                      >
+                        {submission
                           ? "Review saved submission"
                           : manual
-                            ? "Run workflow options"
-                            : "Preview workflow options"
-                      }
+                            ? "Run workflow"
+                            : "Preview workflow"}{" "}
+                        <ChevronDown size={14} />
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent
+                      aria-label="Workflow options"
+                      align="end"
+                      collisionPadding={12}
+                      className="max-h-[min(76vh,var(--radix-popover-content-available-height))] w-[min(23rem,calc(100vw-24px))] overflow-y-auto p-0 shadow-xl"
                     >
-                      {submission
-                        ? "Review saved submission"
-                        : manual
-                          ? "Run workflow"
-                          : "Preview workflow"}{" "}
-                      <ChevronDown size={14} />
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent
-                    aria-label="Workflow options"
-                    align="end"
-                    collisionPadding={12}
-                    className="max-h-[min(76vh,var(--radix-popover-content-available-height))] w-[min(23rem,calc(100vw-24px))] overflow-y-auto p-0 shadow-xl"
-                  >
-                    <WorkflowForm
-                      repo={repo}
-                      csrf={csrf}
-                      path={selected}
-                      commit={commit}
-                      form={form}
-                      submission={submission}
-                      change={change}
-                    />
-                  </PopoverContent>
-                </Popover>
-              </div>
-            ) : (
-              <p className="text-sm text-muted-foreground">
-                Dispatch requires write access to an active repository.
-              </p>
-            ))}
-          <div className="min-w-0">
-            <RunFilters filters={filters} />
-            <Result state={history}>
-              {(data) => (
-                <>
-                  {data.runs.length ? (
-                    <ol className="divide-y rounded-b-lg border">
-                      {data.runs.map((r) => {
-                        const event = {
-                          push: ["Push", GitBranch],
-                          pull_request: ["Pull request", GitPullRequest],
-                          merge_group: ["Merge queue", GitMerge],
-                          workflow_dispatch: ["Manual dispatch", MousePointer2],
-                        } as const;
-                        const [trigger, Icon] = event[r.trigger];
-                        return (
-                          <li
-                            key={r.id}
-                            className="group flex min-w-0 items-center gap-1 pr-2 hover:bg-muted/50"
-                          >
-                            <Link
-                              className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3.5"
-                              href={filters.run(r.id)}
+                      <WorkflowForm
+                        repo={repo}
+                        csrf={csrf}
+                        path={selected}
+                        commit={commit}
+                        form={form}
+                        submission={submission}
+                        change={change}
+                      />
+                    </PopoverContent>
+                  </Popover>
+                </div>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  Dispatch requires write access to an active repository.
+                </p>
+              ))}
+            <div className="min-w-0">
+              <RunFilters filters={filters} />
+              <Result state={history}>
+                {(data) => (
+                  <>
+                    {data.runs.length ? (
+                      <ol className="divide-y rounded-b-lg border">
+                        {data.runs.map((r) => {
+                          const event = {
+                            push: ["Push", GitBranch],
+                            pull_request: ["Pull request", GitPullRequest],
+                            merge_group: ["Merge queue", GitMerge],
+                            workflow_dispatch: [
+                              "Manual dispatch",
+                              MousePointer2,
+                            ],
+                          } as const;
+                          const [trigger, Icon] = event[r.trigger];
+                          return (
+                            <li
+                              key={r.id}
+                              className="group flex min-w-0 items-center gap-1 pr-2 hover:bg-muted/50"
                             >
-                              <div className="flex min-w-0 flex-1 basis-72 items-start gap-3 text-foreground">
-                                <StatusIcon state={r.status} size={19} />
-                                <div className="grid min-w-0 gap-1.5">
-                                  <strong
-                                    className="line-clamp-2 text-sm wrap-anywhere group-hover:text-info sm:line-clamp-1"
-                                    title={r.revision?.title}
-                                  >
-                                    {r.revision?.title ||
-                                      r.path.split("/").at(-1)}
-                                  </strong>
-                                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                                    {r.revision?.title && (
-                                      <>
-                                        <span className="max-w-52 overflow-hidden text-ellipsis whitespace-nowrap">
-                                          {r.path.split("/").at(-1)}
-                                        </span>
-                                        <span aria-hidden>·</span>
-                                      </>
-                                    )}
-                                    <span className="inline-flex items-center gap-1">
-                                      <Icon className="size-3.5" aria-hidden />
-                                      {trigger}
-                                    </span>
-                                    {r.attempt && r.attempt > 1 && (
-                                      <Badge variant="outline">
-                                        <HistoryIcon />
-                                        Attempt {r.attempt}
-                                      </Badge>
-                                    )}
+                              <Link
+                                className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3.5"
+                                href={filters.run(r.id)}
+                              >
+                                <div className="flex min-w-0 flex-1 basis-72 items-start gap-3 text-foreground">
+                                  <StatusIcon state={r.status} size={19} />
+                                  <div className="grid min-w-0 gap-1.5">
+                                    <strong
+                                      className="line-clamp-2 text-sm wrap-anywhere group-hover:text-info sm:line-clamp-1"
+                                      title={r.revision?.title}
+                                    >
+                                      {r.revision?.title ||
+                                        r.path.split("/").at(-1)}
+                                    </strong>
+                                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                                      {r.revision?.title && (
+                                        <>
+                                          <span className="max-w-52 overflow-hidden text-ellipsis whitespace-nowrap">
+                                            {r.path.split("/").at(-1)}
+                                          </span>
+                                          <span aria-hidden>·</span>
+                                        </>
+                                      )}
+                                      <span className="inline-flex items-center gap-1">
+                                        <Icon
+                                          className="size-3.5"
+                                          aria-hidden
+                                        />
+                                        {trigger}
+                                      </span>
+                                      {r.attempt && r.attempt > 1 && (
+                                        <Badge variant="outline">
+                                          <HistoryIcon />
+                                          Attempt {r.attempt}
+                                        </Badge>
+                                      )}
+                                    </div>
+                                    <Revision
+                                      actor={r.actor}
+                                      source={r}
+                                      author={r.revision?.author}
+                                      compact
+                                    />
                                   </div>
-                                  <Revision
-                                    actor={r.actor}
-                                    source={r}
-                                    author={r.revision?.author}
-                                    compact
-                                  />
                                 </div>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pl-8 text-xs text-muted-foreground sm:grid sm:justify-items-end sm:pl-0">
-                                <span className="inline-flex items-center gap-1.5">
-                                  <CalendarDays
-                                    className="size-3.5"
-                                    aria-hidden
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pl-8 text-xs text-muted-foreground sm:grid sm:justify-items-end sm:pl-0">
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <CalendarDays
+                                      className="size-3.5"
+                                      aria-hidden
+                                    />
+                                    <RelativeTime value={r.queued_ms} />
+                                  </span>
+                                  <Elapsed
+                                    start={r.queued_ms}
+                                    end={r.finished_ms}
                                   />
-                                  <RelativeTime value={r.queued_ms} />
-                                </span>
-                                <Elapsed
-                                  start={r.queued_ms}
-                                  end={r.finished_ms}
-                                />
-                                <span
-                                  className={
-                                    r.finished_ms
-                                      ? "sr-only"
-                                      : "font-medium text-foreground"
-                                  }
-                                >
-                                  {r.status === "executing"
-                                    ? "In progress"
-                                    : r.status.replaceAll("_", " ")}
-                                </span>
-                                {!r.execution_enabled && active(r.status) && (
-                                  <span>No approved executor</span>
-                                )}
-                              </div>
+                                  <span
+                                    className={
+                                      r.finished_ms
+                                        ? "sr-only"
+                                        : "font-medium text-foreground"
+                                    }
+                                  >
+                                    {r.status === "executing"
+                                      ? "In progress"
+                                      : r.status.replaceAll("_", " ")}
+                                  </span>
+                                  {!r.execution_enabled && active(r.status) && (
+                                    <span>No approved executor</span>
+                                  )}
+                                </div>
+                              </Link>
+                              <RunMenu repo={repo} run={r.id} source={r} />
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    ) : (
+                      <Empty className="rounded-t-none border border-solid py-12">
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon">
+                            <Workflow />
+                          </EmptyMedia>
+                          <EmptyTitle>
+                            {filters.active
+                              ? "No matching runs on this page."
+                              : "No workflow runs on this page."}
+                          </EmptyTitle>
+                          <EmptyDescription>
+                            {data.next
+                              ? "Older runs may match these filters."
+                              : filters.active
+                                ? "Try a different branch, event or status."
+                                : "Runs will appear here when a workflow starts."}
+                          </EmptyDescription>
+                        </EmptyHeader>
+                      </Empty>
+                    )}
+                    {(before || data.next) && (
+                      <nav
+                        className="mt-4 flex justify-center gap-2"
+                        aria-label="Run history"
+                      >
+                        {before && (
+                          <Button asChild variant="outline" size="sm">
+                            <Link href={filters.href()}>
+                              <ArrowLeft data-icon="inline-start" />
+                              Latest runs
                             </Link>
-                            <RunMenu repo={repo} run={r.id} source={r} />
-                          </li>
-                        );
-                      })}
-                    </ol>
-                  ) : (
-                    <Empty className="rounded-t-none border border-solid py-12">
-                      <EmptyHeader>
-                        <EmptyMedia variant="icon">
-                          <Workflow />
-                        </EmptyMedia>
-                        <EmptyTitle>
-                          {filters.active
-                            ? "No matching runs on this page."
-                            : "No workflow runs on this page."}
-                        </EmptyTitle>
-                        <EmptyDescription>
-                          {data.next
-                            ? "Older runs may match these filters."
-                            : filters.active
-                              ? "Try a different branch, event or status."
-                              : "Runs will appear here when a workflow starts."}
-                        </EmptyDescription>
-                      </EmptyHeader>
-                    </Empty>
-                  )}
-                  {(before || data.next) && (
-                    <nav
-                      className="mt-4 flex justify-center gap-2"
-                      aria-label="Run history"
-                    >
-                      {before && (
-                        <Button asChild variant="outline" size="sm">
-                          <Link href={filters.href()}>
-                            <ArrowLeft data-icon="inline-start" />
-                            Latest runs
-                          </Link>
-                        </Button>
-                      )}
-                      {data.next && (
-                        <Button asChild variant="outline" size="sm">
-                          <Link href={filters.href({ before: data.next })}>
-                            Older runs <ArrowRight data-icon="inline-end" />
-                          </Link>
-                        </Button>
-                      )}
-                    </nav>
-                  )}
-                </>
-              )}
-            </Result>
-          </div>
-        </section>
-      )}
-    </div>
+                          </Button>
+                        )}
+                        {data.next && (
+                          <Button asChild variant="outline" size="sm">
+                            <Link href={filters.href({ before: data.next })}>
+                              Older runs <ArrowRight data-icon="inline-end" />
+                            </Link>
+                          </Button>
+                        )}
+                      </nav>
+                    )}
+                  </>
+                )}
+              </Result>
+            </div>
+          </section>
+        )}
+      </div>
+    </RepositoryWorkspace>
   );
 }
 
@@ -1371,7 +1388,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
   }, [job, line, detail.data?.run.key.attempt]);
   if (invalid)
     return (
-      <p role="alert">
+      <p className="discussion-workspace-main" role="alert">
         Invalid run link.{" "}
         <Link href={filters.run(id)}>View the latest attempt</Link>
       </p>
@@ -1458,308 +1475,295 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
       if (lifetime.current()) setBusy(false);
     }
   }
+  const runData = detail.data;
+  const selected = job
+    ? runData?.jobs?.find((j) => j.id === job)
+    : runData?.jobs?.[0];
+  const focused = expanded && !!selected;
   return (
-    <>
-      <Link
-        className="inline-flex w-fit items-center gap-1.5 text-sm font-medium"
-        href={filters.back}
-      >
-        <ArrowLeft className="size-4" aria-hidden />
-        {filters.storage === "artifacts"
-          ? "All artifacts"
-          : "All workflow runs"}
-      </Link>
-      <Result state={detail}>
-        {(data) => {
-          const attempt = data.run.key.attempt;
-          const selected = job
-            ? data.jobs?.find((j) => j.id === job)
-            : data.jobs?.[0];
-          const focused = expanded && !!selected;
-          const status =
-            data.executor_jobs?.length && data.status === "queued"
-              ? "executing"
-              : data.status;
-          const pinned = selected
-            ? repoHref(repo, {
-                view: "actions",
-                run: id,
-                attempt: String(attempt),
-                job: selected.id,
-              })
-            : "";
-          const failedJobs =
-            data.jobs?.filter((j) =>
-              ["failure", "timed_out", "invalid_workflow"].includes(j.state),
-            ) ?? [];
-          const write = repo.access === "write";
-          const manual =
-            write &&
-            !repo.archived &&
-            historical === undefined &&
-            !active(data.status) &&
-            !data.run.pull &&
-            !data.run.push;
-          const retained =
-            data.source === "retained" &&
-            data.run.source_expires_ms > Date.now();
-          const origin = selected ? data.reused_jobs?.[selected.id] : undefined;
-          return (
-            <div className="grid min-w-0 grid-cols-1 gap-5">
-              <header className="flex min-w-0 flex-wrap items-start justify-between gap-4 border-b pb-5">
-                <div className="grid min-w-0 flex-1 basis-96 gap-2.5">
-                  <h1 className="flex min-w-0 items-start gap-2.5 text-xl font-semibold tracking-tight sm:text-2xl">
-                    <span className="mt-1 inline-flex">
-                      <StatusIcon state={status} size={23} />
-                    </span>
-                    <span className="min-w-0 wrap-anywhere">
-                      {data.revision?.title || data.run.path}
-                    </span>
-                  </h1>
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-                    <span className="text-xs text-muted-foreground">
-                      {data.run.pull ? (
-                        <>
-                          <Link
-                            className="underline"
-                            href={repoHref(repo, {
-                              view: "pulls",
-                              pull: String(data.run.pull.number),
-                            })}
-                          >
-                            Pull request #{data.run.pull.number}
-                          </Link>
-                          {typeof data.run.pull.activity === "object" ? (
-                            <>
-                              {" · Queue candidate on "}
-                              <code
-                                title={
-                                  data.run.pull.activity.merge_group.publication
-                                    .prefix
-                                }
-                              >
-                                {data.run.pull.activity.merge_group.publication.prefix.slice(
-                                  0,
-                                  8,
-                                )}
-                              </code>
-                            </>
-                          ) : (
-                            <>
-                              {" · Merge of base "}
-                              <code title={data.run.pull.base_oid}>
-                                {data.run.pull.base_oid.slice(0, 8)}
-                              </code>
-                            </>
-                          )}
-                          {" and head "}
-                          <code title={data.run.pull.head_oid}>
-                            {data.run.pull.head_oid.slice(0, 8)}
-                          </code>
-                        </>
-                      ) : data.run.push ? (
-                        "Push"
-                      ) : (
-                        "Manual dispatch"
+    <RepositoryWorkspace
+      label="Run navigation"
+      current={selected?.id ?? "Summary"}
+      focused={focused}
+      navigation={
+        <>
+          {runData && (
+            <div className="discussion-sidebar-group">
+              <WorkspaceItem
+                label="Summary"
+                icon={<LayoutDashboard size={16} aria-hidden />}
+                onSelect={showSummary}
+              />
+            </div>
+          )}
+          {!!runData?.jobs?.length && (
+            <div
+              className="discussion-sidebar-group"
+              role="group"
+              aria-label="Jobs"
+            >
+              <h2 className="discussion-sidebar-label col-span-full flex items-center justify-between px-4 pb-1 text-xs font-medium text-muted-foreground">
+                Jobs <Badge variant="secondary">{runData.jobs.length}</Badge>
+              </h2>
+              {runData.jobs.map((j, i) => {
+                const state = runData.executor_jobs?.includes(j.id)
+                  ? "executing"
+                  : j.state;
+                return (
+                  <WorkspaceItem
+                    label={"View job " + j.id}
+                    key={j.id}
+                    icon={<StatusIcon state={state} />}
+                    description={state.replaceAll("_", " ")}
+                    active={selected?.id === j.id}
+                    onSelect={() => selectJob(j.id)}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span className="grid min-w-0 flex-1 gap-0.5">
+                        <span className="truncate" title={j.id}>
+                          {j.id}
+                        </span>
+                        {!!j.needs.length && (
+                          <span className="truncate text-xs font-normal text-muted-foreground">
+                            Needs {j.needs.join(", ")}
+                          </span>
+                        )}
+                      </span>
+                      {runData.timings?.[i]?.finished_ms != null && (
+                        <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">
+                          {duration(runData.timings[i])}
+                        </span>
                       )}
                     </span>
-                    <Revision
-                      actor={data.actor}
+                  </WorkspaceItem>
+                );
+              })}
+            </div>
+          )}
+          {runData && (
+            <div className="discussion-sidebar-group">
+              <WorkspaceItem
+                label="Workflow file"
+                href={repoHref(repo, {
+                  rev: runData.run.commit,
+                  path: encodePath(runData.run.path),
+                  kind: "Blob",
+                })}
+                icon={<FileCode2 size={16} aria-hidden />}
+              />
+              <WorkspaceItem
+                label="View commit"
+                href={repoHref(repo, {
+                  view: "commit",
+                  rev: runData.run.commit,
+                })}
+                icon={<GitCommitHorizontal size={16} aria-hidden />}
+              />
+            </div>
+          )}
+        </>
+      }
+    >
+      <div className="actions-page grid min-w-0 grid-cols-1 gap-4">
+        <Link
+          className="inline-flex w-fit items-center gap-1.5 text-sm font-medium"
+          href={filters.back}
+        >
+          <ArrowLeft className="size-4" aria-hidden />
+          {filters.storage === "artifacts"
+            ? "All artifacts"
+            : "All workflow runs"}
+        </Link>
+        <Result state={detail}>
+          {(data) => {
+            const attempt = data.run.key.attempt;
+            const status =
+              data.executor_jobs?.length && data.status === "queued"
+                ? "executing"
+                : data.status;
+            const pinned = selected
+              ? repoHref(repo, {
+                  view: "actions",
+                  run: id,
+                  attempt: String(attempt),
+                  job: selected.id,
+                })
+              : "";
+            const failedJobs =
+              data.jobs?.filter((j) =>
+                ["failure", "timed_out", "invalid_workflow"].includes(j.state),
+              ) ?? [];
+            const write = repo.access === "write";
+            const manual =
+              write &&
+              !repo.archived &&
+              historical === undefined &&
+              !active(data.status) &&
+              !data.run.pull &&
+              !data.run.push;
+            const retained =
+              data.source === "retained" &&
+              data.run.source_expires_ms > Date.now();
+            const origin = selected
+              ? data.reused_jobs?.[selected.id]
+              : undefined;
+            return (
+              <div className="grid min-w-0 grid-cols-1 gap-5">
+                <header className="flex min-w-0 flex-wrap items-start justify-between gap-4 border-b pb-5">
+                  <div className="grid min-w-0 flex-1 basis-96 gap-2.5">
+                    <h1 className="flex min-w-0 items-start gap-2.5 text-xl font-semibold tracking-tight sm:text-2xl">
+                      <span className="mt-1 inline-flex">
+                        <StatusIcon state={status} size={23} />
+                      </span>
+                      <span className="min-w-0 wrap-anywhere">
+                        {data.revision?.title || data.run.path}
+                      </span>
+                    </h1>
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+                      <span className="text-xs text-muted-foreground">
+                        {data.run.pull ? (
+                          <>
+                            <Link
+                              className="underline"
+                              href={repoHref(repo, {
+                                view: "pulls",
+                                pull: String(data.run.pull.number),
+                              })}
+                            >
+                              Pull request #{data.run.pull.number}
+                            </Link>
+                            {typeof data.run.pull.activity === "object" ? (
+                              <>
+                                {" · Queue candidate on "}
+                                <code
+                                  title={
+                                    data.run.pull.activity.merge_group
+                                      .publication.prefix
+                                  }
+                                >
+                                  {data.run.pull.activity.merge_group.publication.prefix.slice(
+                                    0,
+                                    8,
+                                  )}
+                                </code>
+                              </>
+                            ) : (
+                              <>
+                                {" · Merge of base "}
+                                <code title={data.run.pull.base_oid}>
+                                  {data.run.pull.base_oid.slice(0, 8)}
+                                </code>
+                              </>
+                            )}
+                            {" and head "}
+                            <code title={data.run.pull.head_oid}>
+                              {data.run.pull.head_oid.slice(0, 8)}
+                            </code>
+                          </>
+                        ) : data.run.push ? (
+                          "Push"
+                        ) : (
+                          "Manual dispatch"
+                        )}
+                      </span>
+                      <Revision
+                        actor={data.actor}
+                        source={data.run}
+                        author={data.revision?.author}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <Badge variant="secondary">
+                      <HistoryIcon aria-hidden />
+                      Attempt {attempt}
+                    </Badge>
+                    {attempt > 1 && (
+                      <Button
+                        variant="link"
+                        size="xs"
+                        className="px-0"
+                        disabled={busy || !!downloading}
+                        onClick={() => showAttempt(attempt - 1)}
+                      >
+                        <ArrowLeft data-icon="inline-start" />
+                        Previous attempt
+                      </Button>
+                    )}
+                    {historical !== undefined && (
+                      <Button
+                        variant="link"
+                        size="xs"
+                        className="px-0"
+                        disabled={busy || !!downloading}
+                        onClick={() => showAttempt()}
+                      >
+                        Latest attempt
+                        <ArrowRight data-icon="inline-end" />
+                      </Button>
+                    )}
+
+                    {manual &&
+                      (retained ? (
+                        <div className="flex flex-wrap gap-2">
+                          {data.status === "failure" &&
+                            data.jobs?.some((j) => j.state === "failure") && (
+                              <Button
+                                disabled={busy || !!downloading}
+                                onClick={() => rerun(attempt, "failed")}
+                              >
+                                <RotateCcw data-icon="inline-start" />
+                                Re-run failed jobs
+                              </Button>
+                            )}
+                          <Button
+                            disabled={busy || !!downloading}
+                            variant="outline"
+                            onClick={() => rerun(attempt)}
+                          >
+                            <RotateCw data-icon="inline-start" />
+                            Re-run jobs
+                          </Button>
+                        </div>
+                      ) : (
+                        <span className="text-sm text-muted-foreground">
+                          Source expired
+                        </span>
+                      ))}
+                    {write &&
+                      !repo.archived &&
+                      historical === undefined &&
+                      active(data.status) &&
+                      data.status !== "cancelling" && (
+                        <Button
+                          disabled={busy}
+                          variant="outline"
+                          onClick={() => cancel(attempt)}
+                        >
+                          <Ban data-icon="inline-start" />
+                          Cancel run
+                        </Button>
+                      )}
+                    <RunMenu
+                      repo={repo}
+                      run={id}
                       source={data.run}
-                      author={data.revision?.author}
+                      attempt={historical}
                     />
                   </div>
-                </div>
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <Badge variant="secondary">
-                    <HistoryIcon aria-hidden />
-                    Attempt {attempt}
-                  </Badge>
-                  {attempt > 1 && (
-                    <Button
-                      variant="link"
-                      size="xs"
-                      className="px-0"
-                      disabled={busy || !!downloading}
-                      onClick={() => showAttempt(attempt - 1)}
-                    >
-                      <ArrowLeft data-icon="inline-start" />
-                      Previous attempt
-                    </Button>
-                  )}
-                  {historical !== undefined && (
-                    <Button
-                      variant="link"
-                      size="xs"
-                      className="px-0"
-                      disabled={busy || !!downloading}
-                      onClick={() => showAttempt()}
-                    >
-                      Latest attempt
-                      <ArrowRight data-icon="inline-end" />
-                    </Button>
-                  )}
-
-                  {manual &&
-                    (retained ? (
-                      <div className="flex flex-wrap gap-2">
-                        {data.status === "failure" &&
-                          data.jobs?.some((j) => j.state === "failure") && (
-                            <Button
-                              disabled={busy || !!downloading}
-                              onClick={() => rerun(attempt, "failed")}
-                            >
-                              <RotateCcw data-icon="inline-start" />
-                              Re-run failed jobs
-                            </Button>
-                          )}
-                        <Button
-                          disabled={busy || !!downloading}
-                          variant="outline"
-                          onClick={() => rerun(attempt)}
-                        >
-                          <RotateCw data-icon="inline-start" />
-                          Re-run jobs
-                        </Button>
-                      </div>
-                    ) : (
-                      <span className="text-sm text-muted-foreground">
-                        Source expired
-                      </span>
-                    ))}
-                  {write &&
-                    !repo.archived &&
-                    historical === undefined &&
-                    active(data.status) &&
-                    data.status !== "cancelling" && (
-                      <Button
-                        disabled={busy}
-                        variant="outline"
-                        onClick={() => cancel(attempt)}
-                      >
-                        <Ban data-icon="inline-start" />
-                        Cancel run
-                      </Button>
-                    )}
-                  <RunMenu
-                    repo={repo}
-                    run={id}
-                    source={data.run}
-                    attempt={historical}
-                  />
-                </div>
-              </header>
-              {error && <p role="alert">{error}</p>}
-              {data.status === "check_limit" && (
-                <p role="alert" className="rounded-md bg-muted p-3 text-sm">
-                  This commit already has 100 checks. No jobs started. Push a
-                  new commit to run the workflow.
-                </p>
-              )}
-              {!data.execution_enabled && data.status === "queued" && (
-                <p className="rounded-md bg-muted p-3 text-sm">
-                  No executor was approved for this commit and plan. This run
-                  cannot start.
-                </p>
-              )}
-              <div
-                className={cn(
-                  "grid min-w-0 items-start gap-6",
-                  !focused &&
-                    "md:grid-cols-[12rem_minmax(0,1fr)] lg:grid-cols-[14rem_minmax(0,1fr)] lg:gap-8",
+                </header>
+                {error && <p role="alert">{error}</p>}
+                {data.status === "check_limit" && (
+                  <p role="alert" className="rounded-md bg-muted p-3 text-sm">
+                    This commit already has 100 checks. No jobs started. Push a
+                    new commit to run the workflow.
+                  </p>
                 )}
-              >
-                {!focused && (
-                  <nav
-                    aria-label="Run navigation"
-                    className="grid min-w-0 gap-2 md:sticky md:top-20"
-                  >
-                    <Button
-                      variant="ghost"
-                      className="w-full justify-start"
-                      onClick={showSummary}
-                    >
-                      <LayoutDashboard data-icon="inline-start" />
-                      Summary
-                    </Button>
-                    {!!data.jobs?.length && (
-                      <>
-                        <h2 className="flex items-center justify-between border-t px-2.5 pt-3 text-xs font-medium text-muted-foreground">
-                          Jobs
-                          <Badge variant="secondary">{data.jobs.length}</Badge>
-                        </h2>
-                        <div className="grid min-w-0 max-h-40 auto-rows-max gap-1 overflow-y-auto md:max-h-[52vh]">
-                          {data.jobs.map((j, i) => {
-                            const state = data.executor_jobs?.includes(j.id)
-                              ? "executing"
-                              : j.state;
-                            return (
-                              <Button
-                                key={j.id}
-                                variant="ghost"
-                                className="h-auto min-h-9 w-full min-w-0 justify-start gap-2 border-l-3 px-2 py-2 text-left aria-pressed:border-l-info aria-pressed:bg-secondary"
-                                aria-pressed={selected?.id === j.id}
-                                aria-label={"View job " + j.id}
-                                aria-description={state.replaceAll("_", " ")}
-                                title={
-                                  j.id + " · " + state.replaceAll("_", " ")
-                                }
-                                onClick={() => selectJob(j.id)}
-                              >
-                                <StatusIcon state={state} />
-                                <span className="grid min-w-0 flex-1 gap-0.5">
-                                  <span className="truncate">{j.id}</span>
-                                  {!!j.needs.length && (
-                                    <span className="truncate text-xs font-normal text-muted-foreground">
-                                      Needs {j.needs.join(", ")}
-                                    </span>
-                                  )}
-                                </span>
-                                {data.timings?.[i]?.finished_ms != null && (
-                                  <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">
-                                    {duration(data.timings[i])}
-                                  </span>
-                                )}
-                              </Button>
-                            );
-                          })}
-                        </div>
-                      </>
-                    )}
-                    <div className="grid min-w-0 border-t pt-2">
-                      <Button
-                        asChild
-                        variant="ghost"
-                        className="w-full min-w-0 justify-start"
-                      >
-                        <Link
-                          href={repoHref(repo, {
-                            rev: data.run.commit,
-                            path: encodePath(data.run.path),
-                            kind: "Blob",
-                          })}
-                        >
-                          <FileCode2 data-icon="inline-start" />
-                          Workflow file
-                        </Link>
-                      </Button>
-                      <Button
-                        asChild
-                        variant="ghost"
-                        className="w-full min-w-0 justify-start"
-                      >
-                        <Link
-                          href={repoHref(repo, {
-                            view: "commit",
-                            rev: data.run.commit,
-                          })}
-                        >
-                          <GitCommitHorizontal data-icon="inline-start" />
-                          View commit
-                        </Link>
-                      </Button>
-                    </div>
-                  </nav>
+                {!data.execution_enabled && data.status === "queued" && (
+                  <p className="rounded-md bg-muted p-3 text-sm">
+                    No executor was approved for this commit and plan. This run
+                    cannot start.
+                  </p>
                 )}
                 <div className="grid min-w-0 grid-cols-1 gap-5">
                   {!focused && (
@@ -2130,11 +2134,11 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   )}
                 </div>
               </div>
-            </div>
-          );
-        }}
-      </Result>
-    </>
+            );
+          }}
+        </Result>
+      </div>
+    </RepositoryWorkspace>
   );
 }
 
@@ -2144,13 +2148,9 @@ export default function Actions({
   run,
   before,
 }: Props & { run?: string; before?: string }) {
-  return (
-    <section className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-4">
-      {run ? (
-        <Run key={run} repo={repo} csrf={csrf} id={run} />
-      ) : (
-        <Overview repo={repo} csrf={csrf} before={before} />
-      )}
-    </section>
+  return run ? (
+    <Run key={run} repo={repo} csrf={csrf} id={run} />
+  ) : (
+    <Overview repo={repo} csrf={csrf} before={before} />
   );
 }

@@ -905,6 +905,65 @@ test("repository tabs keep data selections separate and skip creation forms", as
   );
 });
 
+test("native Actions shares the repository sidebar preference and keeps mobile navigation independent", async ({
+  page,
+}) => {
+  const base = "**/api/repos/team/project/actions";
+  await page.route(base + "/runs?*", (route) =>
+    route.fulfill({ json: { runs: [], next: null } }),
+  );
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        workflows: [
+          "ci.yml",
+          ...Array.from(
+            { length: 24 },
+            (_, index) => "build-" + index + ".yml",
+          ),
+        ].map((name) => ({
+          path: ".github/workflows/" + name,
+          diagnostic: null,
+        })),
+        dispatch_forms: {},
+      },
+    }),
+  );
+  await page.goto("/team/project/issues");
+  const collapse = page.getByRole("button", { name: "Collapse sidebar" });
+  await collapse.press("Enter");
+  await page.goto("/team/project/actions");
+  const sidebar = page.getByRole("complementary", {
+    name: "Actions navigation",
+  });
+  await expect(sidebar).toHaveCSS("width", "56px");
+  const ci = sidebar.getByRole("button", { name: "ci.yml" });
+  await ci.hover();
+  await expect(page.getByRole("tooltip")).toHaveText("ci.yml");
+  await page.setViewportSize({ width: 390, height: 800 });
+  const menu = sidebar.getByRole("button", { name: "Actions navigation" });
+  await expect(ci).toBeHidden();
+  await menu.click();
+  await ci.press("Escape");
+  await expect(menu).toBeFocused();
+  await menu.click();
+  await ci.click();
+  await expect(menu).toHaveText("ci.yml");
+  await expect(ci).toBeHidden();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(sidebar).toHaveCSS("width", "56px");
+  await page.getByRole("button", { name: "Expand sidebar" }).click();
+  await expect(sidebar).toHaveCSS("width", "256px");
+  await expect(ci).toHaveAttribute("aria-pressed", "true");
+  await sidebar.getByRole("link", { name: "Caches" }).focus();
+  await expect(collapse).toBeInViewport({ ratio: 1 });
+  await expect(sidebar.getByRole("link", { name: "Caches" })).toBeInViewport();
+  await sidebar.getByRole("searchbox").fill("ci.");
+  await expect(sidebar.getByRole("button", { name: /build-/ })).toHaveCount(0);
+  await expect(ci).toBeVisible();
+});
+
 test("native Actions previews typed inputs, preserves defaults and rejects missing or invalid values", async ({
   page,
 }) => {
@@ -954,6 +1013,7 @@ test("native Actions previews typed inputs, preserves defaults and rejects missi
   });
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto("/team/project/actions");
+  await page.getByRole("button", { name: "Actions navigation" }).click();
   await page.getByRole("button", { name: "build.yaml", exact: true }).click();
   await page.getByRole("button", { name: "Run workflow options" }).click();
   const preview = page.getByRole("button", { name: "Preview jobs" });
@@ -995,11 +1055,14 @@ test("native Actions previews typed inputs, preserves defaults and rejects missi
     320,
   );
   await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Actions navigation" }).click();
   await page.getByRole("button", { name: "build.yaml", exact: true }).click();
+  await page.getByRole("button", { name: "Actions navigation" }).click();
   await page.getByRole("button", { name: "broken.yml", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText(
     "invalid workflow input default",
   );
+  await page.getByRole("button", { name: "Actions navigation" }).click();
   await page.getByRole("button", { name: "push.yml", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Run workflow", exact: true }),
@@ -11918,9 +11981,15 @@ test("native Actions re-runs failures and navigates original logs through the jo
   await expect(page.getByText("test attempt 2 step 2")).toBeVisible();
   await page.getByLabel("Search this log page").fill("attempt");
   await expect(page.getByText("[redacted]")).toBeHidden();
+  await page.getByRole("button", { name: "Collapse sidebar" }).click();
+  await expect(page.getByLabel("Search this log page")).toHaveValue("attempt");
   await page.getByRole("button", { name: "Focus job" }).click();
   await expect(graph).toBeHidden();
+  await expect(
+    page.getByRole("navigation", { name: "Run navigation" }),
+  ).toBeHidden();
   await page.getByRole("button", { name: "Show summary" }).click();
+  await page.getByRole("button", { name: "Expand sidebar" }).click();
   await expect(page.getByLabel("Search this log page")).toHaveValue("attempt");
   await graph.getByRole("button", { name: "build", exact: true }).click();
   await expect(page.getByText("build attempt 1 step 1")).toBeVisible();
