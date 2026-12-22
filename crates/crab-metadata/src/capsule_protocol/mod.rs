@@ -110,7 +110,7 @@ pub use root::{
 };
 pub use run::{
     CapsuleControl, CapsuleControlLocation, CapsuleRun, CapsuleRunAdmission, CapsuleRunControl,
-    MAX_CAPSULES_PER_RUN, StreamedLeafRun,
+    MAX_CAPSULES_PER_RUN, RunBundle, StreamedLeafRun,
 };
 #[cfg(feature = "storage")]
 pub use run::{CapsuleRunAdmissionReader, RunCatalogSource};

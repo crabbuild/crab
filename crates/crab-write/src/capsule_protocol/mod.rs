@@ -24,6 +24,7 @@ const STREAMED_RUN_PART_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(test)]
 mod publication_scaling_tests;
 
+mod bundle;
 mod format_upgrade;
 mod group;
 pub use group::{group_activation_id, publish_authorized_group, repair_authorized_group};
@@ -81,16 +82,20 @@ fn run_pointer(run: &CapsuleRun) -> Result<CapsulePointer> {
 /// fail closed to probing every member rather than changing publication
 /// correctness or rejecting an otherwise valid legacy fixture.
 pub fn capsule_leaf_run(capsule: Capsule) -> Result<CapsuleRun> {
-    leaf_with_history(capsule, RefHistory::default())
+    leaf_with_history(capsule, RefHistory::default(), None)
 }
 
-fn leaf_with_history(capsule: Capsule, history: RefHistory) -> Result<CapsuleRun> {
+fn leaf_with_history(
+    capsule: Capsule,
+    history: RefHistory,
+    bundle: Option<crab_metadata::capsule_protocol::RunBundle>,
+) -> Result<CapsuleRun> {
     let members = match capsule_member_oids(&capsule) {
         Ok(member_oids) => Some(member_oids),
         Err(WriteError::GitLocator(_)) => None,
         Err(error) => return Err(error),
     };
-    Ok(CapsuleRun::linked_leaf(capsule, members, history)?)
+    Ok(CapsuleRun::linked_leaf(capsule, members, history, bundle)?)
 }
 
 /// Initialize a capsule-protocol repository with one unborn generation-zero root.
@@ -325,6 +330,7 @@ impl PinnedGitRoot {
         transaction: &CapsuleTransaction,
         capsule: Capsule,
         captured: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
+        git_dir: Option<&std::path::Path>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<()> {
         if cancel.is_cancelled() || !self.live() {
@@ -335,13 +341,14 @@ impl PinnedGitRoot {
                 "expected one unplanned ref update".into(),
             ));
         }
-        let (snapshots, run) = prepare_leaf(
+        let (snapshots, run, window) = prepare_leaf(
             &self.layout,
             &self.root,
             transaction,
             capsule,
             captured,
             None,
+            git_dir.filter(|_| self.grant.is_some()),
         )
         .await?;
         let snapshot = snapshots
@@ -373,6 +380,7 @@ impl PinnedGitRoot {
             head.candidate
                 .set_direct_grant(Some((grant.nonce, grant.scope.clone())));
         }
+        let local = window.and_then(|window| window.remember(&run));
         {
             let path = self.layout.capsule_path(run.hash());
             let bytes = run.bytes().clone();
@@ -404,6 +412,9 @@ impl PinnedGitRoot {
                 .store(false, std::sync::atomic::Ordering::Release);
         }
         let (head, etag) = result?;
+        if let Some(local) = local {
+            let _ = local.await;
+        }
         if !self.live() {
             verify_ref_epoch(&self.layout, &self.root).await?;
         } else {
@@ -656,14 +667,21 @@ async fn prepare_leaf(
     capsule: Capsule,
     push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
     recent: Option<&CommittedActivations>,
-) -> Result<(Vec<RefHeadSnapshot>, CapsuleRun)> {
+    git_dir: Option<&std::path::Path>,
+) -> Result<(Vec<RefHeadSnapshot>, CapsuleRun, Option<bundle::Window>)> {
     validate_capsule_binding(base, transaction, &capsule)?;
     let (snapshots, history) =
         capture_heads(router, base, transaction, push_ref_head_bases, recent).await?;
     // Leaf authentication scans the full payload. Keep lease renewal and
     // other async work schedulable while encoding a large publication.
-    let run = tokio::task::spawn_blocking(move || leaf_with_history(capsule, history)).await??;
-    Ok((snapshots, run))
+    let window = git_dir.and_then(|dir| bundle::Window::new(dir, &snapshots, &capsule));
+    let (run, window) = tokio::task::spawn_blocking(move || {
+        let copies = window.as_ref().and_then(|window| window.collect(&history));
+        let run = leaf_with_history(capsule, history, copies)?;
+        Ok::<_, WriteError>((run, window))
+    })
+    .await??;
+    Ok((snapshots, run, window))
 }
 
 /// Bind predecessor pages before the server seals a streamed pack.
@@ -770,13 +788,14 @@ async fn prepare_with_activations(
     recent: Option<&CommittedActivations>,
 ) -> Result<PreparedCapsulePublication> {
     let transaction_id = transaction.id()?;
-    let (snapshots, run) = prepare_leaf(
+    let (snapshots, run, _) = prepare_leaf(
         router,
         &base,
         transaction,
         capsule,
         push_ref_head_bases,
         recent,
+        None,
     )
     .await?;
     let refs = successors(

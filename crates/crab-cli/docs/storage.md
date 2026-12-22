@@ -90,13 +90,33 @@ the evidence on reuse. For a single advertised ref, small visibility
 sections can share one read across header and full-section verification.
 Read admission and mutable discovery still contact storage.
 
-In addition to that range cache, direct fetches and applied repacks can
-reuse an authenticated capsule for history, Git metadata and pack data.
-Each operation admits up to 64 MiB of read-ahead, including cache overhead,
-for capsules up to 1 MiB each. This
-reduces requests on long runs of small pushes. A selective read can transfer
-extra bytes. Larger capsules retain range reads. The cache expires with the
-operation and never supplies mutable refs or credentials.
+### Fetch pending updates before a checkpoint
+
+Eligible standalone Git-only pushes with a branch grant can include a compressed
+bundle of predecessor runs in the same immutable upload. The writer uses a
+disposable file named `crab-bundle-window` in the common Git directory.
+It holds at most 8 MiB. For runs larger than 1 MiB, only the authenticated
+footer can be cached to locate older runs. Missing or stale local bytes
+never trigger a history download to build a bundle.
+The normal conditional ref update still publishes one new transaction.
+
+Bundles can increase upload bytes and tail latency. Crab groups the first
+120 updates after a checkpoint into groups of at most 18, then uses three
+groups of 42 and groups of 63 thereafter. The push after each group can
+carry up to 4 MiB compressed and 6 MiB expanded. A bundle never includes
+another bundle. A fetch between bundles still reads the newest individual
+updates. Independent writers, oversized packs and cold local caches can
+reduce coverage. There is no fixed upper bound of 30 requests per fetch.
+
+Direct fetches can reuse verified runs up to 5 MiB each. Applied repacks read
+the originals and use a 1 MiB threshold. Each operation admits up to 64 MiB
+of read-ahead including cache overhead. Selective reads can transfer extra
+bytes. Larger runs retain range reads. The cache expires with the operation
+and never supplies mutable refs or credentials.
+
+**Install readers with bundle support before using a bundle writer.**
+Earlier linked readers reject an extended run footer. The original runs stay
+authoritative for checkpointing, audit and garbage collection.
 
 **Use matching tools on every writer and reader.** The root envelope
 `CRBROOT2` identifies linked format 2. The unreleased flat format 2 and

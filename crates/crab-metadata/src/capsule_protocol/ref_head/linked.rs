@@ -9,7 +9,7 @@ const MAX_LEAVES: usize = MAX_CAPSULE_REF_FRONTIER * super::super::MAX_CAPSULES_
 
 /// Ordered predecessor pages included in one immutable publication.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefHistory(BTreeMap<String, Vec<CapsulePointer>>);
+pub struct RefHistory(pub(in crate::capsule_protocol) BTreeMap<String, Vec<CapsulePointer>>);
 
 impl RefHistory {
     pub(in crate::capsule_protocol) fn is_empty(&self) -> bool {
@@ -113,6 +113,7 @@ async fn page(
                 .ok_or_else(|| corrupt("truncated history page"))?;
             let mut control =
                 CapsuleRunControl::decode_footer(bytes.slice(offset as usize..), leaf)?;
+            control.retain_bundle(layout).await?;
             let runs = control
                 .history
                 .0
