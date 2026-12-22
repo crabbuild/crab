@@ -1757,6 +1757,41 @@ async fn duplicate_only_suffix_can_be_consolidated() {
 }
 
 #[tokio::test]
+async fn merges_that_recreate_a_listed_pack_keep_one_entry() {
+    let (layout, _) = empty_fixture().await;
+    // Pushing the same commit again under another name stores the same pack.
+    let publish = async |names: std::ops::Range<u32>| {
+        for name in names {
+            publish_blobs(&layout, &[(&format!("{name:02}"), b"same content")]).await;
+        }
+    };
+    let maintain = async || {
+        crab_remote::checkpoint::maintain_capsule_repository(
+            &layout,
+            1,
+            LIMIT,
+            u64::MAX,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    };
+    publish(0..2).await;
+    maintain().await;
+    assert_eq!(view(&layout).await.git_pack_count(), 1);
+    // More copies than one checkpoint may list make it merge them again.
+    publish(2..66).await;
+    let after = checkpoint(&layout).await;
+    assert_eq!(after.layered_checkpoint().unwrap().sources().len(), 1);
+    verify_git_blobs(
+        &layout,
+        &after,
+        &[("00", b"same content"), ("65", b"same content")],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn bounded_overlap_consolidation_preserves_cold_bytes_without_reading_stable_sources() {
     let (layout, observations) = empty_fixture().await;
     let stable = (0..8192_u32)

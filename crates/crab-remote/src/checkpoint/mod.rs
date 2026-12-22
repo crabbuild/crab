@@ -809,21 +809,21 @@ fn existing_sources(view: &crab_read::capsule_protocol::CapsuleRepositoryView) -
 fn checkpoint_sources(
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
 ) -> Vec<PackSourceDescriptor> {
-    let mut sources = Vec::new();
-    let mut source_hashes = BTreeSet::new();
-    if let Some(existing) = view.layered_checkpoint() {
-        for source in existing.sources() {
-            if source_hashes.insert(source.object_hash().to_owned()) {
-                sources.push(source.clone());
-            }
-        }
-    }
-    for source in view.capsule_run_sources() {
-        if source_hashes.insert(source.object_hash().to_owned()) {
-            sources.push(source.clone());
-        }
-    }
+    let existing = view
+        .layered_checkpoint()
+        .map_or(&[][..], LayeredCheckpoint::sources);
+    unique_sources(existing.iter().chain(view.capsule_run_sources()).cloned())
+}
+
+/// Keep the first entry of each source, so delta bases stay before their users.
+fn unique_sources(
+    sources: impl IntoIterator<Item = PackSourceDescriptor>,
+) -> Vec<PackSourceDescriptor> {
+    let mut listed = BTreeSet::new();
     sources
+        .into_iter()
+        .filter(|source| listed.insert(source.object_hash().to_owned()))
+        .collect()
 }
 
 /// Repack one bounded group of neighbouring sources in a published checkpoint.
@@ -1116,6 +1116,8 @@ async fn merge_sources(
         merged.member_oids.extend(group.member_oids);
         merged.work = merged.work.combine(group.work)?;
     }
+    // Repeated pushes of one commit can merge into a pack that is listed already.
+    merged.sources = unique_sources(merged.sources);
     Ok(merged)
 }
 
