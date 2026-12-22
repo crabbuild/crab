@@ -236,12 +236,17 @@ pub(super) fn reserve(
     };
     // The private merge publication will observe the default branch even
     // for repositories with no previous dispatch or workflow registry.
-    ledger.registry.get_or_insert_with(|| Registry {
+    let registry = ledger.registry.get_or_insert_with(|| Registry {
         epoch: policy.epoch,
         generation: 0,
         head: None,
         workflows: BTreeMap::new(),
     });
+    // The approval names the current owner. A Cell that missed its restore
+    // would pause this event and never publish the merge.
+    if registry.epoch < policy.epoch {
+        registry.published(policy.epoch, None);
+    }
     ledger.queued += 1;
     ctx.put_document(STATE, &ledger)?;
     pending.arm(ctx, ctx.now_ms())

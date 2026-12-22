@@ -4582,9 +4582,10 @@ A deletion gives the repository a new epoch that nobody owns. Each executor
 host stops driving its jobs once its catalog lists the deletion, so their
 leases end. A deleted repository refuses Git publications, so its pending
 events, requests and source removals cannot finish. The worker reports the
-deletion once, and the Repository Cell stops waking for this work. A restore
-keeps the epoch and resumes the work as after a transfer. Logs, artifacts and
-caches need no publication and expire on schedule.
+deletion, and the Repository Cell stops waking for this work. A restore keeps
+the epoch and resumes the work as after a transfer. If that report is lost, the
+next Git publication or approved pull request event repeats it. Logs, artifacts
+and caches need no publication and expire on schedule.
 
 A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
 publishes independent orphan histories for source and definition in one

@@ -925,6 +925,33 @@ fn deleted(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     Ok(())
 }
 
+// Nobody has started a run here, so no registry can pause the refresh.
+fn unregistered(ctx: &mut Transaction<'_>) -> Result<()> {
+    let pull = open(ctx)?;
+    let push = capture(ctx, 'c', None)?;
+    refresh::published(ctx, push, &transaction())?;
+    ctx.delete_document(&pull::key(latest(ctx, &pull)?))?;
+    let mut ledger = state(ctx)?.unwrap();
+    ledger.registry = None;
+    ctx.put_document(STATE, &ledger)?;
+    publication::Deleted::execute(ctx, 2)?;
+    assert!(refresh::due(ctx)?.is_none());
+    Ok(())
+}
+
+// The report of a restore got lost. The approval of its owner must resume the
+// Cell, or this event would wait for the next push.
+fn approved(ctx: &mut Transaction<'_>) -> Result<()> {
+    let mut ledger = state(ctx)?.unwrap();
+    ledger.registry.as_mut().unwrap().epoch = 0;
+    ledger.deleted = 1;
+    ctx.put_document(STATE, &ledger)?;
+    assert!(paused(ctx)?);
+    open(ctx)?;
+    assert_eq!(deadline(ctx)?, Some(ctx.now_ms()));
+    Ok(())
+}
+
 fn request(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<Binding> {
     let binding = Binding {
         repository,
@@ -1171,6 +1198,8 @@ pub(in crate::cells::repository) enum Case {
     Released,
     Transferred,
     Deleted,
+    Unregistered,
+    Approved,
 }
 
 impl Case {
@@ -1223,6 +1252,8 @@ impl Mutation for Exercise {
             Case::Released => released(ctx, repository)?,
             Case::Transferred => transferred(ctx, repository)?,
             Case::Deleted => deleted(ctx, repository)?,
+            Case::Unregistered => unregistered(ctx)?,
+            Case::Approved => approved(ctx)?,
         }
         // Discard the runs before their alarm can deliver them.
         Ok(MutationResult::Rejected(()))
@@ -1344,6 +1375,16 @@ async fn a_transfer_fences_the_runs_and_approval_of_the_former_owner() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deletion_pauses_git_work_until_the_repository_has_an_owner() {
     exercise(Case::Deleted).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_ends_a_refresh_that_no_registry_can_pause() {
+    exercise(Case::Unregistered).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_event_resumes_a_cell_that_missed_its_restore() {
+    exercise(Case::Approved).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -286,6 +286,11 @@ pub(crate) struct Sweep {
     at: i64,
 }
 
+pub(super) fn discard(ctx: &Transaction<'_>) -> Result<()> {
+    ctx.delete_document(SWEEP)?;
+    Ok(())
+}
+
 pub(super) fn active(ctx: &Transaction<'_>) -> Result<Option<Uuid>> {
     Ok(ctx.document::<Sweep>(SWEEP)?.map(|s| s.id))
 }

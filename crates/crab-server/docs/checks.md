@@ -1074,8 +1074,9 @@ stops its Actions work.
 | Private source refs | Stay until a restore, then are removed on their usual schedule |
 | Cache, log or artifact | Is removed on its usual schedule |
 
-A restore starts a new ownership epoch, as a transfer does. Runs from before
-the deletion are no longer listed, and executor approvals need a new signature.
+A deletion starts a new ownership epoch, as a transfer does. A restore keeps
+that epoch. Runs from before the deletion are no longer listed, and executor
+approvals need a new signature.
 
 #### Workflow artifacts
 

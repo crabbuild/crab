@@ -527,11 +527,10 @@ async fn finish_rejoin(
             })
             .map(|record| (record.id, record.ownership_epoch))
             .collect();
-        server
-            .install_catalog(document)
-            .await
-            .map_err(|error| Error::RepositorySetup(Box::new(error)))?;
+        let installed = server.install_catalog(document).await;
+        // The catalog holds the restore even if this host cannot load it yet.
         action_sources::claim(server, owned);
+        installed.map_err(|error| Error::RepositorySetup(Box::new(error)))?;
     }
     Ok(accepted)
 }

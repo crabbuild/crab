@@ -103,6 +103,9 @@ impl Mutation for Deleted {
         if let Some(mut ledger) = state(ctx)?.filter(|ledger| ledger.epoch() < epoch) {
             ledger.deleted = epoch;
             ctx.put_document(STATE, &ledger)?;
+            // No later owner continues this refresh. It can exist without the
+            // registry that pauses other work, so it would wake this Cell.
+            refresh::discard(ctx)?;
             schedule(ctx)?;
         }
         Ok(MutationResult::Success(()))
@@ -110,7 +113,7 @@ impl Mutation for Deleted {
 }
 
 impl Registry {
-    fn published(&mut self, epoch: u32, snapshot: Option<Snapshot>) {
+    pub(super) fn published(&mut self, epoch: u32, snapshot: Option<Snapshot>) {
         if epoch != self.epoch {
             self.workflows.clear();
             self.epoch = epoch;

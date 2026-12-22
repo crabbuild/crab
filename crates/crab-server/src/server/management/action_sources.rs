@@ -134,13 +134,13 @@ async fn pause(server: &Server, id: Uuid) -> Result<()> {
 
 /// Tells these Repository Cells their ownership epoch after a transfer or a
 /// restore. The catalog has changed already and can name many private forks,
-/// so no request waits for this. A Cell that misses it learns the same epoch
-/// from its next Git publication.
+/// so neither a request nor a shutdown waits for this. A Cell that misses it
+/// learns the same epoch from its next Git publication or approved event.
 pub(crate) fn claim(server: &Server, owned: Vec<(Uuid, u32)>) {
     let Some(cells) = server.cells() else {
         return;
     };
-    server.receives.spawn(async move {
+    let claims = async move {
         let cells = &cells;
         stream::iter(owned)
             .for_each_concurrent(8, |(id, epoch)| async move {
@@ -153,7 +153,11 @@ pub(crate) fn claim(server: &Server, owned: Vec<(Uuid, u32)>) {
                 }
             })
             .await;
-    });
+    };
+    let stop = server.cancellation.clone();
+    server
+        .receives
+        .spawn(stop.run_until_cancelled_owned(claims));
 }
 
 async fn settle_capture(server: &Server, pending: Unconfirmed) -> Result<()> {

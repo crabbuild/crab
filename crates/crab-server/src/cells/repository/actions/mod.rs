@@ -50,7 +50,6 @@ struct State {
     registry: Option<Registry>,
     // The epoch under which the catalog lists this repository as deleted. A
     // restore keeps it, and moves the registry there as a transfer does.
-    #[serde(default)]
     deleted: u32,
 }
 
