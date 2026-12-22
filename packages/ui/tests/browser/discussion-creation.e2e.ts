@@ -327,6 +327,14 @@ test("a YAML template validates required answers and posts the rendered issue bo
                   },
                   {
                     type: "textarea",
+                    attributes: {
+                      label: "Summary",
+                      description: "Describe the failure.",
+                    },
+                    validations: { required: true },
+                  },
+                  {
+                    type: "textarea",
                     attributes: { label: "Logs", render: "text" },
                     validations: { required: true },
                   },
@@ -369,6 +377,17 @@ test("a YAML template validates required answers and posts the rendered issue bo
     exact: true,
   });
   await expect(submit).toBeDisabled();
+  await expect(
+    page.getByRole("status").filter({ hasText: "to create this issue" }),
+  ).toHaveText("Complete Summary, Logs, Confirmation to create this issue.");
+  // Markdown answers get their own editor; code-rendered answers stay plain.
+  const summary = page.getByRole("textbox", { name: "Summary (required)" });
+  await expect(summary).toHaveAccessibleDescription(/^Describe the failure\./);
+  await expect(page.getByRole("tab", { name: "Preview" })).toHaveCount(1);
+  await summary.fill("**Broken** after upgrade");
+  await page.getByRole("tab", { name: "Preview" }).click();
+  await expect(page.locator(".editor-preview strong")).toHaveText("Broken");
+  await page.getByRole("tab", { name: "Write" }).click();
   await page
     .getByRole("textbox", { name: "Logs (required)" })
     .fill("a ``` fenced fragment");
@@ -378,6 +397,7 @@ test("a YAML template validates required answers and posts the rendered issue bo
     .getByRole("checkbox", { name: "I reviewed the guide Required" })
     .check();
   await page.reload();
+  await expect(summary).toHaveValue("**Broken** after upgrade");
   await expect(
     page.getByRole("textbox", { name: "Logs (required)" }),
   ).toHaveValue("a ``` fenced fragment");
@@ -393,7 +413,7 @@ test("a YAML template validates required answers and posts the rendered issue bo
     page.getByRole("button", { name: "Retry original submission" }),
   ).toBeVisible();
   expect(state.writes[0].body).toBe(
-    "### Logs\n\n````text\na ``` fenced fragment\n````\n\n### Environments\n\nWeb\n\n### Confirmation\n\n- [x] I reviewed the guide",
+    "### Summary\n\n**Broken** after upgrade\n\n### Logs\n\n````text\na ``` fenced fragment\n````\n\n### Environments\n\nWeb\n\n### Confirmation\n\n- [x] I reviewed the guide",
   );
 });
 

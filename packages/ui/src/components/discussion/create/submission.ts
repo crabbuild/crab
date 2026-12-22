@@ -1,4 +1,4 @@
-import type { AttachmentIntent } from "../attachment-draft";
+import type { AttachmentDraft, AttachmentIntent } from "../attachment-draft";
 import { RequestIdentity } from "@/lib/request-lifetime";
 import { useContext, useMemo, useRef, useState } from "react";
 import { endpoint, type Repository } from "@/lib/api";
@@ -239,25 +239,33 @@ export function useCreateSubmission<
       /* Current form stays exportable if storage is denied. */
     }
   }
-  return {
-    submit,
-    draft: record.draft,
-    updateDraft,
-    attachments: {
+  // Every editor in one draft shares a single upload manifest, so the submit
+  // guard sees placeholders whichever text field they were dropped into.
+  function attachmentDraft(
+    write: (draft: Draft, text: string) => Draft,
+  ): AttachmentDraft {
+    return {
       owner: attachmentScope,
       items: record.attachments ?? [],
-      save: (body: string, attachments: AttachmentIntent[]) => {
+      save: (text: string, attachments: AttachmentIntent[]) => {
         if (current.current.attempt || current.current.completed)
           throw new Error(
             "The saved discussion submission is locked. Review its outcome before changing attachments.",
           );
         persist({
           ...current.current,
-          draft: { ...current.current.draft, body },
+          draft: write(current.current.draft, text),
           attachments,
         });
       },
-    },
+    };
+  }
+  return {
+    submit,
+    draft: record.draft,
+    updateDraft,
+    attachments: attachmentDraft((draft, body) => ({ ...draft, body })),
+    attachmentDraft,
     completed: record.completed,
     attempt: record.attempt,
     recoveredCompletion: recoveredCompletion.current,

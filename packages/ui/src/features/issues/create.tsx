@@ -12,6 +12,7 @@ import { useCreateSubmission } from "@/components/discussion/create/submission";
 import type { Issue } from "./model";
 import { CreationRecoveryNotice } from "@/components/discussion/create/recovery-notice";
 import type { IssueTemplate } from "./templates";
+import type { Draft } from "@/components/discussion/create/storage";
 import type { MilestoneChoice } from "@/features/milestones/choices";
 import {
   FinishIssueCreation,
@@ -19,10 +20,11 @@ import {
   type IssueSettings,
 } from "./creation-settings";
 import {
-  completeForm,
   formMarkdown,
   initialAnswers,
+  missingFields,
   TemplateFields,
+  type Answer,
 } from "./template-fields";
 
 export function NewIssue({
@@ -82,6 +84,18 @@ export function NewIssue({
   const { template, answers, settings } = issueDraft;
   const fields =
     template?.content.format === "form" ? template.content.fields : undefined;
+  const missing = fields
+    ? [...(title.trim() ? [] : ["Title"]), ...missingFields(fields, answers)]
+    : [];
+  const setAnswer = (draft: Draft, index: number, answer: Answer): Draft => ({
+    ...draft,
+    issue: {
+      ...draft.issue!,
+      answers: draft.issue!.answers.map((value, position) =>
+        position === index ? answer : value,
+      ),
+    },
+  });
   const setTitle = (title: string) =>
     creation.updateDraft((current) => ({ ...current, title }));
   const setBody = (body: string) =>
@@ -133,15 +147,14 @@ export function NewIssue({
               fields={fields}
               answers={answers}
               onAnswer={(index, answer) =>
-                creation.updateDraft((current) => ({
-                  ...current,
-                  issue: {
-                    ...current.issue!,
-                    answers: current.issue!.answers.map((value, position) =>
-                      position === index ? answer : value,
-                    ),
-                  },
-                }))
+                creation.updateDraft((current) =>
+                  setAnswer(current, index, answer),
+                )
+              }
+              attachmentDraft={(index) =>
+                creation.attachmentDraft((current, text) =>
+                  setAnswer(current, index, text),
+                )
               }
               disabled={creation.locked}
             />
@@ -164,8 +177,7 @@ export function NewIssue({
         onReview={creation.review}
         onSubmit={(event) => {
           event.preventDefault();
-          if (!creation.recovering && fields && !completeForm(fields, answers))
-            return;
+          if (!creation.recovering && missing.length) return;
           const input = {
             title,
             body: fields ? formMarkdown(fields, answers) : body,
@@ -175,6 +187,11 @@ export function NewIssue({
           void creation.submit(input);
         }}
       >
+        {missing.length > 0 && !creation.recovering && (
+          <p className="issue-form-missing" role="status">
+            Complete {missing.join(", ")} to create this issue.
+          </p>
+        )}
         <Button variant="outline" asChild>
           <Link href={repoHref(repo, { view: "issues" })}>Cancel</Link>
         </Button>
@@ -184,7 +201,7 @@ export function NewIssue({
             creation.pending ||
             creation.rejected ||
             !title.trim() ||
-            Boolean(fields && !completeForm(fields, answers))
+            missing.length > 0
           }
         >
           {creation.pending
