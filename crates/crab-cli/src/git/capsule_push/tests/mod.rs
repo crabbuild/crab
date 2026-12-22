@@ -196,6 +196,25 @@ fn commit(repository: &Path, contents: &str) -> String {
     git(repository, &["rev-parse", "HEAD"])
 }
 
+/// The incoming range as a set: neither side promises an order.
+fn commit_range(database: &gix_odb::Handle, tip: &str, base: &str) -> Option<BTreeSet<String>> {
+    direct_commit_range(
+        database,
+        tip,
+        base,
+        &mut Vec::new(),
+        &CancellationToken::new(),
+    )
+    .map(|range| range.iter().map(ToString::to_string).collect())
+}
+
+fn rev_list(repository: &Path, tip: &str, base: &str) -> BTreeSet<String> {
+    git(repository, &["rev-list", tip, &format!("^{base}")])
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
 async fn publish_ref_edits_with_visibility(
     layout: &crab_storage::StoreLayout<crab_storage::Store>,
     git_dir: &Path,
@@ -647,10 +666,9 @@ fn direct_parent_proves_fast_forward() {
 
     // This side branch forked before the excluded child. Its parent must
     // not be packed as newly introduced history.
-    let commits = direct_commit_range(&objects, &merge, &child, &mut Vec::new()).unwrap();
     assert_eq!(
-        commits.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        [merge.clone(), second_parent.clone()]
+        commit_range(&objects, &merge, &child),
+        Some(BTreeSet::from([merge.clone(), second_parent.clone()]))
     );
     assert!(has_direct_parent(&objects, &child, &merge));
     assert!(has_direct_parent(&objects, &second_parent, &merge));
@@ -661,7 +679,7 @@ fn direct_parent_proves_fast_forward() {
 }
 
 #[test]
-fn merge_range_excludes_history_reached_through_an_older_second_parent() {
+fn merge_ranges_match_git_across_nested_and_distant_forks() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();
     git(repo, &["init", "-b", "main"]);
@@ -679,24 +697,19 @@ fn merge_range_excludes_history_reached_through_an_older_second_parent() {
     };
     let shared = child(&root, "once");
     let old = merge(&child(&root, "main"), &shared);
+    // An older merge already published the first commit of this side branch.
     let tip = merge(&old, &child(&shared, "twice"));
+    // A first-parent shortcut would omit the nested second parent's objects.
+    let nested = merge(&old, &merge(&shared, &child(&root, "nested")));
+    let distant = (0..17).fold(old.clone(), |base, _| child(&base, "next"));
+    let late = merge(&distant, &shared);
     let database = local_objects(&repo.join(".git")).unwrap();
-    let range = |to: &str, from: &str| direct_commit_range(&database, to, from, &mut Vec::new());
-    let expected = git(repo, &["rev-list", &tip, &format!("^{old}")]);
-    assert_eq!(
-        range(&tip, &old)
-            .unwrap()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-        expected.lines().collect::<Vec<_>>()
-    );
-    // A merge on the incoming side must be walked by Git. A first-parent
-    // shortcut here would silently omit the nested second parent's objects.
-    let nested = merge(&shared, &child(&root, "nested"));
-    assert!(range(&merge(&old, &nested), &old).is_none());
-    let distant = (0..17).fold(old, |base, _| child(&base, "next"));
-    assert!(range(&merge(&distant, &shared), &distant).is_none());
+    for (to, from) in [(&tip, &old), (&nested, &old), (&late, &distant)] {
+        assert_eq!(
+            commit_range(&database, to, from),
+            Some(rev_list(repo, to, from))
+        );
+    }
 }
 
 #[test]
@@ -2280,6 +2293,7 @@ async fn single_ref_successor_extends_committed_multi_ref_history() {
 }
 
 mod policy;
+mod range;
 
 #[tokio::test]
 async fn multi_ref_visibility_preparation_preserves_exact_shared_replacements_and_small_deltas() {
@@ -2770,18 +2784,10 @@ fn small_pack_includes_merge_side_history_and_declines_hidden_pointers() {
         git(repo, &["checkout", "-B", "main", &first]);
         git(repo, &["merge", "--no-ff", "-m", "merge", label]);
         let tip = git(repo, &["rev-parse", "HEAD"]);
-        let range = direct_commit_range(
-            &local_objects(&repo.join(".git")).unwrap(),
-            &tip,
-            &first,
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let database = local_objects(&repo.join(".git")).unwrap();
         assert_eq!(
-            range.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            git(repo, &["rev-list", &tip, &format!("^{first}")])
-                .lines()
-                .collect::<Vec<_>>()
+            commit_range(&database, &tip, &first),
+            Some(rev_list(repo, &tip, &first))
         );
         let mut objects = Some(small_pack::Objects::default());
         let cancel = CancellationToken::new();

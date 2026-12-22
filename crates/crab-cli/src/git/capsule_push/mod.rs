@@ -1,8 +1,9 @@
 //! Canonical protocol-v2 Git push path.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use crab_staging::StagingAreaReadOnly;
@@ -2076,20 +2077,37 @@ fn inspect_generated_part(
 #[error("local Git object exceeds the native candidate probe bound")]
 struct OversizedProbeObject;
 
-// Only a fully verified cut of the prior history can replace rev-list.
-// Speculative reads stay bounded even when a merge has many parents.
+// Commits to read before leaving a range to Git. A Kubernetes merge whose side
+// branch forked long ago needs about 600.
+const MAX_RANGE_COMMITS: usize = 1024;
+
+// List the commits that `tip` reaches and `excluded` does not, or return `None`
+// to ask Git. Every commit is verified. As in `git rev-list`, skewed dates can
+// keep a commit the remote already has; they can never drop a new one.
 fn direct_commit_range(
     database: &gix_odb::Handle,
     tip: &str,
     excluded: &str,
     buffer: &mut Vec<u8>,
+    cancel: &CancellationToken,
 ) -> Option<Vec<gix_hash::ObjectId>> {
     use gix_hash::ObjectId;
 
+    const INCOMING: u8 = 1;
+    const EXCLUDED: u8 = 2;
+
+    struct Commit {
+        date: i64,
+        parents: Vec<ObjectId>,
+        sides: u8,
+    }
+
     let tip = ObjectId::from_hex(tip.as_bytes()).ok()?;
     let base = ObjectId::from_hex(excluded.as_bytes()).ok()?;
-    let mut parents = |oid: ObjectId| {
-        if oid != tip && database.try_header(&oid).ok()??.size > 64 * 1024 {
+    let mut load = |oid: ObjectId| {
+        if cancel.is_cancelled()
+            || (oid != tip && database.try_header(&oid).ok()??.size > 64 * 1024)
+        {
             return None;
         }
         let object = database.try_find(&oid, buffer).ok()??;
@@ -2097,65 +2115,98 @@ fn direct_commit_range(
             return None;
         }
         let commit = gix_object::CommitRef::from_bytes(object.data, gix_hash::Kind::Sha1).ok()?;
-        let mut parents = commit.parents();
-        let first = parents.next()?;
-        let second = parents.next();
-        parents.next().is_none().then_some((first, second))
+        Some(Commit {
+            date: commit.committer().ok()?.seconds(),
+            parents: commit.parents().collect(),
+            sides: 0,
+        })
     };
-    let (first, side) = parents(tip)?;
-    if side.is_some() && first != base {
-        return None;
-    }
-    let mut commits = vec![tip];
-    let mut next = side.unwrap_or(first);
-    if next == base {
-        return Some(commits);
-    }
-    // Everything before the first merge on this spine has just one parent.
-    // Older first parents can prove exclusions, but cannot enter the result.
-    let mut linear = true;
-    let mut spine = Vec::new();
-    for _ in 0..16 {
-        spine.push(next);
-        let Some((parent, other)) = parents(next) else {
+    // A commit on a straight line to `base` cannot be one of its ancestors.
+    // Most pushes end here after one read, whatever their dates say.
+    let mut line = Vec::new();
+    let mut next = tip;
+    while next != base && line.len() < 16 {
+        let [parent] = load(next)?.parents[..] else {
             break;
         };
-        linear &= other.is_none();
-        if linear {
-            commits.push(next);
-        }
+        line.push(next);
         next = parent;
-        if next == base && linear {
-            return Some(commits);
-        }
-        if !linear && side.is_none() {
-            return None;
-        }
     }
-    side?;
-    // Follow BOTH parents of every old merge until every path meets the
-    // spine. An earlier intersection can exclude a previously merged side tip.
-    // Any unproven edge or a fork past the linear prefix requires Git.
-    let mut pending = vec![base];
-    let mut seen = BTreeSet::new();
-    let mut fork = spine.len();
-    while let Some(oid) = pending.pop() {
-        if let Some(position) = spine.iter().position(|id| *id == oid) {
-            fork = fork.min(position);
-        } else if seen.insert(oid) {
-            if seen.len() > 16 {
-                return None;
+    if next == base {
+        return Some(line);
+    }
+    // Otherwise mark ancestors of both ends, newest first. A parent is no newer
+    // than its child, so once every queued commit is older than each incoming
+    // one, no path from `base` can still reach an incoming commit.
+    let mut commits = BTreeMap::<ObjectId, Commit>::new();
+    let mut queue = BinaryHeap::new();
+    let mut oldest = i64::MAX;
+    let mut edges = vec![(tip, INCOMING), (base, EXCLUDED)];
+    loop {
+        for (oid, sides) in edges.drain(..) {
+            if !commits.contains_key(&oid) {
+                if commits.len() == MAX_RANGE_COMMITS {
+                    return None;
+                }
+                commits.insert(oid, load(oid)?);
             }
-            let (parent, other) = parents(oid)?;
-            pending.push(parent);
-            pending.extend(other);
+            let commit = commits.get_mut(&oid)?;
+            if commit.sides | sides != commit.sides {
+                commit.sides |= sides;
+                if commit.sides == INCOMING {
+                    oldest = oldest.min(commit.date);
+                }
+                queue.push((commit.date, oid));
+            }
         }
+        let Some((_, oid)) = queue.pop().filter(|(date, _)| *date >= oldest) else {
+            break;
+        };
+        let commit = commits.get(&oid)?;
+        edges.extend(commit.parents.iter().map(|parent| (*parent, commit.sides)));
     }
-    if fork >= commits.len() {
-        return None;
-    }
-    commits.truncate(fork + 1);
-    Some(commits)
+    commits.retain(|_, commit| commit.sides == INCOMING);
+    Some(commits.into_keys().collect())
+}
+
+// Lookups in flight while warming one depth of a push. They wait for the disk
+// rather than a CPU; a cold external SSD got no faster beyond eight.
+const WARM_LOOKUPS: usize = 8;
+
+// Touch the index and delta-chain pages of `oids` together, so the verified
+// reads that follow wait for a cold disk once instead of once per object.
+// Nothing found here is used, and a failure only costs that head start.
+fn warm_objects(
+    database: &gix_odb::Handle,
+    oids: &[gix_hash::ObjectId],
+    cancel: &CancellationToken,
+) {
+    let next = AtomicUsize::new(0);
+    let warm = |database: gix_odb::Handle| {
+        while let Some(oid) = oids.get(next.fetch_add(1, Ordering::Relaxed)) {
+            // The walk ends at its first missing or unreadable object. In a
+            // partial clone, looking for the others would rescan the packs.
+            if cancel.is_cancelled() || !matches!(database.try_header(oid), Ok(Some(_))) {
+                next.store(oids.len(), Ordering::Relaxed);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let helpers = (1..oids.len().min(WARM_LOOKUPS))
+            .filter_map(|_| {
+                let database = database.clone();
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || warm(database))
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        if !helpers.is_empty() {
+            warm(database.clone());
+        }
+        for helper in helpers {
+            let _ = helper.join();
+        }
+    });
 }
 
 // Literal evidence classifies native-pointer-shaped blobs. A pack bounded by
@@ -2187,10 +2238,12 @@ fn incoming_native_candidates(
         *objects = None;
     }
     let commits = if let ([update], [excluded]) = (updates, excluded)
-        && let Some(commits) = direct_commit_range(database, &update.new_sha, excluded, &mut buffer)
+        && let Some(commits) =
+            direct_commit_range(database, &update.new_sha, excluded, &mut buffer, cancel)
     {
         commits
     } else {
+        check_cancelled(cancel)?;
         // Walk every incoming commit, including side parents. First-parent
         // differences alone at the merge tip can omit entire side trees.
         // A tag naming a tree or blob does not peel to a commit; Git's refusal
@@ -2247,6 +2300,7 @@ fn incoming_native_candidates(
                 data: object.data.to_vec(),
             }))
         },
+        &mut |oids| warm_objects(database, oids, cancel),
         || cancel.is_cancelled(),
         |oid, object| {
             if let Some(pack) = objects

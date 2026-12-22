@@ -136,16 +136,20 @@ pub fn introduced_pointer_blobs(
     read: &mut dyn FnMut(&ObjectId) -> Result<Option<BaseObject>, SourceError>,
     cancelled: impl Fn() -> bool,
 ) -> Result<BTreeMap<ObjectId, u64>, IntentError> {
-    visit_introduced_objects(commits, limits, read, cancelled, |_, _| {})
+    visit_introduced_objects(commits, limits, read, &mut |_| {}, cancelled, |_, _| {})
 }
 
 /// Report the commits and changed trees and blobs inspected by
 /// [`introduced_pointer_blobs`]. Ignore repeated visits by identity.
 /// Only a successful complete walk against a visible parent proves coverage.
+///
+/// `prefetch` names the trees and blobs of one depth before `read` asks for
+/// them. It may warm storage or do nothing; only `read` supplies bytes.
 pub fn visit_introduced_objects(
     commits: &[ObjectId],
     limits: GraphLimits,
     read: &mut dyn FnMut(&ObjectId) -> Result<Option<BaseObject>, SourceError>,
+    prefetch: &mut dyn FnMut(&[ObjectId]),
     cancelled: impl Fn() -> bool,
     mut visit: impl FnMut(ObjectId, &BaseObject),
 ) -> Result<BTreeMap<ObjectId, u64>, IntentError> {
@@ -160,8 +164,9 @@ pub fn visit_introduced_objects(
         bytes: 0,
     };
     let mut pointers = BTreeMap::new();
-    let mut blobs = HashSet::new();
-    let mut trees = HashSet::new();
+    let mut seen_blobs = HashSet::new();
+    let mut seen_trees = HashSet::new();
+    let mut trees = Vec::with_capacity(commits.len());
     for commit in commits {
         let object = walk.object(*commit, Some(Kind::Commit))?;
         visit(*commit, &object);
@@ -172,12 +177,33 @@ pub fn visit_introduced_objects(
             }
             None => None,
         };
-        let mut pending = vec![(tree, previous)];
-        while let Some((tree, previous)) = pending.pop() {
-            // Changed attributes clear `previous`: an equal tree is unchanged.
-            if previous == Some(tree) || !trees.insert((tree, previous)) {
-                continue;
+        trees.push((tree, previous));
+    }
+    let mut blobs = Vec::new();
+    // Walk whole depths across all commits. Each depth is known before its
+    // first read, so cold storage costs one wait per depth, not one per object.
+    loop {
+        // Changed attributes clear `previous`: an equal tree is unchanged.
+        trees.retain(|&(tree, previous)| {
+            previous != Some(tree) && seen_trees.insert((tree, previous))
+        });
+        if trees.is_empty() && blobs.is_empty() {
+            return Ok(pointers);
+        }
+        let depth = trees
+            .iter()
+            .flat_map(|&(tree, previous)| std::iter::once(tree).chain(previous))
+            .chain(blobs.iter().copied())
+            .collect::<Vec<_>>();
+        prefetch(&depth);
+        for oid in blobs.drain(..) {
+            let blob = walk.object(oid, Some(Kind::Blob))?;
+            visit(oid, &blob);
+            if matches!(crate::classify(&blob.data), crate::PointerKind::Crab(_)) {
+                pointers.insert(oid, blob.data.len() as u64);
             }
+        }
+        for (tree, previous) in std::mem::take(&mut trees) {
             let current = walk.object(tree, Some(Kind::Tree))?;
             visit(tree, &current);
             let current = entries(tree, &current.data)?;
@@ -213,18 +239,13 @@ pub fn visit_introduced_objects(
                     let before = before
                         .filter(|before| before.mode.is_tree())
                         .map(|before| before.oid.to_owned());
-                    pending.push((oid, before));
-                } else if !entry.mode.is_commit() && blobs.insert(oid) {
-                    let blob = walk.object(oid, Some(Kind::Blob))?;
-                    visit(oid, &blob);
-                    if matches!(crate::classify(&blob.data), crate::PointerKind::Crab(_)) {
-                        pointers.insert(oid, blob.data.len() as u64);
-                    }
+                    trees.push((oid, before));
+                } else if !entry.mode.is_commit() && seen_blobs.insert(oid) {
+                    blobs.push(oid);
                 }
             }
         }
     }
-    Ok(pointers)
 }
 
 fn commit_roots(
