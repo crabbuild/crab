@@ -3197,6 +3197,103 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
     h.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn run_reads_reject_a_grant_revoked_after_the_request_was_admitted() {
+    use axum::{
+        Extension,
+        extract::{Path, Query, State},
+    };
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
+    std::fs::write(
+        path.join(".github/workflows/ci.yml"),
+        "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo hello}]}}\n",
+    )
+    .unwrap();
+    git::success(path, &["add", "."]).await;
+    git::success(path, &["commit", "-m", "ci"]).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+    let commit = git::success(path, &["rev-parse", "HEAD"]).await;
+    let accepted: Value = h
+        .write(
+            Method::POST,
+            &format!("{ROUTE}/ci.yml/dispatch"),
+            &alice,
+            json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id: uuid::Uuid = serde_json::from_value(accepted["run"]["key"]["run"].clone()).unwrap();
+
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let headers = [(header::COOKIE, bob.parse().unwrap())]
+        .into_iter()
+        .collect();
+    let repo = h.server.repositories.values()[0].clone();
+    let session = h.server.auth.as_ref().unwrap().principal(&headers).await;
+    // A request in flight keeps the principal that the HTTP boundary admitted.
+    let admitted = crate::app::membership(&h.server, &session, &repo)
+        .await
+        .unwrap()
+        .principal
+        .scoped_to_repository(Some(repo.id));
+    let read = async || {
+        let state = || State(h.server.clone());
+        let reader = || Extension(admitted.clone());
+        let all = json!({});
+        let list = super::history(
+            state(),
+            reader(),
+            Path(("team".into(), "private".into())),
+            Query(serde_json::from_value(all.clone()).unwrap()),
+        )
+        .await
+        .map(drop);
+        let detail = super::run(
+            state(),
+            reader(),
+            Path(("team".into(), "private".into(), id)),
+            Query(serde_json::from_value(all).unwrap()),
+        )
+        .await
+        .map(drop);
+        [list, detail]
+    };
+    assert!(read().await.iter().all(Result::is_ok));
+    let members = repo
+        .config
+        .members
+        .iter()
+        .filter(|member| member.subject != "bob-id")
+        .cloned()
+        .collect();
+    h.server
+        .catalog()
+        .unwrap()
+        .set_members("team", "private", members, true)
+        .await
+        .unwrap();
+    for outcome in read().await {
+        assert!(matches!(outcome, Err(crate::app::Error::NotFound)));
+    }
+    h.close().await;
+}
+
 async fn check_submission_receipts(
     h: &Harness,
     alice: &str,

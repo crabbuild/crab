@@ -659,6 +659,22 @@ pub(super) struct AttemptQuery {
     attempt: Option<u32>,
 }
 
+// Loading a run crosses other Cells while grants can change. The route table
+// and the admitted principal both outlive a revocation, so reread durable
+// membership before exposing what was loaded.
+async fn reauthorize(
+    server: &Server,
+    principal: &Principal,
+    path: &(String, String),
+    repo: &Repository,
+) -> Result<app::Membership> {
+    let current = app::repository(server, principal, path)?;
+    if current.id != repo.id || current.ownership_epoch != repo.ownership_epoch {
+        return Err(Error::NotFound);
+    }
+    app::membership(server, principal, &current).await
+}
+
 async fn load_attempt(
     cell: &crate::cells::RepositoryCell,
     repo: &Repository,
@@ -739,14 +755,8 @@ pub(super) async fn logs(
         .read(&repo, key)
         .await
         .map_err(Error::Cell)?;
-    let current = app::repository(&server, &principal, &path)?;
-    if current.id != repo.id
-        || current.ownership_epoch != repo.ownership_epoch
-        || !app::membership(&server, &principal, &current)
-            .await?
-            .principal
-            .can_write(repo.id)
-    {
+    let member = reauthorize(&server, &principal, &path, &repo).await?;
+    if !member.principal.can_write(repo.id) {
         return Err(Error::Forbidden);
     }
     let now = crate::cells::unix_now_ms().map_err(Error::Cell)?;
@@ -793,14 +803,10 @@ pub(super) async fn artifact(
         ()=cancel.cancelled()=>return Err(Error::CellUnavailable),
         result=tokio::time::timeout_at(deadline,record.read(&repo,key))=>result.map_err(|_|Error::CellUnavailable)?.map_err(Error::Cell)?,
     };
-    let current = app::repository(&server, &principal, &path)?;
-    if current.id != repo.id
-        || current.ownership_epoch != repo.ownership_epoch
-        || record.expires_ms <= crate::cells::unix_now_ms().map_err(Error::Cell)?
-    {
+    if record.expires_ms <= crate::cells::unix_now_ms().map_err(Error::Cell)? {
         return Err(Error::NotFound);
     }
-    app::membership(&server, &principal, &current).await?;
+    reauthorize(&server, &principal, &path, &repo).await?;
     // Verify the complete archive before sending headers, then retain the
     // transfer charge until the reader finishes or disconnects.
     let size = body.len();
@@ -969,10 +975,7 @@ pub(super) async fn history(
     } else {
         return Err(Error::CellUnavailable);
     }
-    let current = app::repository(&server, &principal, &path)?;
-    if current.id != repo.id || current.ownership_epoch != repo.ownership_epoch {
-        return Err(Error::NotFound);
-    }
+    reauthorize(&server, &principal, &path, &repo).await?;
     Ok(Json(value).into_response())
 }
 
@@ -984,40 +987,43 @@ pub(super) async fn run(
 ) -> Result<Json<Value>> {
     let path = (owner, name);
     let repo = app::repository(&server, &principal, &path)?;
-    // The Repository and ActionRun snapshots can straddle a handoff.
-    // Recheck the authorized path after each read before exposing its data.
-    let check_owner = || {
-        let current = app::repository(&server, &principal, &path)?;
-        if current.id != repo.id || current.ownership_epoch != repo.ownership_epoch {
-            return Err(Error::NotFound);
-        }
-        Ok(())
-    };
-    let cell = app::repository_cell(&server, &repo)?;
-    let entry = load_attempt(&cell, &repo, id, query.attempt).await?;
-    let actor = portraits(&server, &principal, std::slice::from_ref(&entry.actor))
+    // The Repository and ActionRun snapshots can straddle a handoff or a
+    // revocation. Every status leaves through the same recheck.
+    let value = inspect_run(&server, &principal, &repo, id, query.attempt).await?;
+    reauthorize(&server, &principal, &path, &repo).await?;
+    Ok(Json(value))
+}
+
+async fn inspect_run(
+    server: &Server,
+    principal: &Principal,
+    repo: &Repository,
+    id: Uuid,
+    attempt: Option<u32>,
+) -> Result<Value> {
+    let cell = app::repository_cell(server, repo)?;
+    let entry = load_attempt(&cell, repo, id, attempt).await?;
+    let actor = portraits(server, principal, std::slice::from_ref(&entry.actor))
         .await
         .pop();
-    check_owner()?;
     if entry.phase() == "check_limit" {
-        return Ok(Json(json!({
+        return Ok(json!({
             "actor":actor, "revision":entry.revision, "run":entry.run, "status":entry.phase(), "source":entry.source, "execution_enabled":false
-        })));
+        }));
     }
     let superseded_by = entry.superseded_by();
     if entry.cancelling() {
-        return Ok(Json(
+        return Ok(
             json!({"actor":actor,"revision":entry.revision,"run":entry.run,"status":"cancelling","superseded_by":superseded_by,"execution_enabled":false}),
-        ));
+        );
     }
     if entry.pending {
-        return Ok(Json(
+        return Ok(
             json!({"actor":actor,"revision":entry.revision,"run":entry.run,"status":"pending","execution_enabled":entry.run.enrollment.is_some()}),
-        ));
+        );
     }
     let target = Address::ActionRun(entry.run.key);
     let view = app::query_output(cell.client.query::<Inspect>(target, None, entry.run).await)?;
-    check_owner()?;
     let reserved_jobs: Vec<_> = view
         .jobs
         .iter()
@@ -1033,12 +1039,12 @@ pub(super) async fn run(
         .map(|(_, job)| &job.id)
         .collect();
     let pending = view.status == "queued" && !entry.permitted.is_subset(&view.permits);
-    Ok(Json(json!({
+    Ok(json!({
         "actor":actor, "run":view.run, "status":view.status, "superseded_by":superseded_by,
         "jobs":view.jobs, "timings":entry.timings, "revision":entry.revision, "reused_jobs":view.reused_jobs,"finished_ms":entry.finished_ms,"artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
         "executor_jobs":executor_jobs, "source":entry.source,
         "execution_enabled":view.run.enrollment.is_some()
-    })))
+    }))
 }
 
 #[cfg(test)]
