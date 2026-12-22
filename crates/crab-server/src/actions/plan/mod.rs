@@ -47,8 +47,10 @@ pub(crate) struct Concurrency {
 }
 
 impl Plan {
-    pub(crate) fn bind_identity(&mut self, key: crate::cells::actions::Key) {
+    pub(crate) fn bind_identity(&mut self, key: crate::cells::actions::Key, commit: &str) {
         self.github.extend([
+            ("sha".into(), Value::from(commit)),
+            ("workspace".into(), Value::from(runtime::WORKSPACE)),
             ("run_id".into(), Value::from(key.run_id())),
             ("run_attempt".into(), Value::from(key.attempt.to_string())),
         ]);
@@ -67,7 +69,6 @@ impl Plan {
                     "ref_name".into(),
                     Value::from(reference.trim_start_matches("refs/")),
                 ),
-                ("sha".into(), Value::from(commit)),
                 ("event.action".into(), Value::from("checks_requested")),
                 ("event.merge_group.head_sha".into(), Value::from(commit)),
                 ("event.merge_group.head_ref".into(), Value::from(reference)),
@@ -84,7 +85,6 @@ impl Plan {
                 "ref_name".into(),
                 Value::from(format!("{}/merge", pull.number)),
             ),
-            ("sha".into(), Value::from(commit)),
             ("event.action".into(), Value::from(pull.activity.name())),
             ("event.number".into(), Value::from(pull.number)),
             (
@@ -118,6 +118,9 @@ impl Plan {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Job {
+    // Copy the definition location into display metadata before signing.
+    #[serde(skip)]
+    pub definition_line: usize,
     pub id: String,
     workflow: String,
     runner: String,
@@ -256,7 +259,8 @@ fn run_options(options: &Fields, scope: &condition::Context<'_>) -> Check<()> {
         return Err("unsupported shell");
     }
     if let Some(v) = options.get("working-directory")
-        && !scope.resolve(v)?.as_str().is_some_and(checkout_path)
+        && let Some(path) = scope.template(v)?
+        && path.as_str().and_then(run_directory).is_none()
     {
         return Err("invalid working directory");
     }
@@ -310,6 +314,20 @@ fn checkout_path(path: &str) -> bool {
         && path
             .split('/')
             .all(|part| !part.is_empty() && part != ".." && !part.eq_ignore_ascii_case(".git"))
+}
+
+fn workspace_directory(path: &str) -> bool {
+    checkout_path(path)
+        && path.len() <= 512
+        && path.split('/').count() <= 16
+        && path.split('/').all(|part| part.len() <= 255)
+}
+
+// Only the sandbox workspace may prefix an absolute working directory.
+// Keep the command protocol relative so the collector checks every component.
+fn run_directory(path: &str) -> Option<&str> {
+    let path = runtime::relative_to(path, runtime::WORKSPACE).unwrap_or(path);
+    workspace_directory(path).then_some(path)
 }
 
 pub(crate) fn artifact_path(path: &str) -> bool {
@@ -416,6 +434,12 @@ fn steps(
                     // These inputs can depend on the admitted attempt or
                     // previous steps. The transfer revalidates expanded values.
                     match (name, key.as_str()) {
+                        ("upload-artifact", "retention-days") => {
+                            if let Some(value) = scope.template(&raw)? {
+                                artifact::retention_days(&value)?;
+                            }
+                            continue;
+                        }
                         ("upload-artifact" | "download-artifact", "name") => {
                             if let Some(value) = scope.template(&raw)?
                                 && !value.as_str().is_some_and(artifact::valid_name)
@@ -443,11 +467,6 @@ fn steps(
                             if matches!(value.as_str(), Some("ignore" | "warn" | "error")) => {}
                         ("upload-artifact", "include-hidden-files")
                             if value.is_boolean() || value == "true" || value == "false" => {}
-                        ("upload-artifact", "retention-days")
-                            if value
-                                .as_u64()
-                                .or_else(|| value.as_str()?.parse().ok())
-                                .is_some_and(|d| d <= 30) => {}
                         ("upload-artifact" | "download-artifact", _) => {
                             return Err("unsupported artifact input");
                         }
@@ -457,7 +476,7 @@ fn steps(
                             }
                         }
                         ("checkout", "path") => {
-                            if !value.as_str().is_some_and(checkout_path) {
+                            if !value.as_str().is_some_and(workspace_directory) {
                                 return Err("invalid checkout path");
                             }
                         }
@@ -612,18 +631,30 @@ fn build(
                 "unsupported runner label" => {
                     "Select ubuntu-latest or ubuntu-24.04 for every matrix leg."
                 }
-                "action absent from catalog" | "action revision absent from catalog" => {
-                    "Select a revision in the installed action catalog."
+                "invalid output reference" => {
+                    "Check the step ID in steps.<id>.outputs.<name> or declare the job in needs before using needs.<job>.outputs.<name>."
+                }
+                "expected a pinned action" => {
+                    "Use owner/action@revision from the server catalog. Local step actions and Docker URLs are unsupported."
+                }
+                "action absent from catalog" => {
+                    "Ask the administrator for a Crab Server release that supports this action. Crab never downloads missing actions from GitHub."
+                }
+                "action revision absent from catalog" => {
+                    "The action is available, but this revision is missing. Ask the administrator to check support for the exact tag or commit before retrying."
                 }
                 "invalid persist-credentials" => "Set persist-credentials to true or false.",
-                "invalid checkout path" => {
-                    "Use a relative workspace path without empty, .. or .git components. Omit path for a root checkout."
+                "invalid checkout path" | "invalid working directory" => {
+                    "Use a relative workspace directory up to 512 bytes and 16 components. Avoid empty, .. or .git components and names over 255 bytes."
                 }
                 "missing artifact name" | "invalid artifact name" => {
                     "Use one artifact name of up to 128 bytes. Downloads require a name from this run."
                 }
                 "invalid artifact path" | "missing artifact path" => {
                     "Use a workspace or runner.temp path without .. or .git. Uploads allow up to 16 lines with *, ** and ! exclusions under one root. Downloads require a single directory."
+                }
+                "invalid artifact retention" => {
+                    "Use a whole number of days from 1 to 30, or 0 for the 30-day default."
                 }
                 "unsupported artifact input" => {
                     "Use name and path. Uploads also accept if-no-files-found, include-hidden-files and retention-days (0 to 30)."
@@ -714,9 +745,11 @@ impl Builder<'_> {
             inputs::resolve(on, "workflow_dispatch", args)?
         };
         if prefix.is_empty() {
-            let name = doc
-                .get("name")
-                .map_or(Ok(path), |v| v.as_str().ok_or("invalid workflow name"))?;
+            let name = doc.get("name").map_or(Ok(path), |v| {
+                v.as_str()
+                    .filter(|s| !s.contains('\0') && s.len() <= 16 * 1024)
+                    .ok_or("invalid workflow name")
+            })?;
             self.plan
                 .github
                 .insert("workflow".into(), Value::from(name));
@@ -958,6 +991,7 @@ impl Builder<'_> {
                         self.plan.job_groups.insert(self.plan.jobs.len(), policy);
                     }
                     self.plan.jobs.push(Job {
+                        definition_line: location.line,
                         id,
                         workflow: path.into(),
                         runner: runner.into(),

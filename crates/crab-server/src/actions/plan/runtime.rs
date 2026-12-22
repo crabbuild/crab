@@ -9,9 +9,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-// This fixed path is created inside each fresh Linux sandbox by shell.cjs.
-// It must not depend on an observation or a workflow environment override.
+// shell.cjs creates both roots in each fresh Linux sandbox. Neither
+// may depend on observations or workflow environment overrides.
+pub(super) const WORKSPACE: &str = "/tmp/job/workspace";
 pub(super) const RUNNER_TEMP: &str = "/tmp/job/temp";
+
+// Match a whole directory component before resolving a sandbox path.
+pub(super) fn relative_to<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    match path.strip_prefix(root)? {
+        "" | "/" => Some("."),
+        rest => rest.strip_prefix('/'),
+    }
+}
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -82,8 +91,8 @@ impl Observation {
                 .and_then(Value::as_str)
                 .ok_or("expected hashFiles pattern")?;
             let (pattern, include) = raw.strip_prefix('!').map_or((raw, true), |p| (p, false));
-            let pattern = pattern
-                .strip_prefix("./")
+            let pattern = relative_to(pattern, WORKSPACE)
+                .or_else(|| pattern.strip_prefix("./"))
                 .or_else(|| pattern.strip_prefix('/'))
                 .unwrap_or(pattern);
             if !super::checkout_path(pattern) {
@@ -121,11 +130,16 @@ impl Observation {
 #[derive(Serialize)]
 pub(crate) struct Instruction {
     pub step: Option<Fields>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_env: Option<Fields>,
     id: Option<String>,
     pub count: usize,
     file_suffixes: Option<BTreeSet<String>>,
     #[serde(skip)]
     pub output_files: bool,
+    // Static labels stay on the host and never enter the command manifest.
+    #[serde(skip)]
+    pub labels: Vec<String>,
 }
 
 impl Plan {
@@ -139,9 +153,6 @@ impl Plan {
             let Ok((doc, _)) = source::parse(source, &mut None) else {
                 return false;
             };
-            if !doc["defaults"]["run"]["working-directory"].is_null() {
-                return false;
-            }
             // Matrix legs have the same step definitions but can inherit
             // different permissions through reusable workflow calls.
             for group in self.groups.iter().filter(|g| !g.call) {
@@ -160,6 +171,29 @@ impl Plan {
         true
     }
 
+    // Project only documented fields. A complete event can contain private
+    // metadata and must never become part of the shell environment.
+    fn job_environment(&self, name: &str) -> Fields {
+        let mut env = Fields::from_iter([("GITHUB_JOB".into(), Value::from(name))]);
+        for key in [
+            "event_name",
+            "ref",
+            "ref_name",
+            "run_id",
+            "run_attempt",
+            "sha",
+            "workflow",
+        ] {
+            if let Some(value) = self.github.get(key) {
+                env.insert(
+                    format!("GITHUB_{}", key.to_ascii_uppercase()),
+                    value.clone(),
+                );
+            }
+        }
+        env
+    }
+
     pub(crate) fn prepare_step(
         &self,
         changes: &BTreeMap<usize, Change>,
@@ -168,41 +202,64 @@ impl Plan {
         runtime: &Observation,
     ) -> Check<Instruction> {
         let mut prepared = None;
-        let states = self.walk(changes, |i, name, scope| {
-            if i == job {
-                let source = self
-                    .sources
-                    .get(&self.jobs[i].workflow)
-                    .ok_or("missing workflow")?;
-                let (doc, _) = source::parse(source, &mut None)?;
-                let job = &doc["jobs"][name];
-                let step = prepare(&doc, job, index, scope, runtime)?;
-                if step
-                    .as_ref()
-                    .and_then(|s| s.get("uses"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|v| v.starts_with("actions/checkout@"))
-                    && !self.jobs[i].contents_read
-                {
-                    return Err("checkout requires contents read permission");
+        let states = self.walk(
+            changes,
+            |i, name, scope| {
+                if i == job {
+                    let source = self
+                        .sources
+                        .get(&self.jobs[i].workflow)
+                        .ok_or("missing workflow")?;
+                    let (doc, _) = source::parse(source, &mut None)?;
+                    let job = &doc["jobs"][name];
+                    let step = prepare(&doc, job, index, scope, runtime)?;
+                    if step
+                        .as_ref()
+                        .and_then(|s| s.get("uses"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| v.starts_with("actions/checkout@"))
+                        && !self.jobs[i].contents_read
+                    {
+                        return Err("checkout requires contents read permission");
+                    }
+                    let steps = job["steps"].as_array().ok_or("missing steps")?;
+                    let consumer = steps.get(index + 1).unwrap_or(&job["outputs"]);
+                    prepared = Some(Instruction {
+                        // Bind defaults even when the first step is skipped.
+                        github_env: (index == 0).then(|| self.job_environment(name)),
+                        file_suffixes: condition::hash_suffixes(consumer),
+                        step,
+                        id: job["steps"][index]["id"].as_str().map(str::to_owned),
+                        output_files: job["outputs"].as_object().is_some_and(|outputs| {
+                            outputs
+                                .values()
+                                .filter_map(Value::as_str)
+                                .any(|s| s.to_ascii_lowercase().contains("hashfiles"))
+                        }),
+                        labels: steps
+                            .iter()
+                            .map(|step| {
+                                ["name", "uses", "id"]
+                                    .iter()
+                                    .find_map(|&key| {
+                                        step[key].as_str().map(str::trim).filter(|value| {
+                                            !value.is_empty() && !value.contains("${{")
+                                        })
+                                    })
+                                    .unwrap_or("Run shell command")
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(100)
+                                    .collect()
+                            })
+                            .collect(),
+                        count: steps.len(),
+                    });
                 }
-                let steps = job["steps"].as_array().ok_or("missing steps")?;
-                let consumer = steps.get(index + 1).unwrap_or(&job["outputs"]);
-                prepared = Some(Instruction {
-                    file_suffixes: condition::hash_suffixes(consumer),
-                    step,
-                    id: job["steps"][index]["id"].as_str().map(str::to_owned),
-                    output_files: job["outputs"].as_object().is_some_and(|outputs| {
-                        outputs
-                            .values()
-                            .filter_map(Value::as_str)
-                            .any(|s| s.to_ascii_lowercase().contains("hashfiles"))
-                    }),
-                    count: steps.len(),
-                });
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+            |_, _| {},
+        )?;
         if states.get(job) != Some(&"queued") {
             return Err("job is not runnable");
         }
@@ -214,25 +271,23 @@ fn supported_job(job: &Value, read: bool) -> bool {
     let Some(steps) = job["steps"].as_array() else {
         return false;
     };
-    if !job["defaults"]["run"]["working-directory"].is_null() || !(1..=8).contains(&steps.len()) {
+    if !(1..=8).contains(&steps.len()) {
         return false;
     }
-    steps.iter().enumerate().all(|(index, step)| {
-        step["working-directory"].is_null()
-            && match step["uses"].as_str() {
-                None => step["run"].is_string(),
-                Some(name) if name.starts_with("actions/checkout@") => {
-                    read && index == 0 && step["with"]["path"].is_null()
-                }
-                Some(name) => {
-                    name.starts_with("actions/setup-node@")
-                        || matches!(
-                            name,
-                            "actions/upload-artifact@v4" | "actions/download-artifact@v4"
-                        )
-                }
+    steps
+        .iter()
+        .enumerate()
+        .all(|(index, step)| match step["uses"].as_str() {
+            None => step["run"].is_string(),
+            Some(name) if name.starts_with("actions/checkout@") => read && index == 0,
+            Some(name) => {
+                name.starts_with("actions/setup-node@")
+                    || matches!(
+                        name,
+                        "actions/upload-artifact@v4" | "actions/download-artifact@v4"
+                    )
             }
-    })
+        })
 }
 
 fn prepare(
@@ -316,6 +371,14 @@ fn prepare(
         for value in args.values_mut() {
             *value = context.resolve(value)?;
         }
+    }
+    // A previous step can supply the directory only after admission.
+    if let Some(path) = result.get_mut("working-directory") {
+        let relative = path
+            .as_str()
+            .and_then(super::run_directory)
+            .ok_or("invalid working directory")?;
+        *path = Value::from(relative);
     }
     if let Some(cmd) = result.get_mut("run") {
         let script = condition::text(cmd)?;

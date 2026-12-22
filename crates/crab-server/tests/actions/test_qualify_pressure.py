@@ -1,6 +1,7 @@
 """Exercise the qualification deadline without a privileged container host."""
 
 import io
+from itertools import count
 import os
 from pathlib import Path
 import subprocess
@@ -17,7 +18,7 @@ class Pressure(unittest.TestCase):
     def setUp(self):
         scratch = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, TMPDIR=scratch))
-        self.enterContext(patch.object(pressure, "stalls", side_effect=[0, 1000]))
+        self.enterContext(patch.object(pressure, "stalls", side_effect=count(0, 1000)))
         self.binary = Path(scratch) / "probe"
         self.binary.write_text("#!/bin/sh\nexec sleep 0.25\n")
         self.binary.chmod(0o700)
@@ -91,9 +92,7 @@ class Pressure(unittest.TestCase):
             pressure.main()
         inventory.assert_not_called()
 
-    def test_push_filter_executes_only_the_opt_in_http_test(self):
-        args = ["qualify_pressure.py", str(self.binary), "--profile", "push-filter"]
-        self.enterContext(patch.object(sys, "argv", args))
+    def test_opt_in_profiles_execute_only_the_selected_opt_in_test(self):
         self.enterContext(patch.object(pressure, "inventory", return_value=(set(), set())))
         self.binary.write_text(
             '#!/bin/sh\n'
@@ -102,22 +101,32 @@ class Pressure(unittest.TestCase):
             'while [ ! -e "$TMPDIR/synced" ]; do sleep 0.01; done\n'
         )
         synced = self.binary.with_name("synced")
-        with patch.object(os, "fdatasync", lambda _: synced.touch(), create=True):
-            self.assertEqual(pressure.main(), 0)
-        self.assertEqual(self.binary.with_name("args").read_text().splitlines(), [
-            "--ignored", "--exact", pressure.PUSH_FILTER, "--test-threads=1", "--nocapture",
-        ])
+        for profile, case in [
+            ("push-filter", "api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit"),
+            ("rerun", "api::actions::tests::signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_separate"),
+            ("compute-pids", "host::compute_runner_retires_at_pid_limit"),
+            ("compute-burst", "host::compute_runner_retires_after_pid_burst"),
+            ("compute-guarded", "host::compute_runner_preserves_runtime_headroom"),
+            ("spool", "host::exited_jobs_hold_both_output_slots_until_retirement"),
+        ]:
+            args = ["qualify_pressure.py", str(self.binary), "--profile", profile]
+            with self.subTest(profile=profile), patch.object(sys, "argv", args):
+                with patch.object(os, "fdatasync", lambda _: synced.touch(), create=True):
+                    self.assertEqual(pressure.main(), 0)
+                synced.unlink()
+                self.assertEqual(self.binary.with_name("args").read_text().splitlines(), [
+                    "--ignored", "--exact", case, "--test-threads=1", "--nocapture",
+                ])
 
-    def test_push_filter_rejects_an_unignored_test_before_docker_access(self):
-        args = ["qualify_pressure.py", "probe", "--profile", "push-filter"]
-        self.enterContext(patch.object(sys, "argv", args))
-        self.enterContext(patch.object(subprocess, "check_output", side_effect=[
-            f"{pressure.PUSH_FILTER}: test\n", "",
-        ]))
+    def test_opt_in_profiles_reject_an_unignored_test_before_docker_access(self):
         inventory = self.enterContext(patch.object(pressure, "inventory"))
-        with self.assertRaisesRegex(SystemExit, "ignored"):
-            pressure.main()
-        inventory.assert_not_called()
+        for profile, case in pressure.OPT_IN_PROBES.items():
+            args = ["qualify_pressure.py", "probe", "--profile", profile]
+            with self.subTest(profile=profile), patch.object(sys, "argv", args):
+                with patch.object(subprocess, "check_output", side_effect=[f"{case}: test\n", ""]):
+                    with self.assertRaisesRegex(SystemExit, "ignored"):
+                        pressure.main()
+                inventory.assert_not_called()
 
     def test_timeout_reports_stranded_resources_without_removing_them(self):
         self.enterContext(patch.object(sys, "argv", ["qualify_pressure.py", "probe", "--profile", "compute-2"]))

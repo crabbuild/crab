@@ -44,8 +44,15 @@ impl Delete {
                 .map(|cursor| action_logs::path(&repo, self.key, job, cursor))
                 .collect(),
         };
+        // The provider retries transport failures and the ActionRun alarm
+        // owns redelivery. A second retry loop here can outlive the alarm's
+        // acknowledgement window and stall unrelated source work.
+        let store = repo.store.with_retry_policy(crab_storage::RetryPolicy {
+            max_attempts: 1,
+            ..crab_storage::RetryPolicy::DEFAULT
+        });
         for target in &paths {
-            match repo.store.delete(target).await {
+            match store.delete(target).await {
                 Ok(()) | Err(crab_storage::StorageError::NotFound { .. }) => {}
                 Err(error) => return Err(Error::sdk(error)),
             }

@@ -25,7 +25,9 @@ function collect(step, ttl = 60000, following = [], source, file_suffixes) {
                 sha256: source.sha256 ?? createHash("sha256").update(pack).digest("hex") };
         }
         const first = { step, file_suffixes, id: step?.id, count: following.length + 1,
-            run_id: "12345", run_attempt: "2", source, log_lines: ["approved"] };
+            github_env: { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
+                GITHUB_REF: "refs/heads/topic", GITHUB_EVENT_NAME: "push", GITHUB_JOB: "build" },
+            source, log_lines: ["approved"] };
         const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" } });
         return spawnSync(process.execPath, ["-e", collector, input], {
             env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir },
@@ -36,6 +38,38 @@ function collect(step, ttl = 60000, following = [], source, file_suffixes) {
     }
 }
 
+function decode(text) {
+    const page = JSON.parse(text);
+    const log = page.chunk ?? page.log;
+    for (const stream of [log.stdout, log.stderr]) {
+        if (Array.isArray(stream.lines)) {
+            assert.deepEqual(stream.lines, []);
+            continue;
+        }
+        const { epoch, data } = stream.lines;
+        assert.ok(epoch > 0 && epoch <= Date.now());
+        const bytes = Buffer.from(data, "base64");
+        assert.equal(bytes.length % 5, 0);
+        stream.lines = [];
+        let last = 0;
+        for (let offset = 0; offset < bytes.length; offset += 5) {
+            const tick = bytes.readUInt32LE(offset + 1);
+            assert.ok(tick >= last);
+            last = tick;
+            stream.lines.push(bytes[offset] === 255 ? null : bytes[offset]);
+        }
+    }
+    return page;
+}
+
+test("complete lines carry independent times across reads", () => {
+    const result = collect({run: "echo approved; sleep 0.1; echo hidden"});
+    const data = Buffer.from(JSON.parse(result.stdout).log.stdout.lines.data, "base64");
+    assert.equal(data.length, 10);
+    assert.ok(data.readUInt32LE(6) - data.readUInt32LE(1) >= 50);
+    assert.deepEqual(decode(result.stdout).log.stdout.lines, [0, null]);
+});
+
 test("a tolerated failure preserves outcome and excludes command logs", () => {
     const result = collect({
         id: "build", "continue-on-error": true,
@@ -43,7 +77,7 @@ test("a tolerated failure preserves outcome and excludes command logs", () => {
     });
     assert.equal(result.status, 0);
     assert.equal(result.stderr, "");
-    assert.deepEqual(JSON.parse(result.stdout), {
+    assert.deepEqual(decode(result.stdout), {
         failed: false, env: {}, files: {}, runner: { os: "Linux" },
         log: { part: 0, exit: 23, stdout: {bytes: 11, lines: [null]}, stderr: {bytes: 4, lines: [null]} },
         steps: { build: { outcome: "failure", conclusion: "success", outputs: { name: "value" } } },
@@ -53,7 +87,7 @@ test("a tolerated failure preserves outcome and excludes command logs", () => {
 test("only exact approved lines survive split writes, long lines and partial final lines", () => {
     const result = collect({run: 'printf appro; sleep 0.1; printf "ved\\n"; printf "approved%0200d\\n" 1; printf private >&2'});
     assert.equal(result.status, 0);
-    const { log } = JSON.parse(result.stdout);
+    const { log } = decode(result.stdout);
     assert.deepEqual(log.stdout.lines, [0, null]);
     assert.deepEqual(log.stderr.lines, [null]);
     assert.ok(!result.stdout.includes("private"));
@@ -62,7 +96,7 @@ test("only exact approved lines survive split writes, long lines and partial fin
 test("full pages precede the terminal observation and keep split streams separate", () => {
     const result = collect({run: 'printf secret >&2; for i in {1..600}; do echo approved; done; head -c 2097152 /dev/zero'});
     assert.equal(result.status, 0, result.stderr);
-    const [a, b, end] = result.stdout.trim().split("\n").map(JSON.parse);
+    const [a, b, end] = result.stdout.trim().split("\n").map(decode);
     for (const [part, item] of [a, b].entries()) {
         assert.equal(item.chunk.part, part);
         assert.deepEqual(item.chunk.stdout.lines, Array(256).fill(0));
@@ -79,7 +113,7 @@ test("full pages precede the terminal observation and keep split streams separat
 test("overflow stops collection without publishing a terminal result", () => {
     const result = collect({run: 'for i in {1..2048}; do echo private; done'});
     assert.equal(result.status, 1);
-    const pages = result.stdout.trim().split("\n").map(JSON.parse);
+    const pages = result.stdout.trim().split("\n").map(decode);
     assert.equal(pages.length, 7);
     assert.ok(pages.every(page => page.chunk && !page.log));
     assert.ok(!result.stdout.includes("private"));
@@ -89,7 +123,7 @@ test("the job output budget spans streams and step boundaries", () => {
     const step = {run: "head -c 4194304 /dev/zero; head -c 4194304 /dev/zero >&2"};
     const result = collect(step, 60000, [{step}, {step:{run:"printf x >&2"}}]);
     assert.equal(result.status, 1);
-    const pages = result.stdout.trim().split("\n").map(JSON.parse);
+    const pages = result.stdout.trim().split("\n").map(decode);
     assert.equal(pages.length, 2);
     for (const page of pages) {
         assert.equal(page.log.stdout.bytes, 4194304);
@@ -169,13 +203,70 @@ test("run identity and temporary files are isolated from step overrides and cont
     assert.deepEqual(final.files, {});
 });
 
+test("the first instruction binds job defaults even when its step is skipped", () => {
+    const result = collect(null, 60000, [{ step: {
+        env: { GITHUB_SHA: "fake", GITHUB_REF: "fake", RUNNER_OS: "fake", GITHUB_WORKSPACE: "/fake" },
+        run: 'test "$GITHUB_SHA" = ' + "a".repeat(40) + ' && test "$GITHUB_REF" = refs/heads/topic && ' +
+            'test "$GITHUB_EVENT_NAME" = push && test "$GITHUB_JOB" = build && ' +
+            'test "$RUNNER_OS" = Linux && test "$GITHUB_WORKSPACE" = "$TMPDIR/workspace" && test "$GITHUB_WORKSPACE" -ef "$PWD"',
+    } }]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout.trim().split("\n").at(-1)).failed, false);
+});
+
 test("a skipped step observes an empty workspace", () => {
     const result = collect(null);
     assert.equal(result.status, 0);
     assert.deepEqual(JSON.parse(result.stdout).files, {});
 });
 
+test("shell path additions take effect in later steps, newest first, without entering observations", () => {
+    const result = collect({ env: { GITHUB_PATH: "/untrusted" }, run: [
+        'test ! -s "$GITHUB_PATH"',
+        'test "$GITHUB_PATH" != /untrusted',
+        'mkdir -p "$RUNNER_TEMP/one" "$HOME/.local/bin"',
+        'printf "#!/bin/sh\\necho approved\\n" > "$RUNNER_TEMP/one/probe"',
+        'chmod +x "$RUNNER_TEMP/one/probe"',
+        'printf "%s\\n\\n%s\\n" "$RUNNER_TEMP/one" "$HOME/.local/bin" >> "$GITHUB_PATH"',
+        '! command -v probe',
+    ].join("\n") }, 60000, [
+        { step: null },
+        { step: { run: [
+            'test ! -s "$GITHUB_PATH"',
+            'test "$PATH" = "$HOME/.local/bin:$RUNNER_TEMP/one:/usr/bin:/bin"',
+            'probe',
+            'echo "$RUNNER_TEMP/one" >> "$GITHUB_PATH"',
+        ].join("\n") } },
+        { step: { env: {PATH: "/bin"}, run: 'test "$PATH" = "$RUNNER_TEMP/one:$HOME/.local/bin:/bin"' } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const pages = result.stdout.trim().split("\n").map(decode);
+    assert.equal(pages.length, 4);
+    assert.deepEqual(pages[2].log.stdout.lines, [0]);
+    assert.equal(pages.at(-1).failed, false);
+    assert.ok(!result.stdout.includes(".local/bin"));
+});
+
+test("environment and output files accept delimiters, empty values and literal commands", () => {
+    const result = collect({ id: "set", run: [
+        'printf "note<<marker=1\\nfirst\\n\\nNAME=literal\\nmarker=1\\nempty<<x\\nx\\n" > "$GITHUB_OUTPUT"',
+        'printf "LIST<<end\\r\\none\\r\\ntwo\\r\\nend\\r\\nK=a<<b=c" > "$GITHUB_ENV"',
+    ].join("\n") });
+    assert.equal(result.status, 0, result.stderr);
+    const page = JSON.parse(result.stdout);
+    assert.deepEqual(page.steps.set.outputs, {note: "first\n\nNAME=literal", empty: ""});
+    assert.deepEqual(page.env, {LIST: "one\ntwo", K: "a<<b=c"});
+});
+
 for (const [reason, run, ttl] of [
+    ["unterminated delimiter", 'printf "key<<END\\nvalue\\nend\\n" > "$GITHUB_OUTPUT"'],
+    ["empty delimiter", 'echo "key<<" > "$GITHUB_ENV"'],
+    ["reserved multiline environment", 'printf "NODE_OPTIONS<<E\\na\\nE\\n" > "$GITHUB_ENV"'],
+    ["NUL in multiline output", 'printf "key<<E\\nA\\0B\\nE\\n" > "$GITHUB_OUTPUT"'],
+    ["path with an empty search directory", 'echo "/opt/tools:" > "$GITHUB_PATH"'],
+    ["relative search directory", 'echo "../tools" > "$GITHUB_PATH"'],
+    ["linked path file", 'rm "$GITHUB_PATH"; ln -s "$GITHUB_ENV" "$GITHUB_PATH"'],
+    ["oversized path file", 'printf "/%02048d" 0 > "$GITHUB_PATH"'],
     ["reserved environment variable", 'echo GITHUB_PATH=x > "$GITHUB_ENV"'],
     ["expired lease", "echo too-late", 0],
     ["symlink", "ln -s source link"],
@@ -209,6 +300,48 @@ test("a failed step, a skip and cleanup share one workspace and preserve the fai
     assert.equal(last.steps.cleanup.conclusion, "success");
     assert.deepEqual(last.files, {});
     assert.deepEqual(last.env, { V: "1" });
+});
+
+test("run directories are literal, step-local and relative to the shared workspace", () => {
+    const directory = "ui/app $(false)";
+    const result = collect({ run: "mkdir -p 'ui/app $(false)'" }, 60000, [
+        { id: "inside", step: { "working-directory": "./" + directory, shell: "sh",
+            run: "touch built" } },
+        { id: "outside", step: { run: "test -f 'ui/app $(false)/built'" } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const last = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    assert.equal(last.failed, false);
+    assert.deepEqual(Object.keys(last.files), [directory + "/built"]);
+});
+
+test("missing run directories fail that step without running at the root", () => {
+    const result = collect({ id: "missing", "working-directory": "absent",
+        "continue-on-error": true, run: "touch wrong" }, 60000, [
+        { id: "after", step: { run: "test ! -e wrong && test ! -d absent" } },
+    ]);
+    assert.equal(result.status, 0);
+    const last = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    assert.equal(last.steps.missing.outcome, "failure");
+    assert.equal(last.steps.after.outcome, "success");
+    assert.equal(last.failed, false);
+    assert.deepEqual(last.files, {});
+});
+
+test("only explicit bash enables pipefail", () => {
+    for (const shell of [undefined, "bash", "sh"]) {
+        const result = collect({ shell, run: "false | true" });
+        assert.equal(result.status, 0);
+        assert.equal(JSON.parse(result.stdout).failed, shell === "bash");
+    }
+});
+
+test("invalid run directories cannot launch commands or produce observations", () => {
+    for (const path of ["/", "../temp", "src/.Git", "a//b", "x".repeat(256), "d/".repeat(16) + "d"]) {
+        const result = collect({ "working-directory": path, run: "exit 0" });
+        assert.equal(result.status, 1);
+        assert.equal(result.stdout, "");
+    }
 });
 
 test("a hash filter cannot bypass workspace bounds", () => {
@@ -266,6 +399,15 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         assert.deepEqual(Object.keys(last.files), ["payload"]);
         assert.deepEqual(last.file_suffixes, ["payload"]);
         assert.deepEqual(last.files.payload, [...createHash("sha256").update(fs.readFileSync(join(cwd, "payload"))).digest()]);
+        const nested = collect({ ...checkout, with: { path: "./project/src" } }, 60000, [
+            { ...verify, step: { ...verify.step, "working-directory": "project/src" } },
+            { file_suffixes: ["payload"], step: { run: "test ! -e .git && test -d project/src/.git" } },
+        ], { commit, pack }, []);
+        assert.equal(nested.status, 0, nested.stderr);
+        const restored = JSON.parse(nested.stdout.trim().split("\n").at(-1));
+        assert.equal(restored.failed, false);
+        assert.equal(restored.steps.source.outputs.commit, commit);
+        assert.deepEqual(restored.files, { "project/src/payload": last.files.payload });
         const corrupt = collect(checkout, 60000, [], { commit, pack, sha256: "0".repeat(64) });
         assert.equal(corrupt.status, 1);
         assert.equal(corrupt.stdout, "");

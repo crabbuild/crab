@@ -152,7 +152,7 @@ impl Mutation for Report {
         let id = input.assignment.run.key.run;
         let job = input.assignment.job;
         let permit = ctx
-            .document::<ExecutorPermit>(&permits::receipt_key(id, job))?
+            .document::<ExecutorPermit>(&permits::receipt_key(input.assignment.run.key, job))?
             .ok_or(Error::RequestConflict)?;
         if permit.assignment != input.assignment
             || !matches!(&permit.evidence,
@@ -160,7 +160,9 @@ impl Mutation for Report {
         {
             return Err(Error::RequestConflict);
         }
-        let mut row = Lookup::execute(ctx, id)?.ok_or(Error::RequestConflict)?;
+        let mut row = Lookup::execute(ctx, id)?
+            .filter(|row| row.run == input.assignment.run)
+            .ok_or(Error::RequestConflict)?;
         let lease = row.leases.get(&job).ok_or(Error::RequestConflict)?;
         if row.run.enrollment.is_some()
             && ctx.executor.is_none_or(|e| {

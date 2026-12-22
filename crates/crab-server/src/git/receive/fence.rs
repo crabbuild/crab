@@ -56,6 +56,9 @@ impl Fence {
                 proof.epoch
             }
         };
+        // Both Git and Actions run recovery before acquiring their plan
+        // and ref leases. Wait for any local publisher to finish first.
+        let _turn = super::publish::publication_turn(repo, cancel).await?;
         recover_and_reap(server, repo, epoch, cancel).await?;
         Ok(Some(Self {
             pulls: None,

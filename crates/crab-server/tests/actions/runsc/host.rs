@@ -403,15 +403,33 @@ fn fleet(
 
 #[test]
 fn api_routes_to_runner_and_retires_at_capacity() {
-    split_roles(BASIC);
+    split_roles(BASIC, "node");
 }
 
 #[test]
 fn compute_runner_retires_at_capacity_with_server_deadlines() {
-    split_roles(COMPUTE);
+    split_roles(COMPUTE, "node");
 }
 
-fn split_roles(resources: sandbox::Resources) {
+#[test]
+#[ignore = "requires a dedicated Linux host for PID pressure"]
+fn compute_runner_retires_at_pid_limit() {
+    split_roles(COMPUTE, "tasks");
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux host for burst PID pressure"]
+fn compute_runner_retires_after_pid_burst() {
+    split_roles(COMPUTE, "burst");
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux host for job process limits"]
+fn compute_runner_preserves_runtime_headroom() {
+    split_roles(COMPUTE, "guarded");
+}
+
+fn split_roles(resources: sandbox::Resources, job: &str) {
     let runtime = |threads| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
@@ -461,7 +479,7 @@ fn split_roles(resources: sandbox::Resources) {
             "runner"
         );
         assert_eq!(
-            call(&client, &address, "node", "open").await,
+            call(&client, &address, job, "open").await,
             json!(SandboxFailureKind::Capacity)
         );
         assert_eq!(jobs(&profile.image), id);
@@ -473,7 +491,7 @@ fn split_roles(resources: sandbox::Resources) {
         let result = exercise(
             &client,
             &address,
-            "node",
+            job,
             &profile.image,
             profile.resources.instance,
             logs.path(),
@@ -503,7 +521,7 @@ fn split_roles(resources: sandbox::Resources) {
             serde_json::from_slice::<Value>(&recovered.unwrap()).unwrap(),
             retired
         );
-        result.expect("node qualification failed");
+        result.expect("runner qualification failed");
     });
 }
 
@@ -797,4 +815,117 @@ async fn recover_runner(
     );
     assert_eq!(call(client, address, "cancel", "retire").await, true);
     assert_eq!(call(client, address, "cancel", "charged").await, false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a disposable Linux host with two compute-2 slots"]
+async fn exited_jobs_hold_both_output_slots_until_retirement() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut profile = Profile::load();
+    profile.resources = sandbox::Resources {
+        instance: COMPUTE.instance,
+        slots: 2,
+        memory_bytes: 2 * COMPUTE.memory_bytes,
+    };
+    let mut host = profile
+        .prepare(directory.path(), native::SCRIPT, false)
+        .await;
+    profile.attach_engine(&mut host);
+    let (node, address) = launch(host).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let request = async |name: &str, action: &str| call(&client, &address, name, action).await;
+    let mut retained = Vec::new();
+    for (name, channel) in [("spool-out", "stdout"), ("spool-err", "stderr")] {
+        admit(&client, &address, name).await;
+        let submitted = request(name, "submit").await;
+        let id = submitted["target"]["container_id"].as_str().unwrap();
+        let allocation = check_profile(id, &profile.image, COMPUTE.instance);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let view = request(name, "observe").await;
+                assert_eq!(view["target"], submitted["target"]);
+                if view["state"] == "terminated" {
+                    assert_eq!(view["exit_code"], 0);
+                    assert_eq!(view["cursor"], 0);
+                    assert!(view["position"].as_u64().unwrap() > 0);
+                    println!("{name} retained {} frames", view["position"]);
+                    break;
+                }
+                assert_eq!(view["state"], "running");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        retained.push((name, channel, submitted, allocation));
+    }
+    // Release compute alone. The parent still owns both unread streams.
+    for (_, _, submitted, _) in &retained {
+        let id = submitted["target"]["container_id"].as_str().unwrap();
+        assert_eq!(docker(&["kill", id]), id);
+    }
+    let next = "spool-next";
+    admit(&client, &address, next).await;
+    let refused = async || {
+        assert_eq!(
+            request(next, "submit").await,
+            json!(SandboxFailureKind::Capacity)
+        );
+        let empty = request(next, "observe").await;
+        assert_eq!(empty["revision"], 0);
+        assert!(empty["target"].is_null());
+    };
+    refused().await;
+    let logs = tempfile::tempdir().unwrap();
+    let mut replacement = None;
+    for (name, channel, submitted, allocation) in retained {
+        let replay = request(name, "submit").await;
+        assert_eq!(replay["target"], submitted["target"]);
+        assert_eq!(replay["cursor"], 0);
+        let count = replay["position"].as_u64().unwrap();
+        let mut total = 0;
+        for cursor in 0..count {
+            let frame = request(name, &format!("read/{cursor}")).await;
+            assert_eq!(frame["channel"], channel);
+            let (bytes, ack) = commit_frame(logs.path(), name, cursor + 1, &frame);
+            assert!(!bytes.is_empty() && bytes.iter().all(|&b| b == 0));
+            total += bytes.len();
+            assert_eq!(request(name, &ack).await["sequence"], cursor + 1);
+        }
+        assert_eq!(total, 6 << 20);
+        assert_eq!(request(name, "observe").await["cursor"], count);
+        if replacement.is_none() {
+            // Even a fully acknowledged spool holds its slot until retirement.
+            refused().await;
+        }
+        assert_eq!(request(name, "charged").await, true);
+        assert_eq!(request(name, "retire").await, true);
+        assert_absent(submitted["target"]["container_id"].as_str().unwrap());
+        assert!(!allocation.group.try_exists().unwrap());
+        if replacement.is_none() {
+            // Reuse just the released slot. The other stream must stay readable.
+            let accepted = request(next, "submit").await;
+            let id = accepted["target"]["container_id"].as_str().unwrap();
+            let job = check_profile(id, &profile.image, COMPUTE.instance);
+            assert_eq!(job.host, allocation.host);
+            replacement = Some((id.to_owned(), job));
+        }
+    }
+    let (id, job) = replacement.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while request(next, "observe").await["state"] == "running" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let frame = request(next, "read/0").await;
+    assert_eq!(frame["data"], STANDARD.encode(b"reused\n"));
+    assert_eq!(request(next, "retire").await, true);
+    assert_absent(&id);
+    assert!(!job.group.try_exists().unwrap());
+    stop_local(node, &job.host).await;
 }

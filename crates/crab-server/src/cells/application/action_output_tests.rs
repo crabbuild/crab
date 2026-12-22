@@ -51,6 +51,31 @@ async fn with_storage(check: Check) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn failed_job_retry_never_collects_the_original_artifact() {
+    with_storage(Arc::new(|storage| {
+        Box::pin(async move {
+            storage.transaction_sync(|s| {
+                let ctx = Transaction::alarm(s, unix_now_ms()?);
+                let mut saved = Artifact::new(0, 2, "saved".into(), 1, b"data")?;
+                saved.sealed = true;
+                saved.source_attempt = Some(1);
+                let expires = saved.expires_ms;
+                action_artifacts::inherit(&ctx, &[saved])?;
+                assert_eq!(action_artifacts::visible(&ctx)?.len(), 1);
+                let expired = Transaction::alarm(s, expires);
+                assert!(action_artifacts::visible(&expired)?.is_empty());
+                assert_eq!(action_artifacts::schedule(&expired, None)?, None);
+                assert_eq!(s.get_alarm()?, None);
+                s.rollback()?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn artifact_alarm_retries_the_same_key_and_preserves_log_expiry() {
     with_storage(Arc::new(|storage| {
         Box::pin(async move {
@@ -159,11 +184,17 @@ fn check_logs(
             ctx.put_document("actions/v1/permits", &[0])?;
             Ok(())
         })?;
-        let approved = ["build ready".to_owned()];
+        let diagnostic = "::error file=src/lib.rs,line=12,col=4::Invalid field";
+        let approved = [
+            "build ready".to_owned(),
+            diagnostic.to_owned(),
+            "::error file=hidden,line=3::Unobserved".to_owned(),
+        ];
         let record = |index, partial| Record {
             run: &run,
             job: 0,
             index,
+            label: Some("Build project"),
             approved: &approved,
             partial,
             seal: false,
@@ -188,10 +219,10 @@ fn check_logs(
             let lines = if partial {
                 vec![None; 256]
             } else {
-                vec![Some(0), None]
+                vec![Some(0), None, Some(1)]
             };
             let value = json!({
-                "part":cursor%8, "exit":null,
+                "part":cursor%8, "exit":if cursor == 7 { Some(2) } else { None },
                 "stdout":{"bytes":512, "lines":lines},
                 "stderr":{"bytes":0, "lines":[]}
             });
@@ -232,9 +263,14 @@ fn check_logs(
         }
         calls();
         let response = page(7, now)?.unwrap().read(&repo, key).await?;
+        assert_eq!(response["annotations"], json!({(diagnostic):7}));
+        assert_eq!(response["steps"], json!([[0, 0]]));
+        assert_eq!(response["labels"], json!(["Build project"]));
+        assert_eq!(response["failures"], json!({"0":[7,2]}));
+        assert_eq!(response["step"]["recorded_ms"], now);
         assert_eq!(
             response["step"]["stdout"]["lines"],
-            json!(["build ready", "[redacted]"])
+            json!(["build ready", "[redacted]", diagnostic])
         );
         assert!(page(8, now)?.unwrap().read(&repo, key).await?["step"].is_null());
         let read = calls();
@@ -256,20 +292,33 @@ fn check_logs(
             storage
                 .transaction_sync(|s| Ok(action_logs::cleanup(&Transaction::alarm(s, at), &run)?))
         };
-        for (start, end) in [(0, 8), (8, 9)] {
-            let target = Target::Logs { job: 0, start, end };
-            assert_eq!(tick()?, (Some(at + 60_000), Some(target)));
-            assert_eq!(tick()?.1, Some(target));
+        let delete = async |target| {
             let (done, ack) = tokio::sync::oneshot::channel();
-            Delete {
+            let result = Delete {
                 key,
                 epoch: run.owner_epoch,
                 target,
                 done,
             }
             .collect(&server)
-            .await?;
-            ack.await?;
+            .await;
+            (result, ack.await)
+        };
+        // A lost reply in the middle of a batch must leave its cursor
+        // uncommitted. The next alarm replays even the already absent pages.
+        *origin.fail_delete_reply.lock().unwrap() = Some(action_logs::path(&repo, key, 0, 3));
+        let (result, ack) = delete(tick()?.1.unwrap()).await;
+        assert!(result.is_err() && ack.is_err());
+        let partial = calls();
+        assert_eq!((partial.deletes, partial.lists), (4, 0));
+        assert_eq!(page(0, at)?.unwrap().read(&repo, key).await?, expired);
+        for (start, end) in [(0, 8), (8, 9)] {
+            let target = Target::Logs { job: 0, start, end };
+            assert_eq!(tick()?, (Some(at + 60_000), Some(target)));
+            assert_eq!(tick()?.1, Some(target));
+            let (result, ack) = delete(target).await;
+            result?;
+            ack?;
             storage.transaction_sync(|s| Ok(target.collected(&Transaction::alarm(s, at))?))?;
         }
         let collected = calls();

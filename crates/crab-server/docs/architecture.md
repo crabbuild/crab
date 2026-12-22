@@ -51,7 +51,7 @@ routing, leases, activation, SQLite/LTX persistence, replication, and recovery.
 | Owner | Responsibility |
 | --- | --- |
 | `crab-server` | Product HTTP, catalog, authorization, typed repository operations, and private mTLS transport |
-| Cellar 0.2.4 | Native execution domain, ownership, persistence, output durability, and peer protocol |
+| Cellar 0.3.0 | Native execution domain, ownership, persistence, output durability, and peer protocol |
 | Shared Crab crates | Git objects, storage mechanics, read/write publication, and metadata contracts |
 
 ### Follow one repository read
@@ -120,7 +120,7 @@ run safely in unoptimized builds.
 
 ## Native Cells and product policy
 
-The server embeds the published [Cellar 0.2.4](https://github.com/crabbuild/cellar)
+The server embeds the published [Cellar 0.3.0](https://github.com/crabbuild/cellar)
 native SDK. Crab owns HTTP authorization and product policy; Cellar owns Cell
 execution, leases, routing, SQLite/LTX persistence, and output durability.
 

@@ -33,6 +33,8 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
         if reference != "v4" {
             return Err("action revision absent from catalog");
         }
+        // Retained plans bind the raw source below. Even comment-only edits
+        // change the native pin and prevent reruns across an upgrade.
         static DIGEST: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             let implementation = concat!(
                 include_str!("artifact.rs"),
@@ -42,6 +44,7 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
                 include_str!("../../cells/action_artifacts.rs"),
             );
             let mut hash = Sha256::new();
+            hash.update(super::runtime::WORKSPACE);
             hash.update(super::runtime::RUNNER_TEMP);
             hash.update(implementation);
             format!("{:x}", hash.finalize())

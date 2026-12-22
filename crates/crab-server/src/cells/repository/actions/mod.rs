@@ -7,6 +7,7 @@ pub(crate) mod push;
 pub(crate) mod queue;
 pub(crate) mod refresh;
 pub(crate) mod reports;
+pub(crate) mod rerun;
 pub(crate) mod retention;
 
 use crate::actions::plan::Change;
@@ -18,18 +19,15 @@ use super::collaboration::lifecycle::{
 use super::{CLASS, Mutation, MutationResult, Read, SqlValue, Transaction, schedule};
 use crate::cells::{
     Error, Result,
-    actions::{Capture, Demand, Grant, JOB_LIMIT, Key, Run, Scope, Update},
+    actions::{Capture, Demand, Grant, JOB_LIMIT, Key, Replay, Run, Scope, Update},
     directory::IdentityKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
-#[cfg(not(test))]
+const RUN_MS: i64 = 21_600_000;
 const SOURCE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-// Exercise publication after the age boundary in the HTTP fixture.
-#[cfg(test)]
-const SOURCE_RETENTION_MS: i64 = 1000;
 
 const STATE: &str = "actions/v1/state";
 const WAKE: &str = "actions/v1/wake/";
@@ -196,10 +194,10 @@ impl Binding {
     fn pending(&self) -> String {
         format!("actions/v1/captures/{}", self.submission)
     }
+}
 
-    fn key(&self) -> String {
-        format!("actions/v1/submissions/{}", self.submission)
-    }
+fn submission_key(id: Uuid) -> String {
+    format!("actions/v1/submissions/{id}")
 }
 
 #[derive(Deserialize, Serialize)]
@@ -209,9 +207,20 @@ struct Saved {
 }
 
 #[derive(Deserialize, Serialize)]
+pub(crate) struct JobTiming {
+    started_ms: i64,
+    finished_ms: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
 pub(crate) struct Entry {
+    pub actor: Option<IdentityKey>,
     pub run: Run,
+    pub revision: Option<crate::actions::RevisionInfo>,
+    #[serde(default)]
+    pub timings: BTreeMap<usize, JobTiming>,
     pub pending: bool,
+    pub finished_ms: Option<i64>,
     check: Option<u64>,
     status: String,
     pub source: retention::Source,
@@ -346,6 +355,40 @@ pub(crate) enum Decision {
     Unprepared,
 }
 
+// A lookup can confirm a committed receipt without the input body. Never
+// use it for replay, which also requires the exact request fingerprint.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Receipt {
+    pub repository: Uuid,
+    pub owner_epoch: u32,
+    pub actor: IdentityKey,
+    pub submission: Uuid,
+}
+
+impl Read for Receipt {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6118;
+    type Input = Self;
+    type Output = Option<Key>;
+
+    fn execute(ctx: &mut Transaction<'_>, request: Self) -> Result<Self::Output> {
+        request.actor.validate()?;
+        let saved = ctx.document::<Saved>(&submission_key(request.submission))?;
+        Ok(saved
+            .filter(|saved| {
+                let binding = &saved.binding;
+                binding.actor == request.actor
+                    && binding.repository == request.repository
+                    && binding.owner_epoch == request.owner_epoch
+                    && binding.submission == request.submission
+                    && saved.run.key.repository == request.repository
+                    && saved.run.owner_epoch == request.owner_epoch
+                    && !saved.run.automatic()
+            })
+            .map(|saved| saved.run.key))
+    }
+}
+
 pub(crate) struct Submission;
 
 impl Read for Submission {
@@ -377,13 +420,15 @@ impl Read for Submission {
                 Decision::Conflict
             }));
         }
-        Ok(ctx.document::<Saved>(&binding.key())?.map(|saved| {
-            if saved.binding == binding {
-                Decision::Accepted(Box::new(saved.run))
-            } else {
-                Decision::Conflict
-            }
-        }))
+        Ok(ctx
+            .document::<Saved>(&submission_key(binding.submission))?
+            .map(|saved| {
+                if saved.binding == binding {
+                    Decision::Accepted(Box::new(saved.run))
+                } else {
+                    Decision::Conflict
+                }
+            }))
     }
 }
 
@@ -425,13 +470,19 @@ pub(crate) struct History {
     pub epoch: u32,
     pub before: Option<Uuid>,
     pub limit: usize,
+    pub workflow: Option<String>,
+    pub event: Option<String>,
+    pub status: Option<String>,
+    pub branch: Option<String>,
+    pub q: Option<String>,
 }
 
 impl Read for History {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6111;
     type Input = Self;
-    type Output = serde_json::Value;
+    // Keep authentication keys separate from the HTTP payload.
+    type Output = (serde_json::Value, Vec<Option<IdentityKey>>);
 
     fn execute(ctx: &mut Transaction<'_>, request: Self) -> Result<Self::Output> {
         if !(1..=20).contains(&request.limit) {
@@ -442,9 +493,17 @@ impl Read for History {
         let before = request.before.map(index);
         let entries = ctx.documents::<Entry>(RUNS, before.as_deref(), request.limit + 1)?;
         let mut runs = Vec::new();
+        let mut actors = Vec::new();
         let mut next = None;
         let mut last = None;
-        for (key, entry) in entries {
+        let search = request
+            .q
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        // Bound each request to one index page even for sparse filters.
+        // Advance past nonmatches so an empty page still reaches older runs.
+        for (offset, (key, entry)) in entries.into_iter().enumerate() {
             let run = &entry.run;
             if key != index(run.key.run) || run.key.repository != request.repository {
                 return Err(Error::RequestConflict);
@@ -452,19 +511,46 @@ impl Read for History {
             if run.owner_epoch != request.epoch {
                 continue;
             }
-            if runs.len() == request.limit {
+            if offset == request.limit {
                 next = last;
                 break;
             }
             last = Some(run.key.run);
+            if request
+                .workflow
+                .as_ref()
+                .is_some_and(|path| *path != run.path)
+                || request
+                    .event
+                    .as_ref()
+                    .is_some_and(|event| event != run.trigger())
+                || request
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status != entry.phase())
+                || request.branch.as_ref().is_some_and(|branch| {
+                    branch != &run.reference
+                        && run.reference.strip_prefix("refs/heads/") != Some(branch.as_str())
+                })
+                || (!search.is_empty()
+                    && !run.path.to_ascii_lowercase().contains(&search)
+                    && !run.commit.starts_with(&search)
+                    && !entry
+                        .revision
+                        .as_ref()
+                        .is_some_and(|r| r.title.to_ascii_lowercase().contains(&search)))
+            {
+                continue;
+            }
+            actors.push(entry.actor.clone());
             runs.push(serde_json::json!({
                 "id":run.key.run, "attempt":run.key.attempt, "path":run.path,
-                "trigger":run.trigger(),
+                "trigger":run.trigger(), "revision":entry.revision,
                 "commit":run.commit, "reference":run.reference, "queued_ms":run.queued_ms,
-                "status":entry.phase(), "execution_enabled":run.enrollment.is_some()
+                "finished_ms":entry.finished_ms, "status":entry.phase(), "execution_enabled":run.enrollment.is_some()
             }));
         }
-        Ok(serde_json::json!({"runs":runs,"next":next}))
+        Ok((serde_json::json!({"runs":runs,"next":next}), actors))
     }
 }
 
@@ -472,6 +558,8 @@ impl Read for History {
 pub(crate) struct Intent {
     #[cfg(test)]
     pub short_queue: bool,
+    #[cfg(test)]
+    pub short_source: bool,
     pub binding: Binding,
     pub generation: u64,
     pub head: (String, String),
@@ -480,6 +568,7 @@ pub(crate) struct Intent {
     pub path: String,
     pub commit: String,
     pub plan: crate::actions::plan::Plan,
+    pub revision: Option<crate::actions::RevisionInfo>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -575,8 +664,11 @@ impl Mutation for Admit {
         let trigger = Trigger::Manual {
             #[cfg(test)]
             short_queue: intent.short_queue,
+            #[cfg(test)]
+            short_source: intent.short_source,
         };
         let Intent {
+            revision,
             reference,
             path,
             plan,
@@ -588,7 +680,14 @@ impl Mutation for Admit {
             commit,
             transaction,
         }
-        .enqueue(ctx, workflow, reference, path, plan, trigger)
+        .enqueue(
+            ctx,
+            workflow,
+            reference,
+            path,
+            crate::actions::Planned { plan, revision },
+            trigger,
+        )
     }
 }
 
@@ -598,6 +697,8 @@ enum Trigger {
     Manual {
         #[cfg(test)]
         short_queue: bool,
+        #[cfg(test)]
+        short_source: bool,
     },
 }
 
@@ -608,9 +709,10 @@ impl Admit {
         workflow: Uuid,
         reference: String,
         path: String,
-        plan: crate::actions::plan::Plan,
+        planned: crate::actions::Planned,
         trigger: Trigger,
     ) -> Result<MutationResult<Decision>> {
+        let crate::actions::Planned { plan, revision } = planned;
         let Self {
             binding,
             commit,
@@ -618,11 +720,27 @@ impl Admit {
         } = self;
         let now = ctx.now_ms();
         let id = Uuid::now_v7();
+        let retention_ms = SOURCE_RETENTION_MS;
+        // Only expiry tests and automatic event fixtures shorten retention.
+        #[cfg(test)]
+        let retention_ms = if matches!(
+            &trigger,
+            Trigger::Manual {
+                short_source: false,
+                ..
+            }
+        ) {
+            retention_ms
+        } else {
+            1000
+        };
         let (push, pull, queue_ms) = match trigger {
             // Only the restart test waits for queue expiry. Shortening other
             // runs can retire them during slow Git operations in HTTP tests.
             #[cfg(test)]
-            Trigger::Manual { short_queue: true } => (None, None, 45_000),
+            Trigger::Manual {
+                short_queue: true, ..
+            } => (None, None, 45_000),
             Trigger::Manual { .. } => (None, None, QUEUE_MS),
             Trigger::Push(push) => (Some(push), None, QUEUE_MS),
             Trigger::Pull(pull) => (None, Some(pull), QUEUE_MS),
@@ -645,9 +763,9 @@ impl Admit {
             owner_epoch: binding.owner_epoch,
             plan_digest: plan.digest()?,
             queued_ms: now,
-            source_expires_ms: now + SOURCE_RETENTION_MS,
+            source_expires_ms: now + retention_ms,
             queue_deadline_ms: now + queue_ms,
-            deadline_ms: now + 21_600_000,
+            deadline_ms: now + RUN_MS,
         };
         if let Some(host) = ctx.executor
             && let Some(enrollment) = host.approve(&run, now)
@@ -659,6 +777,20 @@ impl Admit {
         if run.automatic() && run.enrollment.is_none() {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         }
+        Self::queue(ctx, binding, run, plan, revision, Replay::default())
+    }
+
+    fn queue(
+        ctx: &mut Transaction<'_>,
+        binding: Binding,
+        mut run: Run,
+        plan: crate::actions::plan::Plan,
+        revision: Option<crate::actions::RevisionInfo>,
+        replay: Replay,
+    ) -> Result<MutationResult<Decision>> {
+        let states = replay.states(&plan)?;
+        let id = run.key.run;
+        let now = run.queued_ms;
         let mut check = None;
         if run.automatic() {
             check = native::reserve(ctx, &run)?;
@@ -667,9 +799,13 @@ impl Admit {
             }
         }
         let mut entry = Entry {
+            actor: Some(binding.actor.clone()),
+            revision,
+            timings: BTreeMap::new(),
             run: run.clone(),
             check,
             pending: true,
+            finished_ms: None,
             status: "queued".into(),
             source: retention::Source::Retained,
             source_wake: None,
@@ -687,7 +823,7 @@ impl Admit {
         let receipt = if run.automatic() {
             automatic_receipt(binding.submission)
         } else {
-            binding.key()
+            submission_key(binding.submission)
         };
         ctx.put_document(
             &receipt,
@@ -703,6 +839,7 @@ impl Admit {
             ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
             entry.pending = false;
             entry.status = "check_limit".into();
+            entry.finished_ms = Some(now);
             entry.schedule_source(ctx, Some(run.source_expires_ms))?;
             ctx.put_document(STATE, &ledger)?;
             ctx.put_document(&index(id), &entry)?;
@@ -719,13 +856,10 @@ impl Admit {
         // Only ready legs can displace pending work. A skipped job or a leg
         // still waiting for dependencies or max-parallel owns no queue slot.
         for (&i, policy) in &plan.job_groups {
-            let job = plan
-                .jobs
-                .get(i)
-                .ok_or(Error::Invalid("Invalid grouped job"))?;
-            if job.state == "queued" {
+            let state = states.get(i).ok_or(Error::Invalid("Invalid grouped job"))?;
+            if state == "queued" {
                 entry.claim(ctx, &policy.group, Some(i))?;
-            } else if job.state == "blocked" {
+            } else if state == "blocked" {
                 entry.unclaimed.insert(i, policy.group.clone());
             }
         }
@@ -735,6 +869,7 @@ impl Admit {
             &Capture {
                 run: run.clone(),
                 plan,
+                replay,
             },
         )?;
         ctx.put_document(&wake(id, now), &(now, id))?;
@@ -765,7 +900,7 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
 }
 
 pub(in crate::cells) enum Delivery {
-    Start(Capture),
+    Start(Box<Capture>),
     Apply(Update),
     Grant(Grant),
 }
@@ -779,7 +914,7 @@ pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i
         return Ok(None);
     }
     let retry = ctx.now_ms() + 30_000;
-    let delivery = match ctx.document::<Capture>(&outbox(id))? {
+    let delivery = match ctx.document::<Box<Capture>>(&outbox(id))? {
         Some(capture) => Delivery::Start(capture),
         None => {
             let mut row = ctx
@@ -1007,6 +1142,7 @@ pub(in crate::cells) fn acknowledged(
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct CancelRun {
+    pub attempt: u32,
     pub repository: Uuid,
     pub owner_epoch: u32,
     pub run: Uuid,
@@ -1014,6 +1150,7 @@ pub(crate) struct CancelRun {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum CancelResult {
+    Stale,
     Missing,
     Accepted,
     Finished,
@@ -1032,6 +1169,9 @@ impl Mutation for CancelRun {
         }) else {
             return Ok(MutationResult::Rejected(CancelResult::Missing));
         };
+        if entry.run.key.attempt != request.attempt {
+            return Ok(MutationResult::Rejected(CancelResult::Stale));
+        }
         if entry.finished() {
             return Ok(MutationResult::Success(CancelResult::Finished));
         }
@@ -1106,6 +1246,7 @@ impl Mutation for Finish {
                 native::publish(ctx, &run, number, native::Phase::Finished(conclusion))?;
             }
             entry.status = status;
+            entry.finished_ms = Some(ctx.now_ms());
             let expires = entry.run.source_expires_ms;
             entry.schedule_source(ctx, Some(expires))?;
             entry.clear_grant(ctx)?;

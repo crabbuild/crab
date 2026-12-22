@@ -88,6 +88,32 @@ jobs:
             "check": [{"step": 1, "action": "actions/download-artifact", "review": []}],
         })
 
+    def test_command_file_mentions_locate_steps_without_copying_shell_text(self):
+        (self.workflows / "caller.yml").write_text("""on: push
+jobs: {test: {uses: ./.github/workflows/jobs.yml}}
+""")
+        (self.workflows / "jobs.yml").write_text("""on: workflow_call
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo GITHUB_PATH_SUFFIX
+      - run: |
+          echo private-value >> "$GITHUB_PATH"
+          echo private-value >> "${GITHUB_PATH}"
+          echo private-value >> "$GITHUB_OUTPUT"
+          echo private-value >> "$GITHUB_ENV"
+      - run: echo private-value >> "$GITHUB_STEP_SUMMARY"
+""")
+        caller, jobs = scan(self.repo, self.capture())["workflows"]
+        self.assertEqual(jobs["command_files"], {"build": [
+            {"step": 2, "mentions": ["GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH"]},
+            {"step": 3, "mentions": ["GITHUB_STEP_SUMMARY"]},
+        ]})
+        self.assertEqual(caller["command_files"], {})
+        self.assertIn("run mentions unsupported GITHUB_STEP_SUMMARY", caller["review"])
+        self.assertNotIn("private-value", str((caller, jobs)))
+
     def test_artifact_findings_reach_callers_without_copying_inputs(self):
         (self.workflows / "caller.yml").write_text("""on: push
 jobs: {test: {uses: ./.github/workflows/jobs.yml}}
@@ -102,7 +128,7 @@ jobs:
           name: private-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/private-build/*.zip
-            private-build/log
+            ${{ github.workspace }}/private-build/${{ github.sha }}/log
       - uses: actions/download-artifact@v4
         with: {pattern: 'private-build*', github-token: private-value}
       - uses: example/upload-artifact@v4
@@ -113,6 +139,7 @@ jobs:
         self.assertCountEqual(upload["review"], [
             "artifact revision outside v4 tag", "artifact input expression",
             "artifact input mentions github.run_id", "artifact input mentions github.run_attempt",
+            "artifact input mentions github.workspace", "artifact input mentions github.sha",
             "artifact input mentions runner.temp",
             "multiline artifact path", "artifact path pattern",
         ])

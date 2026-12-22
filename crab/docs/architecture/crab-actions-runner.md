@@ -12,7 +12,8 @@ admits only reviewed short shell jobs. General workflow execution remains gated.
 The original design used `origin/crab-v2` at `395a4487745`. The 0.2.2
 qualification uses `origin/main` at `ec94a4feb8a` plus the local Actions changes.
 Crab pins the published `cellar-main` SDK and the `cellar-container`
-adapter at [0.2.4](https://crates.io/crates/cellar-main/0.2.4), built from
+adapter at [0.3.0](https://crates.io/crates/cellar-main/0.3.0), built from
+`3c4decf8d8ca58e49d552130a6edbc8b084bf345`. Results for 0.2.4 use
 `ad6ec5a6cdc722787bc792cfb21d255d854ac790`. Earlier results for 0.2.2
 refer to `f8ce5f3e59754919ab6d3c44f81686c0f628fcc9`.
 
@@ -913,10 +914,10 @@ and uncertain-write contract.
 | `runs/{run}/rerun` POST | New attempt for the retained original inputs |
 | `runs/{run}/jobs/{job}/logs` GET | Cursor-based verified output |
 
-Attempt selection is explicit on job/output requests. An omitted attempt resolves
-once to the selected attempt and is returned in every page/cursor; a concurrent
-rerun cannot splice its output into the previous stream. Job keys are validated
-plan identifiers, rather than filesystem paths. Public reads use private cache
+The browser sends the displayed attempt on every log page, artifact download
+and cancellation. Run detail and artifact requests default to the latest
+attempt. Cancellation and log cursors default to attempt 1 to isolate delayed
+requests. Job keys must match validated plan identifiers. Public reads use private cache
 policy and current authorization even when data objects are immutable.
 
 Checkout is a separately classified machine route authenticated by an
@@ -1174,6 +1175,24 @@ files. The remaining 13 workflows with artifacts used 38 upload steps and
 mentioned `runner.temp`. Twenty upload paths used pattern characters and
 14 had multiple lines. These groups overlap.
 
+At `1d39c32172c` the 53 artifact steps included one input mentioning
+`github.workspace` and none mentioning `github.sha`. Across all 20 files
+a literal text search found 26 uses of `github.workspace`, 12 of
+`github.sha` and 11 of `GITHUB_SHA`. Fourteen of 17 scanned workflows
+still require actions or revisions outside the catalog. Three files
+failed inventory.
+
+Use `command_files` to locate shell steps that mention a command file.
+The report lists one-based step numbers and known names. Callers inherit
+warnings for `GITHUB_STATE` and `GITHUB_STEP_SUMMARY`. Comments can
+match. Generated names can be missed. The report omits shell text.
+
+At `6ce1cccbbf8`, 13 of 17 inventoried workflows mentioned command files
+in 30 shell steps. Of these, 15 mentioned `GITHUB_ENV`, 14 mentioned
+`GITHUB_PATH`, six mentioned `GITHUB_OUTPUT` and two mentioned
+`GITHUB_STEP_SUMMARY`. A step can mention several files. Three workflows
+failed inventory and are excluded from those counts.
+
 The scan never evaluates expressions, executes steps or downloads dependencies.
 Production admission must still check call depth, permissions and inputs,
 evaluate actual matrix assignments and verify the signed catalog.
@@ -1218,16 +1237,24 @@ and does not qualify Crab's own CI.
 
 #### Cellar qualification
 
-Crab's lockfile resolves the same 0.2.4 SDK artifact as the published
+Crab's lockfile resolves the same 0.3.0 SDK artifact as the published
 adapter's test lock. The [qualification script](../../../crates/crab-server/tests/actions/qualify_cellar.py)
 runs the adapter's original `child_execution` and `named_allocations` suites.
-Five support files live outside the published packages. The script reads
+Six support files live outside the published packages. The script reads
 their committed bytes from a local Cellar checkout using the revision recorded
 by both crates. It leaves the checkout and registry untouched.
 
 On macOS the published 0.2.4 adapter passed all seven child execution
 tests and the named allocation recovery test. The adapter and Crab
 resolved the same SDK checksum.
+
+On macOS ARM64, the published 0.3.0 pair passed seven of nine child
+tests on the first complete run and eight on the next. Both passed the
+named allocation test. Both failed inspection after a capacity refusal
+with `CapacityExhausted`. The first also lost a shared sample refresh
+race in the replacement fixture. An interrupted run passed both split
+cases before it stopped. Keep these failures open until repeated
+qualification succeeds under load.
 
 From the repository root, use Python 3.11 or newer and a short scratch path
 for the Unix socket. Set `cellar` to a local checkout containing the release
@@ -1314,7 +1341,9 @@ docker build --pull=false --network=none --build-arg BASE="$image" \
 
 The host submits only fixed fixtures through `SandboxCatalog`. Cellar owns
 creation, cancellation and retirement of every child. The Docker CLI supplies
-independent observations. After shutdown and a ten-second watch for late
+independent observations. The opt-in spool test also stops the exact
+test containers after command exit to separate compute from output
+retention. After shutdown and a ten-second watch for late
 helpers, the harness removes only empty bridges with the exact test host
 label and expected name. Each test uses unique temporary state. Production
 hosts reuse these networks across restarts and must retain them. The local
@@ -1813,8 +1842,10 @@ TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compu
 ```
 
 Use an idle, dedicated Docker socket at `/var/run/docker.sock`. The
-default is one trial. The harness requires a non-ignored fleet test
-before accessing Docker. Repeated trials run serially and stop on the first
+default is one trial. The harness checks the exact test name and
+whether the selected profile requires an ignored test before accessing
+Docker. The default `basic` and `compute-2` tests run normally. The PID
+and spool cases require explicit opt-in. Repeated trials run serially and stop on the first
 failed test, missing I/O stall evidence, leftover container or changed
 network inventory. The probe never removes unfamiliar resources.
 
@@ -2056,7 +2087,7 @@ The old target replayed, the original frame remained readable and a new
 command started only after retirement. The temporary harness used the
 upstream checkout independently.
 
-Crab now uses the published 0.2.4 SDK and adapter. The enrolled
+Crab now uses the published 0.3.0 SDK and adapter. The enrolled
 `crab-steps-v6` profile defaults to one `compute-2` instance with 4 GiB
 of capacity. A [signed second slot](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
 requires another 4 GiB. The SDK charges a retained spool against its slot
@@ -2065,6 +2096,116 @@ and 4,096 frames. Reissue approvals and drain peers before changing
 the runtime. Repeat the pressure and partition trials on this release,
 including competing collectors, before production deployment. The
 standalone `basic` qualification fixture keeps its original limits.
+
+#### Guest and host process limits
+
+Use the [dedicated VM](#fleet-placement-and-disk-contention) with the
+two pinned images. These tests intentionally exhaust task limits.
+Run each separately and check the exit status and inventory.
+
+```sh
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compute-pids --trials 3
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compute-burst --trials 3
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compute-guarded --trials 3
+```
+
+| Probe | Load | Required result before cancellation |
+| --- | --- | --- |
+| `compute-pids` | One child every 5 ms | Live output and a new kernel PID refusal |
+| `compute-burst` | Unpaced | Same kernel refusal and live output |
+| `compute-guarded` | Unpaced through the managed job launcher | Both guest limits at 400, EAGAIN, no kernel refusal, peak below 1,024 |
+
+On 2026-12-21 the published 0.3.0 adapter passed three standard
+`compute-2` trials and three paced trials with the disk writer. The
+paced trials reached 494 children apiece. Two raw bursts passed, then
+the third hit the PID controller and lost live output. Docker recorded
+exec exit 128 and container exit 2. The probe retired the child,
+sealed both node logs and failed. The same host passed the managed
+restart probe and nine separate owner-loss cases with its disk intact.
+
+A direct Docker reproduction with the same script, no network and
+gVisor diagnostic logging failed on trial five. The sandbox boot log
+recorded `newosproc` and errno 11 creating an OS thread. Docker reported
+exit 2 without an OOM kill. With Docker's guest `nproc` limits set to
+400, all 12 direct bursts reached 392 children, reported EAGAIN and
+left the container running.
+
+The [managed command](../../../crates/crab-server/src/cells/executor.rs)
+sets the same soft and hard limits in the guest before Node starts.
+The bound applies to the job user. The host still enforces 1,024 tasks
+across the runtime and workload. Do not infer a fixed ratio between guest
+and host tasks from one image, CPU architecture or gVisor version.
+
+On the published release a guarded split-role trial without the writer
+passed in 24.94 seconds at 391 children and 820 peak host tasks. Four
+writer runs and a separate idle run stopped at cold placement before
+the workload started. One read-only observation showed two node leases
+and a refresh claim without a previous sample. The claim lasted beyond
+the 10-second retry budget.
+
+[Cellar #457](https://github.com/crabbuild/cellar/pull/457) moves the
+embedded node's first fleet scan after lease acquisition. With this
+unreleased change and the same deadlines, all six guarded trials and
+three standard `compute-2` trials passed with the writer. Each guarded
+trial reached 391 children with EAGAIN and zero kernel PID refusals.
+Host peaks ranged from 818 to 820 tasks. Live output, cancellation,
+handoff and inventory checks passed. The guarded trials took 21.85 to
+60.73 seconds with 4.9% to 57.4% I/O stalls.
+
+The candidate used the Cellar source workspace on the same ARM64 VM.
+Crab still depends on published 0.3.0. Repeat on the next published
+adapter. Check other architectures, highly threaded workloads, independent
+hosts and raw burst failures before approving a production profile.
+
+#### Retained output across two slots
+
+On the [disposable Linux VM](#fleet-placement-and-disk-contention)
+provision four CPUs and 14 GiB of RAM for two `compute-2` slots.
+Use the same empty daemon and scratch disk. This probe stops its own
+job containers by ID after both commands exit.
+
+```sh
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile spool --trials 3
+```
+
+The [probe](../../../crates/crab-server/tests/actions/runsc/host.rs)
+leaves 6 MiB each on stdout and stderr in separate jobs. A second
+parent can start a container but must see two explicit output capacity
+refusals with revision zero and no execution target. The first precedes
+any read. The second follows durable acknowledgement of all stdout
+frames. A stale observer cannot consume the retry. Retiring one child
+allows the saved command to run while the other job retains stderr.
+The test verifies every sequence, channel, byte and digest across both
+streams, each cgroup and the final inventory.
+
+The [executor](../../../crates/crab-server/src/cells/executor.rs)
+uses the existing dispatch alarm and command key. Each refused submit
+adds one synchronized checkpoint of the command, bounded by Cellar's
+256 KiB request limit plus checkpoint metadata. The next attempt replaces
+it with intent before calling Cellar. A retry adds a Repository authority
+read after the initial lease check. It makes no direct Git, artifact or
+log object requests and adds no idle polling. The test uses local storage
+and does not measure physical fleet replication costs.
+
+On 2026-12-21, published Cellar 0.3.0 passed three trials without
+the writer and three with it. One ARM64 Linux VM used Docker 29.5.2,
+gVisor release-20261207.4 and the 128 MiB overlay. Each sandbox had
+two CPUs, 4 GiB and 1,024 PIDs. Docker recorded nine exec creations
+and nine starts in each set of three trials. Inventory returned to
+baseline after each run. The six trials verified 72 MiB across
+2,615 frames. These fixture parents share one physical host.
+Independent host loss and sustained high pressure remain open.
+
+| Disk writer | Elapsed | Syncs | I/O PSI some | Stdout frames | Stderr frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 35.05 s | 0 | — | 228 | 205 |
+| Off | 53.89 s | 0 | — | 213 | 205 |
+| Off | 31.04 s | 0 | — | 235 | 234 |
+| On | 32.21 s | 1,094 | 5.8% | 225 | 201 |
+| On | 36.69 s | 1,042 | 14.6% | 218 | 220 |
+| On | 33.66 s | 1,060 | 13.8% | 236 | 195 |
+
+#### Earlier split-role trials
 
 The 0.2.4 split-role trial passed in 66.26 seconds on one Linux ARM64 VM.
 The API node routed to the runner, observed refusal at capacity and
@@ -2156,6 +2297,9 @@ lease runs down. The next dispatch alarm must consume the stored refusal
 before trying the exact same reservation. This uses the open checkpoint
 and the existing three-second dispatch alarm. A second retry needs
 another capacity refusal. No waiting job renews its placement lease.
+A separate [execution capacity refusal](#retained-output-across-two-slots)
+can follow staging. Only that explicit refusal allows the alarm to retry
+the same staged command under the original deadline.
 After an ambiguous start it records the original reservation. While
 the lease remains live, the next alarm can inspect that same child.
 Recovery from a reservation requires both a ready child and a running
@@ -2330,7 +2474,7 @@ only after deletion and billing release. Expired reads return receipt
 metadata even while cleanup retries. Source expiry is independent.
 
 Remaining gates include automatic failover, cross-host partitions, arbitrary
-actions and checkout paths, object-backed logs at the full output
+actions and multiple checkouts, object-backed logs at the full output
 budget and end-to-end failover. The operator still needs certified
 release media, independent production keys, provenance and upgrade
 evidence. Phase 4 covers opt-in PR updates and required check selection.
@@ -2652,12 +2796,29 @@ The [process test](../../../crates/crab-server/tests/actions/qualify_process.py)
 verifies the media again, pushes the [two-job fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
 over Git HTTP, signs the returned plan with a disposable issuer and
 restarts with execution enabled. Expect two successful jobs, an exact
-ZIP digest and contents, the same dispatch response, download and eight
+ZIP digest and contents, the same dispatch response, download and nine
 log pages after another restart, no containers and the same two host
 bridges. Check two pages of 256 redactions followed by the approved
-`build ready` line. Only the
-trusted local operator path is exercised. Dispose of the VM and bucket
+`build ready` line. The extra page records setup-node. The parallel and
+rerun fixtures each retain their eight-page check. Only the trusted local
+operator path is exercised. Dispose of the VM and bucket
 after inspection. Failed runs retain private keys and logs under `TMPDIR`.
+
+For retained checkout, stage [artifact-rerun.yml](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+beside the script. Use a disposable repository. The test grants permission
+to replace its only branch and pushes an unrelated root with a lease
+on the original tip. Append `--rerun`. Add `--split late` for separate
+API and runner processes, `--cold-replay` for empty local Cellar directories
+after shutdown, or both for a cold restart of both roles.
+
+1. After the first success, confirm that no branch or tag advertises
+   the original tip. Restart and preview the new tip.
+2. Rerun the original commit under the same approval. Only the attempt
+   number and scheduling window may change. An old cancellation must
+   return 409 and leave the new jobs running.
+3. Restart again. Replay both submissions and check for exactly four
+   sandbox starts. The two `bundle` ZIPs must contain `captured-1` and
+   `captured-2` respectively. Swapping attempts must return 404.
 
 For a two-slot host, repeat with `--parallel` on a fresh deployment.
 The [three-job workflow](../../../crates/crab-server/tests/actions/parallel.yml)
@@ -2892,6 +3053,441 @@ without an Engine. A missing container cannot prove retirement. Keep
 split deployment closed until a qualified Cellar release routes recovery
 to eligible peers and the restart trial passes without replaying a start.
 
+#### Independent API and runner VMs
+
+Run the [signed process trial](#signed-media-through-process-restart)
+from the runner with `--api-host qual-api` and one of the split modes.
+Use two trusted, disposable Linux hosts with Python 3.11 or newer.
+
+1. Stage the same server binary, [controller helper](../../../crates/crab-server/tests/actions/qualify_api.py),
+   `catalog.json` and `catalog.sig` at matching absolute paths. Create
+   private scratch parents at the same path on separate disks. Keep the
+   engine, images and action archives on the runner only.
+2. Configure the runner's `qual-api` SSH alias with a pinned host key and
+   a dedicated test identity. Use a private route with loopback-only
+   forwarding in both directions and no agent forwarding. For the
+   [offline rules](#measure-offline-installation-and-execution), tunnel
+   the API's SSH port to runner loopback before starting the probe.
+3. Use a fresh bucket per test. Run `--split cancel`, then
+   `--split late --rerun --cold-replay`, then `--split restart`.
+4. With two slots on the runner, run `--api-host qual-api --split partition --parallel`.
+   Allow two SSH connections to the same pinned helper. Check both
+   hosts before destroying them and their test buckets.
+
+The runner host creates the repository and signs the plan. The API
+handles Git HTTP, dispatch, cancellation and replay. The helper checks
+the boot IDs differ, the binary hashes match and the API lacks a Docker
+socket. It receives disposable storage credentials and the peer identity
+over SSH. Only enrolled launches receive the executor key and approval.
+The CA and issuer private keys stay on the runner. Cold replay rotates
+both peers' local Cellar directories after clean shutdown.
+
+The partition trial starts both 80-second commands from
+[parallel.yml](../../../crates/crab-server/tests/actions/parallel.yml).
+It checks both commands wrote their start markers and suspends only
+the SSH process carrying the two private peer routes for 70 seconds.
+HTTP, storage and both servers stay up. No firewall changes are needed
+to interrupt the link.
+
+Require HTTP 202 during the interruption and both containers stopped
+within 65 seconds of the cut, including five seconds for signaling and
+observation after the maximum lease. On restoration, require cancellation,
+empty claims, no artifact and no remaining container. Replay the original
+submission and run a fresh workflow through both slots. After restart,
+verify the ZIP and all eight log pages. Count exactly five distinct
+container starts, including the two interrupted jobs.
+
+On 2026-12-21 two Linux ARM64 VMs on one Mac ran the same binary
+at `1d39c32172c` with Cellar 0.2.4, test-signed media, separate
+6,400 MiB service cgroups and local RustFS. Only the runner had gVisor
+and the images. The API had no Docker socket. Both peers published
+serving leases. The successful runs held the initial claim for eight
+seconds before runner startup and recorded no Cell ingress failures.
+
+- HTTP cancellation stopped the first job without publishing an artifact.
+  The next dispatch completed both jobs. After restart the API returned
+  the same 300,206-byte ZIP and eight log pages.
+- The cold rerun checked out the admitted commit after a force-push to
+  an unrelated root. Two cold restarts preserved both 300,208-byte ZIPs
+  and 16 log pages across four starts.
+- **Runner loss failed.** The harness killed the runner during the
+  first job. The sandbox stopped within one second. The replacement
+  runner passed readiness at 52.9 seconds, but the API still reported
+  one claim at the 120-second terminal deadline. Read-only snapshots of
+  the API's epoch 2 sandbox database showed `ready`, then `deleting`.
+  The record remained in `deleting` after shutdown. No container
+  or observed job cgroup remained. [Cellar #442](https://github.com/crabbuild/cellar/pull/442)
+  landed after v0.2.6.
+
+The [Cellar v0.3.0 tag](https://github.com/crabbuild/cellar/blob/v0.3.0/.github/releases/v0.3.0.md)
+includes placement recovery, slow fleet refresh, lost sandbox and peer key
+create replies, and SQLite shutdown fixes. The [published pair trial](#private-peer-interruption-and-recovery)
+repeats the independent VM test. Also inject a delayed fleet refresh
+and require terminal cancellation, proof of deletion, zero held claims
+and a successful subsequent dispatch.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cancel | 99.6 | 2,379 (60) | 33 | 297 | 994 | 114 | 9 | 2,024,914 | 2,591,171 |
+| Cold rerun | 147.4 | 3,910 (97) | 37 | 452 | 1,360 | 162 | 10 | 3,053,540 | 6,159,874 |
+| Cancel repeat | 100.7 | 2,400 (60) | 33 | 300 | 993 | 114 | 9 | 2,020,962 | 2,589,646 |
+| Runner loss, failed | 175.3 | 2,121 (43) | 22 | 277 | 673 | 65 | 4 | 974,179 | 1,217,167 |
+The metered RustFS tunnel includes app requests, retries and background
+work from repository creation. GET includes ranges. Byte counts exclude
+headers, bucket setup and media staging. The earlier single-VM split
+trials used 3,814 requests for cancellation and 6,027 for cold replay.
+Here the corresponding totals were 3,826 and 3,849 for cancellation
+and 5,931 for cold replay. Three harness failures before these checks
+completed cost another 2,292 requests in total. Two stopped at setup.
+One assumed that an intermediate `cancelling` response had job details.
+
+Each observed job used runsc with two CPUs, 4 GiB of memory, no swap,
+1,024 PIDs, UID/GID 65534, no capabilities and an internal network.
+The successful runs left no job containers or observed job cgroups.
+DNS, other output and forwarding counters stayed at zero on both VMs.
+The firewall counted blocked clock traffic separately. The trials
+share hardware and storage. They cannot qualify physical host failure
+or production signing.
+
+#### Private peer interruption and recovery
+
+On 2026-12-21 two Linux ARM64 VMs on one Mac shared local RustFS.
+The runner used four CPUs, 14 GiB of RAM and an 11,520 MiB service
+limit. The API used two CPUs, 8 GiB and a 6,400 MiB limit. Only the
+runner had an engine. Both used test keys and blocked outbound traffic.
+
+With Cellar 0.2.4 at Crab `baa356e2b78`, cancellation returned HTTP 202
+one second after the cut. Both sandboxes stopped after 39.3 seconds.
+The API released both claims 21.2 seconds after reconnection. The next
+three jobs passed. A clean restart restored the 300,206-byte ZIP and
+eight log pages. Five distinct starts left no containers or observed
+job cgroups. The combined log recorded two Cell ingress failures. The meter saw
+five 502 and nine 503 responses during concurrent builds. An earlier
+bucket creation failed before any workflow ran.
+
+With both published Cellar 0.3.0 crates at Crab `b0e92cfa946`,
+killing the runner stopped the job within 0.3 seconds of observing
+its command. The replacement became ready at 108.3 seconds. The
+controller returned terminal cancellation without an artifact or claim
+30.9 seconds later. The next two jobs passed and restart returned the
+300,206-byte ZIP and nine log pages. All three containers used runsc
+and the required resource limits. No job cgroup or container remained.
+The combined log recorded no Cell ingress failures. The API firewall
+dropped one unidentified 317-byte outbound packet. Exclude this run
+from zero-attempt network evidence.
+
+In the 0.3.0 partition trial, the API accepted cancellation within
+0.2 seconds of the cut. Both jobs stopped after 38.3 seconds. The
+claims cleared 16.9 seconds after reconnection. All three fresh jobs
+passed, both initial steps overlapped for more than a minute and restart
+restored the 300,206-byte ZIP and eight log pages. Five starts left no
+containers or observed job cgroups. The combined log reported three
+Cell ingress failures. The runner firewall dropped one unidentified
+317-byte outbound packet. Neither trial recorded DNS or forwarded
+traffic outside the separate clock counters.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.2.4 partition | 520.0 | 5,923 (60) | 34 | 606 | 1,903 | 215 | 11 | 3,017,474 | 4,142,928 |
+| 0.3.0 runner loss | 258.4 | 3,650 (66) | 33 | 413 | 1,226 | 142 | 9 | 2,117,009 | 4,047,919 |
+| 0.3.0 partition | 465.0 | 4,796 (62) | 33 | 548 | 1,581 | 195 | 11 | 2,587,534 | 4,748,424 |
+
+The partition trials cost 8,692 requests on 0.2.4 and 7,164 on 0.3.0.
+Counts use the same meter as the independent VM tests. Wall time and
+storage errors differed, so this is not a throughput comparison. The cut
+isolates peer traffic while both hosts and storage remain available.
+Test a separate storage outage and independent physical hosts before
+production rollout.
+
+#### Retained checkout across process restart
+
+Linux ARM64 debug build `e54148d9e26` used Cellar 0.2.4 and offline
+test-signed media. The API and private runner ran as separate processes on
+one four-CPU, 14 GiB VM with a 12 GiB trial limit. The combined cold trial
+replaced the local Cellar directory after each clean shutdown, before the
+rerun and before final replay. The Docker host stayed the same. Each rerun
+trial restored 16 log pages (6,482 bytes stored) and two 300,208-byte
+ZIPs. No extra sandbox started on replay.
+
+An earlier trial with a fast-forward passed HTTP replay in 154.4 seconds
+but failed the independent storage check. Git printed a pack ID, giving
+513 redacted lines per attempt. The repeat checked the checkout line
+separately from 512 private lines and the approved attempt marker. Neither private text
+nor the pack ID appeared in the returned lines.
+
+Each row covers a fresh RustFS bucket from repository creation through
+restart and replay, including retries and background work. GET includes
+ranges. Sent and received count payload bytes. The rerun scenarios add
+checkout, a ruleset change, a second push, another restart and two more
+jobs to the single-attempt control. The two-slot trial uses
+`--parallel --cold-replay` with one attempt and three jobs. The dependent job
+verified an overlap longer than the 60-second lease.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Split late | 90.8 | 2,059 (50) | 22 | 251 | 801 | 88 | 6 | 1,683,236 | 2,366,052 |
+| Split cancel then dispatch | 95.4 | 2,394 (60) | 34 | 297 | 997 | 113 | 9 | 2,012,104 | 2,608,010 |
+| Split rerun, network check failed | 167.6 | 3,690 (97) | 34 | 367 | 1,331 | 157 | 9 | 3,034,011 | 4,487,358 |
+| Split rerun repeat | 143.8 | 3,593 (97) | 37 | 370 | 1,317 | 158 | 10 | 3,036,029 | 4,460,453 |
+| Combined cold rerun | 126.9 | 2,642 (82) | 34 | 389 | 1,240 | 153 | 10 | 2,849,553 | 5,430,111 |
+| Two slots with cold replay | 163.8 | 2,125 (43) | 22 | 306 | 1,007 | 137 | 7 | 1,866,514 | 3,235,507 |
+
+All 20 observed sandboxes used `runsc`, UID and GID 65534, two CPUs,
+4 GiB, zero swap, 1,024 PIDs and an internal network. No containers or
+observed job cgroups remained. Each deployment retained its two host
+bridges. The guest counted no forwarding, clock sync packets or DNS
+outside the clock service. Other packet counters increased as follows.
+
+| Trial | SSH replies | Clock DNS | IPv4 membership | IPv6 control | Other drops |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Split late | 4,111 | 32 | 4 | 25 | 0 |
+| Split cancel then dispatch | 4,884 | 32 | 4 | 31 | 0 |
+| Split rerun | 7,401 | 60 | 4 | 43 | 1 |
+| Split rerun repeat | 7,046 | 50 | 4 | 42 | 0 |
+| Combined cold rerun | 6,089 | 50 | 4 | 41 | 0 |
+| Two slots with cold replay | 4,884 | 42 | 4 | 34 | 0 |
+
+The first split rerun with branch replacement passed workflow replay
+but failed the [offline traffic check](#measure-offline-installation-and-execution).
+The firewall blocked a 312-byte outbound packet near the VM's first DHCP
+renewal deadline. The repeat kept the same firewall rules and recorded
+zero unexpected drops.
+
+An immediate renewal request on the idle VM produced no packet. At the
+next retry, after the server and jobs had stopped, a separate counter
+observed one 312-byte UDP packet from port 68 to port 67 on `eth0`.
+The original drop counter advanced from one packet to two and from 312
+bytes to 624. This reproduces the packet size. The first packet's sender
+remains unknown. Cross-host recovery and production distribution remain open.
+
+#### Artifact expiry after restart
+
+Use the [signed process trial](#signed-media-through-process-restart)
+on a disposable Linux VM with a dedicated loopback RustFS instance and
+curl with `--aws-sigv4`. Add `--rerun --cold-replay --wait-for-expiry`.
+This takes two days on a normal clock. The script never sets the clock.
+
+1. Verify both ZIPs with exact storage HEAD requests. Stop the server,
+   remove the test executor configuration and signing keys, then wait
+   for the first deadline.
+2. Recover into an empty local Cellar directory. The old attempt must
+   omit its artifact and reject its download with 404. The other ZIP and
+   all log pages must match. Allow 120 seconds for physical deletion.
+3. Repeat at the second deadline. Require both objects to be gone, both
+   job histories and logs intact, and no new sandbox starts.
+
+Keep the original bucket and peer address throughout. For accelerated
+trials, use an isolated clock shared by the disposable VM and its store.
+Advance only after the script prints `Awaiting artifact expiry` with the
+attempt and deadline in Unix milliseconds. Never adjust a shared host.
+The peer certificate covers four days. The short job approval expires
+before either restart.
+
+The [output worker](../../../crates/crab-server/src/cells/action_output.rs)
+issues one storage operation per exact key. A provider can retry within
+that operation. The [ActionRun alarm](../../../crates/crab-server/src/cells/application/action_recovery.rs)
+waits up to ten seconds per acknowledgment and schedules another wake
+in 60 seconds or sooner if other work is due. A missing reply can repeat
+a deletion. The worker accepts an absent key and releases any storage
+reservation before acknowledging the target.
+
+To exercise recovery, put a recording proxy in front of the disposable
+store. Track the exact two ZIP keys from successful PUTs. Match the key
+inside a multi-object delete request as well as single-key DELETEs. Never
+inject a fault into a mixed batch.
+
+- For an outage, return HTTP 503 for the first ZIP's deletes for 18 seconds.
+  Check that the download is already hidden while the object still exists.
+  Require a later successful delete before the second deadline.
+- For a lost reply, forward the first delete, verify store success and
+  return 503 instead. Keep refusing retries until the second shutdown.
+  Verify the object is absent before restart and require a new delete of
+  that same key afterward. Both cases must preserve the second ZIP until
+  its deadline.
+
+The initial test on Linux ARM64 with Cellar 0.2.4, RustFS 1.0.3 and
+test-signed media at `f6cee33d92c` missed the fault because the proxy
+watched only DELETE. After matching batch POSTs, an 18-second outage
+produced 43 failed requests. The first ZIP was deleted after 19 seconds,
+past the acknowledgment window. The next restart deleted it again.
+Removing the extra storage retry loop at `784d5a815f2` reduced failures
+to 11 in the repeat. The next alarm deleted the ZIP after 60 seconds.
+Total traffic increased during the longer wait, including 21 more HEAD
+requests from the examiner.
+
+With a lost acknowledgment, RustFS committed the first delete. A HEAD
+returned 404 before shutdown. After cold recovery Crab repeated the same
+key and also deleted the second ZIP. Each of the three final trials
+recovered 16 log pages and both job histories. The four jobs per trial
+used the [same sandbox limits](#retained-checkout-across-process-restart).
+No job container or observed cgroup remained.
+
+Each row includes repository setup, branch replacement, two attempts,
+all restarts, polling and direct ZIP probes through a loopback proxy.
+GET includes ranges. Batch deletes count HTTP requests including 503s.
+Bytes are request and response bodies. Bucket setup is excluded. The
+two deadlines used an accelerated guest clock.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initial, missed fault | 130.8 | 3,073 (116) | 42 | 505 | 1,398 | 179 | 12 | 3,298,876 | 6,793,745 |
+| Outage before fix | 148.6 | 3,129 (119) | 57 | 522 | 1,421 | 180 | 56 | 3,326,072 | 6,850,293 |
+| Outage after fix | 191.1 | 3,214 (119) | 78 | 554 | 1,468 | 188 | 23 | 3,387,190 | 6,955,012 |
+| Lost reply | 133.0 | 3,075 (114) | 42 | 508 | 1,403 | 180 | 23 | 3,301,568 | 6,788,210 |
+| Control | 148.9 | 3,114 (114) | 42 | 514 | 1,451 | 184 | 12 | 3,336,557 | 6,842,076 |
+
+Each earlier run recorded one blocked DNS packet. A RustFS-only startup
+reproduced it. Using file-only hostname resolution for RustFS alone,
+the final three runs recorded zero unexpected DNS, forwarding or other
+drops. The first repository creation on **each** fresh VM still timed
+out on the initial conditional PUT after a GET miss. Neither failure
+started a job. The rows above use new buckets after those failures.
+Cold fleet bootstrap remains a separate release gate.
+
+#### Nested checkout and cold restart
+
+The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+at `ed3274d7a96` used the same Linux ARM64 profile, Cellar 0.2.4,
+RustFS 1.0.3 and test-signed media. Both attempts checked out the
+original commit in `project/src`. The shell started there, a later
+step resolved `hashFiles` from the workspace root and a dependent job
+opened the restored files in `out`.
+
+For split trials add `--split late` to the expiry command. The API
+held the first claim without access to Docker. After branch replacement
+both roles restarted from empty local Cellar directories on the same
+VM. Only the API started for completed-run replay and expiry. Removing
+the executor configuration and keys before the first deadline left
+collection to the server. Each trial restored both 300,208-byte ZIPs
+and 16 log pages with exactly four gVisor starts.
+
+These measurements use the [same accounting and accelerated guest clock](#artifact-expiry-after-restart).
+Seconds end at the last job and replay check, before observer shutdown.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Split | 160.0 | 4,409 (131) | 45 | 558 | 1,537 | 192 | 12 | 3,456,298 | 7,522,309 |
+| Split, 18-second outage | 218.4 | 4,672 (136) | 81 | 626 | 1,647 | 200 | 23 | 3,609,792 | 7,813,401 |
+| Combined, lost reply | 136.2 | 3,076 (116) | 42 | 513 | 1,402 | 180 | 23 | 3,275,172 | 6,772,534 |
+
+Each fault produced 11 HTTP 503 responses. In the combined trial
+the first ZIP was already absent before the second restart. The server
+retried that key and collected the second ZIP independently. During
+the split trial the API hid the expired ZIP while 30 direct HEAD probes
+still found it. The next alarm removed it 60 seconds after the first
+failure. The outage trial used 496 more requests than the split control,
+including the probes and another minute of background work.
+
+No unexpected DNS, forwarding or other drops were recorded. No job
+containers or observed cgroups remained. Clean shutdown leaves
+[recovery after runner loss](#private-runner-qualification) open.
+
+#### Shell command files and setup-node
+
+The [artifact fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
+installs a tool under `$HOME/.local/bin`, adds that directory through
+`GITHUB_PATH` and writes multiline environment and output values. After a
+tolerated upload failure and `actions/setup-node@v4`, a later shell step
+checks both values, verifies the selected Node version and runs the tool
+to create the uploaded note. The downstream job verifies the note and
+checks that the environment and search paths were isolated.
+
+On 2026-12-21 a Linux ARM64 VM used server `6ce1cccbbf8`, Cellar 0.2.4,
+test-signed media, two CPUs, 8 GiB of RAM and a 6,400 MiB service limit.
+The [collector tests](../../../crates/crab-server/tests/actions/workspace.test.cjs)
+passed all 40 cases on Linux and macOS with Node 22.24.0. The offline
+gVisor trial resolved Node before the shell-added path. Each successful
+dispatch replayed nine sealed log pages and the same 300,206-byte ZIP.
+
+Use `--cold-replay` to restore from an empty local Cellar directory.
+In a fresh bucket repeat with `--split cancel` instead. The API held the
+claim while the runner was offline. Cancellation released it at 49.1
+seconds. A fresh dispatch completed both jobs. The observer verified
+three sandbox starts including the cancelled job, two serving leases
+and cleanup of the containers and job cgroups. Both processes ran on
+one VM. These checks do not cover unexpected loss of the runner.
+
+The meter counts the full RustFS trial including retries and polling.
+GET includes ranges. Bytes exclude headers, bucket creation and media
+installation. The command files are sandbox-local. The added step
+publishes one more log page and uses the existing step delivery path.
+
+| Test | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Combined, cold restart | 106.2 | 1,618 (43) | 22 | 266 | 780 | 84 | 6 | 1,568,150 | 2,850,874 |
+| Split cancellation | 116.3 | 2,622 (60) | 30 | 312 | 1,052 | 121 | 9 | 2,117,230 | 2,690,742 |
+| Previous fixture, cold restart | 76.9 | 1,530 (43) | 22 | 255 | 736 | 81 | 6 | 1,537,088 | 2,806,383 |
+
+For comparison, the same server and VM ran the previous workflow and
+probe at `0b4bac76319` against a fresh bucket. That trial restored
+eight pages. The expanded cold trial used 2,776 requests versus 2,630.
+It sent 31,062 more bytes and received 44,491 more. The first resident
+capacity report took 39.3 versus 22.7 seconds, before any step ran.
+The difference includes timing variation. The earlier single-VM
+split cancellation trial used 3,814 requests versus 4,146 here.
+
+Across installation, collector tests and all three trials, the
+[offline firewall](#measure-offline-installation-and-execution)
+recorded zero DNS, other outbound and forwarded packets outside the
+separate clock and network control counters. No Cell ingress failures
+were reported. These measurements use test keys and local RustFS.
+
+#### Commit and workspace across attempts
+
+The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+at `1d39c32172c` checks the admitted commit against `git rev-parse HEAD`,
+`github.sha` and `GITHUB_SHA` before and after replacing the branch.
+Both attempts resolve `github.workspace` in an environment value, a
+step directory, a job default and an upload path. The second job checks
+its own job ID and restored files. The [planner](../../../crates/crab-server/src/actions/plan/runtime.rs)
+adds a fixed list of job defaults to the first instruction, even if
+the first step is skipped. This adds no storage lookup.
+
+On 2026-12-21 two fresh Linux ARM64 VMs on one Mac used Cellar 0.2.4,
+a 6,400 MiB service cgroup, local RustFS and test-signed media. Run the
+[signed process trial](#signed-media-through-process-restart) with
+`--rerun --cold-replay`. For separate processes add `--split late`.
+Local Cellar directories started empty before the rerun and final
+replay. Each trial verified four gVisor starts, both 300,208-byte ZIPs,
+16 log pages and removal of every observed container and job cgroup.
+
+| Trial | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Split | 150.0 | 3,999 (99) | 37 | 454 | 1,365 | 162 | 10 | 3,018,184 | 6,162,166 |
+| Combined | 134.5 | 2,648 (81) | 37 | 401 | 1,251 | 155 | 10 | 2,861,272 | 5,455,918 |
+
+Counts cover the RustFS tunnel from repository creation through replay,
+including retries and background work. GET includes ranges. Bytes
+exclude headers, bucket setup and transfers of test media.
+
+The split VM installed gVisor helpers before isolation. The combined VM
+started with Docker, Git, Python and OpenSSL. On a disposable VM only,
+apply the [offline rules](#measure-offline-installation-and-execution)
+before registering gVisor. Install the verified runtime, shim and matching `gvisor-bin/` together.
+For `release-20261207.4`, register the runtime with downloads disabled.
+
+```sh
+sudo runsc install --download-sidecars=NEVER --require-sidecars=ALWAYS \
+  -- --overlay2=root:self,size=134217728
+sudo systemctl restart docker
+```
+
+The combined trial verified the installer signature, unpacked `media.tar`
+and installed both images under the firewall. The image and manifest
+digests matched the independent receipt. The DNS, other output and
+forwarded counters stayed at zero. Clock service traffic was blocked
+and counted separately. The split row covers execution only.
+
+| Guest phase | SSH replies | Clock DNS | Clock sync | IPv4 membership | IPv6 control |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Split | 7,768 | 160 | 0 | 4 | 43 |
+| Install | 75,835 | 20 | 0 | 0 | 1 |
+| Stage binary and fixtures | 103,080 | 20 | 0 | 0 | 1 |
+| Combined | 6,255 | 120 | 0 | 4 | 43 |
+
+Provisioning the base VM, production signing, public distribution and
+independent physical hosts remain outside these trials.
+
 #### Runtime outage and worker loss
 
 Use the same process test on a dedicated disposable VM. The runtime
@@ -3020,7 +3616,10 @@ the same logical node identity could run work concurrently.
 1. Prepare two disposable VMs with separate disks and Docker daemons.
    Install the same signed media and binary on both. Use identical
    absolute paths and a different private volume at each `TMPDIR`.
-   Keep RustFS outside both VMs.
+   Keep RustFS outside both VMs. Before the cut, verify the server
+   user can open every ancestor of each scratch directory for reading
+   and traversal. Cellar syncs these directories at startup. Keep
+   the scratch directory and its trial subdirectory at mode 0700.
 2. Start the [power loss trial](#power-loss-and-storage-isolation).
    On `Power off disposable host TRIAL`, transfer only the files below
    over a private channel to a new mode-0700 directory named `TRIAL`
@@ -3029,10 +3628,11 @@ the same logical node identity could run work concurrently.
 3. Cut power to the first VM and destroy its disposable disks. Verify
    disposal externally and wait at least 65 seconds from the power cut.
 4. Restore the same storage tunnel on the second VM. Run the original
-   command with `--replace-host TRIAL` in place of `--host-loss`. Keep
-   the advertised peer address unchanged. The probe requires a new boot
-   and daemon, disjoint network IDs, no containers or volumes and a
-   previously absent Cellar directory.
+   command with `--replace-host TRIAL` in place of `--host-loss`. This
+   preserves the advertised address. Add `--new-peer` to test recovery
+   under a different logical peer. Both modes require a new boot and
+   daemon, disjoint network IDs, no containers or volumes and a previously
+   absent Cellar directory.
 5. Expect the original cancelled run without an artifact or a claim.
    A fresh submission must complete both jobs and replay the ZIP after
    restart. Dispose of both private trial directories and the bucket.
@@ -3043,15 +3643,71 @@ the same logical node identity could run work concurrently.
 | `policy.json`, `policy.sig`, `executor.der` | Signed approval and test executor key |
 | `interrupted.json` | Pre-cut inventory, receipt and original replay request |
 
+The [server](../../../crates/crab-server/src/server/mod.rs) derives
+the Cellar node name from the advertised address. After verifying
+the original configuration digest, `--new-peer` changes the management
+port and advertised address together in a separate file. It preserves
+public ingress, storage, TLS and the test executor approval. Observe
+the serving lease PUTs under `.crab/cellar/nodes/`. With `--new-peer`, expect a
+different `crab-<digest>.json` on the replacement. Compute the BLAKE3 digest
+over the parsed URL including the trailing slash, without a newline.
+Exclude the `crab-maintenance-` lease written by repository creation.
+
 On 2026-12-20 two Linux ARM64 VMs on one Mac ran the same
 `96b45d810a4` debug binary with Cellar 0.2.4, gVisor and the 6,400 MiB
 server cgroup. The source VM and disks were gone at 38.3 seconds.
 The replacement started at 102.1 seconds and released the claim at
 115.2 seconds. Docker recorded exactly two new starts. The probe
-verified the 300,206-byte ZIP after restart at 161.6 seconds. One dispatch reported a Cell
-operation failure during recovery. This trial used external fencing
-and the same logical peer and executor. Automatic failover, adoption
-by a different peer and physical failure domains remain open.
+verified the 300,206-byte ZIP after restart at 161.6 seconds. One
+dispatch reported a Cell operation failure during recovery. This
+trial used external fencing
+and the same logical peer and executor.
+
+On 2026-12-21 two externally fenced trials used distinct serving
+peers on Linux ARM64 VMs on one Mac. Both ran the `ed3274d7a96` debug
+binary with Cellar 0.2.4, test-signed media, gVisor and a 6,400 MiB
+service cgroup. The API and executor ran together on each VM.
+
+| Milestone in seconds from launch | First | Repeat |
+| --- | ---: | ---: |
+| Source VM and disks gone | 32.9 | 32.3 |
+| Replacement peer startup | 104.6 | 109.3 |
+| Original run cancelled and claim released | 109.9 | 113.8 |
+| Eight log pages restored after restart | 158.2 | 162.8 |
+| Two fresh jobs and 300,206-byte ZIP verified | 159.1 | 163.6 |
+
+The replayed submission returned the original receipt. Neither
+replacement restarted the lost job or published an artifact for it.
+Each started exactly two fresh sandboxes. The first lease comparison
+used raw addresses. Rechecking with normalized URLs matched both
+serving keys. The repeat checked both keys during the trial.
+
+A separate `--split cancel` trial on the second replacement VM
+used an API process without the Docker socket. The private runner
+joined after dispatch. HTTP cancellation released the claim at 44.7
+seconds. A fresh run and restart passed at 100.2 seconds. An external
+observer saw two serving lease names, three gVisor starts including
+the cancelled job, and no remaining containers or job cgroups.
+
+The table counts requests through the RustFS tunnel, including setup,
+retries and replay. GET includes the range subset in parentheses. Bytes
+exclude headers, SSH transfers, bucket creation and direct host probes.
+Two setup failures lacked read access to the mount directory. An early
+observer stopped before the cut because it included the maintenance
+lease.
+
+| Trial | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Source permissions | 1 (0) | 0 | 0 | 1 | 0 | 0 | 86 | 127 |
+| Observer stopped | 622 (16) | 16 | 146 | 344 | 29 | 4 | 570,480 | 472,197 |
+| New peer | 1,805 (64) | 32 | 293 | 940 | 114 | 9 | 1,866,749 | 2,671,884 |
+| Replacement permissions | 622 (16) | 16 | 146 | 342 | 29 | 4 | 569,899 | 472,458 |
+| New peer repeat | 1,851 (67) | 33 | 300 | 960 | 115 | 9 | 1,891,194 | 2,716,369 |
+| Split cancellation | 2,357 (60) | 33 | 299 | 1,001 | 115 | 9 | 2,030,024 | 2,568,219 |
+
+Automatic takeover, replacement with a new executor grant, loss of
+a separate runner host and independent physical failure domains
+remain open.
 
 #### Restore a completed run from object storage
 
@@ -3123,7 +3779,7 @@ npm ci --prefix crates/crab-server/tests/actions/language --ignore-scripts
 cargo test -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
 ```
 
-Checks cover three positive workflows, an invalid job, a composite action
+Checks cover seven positive workflows, an invalid job, a composite action
 and 15 expression results. The comparison checks declared dependencies,
 action refs, matrix axis values and job IDs. In a separate read-only scan
 at Crab `886b0437e14` and the three external revisions in the corpus table,
@@ -3168,6 +3824,9 @@ cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::artifact_context_uses_the_admitted_attempt_and_fresh_runner_temp \
   --test-threads=1 --nocapture
 cargo test --locked -p crab-server --lib -- \
+  --ignored --exact api::actions::tests::signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_separate \
+  --test-threads=1 --nocapture
+cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::signed_http_dispatch_streams_a_large_checkout \
   --test-threads=1 --nocapture
 cargo test --locked -p crab-server --lib -- --ignored --exact \
@@ -3193,7 +3852,7 @@ passed in 27.34, 16.57 and 17.90 seconds, with no remaining containers.
 
 The [HTTP test runtime](../../../crates/crab-server/src/cells/runtime.rs)
 owns a temporary state directory. After a complete shutdown it derives the
-host label from the node ID and absolute state path, matching Cellar 0.2.4.
+host label from the node ID and absolute state path, matching Cellar 0.3.0.
 The standalone probe reads the same label from the observed container.
 Both check for late containers for ten seconds, validate both empty bridges
 and remove them by immutable ID. A missing bridge, wrong owner or attached
@@ -3208,10 +3867,12 @@ images already loaded and a fresh scratch directory on the data disk.
 ```sh
 mkdir pressure
 TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile push-filter
+TMPDIR="$PWD/pressure" python3 qualify_pressure.py ./server-test --profile rerun
 ```
 
-This profile requires the exact opt-in push-filter test. It runs both
-`paths` and `paths-ignore` in fresh server instances on one VM, allowing
+The `push-filter` profile runs `paths` and `paths-ignore` in fresh servers.
+The `rerun` profile runs two attempts on one server, moves the branch
+between them and checks both artifact downloads. Each profile allows
 300 seconds total. The 10-second serving lease stays unchanged. Require a
 passing test, completed syncs, measured I/O stalls and the original Docker
 inventory. Preserve a failed trial before cleaning up or repeating it.
@@ -3288,10 +3949,38 @@ missing wake-source warnings. Both successful runs restored the initial
 Docker inventory. Both used a 2-CPU, 4 GiB, zero-swap, 1,024-PID cgroup
 on a 3 GiB VM. This verifies the settings only.
 
-These ceilings include branch movement, replay and polling. Ranges
-count toward GETs. The fixture uses local Cell buckets and measures
-in-memory Git traffic only. The trials do not qualify cloud storage costs,
-the maximum checkout size or unattended recovery after a node fence.
+After log pages moved to repository storage, both checkout cases timed
+out waiting for purge with zero DELETEs. The HTTP harness held the
+output queue without running the [serving worker](../../../crates/crab-server/src/server/management/action_sources.rs).
+Starting that worker restored the deletion receipt within the original
+45-second timeout. The page count matched the final cursor's `next`
+value and both run histories retained success.
+
+The Linux ARM64 repeats on Cellar 0.2.4 each logged four missing wake
+sources. The larger case also deferred Git projection reconciliation.
+Both removed their observed cgroup and restored the Docker inventory.
+The 0.3.0 repeats used the managed guest process limit on a four-CPU,
+14 GiB VM. Both passed checkout, lease renewal, redaction and log expiry
+and restored inventory. The large run again deferred Git projection
+reconciliation.
+
+| Cellar | Files | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Bytes read | Bytes written |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.2.4 | 324 | 131.99 | 379 (56) | 90 | 24 | 101 | 7 | 2,130,120 | 90,312 |
+| 0.2.4 | 2,500 | 131.19 | 418 (100) | 103 | 18 | 91 | 7 | 23,662,159 | 250,529 |
+| 0.3.0 | 324 | 163.31 | 374 (58) | 89 | 22 | 93 | 7 | 2,117,219 | 88,388 |
+| 0.3.0 | 2,500 | 130.43 | 425 (105) | 103 | 18 | 92 | 7 | 24,013,928 | 250,661 |
+
+After serializing source publication with Git, the 2,500-file case passed
+again in 162.41 seconds. It used 512 GETs (155 ranges), 108 HEADs,
+24 LISTs, 102 PUTs and 7 DELETEs. It read 23,034,887 bytes and wrote
+304,187 bytes. The projection warning did not recur in that run.
+
+The following ceilings include branch movement, replay and polling.
+Ranges count toward GETs. These trials use local Cell buckets and
+measure in-memory repository requests, including stored log pages.
+They do not qualify cloud storage costs, the maximum checkout size
+or unattended recovery after a node fence.
 
 | Files | GET + HEAD | LIST | PUT | DELETE | Read | Written |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -3598,12 +4287,14 @@ The [offline checkout probe](#unchanged-node-workflow) exercises the
 pinned v4 action's workspace path and credential persistence options.
 The planner checks the path after input and matrix expansion and rejects
 source and token overrides. The [enrolled profile](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
-supports a root checkout before any workflow command. The Repository
-authorizes an exact commit in the current ownership epoch. The server
-holds transfer admission while producing one shallow pack, then rechecks
-authority before launch. Only the approved tree reaches the sandbox.
-No repository credential crosses that boundary. Larger trees, nested
-checkouts, machine grants and their revocation remain open.
+supports a leading checkout at the workspace root or a validated
+[relative path](../../../crates/crab-server/docs/checks.md#run-directories).
+The Repository authorizes an exact commit in the current ownership
+epoch. The server holds transfer admission while producing one shallow
+pack, then rechecks authority before launch. Only the approved tree
+reaches the sandbox. No repository credential crosses that boundary.
+Larger trees, multiple checkouts, machine grants and their revocation
+remain open.
 
 The v6 profile caps the selection at 8,192 entries, 1,024 directories,
 16 directory levels and 48 MiB of blobs counted by path. Read directories
@@ -3634,10 +4325,16 @@ symbolic HEAD pointing into the reserved tree.
 Manual dispatch observes the repository and global GC barriers before
 opening the Git view. A temporary read claim retains that view during
 planning. Under the plan lease, sorted branch and destination leases,
-GC writers and policy lease, the server rechecks placement, ownership,
-write access, default branch and both tips. The Repository freezes the
+GC writers, local publication lock and policy lease, the server rechecks
+placement, ownership, write access, default branch and both tips. The Repository freezes the
 intent and charges quota before publication. This cannot displace a
 group or send a start.
+
+Source capture and cleanup take the same repository publication lock
+as native Git pushes before acquiring the policy lease. Recovery waits
+for the local publisher to finish before inspecting a pending decision.
+This avoids competing for an active writer's plan. Storage leases and
+the Repository epoch still fence other processes.
 
 The [server publisher](../../../crates/crab-server/src/git/receive/publish.rs)
 creates `refs/crab/actions/events/<submission>/{source,definition}` in
@@ -3654,11 +4351,12 @@ for 30 days after admission. A bounded worker and the private
 freeze a finished manual run with no outstanding charges, verify its
 original publication, and remove both refs in one fenced transaction.
 Retries recover the deletion receipt. The submission identity stays
-permanent. Cleanup targets one run because manual events have a single
-attempt and no checkout grants. The alarm schedules its next attempt before
-sending the work to the server. A dropped delivery can retry after one
-hour. Automatic recovery of unconfirmed captures, ownership transfers
-and accounting for shared roots remain open.
+permanent. Only the latest attempt owns cleanup of the shared Git roots.
+A rerun disarms the old alarm in the admission transaction. When that
+attempt finishes, it schedules cleanup at the original deadline. The
+worker records a retry before handing off deletion, so a dropped delivery
+can retry after one hour. Automatic recovery of unconfirmed captures,
+ownership transfers and accounting for shared roots remain open.
 
 A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
 publishes independent orphan histories for source and definition in one
@@ -3684,11 +4382,49 @@ a duplicate upload and served a digest-verified ZIP only to the authorized
 client. The initial 128 KiB read request was refused before guest execution.
 Keep upload reads within Cellar's 64 KiB output limit.
 
+The [alarm tests](../../../crates/crab-server/src/cells/application/action_output_tests.rs)
+advance the transaction clock to check retries and independent deadlines.
 The [storage tests](../../../crates/crab-server/src/cells/application/artifact_transfer_tests.rs)
-advance the transaction clock to exercise cleanup scheduling. Cellar
-reported missing wake sources during shutdown. Exercise lost replies,
-expiry through a restart, billing and ownership transfer before widening
-the limits or enabling this for untrusted jobs.
+verify exact-key deletion and owner fencing. Cellar reported missing
+wake sources during shutdown. Exercise billing and ownership transfer
+before widening the limits or enabling this for untrusted jobs.
+
+The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+checks out the original commit under `project/src` after branch movement.
+The build inherits that directory, then a step returns to the workspace
+root and checks `hashFiles`. Each attempt produces a ZIP named `bundle`
+with an attempt-specific note. The second job uses its own default
+directory to check the restored note. The upload step returns a link
+pinned to the producing attempt. Download both ZIPs and check that
+swapping their attempt numbers returns 404 before reading either object.
+
+Set `retention-days` from the attempt number. Check the one-day and
+two-day upload deadlines against the actual trial window. See
+[artifact expiry after restart](#artifact-expiry-after-restart) for
+the installed process test.
+
+The HTTP harness starts the serving node's output worker. Before either
+download, the test requires a log purge receipt for every job on both
+attempts. With the 12-second test log lifetime, those receipts must
+coexist with the longer-lived artifacts and the retained run history.
+
+On Linux ARM64 with Cellar 0.2.4 and gVisor, the signed rerun passed
+in 123.94 seconds. The pressure trial took 101.67 seconds with 3,543
+syncs (232,194,048 bytes) and 1.4% guest I/O stall time. Each trial
+used four fresh sandboxes and logged eight missing wake-source warnings.
+Cellar reported two unsuccessful node lease attempts in the first trial.
+Each authorized ZIP download measured four or five GETs, three HEADs
+and two or three PUTs including concurrent metadata, with 301,403–301,492
+bytes read and 189–289 written. No range reads, LISTs or DELETEs were
+recorded during the downloads.
+
+The original and run identity fixtures passed on the same binary in
+68.50 and 68.40 seconds. All 12 observed sandboxes ran as 65534:65534
+on internal networks with two CPUs, 4 GiB memory, zero swap and 1,024
+PIDs. Each trial restored the original container and network inventory
+and removed the observed cgroups. See [artifact expiry after
+restart](#artifact-expiry-after-restart) for the separate storage trial.
+Catalog rotation and sustained heavy pressure remain open.
 
 The [run identity fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
 combines the common corpus inputs. The ActionRun binds decimal run and
@@ -3759,8 +4495,29 @@ cargo nextest run -p crab-server --lib --locked --run-ignored only \
 
 The [browser test](../../../crates/crab-server/src/api/actions_tests.rs)
 pushes a private workflow, signs in and previews all four input types.
-Preview must leave history empty. Dispatch and reload must show one
-queued job at the pushed commit. Execution remains disabled in this test.
+Preview must leave history empty. The browser drops the accepted response,
+clears session storage and reloads. Checking the saved ID must open the
+one queued run at the pushed commit. Follow **Needed by** to the blocked
+job and **Needs** back to its prerequisite. Cancel and rerun must show a
+second attempt at that commit and preserve the first result. Execution remains disabled in
+this test.
+
+[Manual reruns](../../../crates/crab-server/docs/checks.md#rerun-or-cancel-a-manual-workflow)
+require the delivering ActionRun to acknowledge the terminal receipt.
+The [Repository mutation](../../../crates/crab-server/src/cells/repository/actions/rerun.rs)
+checks retirement, retained source, authority and the expected attempt
+before archiving the terminal row and queuing the original plan together.
+The new attempt uses its own ActionRun, executor receipts, logs and artifacts.
+Expiry stays with the latest attempt and covers the shared Git roots.
+The browser saves the rerun UUID per account, repository, run and attempt
+in tab session storage. It clears the ID only after matching the returned
+repository, run and next attempt. A reload never sends a request on its own.
+
+Each fresh rerun reads the submission, the attempt and its immutable plan,
+then submits one Repository command under the usual policy lease. It adds
+one archive row and one submission receipt per accepted attempt. Reading
+a previous attempt adds one keyed row lookup. Neither path scans Git files
+or adds idle polls. Execution and output storage are charged per attempt.
 
 The [dispatch journal](../../../packages/ui/src/features/actions/dispatch.ts)
 keeps one unresolved request per account, repository ID and workflow path
@@ -3771,6 +4528,22 @@ explicit retry sends one dispatch with current credentials and the original
 submission ID. The browser checks repository, event, path, commit and run
 ID before accepting a receipt. A refusal on retry leaves the request intact.
 
+Cross-tab recovery persists only the submission UUID under a hash of the
+account and repository. Separate keys keep simultaneous submissions from
+overwriting one another. **Check submission** makes one authenticated
+[receipt lookup](../../../crates/crab-server/src/api/actions.rs) for the
+original writer. It reads one keyed Repository document at any repository
+size. It adds no Git reads, scans, writes or idle requests. A reservation
+has no receipt until admission commits. A missing or mismatched response
+leaves the ID in place. Only the original tab can resend the body.
+
+On 2026-12-21 the embedded browser passed the lost-response trial on
+macOS with local OIDC and native Cells. The HTTP test read the original
+dispatch and rerun receipts after a branch move. Together the two lookups
+cost six GETs, four HEADs and 2,392 bytes read, including authorization.
+There were no ranges, LISTs, PUTs or DELETEs. This is a warm local
+measurement. Repeat it against fleet storage before sizing production.
+
 History reads up to 21 ledger records
 in one Repository operation. Terminal status travels with the existing
 retirement receipt. No new object-store requests or per-run lookups are
@@ -3779,6 +4552,11 @@ seconds and active detail or an empty live log page every three seconds.
 Before the first flush, repeated 404 responses use the same polling
 interval. Discovery is independent of polling. Run IDs and pagination use the
 existing UUIDv7 admission index. See the [API](../../../crates/crab-server/docs/checks.md#browse-native-runs).
+
+The job details let users follow the dependency graph in either direction.
+The browser derives the direct edges from the displayed attempt’s job list.
+Changing jobs resets the log cursor and focuses the selected job heading.
+There is no separate graph request.
 
 The [log viewer](../../../packages/ui/src/features/actions/logs.tsx)
 lets a writer follow the selected job. It reads each next cursor in order,
@@ -4033,8 +4811,8 @@ output readers on this profile still need qualification.
 - Exercise native workflow revocation, policy sweeps and ambiguous
   publication across host loss. Preserve the separate candidate proof
   through final Git publication and qualify concurrent required workflows.
-- Extend the browser with reruns, graph navigation and
-  submission recovery after losing the browser session. Qualify downloads
+- Extend reruns to automatic checks and queue candidates with fresh
+  eligibility and result selection. Qualify downloads
   from the live browser through expiration and access revocation.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
@@ -4278,7 +5056,7 @@ The following gates remain open after the Phase 0 probes.
 
 | Gate | Owner and required delivery | Blocking effect |
 | --- | --- | --- |
-| Long-running execution | Cellar must reconcile unresolved daemon creates and bound aggregate spool usage across exited children. | No production driver until the Linux host retires all resources |
+| Long-running execution | Reconcile unresolved daemon creates. Repeat the [two-slot output test](#retained-output-across-two-slots) across host loss and sustained pressure. | No production driver until the Linux host retires all resources |
 | Workflow portability | Crab: qualify the single-job engine, standard labels, event semantics, job services and unchanged corpus | No first release on shell-only evidence |
 | Independent distribution | Release owners: signed catalog, images, tools and offline upgrade media with provenance and retained versions | No release until clean install, upgrade, run and rerun pass with GitHub blocked |
 | Isolation profile | Runner deployment: approved image with step executable, explicit `runsc`, effective network policy, encrypted spool and enforced disk quota | Refuse runner readiness until the combined Linux profile passes |
@@ -4286,6 +5064,12 @@ The following gates remain open after the Phase 0 probes.
 | Source retention | Shared publication/GC owners: atomic capture roots, reserved namespace, reference accounting and full live dependency closure | No private source execution before Phase-3 proof |
 | Product bounds | Crab: enforce the specified parser/plan/output/control budgets, settings wire types and layout through existing owners | No unbounded or silently weakened first release |
 | Recovery and rollout | Crab/Cellar deployment: explicit preparation and a coordinated, drained upgrade; retain original executors/images for pending cleanup; qualify rollback with actual written formats | Mixed incompatible peers and rollback against new state remain unsupported |
+
+The [retained checkout trial](#retained-checkout-across-process-restart)
+passed with test keys on one host and on [independent VMs](#independent-api-and-runner-vms).
+The [private runner loss trial](#private-peer-interruption-and-recovery)
+recovered on Cellar 0.3.0. Hold split deployment until the adapter
+tests pass under load and independent host failures are qualified.
 
 Update this gate ledger with exact released dependencies and retained evidence as
 implementation lands. Phase acceptance remains incomplete until its stated

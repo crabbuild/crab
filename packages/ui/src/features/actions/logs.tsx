@@ -1,7 +1,44 @@
-import { useEffect, useState } from "react";
+import { useBrowserPreference } from "@/lib/browser-preference";
+import {
+  JobLogTools,
+  LogMatch,
+  logPattern,
+  linesOf,
+  pageText,
+  saveText,
+} from "./job-log";
+import {
+  CircleAlert,
+  ChevronRight,
+  ChevronDown,
+  ChevronUp,
+  ChevronLeft,
+  Download,
+  Clock,
+  Link2,
+  WrapText,
+  Search,
+  Pause,
+  Radio,
+} from "lucide-react";
+import { Link } from "@/components/navigation/link";
+import { repoHref } from "@/lib/repository-route";
+import { Disclosure } from "@/components/ui/collapsible";
+import { sourceError } from "./annotation";
+import { useEffect, useState, useRef } from "react";
 import { Result } from "@/components/request/result";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import { useCopy } from "./run-menu";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
+  encodePath,
+  navigate,
   endpoint,
   request,
   RequestFailure,
@@ -11,16 +48,23 @@ import {
 
 interface Stream {
   lines: string[];
+  times_ms?: number[] | null;
   bytes: number;
 }
-interface LogPage {
+export interface LogPage {
+  expires_ms?: number | null;
   expired?: boolean;
+  steps?: [number, number][];
+  annotations?: Record<string, number>;
+  labels?: (string | null)[];
+  failures?: Record<number, [number, number]>;
   cursor: number;
   complete: boolean;
   eof: boolean;
   next: number;
   step: {
     index: number;
+    recorded_ms?: number | null;
     part: number;
     stdout: Stream;
     stderr: Stream;
@@ -50,23 +94,44 @@ async function firstPage(...args: Parameters<typeof request<LogPage>>) {
 
 export function Logs({
   repo,
+  commit,
+  initialCursor,
+  selectedLine,
+  pinned,
+  pageLink,
+  expanded,
   id,
   job,
+  attempt,
   live,
 }: {
   repo: Repository;
+  commit: string;
+  expanded: boolean;
+  initialCursor: number;
+  selectedLine?: number;
+  pinned: string;
+  pageLink: (cursor: number, pin?: boolean) => string;
   id: string;
   job: string;
+  attempt: number;
   live: boolean;
 }) {
   const [{ cursor, previous }, seek] = useState<{
     cursor: number;
     previous?: LogPage;
-  }>({ cursor: 0 });
-  const log = useRequest<LogPage | null>(
+  }>({ cursor: initialCursor });
+  function jump(next: number) {
+    if (next === initialCursor) seek({ cursor: next });
+    else navigate(pageLink(next));
+  }
+  const url = (cursor: number) =>
     endpoint(repo, `actions/runs/${id}/jobs/${encodeURIComponent(job)}/logs`, {
       cursor: String(cursor),
-    }),
+      attempt: String(attempt),
+    });
+  const log = useRequest<LogPage | null>(
+    url(cursor),
     repo.id,
     cursor === 0 ? firstPage : undefined,
     {
@@ -103,19 +168,74 @@ export function Logs({
           <p>These logs have expired.</p>
         ) : (
           <>
+            {Object.entries(page.annotations ?? {}).map(([command, offset]) => {
+              const error = sourceError(command);
+              if (!error) return null;
+              const href =
+                repoHref(repo, {
+                  rev: commit,
+                  kind: "Blob",
+                  path: encodePath(error.file),
+                }) +
+                "#L" +
+                error.line;
+              return (
+                <div
+                  key={command}
+                  className="grid min-w-0 gap-1 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CircleAlert
+                      className="size-4 shrink-0 text-destructive"
+                      aria-hidden
+                    />
+                    <strong>{error.title || "Error"}</strong>
+                    <Link
+                      className="min-w-0 font-mono text-xs wrap-anywhere"
+                      href={href}
+                    >
+                      {error.file}:{error.line}
+                      {error.col && ":" + error.col}
+                    </Link>
+                    {offset !== page.cursor && (
+                      <Button
+                        className="ml-auto"
+                        size="xs"
+                        variant="link"
+                        onClick={() => jump(offset)}
+                      >
+                        Show log page
+                      </Button>
+                    )}
+                  </div>
+                  <p className="whitespace-pre-line wrap-anywhere">
+                    {error.message}
+                  </p>
+                </div>
+              );
+            })}
+            {page.complete && page.step && (
+              <JobLogTools
+                repo={repo}
+                job={job}
+                attempt={attempt}
+                url={url}
+                href={(n) => pageLink(n, true)}
+              />
+            )}
             {page.step ? (
-              <div className="grid min-w-0 gap-2">
-                <h3 aria-live="polite" className="text-sm font-medium">
-                  Step {page.step.index + 1} · Part {page.step.part + 1}
-                  {page.step.exit != null && ` · Exit ${page.step.exit}`}
-                </h3>
-                <pre className="max-h-96 overflow-auto rounded-md bg-muted p-4 font-mono text-xs">
-                  {[
-                    ...page.step.stdout.lines,
-                    ...page.step.stderr.lines.map((line) => "stderr  " + line),
-                  ].join("\n") || "No output"}
-                </pre>
-              </div>
+              <StepLog
+                key={page.step.index}
+                page={page}
+                step={page.step}
+                jump={jump}
+                pinned={pinned}
+                pageHref={pageLink(page.cursor, true)}
+                selectedLine={
+                  page.cursor === initialCursor ? selectedLine : undefined
+                }
+                expanded={expanded}
+              />
             ) : (
               <p role="status">
                 {live ? "Waiting for output…" : "End of available output."}
@@ -131,8 +251,9 @@ export function Logs({
                 size="sm"
                 variant="outline"
                 disabled={!page.cursor}
-                onClick={() => seek({ cursor: page.cursor - 1 })}
+                onClick={() => jump(page.cursor - 1)}
               >
+                <ChevronLeft data-icon="inline-start" />
                 Previous
               </Button>
               Page {page.cursor + 1}
@@ -140,9 +261,10 @@ export function Logs({
                 size="sm"
                 variant="outline"
                 disabled={!!previous || page.eof || !page.step}
-                onClick={() => seek({ cursor: page.next })}
+                onClick={() => jump(page.next)}
               >
                 Next
+                <ChevronRight data-icon="inline-end" />
               </Button>
               {live && !page.eof && page.step && (
                 <Button
@@ -156,6 +278,7 @@ export function Logs({
                     )
                   }
                 >
+                  {previous ? <Pause /> : <Radio />}
                   {previous ? "Pause" : "Follow output"}
                 </Button>
               )}
@@ -164,5 +287,311 @@ export function Logs({
         )
       }
     </Result>
+  );
+}
+
+// The manifest supplies step boundaries. Fetch only the selected page so
+// opening a long job never downloads every object or retains expired output.
+function StepLog({
+  page,
+  step,
+  selectedLine,
+  pinned,
+  pageHref,
+  expanded,
+  jump,
+}: {
+  page: LogPage;
+  step: NonNullable<LogPage["step"]>;
+  jump: (cursor: number) => void;
+  selectedLine?: number;
+  pinned: string;
+  pageHref: string;
+  expanded: boolean;
+}) {
+  const [wrapping, setWrapping] = useBrowserPreference(
+    "crab-actions-log-wrap",
+    ["wrap", "scroll"] as const,
+  );
+  const wrap = wrapping === "wrap";
+  const { copy, feedback } = useCopy();
+  const highlighted = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (selectedLine) {
+      highlighted.current?.querySelector("a")?.focus({ preventScroll: true });
+      highlighted.current?.scrollIntoView({ block: "center" });
+    }
+  }, [selectedLine]);
+  const [search, setSearch] = useState("");
+  const [timeDisplay, setTimeDisplay] = useBrowserPreference(
+    "crab-actions-log-time",
+    ["utc", "hidden"] as const,
+  );
+  const timestamps = timeDisplay === "utc";
+  const [position, setMatchIndex] = useState(0);
+  const pattern = logPattern(search);
+  const lines = linesOf(step);
+  const failure = Object.values(page.failures ?? {}).find(
+    ([cursor]) => cursor !== page.cursor,
+  );
+  const matches = lines
+    .map((entry, i) => ({ ...entry, i }))
+    .filter(({ line }) => !search || pattern.test(line));
+  // Following a live step can replace a page with fewer matching lines.
+  const matchIndex = position < matches.length ? position : 0;
+  const currentLine = search ? matches[matchIndex]?.i : (selectedLine ?? 0) - 1;
+  function moveMatch(direction: number) {
+    if (!matches.length) return;
+    setMatchIndex((matchIndex + direction + matches.length) % matches.length);
+  }
+  useEffect(() => {
+    if (search) highlighted.current?.scrollIntoView({ block: "nearest" });
+  }, [currentLine, search]);
+  function download() {
+    saveText(
+      [pageText(lines)],
+      `step-${step.index + 1}-part-${step.part + 1}.txt`,
+    );
+  }
+  return (
+    <div className="min-w-0 divide-y overflow-hidden rounded-lg border bg-background text-sm text-foreground">
+      {(page.steps ?? [[step.index, page.cursor]]).map(([index, cursor]) =>
+        index === step.index ? (
+          <Disclosure
+            expanded
+            key={index}
+            summaryClassName={cn(
+              "w-full flex-wrap rounded-none px-4 py-3 font-medium wrap-anywhere [&>svg]:text-current",
+              step.exit
+                ? "bg-destructive-muted text-destructive-muted-foreground"
+                : "bg-muted",
+            )}
+            summary={
+              <>
+                {page.labels?.[index] && (
+                  <span className="mr-2">{page.labels[index]}</span>
+                )}
+                <span className="text-xs">
+                  Step {step.index + 1} · Part {step.part + 1}
+                  {step.exit != null && ` · Exit ${step.exit}`}
+                </span>
+              </>
+            }
+          >
+            <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
+              {step.recorded_ms != null && !lines.some((l) => l.at != null) && (
+                <time
+                  className="font-mono text-xs text-muted-foreground"
+                  title="Log page recorded at"
+                  dateTime={new Date(step.recorded_ms).toISOString()}
+                >
+                  Recorded{" "}
+                  {new Date(step.recorded_ms).toISOString().slice(11, 19)} UTC
+                </time>
+              )}
+              {lines.some((l) => l.at != null) && (
+                <Button
+                  variant={timestamps ? "secondary" : "ghost"}
+                  size="sm"
+                  aria-label="Show line timestamps"
+                  aria-pressed={timestamps}
+                  onClick={() => setTimeDisplay(timestamps ? "hidden" : "utc")}
+                >
+                  <Clock data-icon="inline-start" /> UTC
+                </Button>
+              )}
+              {failure && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => jump(failure[0])}
+                >
+                  Jump to failure
+                </Button>
+              )}
+              <InputGroup className="min-w-40 flex-1 max-sm:order-first max-sm:basis-full">
+                <InputGroupInput
+                  aria-label="Search this log page"
+                  placeholder="Search this page"
+                  maxLength={200}
+                  type="search"
+                  value={search}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setMatchIndex(0);
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "Enter" &&
+                      search &&
+                      !event.nativeEvent.isComposing
+                    ) {
+                      event.preventDefault();
+                      moveMatch(event.shiftKey ? -1 : 1);
+                    }
+                  }}
+                />
+                <InputGroupAddon>
+                  <Search />
+                </InputGroupAddon>
+                {search && (
+                  <InputGroupAddon align="inline-end">
+                    <span role="status" className="text-xs tabular-nums">
+                      {matches.length ? matchIndex + 1 : 0} / {matches.length}
+                    </span>
+                    <InputGroupButton
+                      size="icon-xs"
+                      aria-label="Previous matching line"
+                      disabled={matches.length < 2}
+                      onClick={() => moveMatch(-1)}
+                    >
+                      <ChevronUp />
+                    </InputGroupButton>
+                    <InputGroupButton
+                      size="icon-xs"
+                      aria-label="Next matching line"
+                      disabled={matches.length < 2}
+                      onClick={() => moveMatch(1)}
+                    >
+                      <ChevronDown />
+                    </InputGroupButton>
+                  </InputGroupAddon>
+                )}
+              </InputGroup>
+              <Button
+                size="icon-sm"
+                variant={wrap ? "secondary" : "ghost"}
+                aria-label="Wrap lines"
+                title="Wrap lines"
+                aria-pressed={wrap}
+                onClick={() => setWrapping(wrap ? "scroll" : "wrap")}
+              >
+                <WrapText />
+              </Button>
+              <Button size="sm" variant="ghost" onClick={download}>
+                <Download data-icon="inline-start" /> Download page
+              </Button>
+            </div>
+            {selectedLine && selectedLine > lines.length && (
+              <p role="status" className="px-4 text-xs">
+                This line is unavailable on this page.
+              </p>
+            )}
+            {feedback && (
+              <p role="status" className="px-4 text-xs">
+                {feedback}
+              </p>
+            )}
+            <div
+              className={cn(
+                "min-w-0 overflow-auto py-2 font-mono text-xs leading-6",
+                expanded ? "max-h-[68vh]" : "max-h-96",
+              )}
+            >
+              {matches.length
+                ? matches.map(({ line, i, error, at }) => (
+                    <div
+                      key={i}
+                      ref={currentLine === i ? highlighted : undefined}
+                      className={cn(
+                        "group/line flex items-start gap-x-2 px-2 sm:gap-x-3 sm:px-3",
+                        wrap ? "flex-wrap" : "w-max min-w-full",
+                        error
+                          ? "bg-destructive-muted text-destructive-muted-foreground"
+                          : "hover:bg-muted",
+                        currentLine === i &&
+                          "bg-warning/10 text-warning-foreground ring-1 ring-inset ring-warning/50",
+                      )}
+                    >
+                      <Link
+                        aria-label={"Link to line " + (i + 1)}
+                        aria-current={
+                          selectedLine === i + 1 ? "location" : undefined
+                        }
+                        href={pageHref + "#L" + (i + 1)}
+                        className="w-6 shrink-0 text-right text-muted-foreground select-none hover:underline"
+                      >
+                        {i + 1}
+                      </Link>
+                      {timestamps && at != null && (
+                        <time
+                          className="shrink-0 tabular-nums text-muted-foreground"
+                          dateTime={new Date(at).toISOString()}
+                          title={new Date(at).toISOString()}
+                        >
+                          {new Date(at).toISOString().slice(11, 23)}
+                        </time>
+                      )}
+                      <pre
+                        className={cn(
+                          "min-w-0 flex-1 bg-transparent text-inherit",
+                          wrap
+                            ? "basis-20 whitespace-pre-wrap wrap-anywhere"
+                            : "whitespace-pre",
+                        )}
+                      >
+                        {search ? (
+                          <LogMatch line={line} pattern={pattern} />
+                        ) : (
+                          line
+                        )}
+                      </pre>
+                      {selectedLine === i + 1 && (
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label="Copy line link"
+                          title="Copy line link"
+                          onClick={() =>
+                            copy(
+                              new URL(
+                                pinned +
+                                  "&cursor=" +
+                                  page.cursor +
+                                  "#L" +
+                                  (i + 1),
+                                window.location.origin,
+                              ).href,
+                              "Line link copied",
+                            )
+                          }
+                        >
+                          <Link2 />
+                        </Button>
+                      )}
+                    </div>
+                  ))
+                : search
+                  ? "No matching lines on this page."
+                  : "No output"}
+            </div>
+            {!!step.exit && (
+              <p className="border-l-3 border-destructive bg-destructive-muted px-4 py-2 font-mono text-xs text-destructive-muted-foreground">
+                Process exited with code {step.exit}.
+              </p>
+            )}
+          </Disclosure>
+        ) : (
+          <Button
+            variant="ghost"
+            key={index}
+            aria-expanded={false}
+            className="h-auto w-full justify-start rounded-none px-4 py-3 text-left whitespace-normal"
+            onClick={() => jump(cursor)}
+          >
+            <ChevronRight className="text-muted-foreground" aria-hidden />
+            {page.labels?.[index]}{" "}
+            <span className="text-xs text-muted-foreground">
+              Step {index + 1}
+            </span>
+            {page.failures?.[index] && (
+              <span className="ml-2 text-xs text-destructive-muted-foreground">
+                Exit {page.failures[index][1]}
+              </span>
+            )}
+          </Button>
+        ),
+      )}
+    </div>
   );
 }

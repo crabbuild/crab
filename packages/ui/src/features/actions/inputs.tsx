@@ -1,3 +1,12 @@
+import { Field, FieldLabel, FieldDescription } from "@/components/ui/field";
+import {
+  Select,
+  SelectTrigger,
+  SelectValue,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+} from "@/components/ui/select";
 import { useId } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -70,21 +79,21 @@ export function InputFields({
     if (spec.default !== undefined) initial = String(spec.default);
     else if (!required && spec.type === "boolean") initial = "false";
     else if (!required && spec.type === "number") initial = "0";
+    const options = spec.type === "choice" ? spec.options : ["true", "false"];
+    const current = edits.get(name) ?? initial;
     const props = {
       id,
       name,
-      value: edits.get(name) ?? initial,
+      value: current,
       required,
       "aria-describedby": spec.description ? id + ":help" : undefined,
       onChange: (
-        e: React.ChangeEvent<
-          HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement
-        >,
+        e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
       ) => change(new Map(edits).set(name, e.target.value)),
     };
     return (
-      <div className="grid min-w-0 gap-1" key={name}>
-        <label htmlFor={id} className="font-medium">
+      <Field className="min-w-0 gap-1.5" key={name}>
+        <FieldLabel htmlFor={id}>
           {name}
           {required && (
             <span aria-hidden="true" className="text-destructive">
@@ -92,36 +101,49 @@ export function InputFields({
               *
             </span>
           )}
-        </label>
+        </FieldLabel>
         {spec.type === "choice" || spec.type === "boolean" ? (
-          <select
-            {...props}
-            className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2"
+          <Select
+            name={name}
+            required={required}
+            // Radix reserves the empty string for its placeholder. A workflow
+            // may legitimately offer an empty choice, so use option positions.
+            value={
+              options.includes(current) ? String(options.indexOf(current)) : ""
+            }
+            onValueChange={(value) => {
+              if (value)
+                change(new Map(edits).set(name, options[Number(value)]));
+            }}
           >
-            {required && !edits.has(name) && (
-              <option value="" disabled>
-                Select a value
-              </option>
-            )}
-            {(spec.type === "choice" ? spec.options : ["true", "false"]).map(
-              (option, index) => (
-                <option key={index} value={option}>
-                  {option || "(empty)"}
-                </option>
-              ),
-            )}
-          </select>
+            <SelectTrigger
+              id={id}
+              className="w-full min-w-0"
+              aria-describedby={props["aria-describedby"]}
+            >
+              <SelectValue placeholder="Select a value" />
+            </SelectTrigger>
+            <SelectContent position="popper" align="start">
+              <SelectGroup>
+                {options.map((option, i) => (
+                  <SelectItem key={i} value={String(i)} data-value={option}>
+                    {option || "(empty)"}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
         ) : spec.type === "number" ? (
           <Input {...props} inputMode="decimal" spellCheck={false} />
         ) : (
           <Textarea {...props} rows={2} spellCheck={false} />
         )}
         {spec.description && (
-          <span id={id + ":help"} className="text-xs text-muted-foreground">
+          <FieldDescription id={id + ":help"} className="text-xs">
             {spec.description}
-          </span>
+          </FieldDescription>
         )}
-      </div>
+      </Field>
     );
   });
 }

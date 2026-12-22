@@ -42,6 +42,15 @@ import type {
   Session,
 } from "@/lib/contracts";
 import { organizationHref, profileHref } from "@/lib/organization-route";
+import {
+  Dialog,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+  DialogContent,
+  DialogDescription,
+} from "@/components/ui/dialog";
+import { ActionsPhotoEditor } from "./photo";
 import { ProfileAvatarPicker } from "./avatar-picker";
 import { ProfileForm } from "./form";
 import { PersonalAccessTokensSettingsPanel } from "./personal-access-tokens";
@@ -415,12 +424,33 @@ function PublicProfileSettings({
           </Result>
         </div>
 
-        <ProfileAvatarPicker
-          fallbackName={previewName}
-          avatar={avatar}
-          csrf={csrf}
-          onSaved={onAvatarSaved}
-        />
+        <div className="grid gap-5">
+          <ProfileAvatarPicker
+            fallbackName={previewName}
+            avatar={avatar}
+            csrf={csrf}
+            onSaved={onAvatarSaved}
+          />
+          {activeProfile && (
+            <Dialog key={activeProfile.id}>
+              <DialogTrigger asChild>
+                <Button variant="outline" className="w-fit">
+                  Edit Actions photo
+                </Button>
+              </DialogTrigger>
+              <DialogContent className="sm:max-w-sm">
+                <DialogHeader>
+                  <DialogTitle>Actions photo</DialogTitle>
+                  <DialogDescription>
+                    Signed-in users see this photo on your workflow runs. Your
+                    other Crab avatars stay the same.
+                  </DialogDescription>
+                </DialogHeader>
+                <ActionsPhotoEditor csrf={csrf} />
+              </DialogContent>
+            </Dialog>
+          )}
+        </div>
       </div>
     </section>
   );

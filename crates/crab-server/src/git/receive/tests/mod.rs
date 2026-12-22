@@ -107,6 +107,30 @@ async fn native_http_push_publishes_exact_objects_and_rejects_rewrites_atomicall
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn action_source_serializes_with_git_before_taking_the_policy_lease() {
+    let (store, gate) = hold_policy_lease("source/team/repo");
+    let server = catalogued_server(StorageRoot::memory(store, "source")).await;
+    let repo = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    let source =
+        super::ActionSource::capture(&repo, uuid::Uuid::now_v7(), &"a".repeat(40)).unwrap();
+    gate.arm();
+    let capture = source.with_leases(&server, &repo, Default::default(), |_, _| async { Ok(()) });
+    let observe = async {
+        gate.reached().await;
+        let excluded = repo.git_publication.try_lock().is_err();
+        gate.resume();
+        excluded
+    };
+    let (result, excluded) = tokio::join!(capture, observe);
+    result.unwrap();
+    assert!(excluded && repo.git_publication.try_lock().is_ok());
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn disjoint_pushes_publish_while_a_reader_fetches_the_previous_tip() {
     let (store, gate) = hold_policy_lease("concurrent/team/repo");
     let server = catalogued_server(StorageRoot::memory(store, "concurrent")).await;

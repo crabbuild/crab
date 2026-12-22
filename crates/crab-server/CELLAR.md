@@ -1,7 +1,7 @@
 # Native Cellar runtime
 
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
-published [`cellar-main = 0.2.4`](https://crates.io/crates/cellar-main/0.2.4)
+published [`cellar-main = 0.3.0`](https://crates.io/crates/cellar-main/0.3.0)
 SDK, imported as `cellar`.
 
 The matching `cellar-container` adapter supports
@@ -43,14 +43,18 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   qualification gates remain.
 - The upgrade uses published crates. It has no dependency patches or vendored
   changes.
-- Cellar 0.2.4 serializes reload capture with checkpoint work. Reload therefore
+- [Cellar 0.3.0](https://github.com/crabbuild/cellar/releases/tag/v0.3.0)
+  requires fleet signatures for internal `/do` and `/evict` calls.
+  Failed root handlers return a generic error. Inspect private node logs
+  for details and keep the internal listener on loopback.
+- Cellar 0.3.0 serializes reload capture with checkpoint work. Reload therefore
   keeps only the database position already uploaded to object storage.
-- In 0.2.4 a detached effect uses one cancellation-aware join. Node renewal
+- In 0.3.0 a detached effect uses one cancellation-aware join. Node renewal
   timeouts distinguish preparation from a submitted conditional write.
   A submitted write may commit after timeout. Cellar must reconcile it
   before relying on the new lease.
 - Update and drain all peers together. Mixed Cellar runtime versions are not
-  qualified. Rollback against state written by 0.2.4 is not qualified.
+  qualified. Rollback against state written by 0.3.0 is not qualified.
 
 The [peer forwarder](src/peer/mod.rs) retires idle connections to the
 loopback Cellar HTTP server after a 10-second pool timeout. Even allowing
@@ -124,7 +128,7 @@ requires proof that a revoked claim never started, a permanent open
 refusal before provider submission or a later Deleted record for the same
 catalog generation. A terminal receipt retries while any claim remains.
 
-A typed Cellar `Capacity` refusal keeps the charge and the original
+A typed Cellar `Capacity` refusal during open keeps the charge and the original
 60-second lease. The next alarm rechecks Repository authority, records
 consumption of the refusal and checks the local permit after the write
 is durable. Only an unchanged first-generation reservation can retry
@@ -187,11 +191,12 @@ dispatch, including while revocation is in transit to ActionRun.
 
 ### Private Actions runners
 
-**Qualification only.** On Cellar 0.2.4, losing a running peer can
-leave the API holding a sandbox in `deleting` indefinitely. Keep the
-claim until the original deletion is proven. Require a passing
-[runner restart trial](../../crab/docs/architecture/crab-actions-runner.md#private-runner-qualification)
-before deploying separate roles.
+**Qualification only.** On Cellar 0.2.4, losing a running peer left
+the API holding a sandbox in `deleting`. The [0.3.0 runner restart trial](../../crab/docs/architecture/crab-actions-runner.md#private-peer-interruption-and-recovery)
+recovered on two VMs sharing one physical host. Keep the claim until
+the original deletion is proven. Before deploying separate roles,
+qualify cancellation, cold replay, peer interruption and runner loss on [independent API and runner VMs](../../crab/docs/architecture/crab-actions-runner.md#independent-api-and-runner-vms)
+with `--api-host` and a pinned private SSH alias.
 
 Use only trusted fleet members. The runner is a privileged Cellar peer
 with access to repository data and the executor signing key. Jobs run
@@ -251,7 +256,7 @@ on a drained host to import the selected images and check their Docker IDs.
 Hosts without a source checkout can use the
 [standalone offline installer](../../crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
 Keep the verified receipt. The runner image must provide `/usr/bin/env`,
-`/bin/bash`, `/bin/sh`, `/probe/runtime/bin/node`, a writable `/tmp/job`
+`/usr/bin/prlimit`, `/bin/bash`, `/bin/sh`, `/probe/runtime/bin/node`, a writable `/tmp/job`
 and an idle entrypoint. Checkout needs `/usr/bin/git`. For Node jobs install
 the pinned setup-node distribution and Node 22.24.0 cache as in
 [`install_inputs.sh`](tests/actions/install_inputs.sh) under `/probe`.
@@ -393,8 +398,26 @@ verified images. A pre-start refusal can retry on the original lease.
 It cannot block cancellation or destruction. A failure after provider
 submission still requires reconciliation. The executor never retries
 an ambiguous create.
-Cellar reserves one output spool per host slot. Unread output can
-therefore block another command even after container exit.
+
+The job command sets both guest process limits to 400 with
+`prlimit --nproc=400:400` before launching the collector. The unprivileged
+job and its steps inherit the limit. A missing or failing `prlimit`
+prevents workflow code from starting. Keep the 1,024-task host cgroup
+limit. It also charges gVisor threads and helper processes. See the
+[PID pressure trials](../../crab/docs/architecture/crab-actions-runner.md#guest-and-host-process-limits).
+
+Cellar reserves one encrypted output spool per configured host slot.
+Each holds at most 8 MiB of ciphertext and 4,096 frames. An exited
+container can release compute while its unread output still occupies
+a slot. Retire the child and release all readers to return that slot.
+
+Only an explicit Cellar capacity refusal before execution submission
+allows another launch attempt. The ActionRun keeps the original staged
+command and expiry, then rechecks Repository authority on the next
+dispatch alarm. It consumes the retry permission durably before calling
+Cellar. An uncertain reply leaves the job in observation and cleanup.
+The retry does not repeat checkout, transfer artifacts or renew the lease.
+
 The standalone `basic` pressure probe has its own smaller limits.
 This profile still needs disk and PID qualification.
 
@@ -425,11 +448,15 @@ against an adversarial workflow.
   use the parent for repository storage. The sandbox receives only bounded
   chunks and step outputs. Sign the updated plan digest before enabling
   these actions. Only upload files suitable for all repository readers.
-- Checkout path overrides, later checkouts and working directory overrides
-  are outside this profile. Other catalog revisions are subject to the
-  same planner checks as manual admission.
+- Use `with.path` to put the leading checkout under the workspace.
+  Later checkouts remain unsupported. Nested directories count toward
+  the workspace depth and entry limits.
+- Each shell starts in the workspace or its resolved `working-directory`.
+  The collector checks the directory before launch and the child inherits
+  it. A missing directory fails the step. Paths, precedence and shell
+  options are in the [workflow guide](docs/checks.md#run-directories).
 
-Cellar 0.2.4 limits `container.exec_output` to 64 KiB. Uploads use
+Cellar 0.3.0 limits `container.exec_output` to 64 KiB. Uploads use
 64 KiB reads. Restores send up to 128 KiB per command through bounded
 arguments. The parent assembles and verifies a complete stored ZIP under
 transfer admission. Budget 16 MiB of file data plus up to 128 KiB of ZIP
@@ -502,8 +529,9 @@ cover a reboot with intact disks and loss of the storage connection
 on one host. A [separate trial](../../crab/docs/architecture/crab-actions-runner.md#restore-a-completed-run-from-object-storage)
 restores completed jobs, log pages and artifact downloads into an empty
 Cellar directory. [Replacement after disk loss](../../crab/docs/architecture/crab-actions-runner.md#replacement-after-disk-loss)
-requires external fencing and the same logical peer address. Automatic
-takeover by another peer remains unqualified.
+requires external fencing. The probe can preserve the peer address or
+change it with `--new-peer` while retaining the same signed executor
+approval. Automatic takeover remains unqualified.
 
 [Job logs](docs/checks.md#execution-logs) stream one page when either
 pipe reaches 256 complete lines. The final page includes both remaining
@@ -526,10 +554,19 @@ which also releases storage charges. See the
 [request budget](../../crab/docs/architecture/crab-actions-runner.md#execution-logs)
 for storage operations and limits.
 
-Use only non-secret single-line
-`NAME=value` entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector
-counts all workspace entries and regular file bytes, including generated
-files. After checkout the limits are 8,448 entries and 52 MiB. Without
+Use [step command files](docs/checks.md#step-command-files) only for
+non-secret data. Each file accepts at most 2 KiB of UTF-8. The collector
+rejects malformed entries, symbolic links and attempts to update
+`GITHUB_*`, `RUNNER_*` or `NODE_OPTIONS` through `GITHUB_ENV`. Search
+paths stay in the sandbox and expire with the job.
+
+The [native artifact pin](src/actions/plan/catalog.rs) includes the
+collector source. Before changing it, drain affected jobs and retain
+the original deployment for reruns that still need that pin. A new
+deployment rejects reruns if the saved implementation digest differs.
+
+The collector counts all workspace entries and regular file bytes,
+including generated files. After checkout the limits are 8,448 entries and 52 MiB. Without
 checkout the limits are 2,304 entries and 20 MiB. Both allow 16 directory
 levels. Each observation hashes up to 160 files and sends at most
 32 KiB. Static `hashFiles` patterns narrow hashing to possible filename
@@ -670,10 +707,10 @@ configuration.
 - Crab's Azure URL shape is `az://ACCOUNT/CONTAINER/PREFIX`. The adapter passes
   the account to Cellar separately.
 - S3 endpoint precedence follows `crab-storage`.
-- Cellar 0.2.4 requires path-style S3 for explicit endpoints and
+- Cellar 0.3.0 requires path-style S3 for explicit endpoints and
   virtual-hosted S3 otherwise. Contradictory addressing settings fail
   configuration.
-- Azure authentication is limited to Cellar 0.2.4's supported credential
+- Azure authentication is limited to Cellar 0.3.0's supported credential
   families and public-cloud restrictions.
 
 Production startup opens separate native storage transports for ordinary work
@@ -2963,7 +3000,7 @@ in [Preparation commands](#preparation-commands).
 ### Disk limits
 
 - `local_disk_limit_bytes` bounds the Crab staging envelope.
-- Cellar 0.2.4 has no injected shared disk budget. Put its cache on a filesystem
+- Cellar 0.3.0 has no injected shared disk budget. Put its cache on a filesystem
   with an appropriate quota.
 - Physical free-space checks still guard staging admission.
 - Staging reserves 20% of available disk, at least 1 GiB, for filesystem and

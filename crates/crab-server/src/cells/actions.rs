@@ -16,6 +16,7 @@ pub(in crate::cells) const NAMESPACE: &str = "ACTION_RUNS";
 pub(super) const STATE: &str = "actions/v1/run";
 const RESULT: &str = "actions/v1/result";
 const PLAN: &str = "actions/v1/plan";
+const REUSED: &str = "actions/v1/reused";
 const OBSERVED: &str = "actions/v1/observed";
 const DISPATCH_CURSOR: &str = "actions/v1/dispatch_cursor";
 const RETIRING: &str = "actions/v1/retiring";
@@ -110,6 +111,30 @@ impl Run {
 pub(crate) struct Capture {
     pub run: Run,
     pub plan: Plan,
+    #[serde(default)]
+    pub replay: Replay,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct Replay {
+    changes: BTreeMap<usize, Change>,
+    artifacts: Vec<super::action_artifacts::Artifact>,
+}
+
+impl Replay {
+    // Repository concurrency and ActionRun delivery must see the same
+    // ready set without modifying the approved plan or its digest.
+    pub(super) fn states(&self, plan: &Plan) -> Result<Vec<String>> {
+        if self.changes.is_empty() {
+            return Ok(plan.jobs.iter().map(|j| j.state.clone()).collect());
+        }
+        Ok(plan
+            .schedule(&self.changes)
+            .map_err(Error::Invalid)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -119,6 +144,7 @@ pub(crate) struct View {
     pub run: Run,
     pub status: String,
     pub jobs: Vec<Job>,
+    pub reused_jobs: BTreeMap<String, u32>,
     pub permits: BTreeSet<usize>,
 }
 
@@ -182,7 +208,7 @@ impl Mutation for Start {
     type Output = Demand;
 
     fn execute(ctx: &mut Transaction<'_>, capture: Capture) -> Result<MutationResult<Demand>> {
-        let Capture { run, plan } = capture;
+        let Capture { run, plan, replay } = capture;
         if plan.digest()? != run.plan_digest || plan.jobs.is_empty() || plan.jobs.len() > MAX_JOBS {
             return Err(Error::Invalid("Invalid ActionRun plan"));
         }
@@ -195,10 +221,26 @@ impl Mutation for Start {
         ctx.put_document(STATE, &run)?;
         ctx.put_document(PLAN, &plan)?;
         ctx.put_document(PERMITS, &BTreeSet::<usize>::new())?;
-        for (i, job) in plan.jobs.iter().enumerate() {
-            ctx.put_document(&format!("actions/v1/jobs/{i:02}"), job)?;
+        let states = replay.states(&plan)?;
+        if !replay.changes.is_empty() {
+            // Status polling only needs provenance, never the full job outputs.
+            let mut origins = BTreeMap::new();
+            for (&i, change) in &replay.changes {
+                if let Change::Reused { attempt, .. } = change {
+                    let job = plan.jobs.get(i).ok_or(Error::RequestConflict)?;
+                    origins.insert(&job.id, *attempt);
+                }
+            }
+            ctx.put_document(REUSED, &origins)?;
+            ctx.put_document(OBSERVED, &replay.changes)?;
+            super::action_artifacts::inherit(ctx, &replay.artifacts)?;
         }
-        if plan.all_skipped() {
+        let skipped = plan.all_skipped();
+        for (i, (mut job, state)) in plan.jobs.into_iter().zip(states).enumerate() {
+            job.state = state;
+            ctx.put_document(&format!("actions/v1/jobs/{i:02}"), &job)?;
+        }
+        if skipped {
             finish(ctx, "invalid_workflow")?;
             ctx.set_alarm(Some(ctx.now_ms()))?;
         } else {
@@ -359,6 +401,9 @@ impl Mutation for Apply {
                 .unwrap_or_default();
             let mut changed = false;
             for (i, observation) in targets {
+                if matches!(observation, Change::Reused { .. } | Change::Skipped) {
+                    return Err(Error::RequestConflict);
+                }
                 let (_, job) = jobs
                     .get_mut(i)
                     .ok_or(Error::Invalid("Invalid job target"))?;
@@ -450,6 +495,64 @@ pub(super) fn write(
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) enum RerunScope {
+    All,
+    Failed,
+    Job(String),
+}
+
+pub(crate) struct RetainedPlan;
+
+impl Read for RetainedPlan {
+    const RETRY_UNAVAILABLE: bool = true;
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 4;
+    type Input = (Run, RerunScope);
+    type Output = Option<(Plan, Replay)>;
+
+    fn execute(ctx: &mut Transaction<'_>, (run, scope): Self::Input) -> Result<Self::Output> {
+        // The terminal job result can precede executor retirement and the
+        // Repository receipt. Neither permits a second attempt by itself.
+        if ctx.document::<Run>(STATE)?.as_ref() != Some(&run)
+            || !ctx.document::<Terminal>(RESULT)?.is_some_and(|t| {
+                t.delivered
+                    && match &scope {
+                        RerunScope::All => true,
+                        RerunScope::Failed => t.status == "failure",
+                        RerunScope::Job(_) => matches!(t.status.as_str(), "success" | "failure"),
+                    }
+            })
+        {
+            return Ok(None);
+        }
+        let Some(plan) = ctx.document::<Plan>(PLAN)? else {
+            return Ok(None);
+        };
+        let mut replay = Replay::default();
+        if !matches!(scope, RerunScope::All) {
+            let target = match &scope {
+                RerunScope::Job(id) => Some(id.as_str()),
+                _ => None,
+            };
+            let observed = ctx.document(OBSERVED)?.unwrap_or_default();
+            let Ok(changes) =
+                runtime_plan(ctx, &run)?.reuse_other_jobs(&observed, run.key.attempt, target)
+            else {
+                return Ok(None);
+            };
+            replay.changes = changes;
+            for mut artifact in super::action_artifacts::visible(ctx)? {
+                if let Some(Change::Reused { attempt, .. }) = replay.changes.get(&artifact.job) {
+                    artifact.source_attempt = Some(*attempt);
+                    replay.artifacts.push(artifact);
+                }
+            }
+        }
+        Ok(Some((plan, replay)))
+    }
+}
+
 pub(crate) struct Inspect;
 
 impl Read for Inspect {
@@ -463,7 +566,7 @@ impl Read for Inspect {
         if ctx.document::<Run>(STATE)?.as_ref() != Some(&run) {
             return Err(Error::Invalid("ActionRun receipt mismatch"));
         }
-        let jobs = ctx
+        let jobs: Vec<Job> = ctx
             .documents_after::<Job>("actions/v1/jobs/", None, 32)?
             .into_iter()
             .map(|(_, job)| job)
@@ -471,7 +574,13 @@ impl Read for Inspect {
         let status = ctx
             .document::<Terminal>(RESULT)?
             .map_or_else(|| "queued".into(), |t| t.status);
+        let reused_jobs = if run.key.attempt > 1 {
+            ctx.document(REUSED)?.unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
         Ok(View {
+            reused_jobs,
             artifacts: super::action_artifacts::visible(ctx)?,
             run,
             jobs,
@@ -507,7 +616,7 @@ impl Read for PrepareStep {
 // attempt-specific values back into the approved definition or its digest.
 fn runtime_plan(ctx: &Transaction<'_>, run: &Run) -> Result<Plan> {
     let mut plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
-    plan.bind_identity(run.key);
+    plan.bind_identity(run.key, &run.commit);
     if let Some(pull) = &run.pull {
         plan.bind_pull(pull, &run.commit);
     }
@@ -537,6 +646,7 @@ impl PrepareStep {
 pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -> Result<Value> {
     let target = serde_json::to_value(key)?;
     match id {
+        RetainedPlan::ID if input[0]["key"] == target => invoke_read::<RetainedPlan>(ctx, input),
         Inspect::ID if input["key"] == target => invoke_read::<Inspect>(ctx, input),
         super::action_logs::Page::ID if input["run"]["key"] == target => {
             invoke_read::<super::action_logs::Page>(ctx, input)

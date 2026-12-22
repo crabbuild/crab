@@ -1,4 +1,4 @@
-"""Run serial fleet or HTTP probes with a bounded writer on the Linux scratch disk."""
+"""Run serial runner or HTTP probes with a bounded writer on the Linux scratch disk."""
 
 import argparse
 from contextlib import contextmanager
@@ -13,7 +13,17 @@ import time
 
 PROBE_SECONDS = 150
 STOP_SECONDS = 5
-PUSH_FILTER = "api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit"
+HTTP_PROBES = {
+    "push-filter": "api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit",
+    "rerun": "api::actions::tests::signed_rerun_checks_out_retained_commit_and_keeps_attempt_artifacts_separate",
+}
+OPT_IN_PROBES = {
+    "compute-pids": "host::compute_runner_retires_at_pid_limit",
+    "compute-burst": "host::compute_runner_retires_after_pid_burst",
+    "compute-guarded": "host::compute_runner_preserves_runtime_headroom",
+    "spool": "host::exited_jobs_hold_both_output_slots_until_retirement",
+    **HTTP_PROBES,
+}
 
 
 def stalls():
@@ -85,10 +95,11 @@ def disk_pressure():
 
 
 def trial(binary, case):
-    # Only the HTTP case is opt-in. It opens and closes a complete host
-    # twice, once per filter, with the normal serving lease in both trials.
-    flags = ["--ignored"] if case == PUSH_FILTER else []
-    deadline = PROBE_SECONDS * (2 if case == PUSH_FILTER else 1)
+    # Both opt-in HTTP probes exercise two workflows in sequence, one
+    # per filter or attempt. Keep the normal serving lease throughout.
+    http = case in HTTP_PROBES.values()
+    flags = ["--ignored"] if case in OPT_IN_PROBES.values() else []
+    deadline = PROBE_SECONDS * (2 if http else 1)
     try:
         with disk_pressure():
             probe = subprocess.Popen([binary, *flags, "--exact", case, "--test-threads=1", "--nocapture"])
@@ -109,7 +120,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--trials", type=int, default=1)
-    parser.add_argument("--profile", choices=["basic", "compute-2", "push-filter"], default="basic")
+    parser.add_argument("--profile", choices=["basic", "compute-2", *OPT_IN_PROBES], default="basic")
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive")
@@ -117,10 +128,10 @@ def main():
     case = {
         "basic": "host::api_routes_to_runner_and_retires_at_capacity",
         "compute-2": "host::compute_runner_retires_at_capacity_with_server_deadlines",
-        "push-filter": PUSH_FILTER,
+        **OPT_IN_PROBES,
     }[args.profile]
     listing = [args.binary, "--list", "--exact", case]
-    for flags, expected in [([], True), (["--ignored"], case == PUSH_FILTER)]:
+    for flags, expected in [([], True), (["--ignored"], args.profile in OPT_IN_PROBES)]:
         tests = subprocess.check_output([*listing, *flags], text=True, timeout=15)
         if (f"{case}: test" in tests.splitlines()) != expected:
             raise SystemExit(f"missing test or incorrect ignored status for {case}")

@@ -31,11 +31,14 @@ fn run_identity_is_bound_after_admission_for_steps_and_dependent_outputs() {
     let id = run.as_u128().to_string();
     for attempt in [1, 2] {
         let mut plan = serde_json::from_slice::<Plan>(&saved).unwrap();
-        plan.bind_identity(crate::cells::actions::Key {
-            repository,
-            run,
-            attempt,
-        });
+        plan.bind_identity(
+            crate::cells::actions::Key {
+                repository,
+                run,
+                attempt,
+            },
+            &"a".repeat(40),
+        );
         let first = plan
             .prepare_step(&BTreeMap::new(), 0, 0, &empty)
             .unwrap()
@@ -53,9 +56,110 @@ fn run_identity_is_bound_after_admission_for_steps_and_dependent_outputs() {
         assert_eq!(download["with"]["name"], format!("bundle-{id}-{attempt}"));
         assert_eq!(download["with"]["path"], "/tmp/job/temp/restored");
     }
-    assert!(
-        fixture(&yaml.replace("  build:\n", "  build:\n    if: github.run_id != ''\n")).is_err()
+    for field in ["run_id", "run_attempt", "sha", "workspace"] {
+        let job = format!("  build:\n    if: github.{field} != ''\n");
+        assert!(fixture(&yaml.replace("  build:\n", &job)).is_err());
+        let group = format!("concurrency: ${{{{ github.{field} }}}}\n{yaml}");
+        assert!(fixture(&group).is_err());
+    }
+}
+
+#[test]
+fn step_identity_uses_the_admitted_revision_without_changing_the_approved_plan() {
+    let yaml = r#"name: CI
+on: push
+env:
+  TREE: ${{ github.workspace }}/tree
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - if: false
+        run: echo skipped
+      - run: echo ${{ github.sha }}
+        working-directory: ${{ env.TREE }}
+"#;
+    let plan = fixture_event(
+        yaml,
+        Event::Push {
+            branch: "feature/docs".into(),
+            changed_paths: None,
+        },
+    )
+    .unwrap();
+    let approved = serde_json::to_vec(&plan).unwrap();
+    for commit in ["a".repeat(40), "b".repeat(40)] {
+        let mut plan: Plan = serde_json::from_slice(&approved).unwrap();
+        plan.bind_identity(
+            crate::cells::actions::Key {
+                repository: uuid::Uuid::now_v7(),
+                run: uuid::Uuid::now_v7(),
+                attempt: 1,
+            },
+            &commit,
+        );
+        let prepare = |index| {
+            serde_json::to_value(
+                plan.prepare_step(&BTreeMap::new(), 0, index, &Observation::default())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let first = prepare(0);
+        assert!(first["step"].is_null());
+        let env = &first["github_env"];
+        assert_eq!(env["GITHUB_SHA"], commit);
+        assert_eq!(env["GITHUB_JOB"], "build");
+        assert_eq!(env["GITHUB_EVENT_NAME"], "push");
+        assert_eq!(env["GITHUB_REF"], "refs/heads/feature/docs");
+        assert_eq!(env["GITHUB_REF_NAME"], "feature/docs");
+        assert_eq!(env["GITHUB_WORKFLOW"], "CI");
+        let next = prepare(1);
+        assert!(next.get("github_env").is_none());
+        assert_eq!(next["step"]["run"], format!("echo {commit}"));
+        assert_eq!(next["step"]["working-directory"], "tree");
+        assert_eq!(next["step"]["env"]["TREE"], "/tmp/job/workspace/tree");
+    }
+}
+
+#[test]
+fn artifact_retention_follows_the_admitted_attempt_and_rejects_invalid_expansions() {
+    let source = include_str!("../../../tests/actions/artifact-rerun.yml");
+    let mut plan = fixture(source).unwrap();
+    let mut key = crate::cells::actions::Key {
+        repository: uuid::Uuid::now_v7(),
+        run: uuid::Uuid::now_v7(),
+        attempt: 1,
+    };
+    let mut observed = Observation::default();
+    observed.steps.insert(
+        "source".into(),
+        runtime::Step {
+            outcome: "success".into(),
+            conclusion: "success".into(),
+            outputs: BTreeMap::new(),
+        },
     );
+    for attempt in [1, 2, 30, 31] {
+        key.attempt = attempt;
+        plan.bind_identity(key, &"a".repeat(40));
+        let upload = plan
+            .prepare_step(&BTreeMap::new(), 0, 2, &observed)
+            .unwrap()
+            .step
+            .unwrap();
+        let days = artifact::retention_days(&upload["with"]["retention-days"]);
+        assert_eq!(days.ok(), (attempt <= 30).then_some(i64::from(attempt)));
+    }
+    for bad in ["-1", "31", "true", "1.5", "'bad'", "''"] {
+        let problem = fixture(&source.replace(
+            "retention-days: ${{ github.run_attempt }}",
+            &format!("retention-days: {bad}"),
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(problem.reason, "invalid artifact retention", "{bad}");
+    }
 }
 
 #[test]
@@ -242,6 +346,7 @@ fn compare_with_github_actions_language_services() {
     ];
     let context =
         json!({"inputs":{"version":22},"matrix":{"os":"latest"},"github":{"ref_name":"main"}});
+    let rerun = include_str!("../../../tests/actions/artifact-rerun.yml");
     let workflows = [
         NODE,
         PINNED,
@@ -250,6 +355,7 @@ fn compare_with_github_actions_language_services() {
         include_str!("../../../tests/actions/artifacts.yml"),
         include_str!("../../../tests/actions/artifact-context.yml"),
         DISPATCH,
+        rerun,
     ];
     let mut child = Command::new("node")
         .current_dir("tests/actions/language")
@@ -295,17 +401,17 @@ fn compare_with_github_actions_language_services() {
                 source: Some((*source).into()),
             }],
         };
-        let event = Event::Push {
-            branch: "main".into(),
-            changed_paths: None,
+        let event = if *source == rerun {
+            Event::WorkflowDispatch {
+                inputs: Fields::new(),
+            }
+        } else {
+            Event::Push {
+                branch: "main".into(),
+                changed_paths: None,
+            }
         };
-        let plan = build(
-            &discovery,
-            path,
-            Fields::new(),
-            Some(&event),
-            branch_context("push", "refs/heads/main"),
-        );
+        let plan = preview(&discovery, path, event, "refs/heads/main");
         let reference = &result["plans"][i];
         if i == 3 {
             assert!(reference.is_null() && plan.is_err());
@@ -442,7 +548,13 @@ fn only_complete_hash_queries_can_use_a_filtered_observation() {
         .as_mut()
         .unwrap()
         .insert("src/Cargo.lock".into(), [1; 32]);
-    assert_ne!(obs.hash_files(&[Some(json!("**/Cargo.lock"))]).unwrap(), "");
+    let digest = obs.hash_files(&[Some(json!("**/Cargo.lock"))]).unwrap();
+    assert_ne!(digest, "");
+    assert_eq!(
+        obs.hash_files(&[Some(json!("/tmp/job/workspace/src/Cargo.lock"))])
+            .unwrap(),
+        digest
+    );
     assert!(obs.hash_files(&[Some(json!("**/*.lock"))]).is_err());
     assert!(obs.hash_files(&[Some(json!("**"))]).is_err());
 }
@@ -558,8 +670,8 @@ fn executor_requires_initial_checkout_and_supported_directories() {
         ("[{run: echo ok}, {run: echo next}]", true),
         ("[{uses: actions/checkout@v4}]", true),
         ("[{run: echo first}, {uses: actions/checkout@v4}]", false),
-        ("[{uses: actions/checkout@v4, with: {path: nested}}]", false),
-        ("[{run: echo ok, working-directory: src}]", false),
+        ("[{uses: actions/checkout@v4, with: {path: nested}}]", true),
+        ("[{run: echo ok, working-directory: src}]", true),
     ] {
         let source = format!(
             "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: {steps}"
@@ -570,4 +682,146 @@ fn executor_requires_initial_checkout_and_supported_directories() {
             "{steps}"
         );
     }
+}
+
+#[test]
+fn run_directories_apply_per_step_after_matrix_and_output_expansion() {
+    let yaml = r#"on: workflow_dispatch
+defaults:
+  run:
+    working-directory: root
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {dir: [client, server]}}
+    defaults:
+      run:
+        working-directory: packages/${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: packages/${{ matrix.dir }}
+      - run: pwd
+      - run: pwd
+        working-directory: .
+      - id: choose
+        run: echo dir=build >> "$GITHUB_OUTPUT"
+      - run: pwd
+        working-directory: ${{ steps.choose.outputs.dir }}
+"#;
+    let plan = fixture(yaml).unwrap();
+    assert!(plan.supports_executor());
+    let prepare = |job, index, observed: &Observation| {
+        plan.prepare_step(&BTreeMap::new(), job, index, observed)
+            .map(|i| i.step.unwrap())
+    };
+    let mut observed = Observation::default();
+    for (job, dir) in ["packages/client", "packages/server"].iter().enumerate() {
+        let checkout = prepare(job, 0, &observed).unwrap();
+        assert_eq!(checkout["with"]["path"], *dir);
+        assert!(checkout.get("working-directory").is_none());
+        assert_eq!(
+            prepare(job, 1, &observed).unwrap()["working-directory"],
+            *dir
+        );
+        assert_eq!(
+            prepare(job, 2, &observed).unwrap()["working-directory"],
+            "."
+        );
+    }
+    for path in [
+        "build",
+        "../temp",
+        "a/.GiT",
+        "/tmp",
+        "a//b",
+        "",
+        "/tmp/job/workspace-other/foo",
+        "/tmp/job/workspace/../lease",
+        "/tmp/job/workspace/.git",
+        "/tmp/job/workspace//outside",
+    ] {
+        observed.steps.insert(
+            "choose".into(),
+            runtime::Step {
+                outcome: "success".into(),
+                conclusion: "success".into(),
+                outputs: [("dir".into(), path.into())].into(),
+            },
+        );
+        match prepare(0, 4, &observed) {
+            Ok(step) => assert_eq!(step["working-directory"], "build"),
+            Err(error) => {
+                assert_ne!(path, "build");
+                assert_eq!(error, "invalid working directory");
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_job_retry_includes_transitive_cleanup_and_keeps_matrix_provenance() {
+    let plan = fixture(
+        r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy: {fail-fast: false, matrix: {x: [1, 2]}}
+    steps: [{run: echo build}]
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps: [{run: echo publish}]
+  cleanup:
+    needs: publish
+    if: always()
+    runs-on: ubuntu-latest
+    steps: [{run: echo cleanup}]
+"#,
+    )
+    .unwrap();
+    let success = Change::Completed(Observation::default());
+    let failure = Change::Completed(Observation {
+        failed: true,
+        ..Default::default()
+    });
+    let first = [
+        (0, success.clone()),
+        (1, failure.clone()),
+        (3, success.clone()),
+    ]
+    .into();
+    assert_eq!(
+        plan.schedule(&first).unwrap(),
+        ["success", "failure", "skipped", "success"]
+    );
+    let selected = plan
+        .reuse_other_jobs(&first, 1, Some(&plan.jobs[0].id))
+        .unwrap();
+    assert_eq!(
+        plan.schedule(&selected).unwrap(),
+        ["queued", "failure", "blocked", "blocked"]
+    );
+    assert!(plan.reuse_other_jobs(&first, 1, Some("missing")).is_err());
+    assert!(
+        plan.reuse_other_jobs(&first, 1, Some(&plan.jobs[2].id))
+            .is_err()
+    );
+    let mut second = plan.reuse_other_jobs(&first, 1, None).unwrap();
+    assert_eq!(
+        plan.schedule(&second).unwrap(),
+        ["success", "queued", "blocked", "blocked"]
+    );
+    second.extend([(1, failure), (3, success.clone())]);
+    let mut third = plan.reuse_other_jobs(&second, 2, None).unwrap();
+    assert!(matches!(
+        third.get(&0),
+        Some(Change::Reused { attempt: 1, .. })
+    ));
+    third.insert(1, success);
+    assert_eq!(
+        plan.schedule(&third).unwrap(),
+        ["success", "success", "queued", "blocked"]
+    );
+    assert!(plan.reuse_other_jobs(&third, 3, None).is_err());
 }

@@ -1,10 +1,18 @@
 //! Plan and enforce the same artifact boundaries after template expansion.
 use super::{
-    Check, artifact_path,
+    Check, Value, artifact_path,
     event::{self, Pattern},
 };
 
 const INVALID: &str = "invalid artifact path";
+
+pub(crate) fn retention_days(value: &Value) -> Check<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|days| (0..=30).contains(days))
+        .ok_or("invalid artifact retention")
+}
 
 pub(crate) fn valid_name(name: &str) -> bool {
     name.len() <= 128 && name != "." && !name.contains('/') && artifact_path(name)
@@ -15,13 +23,10 @@ pub(crate) fn valid_name(name: &str) -> bool {
 fn relative(value: &str) -> (bool, &str) {
     for (root, temp) in [
         (super::runtime::RUNNER_TEMP, true),
-        ("/tmp/job/workspace", false),
+        (super::runtime::WORKSPACE, false),
     ] {
-        if value == root {
-            return (temp, ".");
-        }
-        if let Some(path) = value.strip_prefix(root).and_then(|s| s.strip_prefix('/')) {
-            return (temp, if path.is_empty() { "." } else { path });
+        if let Some(path) = super::runtime::relative_to(value, root) {
+            return (temp, path);
         }
     }
     (false, value)

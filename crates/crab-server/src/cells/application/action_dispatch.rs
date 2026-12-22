@@ -221,9 +221,7 @@ pub(super) async fn drive(
     )?;
     let count = first.count;
     let output_files = first.output_files;
-    let mut step = serde_json::to_value(first)?;
-    step["run_id"] = Value::from(run.key.run_id());
-    step["run_attempt"] = Value::from(run.key.attempt.to_string());
+    let mut step = serde_json::to_value(&first)?;
     step["log_lines"] = serde_json::to_value(host.log_lines())?;
     // The lease is assigned after reservation. Bind all static command
     // bytes first, then obtain the deadline only from Repository authority.
@@ -340,8 +338,10 @@ pub(super) async fn drive(
         assignment: assignment.clone(),
         evidence: Evidence::Catalog(child.clone()),
     };
-    let submitted = executor::submitted(context, &child).map_err(Error::sdk)?;
-    if submitted && Box::pin(heartbeat(context, host, &permit, lease)).await? {
+    let launch = executor::launch(context, &child).map_err(Error::sdk)?;
+    if launch == executor::Launch::Observe
+        && Box::pin(heartbeat(context, host, &permit, lease)).await?
+    {
         // Never report completion using the sequence from before renewal.
         storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
         return Ok(());
@@ -350,7 +350,7 @@ pub(super) async fn drive(
     if step["step"]["uses"]
         .as_str()
         .is_some_and(|s| s.starts_with("actions/checkout@"))
-        && !submitted
+        && launch == executor::Launch::Prepare
     {
         let (source, renewed) = Box::pin(stage_checkout(context, host, &permit, lease)).await?;
         step["source"] = source;
@@ -363,7 +363,7 @@ pub(super) async fn drive(
             return Ok(());
         }
     }
-    if !submitted {
+    if launch == executor::Launch::Prepare {
         Box::pin(super::artifact_transfer::stage(
             context, host, &permit, &mut lease, 0, &mut step,
         ))
@@ -371,16 +371,21 @@ pub(super) async fn drive(
         // A lost submit reply must never leave an unguarded command. Arm
         // the child host before crossing the managed execution boundary.
         deliver_lease(context, host, &child, lease.until).await?;
-        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
-            || lease.until <= unix_now_ms()?
-        {
-            return Ok(());
-        }
+    }
+    // Capacity retries keep the original signed expiry. Only an observed
+    // running command can renew after staging.
+    if launch != executor::Launch::Observe
+        && (authority(context, &assignment).await?
+            != Some((Evidence::Catalog(child.clone()), lease))
+            || lease.until <= unix_now_ms()?)
+    {
+        return Ok(());
     }
     let cmd = executor::command(step, runner.clone(), lease.until);
-    let Some(mut progress) = executor::advance(context, child.clone(), &assignment.manifest, cmd)
-        .await
-        .map_err(Error::sdk)?
+    let Some(mut progress) =
+        executor::advance(context, child.clone(), &assignment.manifest, launch, cmd)
+            .await
+            .map_err(Error::sdk)?
     else {
         return Ok(());
     };
@@ -402,6 +407,7 @@ pub(super) async fn drive(
         run,
         job,
         index: progress.index,
+        label: first.labels.get(progress.index).map(String::as_str),
         approved: host.log_lines(),
         partial,
         seal: !partial && next == count && progress.terminated,

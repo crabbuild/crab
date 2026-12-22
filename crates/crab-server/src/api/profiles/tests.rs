@@ -3,6 +3,45 @@ use axum::http::{StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
 
+#[tokio::test]
+async fn profile_photo_accepts_only_fixed_pixels_and_can_be_removed() {
+    let h = Harness::new(false).await;
+    h.initialize_directory().await;
+    let alice = h.login().await;
+    h.write(Method::POST, "/api/profile", &alice, registration("alice"))
+        .await
+        .error_for_status()
+        .unwrap();
+    let route = "/api/profile/photo";
+    assert!(
+        h.write(Method::PUT, route, &alice, json!({}))
+            .await
+            .status()
+            .is_client_error()
+    );
+    for bad in [
+        "https://example.org/avatar",
+        &"!".repeat(6400),
+        &"AAAA".repeat(1599),
+    ] {
+        assert_eq!(
+            h.write(Method::PUT, route, &alice, json!({"rgb":bad}))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for rgb in [Some("AAEC".repeat(1600)), None] {
+        let body = json!({"rgb":rgb});
+        h.write(Method::PUT, route, &alice, body.clone())
+            .await
+            .error_for_status()
+            .unwrap();
+        assert_eq!(h.json(route, &alice).await, body);
+    }
+    h.close().await;
+}
+
 fn registration(handle: &str) -> Value {
     json!({"request_id":uuid::Uuid::now_v7(),"handle":handle,"name":"Alice 🦀"})
 }
