@@ -805,6 +805,18 @@ async fn tagged_repository() -> StoreLayout<Store> {
     layout
 }
 
+/// Incompressible bytes that differ for every seed.
+fn noise(seed: u32, bytes: usize) -> Vec<u8> {
+    (0..bytes.div_ceil(32) as u32)
+        .flat_map(|ordinal| {
+            let mut input = seed.to_le_bytes().to_vec();
+            input.extend(ordinal.to_le_bytes());
+            *blake3::hash(&input).as_bytes()
+        })
+        .take(bytes)
+        .collect()
+}
+
 async fn publish_blob(layout: &StoreLayout<Store>, name: &str) -> String {
     publish_blobs(layout, &[(name, name.as_bytes())]).await[0].clone()
 }
@@ -906,6 +918,60 @@ async fn publish_blobs_in_packs(
         .await
         .unwrap();
     oids
+}
+
+/// Build one pack as the next value of a tag without publishing it.
+async fn tag_capsule(
+    layout: &StoreLayout<Store>,
+    name: &str,
+    previous: Option<String>,
+    (oid, pack): (String, CapsuleGitPack),
+) -> (crab_metadata::capsule_protocol::RootSnapshot, Capsule) {
+    let root = crab_write::capsule_protocol::open_root(layout)
+        .await
+        .unwrap();
+    let ref_name = format!("refs/tags/{name}");
+    let transaction = CapsuleTransaction::new(
+        root.record().digest(),
+        vec![CapsuleRefEdit::new(
+            &ref_name,
+            previous.clone(),
+            Some(oid.clone()),
+            None,
+        )],
+    )
+    .unwrap();
+    let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
+        ref_name,
+        GitVisibilityEdit::from_replacement_objects(previous, oid.clone(), vec![oid]),
+    )]))
+    .unwrap();
+    let capsule = Capsule::build(
+        &transaction,
+        vec![pack],
+        vec![CapsuleSection::new(
+            CapsuleSectionKind::VisibilityDelta,
+            visibility.encode().unwrap(),
+        )],
+    )
+    .unwrap();
+    (root, capsule)
+}
+
+/// Publish one pack as the next value of a tag and return that value.
+async fn advance_tag(
+    layout: &StoreLayout<Store>,
+    name: &str,
+    previous: Option<String>,
+    pack: (String, CapsuleGitPack),
+) -> Option<String> {
+    let value = Some(pack.0.clone());
+    let (root, capsule) = tag_capsule(layout, name, previous, pack).await;
+    let transaction = capsule.transaction().unwrap();
+    crab_write::capsule_protocol::publish(layout, root, &transaction, capsule)
+        .await
+        .unwrap();
+    value
 }
 
 async fn view(layout: &StoreLayout<Store>) -> CapsuleRepositoryView {

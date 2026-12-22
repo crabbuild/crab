@@ -40,46 +40,11 @@ async fn checkpointed_ref_heads_do_not_repeat_body_gets() {
 
 async fn straddling_frontier() -> (StoreLayout<Store>, Arc<Observations>) {
     let (layout, observations) = empty_fixture().await;
-    let name = "refs/tags/changing";
     let mut previous = None;
     let mut captured = None;
     for version in 0..4 {
-        let root = crab_write::capsule_protocol::open_root(&layout)
-            .await
-            .unwrap();
-        let (oid, pack) = blob_pack(format!("version {version}").as_bytes());
-        let transaction = CapsuleTransaction::new(
-            root.record().digest(),
-            vec![CapsuleRefEdit::new(
-                name,
-                previous.clone(),
-                Some(oid.clone()),
-                None,
-            )],
-        )
-        .unwrap();
-        let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
-            name.to_owned(),
-            GitVisibilityEdit::from_replacement_objects(
-                previous.clone(),
-                oid.clone(),
-                vec![oid.clone()],
-            ),
-        )]))
-        .unwrap();
-        let capsule = Capsule::build(
-            &transaction,
-            vec![pack],
-            vec![CapsuleSection::new(
-                CapsuleSectionKind::VisibilityDelta,
-                visibility.encode().unwrap(),
-            )],
-        )
-        .unwrap();
-        crab_write::capsule_protocol::publish(&layout, root, &transaction, capsule)
-            .await
-            .unwrap();
-        previous = Some(oid);
+        let pack = blob_pack(format!("version {version}").as_bytes());
+        previous = advance_tag(&layout, "changing", previous, pack).await;
         if version == 1 {
             captured = Some(view(&layout).await);
         }

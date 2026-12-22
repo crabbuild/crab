@@ -7,7 +7,8 @@ const VERIFY_CHUNK_BYTES: u64 = 1024 * 1024;
 
 /// A source/member join binds every base OID to bytes admitted at publication.
 /// Re-hashing those immutable bytes preserves that proof without reconstructing
-/// unused object bodies. Older checkpoints without a join use the normal reader.
+/// unused object bodies. Returns `None` when the checkpoint has no such join for
+/// a base. The caller then has to read the bases themselves.
 pub(super) async fn verify_sources(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -39,9 +40,10 @@ pub(super) async fn verify_sources(
             .as_bytes()
             .try_into()
             .map_err(|_| layered_admission_error("external base is not a SHA-1 object identity"))?;
-        let position = snapshot.objects().binary_search(&oid).map_err(|_| {
-            layered_admission_error("external base is absent from the admitted dictionary")
-        })?;
+        // A pending run newer than the checkpoint can hold the base.
+        let Ok(position) = snapshot.objects().binary_search(&oid) else {
+            return Ok(None);
+        };
         let member = admission
             .get(position)
             .ok_or_else(|| layered_admission_error("external base has no admitted pack member"))?;

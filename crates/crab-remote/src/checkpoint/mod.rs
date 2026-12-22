@@ -1070,7 +1070,8 @@ async fn consolidate_layered_suffix_with_policy(
     // Compressed concatenation preserves REF_DELTA streams. Re-verify their
     // admitted external source/dependency bytes in a fixed-size buffer instead
     // of reconstructing historical objects that this strategy does not consume.
-    // Native rewriting and older checkpoints still use verified inflated bases.
+    // Native rewriting, older checkpoints and bases that only pending runs hold
+    // still use verified inflated bases.
     let required_bases = crab_git::repack::selected_pack_ref_delta_base_ids(&sources_for_repack)?;
     let declared_bases = delta_base_ids.len();
     let started = Instant::now();
