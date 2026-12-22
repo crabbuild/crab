@@ -1,7 +1,7 @@
 import {
-  ArrowDown, Bot, ChartPie, ChevronsDownUp, CircleAlert, CircleX,
+  Archive, ArchiveX, ArrowDown, Bot, ChartPie, ChevronsDownUp, CircleAlert, CircleX,
   FolderSearch, Info, ListChecks, Loader2, MessagesSquare, ShieldCheck, ShieldQuestion, ShieldX,
-  SquareTerminal, TriangleAlert, X,
+  Square, SquareTerminal, TriangleAlert, X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ToolCallCard, PlanView, PlatformContext, I18nProvider, type Platform } from "@hafbit/acp-components-react";
@@ -39,9 +39,9 @@ function Notice({ severity, title, description }: { severity: string; title: str
   </div>;
 }
 
-function SessionDetails({ chat }: { chat: AcpChat }) {
+function SessionDetails({ chat, save, saved }: { chat: AcpChat; save?: () => void; saved?: boolean }) {
   const { title, settings, commands, mode, usage, context } = chat;
-  if (!title && !settings?.length && !commands?.length && !mode && !usage && !context) return null;
+  if (!chat.tasks?.length && !save && !title && !settings?.length && !commands?.length && !mode && !usage && !context) return null;
   const percent = context && context.size > 0 ? Math.round(context.used / context.size * 100) : undefined;
   const hint = percent === undefined ? "Session details" : "Session details · " + percent + "% context used";
   return <Popover>
@@ -56,6 +56,10 @@ function SessionDetails({ chat }: { chat: AcpChat }) {
     <PopoverContent aria-label="Session details" align="end" collisionPadding={8}
       className="max-h-[min(24rem,var(--radix-popover-content-available-height))] w-[min(22rem,90vw)] overflow-y-auto p-3 text-xs select-text [overflow-wrap:anywhere]">
       <div className="flex items-center gap-2 font-medium"><ChartPie size={14} aria-hidden />{title || "Session details"}</div>
+      {save && <div className="mt-2 space-y-1">
+        <Button variant="outline" size="xs" onClick={save}>{saved ? <ArchiveX /> : <Archive />}{saved ? "Delete saved chat" : "Save chat on this device"}</Button>
+        <p className="text-muted-foreground">Keep the last eight completed turns and follow-ups encrypted, including messages and tool results. Reopen from Agent runs.</p>
+      </div>}
       {context && <div className="my-3 space-y-1.5">
         <div className="flex justify-between gap-2 tabular-nums">
           <span>{context.used.toLocaleString()} / {context.size.toLocaleString()} context tokens</span>
@@ -67,10 +71,22 @@ function SessionDetails({ chat }: { chat: AcpChat }) {
       </div>}
       <dl className="mt-2 grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-x-3 gap-y-1.5 [&_dt]:text-muted-foreground">
         {usage && <><dt>Tokens</dt><dd>{usage.inputTokens.toLocaleString()} in · {usage.outputTokens.toLocaleString()} out</dd></>}
+        {!!usage?.cachedReadTokens && <><dt>Cache read</dt><dd>{usage.cachedReadTokens.toLocaleString()}</dd></>}
+        {!!usage?.cachedWriteTokens && <><dt>Cache write</dt><dd>{usage.cachedWriteTokens.toLocaleString()}</dd></>}
+        {!!usage?.thoughtTokens && <><dt>Reasoning tokens</dt><dd>{usage.thoughtTokens.toLocaleString()}</dd></>}
+        {chat.warm !== undefined && <><dt>Adapter</dt><dd>{chat.warm ? "Reused connection" : "New connection"}</dd></>}
         {mode && <><dt>Mode</dt><dd>{mode}</dd></>}
         {settings?.map((item, i) => item.category === "mode" && mode ? null :
           <div key={i} className="contents"><dt>{item.name}</dt><dd>{item.value}</dd></div>)}
       </dl>
+      {!!chat.tasks?.length && <div className="mt-3 space-y-1.5 border-t pt-2">
+        <h4 className="font-medium">Last reported activity</h4>
+        {chat.tasks.map(task => <div key={task.kind + task.id} className="flex items-center gap-1.5">
+          {task.kind === "shell" ? <SquareTerminal size={13} /> : <Bot size={13} />}
+          <span className="min-w-0 flex-1 truncate" title={task.title}>{task.title}</span>
+          <span className="text-muted-foreground">{task.status.replaceAll("_", " ")}</span>
+        </div>)}
+      </div>}
       {!!commands?.length && <details className="mt-3 border-t pt-2">
         <summary className="cursor-pointer text-muted-foreground hover:text-foreground">Commands ({commands.length})</summary>
         {commands.map((command, i) => <p key={i} className="mt-2">
@@ -108,7 +124,7 @@ function ToolActivity({ tool, session, running, approval, open, onOpen }: {
 
 function Messages({ chat, notes, running }: { chat: AcpChat; notes: ChatTurn["notes"]; running: boolean }) {
   const [expanded, setExpanded] = useState<string[]>([]);
-  const rows = notes ? [...chat.messages, ...notes].sort((a, b) => a.at - b.at) : chat.messages;
+  const rows = notes || chat.inputs?.length ? [...chat.messages, ...(notes ?? []), ...(chat.inputs ?? [])].sort((a, b) => a.at - b.at) : chat.messages;
   const activity = (tool: ToolCall) => <ToolActivity key={"tool-" + tool.toolCallId} tool={tool} session={chat.session}
     running={running} approval={running && chat.permission?.toolCallId === tool.toolCallId} open={expanded.includes(tool.toolCallId)}
     onOpen={open => setExpanded(ids => open ? [...ids, tool.toolCallId] : ids.filter(id => id !== tool.toolCallId))} />;
@@ -116,7 +132,7 @@ function Messages({ chat, notes, running }: { chat: AcpChat; notes: ChatTurn["no
   return <>{rows.map((item, i) => {
     if (i < groupedUntil) return null;
     if (!("sessionUpdate" in item)) return <div key={i} className="ml-auto w-fit max-w-[88%] rounded-xl rounded-br-sm bg-muted px-3 py-2 select-text">
-      <p className="text-xs text-muted-foreground">{item.kind === "steer" ? "Steering" : "Sent to inbox"}</p><p>{item.text}</p>
+      <p className="text-xs text-muted-foreground">{"state" in item ? { queued: "Queued", failed: "Not sent", sent: "Sent" }[item.state] : item.kind === "steer" ? "Steering" : "Sent to inbox"}</p><p>{item.text}</p>
     </div>;
     switch (item.sessionUpdate) {
       case "tool_call": {
@@ -126,7 +142,7 @@ function Messages({ chat, notes, running }: { chat: AcpChat; notes: ChatTurn["no
         for (let j = i; j < rows.length; j++) {
           const row = rows[j];
           if (!("sessionUpdate" in row) || row.sessionUpdate !== "tool_call" || row.status !== "completed" ||
-            row.toolCallId === chat.permission?.toolCallId || row.content?.some(c => c.type === "diff")) break;
+            !!row.execution?.exit || row.toolCallId === chat.permission?.toolCallId || row.content?.some(c => c.type === "diff")) break;
           const labels = row.kind && groupLabels.get(row.kind);
           if (!labels) break;
           group.push(row);
@@ -175,13 +191,15 @@ function Messages({ chat, notes, running }: { chat: AcpChat; notes: ChatTurn["no
   </>;
 }
 
-export default function AgentChat({ run, turns, owner, composer }: {
+export default function AgentChat({ run, turns, owner, composer, onSave }: {
+  onSave?: () => void;
   run: OpenRun; turns: ChatTurn[]; owner: string; composer?: AgentComposerStore | null;
 }) {
   const { tabId, agent } = run;
   const running = run.state === "running";
   const [live, setLive] = useState<AcpChat>({ messages: [] });
   const [behind, setBehind] = useState(false);
+  const [stopError, setStopError] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
 
@@ -221,6 +239,8 @@ export default function AgentChat({ run, turns, owner, composer }: {
     if (el && follow.current) el.scrollTop = el.scrollHeight;
   }, [live, running, turns]);
 
+  const activeTasks = live.tasks?.filter(t => ["running", "in_progress", "requires_action"].includes(t.status)) ?? [];
+  const form = running && live.form;
   const permission = running && live.permission;
   const answer = (option = "") => permission && window.crab.termWrite(tabId, permission.id + ":" + option);
   return <PlatformContext.Provider value={platform}><I18nProvider>
@@ -236,10 +256,17 @@ export default function AgentChat({ run, turns, owner, composer }: {
           const { prompt, notes, model, effort } = turn;
           const last = index === turns.length - 1;
           const chat = last && running ? live : turn;
-          return <AgentTurn key={index} agent={agent} prompt={prompt} model={model} effort={effort} actions={<SessionDetails chat={chat} />}>
+          return <AgentTurn key={index} agent={agent} prompt={prompt} model={model} effort={effort} actions={<div className="flex items-center gap-1">
+            {last && running && <Button size="icon-xs" variant="ghost" aria-label="Stop agent" title="Stop agent"
+              onClick={() => void window.crab.termWrite(tabId, "\x03").catch(() => setStopError(true))}><Square /></Button>}
+            <SessionDetails chat={chat} save={last && !running && run.branch ? onSave : undefined} saved={run.savedChat} />
+          </div>}>
             <Messages chat={chat} notes={notes} running={last && running} />
+            {last && running && !!activeTasks.length && <Disclosure icon={Bot} label="Background activity" detail={String(activeTasks.length)}>
+              {activeTasks.map(t => <p key={t.kind + t.id}>{t.title} · {t.status.replaceAll("_", " ")}</p>)}
+            </Disclosure>}
             {last && <div role="status" className={permission ? "sr-only" : "flex items-center gap-2 text-xs text-muted-foreground"}>
-              {permission ? "Waiting for permission" : running ? <><Loader2 size={13} className="motion-safe:animate-spin" />{run.question && !run.question.answeredAt ? run.question.text : "Working…"}</> :
+              {form ? "Waiting for input" : permission ? "Waiting for permission" : running ? <><Loader2 size={13} className="motion-safe:animate-spin" />{run.question && !run.question.answeredAt ? run.question.text : "Working…"}</> :
                 chat.error ? null : run.exitCode ? <><CircleX size={14} />Exited with code {run.exitCode}. See terminal output.</> :
                 !chat.messages.some(item => item.sessionUpdate === "agent_message_chunk") && "No reply recorded. See terminal output."}
             </div>}
@@ -252,7 +279,8 @@ export default function AgentChat({ run, turns, owner, composer }: {
         <p className="mb-1 flex items-center gap-2 text-xs font-medium"><ShieldQuestion size={14} className="text-warning" />Permission required</p>
         <div className="mb-2 select-text [overflow-wrap:anywhere]">
           <p className="whitespace-pre-wrap">{permission.title}</p>
-          {!!(permission.locations?.length || permission.content?.length) && <ToolDetails tool={permission} />}
+          {permission.warning && <Notice severity="warning" title={permission.warning} />}
+          {!!(permission.locations?.length || permission.content?.length || permission.execution) && <ToolDetails tool={permission} />}
         </div>
         <div className="flex flex-wrap gap-2">
           {permission.options.map(option => {
@@ -263,9 +291,62 @@ export default function AgentChat({ run, turns, owner, composer }: {
           <Button size="xs" variant="ghost" onClick={() => void answer()}><X />Cancel</Button>
         </div>
       </div>}
-      {composer && !permission && <AgentComposer store={composer.forChat(run)} inline={run} session={turns.at(-1)} />}
-      {behind && !permission && <Button size="icon-xs" title="Latest message" className="absolute -top-8 left-1/2 -translate-x-1/2 rounded-full shadow motion-safe:hover:-translate-y-0.5"
+      {stopError && running && <Notice severity="error" title="Could not stop the agent. Check the terminal connection." />}
+      {form && <AgentQuestion key={form.id} form={form} answer={value => window.crab.termWrite(tabId, form.id + ":" + value)} />}
+      {composer && !permission && !form && <AgentComposer store={composer.forChat(run)} inline={run} session={running ? live : turns.at(-1)} />}
+      {behind && !form && !permission && <Button size="icon-xs" title="Latest message" className="absolute -top-8 left-1/2 -translate-x-1/2 rounded-full shadow motion-safe:hover:-translate-y-0.5"
         onClick={() => { if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; }}><ArrowDown /></Button>}
     </div>
   </section></I18nProvider></PlatformContext.Provider>;
+}
+
+function AgentQuestion({ form, answer }: { form: NonNullable<AcpChat["form"]>; answer: (value: string) => void }) {
+  const [error, setError] = useState("");
+  return <form className="mb-2 max-h-80 space-y-3 overflow-auto rounded-lg border bg-card p-3 text-xs [overflow-wrap:anywhere]"
+    aria-label="Agent question" onSubmit={e => {
+      e.preventDefault();
+      const data = new FormData(e.currentTarget);
+      const values: Record<string, unknown> = Object.create(null);
+      for (const field of form.fields) {
+        const value = data.get(field.key);
+        if (!value && !field.required) continue;
+        if (field.type === "array") {
+          const selected = data.getAll(field.key);
+          if (selected.length < (field.min ?? 0) || selected.length > (field.max ?? Infinity)) {
+            setError("Check the number of choices for " + field.label);
+            return;
+          }
+          values[field.key] = selected;
+        } else if (field.type === "boolean") values[field.key] = value === "true";
+        else values[field.key] = field.type === "string" ? value : Number(value);
+      }
+      const json = JSON.stringify(values);
+      if (json.length > 32000) return setError("Shorten your answers before sending.");
+      answer(json);
+    }}>
+    <p className="flex gap-2 font-medium"><MessagesSquare size={14} className="shrink-0" />{form.message}</p>
+    <p className="text-muted-foreground">Answers go to the agent. Never enter passwords or access tokens.</p>
+    {form.fields.map(({ key, label, description, required, type, min, max, initial, choices }) => {
+      const attrs = { name: key, required, className: "block w-full rounded-md border bg-background p-1.5" };
+      return <label key={key} className="block space-y-1">
+        <span>{label}{required ? " *" : ""}</span>
+        {description && <span className="block text-muted-foreground">{description}</span>}
+        {type === "boolean" ? <select {...attrs} defaultValue={String(initial ?? "")}>
+          <option value="">Choose…</option><option value="true">Yes</option><option value="false">No</option>
+        </select> : choices ? <select {...attrs} multiple={type === "array"}
+          defaultValue={Array.isArray(initial) ? initial : type === "array" ? [] : String(initial ?? "")}>
+          {type !== "array" && <option value="">Choose…</option>}
+          {choices.map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
+        </select> : type === "string" ?
+          <input {...attrs} autoComplete="off" minLength={min} maxLength={Math.min(max ?? 4096, 4096)} defaultValue={String(initial ?? "")} /> :
+          <input {...attrs} type="number" step={type === "integer" ? 1 : "any"} min={min} max={max} defaultValue={String(initial ?? "")} />}
+      </label>;
+    })}
+    {error && <p role="alert">{error}</p>}
+    <div className="flex items-center justify-end gap-2">
+      <Button type="button" size="xs" variant="ghost" onClick={() => answer("")}>Cancel</Button>
+      <Button type="button" size="xs" variant="outline" onClick={() => answer("decline")}>Decline</Button>
+      <Button type="submit" size="xs">Send answers</Button>
+    </div>
+  </form>;
 }

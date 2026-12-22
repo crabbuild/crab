@@ -28,6 +28,7 @@ function requestPermission() {
 }
 require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line);
+  if (id === "question") return permission(result);
   if (id === "choice") return permission(result.outcome.optionId);
   const reply = result => send({ id, result });
   calls.push({ method, params });

@@ -37,6 +37,7 @@ export interface Submission extends ModelChoice {
   instructions: string[];
   reviewHead?: string;
   target?: Destination;
+  delivery?: import("../../services/acp-chat").AcpDelivery["mode"];
   steer: boolean;
   durable: boolean;
   contents?: string;
@@ -103,6 +104,7 @@ export interface Receipt {
 
 export interface ProviderChoice extends ModelChoice {
   custom?: boolean;
+  catalog?: Awaited<ReturnType<typeof window.crab.termAcpCatalog>>;
   models?: AgentModel[];
 }
 

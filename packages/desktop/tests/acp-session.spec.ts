@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { acpFixture } from "./e2e/acp-fixture";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { spawnAcp } from "../services/acp-session";
+import { AcpSessions } from "../services/acp-session";
 import { applyUpdate, type AcpMessage } from "../services/acp-chat";
 import { AgentOutput } from "../services/terminal-agent-output";
 
@@ -96,7 +97,7 @@ it("routes only matching permission choices to the stdio agent and ignores forei
         prompt = id;
         text("foreign", "untrusted");
         for (const name of ["note", "file"]) send({ id: name, method: "session/request_permission", params: { sessionId,
-          toolCall: { toolCallId: name, title: "Read " + name }, options: [{ optionId: "deny", name: "Reject", kind: "reject_once" }] } });
+          toolCall: { toolCallId: name, title: "Read " + name }, options: [{ optionId: "deny", name: "Reject", kind: "reject_once", _meta: { "agy.security.warning": { message: "Risky" }, private: true } }] } });
       } else if (id === "note") {
         text(sessionId, result.outcome.optionId);
       } else if (id === "file") {
@@ -106,11 +107,13 @@ it("routes only matching permission choices to the stdio agent and ignores forei
     });
   `);
   const output = new AgentOutput("codex");
-  const proc = spawnAcp(process.execPath, [script], cwd, {}, { prompt: "task" }, output.result);
+  const proc = new AcpSessions().spawn(process.execPath, [script], cwd, {}, { prompt: "task" }, output);
   proc.onData(() => {});
   const exit = new Promise<number>(done => proc.onExit(done));
   try {
     await vi.waitFor(() => expect(output.result.acp?.permission?.title).toBe("Read note"), { timeout: 5000 });
+    expect(output.result.acp?.permission?.warning).toBe("Risky");
+    expect(JSON.stringify(output.result.acp)).not.toContain("private");
     const id = output.result.acp!.permission!.id;
     proc.write("foreign:deny");
     proc.write(id + ":unknown");
@@ -189,4 +192,118 @@ it("replaces grouped model and thought level choices using ACP categories", () =
   expect(chat).toMatchObject({ models: [{ id: "one", label: "One" }], levels: ["deep"] });
   applyUpdate(chat, { sessionUpdate: "config_option_update", configOptions: [] });
   expect(chat).toMatchObject({ models: undefined, levels: undefined });
+});
+
+it("normalizes execution fields and tracks background shells separately from launch calls", () => {
+  const chat = { messages: [] as AcpMessage[] };
+  applyUpdate(chat, { sessionUpdate: "tool_call", toolCallId: "cmd", title: "Build", kind: "execute", status: "completed",
+    rawInput: { CommandLine: "make", WorkingDirectory: "src", credential: "private" },
+    rawOutput: { metadata: { shellID: "s", status: "running", output: "started", private: true } } });
+  expect(chat).toMatchObject({ tasks: [{ status: "running" }], messages: [{ status: "completed",
+    execution: { command: "make", cwd: "src", output: "started" } }] });
+  applyUpdate(chat, { sessionUpdate: "tool_call_update", toolCallId: "cmd",
+    rawOutput: { metadata: { shellID: "s", exit: 1 } }, _meta: { terminal_output: { data: " failed" }, token: "private" } });
+  expect(chat).toMatchObject({ tasks: [{ status: "failed" }], messages: [{ execution: { output: "started failed", exit: 1 } }] });
+  expect(JSON.stringify(chat)).not.toContain("private");
+});
+
+it("handles typed elicitation, ordered prompts, steering, interrupt and cancellation over stdio", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "crab-turns-"));
+  const file = path.join(cwd, "agent.cjs");
+  writeFileSync(file, `
+    const send = data => console.log(JSON.stringify({ jsonrpc: "2.0", ...data }));
+    const sessionId = "conversation";
+    const text = text => send({ method: "session/update", params: { sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+    let active;
+    require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+      const { id, method, params, result } = JSON.parse(line);
+      if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, _meta: { steering: { supported: true } } } });
+      if (method === "session/new") send({ id, result: { sessionId } });
+      if (method === "session/load") send({ id, result: {} });
+      if (method === "session/prompt") {
+        active = id;
+        const task = params.prompt[0].text;
+        text(task);
+        if (task === "first") send({ id: "form", method: "elicitation/create", params: {
+          requestId: id, mode: "form", message: "Choose", requestedSchema: { type: "object", required: ["n", "colors"],
+            properties: { n: { type: "integer", minimum: 1 }, colors: { type: "array", items: { type: "string", enum: ["red","blue"] }, minItems: 1 } } } } });
+        if (task === "finish" || task === "after") send({ id, result: { stopReason: "end_turn", usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } } });
+      }
+      if (id === "form") {
+        if (result.content.n !== 2 || result.content.colors[0] !== "red") process.exit(2);
+        send({ id: active, result: { stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } } });
+      }
+      if (method === "_session/steering") send({ id, result: { outcome: "injected" } });
+      if (method === "session/cancel") send({ id: active, result: { stopReason: "cancelled" } });
+    });
+  `);
+  const sessions = new AcpSessions(1000);
+  function run(prompt: string, session?: string, account = "one") {
+    const out = new AgentOutput("pi");
+    const handle = sessions.spawn(process.execPath, [file], cwd, { account }, { prompt, session, conversationId: "chat" }, out);
+    const finished = new Promise<number>(done => handle.onExit(done));
+    return { handle, out, chat: out.result.acp!, finished };
+  }
+  try {
+    const first = run("first");
+    await vi.waitFor(() => expect(first.chat.form?.fields).toHaveLength(2), { timeout: 5000 });
+    const id = first.chat.form!.id;
+    first.handle.write(id + ':' + JSON.stringify({ n: 0, colors: ["red"] }));
+    expect(first.chat.form?.id).toBe(id);
+    await first.out.steer("finish", { display: "next", mode: "queue" });
+    first.handle.write(id + ':' + JSON.stringify({ n: 2, colors: ["red"] }));
+    expect(await first.finished).toBe(0);
+    expect(first.chat.usage?.totalTokens).toBe(7);
+    expect(first.chat.messages).toMatchObject([{ content: { text: "first" } }, { content: { text: "finish" } }]);
+    const second = run("hang", first.chat.session);
+    first.handle.kill();
+    await vi.waitFor(() => expect(second.chat.messages.length).toBe(1));
+    expect(second.handle.pid).toBe(first.handle.pid);
+    await second.out.steer("hint", { display: "hint", mode: "steer" });
+    await second.out.steer("after", { display: "after", mode: "interrupt" });
+    expect(await second.finished).toBe(0);
+    expect(second.chat.inputs?.map(i => i.state)).toEqual(["sent", "sent"]);
+    const third = run("hang", first.chat.session, "two");
+    expect(third.handle.pid).not.toBe(first.handle.pid);
+    await vi.waitFor(() => expect(third.chat.messages.length).toBe(1));
+    await third.out.steer("finish", { display: "unsent", mode: "queue" });
+    third.handle.kill();
+    expect(await third.finished).toBe(130);
+    expect(third.chat.inputs?.[0].state).toBe("failed");
+  } finally {
+    sessions.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("evicts idle adapters and recovers on the next prompt without replaying an interrupted task", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "crab-recovery-"));
+  const sessions = new AcpSessions(100);
+  const file = acpFixture(cwd, "id", `
+    require("node:fs").appendFileSync("prompts", prompt + " ");
+    if (prompt === "disconnect") process.exit(1);
+    text(resumed ? "loaded" : "new");
+  `);
+  const turn = async (prompt: string, session?: string) => {
+    const output = new AgentOutput("codex");
+    const child = sessions.spawn(process.execPath, [file], cwd, {}, { prompt, session, conversationId: "chat" }, output);
+    const code = await new Promise<number>(done => child.onExit(done));
+    output.finish(code);
+    return { pid: child.pid, ...output.result };
+  };
+  try {
+    const first = await turn("open");
+    expect(first.finalAnswer).toBe("new");
+    await vi.waitFor(() => expect(() => process.kill(first.pid, 0)).toThrow(), { timeout: 4000 });
+    const interrupted = await turn("disconnect", first.acp?.session);
+    expect(interrupted.exitCode).toBe(1);
+    expect(interrupted.acp?.error).toMatch(/disconnect|closed/i);
+    const recovered = await turn("verify", interrupted.acp?.session);
+    expect(recovered.finalAnswer).toBe("loaded");
+    expect(readFileSync(path.join(cwd, "prompts"), "utf8")).toBe("open disconnect verify ");
+  } finally {
+    sessions.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });

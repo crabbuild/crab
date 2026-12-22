@@ -352,7 +352,7 @@ it("clears both model overrides when a chat reply selects CLI defaults", async (
     composer: { directLaunch: () => true, setDirectLaunch: vi.fn() },
   });
   expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
-    cwd: run.cwd, helper: { agent: "claude", acp: true, model: undefined, effort: undefined, task: "new task" },
+    cwd: run.cwd, helper: { agent: "claude", acp: true, conversationId: run.runId, model: undefined, effort: undefined, task: "new task" },
   }));
 });
 

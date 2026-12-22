@@ -32,13 +32,25 @@ async function agentWorkspace(cold: boolean) {
 
   const session = randomUUID();
   const fixture = acpFixture(root, session, `
-    if (resumed) {
+    if (resumed || calls.filter(c => c.method === "session/prompt").length > 1) {
       writeFileSync(${JSON.stringify(path.join(root, "resumed-args"))}, JSON.stringify(calls));
       text("Resumed with context");
+      if (prompt === "Queue this task") return;
     } else {
       update({ sessionUpdate: "tool_call", toolCallId: "call", title: "Read src/note.txt", kind: "read",
         locations: [{ path: "src/note.txt", line: 1 }], status: "in_progress" });
-      if (${cold} && await requestPermission() !== "once") process.exit(5);
+      if (${cold}) {
+        if (await requestPermission() !== "once") process.exit(5);
+        send({ method: "elicitation/create", id: "question", params: {
+          sessionId, mode: "form", message: "Which target?", requestedSchema: { type: "object", required: ["target"],
+            properties: { target: { title: "Target", type: "string", enum: ["Development", "Staging"] } } }
+        } });
+        const response = await new Promise(done => { permission = done; });
+        if (response.action !== "accept" || response.content.target !== "Development") process.exit(6);
+        update({ sessionUpdate: "subagent_update", sessionId: "child", title: "Inspect files", state: { state: "running" } });
+        update({ sessionUpdate: "subagent_update", sessionId: "child", state: { state: "idle" } });
+        update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", description: "Compact context" }] });
+      }
       update({ sessionUpdate: "tool_call_update", toolCallId: "call", title: "cat src/note.txt", status: "completed",
         locations: [{ path: "src/note.txt", line: 1 }], rawOutput: "internal command output" });
       update({ sessionUpdate: "notice", severity: "info", title: "Ready to inspect" });
@@ -64,7 +76,9 @@ async function agentWorkspace(cold: boolean) {
         for (const kind of ["move", "delete", "think", "switch_mode"]) tool(kind, "Example " + kind);
         tool("other", "Waiting for index", "in_progress");
       }
-      execFileSync("sleep", ["6"]);
+      if (${cold}) {
+        while (!require("node:fs").existsSync(${JSON.stringify(path.join(root, "next-prompt"))})) await new Promise(done => setTimeout(done, 50));
+      } else execFileSync("sleep", ["6"]);
       text("\\n\\nUpdated **both files** with ${word}.\\n\\n- [src/note.txt](/src/note.txt)\\n- [new.txt](/new.txt)");
     }
   `);
@@ -75,6 +89,8 @@ async function agentWorkspace(cold: boolean) {
   writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex } }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CODEX_") || k === "CODEX_HOME"));
   const profile = path.join(root, "profile");
+  // Disposable HOME has no OS keychain. Opt in only on a host with an unlocked keyring.
+  const keyring = !live && !cold && process.env.CRAB_TEST_KEYRING === "1";
   const app = await desktopApp.launch({
     executablePath: packagedExecutable(), args: ["--user-data-dir=" + profile],
     env: { ...env, HOME: home, USERPROFILE: home, CRAB_DESKTOP_SETTINGS_PATH: settings, CRAB_PTY_MODE: "in-process", CRAB_CACHE_DIR: path.join(root, "cache") },
@@ -145,6 +161,11 @@ exit 1
         await page.screenshot({ path: test.info().outputPath("permission.png") });
         await permission.getByRole("button", { name: "Allow once" }).click();
         await expect(permission).toBeHidden();
+        const form = chat.getByRole("form", { name: "Agent question" });
+        await expect(form).toContainText("Which target?");
+        await form.getByLabel("Target").selectOption("Development");
+        await form.getByRole("button", { name: "Send answers" }).click();
+        await expect(form).toBeHidden();
         await expect(chat.getByLabel("Agent reply")).toBeVisible();
       }
       // Adapter commands can contain the same words in their descriptions.
@@ -159,6 +180,8 @@ exit 1
         await details.press("Enter");
         const popover = page.getByRole("dialog", { name: "Session details" });
         await expect(popover).toContainText("24 / 500 context tokens");
+        await expect(popover).toContainText("Inspect files");
+        await expect(popover).toContainText("idle");
         await page.screenshot({ path: test.info().outputPath("session.png") });
         await page.keyboard.press("Escape");
         await expect(popover).toBeHidden();
@@ -178,6 +201,18 @@ exit 1
       await button("Show chat").click();
       await expect(chat.getByLabel("Agent reply")).toBeVisible();
       if (!live) {
+        await expect(chat.getByLabel("Message delivery")).toHaveValue("queue");
+        await chat.getByLabel("Agent reply").fill("Queue this task");
+        await chat.getByRole("button", { name: "Review message" }).click();
+        const confirm = page.getByRole("alertdialog");
+        await expect(confirm).toContainText("Queue after the current turn");
+        await confirm.getByRole("button", { name: "Confirm" }).click();
+        await expect(chat.getByText("Queued", { exact: true })).toBeVisible();
+        writeFileSync(path.join(root, "next-prompt"), "");
+        await expect(chat).toContainText("Resumed with context");
+        await button("Stop agent").click();
+        await expect(chat).toContainText("Exited with code 130");
+        await expect(chat.getByText("Sent", { exact: true })).toBeVisible();
         rmSync(release);
         await button("New Agent").click();
         const draft = composer.getByLabel("Agent task");
@@ -463,6 +498,9 @@ exit 1
       await page.getByRole("dialog").filter({ has: search }).getByRole("button", { name: "src/note.txt", exact: true }).click();
       await expect(chat.getByRole("button", { name: /^Remove src\/note.txt/ })).toBeVisible();
       await chat.getByRole("button", { name: "Model" }).click();
+      await page.getByRole("menuitem", { name: "Refresh from adapter" }).click();
+      await expect(chat.getByText("Loading models…")).toBeHidden();
+      await chat.getByRole("button", { name: "Model" }).click();
       await page.getByRole("menuitemradio", { name: "Custom…" }).click();
       await chat.getByLabel("Custom model").fill("test-model");
     }
@@ -489,7 +527,7 @@ exit 1
       await approval.getByRole("button", { name: "Confirm" }).click();
       await expect(chat.locator("article").last()).toContainText("Resumed with context");
       expect(JSON.parse(readFileSync(path.join(root, "resumed-args"), "utf8"))).toMatchObject([
-        { method: "initialize" }, { method: "session/load", params: { sessionId: session } },
+        { method: "initialize" }, { method: "session/new" }, { method: "session/prompt", params: { sessionId: session } },
         { method: "session/set_config_option", params: { configId: "model", value: "test-model" } },
         { method: "session/set_config_option", params: { configId: "thought_level", value: "medium" } },
         { method: "session/prompt", params: { sessionId: session } },
@@ -524,10 +562,35 @@ exit 1
       await aside.getByRole("button", { name: /new.txt/ }).click();
       await expect(diff.locator("diffs-container")).toContainText(word);
       await expect(aside).not.toContainText("local.txt");
+      if (!keyring) return;
+      await app.evaluate(async ({ safeStorage }, realHome) => {
+        const saved = process.env.HOME;
+        process.env.HOME = realHome;
+        try {
+          if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error("Keyring unavailable");
+        } finally { process.env.HOME = saved; }
+      }, homedir());
+      await chat.getByRole("button", { name: "Session details" }).last().click();
+      await button("Save chat on this device").click();
+      await expect(button("Delete saved chat")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await task.getByRole("button", { name: "Close terminal" }).click();
+      await expect(chat).toBeHidden();
+      await page.getByRole("button", { name: /^Agent runs/ }).first().click();
+      await button("Open chat").click();
+      await expect(chat.locator("article")).toHaveCount(2);
+      await expect(chat).toContainText("Resumed with context");
+      await chat.getByRole("button", { name: "Session details" }).last().click();
+      await button("Delete saved chat").click();
+      await expect(button("Save chat on this device")).toBeVisible();
     }
   } finally {
     if (!page.isClosed()) await page.screenshot({ path: test.info().outputPath("final.png") });
     await app.close();
+    if (keyring) {
+      const { AsyncEntry } = await import("@napi-rs/keyring");
+      await new AsyncEntry("dev.crab.desktop.native", profile).deletePassword();
+    }
     await closeFixtureDaemon(profile);
     rmSync(root, { recursive: true, force: true });
   }

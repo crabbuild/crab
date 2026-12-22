@@ -70,7 +70,13 @@ export class AgentOutput {
   private queue?: DeliveryQueue;
   closeMailbox?: ReturnType<typeof openMailbox>;
 
-  steer(text: string) {
+  control?: (text: string, delivery: import("./acp-chat").AcpDelivery) => Promise<{ accepted: boolean }>;
+
+  steer(text: string, delivery?: import("./acp-chat").AcpDelivery) {
+    if (delivery) {
+      if (!this.control) throw new Error("Agent is not accepting messages");
+      return this.control(text, delivery);
+    }
     if (this.agent !== "pi" || !this.closeMailbox) throw new Error("Pi steering unavailable");
     return this.closeMailbox.steer(text);
   }
@@ -79,9 +85,13 @@ export class AgentOutput {
     // A daemon can outlive Desktop. This key authorizes only the private
     // mailbox, never the command channel belonging to a parent shell.
     env.CRAB_DESKTOP_TOKEN = crypto.randomUUID();
+    this.closeMailbox = openMailbox(env, () => this.failedMessage("mailbox"), this.startQueue());
+  }
+
+  startQueue() {
     const queue = this.queue = new DeliveryQueue();
     this.result.mail = queue.status;
-    this.closeMailbox = openMailbox(env, () => this.failedMessage("mailbox"), args => {
+    return (args: string[]) => {
       if (args[0] === "receive") return queue.receive();
       if (args[0] === "ask") return queue.ask(args[2]);
       if (args[0] === "ack") return queue.ack(args[1]);
@@ -89,7 +99,7 @@ export class AgentOutput {
       if (!text.trim() || text.length > 4096 || this.result.report) throw new Error("Send one final report up to 4096 characters");
       this.result.report = text;
       return { queued: true };
-    });
+    };
   }
 
   message(text?: string, questionId?: string) {

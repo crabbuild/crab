@@ -1,4 +1,5 @@
-import type { ContentBlock, ToolCall } from "@agentclientprotocol/sdk";
+import type { DisplayTool } from "../../services/acp-chat";
+import type { ContentBlock } from "@agentclientprotocol/sdk";
 import { Check, ChevronRight, Copy, FileText, Link2, SquareTerminal, type LucideIcon } from "lucide-react";
 import { lazy, memo, Suspense, useEffect, useState } from "react";
 import { Streamdown } from "streamdown";
@@ -69,9 +70,16 @@ export function Content({ block }: { block: ContentBlock }) {
 
 // The shared card treats every content block as text. Dispatch ACP content in
 // wire order and mount the repository diff viewer only for an expanded edit.
-export function ToolDetails({ tool }: { tool: ToolCall }) {
+export function ToolDetails({ tool }: { tool: DisplayTool }) {
   return <div className="max-h-64 space-y-2 overflow-auto overscroll-contain border-t px-3 py-2 text-xs select-text [overflow-wrap:anywhere]">
     {tool.name && tool.name !== tool.title && <code className="text-muted-foreground">{tool.name}</code>}
+    {tool.execution && <div className="space-y-1">
+      {tool.execution.command && tool.execution.command !== tool.title && <code className="block whitespace-pre-wrap">{tool.execution.command}</code>}
+      {tool.execution.cwd && <p className="text-muted-foreground">{tool.execution.cwd}</p>}
+      {tool.execution.output && !tool.content?.some(c => c.type === "content" && c.content.type === "text") &&
+        <pre className="whitespace-pre-wrap">{tool.execution.output}</pre>}
+      {tool.execution.exit != null && <p className={tool.execution.exit ? "text-destructive" : "text-muted-foreground"}>Exit {tool.execution.exit}</p>}
+    </div>}
     {tool.locations?.map(({ path, line }, index) => <div key={index} className="flex items-start gap-2">
       <FileText size={14} aria-hidden className="shrink-0 text-muted-foreground" />
       <code>{path}{line != null && ":" + line}</code>
@@ -86,6 +94,6 @@ export function ToolDetails({ tool }: { tool: ToolCall }) {
           <Content key={index} block={part.content} />;
       }
     })}
-    {!tool.locations?.length && !tool.content?.length && <p className="text-muted-foreground">No output reported</p>}
+    {!tool.locations?.length && !tool.content?.length && !tool.execution?.output && <p className="text-muted-foreground">No output reported</p>}
   </div>;
 }

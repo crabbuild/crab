@@ -30,6 +30,7 @@ export interface TerminalHelperCommand extends ModelChoice {
   session?: string;
   keepReport?: boolean;
   acp?: boolean;
+  conversationId?: string;
 }
 
 interface Config {
@@ -200,7 +201,7 @@ export async function helperLaunch(helper: TerminalHelperCommand, durable: boole
     const config = (await settings())[type];
     const cli = await adapter(type, config, (await getExpandedEnv()).PATH);
     if (!cli) throw new Error(name + " ACP adapter unavailable. Install the adapter or use a native terminal preset.");
-    return { ...cli, acp: { prompt, model: helper.model, effort: helper.effort, session: helper.session } };
+    return { ...cli, acp: { prompt: helper.session && helper.task === "/compact" ? helper.task : prompt, agent: helper.agent, conversationId: helper.conversationId, model: helper.model, effort: helper.effort, session: helper.session } };
   }
   const cli = await resolveTerminalAgent(providers[helper.agent].type);
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(cli.file)) {
@@ -225,6 +226,12 @@ export function registerTerminalAgentCommand(
   ipcMain: { handle(channel: string, handler: (...args: unknown[]) => unknown): void },
   defaultShell: () => string,
 ): void {
+  ipcMain.handle("crab:term-acp-catalog", async (_event, agent, model) => {
+    if (!isProvider(agent) || model !== undefined && (typeof model !== "string" || !modelName.test(model))) throw new Error("Invalid agent or model");
+    const { file, args, env } = await helperLaunch({ agent, task: "", acp: true }, false);
+    const { discoverAcp } = await import("./acp-session");
+    return discoverAcp(file, args, await getExpandedEnv(env), model);
+  });
   ipcMain.handle("crab:term-agent-models", (_event, agent) => agentModels(agent));
   ipcMain.handle("crab:term-agent-check", (_event, agent, model) => checkProvider(agent, model));
   ipcMain.handle("crab:term-agent-list", async () => {

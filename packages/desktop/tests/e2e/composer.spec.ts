@@ -41,7 +41,7 @@ async function exercise(surfaces: boolean) {
   `);
   writeFileSync(script, `#!/bin/sh
 set -eu
-case "$*" in
+case "$1" in
   *"Task: first"*) job=first ;;
   *"Task: second"*) job=second ;;
   *"Task: again"*) job=again ;;
@@ -383,10 +383,11 @@ fi
     await expect(approval).toBeHidden();
     await expect.poll(() => result("again-received"), { timeout: 15000 }).toBe(result("first-received"));
     expect(JSON.parse(result("again-arguments"))).toMatchObject([
-      { method: "initialize" }, { method: "session/load" },
+      { method: "initialize" }, { method: "session/new" },
       { method: "session/set_config_option", params: { configId: "model", value: "test-model" } },
       { method: "session/set_config_option", params: { configId: "thought_level", value: "high" } },
-      { method: "session/prompt" },
+      { method: "session/prompt", params: { prompt: [{ text: expect.stringContaining("Task: first") }] } },
+      { method: "session/prompt", params: { prompt: [{ text: expect.stringContaining("Task: again") }] } },
     ]);
     await expect.poll(() => result("again-cwd")).toBe(result("first-cwd"));
     const chat = page.getByRole("region", { name: "Agent conversation" });

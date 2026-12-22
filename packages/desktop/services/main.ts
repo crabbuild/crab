@@ -1,3 +1,4 @@
+import { AcpHistory } from "./acp-history";
 import { app,BrowserWindow,dialog,ipcMain,shell,safeStorage,startServices } from "./host";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -1872,14 +1873,18 @@ startServices(async () => {
   });
   termRouter.register();
 
+  const history = new AcpHistory(path.join(app.getPath("userData"), "conversations"), safeStorage);
+  ipcMain.handle("crab:term-chat-history", (_event, { key, turns }: {
+    key: import("./acp-history").ChatKey; turns?: import("./acp-history").SavedTurn[] | null;
+  }) => history.access(key, turns));
   const resultRoot = path.join(app.getPath("userData"), "daemon");
-  ipcMain.handle("crab:term-agent-steer", (_event, id: string, owner: string, text: string) => {
+  ipcMain.handle("crab:term-agent-steer", (_event, id: string, owner: string, text: string, delivery?: import("./acp-chat").AcpDelivery) => {
     const stream = inProcessBridge.agentOutputs.get(id);
-    if (stream) return stream.steer(text);
+    if (stream) return stream.steer(text, delivery);
     if (!/^term-a-[a-f0-9-]{36}$/.test(id) || !owner || !daemonSubsystem?.daemonClient.isConnected) {
-      throw new Error("Select a running Pi helper");
+      throw new Error("Select a running agent");
     }
-    return daemonSubsystem.daemonClient.request("agentSteer", { sessionId: owner + "@@" + id, text });
+    return daemonSubsystem.daemonClient.request("agentSteer", { sessionId: owner + "@@" + id, text, delivery });
   });
   ipcMain.handle("crab:term-agent-message", (_event, id: string, owner: string, text?: string, questionId?: string) => {
     if (!/^term-a-[a-f0-9-]{36}$/.test(id) || !owner || !daemonSubsystem?.daemonClient.isConnected) {

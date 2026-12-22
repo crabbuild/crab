@@ -1,14 +1,26 @@
+import { execution, trackActivity, type Activity, type Execution } from "./acp-activity";
 import { modelName } from "./terminal-providers";
-import type { ContentBlock, PermissionOption, SessionConfigOption, SessionUpdate, ToolCall, ToolCallContent, ToolCallUpdate, Usage } from "@agentclientprotocol/sdk";
+import type { ElicitationContentValue, ContentBlock, PermissionOption, SessionConfigOption, SessionUpdate, ToolCall, ToolCallContent, ToolCallUpdate, Usage } from "@agentclientprotocol/sdk";
 
 type Row = Extract<SessionUpdate, { sessionUpdate:
   "agent_message_chunk" | "tool_call" | "plan" | "plan_update" | "notice" | "compaction_update" | "subagent_update" | "session_message"
 }>;
-export type AcpMessage = Row & { at: number };
+export type AcpMessage = Row & { at: number; execution?: Execution; inputCount?: number };
+export type DisplayTool = ToolCall & { execution?: Execution };
+export type AcpDelivery = { mode: "steer" | "interrupt" | "queue"; display: string };
 export interface AcpChat {
   messages: AcpMessage[];
   error?: string;
-  permission?: ToolCall & { id: string; options: PermissionOption[] };
+  permission?: DisplayTool & { id: string; options: PermissionOption[]; warning?: string };
+  form?: { id: string; message: string; fields: {
+    key: string; type: "string" | "integer" | "number" | "array" | "boolean";
+    label: string; description?: string; required: boolean; min?: number; max?: number;
+    initial?: ElicitationContentValue; choices?: { value: string; label: string }[];
+  }[] };
+  tasks?: Activity[];
+  warm?: boolean;
+  steering?: boolean;
+  inputs?: { text: string; at: number; state: "queued" | "sent" | "failed" }[];
   session?: string;
   title?: string;
   mode?: string;
@@ -17,7 +29,7 @@ export interface AcpChat {
   models?: { id: string; label: string }[];
   levels?: string[];
   context?: { used: number; size: number; cost?: string };
-  usage?: Pick<Usage, "inputTokens" | "outputTokens" | "totalTokens">;
+  usage?: Omit<Usage, "_meta">;
 }
 
 // Keep only display fields. Never forward metadata, external media URLs,
@@ -120,11 +132,12 @@ function toolOutput(parts: ToolCallContent[]) {
 
 // Permission requests and session updates can each contain only a tool ID.
 // Reuse the last display fields without mutating the timeline for an approval.
-export function toolSnapshot(update: ToolCallUpdate, old?: ToolCall): ToolCall {
+export function toolSnapshot(update: ToolCallUpdate, old?: DisplayTool): DisplayTool {
   const name = (update.name ?? old?.name)?.slice(0, 256);
   const kind = update.kind ?? old?.kind;
   const title = update.title?.trim() || old?.title || name || kind || "Tool";
   return {
+    execution: kind === "execute" ? execution(update, old?.execution) : undefined,
     toolCallId: update.toolCallId, name, kind, status: update.status ?? old?.status,
     title: title.length > 4096 ? title.slice(0, 4095) + "…" : title,
     locations: update.locations?.slice(0, 16).map(({ path, line }) => ({ path: path.slice(0, 1024), line })) ?? old?.locations,
@@ -142,12 +155,13 @@ function reduce(chat: AcpChat, update: SessionUpdate) {
     case "agent_thought_chunk": return "";
     case "agent_message_chunk": {
       const last = messages.at(-1);
+      const inputCount = chat.inputs?.filter(i => i.state === "sent").length;
       const messageId = update.messageId?.slice(0, 512);
       const content = block(update.content);
-      if (last?.sessionUpdate === "agent_message_chunk" && last.messageId === messageId &&
+      if (last?.sessionUpdate === "agent_message_chunk" && last.inputCount === inputCount && last.messageId === messageId &&
           last.content.type === "text" && content.type === "text") {
         last.content.text = (last.content.text + content.text).slice(-32768);
-      } else messages.push({ at, sessionUpdate: update.sessionUpdate, messageId, content });
+      } else messages.push({ at, sessionUpdate: update.sessionUpdate, messageId, content, inputCount });
       return content.type === "text" ? content.text : "\r\n[" + content.type + "]\r\n";
     }
     case "tool_call":
@@ -257,6 +271,7 @@ function reduce(chat: AcpChat, update: SessionUpdate) {
 }
 
 export function applyUpdate(chat: AcpChat, update: SessionUpdate) {
+  trackActivity(chat, update);
   const log = reduce(chat, update);
   if (!log && update.sessionUpdate !== "session_message" && update.sessionUpdate !== "session_message_chunk" &&
     update.sessionUpdate !== "compaction_summary_chunk" && update.sessionUpdate !== "agent_message_chunk") return log;

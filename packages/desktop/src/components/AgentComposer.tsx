@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ArrowUp, ArrowUpRight, Bot, ChevronDown, GitBranch, LayoutTemplate, Loader2, Paperclip, Plus, SlidersHorizontal, SquarePlus, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, Bot, ChevronDown, ChevronsDownUp, GitBranch, LayoutTemplate, Loader2, Paperclip, Plus, SlidersHorizontal, SquarePlus, X } from "lucide-react";
 import { preloadTerminal } from "./TerminalKeepAlive";
 import { AgentMenu } from "./AgentMenu";
 import { DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem } from "./ui/dropdown-menu";
@@ -57,11 +57,17 @@ export function AgentComposer({ store, activate, inline, session }: {
   const { durable = false, steer = false, provider: agent } = draft;
   const selected = inline ?? targets.find(run => run.runId === target);
   const running = selected?.state === "running";
+  const [delivery, setDelivery] = useState<"queue" | "interrupt" | "steer" | "inbox">("queue");
+  const managed = inline && running && selected.managedChat;
+  const mode = delivery === "steer" && !session?.steering ? "queue" : delivery;
   const choice = (!target || inline && !running) && agent ? draft.choices[agent] : undefined;
   const { model, effort } = choice ?? {};
   const catalog = choice?.models;
   const defaults = agent ? efforts[agent] : [];
-  const levels = session?.levels ?? (!model && agent === "codex" && catalog?.some(row => row.levels?.length)
+  const discovered = choice?.catalog;
+  const sessionModel = session?.settings?.find(row => row.category === "model")?.value;
+  const levels = (discovered && (!model || model === discovered.model) ? discovered.levels : undefined) ??
+    (!model || !sessionModel || model === sessionModel ? session?.levels : undefined) ?? (!model && agent === "codex" && catalog?.some(row => row.levels?.length)
     ? defaults.filter(level => catalog.some(row => row.levels?.includes(level)))
     : catalog?.find(row => row.id === model)?.levels ?? defaults);
   const invalidModel = model !== undefined && !modelName.test(model);
@@ -176,7 +182,7 @@ export function AgentComposer({ store, activate, inline, session }: {
     }
     if (!provider || (!target && !available?.includes(provider)) || !valid || loading || pending || (target && !selected) || (parallel && target)) return;
     const submission: Submission = { reply: store.parent ? store : undefined, agent: provider, model, effort, durable, contents, instructions: tasks,
-      replyTo, reviewHead,
+      replyTo, reviewHead, delivery: managed && mode !== "inbox" ? mode : undefined,
       name: draft.name || provider + "-" + crypto.randomUUID().slice(0, 6), target: selected, steer: steer && selected?.agent === "pi" && running && !selected.managedChat };
     store.submit(submission);
     activate?.();
@@ -302,7 +308,17 @@ export function AgentComposer({ store, activate, inline, session }: {
               onClick={() => store.set({ instructions: instructions.filter((_,j) => j !== i) })}><X /></Button>
               : !target && !replyTo && instructions.length < 8 && <Button variant="ghost" type="button" title="Parallel task" size="icon-xs"
                   onClick={() => store.set({ instructions: [...instructions, ""] })}><SquarePlus /></Button>}
+            {inline && !running && session?.commands?.some(command => command.name === "compact") &&
+              <Button type="button" size="icon-xs" variant="ghost" title="Compact context" disabled={!!instructions[0] || !!items.length}
+                onClick={() => { store.set({ instructions: ["/compact"] }); input.current?.focus(); }}><ChevronsDownUp /></Button>}
             {inline && !running && <AgentModelPicker store={store} agent={inline.agent} levels={levels} sessionModels={session?.models} />}
+            {managed && <select aria-label="Message delivery" className="h-6 max-w-40 rounded bg-transparent px-1 text-xs text-muted-foreground"
+              value={mode} onChange={e => setDelivery(e.target.value as typeof delivery)}>
+              <option value="queue">Queue after turn</option>
+              {session?.steering && <option value="steer">Steer now</option>}
+              <option value="interrupt">Interrupt and send</option>
+              <option value="inbox">Send to inbox</option>
+            </select>}
             {inline && settings}
             <div className="ml-auto flex flex-wrap items-center gap-3 pr-1.5 text-[11px] tabular-nums">
               {!inline && !i && !!size && <span title="Attachments">{size.toLocaleString()} B · ~{Math.ceil(contents!.length / 4).toLocaleString()} tokens</span>}
@@ -330,7 +346,7 @@ export function AgentComposer({ store, activate, inline, session }: {
         {running && !selected.managedChat && selected.agent === "pi" && <label className="flex items-center gap-2"><Checkbox checked={steer}
           onCheckedChange={v => store.set({ steer: v === true })} />Steer Pi immediately</label>}
         {selected && !inline && <SessionInfo key={selected.runId} run={selected} repoId={store.repo.repo_id} />}
-        {running && !steer && <p>Delivery requires the agent to check its inbox.</p>}
+        {running && !steer && (!managed || mode === "inbox") && <p>Delivery requires the agent to check its inbox.</p>}
         {receipt && !draft.error && <AgentReceipt key={receipt.delivery ?? receipt.contextId ?? receipt.startedAt} receipt={receipt} store={store.parent ?? store}
           run={inline ?? targets.find(row => row.runId === receipt.runId)} />}
         <CompareTasks batch={draft.batch} targets={targets} repoId={store.repo.repo_id} />

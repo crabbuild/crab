@@ -74,8 +74,8 @@ interface Owner {
   isolated?: { focus?: boolean; delegator?: string; head: string; file?: string; source?: AgentRun; sourceRepoId?: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
 }
 
-function record({ role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
-  return { role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode };
+function record({ savedChat, role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode }: AgentRun): AgentRun {
+  return { savedChat, role, delegatedBy, reviewOf, runId, name, agent, model, effort, session, durableId, parentId, parentLabel, rebound, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, messageFailure, exitCode };
 }
 
 export class LaunchDeclined extends Error {}
@@ -144,6 +144,7 @@ export class TerminalHelpers {
     private readonly reportsChanged?: (count: number) => void,
     private readonly inboxFull?: (name: string) => void,
     private readonly historyChanged?: () => void,
+    private readonly historyError?: () => void,
   ) {}
 
   private events(parent: string) {
@@ -336,7 +337,11 @@ export class TerminalHelpers {
     // Adapter-only values belong to the in-memory conversation. The ledger
     // is also used for native CLI retries, with a stricter effort vocabulary.
     const effort = job.effort && efforts[job.agent].includes(job.effort) ? job.effort : undefined;
+    const before = this.history;
     this.history = [{ ...record(job), effort, seen: job.seen, originalParentId: job.originalParentId, savedDraft: job.savedDraft }, ...active, ...rest.filter(item => !active.includes(item))].slice(0, runLimit);
+    for (const run of before) if (run.savedChat && !this.history.some(r => r.runId === run.runId)) {
+      void window.crab.termChatHistory({ ...run, owner: job.ownerPath }, null).catch(() => this.historyError?.());
+    }
     for (const id of this.findings.keys()) if (!this.history.some(item => item.runId === id)) this.findings.delete(id);
     this.historyChanged?.();
   }
@@ -955,16 +960,17 @@ export class TerminalHelpers {
       owner.progress?.("starting");
       const context = owner.attachments ? await attachmentInstruction(owner.repoId, owner.attachments, owner.contextId) : "";
       check();
+      const runId = retained?.runId ?? "@" + crypto.randomUUID();
       const { id } = await window.crab.termSpawn({
         cwd, ownerPath: owner.ownerPath, sessionType: durable ? "daemon" : "in-process",
-        helper: { agent, ...(owner.composer && { acp: true }), task: task + context, model, effort, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
+        helper: { agent, ...(owner.composer && { acp: true, conversationId: runId }), task: task + context, model, effort, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
       });
       if (owner.controller.signal.aborted || (source?.delegator && !owner.foreground())) {
         await window.crab.termKill(id);
         throw new Error("Parent terminal closed");
       }
       const startedAt = Date.now();
-      const job: Helper = { reviewOf, role, delegatorTab: source?.delegator, delegatedBy: source?.delegator ? source.source?.runId : undefined, runId: retained?.runId ?? "@" + crypto.randomUUID(), agent, model, effort, startedAt,
+      const job: Helper = { reviewOf, role, delegatorTab: source?.delegator, delegatedBy: source?.delegator ? source.source?.runId : undefined, runId, agent, model, effort, startedAt,
         tasks: retained?.tasks, taskBase: taskBase ?? base, keepReport, ownerPath: owner.ownerPath,
         lastActivityAt: startedAt, parent, originalParentId: durable ? retained?.originalParentId ?? parent : undefined, parentLabel: owner.parentLabel?.slice(0, 100), name, cwd, branch, base, session: validSession(session, agent) ? session : undefined, reported: false,
         ...(durable ? { durableId: id, parentId: parent } : {}) };
@@ -972,6 +978,7 @@ export class TerminalHelpers {
         // The previous tab is removed after a successful follow-up. Carry
         // turns across that handoff, never into the persisted run ledger.
         const previous = retained && [...this.children.values()].find(child => child.runId === retained.runId);
+        job.savedChat = previous?.savedChat;
         job.conversation = [...previous?.conversation?.slice(-7) ?? [], { prompt: task, model, effort, messages: [] }];
       }
       this.findings.delete(job.runId);
@@ -985,6 +992,26 @@ export class TerminalHelpers {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(message + ". Worktree retained at " + cwd, { cause: error });
     }
+  }
+
+  async saveChat(owner: string, run: AgentRun, remove: boolean) {
+    const job = [...this.children.values()].find(item => item.runId === run.runId);
+    const record = this.history.find(item => item.runId === run.runId);
+    if (!record || !remove && (!job?.conversation || job.exitCode === undefined)) throw new Error("Select a completed chat");
+    await window.crab.termChatHistory({ owner, cwd: run.cwd, runId: run.runId, agent: run.agent }, remove ? null : job!.conversation);
+    record.savedChat = !remove;
+    if (job) job.savedChat = !remove;
+    this.historyChanged?.();
+  }
+
+  reopen(run: AgentRun, ownerPath: string, parent: string, conversation: ChatTurn[]) {
+    if (this.continuing.has(run.runId) || [...this.children.values()].some(item => item.runId === run.runId) ||
+        !this.history.some(item => item.runId === run.runId && item.savedChat && item.startedAt === run.startedAt) ||
+        run.exitCode === undefined || !conversation.length) throw new Error("Conversation changed");
+    const id = "term-a-" + crypto.randomUUID();
+    const job: Helper = { ...run, ownerPath, parent, conversation, lastActivityAt: run.startedAt };
+    this.children.set(id, job);
+    return helperTab(id, job);
   }
 
   restore(run: AgentRun, parent: string, result: AgentResult, ownerPath: string) {
@@ -1038,6 +1065,7 @@ export class TerminalHelpers {
     }
     this.events(job.parent).send({ type: "exit", name: job.name, runId: job.runId, branch: job.branch, reported: job.reported, exitCode: code, messagingFailed: job.messagingFailed, messageFailure: job.messageFailure });
     this.remember(job);
+    if (job.savedChat && job.conversation) void this.saveChat(job.ownerPath, job, false).catch(() => this.historyError?.());
     job.wake?.();
     this.inbox.delete(id);
     return runOutcome(job);

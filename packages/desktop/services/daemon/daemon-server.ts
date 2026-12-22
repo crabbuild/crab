@@ -1,4 +1,4 @@
-import { spawnAcp } from "../acp-session";
+import { AcpSessions } from "../acp-session";
 import { AgentOutput } from "../terminal-agent-output";
 import { saveResult } from "../terminal-checkpoints";
 /**
@@ -138,6 +138,7 @@ interface ConnectedClient {
 // ---------------------------------------------------------------------------
 
 export class DaemonServer {
+  private readonly acpSessions = new AcpSessions();
   private readonly terminalKeys = new Map<string, string>();
   private readonly agents = new Map<string, AgentOutput>();
   private server: net.Server | null = null;
@@ -265,6 +266,7 @@ export class DaemonServer {
     this.clearIdleTimer();
     this.batcher.flushAll();
     for (const agent of this.agents.values()) agent.closeMailbox?.();
+    this.acpSessions.close();
     this.batcher.dispose();
     this.metrics.dispose();
 
@@ -633,7 +635,7 @@ export class DaemonServer {
       case "agentMessage": {
         const stream = this.agents.get(request.payload.sessionId);
         if (!stream) throw new Error("Agent unavailable");
-        if (request.type === "agentSteer") return stream.steer(request.payload.text);
+        if (request.type === "agentSteer") return stream.steer(request.payload.text, request.payload.delivery);
         return stream.message(request.payload.text, request.payload.questionId);
       }
       case "agentResult": {
@@ -671,14 +673,14 @@ export class DaemonServer {
         if (stream) {
           // The bundled CLI requires a terminal ID even for file-only messaging.
           env.CRAB_DESKTOP_TERMINAL_ID = p.sessionId;
-          stream.startMailbox(env);
+          if (!("acp" in p && p.acp)) stream.startMailbox(env);
         }
         let result;
         try {
           const acp = "acp" in p && p.acp;
           const cwd = p.cwd;
           const agent = stream && "args" in p && (acp && cwd
-            ? { spawn: () => spawnAcp(p.command, p.args, cwd, env, acp, stream.result) }
+            ? { spawn: () => this.acpSessions.spawn(p.command, p.args, cwd, env, acp, stream, stream.startQueue()) }
             : { args: p.args, transform: (data: string) => stream.feed(data) });
           result = this.host.createOrAttach({
             sessionId: p.sessionId,

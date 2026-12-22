@@ -11,7 +11,7 @@
 
 import * as path from "node:path";
 import { openMailbox } from "./terminal-mailbox";
-import { spawnAcp } from "./acp-session";
+import { AcpSessions } from "./acp-session";
 import { AgentOutput } from "./terminal-agent-output";
 import { helperLaunch } from "./terminal-agent-command";
 
@@ -87,6 +87,7 @@ export interface SpawnResult {
 // ---------------------------------------------------------------------------
 
 export class InProcessBridge {
+  private readonly acpSessions = new AcpSessions();
   readonly terminalPaths = new Map<string, string>();
   private readonly terminals = new Map<string, IPty>();
   readonly agentOutputs = new Map<string, AgentOutput>();
@@ -189,14 +190,14 @@ export class InProcessBridge {
     const shellArgs = cli?.args ?? this.getLoginShellArgs(requestedShell);
     const stream = helper && new AgentOutput(helper.agent, requestedCwd);
     delete termEnv.CRAB_DESKTOP_MAILBOX;
-    if (stream && termEnv.CRAB_DESKTOP_TOKEN) {
+    if (stream && !cli?.acp && termEnv.CRAB_DESKTOP_TOKEN) {
       stream.closeMailbox = openMailbox(termEnv, () => stream.failedMessage("mailbox"));
       this.mailboxes.set(id, stream.closeMailbox);
     }
     let term: IPty;
     try {
       if (cli?.acp && stream) {
-        const acp = spawnAcp(cli.file, shellArgs, requestedCwd, termEnv, cli.acp, stream.result);
+        const acp = this.acpSessions.spawn(cli.file, shellArgs, requestedCwd, termEnv, cli.acp, stream);
         term = {
           ...acp,
           onData(callback) { acp.onData(callback); return { dispose: acp.dispose }; },
@@ -356,6 +357,7 @@ export class InProcessBridge {
   // Reload drops the renderer's parent relationships, including pending
   // spawns. Never leave the corresponding one-shot CLIs running unowned.
   disconnectHelpers(): void {
+    this.acpSessions.close();
     const previous = this.helpers;
     this.helpers = new Set();
     for (const id of previous) this.handleKill(null, id);
@@ -372,6 +374,7 @@ export class InProcessBridge {
   /** Kill all active terminals and release resources. */
   dispose(): void {
     this.shuttingDown = true;
+    this.acpSessions.close();
     for (const id of this.mailboxes.keys()) this.closeMailbox(id);
     for (const [id, term] of this.terminals) {
       try {
