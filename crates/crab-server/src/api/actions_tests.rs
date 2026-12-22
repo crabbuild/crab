@@ -3195,34 +3195,29 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
     h.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn events_without_a_run_report_their_reason() {
+const CI: &str = ".github/workflows/ci.yml";
+
+// A remote host admits approved runs but cannot open a sandbox.
+async fn remote_host(
+    store: crab_storage::Store,
+    keys: &std::path::Path,
+    push: String,
+    pull: String,
+) -> Harness {
     use crate::tests::actions::signed;
     use ed25519_dalek::SigningKey;
-    use std::time::Duration;
 
-    const CI: &str = ".github/workflows/ci.yml";
-    let workflow = |runner: &str, step: &str| {
-        format!(
-            "on: {{push: {{paths: [app/**]}}, pull_request: {{}}}}\npermissions: {{}}\njobs:\n  ci:\n    runs-on: {runner}\n    steps: [{{{step}}}]\n"
-        )
-    };
-    let runnable = workflow("ubuntu-latest", "run: exit");
-    let keys = tempfile::tempdir().unwrap();
-    let dir = keys.path().to_owned();
-    let store =
-        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
-    // No plan has these digests, so this policy observes events and runs none.
-    let mut h = Harness::with_executor(store, move |repo, epoch| crate::ActionsExecutorConfig {
+    let dir = keys.to_owned();
+    Harness::with_executor(store, move |repo, epoch| crate::ActionsExecutorConfig {
         placement: crate::ActionsPlacement::Remote,
         ..signed(
             &dir,
             &SigningKey::from_bytes(&rand::random()),
             &SigningKey::from_bytes(&rand::random()),
             json!({
-                "repository":repo,"owner_epoch":epoch,"plan_digest":"a".repeat(64),
+                "repository":repo,"owner_epoch":epoch,"plan_digest":pull,
                 "trusted_branch":{"reference":"refs/heads/main","path":CI,
-                    "on_push":true,"push_plan_digest":"b".repeat(64),
+                    "on_push":true,"push_plan_digest":push,
                     "on_pull_request":true,"include_updates":true},
                 "image":format!("sha256:{}","5".repeat(64)),
                 "fence_image":format!("sha256:{}","6".repeat(64)),
@@ -3230,26 +3225,276 @@ async fn events_without_a_run_report_their_reason() {
             }),
         )
     })
-    .await;
+    .await
+}
+
+struct Checkout {
+    dir: tempfile::TempDir,
+    remote: String,
+    token: String,
+}
+
+impl Checkout {
+    async fn new(h: &Harness, token: String) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let init = ["init", "--initial-branch=main", "--object-format=sha1", "."];
+        git::success(dir.path(), &init).await;
+        std::fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+        let remote = format!("{}/git/team/private.git", h.origin);
+        Self { dir, remote, token }
+    }
+
+    async fn git(&self, args: &[&str]) -> String {
+        git::success(self.dir.path(), args).await
+    }
+
+    async fn commit(&self, name: &str, text: &str) -> String {
+        std::fs::write(self.dir.path().join(name), text).unwrap();
+        self.git(&["add", "."]).await;
+        self.git(&["commit", "-m", name]).await;
+        self.git(&["rev-parse", "HEAD"]).await
+    }
+
+    async fn push(&self, branch: &str) {
+        let args = ["push", &self.remote, branch];
+        assert!(git::with_http_token(self.dir.path(), &self.token, &args).await);
+    }
+}
+
+async fn propose(h: &Harness, alice: &str, branch: &str) -> Value {
+    let request = json!({
+        "request_id":uuid::Uuid::now_v7(),"title":branch,"body":"",
+        "base_ref":"refs/heads/main","head_ref":format!("refs/heads/{branch}")
+    });
+    let pulls = "/api/repos/team/private/pulls";
+    let created = h.write(Method::POST, pulls, alice, request).await;
+    let pull: Value = created.error_for_status().unwrap().json().await.unwrap();
+    pull["number"].clone()
+}
+
+// Every job of this workflow is skipped, so its runs end without a sandbox.
+const SKIPPED: &str = "on: [push, pull_request]\npermissions: {}\njobs:\n  ci:\n    if: false\n    runs-on: ubuntu-latest\n    steps: [{run: exit}]\n";
+
+async fn skipping_host(store: crab_storage::Store, keys: &std::path::Path) -> Harness {
+    use crate::actions::plan::{Event, fixture_event};
+    let digest = |event| fixture_event(SKIPPED, event).unwrap().digest().unwrap();
+    let push = digest(Event::Push {
+        branch: "main".into(),
+        changed_paths: None,
+    });
+    let pull = digest(Event::PullRequest {
+        base: "main".into(),
+        activity: "opened".into(),
+        changed_paths: None,
+    });
+    remote_host(store, keys, push, pull).await
+}
+
+// The newest run, once exactly this many have ended.
+async fn ended(h: &Harness, alice: &str, count: usize) -> Value {
+    let wait = async {
+        loop {
+            let runs = h.json(RUNS, alice).await["runs"].take();
+            let runs = runs.as_array().unwrap();
+            assert!(runs.len() <= count, "{runs:?}");
+            if runs.len() == count && runs.iter().all(|r| r["status"] == "invalid_workflow") {
+                let id = runs[0]["id"].as_str().unwrap();
+                return h.json(&format!("{RUNS}/{id}"), alice).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), wait)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_run_reruns_the_commit_and_plan_of_its_event() {
+    let keys = tempfile::tempdir().unwrap();
+    let store =
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let mut h = skipping_host(store, keys.path()).await;
     let worker = start_output_worker(&mut h);
     let alice = h.login().await;
-    let token = enable_pushes(&h, &alice).await;
-    let remote = format!("{}/git/team/private.git", h.origin);
-    let checkout = tempfile::tempdir().unwrap();
-    let path = checkout.path();
-    git::success(
-        path,
-        &["init", "--initial-branch=main", "--object-format=sha1", "."],
-    )
-    .await;
-    std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    let commit = checkout.commit(CI, SKIPPED).await;
+    checkout.push("main").await;
+    let first = ended(&h, &alice, 1).await["run"].take();
+    assert_eq!(first["commit"], commit);
+
+    // A later push must not change what the retained event runs again.
+    checkout.commit("later", "later").await;
+    checkout.push("main").await;
+    ended(&h, &alice, 2).await;
+    let detail = format!("{RUNS}/{}", first["key"]["run"].as_str().unwrap());
+    let request = json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1});
+    let accepted = h
+        .write(
+            Method::POST,
+            &format!("{detail}/rerun"),
+            &alice,
+            request.clone(),
+        )
+        .await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    ended(&h, &alice, 2).await;
+    let second = h.json(&detail, &alice).await["run"].take();
+    assert_eq!(second["key"]["attempt"], 2);
+    for field in ["event", "commit", "source_transaction", "plan_digest"] {
+        assert_eq!(second[field], first[field], "{field}");
+    }
+    let earlier = h.json(&format!("{detail}?attempt=1"), &alice).await;
+    assert_eq!(earlier["run"], first);
+    close_with_worker(h, worker).await;
+}
+
+// The check limit ends a run before its plan reaches an attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_over_the_check_limit_cannot_be_rerun() {
+    let keys = tempfile::tempdir().unwrap();
+    let store =
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let mut h = skipping_host(store, keys.path()).await;
+    let worker = start_output_worker(&mut h);
+    let alice = h.login().await;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    checkout.commit(CI, SKIPPED).await;
+    checkout.push("main").await;
+    ended(&h, &alice, 1).await;
+
+    let commit = checkout.commit("full", "full").await;
+    checkout.git(&["branch", "staging"]).await;
+    checkout.push("staging").await;
+    for _ in 0..100 {
+        let report = json!({
+            "request_id":uuid::Uuid::now_v7(),"head_sha":commit,"name":"ci",
+            "status":"completed","conclusion":"success",
+            "output":{"title":"Manual","summary":"Reported by a user"}
+        });
+        let checks = "/api/repos/team/private/check-runs";
+        let reported = h.write(Method::POST, checks, &alice, report).await;
+        reported.error_for_status().unwrap();
+    }
+    checkout.push("main").await;
+    let limited = async {
+        loop {
+            let page = h.json(RUNS, &alice).await;
+            let run = &page["runs"][0];
+            if run["status"] == "check_limit" {
+                return format!("{RUNS}/{}", run["id"].as_str().unwrap());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let detail = tokio::time::timeout(std::time::Duration::from_secs(60), limited)
+        .await
+        .unwrap();
+    let request = json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1});
+    let refused = h
+        .write(Method::POST, &format!("{detail}/rerun"), &alice, request)
+        .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    close_with_worker(h, worker).await;
+}
+
+// The head push reads the base branch and then waits. The base moves before
+// the head lands, so neither push alone knows the comparison to test.
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_pushes_test_the_comparison_that_both_leave() {
+    use crate::tests::auth_state::{DelayedAuth, PausedGet};
+    use sha2::Digest;
+
+    let keys = tempfile::tempdir().unwrap();
+    let origin = std::sync::Arc::new(DelayedAuth::default());
+    let mut h = skipping_host(crab_storage::Store::new(origin.clone()), keys.path()).await;
+    let worker = start_output_worker(&mut h);
+    let alice = h.login().await;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    checkout.commit(CI, SKIPPED).await;
+    checkout.push("main").await;
+    checkout.git(&["switch", "-c", "topic"]).await;
+    checkout.commit("topic", "first").await;
+    checkout.push("topic").await;
+    propose(&h, &alice, "topic").await;
+    ended(&h, &alice, 2).await;
+    h.server.finish_maintenance().await.unwrap();
+
+    // A push proves its LFS content after it has read every branch. Only then
+    // does it wait for its turn to publish.
+    let repo = h.server.repositories.values()[0].clone();
+    let lfs = crab_lfs::LfsObjectStore::new(repo.store.clone(), repo.layout.repo_prefix());
+    let content = bytes::Bytes::from_static(b"second");
+    let pointer = crab_git::LfsPointer {
+        oid: sha2::Sha256::digest(&content).into(),
+        size: content.len() as u64,
+        extensions: Vec::new(),
+    };
+    lfs.put(&pointer.oid, content).await.unwrap();
+    let text = String::from_utf8(pointer.serialize()).unwrap();
+    let head = checkout.commit("topic", &text).await;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, release) = tokio::sync::oneshot::channel();
+    *origin.next_get.lock().unwrap() = Some(PausedGet {
+        path: lfs.object_path_for(&pointer.oid),
+        entered,
+        release,
+    });
+    let mut pushing = Box::pin(checkout.push("topic"));
+    tokio::select! {
+        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("the head push did not prove its content"),
+        ready = waiting => ready.unwrap(),
+        _ = &mut pushing => panic!("the head push landed without a proof"),
+    }
+    // The paused push leases its branch, so the moved base is not tested yet.
+    checkout.git(&["switch", "main"]).await;
+    let base = checkout.commit("base", "moved").await;
+    checkout.push("main").await;
+    ended(&h, &alice, 3).await;
+    resume.send(()).unwrap();
+    pushing.await;
+
+    let tested = async {
+        loop {
+            let id = h.json(RUNS, &alice).await["runs"][0]["id"].take();
+            let detail = format!("{RUNS}/{}", id.as_str().unwrap());
+            let pull = h.json(&detail, &alice).await["run"]["pull"].take();
+            if [&pull["base_oid"], &pull["head_oid"]] == [&base, &head] {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(90), tested)
+        .await
+        .unwrap();
+    close_with_worker(h, worker).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_without_a_run_report_their_reason() {
+    use std::time::Duration;
+
+    let workflow = |runner: &str, step: &str| {
+        format!(
+            "on: {{push: {{paths: [app/**]}}, pull_request: {{}}}}\npermissions: {{}}\njobs:\n  ci:\n    runs-on: {runner}\n    steps: [{{{step}}}]\n"
+        )
+    };
+    let runnable = workflow("ubuntu-latest", "run: exit");
+    let keys = tempfile::tempdir().unwrap();
+    let store =
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    // No plan has these digests, so this policy observes events and runs none.
+    let mut h = remote_host(store, keys.path(), "b".repeat(64), "a".repeat(64)).await;
+    let worker = start_output_worker(&mut h);
+    let alice = h.login().await;
+    let repo = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    let path = repo.dir.path();
     std::fs::create_dir_all(path.join("app")).unwrap();
     let publish = async |branch: &str, name: &str, text: &str| {
-        std::fs::write(path.join(name), text).unwrap();
-        git::success(path, &["add", "."]).await;
-        git::success(path, &["commit", "-m", name]).await;
-        assert!(git::with_http_token(path, &token, &["push", &remote, branch]).await);
-        git::success(path, &["rev-parse", "HEAD"]).await
+        let commit = repo.commit(name, text).await;
+        repo.push(branch).await;
+        commit
     };
     // Each event leaves the newest entry. Wait for it before the next one.
     let skipped = async |count: usize| {
@@ -3274,26 +3519,6 @@ async fn events_without_a_run_report_their_reason() {
         })
         .await
         .unwrap()
-    };
-    let propose = async |branch: &str| {
-        let request = json!({
-            "request_id":uuid::Uuid::now_v7(),"title":branch,"body":"",
-            "base_ref":"refs/heads/main","head_ref":format!("refs/heads/{branch}")
-        });
-        let pull: Value = h
-            .write(
-                Method::POST,
-                "/api/repos/team/private/pulls",
-                &alice,
-                request,
-            )
-            .await
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        pull["number"].clone()
     };
 
     let first = publish("main", CI, &runnable).await;
@@ -3344,16 +3569,16 @@ async fn events_without_a_run_report_their_reason() {
     .error_for_status()
     .unwrap();
 
-    git::success(path, &["switch", "-c", "conflicting", &second]).await;
+    repo.git(&["switch", "-c", "conflicting", &second]).await;
     let head = publish("conflicting", "app/file", "proposed").await;
-    let number = propose("conflicting").await;
+    let number = propose(&h, &alice, "conflicting").await;
     assert_eq!(
         skipped(7).await,
         json!(["conflict", "pull_request", head, number, null])
     );
-    git::success(path, &["switch", "-c", "editing", &base]).await;
+    repo.git(&["switch", "-c", "editing", &base]).await;
     let head = publish("editing", CI, &workflow("ubuntu-latest", "run: exit 0")).await;
-    let number = propose("editing").await;
+    let number = propose(&h, &alice, "editing").await;
     assert_eq!(
         skipped(8).await,
         json!(["definition", "pull_request", head, number, null])

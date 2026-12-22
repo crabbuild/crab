@@ -691,18 +691,15 @@ impl Admit {
         let now = ctx.now_ms();
         let id = Uuid::now_v7();
         let retention_ms = SOURCE_RETENTION_MS;
-        // Only expiry tests and automatic event fixtures shorten retention.
+        // Expiry tests and event fixtures that run a job shorten retention.
+        // Tests rerun the fixtures without one, so those keep their source.
         #[cfg(test)]
-        let retention_ms = if matches!(
-            &trigger,
+        let retention_ms = match &trigger {
             Trigger::Manual {
-                short_source: false,
-                ..
-            }
-        ) {
-            retention_ms
-        } else {
-            1000
+                short_source: true, ..
+            } => 1000,
+            Trigger::Push(..) | Trigger::Pull(..) if !plan.all_skipped() => 1000,
+            _ => retention_ms,
         };
         let (push, pull, queue_ms) = match trigger {
             // Only the restart test waits for queue expiry. Shortening other

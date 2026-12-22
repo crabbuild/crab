@@ -153,13 +153,16 @@ pub(in crate::cells::repository) fn select(
         (event, None)
     };
     let Some(saved) = ctx.document::<Saved>(&automatic_receipt(event))? else {
+        // A refused event stays pending until its private refs are gone.
+        if let Some(reason) = skips::explain(ctx, input.pull, event)? {
+            return Ok(Evidence::Blocked(reason));
+        }
         if ctx.document::<pull::Pending>(&pull::key(event))?.is_some() {
             return blocked("Preparing the pull request test merge.");
         }
-        let reason = skips::explain(ctx, input.pull, event)?;
-        return blocked(reason.as_deref().unwrap_or(
+        return blocked(
             "No eligible test merge. Review conflicts, workflow definitions and event filters.",
-        ));
+        );
     };
     let run = saved.run;
     let Some(origin) = &run.pull else {

@@ -4981,7 +4981,11 @@ bytes on the target and match the signed plan. A path filter adds a
 bounded three-dot comparison. Admission rechecks that the PR is open with
 the same branches and no newer event, the owner approval and the default
 workflow identity. It does not compare the PR version. Title and review
-edits advance that version without reserving another event. Refusal after
+edits advance that version without reserving another event. If a tip moved
+before the merge SHA was frozen, the newest event takes the tips its worker
+finds and retries at once. A head push can otherwise record a base that an
+overlapping push replaces. A refresh that finds a pending merge drops the
+old event, and abandoning that merge reserves a new one. Refusal after
 capture records deletion intent before releasing the reservation through a
 confirmed Git removal. Admitted runs follow ordinary source expiry.
 

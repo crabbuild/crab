@@ -3,7 +3,7 @@
 use super::pull::{Activity, Origin};
 use super::*;
 use crate::cells::repository::{
-    integer, pulls::storage::head_repository, result_text, result_u64_from_row,
+    PullRecord, integer, pulls::storage::head_repository, result_text, result_u64_from_row,
 };
 
 const INDEXES: &str = "actions/v1/pull-indexes";
@@ -85,7 +85,7 @@ pub(in crate::cells::repository) fn capture(
         let mut hits = Vec::new();
         for (name, oid) in changes.heads {
             let rows = ctx.query(
-            "SELECT number FROM repository_pulls WHERE state=0 AND base_ref=? AND head_ref=? AND pending_merge IS NULL ORDER BY number LIMIT 100",
+            "SELECT number FROM repository_pulls WHERE state=0 AND base_ref=? AND head_ref=? ORDER BY number LIMIT 100",
                 &[reference.clone(), SqlValue::Text(name.clone())],
             )?.rows;
             for row in rows {
@@ -224,12 +224,18 @@ fn reserve(
     // Editing those advances the version but reserves no event, so requiring
     // the captured version would lose this update.
     let rows = ctx.query(
-            "SELECT author_issuer,author_subject,version FROM repository_pulls WHERE number=? AND base_ref=? AND head_ref=? AND state=0 AND pending_merge IS NULL",
+            "SELECT author_issuer,author_subject,version,pending_merge IS NULL FROM repository_pulls WHERE number=? AND base_ref=? AND head_ref=? AND state=0",
         &[integer(hit.number)?, SqlValue::Text(branch.reference.clone()), SqlValue::Text(hit.head.clone())],
     )?.rows;
     let Some(row) = rows.first() else {
         return Ok(());
     };
+    if result_u64_from_row(row, 3)? == 0 {
+        // The merge usually closes this pull request. Drop its old event, so
+        // that `resume` can tell it missed a refresh if the merge is abandoned.
+        ctx.delete_document(&pull::latest(hit.number))?;
+        return Ok(());
+    }
     let actor = IdentityKey {
         issuer: result_text(row, 0)?,
         subject: result_text(row, 1)?,
@@ -247,6 +253,23 @@ fn reserve(
         base_oid: base.into(),
     };
     pull::reserve(ctx, branch, actor, origin)
+}
+
+/// Tests a pull request that missed a refresh while its merge was pending.
+/// The worker replaces these tips if a push has moved them since.
+pub(in crate::cells::repository) fn resume(
+    ctx: &Transaction<'_>,
+    pull: &PullRecord,
+    base: &str,
+    head: &str,
+) -> Result<()> {
+    if ctx
+        .document::<(Uuid, Option<Uuid>)>(&pull::latest(pull.number))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    pull::changed(ctx, pull, Activity::Synchronize, base, head)
 }
 
 #[derive(Serialize, Deserialize)]

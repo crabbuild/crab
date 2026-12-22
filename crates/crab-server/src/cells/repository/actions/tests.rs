@@ -8,9 +8,10 @@ use crate::cells::{
     application,
     enrollment::Enrollment,
     repository::{
-        CreatePull, CreatePullInput, CreatePullOutcome, MergeMethod, PullRecord, PullState,
-        RepositoryAuthor, UpdatePull, UpdatePullInput, UpdatePullOutcome, checks::required,
-        pull_auto_merge as merge_queue,
+        CreatePull, CreatePullInput, CreatePullOutcome, MergeMethod, PullMerge,
+        PullMergeTransition, PullRecord, PullState, RepositoryAuthor, TransitionPullMerge,
+        TransitionPullMergeInput, TransitionPullMergeOutcome, UpdatePull, UpdatePullInput,
+        UpdatePullOutcome, checks::required, pull_auto_merge as merge_queue,
     },
     runtime, unix_now_ms,
 };
@@ -235,7 +236,22 @@ fn pushes(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     let newer = finish(ctx, newer, "failure")?;
     assert_eq!(check(ctx, &newer)?, number);
     assert!(rerun(ctx, &second, push_plan())?.is_none());
-    assert!(rerun(ctx, &newer, push_plan())?.is_some());
+    let third = rerun(ctx, &newer, push_plan())?.unwrap();
+
+    // The run ends before the reply to its cancellation arrives. A new attempt
+    // must wait for that reply, because the wake it leaves names this run.
+    report(ctx, &third, &[])?;
+    let cancel = CancelRun {
+        attempt: third.key.attempt,
+        repository,
+        owner_epoch: third.owner_epoch,
+        run: third.key.run,
+    };
+    CancelRun::execute(ctx, cancel)?;
+    Finish::execute(ctx, (third.clone(), "cancelled".into()))?;
+    assert!(rerun(ctx, &third, push_plan())?.is_none());
+    report(ctx, &third, &[])?;
+    assert!(rerun(ctx, &third, push_plan())?.is_some());
     finish(ctx, newer.event, "success")?;
     Ok(())
 }
@@ -521,6 +537,118 @@ fn advance(ctx: &mut Transaction<'_>, page: refresh::Page, head: char) -> Result
     Ok(())
 }
 
+fn absent(
+    ctx: &mut Transaction<'_>,
+    event: Uuid,
+    reason: Option<skips::Reason>,
+    moved: Option<(char, char)>,
+) -> Result<()> {
+    let step = pull::Step::Absent {
+        commit: None,
+        reason,
+        moved: moved.map(|(base, head)| (oid(base), oid(head))),
+    };
+    pull::Resolve::execute(ctx, pull::Resolve { event, step })?;
+    Ok(())
+}
+
+// Each event finds tips that moved before it was recorded. Only the newest
+// one follows them, and a sweep must not schedule the same tips again.
+fn moves(ctx: &mut Transaction<'_>) -> Result<()> {
+    let pull = open(ctx)?;
+    let first = latest(ctx, &pull)?;
+    absent(ctx, first, None, Some(('c', 'd')))?;
+    assert_eq!(latest(ctx, &pull)?, first);
+    assert_eq!(waiting(ctx, &pull)?, (oid('c'), oid('d')));
+
+    let push = capture(ctx, 'c', Some('e'))?;
+    refresh::published(ctx, push, &transaction())?;
+    let second = latest(ctx, &pull)?;
+    absent(ctx, first, None, Some(('f', 'e')))?;
+    assert_eq!(latest(ctx, &pull)?, second);
+    assert_eq!(waiting(ctx, &pull)?, (oid('c'), oid('e')));
+    assert_eq!(state(ctx)?.unwrap().queued, 1);
+
+    let push = capture(ctx, 'f', None)?;
+    refresh::published(ctx, push, &transaction())?;
+    absent(ctx, second, None, Some(('f', 'e')))?;
+    assert!(refresh::due(ctx)?.is_none());
+    assert_eq!(latest(ctx, &pull)?, second);
+    assert_eq!(waiting(ctx, &pull)?, (oid('f'), oid('e')));
+    Ok(())
+}
+
+fn openings(ctx: &mut Transaction<'_>) -> Result<()> {
+    let pull = open(ctx)?;
+    let event = latest(ctx, &pull)?;
+    absent(ctx, event, None, Some(('c', 'b')))?;
+    assert_eq!(waiting(ctx, &pull)?, (oid('c'), oid('b')));
+    absent(ctx, event, None, Some(('c', 'd')))?;
+    assert_eq!(state(ctx)?.unwrap().queued, 0);
+    Ok(())
+}
+
+fn merge(
+    ctx: &mut Transaction<'_>,
+    pull: &PullRecord,
+    transition: PullMergeTransition,
+) -> Result<PullRecord> {
+    let merge = PullMerge {
+        request_id: [7; 16],
+        author: person("author"),
+        method: MergeMethod::MergeCommit,
+        pull_version: pull.version,
+        base_oid: pull.base_oid.clone(),
+        head_oid: pull.head_oid.clone(),
+        commit_oid: oid('9'),
+        message: String::new(),
+        created_at_ms: 1,
+        publication_plan: None,
+        bypass_rulesets: Vec::new(),
+        tested_candidate: false,
+    };
+    let input = TransitionPullMergeInput {
+        pull: pull.number,
+        merge,
+        transition,
+    };
+    let MutationResult::Success(TransitionPullMergeOutcome::Applied(pull)) =
+        TransitionPullMerge::execute(ctx, input)?
+    else {
+        panic!("the merge did not advance");
+    };
+    Ok(*pull)
+}
+
+// A pending merge starts no run. Giving it up must not leave the pull request
+// without one after a push or the event's worker passed it by.
+fn merges(ctx: &mut Transaction<'_>) -> Result<()> {
+    use PullMergeTransition::{Abort, Begin};
+    let pull = open(ctx)?;
+    let first = latest(ctx, &pull)?;
+    let pull = merge(ctx, &pull, Begin)?;
+    let pull = merge(ctx, &pull, Abort)?;
+    assert_eq!(latest(ctx, &pull)?, first);
+
+    let pull = merge(ctx, &pull, Begin)?;
+    let push = capture(ctx, 'c', None)?;
+    refresh::published(ctx, push, &transaction())?;
+    let page = page(ctx)?;
+    advance(ctx, page, 'b')?;
+    let pull = merge(ctx, &pull, Abort)?;
+    let second = latest(ctx, &pull)?;
+    assert_ne!(second, first);
+    absent(ctx, first, None, Some(('c', 'b')))?;
+    assert_eq!(latest(ctx, &pull)?, second);
+
+    let pull = merge(ctx, &pull, Begin)?;
+    absent(ctx, second, None, Some(('c', 'b')))?;
+    assert_eq!(state(ctx)?.unwrap().queued, 0);
+    let pull = merge(ctx, &pull, Abort)?;
+    assert_ne!(latest(ctx, &pull)?, second);
+    Ok(())
+}
+
 // Edit the pull request after each step that picks a comparison and before
 // the step that reserves or starts its run.
 fn edits(ctx: &mut Transaction<'_>) -> Result<()> {
@@ -561,14 +689,8 @@ fn refusals(ctx: &mut Transaction<'_>, workflow: Uuid) -> Result<()> {
     refresh::published(ctx, push, &transaction())?;
     let current = latest(ctx, &pull)?;
     // The worker of the replaced event finishes last.
-    let conflict = skips::Reason::Conflict;
-    for (event, reason) in [(current, conflict), (replaced, skips::Reason::Definition)] {
-        let step = pull::Step::Absent {
-            commit: None,
-            reason: Some(reason),
-        };
-        pull::Resolve::execute(ctx, pull::Resolve { event, step })?;
-    }
+    absent(ctx, current, Some(skips::Reason::Conflict), None)?;
+    absent(ctx, replaced, Some(skips::Reason::Definition), None)?;
     let skips = skips::List::execute(ctx, 1)?;
     let events: Vec<_> = skips.iter().map(|skip| skip.event).collect();
     assert_eq!(events, [current]);
@@ -593,6 +715,24 @@ fn refusals(ctx: &mut Transaction<'_>, workflow: Uuid) -> Result<()> {
     let page = page(ctx)?;
     advance(ctx, page, 'd')?;
     assert_eq!(waiting(ctx, &pull)?, (oid('f'), oid('d')));
+
+    // The reason shows while the private test merge still has to be removed.
+    let event = latest(ctx, &pull)?;
+    let prepare = pull::Step::Prepare(oid('c'));
+    let refuse = pull::Step::Published {
+        commit: oid('c'),
+        transaction: transaction(),
+        parents: Some(parents.clone()),
+        plan: Err(Some(skips::Reason::Definition)),
+    };
+    for step in [prepare, refuse] {
+        assert!(matches!(
+            pull::Resolve::execute(ctx, pull::Resolve { event, step })?,
+            MutationResult::Success(true)
+        ));
+    }
+    let expected = "No workflow run: the pull request changes the workflow or a workflow it calls. Merge the workflow change first. Pull requests run the base branch definition.";
+    assert_eq!(blocked(ctx)?, expected);
     Ok(())
 }
 
@@ -696,6 +836,9 @@ fn legs(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
 pub(in crate::cells::repository) enum Case {
     Reruns,
     Edits,
+    Moves,
+    Openings,
+    Merges,
     Refusals,
     Groups,
     Legs,
@@ -739,6 +882,9 @@ impl Mutation for Exercise {
                 assert_eq!(state(ctx)?.unwrap().queued, 0);
             }
             Case::Edits => edits(ctx)?,
+            Case::Moves => moves(ctx)?,
+            Case::Openings => openings(ctx)?,
+            Case::Merges => merges(ctx)?,
             Case::Refusals => refusals(ctx, workflow)?,
             Case::Groups => groups(ctx, repository)?,
             Case::Legs => legs(ctx, repository)?,
@@ -753,6 +899,7 @@ async fn exercise(case: Case) {
     let repository = Uuid::now_v7();
     let digest = |plan: Plan| plan.digest().unwrap();
     let source = case.source();
+    let updates = !matches!(case, Case::Openings);
     // Two slots prove that a run waits for its group and not for capacity.
     let mut options = crate::tests::actions::signed(
         local.path(),
@@ -761,8 +908,8 @@ async fn exercise(case: Case) {
         json!({
             "repository":repository,"owner_epoch":1,"plan_digest":digest(on_pull(source)),"slots":2,
             "trusted_branch":{"reference":BRANCH,"path":PATH,"on_push":true,"on_pull_request":true,
-                "include_updates":true,"push_plan_digest":digest(on_push(source)),
-                "merge_group_plan_digest":digest(on_group(source))},
+                "include_updates":updates,"push_plan_digest":digest(on_push(source)),
+                "merge_group_plan_digest":updates.then(|| digest(on_group(source)))},
             "image":format!("sha256:{}","5".repeat(64)),
             "fence_image":format!("sha256:{}","6".repeat(64)),
             "expires_ms":unix_now_ms().unwrap()+120_000
@@ -807,6 +954,21 @@ async fn automatic_reruns_require_and_keep_the_current_result() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editing_a_pull_request_does_not_drop_its_next_run() {
     exercise(Case::Edits).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_keeps_its_next_run_when_its_branches_move() {
+    exercise(Case::Moves).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_keeps_its_next_run_when_a_merge_is_abandoned() {
+    exercise(Case::Merges).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_for_openings_does_not_test_later_commits() {
+    exercise(Case::Openings).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

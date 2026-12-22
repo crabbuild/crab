@@ -95,6 +95,9 @@ impl Mutation for Rerun {
             || run.owner_epoch != binding.owner_epoch
             || !prior.finished()
             || prior.pending
+            // Its last update still has a wake. The new attempt has no update
+            // to deliver then, which would fail every repository alarm.
+            || prior.update.is_some()
             || !prior.executing.is_empty()
             || !prior.permitted.is_empty()
             || !prior.leases.is_empty()

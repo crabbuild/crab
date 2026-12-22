@@ -209,7 +209,6 @@ pub(super) fn reserve(
         submission: id,
         fingerprint: policy.enrollment.clone(),
     };
-    let at = ctx.now_ms();
     // Candidate work must never overwrite the PR result that let the
     // head enter the queue. Its source is already a published Git object.
     let commit = if let Some(group) = origin.group() {
@@ -220,7 +219,7 @@ pub(super) fn reserve(
         ctx.put_document(&latest(number), &(id, refresh::active(ctx)?))?;
         None
     };
-    let pending = Pending {
+    let mut pending = Pending {
         #[cfg(test)]
         interrupt_after_capture: false,
         binding,
@@ -228,7 +227,7 @@ pub(super) fn reserve(
         path: policy.path.clone(),
         commit,
         deleting: None,
-        at,
+        at: 0,
     };
     // The private merge publication will observe the default branch even
     // for repositories with no previous dispatch or workflow registry.
@@ -240,9 +239,7 @@ pub(super) fn reserve(
     });
     ledger.queued += 1;
     ctx.put_document(STATE, &ledger)?;
-    ctx.put_document(&key(id), &pending)?;
-    ctx.put_document(&wake(at, id), &(at, id))?;
-    schedule(ctx)
+    pending.arm(ctx, ctx.now_ms())
 }
 
 pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
@@ -261,11 +258,7 @@ pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<push::Wo
         .document::<Pending>(&key(id))?
         .filter(|p| p.at == at && p.binding.submission == id)
         .ok_or(Error::RequestConflict)?;
-    ctx.delete_document(&wake(at, id))?;
-    pending.at = ctx.now_ms().saturating_add(30_000);
-    ctx.put_document(&wake(pending.at, id), &(pending.at, id))?;
-    ctx.put_document(&key(id), &pending)?;
-    schedule(ctx)?;
+    pending.arm(ctx, ctx.now_ms().saturating_add(30_000))?;
     Ok(Some(push::Work::Pull(Box::new(pending))))
 }
 
@@ -275,6 +268,8 @@ pub(crate) enum Step {
     Absent {
         commit: Option<String>,
         reason: Option<skips::Reason>,
+        // The base and head that replaced the recorded comparison.
+        moved: Option<(String, String)>,
     },
     Published {
         commit: String,
@@ -315,6 +310,35 @@ pub(super) fn subject(
 }
 
 impl Pending {
+    fn arm(&mut self, ctx: &Transaction<'_>, at: i64) -> Result<()> {
+        let id = self.binding.submission;
+        ctx.delete_document(&wake(self.at, id))?;
+        self.at = at;
+        ctx.put_document(&wake(at, id), &(at, id))?;
+        ctx.put_document(&key(id), self)?;
+        schedule(ctx)
+    }
+
+    // A push can settle after an event read its tips and before the event was
+    // recorded. Nothing else tests the tips that its worker finds, so ending
+    // the newest event here would leave the pull request without a result.
+    fn retarget(&mut self, ctx: &Transaction<'_>, (base, head): (String, String)) -> Result<bool> {
+        // An approval for openings does not cover commits pushed later.
+        let covered = head == self.origin.head_oid
+            || policy(ctx)?.is_some_and(|policy| policy.include_updates);
+        if self.commit.is_some() || base == head || !covered || !self.current(ctx)? {
+            return Ok(false);
+        }
+        self.origin.base_oid = base;
+        self.origin.head_oid = head;
+        self.origin.transaction = None;
+        // A running base sweep need not reserve this comparison again.
+        let newest = (self.binding.submission, refresh::active(ctx)?);
+        ctx.put_document(&latest(self.origin.number), &newest)?;
+        self.arm(ctx, ctx.now_ms())?;
+        Ok(true)
+    }
+
     // A moved comparison is no refusal. The event that moved it reports its
     // own result.
     fn refusal(&self, ctx: &Transaction<'_>) -> Result<Option<skips::Reason>> {
@@ -351,6 +375,11 @@ impl Pending {
             return Ok(());
         }
         let Some(reason) = reason.or(self.refusal(ctx)?) else {
+            // A pending merge or a new policy revision stopped it. Whatever
+            // follows them must find that this pull request has no result.
+            if self.origin.group().is_none() {
+                ctx.delete_document(&latest(self.origin.number))?;
+            }
             return Ok(());
         };
         self.origin
@@ -383,9 +412,18 @@ impl Mutation for Resolve {
                 ctx.put_document(&key(id), &pending)?;
                 return Ok(MutationResult::Success(pending.current(ctx)?));
             }
-            Step::Absent { commit, reason } => {
+            Step::Absent {
+                commit,
+                reason,
+                moved,
+            } => {
                 // An unprepared worker may lose a race to the plan lease holder.
                 if pending.deleting.is_some() || pending.commit != commit {
+                    return Ok(MutationResult::Success(false));
+                }
+                if let Some(tips) = moved
+                    && pending.retarget(ctx, tips)?
+                {
                     return Ok(MutationResult::Success(false));
                 }
                 pending.skip(ctx, reason)?;

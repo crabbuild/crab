@@ -656,6 +656,11 @@ the same 300-path limit as push filters. Title, label and review edits
 do not cancel a waiting run. If no run appears,
 [read the recorded reason](#find-out-why-no-run-started).
 
+If a branch moves while Crab prepares the test merge, the newest event
+tests the new tips. An approval for openings follows a moved base, but
+not commits pushed later. A pull request that misses an update during a
+pending merge is tested again if that merge is abandoned.
+
 The checkout and `github.sha` use the tested merge commit. Step expressions
 also support `github.ref` (`refs/pull/<number>/merge`), `github.ref_name`,
 `github.event.action`, `github.event.number`, `github.event.pull_request.base.sha`
@@ -810,6 +815,7 @@ the text can change.
 | `definition` | The pull request changes the workflow or one that it calls | Merge the workflow change first |
 | `conflict` | The pull request conflicts with its base | Resolve the conflict and push |
 | `comparison` | The changed paths have no proven base or exceed the limits | Change fewer files at once or remove the path filters |
+| `merge_limit` | The test merge exceeds the read limits | Update the head branch from its base, or split the pull request |
 | `missing` | The pushed commit has no workflow at the approved path | Restore the file |
 | `queue_full` | The repository queue was full | Cancel or wait for queued runs, then update the pull request |
 | `archived` | The repository is archived | Unarchive it, then push or reopen the pull request |

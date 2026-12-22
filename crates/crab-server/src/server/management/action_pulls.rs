@@ -13,6 +13,7 @@ use crate::{
     repository::Repository,
     server::Server,
 };
+use crab_read::capsule_protocol::CapsuleRefView;
 use crab_remote_git::{OperationKind, RepositoryOptions};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -78,22 +79,42 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
     let fence = Fence::start(server, None, repo, &server.cancellation)
         .await
         .map_err(source_error)?;
+    let mut names = BTreeSet::from([origin.base_ref.clone(), origin.head_ref.clone()]);
+    if origin.group().is_some() {
+        names.insert(origin.reference());
+    }
+    let tips = |live: &CapsuleRefView| {
+        let tip = |name: &String| live.refs().get(name).cloned();
+        (live.head() == origin.base_ref)
+            .then(|| tip(&origin.base_ref).zip(tip(&origin.head_ref)))
+            .flatten()
+    };
     // A recovery with a prepared SHA looks for a receipt before doing
     // another merge. Its parents may no longer have public branch names.
     let mut built = None;
     let commit = if let Some(oid) = &pending.commit {
         oid.clone()
     } else {
+        use crab_remote_git::Error::LimitExceeded;
         let merge = match Box::pin(crate::api::action_merge(server, repo, origin)).await {
             Err(Error::MergeConflict) => Err(Some(Reason::Conflict)),
+            // Every retry would read as much again and keep its queue slot.
+            Err(Error::Repository(crate::Error::Remote(LimitExceeded { .. }))) => {
+                Err(Some(Reason::MergeLimit))
+            }
             result => result?.ok_or(None),
         };
         let merge = match merge {
             Ok(merge) => merge,
             Err(reason) => {
+                let moved = match reason {
+                    None => tips(&repo.ref_view_for_refs(&names).await?),
+                    Some(_) => None,
+                };
                 let step = Step::Absent {
                     commit: None,
                     reason,
+                    moved,
                 };
                 resolve(server, repo, event, step).await?;
                 return Ok(());
@@ -104,10 +125,6 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
         oid
     };
     let source = ActionSource::capture(repo, event, &commit).map_err(source_error)?;
-    let mut names = BTreeSet::from([origin.base_ref.clone(), origin.head_ref.clone()]);
-    if origin.group().is_some() {
-        names.insert(origin.reference());
-    }
     let deletion = {
         let source = &source;
         let pending = &pending;
@@ -152,14 +169,15 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
             let transaction = if let Some(transaction) = receipt {
                 transaction
             } else if !allowed {
-                let commit = if matches {
-                    Some(commit)
+                let (commit, moved) = if matches {
+                    (Some(commit), None)
                 } else {
-                    pending.commit.clone()
+                    (pending.commit.clone(), tips(&live))
                 };
                 let step = Step::Absent {
                     commit,
                     reason: None,
+                    moved,
                 };
                 resolve(server, repo, event, step).await?;
                 return Ok(None);

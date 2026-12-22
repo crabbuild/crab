@@ -118,6 +118,7 @@ impl Mutation for TransitionPullMerge {
         let was_state = pull.state;
         let was_closed = pull.state != PullState::Open;
         let old_version = pull.version;
+        let mut abandoned = None;
         match input.transition {
             PullMergeTransition::Begin => {
                 if let Some(done) = &pull.merge {
@@ -176,6 +177,7 @@ impl Mutation for TransitionPullMerge {
                 pull.merge_pending = None;
                 links::clear_closure(context, pull.number)?;
                 branch::finalize(context, pull.number, input.merge.request_id, false)?;
+                abandoned = Some(input.merge);
             }
             PullMergeTransition::Complete => {
                 if let Some(done) = &pull.merge {
@@ -229,6 +231,14 @@ impl Mutation for TransitionPullMerge {
             pull.state != PullState::Open,
         )?;
         advance_revision(context)?;
+        if let Some(merge) = abandoned {
+            crate::cells::repository::actions::refresh::resume(
+                context,
+                &pull,
+                &merge.base_oid,
+                &merge.head_oid,
+            )?;
+        }
         if let Some(merge) = &pull.merge {
             let target = Target::Pull {
                 number: pull.number,

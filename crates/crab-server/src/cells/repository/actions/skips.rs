@@ -22,6 +22,7 @@ pub(crate) enum Reason {
     Missing,
     Filtered,
     Comparison,
+    MergeLimit,
     Conflict,
     Definition,
     Executor,
@@ -119,6 +120,11 @@ impl Skip {
                 "comparison",
                 "the changed paths could not be compared within the limits",
                 "Change fewer files at once or remove the path filters.",
+            ),
+            Reason::MergeLimit => (
+                "merge_limit",
+                "the test merge exceeds the read limits",
+                "Update the head branch from its base, or split the pull request.",
             ),
             Reason::Conflict => (
                 "conflict",
