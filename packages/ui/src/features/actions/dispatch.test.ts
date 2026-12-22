@@ -200,6 +200,8 @@ it("scopes uncertain reruns to the account, repository, run and expected attempt
     retainedRerun("alice", "other", run, 1),
     retainedRerun("alice", "project", crypto.randomUUID(), 1),
     retainedRerun("alice", "project", run, 2),
+    retainedRerun("alice", "project", run, 1, "failed"),
+    retainedRerun("alice", "project", run, 1, { job: "test[0]" }),
   ])
     expect(other.body.submission_id).not.toBe(saved.body.submission_id);
   const confirm = (attempt: number) =>
@@ -211,4 +213,13 @@ it("scopes uncertain reruns to the account, repository, run and expected attempt
   expect(next.body).not.toEqual(saved.body);
   confirm(2);
   expect(begin().body).toEqual(next.body);
+});
+
+it("reuses only the submission for the requested matrix leg", () => {
+  const begin = (job: string) =>
+    retainedRerun("alice", "project", request.body.submission_id, 1, { job })
+      .body;
+  const first = begin("test[0]");
+  expect(begin("test[0]")).toEqual(first);
+  expect(begin("test[1]").submission_id).not.toBe(first.submission_id);
 });

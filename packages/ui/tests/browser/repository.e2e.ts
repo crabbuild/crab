@@ -12117,3 +12117,285 @@ test("native Actions dispatch uses the selected branch definition and pins its r
   await expect(page.getByRole("alert")).toContainText("Submission unconfirmed");
   expect(requests).toEqual([requests[0], requests[0]]);
 });
+
+test("native Actions filters by actor and inclusive calendar dates without dropping pagination", async ({
+  page,
+}) => {
+  const base = "**/api/repos/team/project/actions";
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({ json: { workflows: [], dispatch_forms: {}, commit: oid } }),
+  );
+  await page.route(base + "/runs?*", (route) => {
+    const p = new URL(route.request().url()).searchParams;
+    const match =
+      p.get("actor") === "alex" &&
+      p.has("from") &&
+      p.get("from") === p.get("to");
+    return route.fulfill({
+      json: {
+        runs: match
+          ? [
+              {
+                id: "01941d40-a8b2-74ee-b639-8d0671d97036",
+                path: ".github/workflows/ci.yml",
+                reference: "refs/heads/main",
+                commit: oid,
+                queued_ms: 1000,
+                trigger: "push",
+                status: "success",
+                execution_enabled: true,
+              },
+            ]
+          : [],
+        next: "01941d40-a8b2-74ee-b639-8d0671d97037",
+      },
+    });
+  });
+  await page.goto("/team/project/actions");
+  await page.getByRole("button", { name: "Actor and date filters" }).click();
+  await page.getByLabel("Actor", { exact: true }).fill("@alex");
+  for (const label of ["From", "Through"]) {
+    await page
+      .getByRole("button", { name: new RegExp("^" + label + ":") })
+      .click();
+    await page
+      .getByRole("dialog", { name: label + " calendar" })
+      .getByRole("button", { name: "Today", exact: true })
+      .click();
+  }
+  await page.getByRole("button", { name: "Filter", exact: true }).click();
+  await expect(page.getByText("aaaaaaaa", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "Older runs" }).click();
+  await page.reload();
+  await expect(page.getByLabel("Actor", { exact: true })).toHaveValue("alex");
+  await expect(page.getByText("aaaaaaaa", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await expect(page).toHaveURL("/team/project/actions");
+});
+
+test("native Actions searches all redacted parts and downloads only a complete job", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  const base = "**/api/repos/team/project/actions/runs/" + id;
+  let revoke = false;
+  await page.route(base + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          key: { run: id, attempt: 2 },
+          commit: oid,
+          reference: "refs/heads/main",
+          path: ".github/workflows/build.yaml",
+          queued_ms: 1000,
+        },
+        status: "failure",
+        execution_enabled: true,
+        reused_jobs: { build: 1 },
+        jobs: [
+          { id: "build", runner: "ubuntu-latest", state: "success", needs: [] },
+        ],
+      },
+    }),
+  );
+  await page.route(base + "/jobs/build/logs?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const cursor = Number(params.get("cursor"));
+    if (revoke && cursor === 1) return route.fulfill({ status: 403, json: {} });
+    expect(params.get("attempt")).toBe("1");
+    return route.fulfill({
+      json: {
+        cursor,
+        next: cursor + 1,
+        complete: true,
+        eof: cursor === 2,
+        expires_ms: Date.now() + 30 * 86400000,
+        labels: ["Install", "Test"],
+        steps: [
+          [0, 0],
+          [1, 2],
+        ],
+        step: {
+          index: cursor === 2 ? 1 : 0,
+          part: cursor % 2,
+          exit: cursor === 0 ? null : 0,
+          stdout: {
+            lines:
+              cursor === 1
+                ? Array<string>(101).fill("[redacted]")
+                : [["Started", "", "Tests completed"][cursor]],
+            times_ms: [1000 + cursor],
+          },
+          stderr: { lines: [] },
+        },
+      },
+    });
+  });
+  await page.goto("/team/project/actions/runs/" + id);
+  await page.getByLabel("Search all job logs").fill("redacted");
+  await page.getByRole("button", { name: "Search job" }).click();
+  await page.getByRole("button", { name: "Next matches" }).click();
+  await expect(
+    page.getByRole("link", { name: /Step 1 · Install · Page 2 · Line 101/ }),
+  ).toHaveAttribute("href", /cursor=1#L101$/);
+  await page.getByLabel("Search all job logs").fill("COMPLETED");
+  await page.getByRole("button", { name: "Search job" }).click();
+  const link = page.getByRole("link", {
+    name: /Step 2 · Test · Page 3 · Line 1/,
+  });
+  await expect(link).toHaveAttribute(
+    "href",
+    /attempt=2&job=build&cursor=2#L1$/,
+  );
+  await link.click();
+  await expect(
+    page.getByRole("link", { name: "Link to line 1" }),
+  ).toHaveAttribute("aria-current", "location");
+  const download = page.getByRole("button", { name: "Download job log" });
+  const incoming = page.waitForEvent("download");
+  await download.click();
+  const file = await incoming;
+  expect(file.suggestedFilename()).toBe("build-attempt-1.txt");
+  const text = await readFile(await file.path(), "utf8");
+  expect(text).toMatch(
+    /Install[\s\S]*00:00:01.000Z Started[\s\S]*\[redacted\][\s\S]*Test[\s\S]*Tests completed/,
+  );
+  revoke = true;
+  let partial = false;
+  page.on("download", () => {
+    partial = true;
+  });
+  await download.click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Could not read the complete job log",
+  );
+  expect(partial).toBe(false);
+});
+
+test("native Actions re-runs one matrix leg with a distinct scoped retry receipt", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  const base = "**/api/repos/team/project/actions/runs/" + id;
+  let attempt = 1;
+  const calls: string[] = [];
+  await page.route(base + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          key: {
+            repository: "00000000-0000-4000-8000-000000000099",
+            run: id,
+            attempt,
+          },
+          commit: oid,
+          reference: "refs/heads/main",
+          path: ".github/workflows/build.yaml",
+          queued_ms: 1000,
+          source_expires_ms: Date.now() + 60000,
+        },
+        status: attempt === 1 ? "failure" : "queued",
+        source: "retained",
+        execution_enabled: true,
+        jobs: [
+          {
+            id: "test[1]",
+            runner: "ubuntu-latest",
+            state: attempt === 1 ? "failure" : "queued",
+            needs: [],
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(base + "/jobs/*/logs?*", (route) =>
+    route.fulfill({ status: 404, json: {} }),
+  );
+  await page.route(base + "/rerun?*", (route) => {
+    const body = route.request().postDataJSON();
+    expect(body).toEqual({
+      expected_attempt: 1,
+      submission_id: expect.any(String),
+      job: "test[1]",
+    });
+    calls.push(body.submission_id);
+    if (calls.length === 1) return route.abort();
+    attempt++;
+    return route.fulfill({
+      status: 202,
+      json: {
+        run: {
+          key: {
+            repository: "00000000-0000-4000-8000-000000000099",
+            run: id,
+            attempt,
+          },
+        },
+      },
+    });
+  });
+  await page.goto("/team/project/actions/runs/" + id);
+  for (let i = 0; i < 2; i++) {
+    await page.getByRole("button", { name: "Re-run job", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Re-run job and dependents" })
+      .click();
+    if (!i) await expect(page.getByText(/Rerun unconfirmed/)).toBeVisible();
+  }
+  await expect(page.getByText("Attempt 2", { exact: true })).toBeVisible();
+  expect(calls[1]).toBe(calls[0]);
+});
+
+test("native Actions browses and downloads attempt-specific artifacts and reports cache availability", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  const base = "**/api/repos/team/project/actions";
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({ json: { workflows: [], dispatch_forms: {}, commit: oid } }),
+  );
+  await page.route(base + "/runs?*", (route) =>
+    route.fulfill({
+      json: {
+        runs: [
+          {
+            id,
+            attempt: 2,
+            commit: oid,
+            path: ".github/workflows/build.yml",
+            execution_enabled: true,
+            status: "success",
+          },
+        ],
+        next: null,
+      },
+    }),
+  );
+  await page.route(base + "/runs/" + id + "?attempt=2", (route) =>
+    route.fulfill({
+      json: {
+        artifacts: ["test-report", "binary"].map((name, i) => ({
+          name,
+          id: "a" + i,
+          bytes: 100 + i,
+          expires_ms: Date.now() + 60000,
+          sha256: oid,
+        })),
+      },
+    }),
+  );
+  await page.route(base + "/runs/" + id + "/artifacts/a0?attempt=2", (route) =>
+    route.fulfill({ contentType: "application/zip", body: Buffer.alloc(100) }),
+  );
+  await page.goto("/team/project/actions?storage=artifacts");
+  await expect(page.getByText("binary.zip", { exact: true })).toBeVisible();
+  await page.getByLabel("Search artifacts on this page").fill("report");
+  await expect(page.getByText("binary.zip", { exact: true })).toBeHidden();
+  const incoming = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download test-report.zip" }).click();
+  expect((await incoming).suggestedFilename()).toBe("test-report.zip");
+  await page.getByRole("link", { name: "Caches", exact: true }).click();
+  await expect(
+    page.getByText("Dependency caching is unavailable"),
+  ).toBeVisible();
+});

@@ -1,3 +1,7 @@
+import { DatePicker } from "@/components/ui/date-picker";
+import { Field, FieldLabel, FieldGroup } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   InputGroup,
@@ -18,7 +22,19 @@ import { repoHref } from "@/lib/repository-route";
 
 export function useFilters(repo: Parameters<typeof repoHref>[0]) {
   const query = new URL(useLocation(), window.location.origin).searchParams;
+  function day(key: string) {
+    const value = query.get(key);
+    return value &&
+      /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+      Number.isFinite(Date.parse(value)) &&
+      new Date(value).toISOString().startsWith(value)
+      ? value
+      : undefined;
+  }
   const values = {
+    actor: query.get("actor") || undefined,
+    from: day("from"),
+    to: day("to"),
     workflow: query.get("workflow") || undefined,
     event: query.get("event") || undefined,
     status: query.get("status") || undefined,
@@ -27,21 +43,27 @@ export function useFilters(repo: Parameters<typeof repoHref>[0]) {
   };
   const href = (patch: Partial<typeof values> & { before?: string } = {}) =>
     repoHref(repo, { view: "actions", ...values, ...patch });
+  const tab = query.get("storage");
+  const storage = tab === "artifacts" || tab === "caches" ? tab : undefined;
   const before = query.get("before") || undefined;
   return {
     values,
+    storage,
     // Only propagate known filters. Shared run links omit the viewer's search.
     run: (id: string, attempt?: number, job?: string, cursor?: number) =>
       repoHref(repo, {
         view: "actions",
         run: id,
+        storage,
         ...values,
         before,
         attempt: attempt?.toString(),
         job,
         cursor: cursor?.toString(),
       }),
-    back: href({ before }),
+    back: storage
+      ? repoHref(repo, { view: "actions", storage, before })
+      : href({ before }),
     href,
     active: Object.values(values).some(Boolean),
     clear: repoHref(repo, { view: "actions" }),
@@ -92,6 +114,10 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
   const { values, href, active, clear } = filters;
   const [event, setEvent] = useState(values.event ?? "");
   const [status, setStatus] = useState(values.status ?? "");
+  const [from, setFrom] = useState<string | null>(values.from ?? null);
+  const [to, setTo] = useState<string | null>(values.to ?? null);
+  const [actor, setActor] = useState(values.actor ?? "");
+  const [more, setMore] = useState(Boolean(values.actor || from || to));
   return (
     <form
       aria-label="Filter workflow runs"
@@ -103,6 +129,9 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
           String(data.get(name) ?? "").trim() || undefined;
         navigate(
           href({
+            actor: actor.trim().replace(/^@+/, "") || undefined,
+            from: from ?? undefined,
+            to: to ?? undefined,
             event: event || undefined,
             status: status || undefined,
             branch: field("branch"),
@@ -165,6 +194,18 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
           check_limit: "Check limit",
         }}
       />
+      <Button
+        variant={more ? "secondary" : "outline"}
+        type="button"
+        size="icon"
+        title="Actor and date filters"
+        aria-label="Actor and date filters"
+        aria-expanded={more}
+        aria-controls="run-extra-filters"
+        onClick={() => setMore(!more)}
+      >
+        <SlidersHorizontal />
+      </Button>
       <Button variant="secondary" type="submit">
         <ListFilter data-icon="inline-start" />
         Filter
@@ -179,6 +220,43 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
           <X data-icon="inline-start" />
           Clear filters
         </Button>
+      )}
+      {more && (
+        <FieldGroup
+          id="run-extra-filters"
+          className="grid w-full grid-cols-1 gap-3 border-t pt-3 sm:grid-cols-3"
+        >
+          <Field className="min-w-0 gap-1.5">
+            <FieldLabel htmlFor="run-actor">Actor</FieldLabel>
+            <Input
+              id="run-actor"
+              placeholder="@username"
+              value={actor}
+              maxLength={120}
+              onChange={(e) => setActor(e.target.value)}
+            />
+          </Field>
+          <Field className="min-w-0 gap-1.5">
+            <FieldLabel htmlFor="run-from">From (UTC)</FieldLabel>
+            <DatePicker
+              label="From"
+              id="run-from"
+              value={from}
+              max={to ?? undefined}
+              onValueChange={setFrom}
+            />
+          </Field>
+          <Field className="min-w-0 gap-1.5">
+            <FieldLabel htmlFor="run-to">Through (UTC)</FieldLabel>
+            <DatePicker
+              label="Through"
+              id="run-to"
+              value={to}
+              min={from ?? undefined}
+              onValueChange={setTo}
+            />
+          </Field>
+        </FieldGroup>
       )}
     </form>
   );

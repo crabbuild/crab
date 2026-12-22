@@ -1,3 +1,4 @@
+import { JobLogTools, linesOf, pageText, saveText } from "./job-log";
 import {
   CircleAlert,
   ChevronRight,
@@ -39,7 +40,8 @@ interface Stream {
   times_ms?: number[] | null;
   bytes: number;
 }
-interface LogPage {
+export interface LogPage {
+  expires_ms?: number | null;
   expired?: boolean;
   steps?: [number, number][];
   annotations?: Record<string, number>;
@@ -112,11 +114,13 @@ export function Logs({
     if (next === initialCursor) seek({ cursor: next });
     else navigate(pageLink(next));
   }
-  const log = useRequest<LogPage | null>(
+  const url = (cursor: number) =>
     endpoint(repo, `actions/runs/${id}/jobs/${encodeURIComponent(job)}/logs`, {
       cursor: String(cursor),
       attempt: String(attempt),
-    }),
+    });
+  const log = useRequest<LogPage | null>(
+    url(cursor),
     repo.id,
     cursor === 0 ? firstPage : undefined,
     {
@@ -199,6 +203,15 @@ export function Logs({
                 </div>
               );
             })}
+            {page.complete && page.step && (
+              <JobLogTools
+                repo={repo}
+                job={job}
+                attempt={attempt}
+                url={url}
+                href={(n) => pageLink(n, true)}
+              />
+            )}
             {page.step ? (
               <StepLog
                 key={page.step.index}
@@ -296,14 +309,7 @@ function StepLog({
   }, [selectedLine]);
   const [search, setSearch] = useState("");
   const [timestamps, setTimestamps] = useState(true);
-  const lines = [step.stdout, step.stderr].flatMap((stream, err) =>
-    stream.lines.map((text, index) => ({
-      line: (err ? "stderr  " : "") + text,
-      error: !!err || !!sourceError(text),
-      at: stream.times_ms?.[index],
-    })),
-  );
-  if (lines.every((l) => l.at != null)) lines.sort((a, b) => a.at! - b.at!);
+  const lines = linesOf(step);
   const failure = Object.values(page.failures ?? {}).find(
     ([cursor]) => cursor !== page.cursor,
   );
@@ -311,23 +317,10 @@ function StepLog({
     .map((entry, i) => ({ ...entry, i }))
     .filter(({ line }) => line.toLowerCase().includes(search.toLowerCase()));
   function download() {
-    const href = URL.createObjectURL(
-      new Blob(
-        [
-          lines
-            .map(({ line, at }) =>
-              at == null ? line : new Date(at).toISOString() + " " + line,
-            )
-            .join("\n") + "\n",
-        ],
-        { type: "text/plain;charset=utf-8" },
-      ),
+    saveText(
+      [pageText(lines)],
+      `step-${step.index + 1}-part-${step.part + 1}.txt`,
     );
-    const link = document.createElement("a");
-    link.href = href;
-    link.download = `step-${step.index + 1}-part-${step.part + 1}.txt`;
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(href), 0);
   }
   return (
     <div className="min-w-0 divide-y divide-[#30363d] overflow-hidden rounded-lg border border-[#30363d] bg-[#0d1117] text-sm text-[#f0f6fc] [color-scheme:dark]">

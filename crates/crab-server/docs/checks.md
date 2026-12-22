@@ -755,6 +755,10 @@ Select a workflow or **All workflows**. Filter by event, status or branch
 and search for a title, workflow path or commit prefix. The URL keeps the filters
 when you choose **Older runs**. The API accepts `workflow` (full path),
 `event`, `status`, `branch` (short name or full ref) and `q` (search).
+Open **Actor and date filters** to match the recorded account by its
+current handle (`actor`, case-insensitive, optional `@`). The filter
+excludes runs with unavailable profiles. The `from` and `to` dates use
+`YYYY-MM-DD` and include both UTC days by attempt queue time.
 Filters apply to a single index page. Follow `next` even on an empty page.
 
 The response excludes prior ownership epochs. Each summary includes
@@ -930,8 +934,13 @@ For an API rerun, send a fresh UUID and the displayed attempt number to
 {"submission_id":"f33b6a2b-64a8-4883-9e01-0169cc993129","expected_attempt":1}
 ```
 
-Add `"failed_only": true` for **Re-run failed jobs**. Omitting the field
-reruns the entire workflow. Changing scope requires a fresh submission ID.
+Add `"failed_only": true` for **Re-run failed jobs**, or `"job": "test[1]"`
+for **Re-run job** on a completed successful or failed manual run.
+Use the exact expanded job ID. Crab reruns the selected job and its
+dependents, preserving independent failures, outputs and original logs.
+A skipped job or a job blocked by matrix fail-fast cannot run independently.
+Omit both fields for the whole workflow. Changing scope or job requires a
+fresh submission ID.
 
 HTTP 202 returns the same `run.key.run` and a new `run.key.attempt`.
 Retry an uncertain submission with the same body and account. A competing
@@ -959,7 +968,12 @@ returns 204. Unknown runs and runs from a previous ownership epoch return
 
 #### Workflow artifacts
 
-Open a run in **Actions** and choose **Download** beside a named artifact.
+Open **Actions → Artifacts** to browse each run's latest attempt, five runs
+per page. Filter the page by archive name, title, workflow path or commit.
+Sort by size or expiration, copy a SHA-256 digest, or download a ZIP.
+Open an individual run to browse earlier attempts. Archives expire on their
+original schedule. **Caches** reports that the native catalog currently
+has no `actions/cache` service.
 Check the ZIP against the displayed SHA-256. Repository readers can fetch
 the same bytes with
 `GET /api/repos/{owner}/{name}/actions/runs/{run}/artifacts/{artifact}?attempt=N`.
@@ -1029,8 +1043,11 @@ a claim by the workflow. Crab does not fetch the file until you open it.
 Expand a step to inspect its output. **Jump to failure** opens a page
 with a nonzero exit code. UTC timestamps mark when the runner received
 each complete line, including redacted lines. Older pages can instead
-show a single page recording time. Search and **Download page** cover
-the displayed page of redacted output. Select another step to jump to
+show a single page recording time. **Search job** and **Download job log**
+read all pages of a sealed job in order, up to 64 pages. Searches count
+all matching lines and display 100 links at a time. Downloads include UTC times
+where recorded. A rejected or incomplete read discards the entire result.
+The in-step search and **Download page** cover the displayed page only. Select another step to jump to
 its first page. Writers can choose **Follow
 output** once the first page arrives. The viewer keeps the last page
 visible until the next one arrives. Use **Pause** to read at your own pace
