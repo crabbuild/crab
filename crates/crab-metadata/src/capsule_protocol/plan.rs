@@ -55,8 +55,14 @@ pub async fn ensure_capsule_plan_unattempted(
     plan_id: &str,
 ) -> Result<()> {
     validate_content_hash(plan_id, "plan id", "capsule publication admission")?;
-    let intent = read_optional(store, &router.capsule_plan_intent_path(plan_id)).await?;
-    let receipt = read_optional(store, &router.capsule_plan_receipt_path(plan_id)).await?;
+    // Both immutable keys independently prohibit a fresh attempt. Callers
+    // serialize admission against publication of either record.
+    let intent_path = router.capsule_plan_intent_path(plan_id);
+    let receipt_path = router.capsule_plan_receipt_path(plan_id);
+    let (intent, receipt) = futures_util::try_join!(
+        read_optional(store, &intent_path),
+        read_optional(store, &receipt_path),
+    )?;
     for record in intent.iter().chain(receipt.iter()) {
         validate(router, record)?;
         if record.plan_id() != plan_id {

@@ -4,9 +4,9 @@ use std::{future::Future, pin::Pin, time::Instant};
 
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
-    Capsule, CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction, HistorySegment,
-    HistorySegmentState, LayeredCheckpoint, RefHistory, RepositoryRoot, RootRecord, create_root,
-    load_root,
+    Capsule, CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction, CommittedActivations,
+    HistorySegment, HistorySegmentState, LayeredCheckpoint, RefHistory, RepositoryRoot, RootRecord,
+    create_root, load_root,
 };
 use crab_storage::{ETag, StorageError, Store, StoreLayout};
 use futures_util::future::try_join_all;
@@ -366,8 +366,15 @@ impl PinnedGitRoot {
                 "expected one unplanned ref update".into(),
             ));
         }
-        let (snapshots, run) =
-            prepare_leaf(&self.layout, &self.root, transaction, capsule, captured).await?;
+        let (snapshots, run) = prepare_leaf(
+            &self.layout,
+            &self.root,
+            transaction,
+            capsule,
+            captured,
+            Maintenance::Inline,
+        )
+        .await?;
         let snapshot = snapshots
             .into_iter()
             .next()
@@ -738,6 +745,7 @@ async fn prepare_leaf(
     transaction: &CapsuleTransaction,
     capsule: Capsule,
     push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
+    maintenance: Maintenance<'_>,
 ) -> Result<(Vec<RefHeadSnapshot>, CapsuleRun)> {
     validate_capsule_binding(base, transaction, &capsule)?;
     let root = base.record().root();
@@ -746,12 +754,11 @@ async fn prepare_leaf(
         // A head may rebase across linked history and load a whole run. Keep
         // that future off the buffered publisher's stack even for inline refs.
         Box::pin(async move {
-            match captured {
-                Some(captured) => {
-                    read_ref_head_from_capture(router, root, edit.ref_name(), captured).await
-                }
-                None => read_ref_head(router, root, edit.ref_name()).await,
-            }
+            let captured = match captured {
+                Some(captured) => captured,
+                None => fetch_ref_head(router, edit.ref_name()).await?,
+            };
+            read_ref_head_from_capture(router, root, edit.ref_name(), captured, maintenance).await
         })
     }))
     .buffered(REF_PREPARATION_CONCURRENCY)
@@ -800,15 +807,16 @@ pub async fn prepare_publication_with_ref_head_bases(
 }
 
 #[derive(Clone, Copy)]
-enum Maintenance {
+enum Maintenance<'a> {
     Inline,
-    Background,
+    Background(&'a CommittedActivations),
 }
 
 /// Prepare one managed branch move whose owner schedules background checkpoints.
 /// Always persist the leaf for decision recovery, even when a full frontier rolls up.
 pub async fn prepare_group_member(
     router: &StoreLayout<Store>,
+    recent: &CommittedActivations,
     base: RootSnapshot,
     transaction: &CapsuleTransaction,
     capsule: Capsule,
@@ -819,7 +827,7 @@ pub async fn prepare_group_member(
         transaction,
         capsule,
         &Default::default(),
-        Maintenance::Background,
+        Maintenance::Background(recent),
     )
     .await?;
     prepared.group_branch()?;
@@ -832,11 +840,18 @@ async fn prepare_with_maintenance(
     transaction: &CapsuleTransaction,
     capsule: Capsule,
     push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
-    maintenance: Maintenance,
+    maintenance: Maintenance<'_>,
 ) -> Result<PreparedCapsulePublication> {
     let transaction_id = transaction.id()?;
-    let (snapshots, run) =
-        prepare_leaf(router, &base, transaction, capsule, push_ref_head_bases).await?;
+    let (snapshots, run) = prepare_leaf(
+        router,
+        &base,
+        transaction,
+        capsule,
+        push_ref_head_bases,
+        maintenance,
+    )
+    .await?;
     let leaf = &run;
     let pointer = &run_pointer(&run)?;
     let generation = base.record().root().generation();
@@ -847,7 +862,7 @@ async fn prepare_with_maintenance(
                 // Managed repositories checkpoint in the background. If that
                 // worker falls behind, keep the hard frontier bound and source
                 // retention rules of the ordinary publication path.
-                if matches!(maintenance, Maintenance::Background)
+                if matches!(maintenance, Maintenance::Background(_))
                     && snapshot.visible.frontier().len()
                         < crab_metadata::capsule_protocol::MAX_CAPSULE_REF_FRONTIER
                 {
@@ -877,7 +892,8 @@ async fn prepare_with_maintenance(
             .filter_map(|(_, compacted)| compacted.clone()),
     );
     let started = Instant::now();
-    let uploaded = if matches!(maintenance, Maintenance::Background) && immutable_runs.len() == 1 {
+    let uploaded = if matches!(maintenance, Maintenance::Background(_)) && immutable_runs.len() == 1
+    {
         // A single managed leaf can use the same provider receipt as a
         // direct push. Compaction still drains all distinct runs together.
         let path = router.capsule_path(run.hash());
@@ -1932,15 +1948,22 @@ async fn read_ref_head(
     root: &RepositoryRoot,
     ref_name: &str,
 ) -> Result<RefHeadSnapshot> {
+    let captured = fetch_ref_head(router, ref_name).await?;
+    read_ref_head_from_capture(router, root, ref_name, captured, Maintenance::Inline).await
+}
+
+async fn fetch_ref_head(
+    router: &StoreLayout<Store>,
+    ref_name: &str,
+) -> Result<Option<(Bytes, ETag)>> {
     let path = router.capsule_ref_head_path(
         &crab_metadata::capsule_protocol::capsule_ref_name_key(ref_name),
     );
-    let captured = match router.store().get_with_etag(&path).await {
-        Ok((body, etag)) => Some((body, etag)),
-        Err(StorageError::NotFound { .. }) => None,
-        Err(source) => return Err(source.into()),
-    };
-    read_ref_head_from_capture(router, root, ref_name, captured).await
+    match router.store().get_with_etag(&path).await {
+        Ok(value) => Ok(Some(value)),
+        Err(StorageError::NotFound { .. }) => Ok(None),
+        Err(source) => Err(source.into()),
+    }
 }
 
 async fn read_ref_head_from_capture(
@@ -1948,6 +1971,7 @@ async fn read_ref_head_from_capture(
     root: &RepositoryRoot,
     ref_name: &str,
     captured: Option<(Bytes, ETag)>,
+    maintenance: Maintenance<'_>,
 ) -> Result<RefHeadSnapshot> {
     let path = router.capsule_ref_head_path(
         &crab_metadata::capsule_protocol::capsule_ref_name_key(ref_name),
@@ -1987,7 +2011,8 @@ async fn read_ref_head_from_capture(
     };
     let mut active = std::collections::BTreeSet::new();
     if let Some(activation_id) = head.prepared_activation_id()
-        && resolve_prepared_activation(router, &head, activation_id).await?
+        && (matches!(maintenance, Maintenance::Background(recent) if recent.confirms(router, &head))
+            || resolve_prepared_activation(router, &head, activation_id).await?)
     {
         active.insert(activation_id.to_owned());
     }
@@ -2393,7 +2418,9 @@ async fn commit_multi_ref(
         activation_id.to_owned(),
         transaction_id.to_owned(),
     )?;
-    commit_record(router, record, prepared, &[], check, observer).await
+    commit_record(router, record, prepared, &[], check, observer)
+        .await
+        .map(drop)
 }
 
 async fn create_preparation(
@@ -2426,7 +2453,7 @@ async fn commit_record(
     plans: &[CapsuleTransaction],
     check: Option<&VisibilityCheck<'_>>,
     observer: Option<(&RootRecord, &ActivationObserver<'_>)>,
-) -> Result<()> {
+) -> Result<crab_metadata::capsule_protocol::CapsuleTransactionRecord> {
     let activation_id = preparing.activation_id();
     let transaction_id = preparing.transaction_id();
     let conflict_ref = prepared
@@ -2551,7 +2578,7 @@ async fn commit_record(
 
     // Prepared heads remain in two-version form. Readers resolve this atomic
     // record once while double-collecting head versions, preserving all-old/all-new.
-    Ok(())
+    Ok(committed)
 }
 
 fn activation_id(transaction_id: &str) -> String {

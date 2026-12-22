@@ -391,7 +391,9 @@ async fn branch_group_writes_one_activation_and_marker_and_replays_after_commit(
         .map(|item| item.coordinated_publication().unwrap())
         .collect::<Vec<_>>();
     observer.total.store(0, Ordering::Relaxed);
-    publish_authorized_group(&router, moves).await.unwrap();
+    publish_authorized_group(&router, &Default::default(), moves)
+        .await
+        .unwrap();
     // One intent and one head per member, plus prepare, visibility CAS and marker.
     assert_eq!(
         observer.total.load(Ordering::Relaxed),
@@ -431,7 +433,11 @@ async fn conflicting_group_head_aborts_every_member_and_repair_rebinds_the_plans
         e_tag: Some("obsolete".to_owned()),
         version: None,
     });
-    assert!(publish_authorized_group(&router, moves).await.is_err());
+    assert!(
+        publish_authorized_group(&router, &Default::default(), moves)
+            .await
+            .is_err()
+    );
     for index in 0..3 {
         let snapshot = read_ref_head(
             &router,
@@ -476,7 +482,9 @@ async fn single_branch_decision_preserves_replay_without_an_eager_terminal_recei
     let descriptor = moves[0].coordinated_publication().unwrap();
     let plan = format!("{:064x}", 1);
     observer.total.store(0, Ordering::Relaxed);
-    publish_authorized_group(&router, moves).await.unwrap();
+    publish_authorized_group(&router, &Default::default(), moves)
+        .await
+        .unwrap();
     assert_eq!(observer.total.load(Ordering::Relaxed), 5);
     assert!(matches!(
         router
@@ -532,6 +540,7 @@ async fn managed_updates_defer_rollup_but_never_exceed_the_frontier_limit() {
         .unwrap();
         let prepared = prepare_group_member(
             &router,
+            &Default::default(),
             base.clone(),
             &transaction,
             super::tests::capsule(&transaction),
@@ -544,7 +553,7 @@ async fn managed_updates_defer_rollup_but_never_exceed_the_frontier_limit() {
             .frontier()
             .len();
         assert_eq!(frontier, (i + 1).min(limit));
-        publish_authorized_group(&router, vec![prepared])
+        publish_authorized_group(&router, &Default::default(), vec![prepared])
             .await
             .unwrap();
     }
@@ -578,7 +587,11 @@ async fn decision_preparation_overlaps_intents_without_publishing_on_a_conflict(
         .await
         .unwrap();
     observer.maximum.store(0, Ordering::Relaxed);
-    assert!(publish_authorized_group(&router, moves).await.is_err());
+    assert!(
+        publish_authorized_group(&router, &Default::default(), moves)
+            .await
+            .is_err()
+    );
     assert_eq!(observer.maximum.load(Ordering::Relaxed), 3);
     assert_eq!(observer.active.load(Ordering::Relaxed), 0);
     for index in 0..2 {
@@ -594,4 +607,56 @@ async fn decision_preparation_overlaps_intents_without_publishing_on_a_conflict(
             Some(format!("{:040x}", index + 2).as_str())
         );
     }
+}
+
+#[tokio::test]
+async fn confirmed_group_reuses_only_terminal_evidence_and_rereads_the_branch() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let reads = count.clone();
+    let store =
+        Store::new(Arc::new(InMemory::new())).with_read_request_observer(Arc::new(move |_| {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }));
+    let router = StoreLayout::new(store, "repositories/confirmed".to_owned());
+    let moves = branch_moves(&router, 2).await;
+    let recent = CommittedActivations::default();
+    let base = publish_authorized_group(&router, &recent, moves)
+        .await
+        .unwrap();
+    let edit = CapsuleRefEdit::new(
+        "refs/heads/agent-0000",
+        Some(format!("{:040x}", 100)),
+        Some(format!("{:040x}", 200)),
+        None,
+    );
+    let prepare = async |selection: &CommittedActivations| {
+        let transaction = CapsuleTransaction::for_plan_attempt(
+            base.record().digest(),
+            &"f".repeat(64),
+            vec![edit.clone()],
+        )
+        .unwrap();
+        count.store(0, Ordering::Relaxed);
+        let prepared = prepare_group_member(
+            &router,
+            selection,
+            base.clone(),
+            &transaction,
+            super::tests::capsule(&transaction),
+        )
+        .await
+        .unwrap();
+        assert!(prepared.refs[0].original.etag.is_some());
+        count.load(Ordering::Relaxed)
+    };
+    // InMemory lacks a provider checksum. Count the immutable leaf readback
+    // as well as the branch GET and both cold transaction evidence reads.
+    let leaf_readback = 1;
+    assert_eq!(prepare(&recent).await, leaf_readback + 1);
+    assert_eq!(
+        prepare(&CommittedActivations::default()).await,
+        leaf_readback + 3
+    );
+    recent.select(&router, vec![]);
+    assert_eq!(prepare(&recent).await, leaf_readback + 3);
 }

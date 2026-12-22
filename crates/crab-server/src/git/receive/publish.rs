@@ -2158,16 +2158,19 @@ async fn commit_authorized(
     {
         let plan = plan_id.ok_or(ReceiveError::Request("Grouped push requires a plan"))?;
         let writers = mutation.writers;
-        Box::pin(
-            artifacts.commit_group_member(plan, cancel, |prepared| async move {
+        Box::pin(artifacts.commit_group_member(
+            &entry.git_activations,
+            plan,
+            cancel,
+            |prepared| async move {
                 let proposal = fence::Proposal::Group(Box::new((prepared, hints)));
                 if fence.decide(server, entry, writers, proposal).await? {
                     Ok(())
                 } else {
                     Err(crab_write::WriteError::Cancelled)
                 }
-            }),
-        )
+            },
+        ))
         .await
     } else if let Some(fence) = &mutation.fence {
         let authority = fence.publication_authority(server, entry, mutation.writers);

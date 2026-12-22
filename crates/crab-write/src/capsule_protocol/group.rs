@@ -55,6 +55,7 @@ pub(super) async fn intents(
 /// A singleton retains its original descriptor and version-one record.
 pub async fn publish_authorized_group(
     router: &StoreLayout<Store>,
+    recent: &crab_metadata::capsule_protocol::CommittedActivations,
     publications: Vec<PreparedCapsulePublication>,
 ) -> Result<RootSnapshot> {
     let descriptors = publications
@@ -91,8 +92,10 @@ pub async fn publish_authorized_group(
         [only] => CapsuleTransactionRecord::preparing(activation, only.id()?)?,
         _ => CapsuleTransactionRecord::preparing_group(activation, &transactions)?,
     };
-    commit_record(router, preparing, refs, &transactions, None, None).await?;
-    verify_ref_epoch(router, &base).await
+    let committed = commit_record(router, preparing, refs, &transactions, None, None).await?;
+    let observed = verify_ref_epoch(router, &base).await?;
+    recent.record_published(router, root, committed);
+    Ok(observed)
 }
 
 /// Repair an entire outstanding group under the renewed plan, ref and GC leases.

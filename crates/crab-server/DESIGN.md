@@ -207,6 +207,13 @@ immutable verified fields; runtime session revocation flags keep their existing
 per-lookup/cache ownership. A bounded weak registry lets the last departing
 caller cancel unfinished work. Batch size is opportunistic.
 
+[Personal token checks](src/auth/personal_tokens.rs) can enroll together
+for two milliseconds on one replica, keyed only by public credential ID.
+The group closes before reading preparation, primary, inventory, account
+and material. Inventory and account checks run concurrently. Each caller
+verifies its own secret, expiry and access. No later request can reuse
+the result. Revocation and suspension still take effect through storage.
+
 Logout deletes the durable parent session. Subsequent browser and Git-token
 requests therefore fail on every replica even when token objects remain for
 bounded lifecycle collection.
@@ -772,6 +779,14 @@ left by an interrupted leader. Deployment-wide HTTP capacity still covers all tr
 unresolved records again. Concurrent readers share the first verified
 read of a selected terminal record. An empty projection costs extra reads. It cannot
 change the visibility of a push.
+
+After group publication, the owner retains the last transaction record
+confirmed by the storage CAS, exact marker and epoch check. It can answer
+discovery and the next predecessor check for a matching store, prefix,
+ref epoch, activation and member transaction. The writer always reads the
+current branch and obtains its CAS token from storage. A cold or mismatched
+projection uses ordinary record and marker resolution. Cellar selection
+can evict this evidence but cannot create it.
 
 [Managed admission](../crab-remote/src/publication.rs) pins the global and
 repository domains before checking either sweep gate and the storage binding.

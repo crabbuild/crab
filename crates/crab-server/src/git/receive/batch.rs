@@ -181,6 +181,7 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
         // until the object store, including the shared marker, has committed.
         Box::pin(capsule_protocol::publish_authorized_group(
             &repo.layout,
+            &repo.git_activations,
             publications,
         ))
         .await?;

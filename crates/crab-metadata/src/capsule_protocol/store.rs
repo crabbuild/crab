@@ -839,6 +839,8 @@ pub struct CommittedActivations(tokio::sync::watch::Sender<Option<Selection>>);
 struct Selection {
     layout: StoreLayout<Store>,
     entries: BTreeMap<String, Arc<tokio::sync::Mutex<Option<super::CapsuleTransactionRecord>>>>,
+    // Only the last locally confirmed CAS also proves the immutable marker.
+    published: Option<(String, super::CapsuleTransactionRecord)>,
 }
 
 impl Selection {
@@ -854,7 +856,9 @@ impl CommittedActivations {
         self.0.send_modify(|state| {
             let mut entries = BTreeMap::new();
             let old = state.as_mut().filter(|old| old.matches(layout));
+            let mut published = None;
             if let Some(old) = old {
+                published = old.published.take();
                 for id in recent.into_iter().take(64) {
                     let entry = old.entries.remove(&id).unwrap_or_default();
                     entries.insert(id, entry);
@@ -864,9 +868,57 @@ impl CommittedActivations {
             }
             *state = Some(Selection {
                 layout: layout.clone(),
+                published: published
+                    .filter(|(_, record)| entries.contains_key(record.activation_id())),
                 entries,
             });
         });
+    }
+
+    /// Retain the exact terminal record after a successful provider CAS, matching
+    /// immutable marker and ref epoch check. Never supply a pending Cell decision.
+    pub fn record_published(
+        &self,
+        layout: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+        record: super::CapsuleTransactionRecord,
+    ) {
+        if record.status() != super::CapsuleTransactionStatus::Committed {
+            return;
+        }
+        let published = Some((root.ref_epoch().to_owned(), record));
+        self.0.send_modify(|state| {
+            if let Some(selection) = state.as_mut().filter(|entry| entry.matches(layout)) {
+                selection.published = published;
+            } else {
+                *state = Some(Selection {
+                    layout: layout.clone(),
+                    entries: BTreeMap::new(),
+                    published,
+                });
+            }
+        });
+    }
+
+    /// Match a freshly read predecessor to a commit with both storage proofs.
+    /// This never supplies the ref head or its conditional write token.
+    pub fn confirms(&self, layout: &StoreLayout<Store>, head: &CapsuleRefHead) -> bool {
+        let Some(id) = head.prepared_activation_id() else {
+            return false;
+        };
+        self.0
+            .borrow()
+            .as_ref()
+            .filter(|selection| selection.matches(layout))
+            .and_then(|selection| selection.published.as_ref())
+            .is_some_and(|(epoch, record)| {
+                epoch == head.ref_epoch()
+                    && record.activation_id() == id
+                    && head
+                        .visible(&BTreeSet::from([id.to_owned()]))
+                        .transaction_id()
+                        .is_some_and(|transaction| record.matches_ref(head.ref_name(), transaction))
+            })
     }
 
     /// Capture fresh ref inventories, reusing only previously verified commits.
@@ -1179,14 +1231,23 @@ async fn resolve_referenced_activations_inner(
         let path = router.capsule_transaction_path(&activation_id);
         // A cache hit still needs to match every currently listed ref. Neither
         // the Cell hint nor an old head grants membership in a group.
-        let slot = recent.and_then(|selected| {
-            selected
-                .0
-                .borrow()
-                .as_ref()
-                .filter(|selection| selection.matches(router))
-                .and_then(|selection| selection.entries.get(&activation_id).cloned())
-        });
+        let (published, slot) = recent
+            .and_then(|selected| {
+                let selection = selected.0.borrow();
+                let selection = selection
+                    .as_ref()
+                    .filter(|selection| selection.matches(router))?;
+                let published = selection
+                    .published
+                    .as_ref()
+                    .filter(|(epoch, record)| {
+                        record.activation_id() == activation_id
+                            && heads.first().is_some_and(|head| head.ref_epoch() == epoch)
+                    })
+                    .map(|(_, record)| record.clone());
+                Some((published, selection.entries.get(&activation_id).cloned()))
+            })
+            .unwrap_or_default();
         // Advertisements and validations can race the first origin read.
         // Serialize only this activation. A cancelled or preparing read leaves
         // the slot empty so the next reader consults storage again.
@@ -1194,7 +1255,9 @@ async fn resolve_referenced_activations_inner(
             Some(slot) => Some(slot.lock().await),
             None => None,
         };
-        let record = if let Some(record) = slot.as_deref().and_then(Option::as_ref) {
+        let record = if let Some(record) = published {
+            record
+        } else if let Some(record) = slot.as_deref().and_then(Option::as_ref) {
             record.clone()
         } else {
             let (body, _) = router

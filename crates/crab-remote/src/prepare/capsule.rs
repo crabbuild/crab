@@ -717,6 +717,7 @@ impl CapsuleArtifacts {
     /// Hand off one prepared branch move while retaining the caller's publication leases.
     pub async fn commit_group_member<Fut>(
         mut self,
+        recent: &crab_metadata::capsule_protocol::CommittedActivations,
         plan_id: &str,
         cancel: &CancellationToken,
         publish: impl FnOnce(crab_write::capsule_protocol::PreparedCapsulePublication) -> Fut,
@@ -731,6 +732,7 @@ impl CapsuleArtifacts {
         let transaction_id = transaction.id()?;
         let prepared = crab_write::capsule_protocol::prepare_group_member(
             &self.layout,
+            recent,
             self.base.clone(),
             &transaction,
             capsule,
