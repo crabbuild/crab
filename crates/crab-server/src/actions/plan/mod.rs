@@ -21,6 +21,7 @@ use super::Discovery;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
@@ -137,12 +138,12 @@ pub(crate) struct Job {
     pub superseded_by: Option<uuid::Uuid>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Diagnostic {
-    path: String,
-    line: Option<usize>,
-    reason: &'static str,
-    remediation: &'static str,
+    pub path: String,
+    pub line: Option<usize>,
+    pub reason: Cow<'static, str>,
+    pub remediation: Cow<'static, str>,
 }
 
 impl Diagnostic {
@@ -626,7 +627,7 @@ fn build(
         return Err(Diagnostic {
             path: builder.stack.pop().unwrap_or_else(|| path.into()),
             line: builder.line,
-            reason,
+            reason: reason.into(),
             remediation: match reason {
                 event::PATHS_REQUIRED => {
                     "Supply the complete changed_paths list for the captured comparison."
@@ -689,7 +690,8 @@ fn build(
                 _ => {
                     "Check the indicated workflow section against the supported Actions syntax and limits."
                 }
-            },
+            }
+            .into(),
         });
     }
     if builder.plan.jobs.iter().any(|job| job.state == "blocked")
@@ -698,16 +700,16 @@ fn build(
         return Err(Diagnostic {
             path: path.into(),
             line: Some(1),
-            reason: "workflow has no runnable jobs",
-            remediation: "Check dependencies and conditions for the first job.",
+            reason: "workflow has no runnable jobs".into(),
+            remediation: "Check dependencies and conditions for the first job.".into(),
         });
     }
     if !matches!(serde_json::to_vec(&builder.plan),Ok(bytes) if bytes.len() <= 96*1024) {
         return Err(Diagnostic {
             path: path.into(),
             line: Some(1),
-            reason: "captured plan exceeds 96 KiB",
-            remediation: "Reduce the matrix or split the workflow.",
+            reason: "captured plan exceeds 96 KiB".into(),
+            remediation: "Reduce the matrix or split the workflow.".into(),
         });
     }
     Ok(builder.plan)

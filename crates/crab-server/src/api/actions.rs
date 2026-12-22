@@ -763,6 +763,23 @@ pub(super) async fn logs(
     Ok(Json(value).into_response())
 }
 
+pub(super) async fn skipped(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(path): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    let repo = app::repository(&server, &principal, &path)?;
+    let cell = app::repository_cell(&server, &repo)?;
+    let skips = app::query_output(
+        cell.client
+            .query::<queue::skips::List>(repo.id, None, repo.ownership_epoch)
+            .await,
+    )?;
+    reauthorize(&server, &principal, &path, &repo).await?;
+    let events: Vec<_> = skips.iter().map(queue::skips::Skip::view).collect();
+    Ok(Json(json!({"events":events})))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CachePage {

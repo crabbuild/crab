@@ -164,7 +164,7 @@ pub(crate) struct Resolve {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Outcome {
-    Planned(Option<Box<crate::actions::Planned>>),
+    Planned(skips::Planning),
     Removed(String),
 }
 
@@ -189,6 +189,11 @@ impl Mutation for Resolve {
                     return Ok(MutationResult::Success(true));
                 }
                 let push = &pending.push;
+                // Only the signed approval can still refuse a complete plan.
+                let (plan, reason) = match plan {
+                    Ok(plan) => (Some(plan), Some(skips::Reason::Unapproved)),
+                    Err(reason) => (None, reason),
+                };
                 let mut accepted = false;
                 if let (Some(workflow), Some(plan), Some(host)) =
                     (pending.workflow, plan, ctx.executor)
@@ -213,6 +218,20 @@ impl Mutation for Resolve {
                     accepted = matches!(decision, MutationResult::Success(Decision::Accepted(_)));
                 }
                 if !accepted {
+                    if let Some(reason) = reason {
+                        let skip = skips::Skip {
+                            event: id,
+                            epoch: push.binding.owner_epoch,
+                            trigger: "push".into(),
+                            path: push.path.clone(),
+                            reference: push.reference.clone(),
+                            commit: push.commit.clone(),
+                            pull: None,
+                            at: ctx.now_ms(),
+                            reason,
+                        };
+                        skip.record(ctx)?;
+                    }
                     // Persist the irrevocable no-run decision before the worker
                     // takes any Git leases to remove this event's private refs.
                     pending.deleting = true;

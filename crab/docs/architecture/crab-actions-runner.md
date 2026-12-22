@@ -913,6 +913,7 @@ and uncertain-write contract.
 | `runs/{run}/cancel` POST | Persist versioned cancellation |
 | `runs/{run}/rerun` POST | New attempt for the retained original inputs |
 | `runs/{run}/jobs/{job}/logs` GET | Cursor-based verified output |
+| `skipped` GET | Recent events that started no run, with a reason code and remedy |
 | `caches` GET | Paged published cache entries and repository quota, for writers |
 | `caches/{cache}` DELETE | Expire one published entry so its key can be saved again |
 
@@ -4985,10 +4986,14 @@ This policy trusts every same-repository branch writer. A check on the
 proposed head identifies the tested merge and both parents. Its display
 name has no merge authority. Required workflow policy uses the UUID and
 the current comparison as described below.
-A full queue skips direct PR events. A base sweep retries the page
-after 30 seconds and skips candidates it already reserved.
-The merge panel reports when no eligible comparison exists. Detailed
-conflict, skip and unsupported-plan diagnostics still need durable storage.
+A full queue skips direct PR events. The skipped event still replaces the
+old result. A base sweep retries the page after 30 seconds and skips
+candidates it already reserved. It covers events that a full queue skipped.
+The command that refuses an event also [stores its reason](../../../crates/crab-server/src/cells/repository/actions/skips.rs)
+in the Repository Cell. The merge panel shows that reason for a required
+workflow. The log keeps 50 pushes and the latest reason for each of 50 PRs,
+so a base sweep that refuses many PRs cannot displace a push. A refusal adds
+a bounded local page read and one write, with no object request.
 
 The Linux ARM64 trial on Cellar 0.2.3 used disposable signing keys,
 offline gVisor images, real HTTP Git and an in-memory Git provider.

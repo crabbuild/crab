@@ -11,6 +11,7 @@ pub(crate) mod refresh;
 pub(crate) mod reports;
 pub(crate) mod rerun;
 pub(crate) mod retention;
+pub(crate) mod skips;
 #[cfg(test)]
 pub(super) mod tests;
 

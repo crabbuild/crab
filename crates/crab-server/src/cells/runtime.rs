@@ -491,6 +491,9 @@ async fn start_test_node(
 
 #[cfg(test)]
 pub(crate) struct TestRuntime {
+    // Only a local engine leaves host resources to check after shutdown.
+    #[cfg(target_os = "linux")]
+    engine: bool,
     pub executor: Option<Arc<super::enrollment::Enrollment>>,
     pub client: Arc<CellClient>,
     node: tokio::sync::Mutex<Option<Node>>,
@@ -512,9 +515,15 @@ impl TestRuntime {
         tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
     ) {
         let directory = tempfile::TempDir::new().unwrap();
+        #[cfg(target_os = "linux")]
+        let engine = executor
+            .as_ref()
+            .is_some_and(|executor| executor.placement == crate::ActionsPlacement::Local);
         let started = start_test_node(directory.path(), public_address, None, executor).await;
         (
             Arc::new(Self {
+                #[cfg(target_os = "linux")]
+                engine,
                 executor: started.executor,
                 client: started.client,
                 node: tokio::sync::Mutex::new(Some(started.node)),
@@ -530,7 +539,7 @@ impl TestRuntime {
             return Ok(());
         };
         #[cfg(target_os = "linux")]
-        let host = self.executor.as_ref().map(|_| node.info().clone());
+        let host = self.engine.then(|| node.info().clone());
         let outcome = node
             .shutdown(cellar::sdk::ShutdownMode::Preserve)
             .await

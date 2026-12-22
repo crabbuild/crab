@@ -1085,7 +1085,6 @@ async fn cache_saves_after_success_and_restores_across_jobs_and_attempts() {
 
 // The HTTP harness leaves the receiver available for lost-delivery tests.
 // Ordinary execution needs the same output deletion worker as a serving node.
-#[cfg(target_os = "linux")]
 fn start_output_worker(h: &mut Harness) -> tokio::task::JoinHandle<crate::Result<()>> {
     tokio::spawn(crate::server::management::action_sources::run(
         h.server.clone(),
@@ -1093,7 +1092,6 @@ fn start_output_worker(h: &mut Harness) -> tokio::task::JoinHandle<crate::Result
     ))
 }
 
-#[cfg(target_os = "linux")]
 async fn close_with_worker(h: Harness, worker: tokio::task::JoinHandle<crate::Result<()>>) {
     h.server.cancellation.cancel();
     let result = worker.await;
@@ -3198,6 +3196,180 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn events_without_a_run_report_their_reason() {
+    use crate::tests::actions::signed;
+    use ed25519_dalek::SigningKey;
+    use std::time::Duration;
+
+    const CI: &str = ".github/workflows/ci.yml";
+    let workflow = |runner: &str, step: &str| {
+        format!(
+            "on: {{push: {{paths: [app/**]}}, pull_request: {{}}}}\npermissions: {{}}\njobs:\n  ci:\n    runs-on: {runner}\n    steps: [{{{step}}}]\n"
+        )
+    };
+    let runnable = workflow("ubuntu-latest", "run: exit");
+    let keys = tempfile::tempdir().unwrap();
+    let dir = keys.path().to_owned();
+    let store =
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    // No plan has these digests, so this policy observes events and runs none.
+    let mut h = Harness::with_executor(store, move |repo, epoch| crate::ActionsExecutorConfig {
+        placement: crate::ActionsPlacement::Remote,
+        ..signed(
+            &dir,
+            &SigningKey::from_bytes(&rand::random()),
+            &SigningKey::from_bytes(&rand::random()),
+            json!({
+                "repository":repo,"owner_epoch":epoch,"plan_digest":"a".repeat(64),
+                "trusted_branch":{"reference":"refs/heads/main","path":CI,
+                    "on_push":true,"push_plan_digest":"b".repeat(64),
+                    "on_pull_request":true,"include_updates":true},
+                "image":format!("sha256:{}","5".repeat(64)),
+                "fence_image":format!("sha256:{}","6".repeat(64)),
+                "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
+            }),
+        )
+    })
+    .await;
+    let worker = start_output_worker(&mut h);
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
+    std::fs::create_dir_all(path.join("app")).unwrap();
+    let publish = async |branch: &str, name: &str, text: &str| {
+        std::fs::write(path.join(name), text).unwrap();
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", name]).await;
+        assert!(git::with_http_token(path, &token, &["push", &remote, branch]).await);
+        git::success(path, &["rev-parse", "HEAD"]).await
+    };
+    // Each event leaves the newest entry. Wait for it before the next one.
+    let skipped = async |count: usize| {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let list = h
+                    .json("/api/repos/team/private/actions/skipped", &alice)
+                    .await;
+                let events = list["events"].as_array().unwrap();
+                if events.len() == count {
+                    let event = &events[0];
+                    return json!([
+                        event["code"],
+                        event["trigger"],
+                        event["commit"],
+                        event["pull"],
+                        event["source"]
+                    ]);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let propose = async |branch: &str| {
+        let request = json!({
+            "request_id":uuid::Uuid::now_v7(),"title":branch,"body":"",
+            "base_ref":"refs/heads/main","head_ref":format!("refs/heads/{branch}")
+        });
+        let pull: Value = h
+            .write(
+                Method::POST,
+                "/api/repos/team/private/pulls",
+                &alice,
+                request,
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        pull["number"].clone()
+    };
+
+    let first = publish("main", CI, &runnable).await;
+    assert_eq!(
+        skipped(1).await,
+        json!(["filtered", "push", first, null, null])
+    );
+    let second = publish("main", "app/file", "base").await;
+    assert_eq!(
+        skipped(2).await,
+        json!(["unapproved", "push", second, null, null])
+    );
+    std::fs::write(path.join("app/other"), "macos").unwrap();
+    let third = publish("main", CI, &workflow("macos-latest", "run: exit")).await;
+    let source = json!({"path":CI,"line":5});
+    assert_eq!(
+        skipped(3).await,
+        json!(["unsupported", "push", third, null, source])
+    );
+    // This workflow may not read the repository, so its checkout cannot run.
+    std::fs::write(path.join("app/other"), "checkout").unwrap();
+    let checkout = workflow("ubuntu-latest", "uses: actions/checkout@v4");
+    let fourth = publish("main", CI, &checkout).await;
+    assert_eq!(
+        skipped(4).await,
+        json!(["executor", "push", fourth, null, null])
+    );
+    std::fs::rename(path.join(CI), path.join("app/ci.yml")).unwrap();
+    let fifth = publish("main", "app/file", "changed").await;
+    assert_eq!(
+        skipped(5).await,
+        json!(["missing", "push", fifth, null, null])
+    );
+    let base = publish("main", CI, &runnable).await;
+    assert_eq!(
+        skipped(6).await,
+        json!(["filtered", "push", base, null, null])
+    );
+    let listing = h.json(ROUTE, &alice).await;
+    let required = [&listing["pull_request_workflow"]["id"]];
+    h.write(
+        Method::PUT,
+        "/api/repos/team/private/settings/branch-protections",
+        &alice,
+        json!({"expected_version":1,"rules":[{"branch":"main","required_workflows":required}]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+
+    git::success(path, &["switch", "-c", "conflicting", &second]).await;
+    let head = publish("conflicting", "app/file", "proposed").await;
+    let number = propose("conflicting").await;
+    assert_eq!(
+        skipped(7).await,
+        json!(["conflict", "pull_request", head, number, null])
+    );
+    git::success(path, &["switch", "-c", "editing", &base]).await;
+    let head = publish("editing", CI, &workflow("ubuntu-latest", "run: exit 0")).await;
+    let number = propose("editing").await;
+    assert_eq!(
+        skipped(8).await,
+        json!(["definition", "pull_request", head, number, null])
+    );
+    let pull = format!("/api/repos/team/private/pulls/{number}");
+    let checks = h.json(&pull, &alice).await["merge_requirements"].take();
+    assert_eq!(checks["checks_satisfied"], false);
+    assert_eq!(
+        checks["checks"][0]["description"],
+        "No workflow run: the pull request changes the workflow or a workflow it calls. Merge the workflow change first. Pull requests run the base branch definition."
+    );
+    assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]));
+    close_with_worker(h, worker).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn run_reads_reject_a_grant_revoked_after_the_request_was_admitted() {
     use axum::{
         Extension,
@@ -3272,7 +3444,10 @@ async fn run_reads_reject_a_grant_revoked_after_the_request_was_admitted() {
         )
         .await
         .map(drop);
-        [list, detail]
+        let skipped = super::skipped(state(), reader(), Path(("team".into(), "private".into())))
+            .await
+            .map(drop);
+        [list, detail, skipped]
     };
     assert!(read().await.iter().all(Result::is_ok));
     let members = repo

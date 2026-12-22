@@ -375,7 +375,6 @@ impl Harness {
         Self::new_with_store(confidential, github, store).await
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) async fn with_executor(
         store: Store,
         configure: impl FnOnce(Uuid, u32) -> crate::ActionsExecutorConfig + Send + 'static,

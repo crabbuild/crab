@@ -5,6 +5,7 @@ use crate::{
         cache::Collect,
         push::{Outcome, Pending, Resolve, Work},
         retention::{Expire, Source},
+        skips::{self, Planning, Reason},
     },
     git::receive::{ActionSource, ReceiveError, fence::Fence},
     repository::Repository,
@@ -228,13 +229,15 @@ async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
     };
     // Always confirm the durable deletion state, including after a lost reply.
     // A stale channel item cannot race another worker's admission into cleanup.
-    let plan = if pending.deleting
-        || pending.workflow.is_none()
-        || crate::repository::settings::load_lifecycle(server, &repo)
-            .await?
-            .archived
+    let plan = if pending.deleting {
+        Err(None)
+    } else if pending.workflow.is_none() {
+        Err(Some(Reason::Missing))
+    } else if crate::repository::settings::load_lifecycle(server, &repo)
+        .await?
+        .archived
     {
-        None
+        Err(Some(Reason::Archived))
     } else {
         plan_push(server, &repo, &pending.push).await?
     };
@@ -260,7 +263,7 @@ async fn plan_push(
     server: &Server,
     repo: &Repository,
     push: &crate::cells::repository::actions::push::Push,
-) -> Result<Option<Box<crate::actions::Planned>>> {
+) -> Result<Planning> {
     use crate::actions::{changes, discover, plan};
     use crate::cells::repository::actions::push::Comparison;
     use crab_remote_git::{OperationKind, RepositoryOptions};
@@ -317,10 +320,7 @@ async fn plan_push(
             }
             Some(Comparison::Ancestor(oid)) => Some(oid.as_str()),
             Some(Comparison::Empty) => None,
-            None => {
-                tracing::warn!(event=%push.binding.submission,"Actions push has no proven comparison base");
-                return Ok(None);
-            }
+            None => return Ok(Err(Some(Reason::Comparison))),
         };
         let base = base
             .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()))
@@ -335,21 +335,10 @@ async fn plan_push(
         match op.finish(paths).await {
             Ok(Some(paths)) => result = preview(Some(paths)).await?,
             Ok(None) | Err(crab_remote_git::Error::LimitExceeded { .. }) => {
-                tracing::warn!(event=%push.binding.submission,"Actions push comparison incomplete or over budget");
-                return Ok(None);
+                return Ok(Err(Some(Reason::Comparison)));
             }
             Err(error) => return Err(crate::Error::from(error).into()),
         }
     }
-    match result {
-        Ok(plan) if !plan.jobs.is_empty() => Ok(Some(Box::new(crate::actions::Planned {
-            revision: Some(revision.with_jobs(&plan)),
-            plan,
-        }))),
-        Ok(_) => Ok(None),
-        Err(_) => {
-            tracing::warn!(event=%push.binding.submission,"Captured Actions workflow could not be planned");
-            Ok(None)
-        }
-    }
+    Ok(skips::planned(result, revision))
 }

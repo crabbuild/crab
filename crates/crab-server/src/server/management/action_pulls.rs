@@ -7,6 +7,7 @@ use crate::{
         gate::Parents,
         pull::{Activity, Pending, Resolve, Step},
         refresh::{Advance, Page},
+        skips::{self, Planning, Reason},
     },
     git::receive::{ActionSource, ReceiveError, fence::Fence},
     repository::Repository,
@@ -83,9 +84,20 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
     let commit = if let Some(oid) = &pending.commit {
         oid.clone()
     } else {
-        let Some(merge) = Box::pin(crate::api::action_merge(server, repo, origin)).await? else {
-            resolve(server, repo, event, Step::Absent(None)).await?;
-            return Ok(());
+        let merge = match Box::pin(crate::api::action_merge(server, repo, origin)).await {
+            Err(Error::MergeConflict) => Err(Some(Reason::Conflict)),
+            result => result?.ok_or(None),
+        };
+        let merge = match merge {
+            Ok(merge) => merge,
+            Err(reason) => {
+                let step = Step::Absent {
+                    commit: None,
+                    reason,
+                };
+                resolve(server, repo, event, step).await?;
+                return Ok(());
+            }
         };
         let oid = merge.oid.to_string();
         built = Some(merge);
@@ -140,12 +152,16 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
             let transaction = if let Some(transaction) = receipt {
                 transaction
             } else if !allowed {
-                let expected = if matches {
+                let commit = if matches {
                     Some(commit)
                 } else {
                     pending.commit.clone()
                 };
-                resolve(server, repo, event, Step::Absent(expected)).await?;
+                let step = Step::Absent {
+                    commit,
+                    reason: None,
+                };
+                resolve(server, repo, event, step).await?;
                 return Ok(None);
             } else {
                 let objects = if origin.group().is_some() {
@@ -174,7 +190,7 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
             let plan = if allowed {
                 Box::pin(plan_merge(server, repo, pending, &commit, &cancel)).await?
             } else {
-                None
+                Err(None)
             };
             if cancel.is_cancelled() {
                 return Err(ReceiveError::Cancelled);
@@ -224,7 +240,7 @@ async fn plan_merge(
     pending: &Pending,
     commit: &str,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Option<Box<actions::Planned>>> {
+) -> Result<Planning> {
     let origin = &pending.origin;
     let parse = |s: &str| gix_hash::ObjectId::from_hex(s.as_bytes()).map_err(|_| Error::Conflict);
     let merge = parse(commit)?;
@@ -288,17 +304,17 @@ async fn plan_merge(
         .await;
         match op.finish(paths).await {
             Ok(Some(paths)) => result = preview(Some(paths)).await?,
-            Ok(None) | Err(crab_remote_git::Error::LimitExceeded { .. }) => return Ok(None),
+            Ok(None) | Err(crab_remote_git::Error::LimitExceeded { .. }) => {
+                return Ok(Err(Some(Reason::Comparison)));
+            }
             Err(error) => return Err(crate::Error::from(error).into()),
         }
     }
-    Ok(result
-        .ok()
-        .filter(|p| !p.jobs.is_empty() && p.matches_definitions(&trusted))
-        .map(|plan| {
-            Box::new(actions::Planned {
-                revision: Some(revision.with_jobs(&plan)),
-                plan,
-            })
-        }))
+    if let Ok(plan) = &result
+        && !plan.jobs.is_empty()
+        && !plan.matches_definitions(&trusted)
+    {
+        return Ok(Err(Some(Reason::Definition)));
+    }
+    Ok(skips::planned(result, revision))
 }

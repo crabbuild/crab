@@ -35,7 +35,8 @@ mod branch_update;
 pub(super) mod candidate;
 
 // Workflow testing always uses a two-parent merge, independent of the
-// configured publication strategy or a prepared queue candidate.
+// configured publication strategy or a prepared queue candidate. Nothing is
+// returned when either tip has moved.
 pub(crate) async fn action_merge(
     server: &Server,
     repo: &Repository,
@@ -62,7 +63,7 @@ pub(crate) async fn action_merge(
         seconds: 0,
         allow_empty_rebase: false,
     };
-    match merge::build_merge_plan(
+    merge::build_merge_plan(
         &git,
         &server.cancellation,
         statuses::parse_oid(&origin.base_oid)?,
@@ -71,11 +72,7 @@ pub(crate) async fn action_merge(
         None,
     )
     .await
-    {
-        Ok(plan) => Ok(Some(plan)),
-        Err(Error::MergeConflict) => Ok(None),
-        Err(error) => Err(error),
-    }
+    .map(Some)
 }
 
 pub(crate) use candidate::authorize_merge_candidate;

@@ -54,6 +54,32 @@ impl Origin {
         }
         format!("refs/pull/{}/merge", self.number)
     }
+
+    fn skip(
+        &self,
+        ctx: &Transaction<'_>,
+        event: Uuid,
+        epoch: u32,
+        path: &str,
+        reason: skips::Reason,
+    ) -> Result<()> {
+        let trigger = match self.group() {
+            Some(_) => "merge_group",
+            None => "pull_request",
+        };
+        let skip = skips::Skip {
+            event,
+            epoch,
+            trigger: trigger.into(),
+            path: path.to_owned(),
+            reference: self.base_ref.clone(),
+            commit: self.head_oid.clone(),
+            pull: Some(self.number),
+            at: ctx.now_ms(),
+            reason,
+        };
+        skip.record(ctx)
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -157,11 +183,25 @@ pub(super) fn reserve(
     let Some(mut ledger) = state(ctx)? else {
         return Ok(());
     };
+    let id = Uuid::now_v7();
     // Advisory admission must never make an overloaded runner block PR creation.
     if ledger.queued >= 100 {
+        // The merge queue worker requests a missing candidate again by itself.
+        // Any other event replaces the old result. Its missing sweep mark lets
+        // a running base sweep still schedule this pull request.
+        if origin.group().is_none() {
+            queue::invalidate(ctx, number)?;
+            ctx.put_document(&latest(number), &(id, None::<Uuid>))?;
+            origin.skip(
+                ctx,
+                id,
+                policy.epoch,
+                &policy.path,
+                skips::Reason::QueueFull,
+            )?;
+        }
         return Ok(());
     }
-    let id = Uuid::now_v7();
     let binding = Binding {
         repository: policy.repository,
         owner_epoch: policy.epoch,
@@ -232,12 +272,15 @@ pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<push::Wo
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Step {
     Prepare(String),
-    Absent(Option<String>),
+    Absent {
+        commit: Option<String>,
+        reason: Option<skips::Reason>,
+    },
     Published {
         commit: String,
         transaction: String,
         parents: Option<gate::Parents>,
-        plan: Option<Box<crate::actions::Planned>>,
+        plan: skips::Planning,
     },
     Removed {
         transaction: String,
@@ -272,20 +315,46 @@ pub(super) fn subject(
 }
 
 impl Pending {
-    fn current(&self, ctx: &Transaction<'_>) -> Result<bool> {
-        let origin = &self.origin;
-        Ok(ctx
+    // A moved comparison is no refusal. The event that moved it reports its
+    // own result.
+    fn refusal(&self, ctx: &Transaction<'_>) -> Result<Option<skips::Reason>> {
+        let approved = ctx
             .executor
             .and_then(|h| h.automatic_policy())
             .is_some_and(|p| {
                 p.on_pull_request
-                    && (p.include_updates || origin.activity == Activity::Opened)
+                    && (p.include_updates || self.origin.activity == Activity::Opened)
                     && p.enrollment == self.binding.fingerprint
                     && p.expires_ms > ctx.now_ms()
-            })
+            });
+        if !approved {
+            return Ok(Some(skips::Reason::Unapproved));
+        }
+        Ok(super::super::settings::archived(ctx)?.then_some(skips::Reason::Archived))
+    }
+
+    fn current(&self, ctx: &Transaction<'_>) -> Result<bool> {
+        let origin = &self.origin;
+        Ok(self.refusal(ctx)?.is_none()
             && origin.policy_revision == gate::revision(ctx)?
-            && !super::super::settings::archived(ctx)?
             && subject(ctx, origin, self.binding.submission)?.is_some())
+    }
+
+    fn skip(&self, ctx: &Transaction<'_>, reason: Option<skips::Reason>) -> Result<()> {
+        let Binding {
+            submission,
+            owner_epoch,
+            ..
+        } = self.binding;
+        // A late worker must not hide the reason of the event that replaced it.
+        if !queue::current(ctx, &self.origin, submission)? {
+            return Ok(());
+        }
+        let Some(reason) = reason.or(self.refusal(ctx)?) else {
+            return Ok(());
+        };
+        self.origin
+            .skip(ctx, submission, owner_epoch, &self.path, reason)
     }
 }
 
@@ -314,11 +383,12 @@ impl Mutation for Resolve {
                 ctx.put_document(&key(id), &pending)?;
                 return Ok(MutationResult::Success(pending.current(ctx)?));
             }
-            Step::Absent(expected) => {
+            Step::Absent { commit, reason } => {
                 // An unprepared worker may lose a race to the plan lease holder.
-                if pending.deleting.is_some() || pending.commit != expected {
+                if pending.deleting.is_some() || pending.commit != commit {
                     return Ok(MutationResult::Success(false));
                 }
+                pending.skip(ctx, reason)?;
             }
             Step::Published {
                 commit,
@@ -336,6 +406,10 @@ impl Mutation for Resolve {
                 }
                 pending.origin.parents = parents;
                 let origin = &pending.origin;
+                let (plan, mut reason) = match plan {
+                    Ok(plan) => (Some(plan), None),
+                    Err(reason) => (None, reason),
+                };
                 if let Some(plan) = plan
                     && !plan.plan.jobs.is_empty()
                     && plan.plan.matches_catalog()
@@ -364,8 +438,10 @@ impl Mutation for Resolve {
                         Trigger::Pull(origin.clone()),
                     )?;
                     accepted = matches!(decision, MutationResult::Success(Decision::Accepted(_)));
+                    reason = Some(skips::Reason::Unapproved);
                 }
                 if !accepted {
+                    pending.skip(ctx, reason)?;
                     pending.deleting = Some(transaction);
                     ctx.put_document(&key(id), &pending)?;
                     return Ok(MutationResult::Success(true));

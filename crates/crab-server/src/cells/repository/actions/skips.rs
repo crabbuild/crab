@@ -1,0 +1,202 @@
+//! Say why an approved event started no run. Refusal removes its pending
+//! record and private refs, so nothing else can explain a missing check.
+use super::*;
+use crate::actions::{
+    Planned, RevisionInfo,
+    plan::{Diagnostic, Plan},
+};
+use std::borrow::Cow;
+
+const PUSHES: &str = "actions/v1/skips/push/";
+const PULLS: &str = "actions/v1/skips/pull/";
+const MAX_SKIPS: usize = 50;
+
+fn pull_key(number: u64) -> String {
+    format!("{PULLS}{number:016x}")
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) enum Reason {
+    Archived,
+    QueueFull,
+    Missing,
+    Filtered,
+    Comparison,
+    Conflict,
+    Definition,
+    Executor,
+    Unapproved,
+    Unsupported(Diagnostic),
+}
+
+impl From<Diagnostic> for Reason {
+    fn from(mut issue: Diagnostic) -> Self {
+        // The path can repeat an arbitrary `uses` value. A document has a
+        // byte limit, and a failed write would retry this event forever.
+        issue.path = issue.path.chars().take(255).collect();
+        Self::Unsupported(issue)
+    }
+}
+
+/// A plan, or the reason to run nothing. An event that a newer one replaced
+/// has no reason, because the newer event reports its own result.
+pub(crate) type Planning = std::result::Result<Box<Planned>, Option<Reason>>;
+
+/// Accepts a preview that the executor can run. Admission checks only its
+/// signature, so it cannot tell a missing approval from an unrunnable job.
+pub(crate) fn planned(
+    preview: std::result::Result<Plan, Diagnostic>,
+    revision: RevisionInfo,
+) -> Planning {
+    let plan = preview.map_err(|issue| Some(issue.into()))?;
+    if plan.jobs.is_empty() {
+        return Err(Some(Reason::Filtered));
+    }
+    if !plan.supports_executor() {
+        return Err(Some(Reason::Executor));
+    }
+    Ok(Box::new(Planned {
+        revision: Some(revision.with_jobs(&plan)),
+        plan,
+    }))
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Skip {
+    pub event: Uuid,
+    pub epoch: u32,
+    pub trigger: Cow<'static, str>,
+    pub path: String,
+    pub reference: String,
+    pub commit: String,
+    pub pull: Option<u64>,
+    pub at: i64,
+    pub reason: Reason,
+}
+
+impl Skip {
+    pub(super) fn record(&self, ctx: &Transaction<'_>) -> Result<()> {
+        // One base update can refuse every open pull request. Keep only the
+        // latest reason for each, and never let them displace a push.
+        let (prefix, key) = match self.pull {
+            Some(number) => (PULLS, pull_key(number)),
+            None => (PUSHES, format!("{PUSHES}{}", self.event)),
+        };
+        let kept = ctx.documents::<Self>(prefix, None, MAX_SKIPS)?;
+        if kept.len() == MAX_SKIPS
+            && kept.iter().all(|(name, _)| *name != key)
+            && let Some((oldest, _)) = kept.iter().min_by_key(|(_, skip)| skip.at)
+        {
+            ctx.delete_document(oldest)?;
+        }
+        ctx.put_document(&key, self)
+    }
+
+    // The code is an API contract. The text can change between releases.
+    fn describe(&self) -> (&'static str, &str, &str) {
+        match &self.reason {
+            Reason::Archived => (
+                "archived",
+                "the repository is archived",
+                "Unarchive the repository, then update the branch or pull request again.",
+            ),
+            Reason::QueueFull => (
+                "queue_full",
+                "the repository queue is full",
+                "Wait for queued runs or cancel some, then update the pull request again.",
+            ),
+            Reason::Missing => (
+                "missing",
+                "the pushed commit has no workflow at the approved path",
+                "Restore the file or ask the administrator to approve another workflow.",
+            ),
+            Reason::Filtered => (
+                "filtered",
+                "the workflow does not select this event",
+                "Check the event names, activity types, branches and paths under on.",
+            ),
+            Reason::Comparison => (
+                "comparison",
+                "the changed paths could not be compared within the limits",
+                "Change fewer files at once or remove the path filters.",
+            ),
+            Reason::Conflict => (
+                "conflict",
+                "the pull request conflicts with its base branch",
+                "Resolve the conflict and push the head branch.",
+            ),
+            Reason::Definition => (
+                "definition",
+                "the pull request changes the workflow or a workflow it calls",
+                "Merge the workflow change first. Pull requests run the base branch definition.",
+            ),
+            Reason::Executor => (
+                "executor",
+                "a job has steps that the executor cannot run",
+                "Use at most eight steps per job. Put actions/checkout first and allow contents: read.",
+            ),
+            Reason::Unapproved => (
+                "unapproved",
+                "no current signed approval covers this plan",
+                "Ask the administrator to review and sign the plan again.",
+            ),
+            Reason::Unsupported(issue) => (
+                "unsupported",
+                issue.reason.as_ref(),
+                issue.remediation.as_ref(),
+            ),
+        }
+    }
+
+    pub(crate) fn view(&self) -> serde_json::Value {
+        let (code, reason, remediation) = self.describe();
+        // A called workflow can hold the unsupported line instead of the caller.
+        let source = match &self.reason {
+            Reason::Unsupported(issue) => {
+                Some(serde_json::json!({"path":issue.path,"line":issue.line}))
+            }
+            _ => None,
+        };
+        serde_json::json!({
+            "id":self.event, "trigger":self.trigger, "path":self.path,
+            "reference":self.reference, "commit":self.commit, "pull":self.pull,
+            "skipped_ms":self.at, "code":code, "reason":reason,
+            "remediation":remediation, "source":source
+        })
+    }
+}
+
+/// Explains why the latest event of a pull request has no run.
+pub(super) fn explain(ctx: &Transaction<'_>, number: u64, event: Uuid) -> Result<Option<String>> {
+    let skip = ctx.document::<Skip>(&pull_key(number))?;
+    Ok(skip.filter(|skip| skip.event == event).map(|skip| {
+        let (_, reason, remediation) = skip.describe();
+        format!("No workflow run: {reason}. {remediation}")
+    }))
+}
+
+/// Lists the retained entries of one ownership epoch, newest first.
+pub(crate) struct List;
+
+impl Read for List {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6123;
+    type Input = u32;
+    type Output = Vec<Skip>;
+
+    fn execute(ctx: &mut Transaction<'_>, epoch: u32) -> Result<Self::Output> {
+        let mut skips = ctx.documents::<Skip>(PUSHES, None, MAX_SKIPS)?;
+        skips.extend(ctx.documents(PULLS, None, MAX_SKIPS)?);
+        let mut skips: Vec<_> = skips.into_iter().map(|(_, skip)| skip).collect();
+        skips.retain(|skip| skip.epoch == epoch);
+        skips.sort_by_key(|skip| std::cmp::Reverse(skip.at));
+        Ok(skips)
+    }
+}
+
+#[cfg(test)]
+#[path = "skips_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+pub(in crate::cells::repository) use tests::Exercise;

@@ -165,7 +165,7 @@ fn pushes(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
         let resolve = push::Resolve {
             event: submission,
             transaction: transaction(),
-            outcome: push::Outcome::Planned(Some(Box::new(planned))),
+            outcome: push::Outcome::Planned(Ok(Box::new(planned))),
         };
         push::Resolve::execute(ctx, resolve)?;
         Ok::<_, Error>(submission)
@@ -259,7 +259,7 @@ fn admit(
         commit,
         transaction: transaction(),
         parents,
-        plan: Some(Box::new(Planned {
+        plan: Ok(Box::new(Planned {
             plan,
             revision: None,
         })),
@@ -504,10 +504,61 @@ fn edits(ctx: &mut Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+fn refusals(ctx: &mut Transaction<'_>, workflow: Uuid) -> Result<()> {
+    let parents = parents()?;
+    let pull = open(ctx)?;
+    let blocked = |ctx: &mut Transaction<'_>| {
+        let gate::Evidence::Blocked(reason) = evidence(ctx, &pull, workflow, &parents, None)?
+        else {
+            panic!("a refused event cannot satisfy the merge gate");
+        };
+        Ok::<_, Error>(reason)
+    };
+    let replaced = latest(ctx, &pull)?;
+    let push = capture(ctx, 'a', Some('e'))?;
+    refresh::published(ctx, push, &transaction())?;
+    let current = latest(ctx, &pull)?;
+    // The worker of the replaced event finishes last.
+    let conflict = skips::Reason::Conflict;
+    for (event, reason) in [(current, conflict), (replaced, skips::Reason::Definition)] {
+        let step = pull::Step::Absent {
+            commit: None,
+            reason: Some(reason),
+        };
+        pull::Resolve::execute(ctx, pull::Resolve { event, step })?;
+    }
+    let skips = skips::List::execute(ctx, 1)?;
+    let events: Vec<_> = skips.iter().map(|skip| skip.event).collect();
+    assert_eq!(events, [current]);
+    let expected = "No workflow run: the pull request conflicts with its base branch. Resolve the conflict and push the head branch.";
+    assert_eq!(blocked(ctx)?, expected);
+
+    // A full queue refuses the next head while a base sweep is running. The
+    // sweep must still schedule the pull request once the queue has room.
+    let fill = |ctx: &Transaction<'_>, queued| {
+        let mut ledger = state(ctx)?.unwrap();
+        ledger.queued = queued;
+        ctx.put_document(STATE, &ledger)
+    };
+    let push = capture(ctx, 'f', None)?;
+    refresh::published(ctx, push, &transaction())?;
+    fill(ctx, 100)?;
+    let push = capture(ctx, 'f', Some('d'))?;
+    refresh::published(ctx, push, &transaction())?;
+    let expected = "No workflow run: the repository queue is full. Wait for queued runs or cancel some, then update the pull request again.";
+    assert_eq!(blocked(ctx)?, expected);
+    fill(ctx, 0)?;
+    let page = page(ctx)?;
+    advance(ctx, page, 'd')?;
+    assert_eq!(waiting(ctx, &pull)?, (oid('f'), oid('d')));
+    Ok(())
+}
+
 #[derive(Deserialize, Serialize)]
 pub(in crate::cells::repository) enum Case {
     Reruns,
     Edits,
+    Refusals,
 }
 
 pub(in crate::cells::repository) struct Exercise;
@@ -538,6 +589,7 @@ impl Mutation for Exercise {
                 assert_eq!(state(ctx)?.unwrap().queued, 0);
             }
             Case::Edits => edits(ctx)?,
+            Case::Refusals => refusals(ctx, workflow)?,
         }
         // Discard the runs before their alarm can deliver them.
         Ok(MutationResult::Rejected(()))
@@ -600,4 +652,9 @@ async fn automatic_reruns_require_and_keep_the_current_result() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editing_a_pull_request_does_not_drop_its_next_run() {
     exercise(Case::Edits).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_event_explains_the_merge_gate_until_a_newer_one() {
+    exercise(Case::Refusals).await;
 }

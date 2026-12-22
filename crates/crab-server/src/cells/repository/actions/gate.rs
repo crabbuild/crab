@@ -153,13 +153,13 @@ pub(in crate::cells::repository) fn select(
         (event, None)
     };
     let Some(saved) = ctx.document::<Saved>(&automatic_receipt(event))? else {
-        return if ctx.document::<pull::Pending>(&pull::key(event))?.is_some() {
-            blocked("Preparing the pull request test merge.")
-        } else {
-            blocked(
-                "No eligible test merge. Review conflicts, workflow definitions and event filters.",
-            )
-        };
+        if ctx.document::<pull::Pending>(&pull::key(event))?.is_some() {
+            return blocked("Preparing the pull request test merge.");
+        }
+        let reason = skips::explain(ctx, input.pull, event)?;
+        return blocked(reason.as_deref().unwrap_or(
+            "No eligible test merge. Review conflicts, workflow definitions and event filters.",
+        ));
     };
     let run = saved.run;
     let Some(origin) = &run.pull else {

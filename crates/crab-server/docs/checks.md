@@ -601,8 +601,9 @@ A full queue can block the publication. After publication, Crab
 plans from that exact commit even if another push has moved the branch.
 If the definition has changed, the plan cannot be approved or the event
 does not match, Crab releases those refs without starting a job. Look
-for admitted runs under **Actions**. Use the push preview above to
-diagnose a missing match or a changed digest.
+for admitted runs under **Actions**. For other pushes,
+[read the recorded reason](#find-out-why-no-run-started). Use the push
+preview above to compare a changed digest.
 
 For `paths` and `paths-ignore`, Crab compares the two published trees.
 An edit reverted in the same push does not count. Moving a file counts
@@ -652,7 +653,8 @@ workflow or called workflow cannot start a job. A full Actions queue
 skips admission without blocking PR creation. A run requires a matching
 signed plan. Path filters use the common ancestor and proposed head with
 the same 300-path limit as push filters. Title, label and review edits
-do not cancel a waiting run.
+do not cancel a waiting run. If no run appears,
+[read the recorded reason](#find-out-why-no-run-started).
 
 The checkout and `github.sha` use the tested merge commit. Step expressions
 also support `github.ref` (`refs/pull/<number>/merge`), `github.ref_name`,
@@ -786,6 +788,36 @@ on prior runs after refresh. Without a photo, Crab uses the profile avatar.
 `executing` means the executor holds a claim.
 A terminal outcome appears in history after the Repository accepts the
 retirement receipt, which can follow the job detail update.
+
+### Find out why no run started
+
+Crab records a reason when a push or pull request covered by the signed
+approval starts no run. Repository readers can list recent ones with
+`GET /api/repos/{owner}/{name}/actions/skipped`. If the workflow is
+required, the pull request's merge panel also shows the reason.
+
+Each entry in `events` has an `id`, `trigger`, workflow `path`, `reference`,
+`commit`, `pull` number or null, `skipped_ms`, `code`, `reason` and
+`remediation`. The newest comes first. Match on `code` in scripts, because
+the text can change.
+
+| `code` | Cause | Next step |
+| --- | --- | --- |
+| `filtered` | The event, branch, activity or path filters do not match | Check the filters under `on` |
+| `unsupported` | Crab cannot run part of the workflow. `source` has its `path` and `line` | Follow `remediation` |
+| `executor` | A job has steps that the executor cannot run | Use at most eight steps. Put `actions/checkout` first and allow `contents: read` |
+| `unapproved` | No current signed approval covers the plan | Ask the administrator to sign it again |
+| `definition` | The pull request changes the workflow or one that it calls | Merge the workflow change first |
+| `conflict` | The pull request conflicts with its base | Resolve the conflict and push |
+| `comparison` | The changed paths have no proven base or exceed the limits | Change fewer files at once or remove the path filters |
+| `missing` | The pushed commit has no workflow at the approved path | Restore the file |
+| `queue_full` | The repository queue was full | Cancel or wait for queued runs, then update the pull request |
+| `archived` | The repository is archived | Unarchive it, then push or reopen the pull request |
+
+Crab keeps the last 50 pushes and the latest reason for up to 50 pull
+requests. The list leaves out events that a newer one replaced, forks, and
+events without a signed approval. A full queue refuses an observed push
+instead of skipping its run, so Git reports that failure.
 
 ### Queue a manual run for planning
 
@@ -2185,7 +2217,8 @@ The required report uses `provider: "crab_actions"` and `workflow_id`.
 A selected attempt includes `actions_run_id` and `tested_sha` for the
 private two-parent merge. `head_sha` still identifies the proposed head.
 A waiting report explains when approval, a matching identity or a current
-comparison is missing. Only a completed successful run with confirmed
+comparison is missing, or [why no run started](#find-out-why-no-run-started).
+Only a completed successful run with confirmed
 executor retirement can satisfy the rule. A changed target, head,
 approval or workflow requirement invalidates prior evidence. A disabled
 worker or a skipped workflow can leave a requirement waiting for a new
