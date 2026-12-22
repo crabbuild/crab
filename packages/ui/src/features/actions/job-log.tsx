@@ -42,6 +42,26 @@ export function saveText(parts: string[], name: string) {
   window.setTimeout(() => URL.revokeObjectURL(link.href), 0);
 }
 
+// Match literal log text (including brackets and backslashes). Highlight just
+// the first hit per line to keep the DOM bounded for repetitive output.
+export function logPattern(query: string) {
+  return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
+}
+
+export function LogMatch({ line, pattern }: { line: string; pattern: RegExp }) {
+  const match = pattern.exec(line);
+  if (!match) return line;
+  return (
+    <>
+      {line.slice(0, match.index)}
+      <mark className="rounded-xs bg-warning/20 text-warning-foreground">
+        {match[0]}
+      </mark>
+      {line.slice(match.index + match[0].length)}
+    </>
+  );
+}
+
 type Hit = { cursor: number; number: number; step: string; text: string };
 export function JobLogTools({
   repo,
@@ -91,6 +111,7 @@ export function JobLogTools({
     expire();
     return () => window.clearTimeout(timer);
   }, [result]);
+  const pattern = logPattern(query.trim());
   async function read(download: boolean) {
     if (controller.current) return;
     const task = new AbortController();
@@ -101,7 +122,6 @@ export function JobLogTools({
     const hits: Hit[] = [];
     const parts: string[] = [];
     let until = Infinity;
-    const needle = query.trim().toLowerCase();
     try {
       // The server admits at most eight steps with eight immutable parts each.
       // Recheck writer access on every page. Publish only after a verified EOF.
@@ -138,7 +158,7 @@ export function JobLogTools({
           if (step.exit != null) parts.push("Exit code " + step.exit + "\n\n");
         } else {
           lines.forEach(({ line }, i) => {
-            if (!line.toLowerCase().includes(needle)) return;
+            if (!pattern.test(line)) return;
             hits.push({ step: label, cursor, number: i + 1, text: line });
           });
         }
@@ -275,7 +295,7 @@ export function JobLogTools({
                     {hit.step} · Page {hit.cursor + 1} · Line {hit.number}
                   </span>
                   <code className="text-foreground wrap-anywhere">
-                    {hit.text}
+                    <LogMatch line={hit.text} pattern={pattern} />
                   </code>
                 </Link>
               ))}

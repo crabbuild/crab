@@ -20,6 +20,31 @@ import {
 import { navigate, useLocation } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 
+const events = new Map(
+  Object.entries({
+    "": "All events",
+    push: "Push",
+    pull_request: "Pull request",
+    merge_group: "Merge queue",
+    workflow_dispatch: "Manual dispatch",
+  }),
+);
+const statuses = new Map(
+  Object.entries({
+    "": "All statuses",
+    pending: "Pending",
+    queued: "Queued",
+    executing: "In progress",
+    success: "Success",
+    failure: "Failure",
+    cancelled: "Cancelled",
+    cancelling: "Cancelling",
+    timed_out: "Timed out",
+    invalid_workflow: "Invalid workflow",
+    check_limit: "Check limit",
+  }),
+);
+
 export function useFilters(repo: Parameters<typeof repoHref>[0]) {
   const query = new URL(useLocation(), window.location.origin).searchParams;
   function day(key: string) {
@@ -78,20 +103,24 @@ function FilterMenu({
 }: {
   label: string;
   value: string;
-  options: Record<string, string>;
+  options: Map<string, string>;
   change: (v: string) => void;
 }) {
   return (
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>
-        <Button variant={value ? "secondary" : "outline"} aria-label={label}>
-          {options[value] ?? options[""]}
+        <Button
+          variant={value ? "secondary" : "outline"}
+          className="max-sm:flex-1"
+          aria-label={label}
+        >
+          {options.get(value) ?? options.get("")}
           <ChevronDown data-icon="inline-end" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-44">
         <DropdownMenuRadioGroup value={value} onValueChange={change}>
-          {Object.entries(options).map(([id, name]) => (
+          {Array.from(options).map(([id, name]) => (
             <DropdownMenuRadioItem key={id} value={id}>
               {name}
             </DropdownMenuRadioItem>
@@ -118,6 +147,24 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
   const [to, setTo] = useState<string | null>(values.to ?? null);
   const [actor, setActor] = useState(values.actor ?? "");
   const [more, setMore] = useState(Boolean(values.actor || from || to));
+  const applied = [
+    ["workflow", "Workflow", values.workflow?.split("/").at(-1)],
+    ["q", "Search", values.q],
+    ["branch", "Branch", values.branch],
+    [
+      "event",
+      "Event",
+      values.event && (events.get(values.event) ?? values.event),
+    ],
+    [
+      "status",
+      "Status",
+      values.status && (statuses.get(values.status) ?? values.status),
+    ],
+    ["actor", "Actor", values.actor && "@" + values.actor],
+    ["from", "From", values.from],
+    ["to", "Through", values.to],
+  ] as const;
   return (
     <form
       aria-label="Filter workflow runs"
@@ -140,7 +187,7 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
         );
       }}
     >
-      <InputGroup className="min-w-40 flex-1 basis-52 bg-background">
+      <InputGroup className="min-w-40 flex-1 basis-full bg-background sm:basis-52">
         <InputGroupInput
           type="search"
           aria-label="Search workflow runs"
@@ -168,31 +215,13 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
         label="Filter by event"
         value={event}
         change={setEvent}
-        options={{
-          "": "All events",
-          push: "Push",
-          pull_request: "Pull request",
-          merge_group: "Merge queue",
-          workflow_dispatch: "Manual dispatch",
-        }}
+        options={events}
       />
       <FilterMenu
         label="Filter by status"
         value={status}
         change={setStatus}
-        options={{
-          "": "All statuses",
-          pending: "Pending",
-          queued: "Queued",
-          executing: "In progress",
-          success: "Success",
-          failure: "Failure",
-          cancelled: "Cancelled",
-          cancelling: "Cancelling",
-          timed_out: "Timed out",
-          invalid_workflow: "Invalid workflow",
-          check_limit: "Check limit",
-        }}
+        options={statuses}
       />
       <Button
         variant={more ? "secondary" : "outline"}
@@ -206,21 +235,10 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
       >
         <SlidersHorizontal />
       </Button>
-      <Button variant="secondary" type="submit">
+      <Button variant="secondary" className="max-sm:grow" type="submit">
         <ListFilter data-icon="inline-start" />
         Filter
       </Button>
-      {active && (
-        <Button
-          size="sm"
-          variant="ghost"
-          type="button"
-          onClick={() => navigate(clear)}
-        >
-          <X data-icon="inline-start" />
-          Clear filters
-        </Button>
-      )}
       {more && (
         <FieldGroup
           id="run-extra-filters"
@@ -257,6 +275,42 @@ function FilterForm({ filters }: { filters: ReturnType<typeof useFilters> }) {
             />
           </Field>
         </FieldGroup>
+      )}
+      {active && (
+        <div
+          role="group"
+          aria-label="Applied filters"
+          className="flex w-full min-w-0 flex-wrap items-center gap-1.5 border-t pt-2"
+        >
+          {applied.map(
+            ([key, label, value]) =>
+              value && (
+                <Button
+                  key={key}
+                  size="xs"
+                  variant="outline"
+                  className="max-w-full"
+                  aria-label={
+                    "Remove " + label.toLowerCase() + " filter: " + value
+                  }
+                  onClick={() => navigate(href({ [key]: undefined }))}
+                >
+                  <span className="text-muted-foreground">{label}</span>
+                  <span className="truncate">{value}</span>
+                  <X data-icon="inline-end" />
+                </Button>
+              ),
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            className="ml-auto"
+            onClick={() => navigate(clear)}
+          >
+            <X data-icon="inline-start" />
+            Clear filters
+          </Button>
+        </div>
       )}
     </form>
   );

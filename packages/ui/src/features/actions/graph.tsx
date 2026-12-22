@@ -50,7 +50,7 @@ export function StatusIcon({
   const color = failed
     ? "text-destructive"
     : running
-      ? "text-amber-600 motion-safe:animate-spin"
+      ? "text-warning motion-safe:animate-spin"
       : state === "success"
         ? "text-success"
         : "text-muted-foreground";

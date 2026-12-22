@@ -1631,7 +1631,10 @@ test("native Actions retries one rerun and separates logs and controls by attemp
   await expect(page.getByText("output 2")).toBeVisible();
   expect(submissions).toEqual([expect.any(String), submissions[0]]);
   await expect(page.getByText("output 1")).toHaveCount(0);
-  await page.getByRole("button", { name: "Previous attempt" }).click();
+  await page.getByRole("button", { name: "Attempt 2", exact: true }).click();
+  await page
+    .getByRole("menuitemradio", { name: "Attempt 1", exact: true })
+    .click();
   await expect(page.getByText("output 1")).toBeVisible();
   await expect(rerun).toHaveCount(0);
   await page.getByRole("button", { name: "Latest attempt" }).click();
@@ -11798,6 +11801,19 @@ test("native Actions keeps filters when paging through sparse workflow history",
   await expect(page.getByText("Attempt 1", { exact: true })).toBeVisible();
   await page.getByRole("link", { name: "All workflow runs" }).click();
   await expect(page).toHaveURL(filtered);
+  await page
+    .getByRole("button", { name: "Remove branch filter: feat/ui" })
+    .click();
+  await expect(page.getByLabel("Filter by branch")).toHaveValue("");
+  const remaining = new URL(page.url()).searchParams;
+  expect(remaining.has("before")).toBe(false);
+  expect(remaining.has("branch")).toBe(false);
+  expect(Object.fromEntries(remaining)).toMatchObject({
+    workflow: path,
+    q: "abc123",
+    status: "failure",
+    event: "push",
+  });
   await page.getByRole("button", { name: "Clear filters" }).click();
   await expect(page).toHaveURL("/team/project/actions");
 });
@@ -11920,6 +11936,43 @@ test("native Actions re-runs failures and navigates original logs through the jo
   });
   await page.goto("/team/project/actions/runs/" + id);
   await expect(page.getByText("build attempt 1 step 1")).toBeVisible();
+  const sidebar = page.getByRole("complementary", { name: "Run navigation" });
+  const toggleSidebar = sidebar.getByRole("button", {
+    name: /^(Expand|Collapse) sidebar$/,
+  });
+  await page.setViewportSize({ width: 1280, height: 650 });
+  for (const scroll of [0, 300, Number.MAX_SAFE_INTEGER]) {
+    await page.evaluate((y) => window.scrollTo(0, y), scroll);
+    await expect
+      .poll(() =>
+        toggleSidebar.evaluate((button) => {
+          const bottom = button
+            .closest("aside")!
+            .getBoundingClientRect().bottom;
+          return Math.round(
+            Math.min(innerHeight, bottom) -
+              button.getBoundingClientRect().bottom,
+          );
+        }),
+      )
+      .toBe(16);
+    await expect(toggleSidebar).toBeInViewport({ ratio: 1 });
+    await expect(
+      sidebar.getByRole("button", { name: "Summary" }),
+    ).toBeInViewport();
+    await expect
+      .poll(() =>
+        sidebar.evaluate((aside) =>
+          Math.round(
+            aside.parentElement!.getBoundingClientRect().bottom -
+              aside.getBoundingClientRect().bottom,
+          ),
+        ),
+      )
+      .toBe(0);
+  }
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.setViewportSize({ width: 1280, height: 720 });
   await expect(
     page.getByRole("heading", { name: "Fix branch selection" }),
   ).toBeVisible();
@@ -11979,6 +12032,22 @@ test("native Actions re-runs failures and navigates original logs through the jo
   await expect(page.getByText("test attempt 2 step 1")).toBeHidden();
   await page.getByRole("button", { name: /Step 2/ }).click();
   await expect(page.getByText("test attempt 2 step 2")).toBeVisible();
+  const findLine = page.getByLabel("Search this log page");
+  await findLine.fill("[REDACTED]");
+  await expect(page.locator("pre mark")).toHaveText("[redacted]");
+  await findLine.fill("e");
+  await expect(
+    page.getByRole("status").filter({ hasText: "1 / 2" }),
+  ).toBeVisible();
+  await findLine.press("Enter");
+  await expect(
+    page.getByRole("status").filter({ hasText: "2 / 2" }),
+  ).toBeVisible();
+  await findLine.press("Shift+Enter");
+  await expect(
+    page.getByRole("status").filter({ hasText: "1 / 2" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Wrap lines" }).click();
   await page.getByLabel("Search this log page").fill("attempt");
   await expect(page.getByText("[redacted]")).toBeHidden();
   await page.getByRole("button", { name: "Collapse sidebar" }).click();
@@ -11993,6 +12062,9 @@ test("native Actions re-runs failures and navigates original logs through the jo
   await expect(page.getByLabel("Search this log page")).toHaveValue("attempt");
   await graph.getByRole("button", { name: "build", exact: true }).click();
   await expect(page.getByText("build attempt 1 step 1")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Wrap lines" }),
+  ).toHaveAttribute("aria-pressed", "false");
   expect(calls).not.toContain("build attempt 2 step 1");
   await page.setViewportSize({ width: 320, height: 760 });
   await page.getByRole("button", { name: "Fit graph" }).click();
@@ -12316,6 +12388,7 @@ test("native Actions searches all redacted parts and downloads only a complete j
     "href",
     /attempt=2&job=build&cursor=2#L1$/,
   );
+  await expect(link.locator("mark")).toHaveText("completed");
   await link.click();
   await expect(
     page.getByRole("link", { name: "Link to line 1" }),

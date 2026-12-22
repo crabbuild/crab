@@ -12,7 +12,7 @@ import {
   RepositoryWorkspace,
   WorkspaceItem,
 } from "@/components/navigation/workspace";
-import { RunMenu, useCopy } from "./run-menu";
+import { AttemptMenu, RunMenu, useCopy } from "./run-menu";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Field, FieldLabel, FieldSet } from "@/components/ui/field";
 import { Disclosure } from "@/components/ui/collapsible";
@@ -666,7 +666,6 @@ function WorkflowForm({
       <div className="flex flex-wrap gap-2">
         {manual && (
           <Button
-            className="bg-[#1f883d] text-white hover:bg-[#1a7f37]"
             disabled={
               !!pending ||
               (!submission &&
@@ -1674,22 +1673,11 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                     </div>
                   </div>
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <Badge variant="secondary">
-                      <HistoryIcon aria-hidden />
-                      Attempt {attempt}
-                    </Badge>
-                    {attempt > 1 && (
-                      <Button
-                        variant="link"
-                        size="xs"
-                        className="px-0"
-                        disabled={busy || !!downloading}
-                        onClick={() => showAttempt(attempt - 1)}
-                      >
-                        <ArrowLeft data-icon="inline-start" />
-                        Previous attempt
-                      </Button>
-                    )}
+                    <AttemptMenu
+                      attempt={attempt}
+                      disabled={busy || !!downloading}
+                      select={showAttempt}
+                    />
                     {historical !== undefined && (
                       <Button
                         variant="link"

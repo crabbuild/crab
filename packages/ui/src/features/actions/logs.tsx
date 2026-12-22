@@ -1,7 +1,17 @@
-import { JobLogTools, linesOf, pageText, saveText } from "./job-log";
+import { useBrowserPreference } from "@/lib/browser-preference";
+import {
+  JobLogTools,
+  LogMatch,
+  logPattern,
+  linesOf,
+  pageText,
+  saveText,
+} from "./job-log";
 import {
   CircleAlert,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   ChevronLeft,
   Download,
   Clock,
@@ -20,6 +30,7 @@ import { Result } from "@/components/request/result";
 import {
   InputGroup,
   InputGroupAddon,
+  InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group";
 import { useCopy } from "./run-menu";
@@ -298,7 +309,11 @@ function StepLog({
   pageHref: string;
   expanded: boolean;
 }) {
-  const [wrap, setWrap] = useState(true);
+  const [wrapping, setWrapping] = useBrowserPreference(
+    "crab-actions-log-wrap",
+    ["wrap", "scroll"] as const,
+  );
+  const wrap = wrapping === "wrap";
   const { copy, feedback } = useCopy();
   const highlighted = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -308,14 +323,30 @@ function StepLog({
     }
   }, [selectedLine]);
   const [search, setSearch] = useState("");
-  const [timestamps, setTimestamps] = useState(true);
+  const [timeDisplay, setTimeDisplay] = useBrowserPreference(
+    "crab-actions-log-time",
+    ["utc", "hidden"] as const,
+  );
+  const timestamps = timeDisplay === "utc";
+  const [position, setMatchIndex] = useState(0);
+  const pattern = logPattern(search);
   const lines = linesOf(step);
   const failure = Object.values(page.failures ?? {}).find(
     ([cursor]) => cursor !== page.cursor,
   );
   const matches = lines
     .map((entry, i) => ({ ...entry, i }))
-    .filter(({ line }) => line.toLowerCase().includes(search.toLowerCase()));
+    .filter(({ line }) => !search || pattern.test(line));
+  // Following a live step can replace a page with fewer matching lines.
+  const matchIndex = position < matches.length ? position : 0;
+  const currentLine = search ? matches[matchIndex]?.i : (selectedLine ?? 0) - 1;
+  function moveMatch(direction: number) {
+    if (!matches.length) return;
+    setMatchIndex((matchIndex + direction + matches.length) % matches.length);
+  }
+  useEffect(() => {
+    if (search) highlighted.current?.scrollIntoView({ block: "nearest" });
+  }, [currentLine, search]);
   function download() {
     saveText(
       [pageText(lines)],
@@ -323,16 +354,18 @@ function StepLog({
     );
   }
   return (
-    <div className="min-w-0 divide-y divide-[#30363d] overflow-hidden rounded-lg border border-[#30363d] bg-[#0d1117] text-sm text-[#f0f6fc] [color-scheme:dark]">
+    <div className="min-w-0 divide-y overflow-hidden rounded-lg border bg-background text-sm text-foreground">
       {(page.steps ?? [[step.index, page.cursor]]).map(([index, cursor]) =>
         index === step.index ? (
           <Disclosure
             expanded
             key={index}
-            summaryClassName={
-              "w-full flex-wrap rounded-none px-4 py-3 font-medium wrap-anywhere [&>svg]:text-current " +
-              (step.exit ? "bg-[#402028] text-[#ffb4ae]" : "bg-[#212830]")
-            }
+            summaryClassName={cn(
+              "w-full flex-wrap rounded-none px-4 py-3 font-medium wrap-anywhere [&>svg]:text-current",
+              step.exit
+                ? "bg-destructive-muted text-destructive-muted-foreground"
+                : "bg-muted",
+            )}
             summary={
               <>
                 {page.labels?.[index] && (
@@ -345,10 +378,10 @@ function StepLog({
               </>
             }
           >
-            <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
               {step.recorded_ms != null && !lines.some((l) => l.at != null) && (
                 <time
-                  className="font-mono text-xs text-[#a4afbc]"
+                  className="font-mono text-xs text-muted-foreground"
                   title="Log page recorded at"
                   dateTime={new Date(step.recorded_ms).toISOString()}
                 >
@@ -358,12 +391,11 @@ function StepLog({
               )}
               {lines.some((l) => l.at != null) && (
                 <Button
-                  variant="ghost"
+                  variant={timestamps ? "secondary" : "ghost"}
                   size="sm"
                   aria-label="Show line timestamps"
                   aria-pressed={timestamps}
-                  className="font-mono text-[#a4afbc] aria-pressed:bg-[#212830] aria-pressed:text-[#f0f6fc] hover:bg-[#30363d] hover:text-white"
-                  onClick={() => setTimestamps((v) => !v)}
+                  onClick={() => setTimeDisplay(timestamps ? "hidden" : "utc")}
                 >
                   <Clock data-icon="inline-start" /> UTC
                 </Button>
@@ -372,52 +404,71 @@ function StepLog({
                 <Button
                   size="sm"
                   variant="ghost"
-                  className="text-[#ffb4ae] hover:bg-[#402028] hover:text-white"
                   onClick={() => jump(failure[0])}
                 >
                   Jump to failure
                 </Button>
               )}
-              <InputGroup className="min-w-32 flex-1 border-[#484f58] bg-[#151b23] text-[#f0f6fc]">
+              <InputGroup className="min-w-40 flex-1 max-sm:order-first max-sm:basis-full">
                 <InputGroupInput
                   aria-label="Search this log page"
                   placeholder="Search this page"
+                  maxLength={200}
                   type="search"
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  className="text-[#f0f6fc] placeholder:text-[#a4afbc]! placeholder:opacity-100!"
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setMatchIndex(0);
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "Enter" &&
+                      search &&
+                      !event.nativeEvent.isComposing
+                    ) {
+                      event.preventDefault();
+                      moveMatch(event.shiftKey ? -1 : 1);
+                    }
+                  }}
                 />
-                <InputGroupAddon className="text-[#a4afbc]">
+                <InputGroupAddon>
                   <Search />
                 </InputGroupAddon>
                 {search && (
-                  <InputGroupAddon
-                    align="inline-end"
-                    className="text-[#a4afbc]"
-                  >
-                    <span role="status">
-                      {matches.length}/{lines.length}
+                  <InputGroupAddon align="inline-end">
+                    <span role="status" className="text-xs tabular-nums">
+                      {matches.length ? matchIndex + 1 : 0} / {matches.length}
                     </span>
+                    <InputGroupButton
+                      size="icon-xs"
+                      aria-label="Previous matching line"
+                      disabled={matches.length < 2}
+                      onClick={() => moveMatch(-1)}
+                    >
+                      <ChevronUp />
+                    </InputGroupButton>
+                    <InputGroupButton
+                      size="icon-xs"
+                      aria-label="Next matching line"
+                      disabled={matches.length < 2}
+                      onClick={() => moveMatch(1)}
+                    >
+                      <ChevronDown />
+                    </InputGroupButton>
                   </InputGroupAddon>
                 )}
               </InputGroup>
               <Button
                 size="icon-sm"
-                variant="ghost"
+                variant={wrap ? "secondary" : "ghost"}
                 aria-label="Wrap lines"
                 title="Wrap lines"
                 aria-pressed={wrap}
-                className="text-[#a4afbc] aria-pressed:bg-[#212830] aria-pressed:text-[#f0f6fc] hover:bg-[#30363d] hover:text-white"
-                onClick={() => setWrap((v) => !v)}
+                onClick={() => setWrapping(wrap ? "scroll" : "wrap")}
               >
                 <WrapText />
               </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="text-[#f0f6fc] hover:bg-[#30363d] hover:text-white"
-                onClick={download}
-              >
+              <Button size="sm" variant="ghost" onClick={download}>
                 <Download data-icon="inline-start" /> Download page
               </Button>
             </div>
@@ -441,15 +492,15 @@ function StepLog({
                 ? matches.map(({ line, i, error, at }) => (
                     <div
                       key={i}
-                      ref={selectedLine === i + 1 ? highlighted : undefined}
+                      ref={currentLine === i ? highlighted : undefined}
                       className={cn(
                         "group/line flex items-start gap-x-2 px-2 sm:gap-x-3 sm:px-3",
                         wrap ? "flex-wrap" : "w-max min-w-full",
                         error
-                          ? "bg-[#3a2027] text-[#ffb4ae]"
-                          : "hover:bg-[#151b23]",
-                        selectedLine === i + 1 &&
-                          "bg-[#453817] text-[#ffe7a2] ring-1 ring-inset ring-[#c69026]",
+                          ? "bg-destructive-muted text-destructive-muted-foreground"
+                          : "hover:bg-muted",
+                        currentLine === i &&
+                          "bg-warning/10 text-warning-foreground ring-1 ring-inset ring-warning/50",
                       )}
                     >
                       <Link
@@ -458,13 +509,13 @@ function StepLog({
                           selectedLine === i + 1 ? "location" : undefined
                         }
                         href={pageHref + "#L" + (i + 1)}
-                        className="w-6 shrink-0 text-right !text-[#a4afbc] select-none hover:underline"
+                        className="w-6 shrink-0 text-right text-muted-foreground select-none hover:underline"
                       >
                         {i + 1}
                       </Link>
                       {timestamps && at != null && (
                         <time
-                          className="shrink-0 tabular-nums text-[#a4afbc]"
+                          className="shrink-0 tabular-nums text-muted-foreground"
                           dateTime={new Date(at).toISOString()}
                           title={new Date(at).toISOString()}
                         >
@@ -479,7 +530,11 @@ function StepLog({
                             : "whitespace-pre",
                         )}
                       >
-                        {line}
+                        {search ? (
+                          <LogMatch line={line} pattern={pattern} />
+                        ) : (
+                          line
+                        )}
                       </pre>
                       {selectedLine === i + 1 && (
                         <Button
@@ -487,7 +542,6 @@ function StepLog({
                           variant="ghost"
                           aria-label="Copy line link"
                           title="Copy line link"
-                          className="text-[#ffe7a2] hover:bg-[#453817] hover:text-white"
                           onClick={() =>
                             copy(
                               new URL(
@@ -512,7 +566,7 @@ function StepLog({
                   : "No output"}
             </div>
             {!!step.exit && (
-              <p className="border-l-3 border-[#f85149] bg-[#3a2027] px-4 py-2 font-mono text-xs text-[#ffb4ae]">
+              <p className="border-l-3 border-destructive bg-destructive-muted px-4 py-2 font-mono text-xs text-destructive-muted-foreground">
                 Process exited with code {step.exit}.
               </p>
             )}
@@ -522,14 +576,16 @@ function StepLog({
             variant="ghost"
             key={index}
             aria-expanded={false}
-            className="h-auto w-full justify-start rounded-none px-4 py-3 text-left whitespace-normal text-[#f0f6fc] hover:bg-[#212830] hover:text-white"
+            className="h-auto w-full justify-start rounded-none px-4 py-3 text-left whitespace-normal"
             onClick={() => jump(cursor)}
           >
-            <ChevronRight className="text-[#a4afbc]" aria-hidden />
+            <ChevronRight className="text-muted-foreground" aria-hidden />
             {page.labels?.[index]}{" "}
-            <span className="text-xs text-[#a4afbc]">Step {index + 1}</span>
+            <span className="text-xs text-muted-foreground">
+              Step {index + 1}
+            </span>
             {page.failures?.[index] && (
-              <span className="ml-2 text-xs text-[#ffb4ae]">
+              <span className="ml-2 text-xs text-destructive-muted-foreground">
                 Exit {page.failures[index][1]}
               </span>
             )}

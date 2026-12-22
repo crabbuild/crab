@@ -119,13 +119,14 @@ export function RepositoryWorkspace({
   useLayoutEffect(() => {
     const element = sidebarElement.current;
     if (!element || compact) return;
-    // Diagnostic headers and narrow header wrapping change the available height.
-    // Measure the sticky position so the collapse action stays in the viewport.
+    // Keep long menus scrollable between the repository header and footer.
+    // The sidebar itself spans the entire page, including tall job logs.
     const update = () => {
-      const top = Math.max(0, element.getBoundingClientRect().top);
+      const { top, bottom } = element.getBoundingClientRect();
+      const available = Math.min(innerHeight, bottom) - Math.max(0, top);
       element.style.setProperty(
-        "--discussion-sidebar-height",
-        `${Math.max(200, innerHeight - top)}px`,
+        "--sidebar-visible-height",
+        `${Math.max(200, available)}px`,
       );
     };
     update();
@@ -155,7 +156,7 @@ export function RepositoryWorkspace({
       {!focused && (
         <aside
           ref={sidebarElement}
-          className="discussion-sidebar"
+          className="discussion-sidebar repository-sidebar"
           aria-label={label}
           onKeyDown={(event) => {
             if (!compact || !mobileExpanded || event.key !== "Escape") return;

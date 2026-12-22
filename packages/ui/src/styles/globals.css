@@ -3717,6 +3717,24 @@ html:has(.change-workspace-full) {
   margin-top: auto;
   width: 100%;
 }
+@media (width > 640px) {
+  .repository-sidebar {
+    position: static;
+    align-self: stretch;
+    height: auto;
+  }
+  .repository-sidebar nav {
+    position: sticky;
+    top: --spacing(2);
+    /* Reserve the toggle, gap and outer insets, accounting for nav bleed. */
+    max-height: calc(var(--sidebar-visible-height, 100dvh) - --spacing(21));
+  }
+  .repository-sidebar .discussion-sidebar-toggle {
+    position: sticky;
+    bottom: --spacing(4);
+    flex-shrink: 0;
+  }
+}
 .discussion-workspace[data-sidebar="collapsed"] .discussion-sidebar-label {
   display: none;
 }

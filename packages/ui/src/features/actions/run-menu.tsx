@@ -3,11 +3,14 @@ import {
   Check,
   Copy,
   Ellipsis,
+  ChevronDown,
+  History,
   FileCode2,
   GitCommitHorizontal,
   Link2,
   List,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -16,6 +19,8 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
 } from "@/components/ui/dropdown-menu";
 import { Link } from "@/components/navigation/link";
 import { encodePath, type Repository } from "@/lib/api";
@@ -37,6 +42,55 @@ export function useCopy() {
     }
   }
   return { copy, feedback };
+}
+
+export function AttemptMenu({
+  attempt,
+  disabled,
+  select,
+}: {
+  attempt: number;
+  disabled: boolean;
+  select: (value: number) => void;
+}) {
+  const label = (
+    <>
+      <History data-icon="inline-start" aria-hidden />
+      Attempt {attempt}
+    </>
+  );
+  if (attempt === 1) return <Badge variant="secondary">{label}</Badge>;
+  // The detail response only identifies the viewed attempt. Bound the menu
+  // to recent predecessors and the original without requesting extra runs.
+  const attempts = Array.from(
+    { length: Math.min(attempt, 10) },
+    (_, i) => attempt - i,
+  );
+  if (attempt > 10) attempts.push(1);
+  return (
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <Button size="sm" variant="outline" disabled={disabled}>
+          {label}
+          <ChevronDown data-icon="inline-end" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-40">
+        <DropdownMenuRadioGroup
+          value={String(attempt)}
+          onValueChange={(value) => {
+            if (Number(value) !== attempt) select(Number(value));
+          }}
+        >
+          {attempts.map((value) => (
+            <DropdownMenuRadioItem key={value} value={String(value)}>
+              Attempt {value}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
 }
 
 export function RunMenu({
