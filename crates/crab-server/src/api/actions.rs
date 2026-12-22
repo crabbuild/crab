@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use crate::app::Error;
 use crate::cells::{
@@ -31,7 +31,7 @@ use crate::{
 
 #[derive(Serialize)]
 struct Listing {
-    dispatch_forms: std::collections::BTreeMap<String, actions::plan::DispatchForm>,
+    dispatch_forms: BTreeMap<String, actions::plan::DispatchForm>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pull_request_workflow: Option<queue::gate::Available>,
     commit: Option<String>,
@@ -1098,7 +1098,11 @@ async fn inspect_run(
         );
     }
     let target = Address::ActionRun(entry.run.key);
-    let view = app::query_output(cell.client.query::<Inspect>(target, None, entry.run).await)?;
+    let view = app::query_output(
+        cell.client
+            .query::<Inspect>(target, None, entry.run.clone())
+            .await,
+    )?;
     let reserved_jobs: Vec<_> = view
         .jobs
         .iter()
@@ -1114,8 +1118,21 @@ async fn inspect_run(
         .map(|(_, job)| &job.id)
         .collect();
     let pending = view.status == "queued" && !entry.permitted.is_subset(&view.permits);
+    // Name the run that holds each concurrency group this one waits for.
+    let waiting_for = entry.behind(None);
+    let waiting_jobs: BTreeMap<_, _> = view
+        .jobs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, job)| Some((&job.id, entry.behind(Some(i))?)))
+        .collect();
+    let status = match view.status.as_str() {
+        "queued" if waiting_for.is_some() => "pending",
+        status => status,
+    };
     Ok(json!({
-        "actor":actor, "run":view.run, "status":view.status, "superseded_by":superseded_by,
+        "actor":actor, "run":view.run, "status":status, "superseded_by":superseded_by,
+        "waiting_for":waiting_for, "waiting_jobs":waiting_jobs,
         "jobs":view.jobs, "timings":entry.timings, "revision":entry.revision, "reused_jobs":view.reused_jobs,"finished_ms":entry.finished_ms,"artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
         "executor_jobs":executor_jobs, "source":entry.source,
         "execution_enabled":view.run.enrollment.is_some()

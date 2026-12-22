@@ -264,14 +264,15 @@ impl Mutation for ExecutorPermit {
             schedule(ctx)?;
         }
         ctx.put_document(&receipt, &input)?;
-        ctx.put_document(&index(run.key.run), &row)?;
-        // The queue and executor can release in either order. Persist the row
-        // first because refill can choose another job in the same attempt.
+        // The queue and executor can release in either order. The last one
+        // frees the job's slot and hands its concurrency group over.
         if released && !row.permitted.contains(&job) {
             let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
             ledger.release(&row.run, 1)?;
-            ledger.refill(ctx)?;
+            ledger.settle(ctx, row)?;
             schedule(ctx)?;
+        } else {
+            ctx.put_document(&index(run.key.run), &row)?;
         }
         super::super::advance_revision(ctx)?;
         Ok(MutationResult::Success(

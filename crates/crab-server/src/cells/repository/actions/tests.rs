@@ -2,7 +2,7 @@
 use super::*;
 use crate::actions::{
     Planned,
-    plan::{Event, Plan, fixture_event},
+    plan::{Event, Observation, Plan, fixture_event},
 };
 use crate::cells::{
     application,
@@ -14,13 +14,43 @@ use crate::cells::{
     },
     runtime, unix_now_ms,
 };
+use cellar::sdk::containers::SandboxFailureKind;
 use ed25519_dalek::SigningKey;
+use permits::{Assignment, Evidence, ExecutorPermit};
 use serde_json::json;
 use std::sync::Arc;
 
 const BRANCH: &str = "refs/heads/main";
 const TOPIC: &str = "refs/heads/topic";
 const PATH: &str = ".github/workflows/ci.yml";
+
+const PLAIN: &str = r#"on: [push, pull_request, merge_group]
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps: [{run: "echo ${{ github.event_name }}"}]
+"#;
+
+// Only a pull request may cancel the run in progress.
+const GROUPED: &str = r#"on: [push, pull_request, merge_group]
+concurrency:
+  group: deploy
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    concurrency: production
+    steps: [{run: "echo ${{ github.event_name }}"}]
+"#;
+
+const SERIAL: &str = r#"on: [push, pull_request, merge_group]
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    strategy: {max-parallel: 1, matrix: {leg: [a, b]}}
+    concurrency: production
+    steps: [{run: "echo ${{ github.event_name }}"}]
+"#;
 
 fn oid(digit: char) -> String {
     digit.to_string().repeat(40)
@@ -30,35 +60,40 @@ fn transaction() -> String {
     "d".repeat(64)
 }
 
-fn plan(event: Event) -> Plan {
-    let source = r#"on: [push, pull_request, merge_group]
-jobs:
-  ci:
-    runs-on: ubuntu-latest
-    steps: [{run: "echo ${{ github.event_name }}"}]
-"#;
+fn on_push(source: &str) -> Plan {
+    let event = Event::Push {
+        branch: "main".into(),
+        changed_paths: None,
+    };
+    fixture_event(source, event).unwrap()
+}
+
+fn on_pull(source: &str) -> Plan {
+    let event = Event::PullRequest {
+        base: "main".into(),
+        activity: "opened".into(),
+        changed_paths: None,
+    };
+    fixture_event(source, event).unwrap()
+}
+
+fn on_group(source: &str) -> Plan {
+    let event = Event::MergeGroup {
+        base: "main".into(),
+    };
     fixture_event(source, event).unwrap()
 }
 
 fn push_plan() -> Plan {
-    plan(Event::Push {
-        branch: "main".into(),
-        changed_paths: None,
-    })
+    on_push(PLAIN)
 }
 
 fn pull_plan() -> Plan {
-    plan(Event::PullRequest {
-        base: "main".into(),
-        activity: "opened".into(),
-        changed_paths: None,
-    })
+    on_pull(PLAIN)
 }
 
 fn group_plan() -> Plan {
-    plan(Event::MergeGroup {
-        base: "main".into(),
-    })
+    on_group(PLAIN)
 }
 
 fn person(name: &str) -> RepositoryAuthor {
@@ -136,40 +171,47 @@ fn rerun(ctx: &mut Transaction<'_>, previous: &Run, plan: Plan) -> Result<Option
     Ok(Some(run))
 }
 
-fn pushes(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
-    let publish = |ctx: &mut Transaction<'_>| {
-        let submission = Uuid::now_v7();
-        let push = push::Push {
-            binding: Binding {
-                repository,
-                owner_epoch: 1,
-                actor: identity("pusher"),
-                submission,
-                fingerprint: ctx.executor.unwrap().automatic_policy().unwrap().enrollment,
-            },
-            origin: push::Origin {
-                plan: "e".repeat(64),
-                previous: None,
-                comparison: None,
-            },
-            reference: BRANCH.into(),
-            commit: oid('a'),
-            path: PATH.into(),
-        };
-        push::reserve(ctx, &push)?;
-        push::published(ctx, push, transaction())?;
-        let planned = Planned {
-            plan: push_plan(),
-            revision: None,
-        };
-        let resolve = push::Resolve {
-            event: submission,
-            transaction: transaction(),
-            outcome: push::Outcome::Planned(Ok(Box::new(planned))),
-        };
-        push::Resolve::execute(ctx, resolve)?;
-        Ok::<_, Error>(submission)
+fn publish(
+    ctx: &mut Transaction<'_>,
+    repository: Uuid,
+    commit: String,
+    plan: Plan,
+) -> Result<Uuid> {
+    let submission = Uuid::now_v7();
+    let push = push::Push {
+        binding: Binding {
+            repository,
+            owner_epoch: 1,
+            actor: identity("pusher"),
+            submission,
+            fingerprint: ctx.executor.unwrap().automatic_policy().unwrap().enrollment,
+        },
+        origin: push::Origin {
+            plan: "e".repeat(64),
+            previous: None,
+            comparison: None,
+        },
+        reference: BRANCH.into(),
+        commit,
+        path: PATH.into(),
     };
+    push::reserve(ctx, &push)?;
+    push::published(ctx, push, transaction())?;
+    let planned = Planned {
+        plan,
+        revision: None,
+    };
+    let resolve = push::Resolve {
+        event: submission,
+        transaction: transaction(),
+        outcome: push::Outcome::Planned(Ok(Box::new(planned))),
+    };
+    push::Resolve::execute(ctx, resolve)?;
+    Ok(submission)
+}
+
+fn pushes(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let publish = |ctx: &mut Transaction<'_>| publish(ctx, repository, oid('a'), push_plan());
     let event = publish(ctx)?;
     let queued = receipt(ctx, event)?.run;
     assert!(rerun(ctx, &queued, push_plan())?.is_none());
@@ -554,11 +596,119 @@ fn refusals(ctx: &mut Transaction<'_>, workflow: Uuid) -> Result<()> {
     Ok(())
 }
 
+fn entry(ctx: &mut Transaction<'_>, run: &Run) -> Result<Entry> {
+    Ok(Lookup::execute(ctx, run.key.run)?.unwrap())
+}
+
+// Acknowledge the last delivery with the jobs that ActionRun has ready.
+fn report(ctx: &mut Transaction<'_>, run: &Run, ready: &[usize]) -> Result<()> {
+    let row = entry(ctx, run)?;
+    let demand = Demand {
+        key: run.key,
+        ready: ready.iter().copied().collect(),
+    };
+    let delivered = row.update.filter(|_| !row.pending);
+    let now = ctx.now_ms();
+    acknowledged(ctx, demand, now, delivered)
+}
+
+fn sandbox(ctx: &mut Transaction<'_>, run: &Run, job: usize, evidence: Evidence) -> Result<()> {
+    let assignment = Assignment {
+        run: run.clone(),
+        job,
+        executor: ctx.executor.unwrap().executor().into(),
+        manifest: "b".repeat(64),
+    };
+    let permit = ExecutorPermit {
+        assignment,
+        evidence,
+    };
+    ExecutorPermit::execute(ctx, permit)?;
+    Ok(())
+}
+
+fn launch(ctx: &mut Transaction<'_>, run: &Run, job: usize) -> Result<()> {
+    let permitted = entry(ctx, run)?.permitted;
+    granted(ctx, run.key, &permitted, ctx.now_ms())?;
+    sandbox(ctx, run, job, Evidence::Open)
+}
+
+fn retire(ctx: &mut Transaction<'_>, run: &Run, job: usize) -> Result<()> {
+    let gone = Evidence::OpenRefused(SandboxFailureKind::Refused);
+    sandbox(ctx, run, job, gone)
+}
+
+// A newer push waits for the run in progress and replaces the one that waited
+// before it. A pull request cancels that run but still waits for its sandbox.
+fn groups(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let push = |ctx: &mut Transaction<'_>, digit| {
+        let event = publish(ctx, repository, oid(digit), on_push(GROUPED))?;
+        let run = receipt(ctx, event)?.run;
+        report(ctx, &run, &[0])?;
+        Ok::<_, Error>(run)
+    };
+    let first = push(ctx, 'a')?;
+    launch(ctx, &first, 0)?;
+    let second = push(ctx, 'b')?;
+    let third = push(ctx, 'c')?;
+    assert_eq!(entry(ctx, &first)?.phase(), "executing");
+    let replaced = entry(ctx, &second)?.superseded_by();
+    assert_eq!(replaced, Some(third.key.run));
+    let row = entry(ctx, &third)?;
+    assert_eq!(row.behind(None), Some(first.key.run));
+    assert_eq!((row.phase(), row.permitted.len()), ("pending", 0));
+    retire(ctx, &first, 0)?;
+    Finish::execute(ctx, (first, "failure".into()))?;
+    launch(ctx, &third, 0)?;
+
+    let opened = open(ctx)?;
+    let event = latest(ctx, &opened)?;
+    admit(ctx, event, oid('d'), None, on_pull(GROUPED))?;
+    let newest = receipt(ctx, event)?.run;
+    report(ctx, &newest, &[0])?;
+    let replaced = entry(ctx, &third)?.superseded_by();
+    assert_eq!(replaced, Some(newest.key.run));
+    assert!(entry(ctx, &newest)?.permitted.is_empty());
+    retire(ctx, &third, 0)?;
+    Finish::execute(ctx, (third, "cancelled".into()))?;
+    launch(ctx, &newest, 0)
+}
+
+// The second leg becomes ready when the first one ends. It must not start,
+// or replace the first result, before that sandbox is gone.
+fn legs(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let event = publish(ctx, repository, oid('a'), on_push(SERIAL))?;
+    let run = receipt(ctx, event)?.run;
+    report(ctx, &run, &[0])?;
+    launch(ctx, &run, 0)?;
+    let mut row = entry(ctx, &run)?;
+    row.observe(ctx, 0, Change::Completed(Observation::default()))?;
+    ctx.put_document(&index(run.key.run), &row)?;
+    report(ctx, &run, &[1])?;
+    let row = entry(ctx, &run)?;
+    assert_eq!(row.behind(Some(1)), Some(run.key.run));
+    assert!(row.update.is_none() && row.permitted.is_empty());
+    retire(ctx, &run, 0)?;
+    launch(ctx, &run, 1)
+}
+
 #[derive(Deserialize, Serialize)]
 pub(in crate::cells::repository) enum Case {
     Reruns,
     Edits,
     Refusals,
+    Groups,
+    Legs,
+}
+
+impl Case {
+    fn source(&self) -> &'static str {
+        match self {
+            Self::Groups => GROUPED,
+            Self::Legs => SERIAL,
+            _ => PLAIN,
+        }
+    }
 }
 
 pub(in crate::cells::repository) struct Exercise;
@@ -590,6 +740,8 @@ impl Mutation for Exercise {
             }
             Case::Edits => edits(ctx)?,
             Case::Refusals => refusals(ctx, workflow)?,
+            Case::Groups => groups(ctx, repository)?,
+            Case::Legs => legs(ctx, repository)?,
         }
         // Discard the runs before their alarm can deliver them.
         Ok(MutationResult::Rejected(()))
@@ -600,20 +752,23 @@ async fn exercise(case: Case) {
     let local = tempfile::tempdir().unwrap();
     let repository = Uuid::now_v7();
     let digest = |plan: Plan| plan.digest().unwrap();
-    let options = crate::tests::actions::signed(
+    let source = case.source();
+    // Two slots prove that a run waits for its group and not for capacity.
+    let mut options = crate::tests::actions::signed(
         local.path(),
         &SigningKey::from_bytes(&[11; 32]),
         &SigningKey::from_bytes(&[13; 32]),
         json!({
-            "repository":repository,"owner_epoch":1,"plan_digest":digest(pull_plan()),
+            "repository":repository,"owner_epoch":1,"plan_digest":digest(on_pull(source)),"slots":2,
             "trusted_branch":{"reference":BRANCH,"path":PATH,"on_push":true,"on_pull_request":true,
-                "include_updates":true,"push_plan_digest":digest(push_plan()),
-                "merge_group_plan_digest":digest(group_plan())},
+                "include_updates":true,"push_plan_digest":digest(on_push(source)),
+                "merge_group_plan_digest":digest(on_group(source))},
             "image":format!("sha256:{}","5".repeat(64)),
             "fence_image":format!("sha256:{}","6".repeat(64)),
             "expires_ms":unix_now_ms().unwrap()+120_000
         }),
     );
+    options.slots = 2;
     let host = application::RepositoryHost {
         executor: Some(Arc::new(Enrollment::load(&options).await.unwrap())),
         node: application::OwnerNode {
@@ -657,4 +812,14 @@ async fn editing_a_pull_request_does_not_drop_its_next_run() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_event_explains_the_merge_gate_until_a_newer_one() {
     exercise(Case::Refusals).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_run_waits_for_its_group_unless_it_may_cancel() {
+    exercise(Case::Groups).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_serialized_leg_starts_after_the_previous_sandbox_is_gone() {
+    exercise(Case::Legs).await;
 }

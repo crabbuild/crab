@@ -2266,9 +2266,12 @@ never dispatches a workflow. The Repository
 reserves quota with the frozen intent. Only confirmation of the source
 transaction can convert that charge into a run and retryable start.
 The ActionRun owns the job
-rows, queue expiry and cancellation. Workflow and queued job concurrency
-replace pending group owners in the admission transaction. A job replacement
-cancels only the displaced matrix leg and records the replacing run.
+rows, queue expiry and cancellation. One run or queued job holds a
+concurrency group and the newest other claimant waits. A newer one replaces
+the waiting claimant in the admission transaction. It stops the holder
+only when its `cancel-in-progress` is true. The group passes on once the
+holder's sandbox retires. A job replacement cancels only the displaced
+matrix leg and records the replacing run.
 The planner freezes the inputs, event fields, conditions and expanded
 ranges of each dependency and matrix leg. Admission and cancellation
 walk the same graph in dependency order. Each reusable workflow applies

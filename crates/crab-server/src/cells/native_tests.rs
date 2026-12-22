@@ -711,8 +711,10 @@ jobs:
         deliver([0, 1].into()).await,
         Err(Error::RequestConflict)
     ));
-    let replace =
-        |group: &str| single.replace("work: {", &format!("work: {{concurrency: {group}, "));
+    let replace = |group: &str| {
+        let policy = format!("{{group: {group}, cancel-in-progress: true}}");
+        single.replace("work: {", &format!("work: {{concurrency: {policy}, "))
+    };
     let replacement = submit(client, repository, &replace("build-a")).await;
     // The queue has cancelled the leg but a restarted executor still owns it.
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -723,6 +725,13 @@ jobs:
     .await
     .unwrap();
     assert_eq!(lookup(client).await.executing, [0].into());
+    let row = client
+        .query::<Lookup>(repository, None, replacement.run.key.run)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(row.behind(Some(0)), Some(matrix.run.key.run));
     let active = async || {
         client
             .query::<Active>(repository, None, matrix.run.clone())
@@ -1576,7 +1585,7 @@ jobs:
     // Displace only the open leg. Its sibling needs the same parent's
     // catalog and the sole enrolled slot after the interrupted open.
     let replacement = submit(client, repository,
-        "on: workflow_dispatch\njobs: {work: {concurrency: build-a, runs-on: ubuntu-latest, steps: [{run: echo hi}]}}",
+        "on: workflow_dispatch\njobs: {work: {concurrency: {group: build-a, cancel-in-progress: true}, runs-on: ubuntu-latest, steps: [{run: echo hi}]}}",
     ).await;
     let sibling = tokio::time::timeout(Duration::from_secs(45), async {
         while let Some((names, state)) = witness.recv().await {

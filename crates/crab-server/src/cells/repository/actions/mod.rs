@@ -2,6 +2,7 @@
 pub(crate) mod cache;
 pub(crate) mod caches;
 pub(crate) mod gate;
+mod groups;
 pub(crate) mod permits;
 pub(crate) mod publication;
 pub(crate) mod pull;
@@ -15,7 +16,7 @@ pub(crate) mod skips;
 #[cfg(test)]
 pub(super) mod tests;
 
-use crate::actions::plan::Change;
+use crate::actions::plan::{Change, Concurrency};
 
 use super::checks::native;
 use super::collaboration::lifecycle::{
@@ -230,8 +231,8 @@ pub(crate) struct Entry {
     status: String,
     pub source: retention::Source,
     source_wake: Option<i64>,
-    groups: BTreeMap<String, Option<usize>>,
-    unclaimed: BTreeMap<usize, String>,
+    groups: Vec<groups::Claim>,
+    unclaimed: BTreeMap<usize, Concurrency>,
     waiting: BTreeSet<usize>,
     pub permitted: BTreeSet<usize>,
     pub executing: BTreeSet<usize>,
@@ -260,7 +261,7 @@ impl Entry {
             &self.status
         } else if self.cancelling() {
             "cancelling"
-        } else if self.pending {
+        } else if self.pending || self.behind(None).is_some() {
             "pending"
         } else if !self.executing.is_empty() {
             "executing"
@@ -312,41 +313,6 @@ impl Entry {
         self.arm_update(ctx)?;
         self.stop = Some(cause);
         self.update = Some(Scope::Workflow);
-        Ok(())
-    }
-
-    fn claim(&mut self, ctx: &mut Transaction<'_>, group: &str, job: Option<usize>) -> Result<()> {
-        let id = self.run.key.run;
-        let digest = blake3::hash(group.as_bytes());
-        let slot = format!("actions/v1/groups/{}/{digest}", self.run.owner_epoch);
-        if let Some(previous) = self.groups.insert(slot.clone(), job) {
-            // Matrix expansion order determines the last pending leg in this run.
-            self.displace(ctx, previous, id)?;
-        } else if let Some(old) = ctx.document::<Uuid>(&slot)? {
-            let mut prior =
-                Lookup::execute(ctx, old)?.ok_or(Error::Invalid("Missing group owner"))?;
-            let previous = prior
-                .groups
-                .remove(&slot)
-                .ok_or(Error::Invalid("Invalid group owner"))?;
-            prior.displace(ctx, previous, id)?;
-            ctx.put_document(&index(old), &prior)?;
-        }
-        ctx.put_document(&slot, &id)
-    }
-
-    fn displace(&mut self, ctx: &Transaction<'_>, job: Option<usize>, by: Uuid) -> Result<()> {
-        if self.finished() {
-            return Err(Error::Invalid("Terminal group owner"));
-        }
-        if self.stop.is_some() {
-            return Ok(());
-        }
-        if let Some(index) = job {
-            self.observe(ctx, index, Change::Replaced(by))?;
-        } else {
-            self.stop(ctx, Stop::Replacement(by))?;
-        }
         Ok(())
     }
 }
@@ -813,7 +779,7 @@ impl Admit {
             status: "queued".into(),
             source: retention::Source::Retained,
             source_wake: None,
-            groups: BTreeMap::new(),
+            groups: Vec::new(),
             unclaimed: BTreeMap::new(),
             waiting: BTreeSet::new(),
             permitted: BTreeSet::new(),
@@ -856,16 +822,18 @@ impl Admit {
         if let Some(policy) = &plan.concurrency
             && !plan.all_skipped()
         {
-            entry.claim(ctx, &policy.group, None)?;
+            entry.claim(ctx, policy, None)?;
         }
         // Only ready legs can displace pending work. A skipped job or a leg
         // still waiting for dependencies or max-parallel owns no queue slot.
+        // Nor does a run behind its own group. Two runs could otherwise each
+        // hold the group that the other needs.
         for (&i, policy) in &plan.job_groups {
             let state = states.get(i).ok_or(Error::Invalid("Invalid grouped job"))?;
-            if state == "queued" {
-                entry.claim(ctx, &policy.group, Some(i))?;
-            } else if state == "blocked" {
-                entry.unclaimed.insert(i, policy.group.clone());
+            if state == "queued" && entry.behind(None).is_none() {
+                entry.claim(ctx, policy, Some(i))?;
+            } else if matches!(state.as_str(), "queued" | "blocked") {
+                entry.unclaimed.insert(i, policy.clone());
             }
         }
         ctx.put_document(&index(id), &entry)?;
@@ -981,6 +949,7 @@ impl State {
         !row.finished()
             && row.stop.is_none()
             && row.update.is_none()
+            && row.behind(None).is_none()
             && row.run.queue_deadline_ms > now
             && self
                 .registry
@@ -1010,49 +979,55 @@ impl State {
         mut row: Entry,
         mut ready: BTreeSet<usize>,
     ) -> Result<()> {
-        let key = row.run.key;
-        if self.eligible(&row, ctx.now_ms()) {
-            for &i in &ready {
-                if let Some(group) = row.unclaimed.remove(&i) {
-                    row.claim(ctx, &group, Some(i))?;
-                }
-            }
-        }
-        // Terminal jobs release their group and lease even when a sibling
-        // remains queued. Capacity still counts a child awaiting retirement.
+        // Terminal jobs release their lease even when a sibling remains
+        // queued. Capacity still counts a child awaiting retirement.
         for job in row.leases.keys().copied().collect::<Vec<_>>() {
             if !ready.contains(&job) {
                 row.clear_lease(ctx, job)?;
             }
         }
-        for (slot, job) in &row.groups {
-            if job.is_some_and(|i| !ready.contains(&i)) {
-                if ctx.document::<Uuid>(slot)? != Some(key.run) {
-                    return Err(Error::RequestConflict);
-                }
-                ctx.delete_document(slot)?;
-            }
-        }
-        row.groups
-            .retain(|_, job| job.is_none_or(|i| ready.contains(&i)));
         let previous = row.permitted.union(&row.executing).count();
         row.permitted.retain(|job| ready.remove(job));
         let retained = row.permitted.union(&row.executing).count();
         self.release(&row.run, previous - retained)?;
         row.waiting = ready;
-        let eligible = self.eligible(&row, ctx.now_ms());
         // An update may have preempted delivery of surviving reservations.
-        if eligible && !row.permitted.is_empty() {
+        if self.eligible(&row, ctx.now_ms()) && !row.permitted.is_empty() {
             row.arm_grant(ctx, ctx.now_ms())?;
         }
-        if row.waiting.is_empty() || !eligible {
+        self.settle(ctx, row)
+    }
+
+    // Hand over the groups of ended work, then fill the free capacity. Save
+    // this row before a promoted run claims a group that it still holds.
+    fn settle(&mut self, ctx: &mut Transaction<'_>, mut row: Entry) -> Result<()> {
+        let promoted = row.leave(ctx)?;
+        self.advance(ctx, row)?;
+        for id in promoted {
+            let next = Lookup::execute(ctx, id)?.ok_or(Error::Invalid("Missing group member"))?;
+            // Its start acknowledgement reports what is ready.
+            if !next.pending {
+                self.advance(ctx, next)?;
+            }
+        }
+        self.refill(ctx)
+    }
+
+    fn advance(&mut self, ctx: &Transaction<'_>, mut row: Entry) -> Result<()> {
+        if self.eligible(&row, ctx.now_ms()) {
+            for i in row.waiting.clone() {
+                if let Some(policy) = row.unclaimed.remove(&i) {
+                    row.claim(ctx, &policy, Some(i))?;
+                }
+            }
+        }
+        let key = row.run.key;
+        if row.grantable().is_none() || !self.eligible(&row, ctx.now_ms()) {
             self.waiters.retain(|k| *k != key);
         } else if !self.waiters.contains(&key) {
             self.waiters.push_back(key);
         }
-        ctx.put_document(&index(key.run), &row)?;
-
-        self.refill(ctx)
+        ctx.put_document(&index(key.run), &row)
     }
 
     fn refill(&mut self, ctx: &mut Transaction<'_>) -> Result<()> {
@@ -1065,9 +1040,12 @@ impl State {
             let mut candidate = Lookup::execute(ctx, next.run)?
                 .filter(|entry| entry.run.key == next)
                 .ok_or(Error::Invalid("Missing Actions waiter"))?;
-            if !self.eligible(&candidate, ctx.now_ms()) {
+            let Some(job) = candidate
+                .grantable()
+                .filter(|_| self.eligible(&candidate, ctx.now_ms()))
+            else {
                 continue;
-            }
+            };
             // Planning-only grants consume queue capacity but never open a
             // sandbox. Charge enrolled grants until both owners release them.
             if candidate.run.enrollment.is_some() {
@@ -1083,16 +1061,13 @@ impl State {
                 }
                 self.enrolled += 1;
             }
-            let job = candidate
-                .waiting
-                .pop_first()
-                .ok_or(Error::Invalid("Empty Actions waiter"))?;
+            candidate.waiting.remove(&job);
             if !candidate.permitted.insert(job) {
                 return Err(Error::Invalid("Duplicate Actions permit"));
             }
             self.occupied += 1;
             candidate.arm_grant(ctx, ctx.now_ms())?;
-            if !candidate.waiting.is_empty() {
+            if candidate.grantable().is_some() {
                 self.waiters.push_back(next);
             }
             ctx.put_document(&index(next.run), &candidate)?;
@@ -1223,15 +1198,6 @@ impl Mutation for Finish {
                 .queued
                 .checked_sub(1)
                 .ok_or(Error::Invalid("Actions quota underflow"))?;
-            // Displacement removed the old owner's claim in the same
-            // transaction that replaced it. Only release surviving claims.
-            for slot in entry.groups.keys() {
-                if ctx.document::<Uuid>(slot)? != Some(run.key.run) {
-                    return Err(Error::Invalid("Group ownership changed"));
-                }
-                ctx.delete_document(slot)?;
-            }
-            entry.groups.clear();
             if let Some(number) = entry.check {
                 // An old run can finish after cancellation, grant expiry or
                 // path reuse. Preserve its outcome without publishing success.

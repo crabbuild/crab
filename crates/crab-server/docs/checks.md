@@ -852,8 +852,9 @@ A planning rejection returns 422 with `path`, `reason`, `remediation` and
 
 HTTP 202 records the intent. Read `run.key.run` from the response and poll
 `GET /api/repos/{owner}/{name}/actions/runs/{run}`. During durable delivery
-the status is `pending`. Once stored, the run shows queued, blocked and
-skipped jobs with their dependencies. If every job is skipped, the run
+the status is `pending`. A run that waits for its
+[concurrency group](#concurrency) is `pending` too. Once stored, the run
+shows queued, blocked and skipped jobs with their dependencies. If every job is skipped, the run
 concludes as `invalid_workflow` and releases its queue slot through the
 terminal receipt. It cannot displace an existing concurrency group owner.
 
@@ -1251,13 +1252,30 @@ Group names are case-insensitive across workflows in the same repository
 and ownership epoch. Include the workflow name to keep distinct workflows
 in separate groups.
 
-With the default `queue: single`, a new admission replaces the group's
-older pending run even when `cancel-in-progress` is false. Poll the
-older run for `superseded_by` and `cancelling`, then `cancelled` once its
-slot is released. A timeout that committed first remains `timed_out`.
-Retrying a submission does not claim the group again. The planner freezes
-a boolean or boolean expression for `cancel-in-progress`, but no jobs
-can start yet.
+With the default `queue: single`, one run or job holds a group and at most
+one other waits for it. The newer run's `cancel-in-progress` decides what
+happens to an older one.
+
+| The older run or job | `false` (default) | `true` |
+| --- | --- | --- |
+| Holds the group | Finishes first | Is cancelled |
+| Waits for the group | Is replaced | Is replaced |
+
+In every case the next run starts only after the holder's sandbox is gone,
+so two deployments in the same group never overlap. A holder with nothing
+running that the enrolled executor cannot start, such as a planning-only
+run, always gives way.
+
+A waiting run is `pending` and names the holder in `waiting_for`. For job
+groups, `waiting_jobs` maps each waiting job to the run that holds its
+group. A run that waits for its workflow group claims no job group yet.
+Waiting does not extend the [queue deadline](#queue-a-manual-run-for-planning), so use
+`cancel-in-progress: true` for runs that take most of an hour.
+
+Poll a replaced run for `superseded_by` and `cancelling`, then `cancelled`
+once its slot is released. A timeout that committed first remains
+`timed_out`. Retrying a submission does not claim the group again. The
+planner freezes a boolean or boolean expression for `cancel-in-progress`.
 
 Job groups also accept matrix values, for example
 `concurrency: build-${{ matrix.variant }}`. Only queued jobs take a slot.
@@ -1268,8 +1286,10 @@ Only then does it claim its concurrency group. When all
 prerequisites have been cancelled or skipped, jobs that require implicit
 success are skipped, including dependent local workflow calls. If no work
 remains, the run concludes as `cancelled`. Explicit status checks such as
-`always()` are evaluated again once prerequisites settle. If multiple
-queued legs claim the same group, the last one in expansion order stays queued.
+`always()` are evaluated again once prerequisites settle. If several ready
+legs share a group, the first runs, the last one in expansion order waits
+and those between are cancelled. With `cancel-in-progress: true`, or
+without an approved executor, only the last one stays queued.
 Use different groups for a workflow and its jobs. A collision within that
 run, concurrency on a reusable workflow call or called workflow root, and
 `queue: max` are rejected.

@@ -42,10 +42,10 @@ pub(crate) struct Plan {
     groups: Vec<schedule::Group>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Concurrency {
     pub group: String,
-    cancel_in_progress: bool,
+    pub cancel_in_progress: bool,
 }
 
 impl Plan {
