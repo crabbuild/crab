@@ -1,18 +1,24 @@
-//! Derive private capture edits from an authenticated public push.
-use super::{Result, publish::Publication};
+//! Derive private capture edits from an authenticated public branch update.
+use super::{ReceiveError, Result, publish::Publication};
 use crate::{
     auth::Principal,
     cells::{
+        Error as CellError,
+        application::Read,
         directory::IdentityKey,
-        repository::actions::{
-            Binding,
-            push::{Comparison, Origin, Policy, Push},
+        repository::{
+            actions::{
+                Binding, GetState,
+                push::{Comparison, Origin, Policy, Push, QueueFull},
+            },
+            collaboration::lifecycle::LifecycleStatus,
         },
     },
     repository::Repository,
     server::Server,
 };
 use crab_git::receive_plan::RefUpdate;
+use crab_metadata::capsule_protocol::CapsuleRefEdit;
 use uuid::Uuid;
 
 // A plan contains at most one update per full ref. Use the name rather
@@ -25,7 +31,7 @@ fn event(repository: Uuid, plan: &str, reference: &str) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
-pub(super) fn capture(
+pub(super) async fn capture(
     server: &Server,
     repo: &Repository,
     principal: &Principal,
@@ -40,10 +46,6 @@ pub(super) fn capture(
         || repo.id != policy.repository
         || repo.ownership_epoch != policy.epoch
         || principal.import_grant().is_some()
-        || !matches!(
-            publication,
-            Publication::NativePush | Publication::FileCommand(_)
-        )
         || crate::cells::unix_now_ms().map_err(crate::Error::from)? >= policy.expires_ms
     {
         return Ok(None);
@@ -57,7 +59,14 @@ pub(super) fn capture(
     let Some(target) = update.new else {
         return Ok(None);
     };
-    let actor = principal.identity().ok_or(super::ReceiveError::Forbidden)?;
+    let actor = principal.identity().ok_or(ReceiveError::Forbidden)?;
+    // Pull request events also need this state and start no run without it.
+    // Refusing here would stop every update of the branch, merges included,
+    // until an operator prepares the repository.
+    if ask::<GetState>(server, repo).await? != LifecycleStatus::Ready {
+        tracing::warn!(repository = %repo.id, reference = %update.name, "Branch update starts no workflow run until an operator prepares the Actions state");
+        return Ok(None);
+    }
     Ok(Some(Box::new(Push {
         binding: Binding {
             repository: repo.id,
@@ -77,7 +86,32 @@ pub(super) fn capture(
         reference: update.name.clone(),
         commit: target.to_string(),
         path: policy.path.clone(),
+        // These two report a refusal to the author of the change. A merge or
+        // another command would stay unfinished if its run could refuse it.
+        refusable: matches!(
+            publication,
+            Publication::NativePush | Publication::FileCommand(_)
+        ),
     })))
+}
+
+async fn ask<R: Read<Input = ()>>(server: &Server, repo: &Repository) -> Result<R::Output> {
+    let cells = server.cells().ok_or(CellError::Unavailable);
+    let answer = cells
+        .map_err(super::fence::authority)?
+        .query::<R>(repo.id, None, ())
+        .await
+        .map_err(super::fence::authority)?;
+    Ok(answer.output)
+}
+
+// The publication decision checks the queue again, but only this refusal can
+// name the reason. It also comes before the upload.
+pub(super) async fn check_queue(server: &Server, repo: &Repository, push: &Push) -> Result<()> {
+    if push.refusable && ask::<QueueFull>(server, repo).await? {
+        return Err(ReceiveError::ActionsQueueFull);
+    }
+    Ok(())
 }
 
 // Group commits and pull request capture must agree on this policy. A push
@@ -152,59 +186,52 @@ pub(super) fn roots(
         .collect()
 }
 
-// User commands still require an exact receipt. Only the complete set
-// derived from a branch in this same plan can accompany them.
-pub(super) fn has_capture(
+/// Returns the edits that a command asked for. A trusted branch update also
+/// creates the private roots of its push event. Private refs that this plan
+/// does not derive from its own branch stay, so no command matches them.
+pub(crate) fn requested_edits<'a>(
     repository: Uuid,
     plan: &str,
-    updates: &[RefUpdate],
-    edits: &[crab_metadata::capsule_protocol::CapsuleRefEdit],
-) -> bool {
-    if !(2..=3).contains(&edits.len().saturating_sub(updates.len()))
-        || updates
-            .iter()
-            .any(|u| crate::git::actions_event_ref(&u.name))
-    {
-        return false;
-    }
-    let hidden: Vec<_> = edits
+    edits: &'a [CapsuleRefEdit],
+) -> Vec<&'a CapsuleRefEdit> {
+    let (private, public): (Vec<_>, Vec<_>) = edits
         .iter()
-        .filter(|e| crate::git::actions_event_ref(e.ref_name()))
-        .collect();
-    hidden.len() + updates.len() == edits.len()
-        && updates.iter().any(|u| {
-            let Some(target) = u
-                .new
-                .filter(|_| u.name.starts_with("refs/heads/") && u.old != u.new)
-            else {
-                return false;
-            };
-            let id = event(repository, plan, &u.name);
-            let expected = roots(id, target, u.old);
-            expected.len() == hidden.len()
-                && expected.iter().all(|root| {
-                    let oid = root.new.map(|id| id.to_string());
-                    hidden.iter().any(|e| {
-                        e.ref_name() == root.name
-                            && e.expected_old().is_none()
-                            && e.new_oid() == oid.as_deref()
-                    })
+        .partition(|edit| crate::git::actions_event_ref(edit.ref_name()));
+    let parse = |oid: &str| gix_hash::ObjectId::from_hex(oid.as_bytes()).ok();
+    let captured = public.iter().any(|edit| {
+        let name = edit.ref_name();
+        let Some(target) = edit
+            .new_oid()
+            .filter(|new| name.starts_with("refs/heads/") && edit.expected_old() != Some(*new))
+            .and_then(parse)
+        else {
+            return false;
+        };
+        let previous = edit.expected_old().and_then(parse);
+        let expected = roots(event(repository, plan, name), target, previous);
+        expected.len() == private.len()
+            && expected.iter().all(|root| {
+                let oid = root.new.map(|id| id.to_string());
+                private.iter().any(|e| {
+                    e.ref_name() == root.name
+                        && e.expected_old().is_none()
+                        && e.new_oid() == oid.as_deref()
                 })
-        })
+            })
+    });
+    if captured {
+        public
+    } else {
+        edits.iter().collect()
+    }
 }
 
 #[test]
 fn only_the_matching_new_immutable_roots_can_accompany_a_public_receipt() {
-    use crab_metadata::capsule_protocol::CapsuleRefEdit;
     let repository = Uuid::now_v7();
     let plan = "1".repeat(64);
     let reference = "refs/heads/main";
     let after = "a".repeat(40);
-    let update = RefUpdate {
-        name: reference.into(),
-        old: None,
-        new: Some(gix_hash::ObjectId::from_hex(after.as_bytes()).unwrap()),
-    };
     let id = event(repository, &plan, reference);
     let root = |kind: &str, target: &str, old: Option<String>| {
         CapsuleRefEdit::new(
@@ -214,31 +241,35 @@ fn only_the_matching_new_immutable_roots_can_accompany_a_public_receipt() {
             None,
         )
     };
-    let branch = CapsuleRefEdit::new(reference, None, Some(after.clone()), None);
+    let branch = |old| CapsuleRefEdit::new(reference, old, Some(after.clone()), None);
+    let only_branch = |repository, plan: &str, edits: &[CapsuleRefEdit]| {
+        let requested = requested_edits(repository, plan, edits);
+        // Anything else keeps every edit, so that no command matches.
+        assert!(requested.len() == 1 || requested.len() == edits.len());
+        requested.len() == 1 && requested[0].ref_name() == reference
+    };
     let mut edits = vec![
-        branch,
+        branch(None),
         root("source", &after, None),
         root("definition", &after, None),
     ];
-    let mut updates = [update];
-    assert!(has_capture(repository, &plan, &updates, &edits));
-    assert!(!has_capture(Uuid::now_v7(), &plan, &updates, &edits));
-    assert!(!has_capture(repository, &"2".repeat(64), &updates, &edits));
-    assert!(!has_capture(repository, &plan, &updates, &edits[..2]));
+    assert!(only_branch(repository, &plan, &edits));
+    assert!(!only_branch(Uuid::now_v7(), &plan, &edits));
+    assert!(!only_branch(repository, &"2".repeat(64), &edits));
+    assert!(!only_branch(repository, &plan, &edits[..2]));
     let before = "d".repeat(40);
-    updates[0].old = Some(gix_hash::ObjectId::from_hex(before.as_bytes()).unwrap());
-    edits[0] = CapsuleRefEdit::new(reference, Some(before.clone()), Some(after.clone()), None);
-    assert!(!has_capture(repository, &plan, &updates, &edits));
+    edits[0] = branch(Some(before.clone()));
+    assert!(!only_branch(repository, &plan, &edits));
     edits.push(root("before", &after, None));
-    assert!(!has_capture(repository, &plan, &updates, &edits));
+    assert!(!only_branch(repository, &plan, &edits));
     edits[3] = root("before", &before, None);
-    assert!(has_capture(repository, &plan, &updates, &edits));
+    assert!(only_branch(repository, &plan, &edits));
     for other in [
         root("other", &after, None),
         root("definition", &"b".repeat(40), None),
         root("definition", &after, Some("c".repeat(40))),
     ] {
         edits[2] = other;
-        assert!(!has_capture(repository, &plan, &updates, &edits));
+        assert!(!only_branch(repository, &plan, &edits));
     }
 }

@@ -380,6 +380,8 @@ impl Harness {
         store: Store,
         configure: impl FnOnce(Uuid, u32) -> crate::ActionsExecutorConfig + Send + 'static,
     ) -> Self {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [42_u8; 32]).unwrap();
         Self::configured(
             false,
             false,
@@ -390,6 +392,7 @@ impl Harness {
             "actions",
             Some(TestAuthFiles {
                 executor: Some(Box::new(configure)),
+                state_key: Some(file.path().to_owned()),
                 ..Default::default()
             }),
             None,

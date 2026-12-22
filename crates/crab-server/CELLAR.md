@@ -304,6 +304,10 @@ or removing the profile. Never give a job the Docker socket or host keys.
    `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_push":true}`.
    Only use this for a workflow present on the default branch. It selects
    one workflow and one branch. It cannot approve manual submissions.
+   Merging a pull request into that branch also starts the workflow, even
+   if the commits come from a fork. A repository from before native Actions
+   starts no automatic runs until you
+   [prepare its state](docs/checks.md#queue-a-manual-run-for-planning).
    Omitting both automatic triggers leaves the branch policy manual. For a workflow
    with `paths` or `paths-ignore`, include a matching `changed_paths`
    list in the preview. Automatic runs derive the actual paths from Git.

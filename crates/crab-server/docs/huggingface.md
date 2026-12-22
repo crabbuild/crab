@@ -282,7 +282,8 @@ Hub writes reserve memory before reading their request bodies. The budget
 is a third of effective process memory, capped at 4 GiB. A request that
 exceeds the node's available per-request limit receives HTTP 413.
 
-A busy node returns HTTP 503 and `Retry-After`. Commits hold their reservation and
+A busy node returns HTTP 503 and `Retry-After`. So does a repository with a
+[full Actions queue](checks.md#trusted-branch-pushes). Commits hold their reservation and
 staging through publication, including after the client disconnects.
 Package registry uploads reserve from the same budget and are refused the
 same way.

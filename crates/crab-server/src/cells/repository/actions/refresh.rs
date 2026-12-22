@@ -398,7 +398,7 @@ impl Mutation for Advance {
                 if covered(ctx, sweep.id, hit.number)? {
                     continue;
                 }
-                if state(ctx)?.is_some_and(|s| s.queued >= 100) {
+                if state(ctx)?.is_some_and(|s| s.queued >= MAX_QUEUED) {
                     // Retry this page. Already reserved heads carry its sweep ID.
                     sweep.at = ctx.now_ms().saturating_add(30_000);
                     ctx.put_document(SWEEP, &sweep)?;

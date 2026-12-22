@@ -192,14 +192,13 @@ fn publish(
     Ok(event)
 }
 
-fn announce(ctx: &mut Transaction<'_>, repository: Uuid, commit: String) -> Result<Uuid> {
-    let submission = Uuid::now_v7();
-    let push = push::Push {
+fn updated(ctx: &Transaction<'_>, repository: Uuid, commit: String) -> push::Push {
+    push::Push {
         binding: Binding {
             repository,
             owner_epoch: 1,
             actor: identity("pusher"),
-            submission,
+            submission: Uuid::now_v7(),
             fingerprint: ctx.executor.unwrap().automatic_policy().unwrap().enrollment,
         },
         origin: push::Origin {
@@ -210,10 +209,16 @@ fn announce(ctx: &mut Transaction<'_>, repository: Uuid, commit: String) -> Resu
         reference: BRANCH.into(),
         commit,
         path: PATH.into(),
-    };
-    push::reserve(ctx, &push)?;
+        refusable: true,
+    }
+}
+
+fn announce(ctx: &mut Transaction<'_>, repository: Uuid, commit: String) -> Result<Uuid> {
+    let push = updated(ctx, repository, commit);
+    let event = push.binding.submission;
+    assert!(push::reserve(ctx, &push)?);
     push::published(ctx, push, transaction())?;
-    Ok(submission)
+    Ok(event)
 }
 
 fn start(ctx: &mut Transaction<'_>, event: Uuid, plan: Plan) -> Result<()> {
@@ -583,6 +588,12 @@ fn absent(
     Ok(())
 }
 
+fn fill(ctx: &Transaction<'_>, queued: u32) -> Result<()> {
+    let mut ledger = state(ctx)?.unwrap();
+    ledger.queued = queued;
+    ctx.put_document(STATE, &ledger)
+}
+
 // Each event finds tips that moved before it was recorded. Only the newest
 // one follows them, and a sweep must not schedule the same tips again.
 fn moves(ctx: &mut Transaction<'_>) -> Result<()> {
@@ -731,17 +742,12 @@ fn refusals(ctx: &mut Transaction<'_>, workflow: Uuid) -> Result<()> {
 
     // A full queue refuses the next head while a base sweep is running. The
     // sweep must still schedule the pull request once the queue has room.
-    let fill = |ctx: &Transaction<'_>, queued| {
-        let mut ledger = state(ctx)?.unwrap();
-        ledger.queued = queued;
-        ctx.put_document(STATE, &ledger)
-    };
     let push = capture(ctx, 'f', None)?;
     refresh::published(ctx, push, &transaction())?;
-    fill(ctx, 100)?;
+    fill(ctx, MAX_QUEUED)?;
     let push = capture(ctx, 'f', Some('d'))?;
     refresh::published(ctx, push, &transaction())?;
-    let expected = "No workflow run: the repository queue is full. Wait for queued runs or cancel some, then update the pull request again.";
+    let expected = "No workflow run: the repository queue is full. Wait for queued runs or cancel some, then update the branch or pull request again.";
     assert_eq!(blocked(ctx)?, expected);
     fill(ctx, 0)?;
     let page = page(ctx)?;
@@ -949,6 +955,52 @@ fn approved(ctx: &mut Transaction<'_>) -> Result<()> {
     assert!(paused(ctx)?);
     open(ctx)?;
     assert_eq!(deadline(ctx)?, Some(ctx.now_ms()));
+    Ok(())
+}
+
+// A full queue refuses a push. A merge only loses its run, and holds one more
+// slot until its private refs are gone.
+fn overflow(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    fill(ctx, MAX_QUEUED)?;
+    let push = updated(ctx, repository, oid('a'));
+    assert!(!push::reserve(ctx, &push)?);
+    let merge = push::Push {
+        refusable: false,
+        ..push
+    };
+    let event = merge.binding.submission;
+    assert!(push::reserve(ctx, &merge)?);
+    push::published(ctx, merge, transaction())?;
+    start(ctx, event, push_plan())?;
+    assert!(ctx.document::<Saved>(&automatic_receipt(event))?.is_none());
+    assert_eq!(state(ctx)?.unwrap().queued, MAX_QUEUED + 1);
+    let skips = skips::List::execute(ctx, 1)?;
+    assert!(matches!(&skips[..], [skip] if skip.event == event
+        && matches!(skip.reason, skips::Reason::QueueFull)));
+    let removed = push::Resolve {
+        event,
+        transaction: transaction(),
+        outcome: push::Outcome::Removed(transaction()),
+    };
+    push::Resolve::execute(ctx, removed)?;
+    assert_eq!(state(ctx)?.unwrap().queued, MAX_QUEUED);
+    Ok(())
+}
+
+// The approval can change between the merge and its publication decision.
+fn unapproved(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let mut merge = updated(ctx, repository, oid('a'));
+    merge.binding.fingerprint = "f".repeat(64);
+    assert!(!push::reserve(ctx, &merge)?);
+    merge.refusable = false;
+    let event = merge.binding.submission;
+    assert!(push::reserve(ctx, &merge)?);
+    push::published(ctx, merge, transaction())?;
+    start(ctx, event, push_plan())?;
+    assert!(ctx.document::<Saved>(&automatic_receipt(event))?.is_none());
+    let skips = skips::List::execute(ctx, 1)?;
+    assert!(matches!(&skips[..], [skip] if skip.event == event
+        && matches!(skip.reason, skips::Reason::Unapproved)));
     Ok(())
 }
 
@@ -1200,6 +1252,8 @@ pub(in crate::cells::repository) enum Case {
     Deleted,
     Unregistered,
     Approved,
+    Overflow,
+    Unapproved,
 }
 
 impl Case {
@@ -1254,9 +1308,30 @@ impl Mutation for Exercise {
             Case::Deleted => deleted(ctx, repository)?,
             Case::Unregistered => unregistered(ctx)?,
             Case::Approved => approved(ctx)?,
+            Case::Overflow => overflow(ctx, repository)?,
+            Case::Unapproved => unapproved(ctx, repository)?,
         }
         // Discard the runs before their alarm can deliver them.
         Ok(MutationResult::Rejected(()))
+    }
+}
+
+/// Lets an HTTP test meet a full queue without a hundred real events. `None`
+/// leaves a repository that no operator has prepared.
+pub(crate) struct SetQueue;
+
+impl Mutation for SetQueue {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 65_526;
+    type Input = Option<u32>;
+    type Output = ();
+
+    fn execute(ctx: &mut Transaction<'_>, queued: Self::Input) -> Result<MutationResult<()>> {
+        match queued {
+            Some(queued) => fill(ctx, queued)?,
+            None => assert!(ctx.delete_document(STATE)?),
+        }
+        Ok(MutationResult::Success(()))
     }
 }
 
@@ -1385,6 +1460,16 @@ async fn a_deletion_ends_a_refresh_that_no_registry_can_pause() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approved_event_resumes_a_cell_that_missed_its_restore() {
     exercise(Case::Approved).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_loses_only_its_run_when_the_queue_is_full() {
+    exercise(Case::Overflow).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_loses_only_its_run_without_an_approval() {
+    exercise(Case::Unapproved).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

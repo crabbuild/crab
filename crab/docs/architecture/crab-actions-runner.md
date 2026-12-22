@@ -365,7 +365,8 @@ disabled Actions, or absent runner capacity can silently count as success.
 ### Trigger transport boundary
 
 Automatic push events cover publications mediated by `crab-server`: HTTP Git,
-browser edits, catalog S3 writes and SDK Git pushes using that HTTP endpoint.
+browser edits, catalog S3 writes, pull request merges and SDK Git pushes using
+that HTTP endpoint.
 Direct object-store SDK mutations and `crab://` publication bypass the server
 admission boundary. They do not have a guaranteed native push event in this
 release. Imports/mirror backfills do not launch historical CI runs.
@@ -4902,7 +4903,9 @@ retirement. Each request uses the existing authorized Repository and
 ActionRun reads. It adds no Git object lookups or background scans.
 
 [Trusted branch pushes](../../../crates/crab-server/docs/checks.md#trusted-branch-pushes)
-opt in through an expiring signed approval. The publication decision
+opt in through an expiring signed approval. Every publication that moves
+the branch is captured, including a merge by hand, auto-merge or the
+queue. Only imports and mirror syncs are not. The publication decision
 reserves one queue slot. The immutable Git plan and full ref determine
 the event ID. All private roots accompany the public update in a single
 Capsule transaction. After workflow identity tracking, retiring the
@@ -4913,6 +4916,34 @@ within the normal Git read budgets. Idle repositories incur no additional
 object-store polling. A rejected plan enters durable cleanup before a
 second Git transaction removes all event roots. Only a confirmed removal
 releases the reservation. Admitted runs use ordinary source expiry.
+
+A full queue refuses a Git push or file edit before Crab stores its pack,
+and its author sees the reason. The decision checks the queue and the
+approval again. A refusal there releases the garbage collection pins of the
+publication. Its author only learns that the push could not finish and sees
+the reason on a retry. Other commands store their result before they publish,
+so a refusal would leave a merge that nobody can finish. Neither check stops
+them. If the queue is full, the event records `queue_full` and holds one
+extra slot until its private refs are gone.
+
+A repository from before native Actions needs its state prepared by an
+operator. Until then, updates of the approved branch complete without an
+event and the server logs a warning. No writer could repair a refusal.
+
+On 2026-12-22 a local test merged four one-file pull requests through HTTP
+into an in-memory store. Two went into the approved branch and two into
+another one. The averages count from the merge request until four seconds
+after the merge or, for the approved branch, after the end of its run. That
+includes the test's polling, at three GETs and two HEADs per poll. The run
+had one skipped job. Four idle seconds made no requests.
+
+| Merged into | GET (range subset) | HEAD | PUT | LIST | DELETE | Bytes read | Bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Another branch | 360 (150) | 19 | 58 | 20 | 2 | 446,841 | 37,328 |
+| The approved branch | 624 (286) | 25 | 71 | 25 | 2 | 823,221 | 49,075 |
+
+Each merge into the approved branch may use at most 2,048 combined GETs and
+HEADs, 160 PUTs, 64 LISTs and 16 DELETEs until its run has ended.
 
 Each replacement adds one private ref to the existing lease, publication
 and retirement operations. A rewrite can retain the old history for the
@@ -5166,8 +5197,8 @@ bridges on a normal restart. Full disk pressure and overlapping retained
 output readers on this profile still need qualification.
 
 - Qualify publication across the hosted writers. Cover
-  stock HTTP Git, browser, S3 and hosted SDK publication through their shared
-  owner. Exercise multi-page PR refresh under repeated owner loss.
+  stock HTTP Git, browser, S3, merge and hosted SDK publication through their
+  shared owner. Exercise multi-page PR refresh under repeated owner loss.
 - Exercise native workflow revocation, policy sweeps and ambiguous
   publication across host loss. Preserve the separate candidate proof
   through final Git publication and qualify concurrent required workflows.

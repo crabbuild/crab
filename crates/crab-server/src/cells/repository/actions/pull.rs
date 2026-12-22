@@ -189,7 +189,7 @@ pub(super) fn reserve(
     };
     let id = Uuid::now_v7();
     // Advisory admission must never make an overloaded runner block PR creation.
-    if ledger.queued >= 100 {
+    if ledger.queued >= MAX_QUEUED {
         // The merge queue worker requests a missing candidate again by itself.
         // Any other event replaces the old result. Its missing sweep mark lets
         // a running base sweep still schedule this pull request.

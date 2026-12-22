@@ -261,6 +261,11 @@ impl IntoResponse for Error {
                 "busy",
                 "Git writes are busy; retry shortly",
             ),
+            Self::Receive(error) if matches!(error.as_ref(), ReceiveError::ActionsQueueFull) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "workflow_queue_full",
+                receive::ACTIONS_QUEUE_FULL,
+            ),
             Self::Receive(error)
                 if matches!(
                     error.as_ref(),

@@ -480,6 +480,15 @@ pub(crate) async fn with_http_token(
     credential: &str,
     args: &[&str],
 ) -> bool {
+    let output = output_with_http_token(workspace, credential, args).await;
+    output.status.success()
+}
+
+pub(crate) async fn output_with_http_token(
+    workspace: &std::path::Path,
+    credential: &str,
+    args: &[&str],
+) -> Output {
     tokio::process::Command::new("git")
         .current_dir(workspace)
         .args(args)
@@ -503,6 +512,4 @@ pub(crate) async fn with_http_token(
         .output()
         .await
         .unwrap()
-        .status
-        .success()
 }

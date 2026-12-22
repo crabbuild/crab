@@ -846,6 +846,9 @@ pub(super) fn publication_failure(error: &ReceiveError) -> CatalogError {
         ReceiveError::Busy | ReceiveError::Staging(crate::local_disk::Error::Busy(_)) => {
             CatalogError::Unavailable("Git writes are busy; retry shortly".to_owned())
         }
+        ReceiveError::ActionsQueueFull => {
+            CatalogError::Unavailable(receive::ACTIONS_QUEUE_FULL.to_owned())
+        }
         ReceiveError::Coordination(
             crab_coordination::CoordinationError::PushLockHeld { .. }
             | crab_coordination::CoordinationError::GcFenceHeld { .. },

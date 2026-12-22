@@ -641,17 +641,7 @@ pub(super) async fn stage(
         &digest,
         input.request_id.as_bytes(),
     ));
-    if let Some(receipt) = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
-        &repo.store,
-        &repo.layout,
-        &plan_id,
-    )
-    .await
-    .map_err(|error| merge::map_receive(error.into()))?
-    {
-        let [edit] = receipt.transaction().edits() else {
-            return Err(Error::CellContract("Unexpected merge candidate receipt"));
-        };
+    if let Some(edit) = super::git::committed_edit(repo, &plan_id).await? {
         let commit = edit
             .new_oid()
             .filter(|_| {

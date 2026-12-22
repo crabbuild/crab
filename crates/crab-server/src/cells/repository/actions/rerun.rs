@@ -117,7 +117,7 @@ impl Mutation for Rerun {
         }) {
             return conflict();
         }
-        if ledger.queued >= 100 {
+        if ledger.queued >= MAX_QUEUED {
             return Ok(MutationResult::Rejected(Decision::Full));
         }
         run.key.attempt = previous

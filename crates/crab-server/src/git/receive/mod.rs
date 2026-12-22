@@ -29,6 +29,7 @@ mod fork_sync;
 mod publish;
 mod push_attribution;
 mod recent_pushes;
+pub(crate) use action_push::requested_edits;
 pub(crate) use fork_sync::{merge_fork_head, synchronize_fork};
 pub(crate) use publish::file_command_committed;
 pub(crate) use publish::{ActionSource, repository_options};
@@ -41,6 +42,8 @@ pub(crate) const INITIAL_RECEIVE_RESERVATION: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) const IMPORT_RECEIVE_INITIAL_RESERVATION: u64 = 64 * 1024 * 1024;
 pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(30 * 60);
 pub(crate) const MAX_POINTER_DEPENDENCIES: usize = 1024;
+pub(crate) const ACTIONS_QUEUE_FULL: &str =
+    "The Actions queue is full; retry after some workflow runs finish or are cancelled";
 pub(crate) const READ_ONLY_MIRROR: &str =
     "This repository is a read-only mirror; its branches and tags follow the upstream";
 const REF_UPDATE_BUDGET: Duration = Duration::from_secs(30);
@@ -62,6 +65,10 @@ pub(crate) enum ReceiveError {
     RefRule(&'static str),
     #[error("changed path is locked by another user")]
     Locked,
+    /// Nothing was published. Unlike a rule, the queue clears by itself, so no
+    /// caller may store this refusal as the result of a request.
+    #[error("{}", ACTIONS_QUEUE_FULL)]
+    ActionsQueueFull,
     #[error("repository is archived and read-only")]
     Archived,
     #[error("Git transfers are busy")]
@@ -613,6 +620,7 @@ impl IntoResponse for ReceiveError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Git transfers are busy; retry shortly",
             ),
+            Self::ActionsQueueFull => (StatusCode::TOO_MANY_REQUESTS, ACTIONS_QUEUE_FULL),
             Self::Request(message) => (StatusCode::BAD_REQUEST, message),
             Self::DefaultBranchChanged | Self::BranchChanged | Self::NativeRepeat(_) => {
                 (StatusCode::CONFLICT, "Repository changed; retry")

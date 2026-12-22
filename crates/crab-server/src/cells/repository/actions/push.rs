@@ -24,6 +24,26 @@ pub(crate) struct Push {
     pub reference: String,
     pub commit: String,
     pub path: String,
+    /// A missing approval or a full queue refuses this publication. Any other
+    /// one completes and only loses its run.
+    pub refusable: bool,
+}
+
+impl Push {
+    fn skip(&self, ctx: &Transaction<'_>, reason: skips::Reason) -> Result<()> {
+        let skip = skips::Skip {
+            event: self.binding.submission,
+            epoch: self.binding.owner_epoch,
+            trigger: "push".into(),
+            path: self.path.clone(),
+            reference: self.reference.clone(),
+            commit: self.commit.clone(),
+            pull: None,
+            at: ctx.now_ms(),
+            reason,
+        };
+        skip.record(ctx)
+    }
 }
 
 #[derive(Clone)]
@@ -60,22 +80,40 @@ fn wake(at: i64, id: Uuid) -> String {
     format!("{WAKE}{at:016x}/{id}")
 }
 
+/// Lets a publisher refuse a push before it uploads anything.
+pub(crate) struct QueueFull;
+
+impl Read for QueueFull {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6127;
+    type Input = ();
+    type Output = bool;
+
+    fn execute(ctx: &mut Transaction<'_>, (): ()) -> Result<bool> {
+        Ok(state(ctx)?.is_some_and(|ledger| ledger.queued >= MAX_QUEUED))
+    }
+}
+
 // Decide persists the event and charges capacity before exposing either the
 // user's ref or the internal roots. A retry of Decide skips this step.
-pub(in crate::cells::repository) fn reserve(ctx: &mut Transaction<'_>, push: &Push) -> Result<()> {
+// Report a refusal as `false`. The publisher keeps its GC pins after an error,
+// which would block collection until the Cell gets another owner.
+pub(in crate::cells::repository) fn reserve(
+    ctx: &mut Transaction<'_>,
+    push: &Push,
+) -> Result<bool> {
     let binding = &push.binding;
-    if !ctx
+    // Planning checks the approval again before it admits a run.
+    let approved = ctx
         .executor
         .and_then(|host| host.automatic_policy())
-        .is_some_and(|policy| policy.matches(push, ctx.now_ms()))
+        .is_some_and(|policy| policy.matches(push, ctx.now_ms()));
+    if (push.refusable && (!approved || QueueFull::execute(ctx, ())?))
         || Submission::execute(ctx, binding.clone())?.is_some()
     {
-        return Err(Error::RequestConflict);
+        return Ok(false);
     }
     let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
-    if ledger.queued >= 100 {
-        return Err(Error::Invalid("Actions queue is full"));
-    }
     // Start identity tracking even when this is the first publication and
     // there has never been a manual dispatch to seed the workflow registry.
     ledger.registry.get_or_insert_with(|| Registry {
@@ -85,7 +123,8 @@ pub(in crate::cells::repository) fn reserve(ctx: &mut Transaction<'_>, push: &Pu
         workflows: BTreeMap::new(),
     });
     ledger.queued += 1;
-    ctx.put_document(STATE, &ledger)
+    ctx.put_document(STATE, &ledger)?;
+    Ok(true)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -103,8 +142,15 @@ pub(in crate::cells::repository) fn published(
     push: Push,
     transaction: String,
 ) -> Result<()> {
-    let workflow = state(ctx)?
-        .and_then(|s| s.registry)
+    let ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+    // Publications complete one at a time, so a count over the limit includes
+    // this event. It keeps its slot until its private refs are gone.
+    let full = ledger.queued > MAX_QUEUED;
+    if full {
+        push.skip(ctx, skips::Reason::QueueFull)?;
+    }
+    let workflow = ledger
+        .registry
         .filter(|r| r.epoch == push.binding.owner_epoch)
         .and_then(|r| r.workflows.get(&push.path).copied());
     let id = push.binding.submission;
@@ -115,7 +161,7 @@ pub(in crate::cells::repository) fn published(
             push,
             transaction,
             workflow,
-            deleting: false,
+            deleting: full,
             published_ms: at,
             at,
         },
@@ -237,18 +283,7 @@ impl Mutation for Resolve {
                 }
                 if !accepted {
                     if let Some(reason) = reason {
-                        let skip = skips::Skip {
-                            event: id,
-                            epoch: push.binding.owner_epoch,
-                            trigger: "push".into(),
-                            path: push.path.clone(),
-                            reference: push.reference.clone(),
-                            commit: push.commit.clone(),
-                            pull: None,
-                            at: ctx.now_ms(),
-                            reason,
-                        };
-                        skip.record(ctx)?;
+                        push.skip(ctx, reason)?;
                     }
                     // Persist the irrevocable no-run decision before the worker
                     // takes any Git leases to remove this event's private refs.

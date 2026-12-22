@@ -907,7 +907,7 @@ supplies access to referenced tables.
 | The warehouse, branch, namespace, or table is missing, or the account cannot read the repository | 404 | `NoSuchNamespaceException` or `NoSuchTableException` |
 | A write to a tag or commit ID, a protected branch, a ruleset, an archived repository, or a mirror; a write with a read-scoped key; or an organization with S3 turned off | 403 | `ForbiddenException`, with the policy's reason |
 | An invalid name, location, reserved property, or unsupported update; a request or metadata file over its limit; or an idempotency key reused with a different request | 400 | `BadRequestException` |
-| The server cannot admit the request: it is draining or at capacity, or the repository's owner is changing | 503 with `Retry-After` | `ServiceUnavailableException` |
+| The server cannot admit the request: it is draining or at capacity, the repository's owner is changing, or its Actions queue is full | 503 with `Retry-After` | `ServiceUnavailableException` |
 | Publication may have happened before a failure | 500 | `CommitStateUnknownException`. A client that sent an idempotency key retries with it. |
 
 A commit that Crab knows it did not publish never answers 5xx after it is

@@ -1,3 +1,4 @@
+use crate::cells::repository::actions::tests::SetQueue;
 use crate::tests::{git, http::Harness};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
@@ -3256,8 +3257,54 @@ impl Checkout {
     }
 
     async fn push(&self, branch: &str) {
+        assert!(self.try_push(branch).await.status.success());
+    }
+
+    async fn try_push(&self, branch: &str) -> std::process::Output {
         let args = ["push", &self.remote, branch];
-        assert!(git::with_http_token(self.dir.path(), &self.token, &args).await);
+        git::output_with_http_token(self.dir.path(), &self.token, &args).await
+    }
+
+    // Commits a large file and starts to push it. A push proves such content
+    // after it has read every branch and before it waits for its turn to
+    // publish. This one stops there until the returned sender resumes it.
+    async fn hold_push<'a>(
+        &'a self,
+        h: &Harness,
+        origin: &crate::tests::auth_state::DelayedAuth,
+        branch: &'a str,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Sender<()>,
+        std::pin::Pin<Box<dyn Future<Output = std::process::Output> + 'a>>,
+    ) {
+        use sha2::Digest;
+
+        let repo = h.server.repositories.values()[0].clone();
+        let lfs = crab_lfs::LfsObjectStore::new(repo.store.clone(), repo.layout.repo_prefix());
+        let content = bytes::Bytes::from_static(b"second");
+        let pointer = crab_git::LfsPointer {
+            oid: sha2::Sha256::digest(&content).into(),
+            size: content.len() as u64,
+            extensions: Vec::new(),
+        };
+        lfs.put(&pointer.oid, content).await.unwrap();
+        let text = String::from_utf8(pointer.serialize()).unwrap();
+        let head = self.commit("large", &text).await;
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        *origin.next_get.lock().unwrap() = Some(crate::tests::auth_state::PausedGet {
+            path: lfs.object_path_for(&pointer.oid),
+            entered,
+            release,
+        });
+        let mut pushing = Box::pin(self.try_push(branch));
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("the push did not prove its content"),
+            ready = waiting => ready.unwrap(),
+            _ = &mut pushing => panic!("the push ended without a proof"),
+        }
+        (head, resume, pushing)
     }
 }
 
@@ -3293,6 +3340,9 @@ async fn skipping_host(store: crab_storage::Store, keys: &std::path::Path) -> Ha
 // The newest run, once exactly this many have ended.
 async fn ended(h: &Harness, alice: &str, count: usize) -> Value {
     let wait = async {
+        // Each poll reads the session and the catalog from storage. A slow
+        // machine must not spend the request ceilings of these tests on that.
+        let mut pause = std::time::Duration::from_millis(100);
         loop {
             let runs = h.json(RUNS, alice).await["runs"].take();
             let runs = runs.as_array().unwrap();
@@ -3301,7 +3351,8 @@ async fn ended(h: &Harness, alice: &str, count: usize) -> Value {
                 let id = runs[0]["id"].as_str().unwrap();
                 return h.json(&format!("{RUNS}/{id}"), alice).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(std::time::Duration::from_secs(1));
         }
     };
     tokio::time::timeout(std::time::Duration::from_secs(60), wait)
@@ -3398,6 +3449,15 @@ async fn a_run_over_the_check_limit_cannot_be_rerun() {
     close_with_worker(h, worker).await;
 }
 
+// The private refs that events and runs hold, with their targets.
+async fn event_refs(repo: &crate::repository::Repository) -> Vec<(String, String)> {
+    let view = repo.open_ref_view().await.unwrap();
+    let refs = view.refs().iter();
+    refs.filter(|(name, _)| name.starts_with(crate::git::ACTIONS_EVENTS))
+        .map(|(name, oid)| (name.clone(), oid.clone()))
+        .collect()
+}
+
 // The former owner leaves two unplanned events and an ended run. None of them
 // can start, but each holds private refs that only the new owner can remove.
 #[tokio::test(flavor = "multi_thread")]
@@ -3430,13 +3490,9 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
 
     let held = async |h: &Harness| {
         let repo = h.server.repositories.by_id(id).unwrap();
-        let view = repo.open_ref_view().await.unwrap();
-        let names = view.refs().keys();
-        names
-            .filter(|name| name.starts_with(crate::git::ACTIONS_EVENTS))
-            .count()
+        !event_refs(&repo).await.is_empty()
     };
-    assert_ne!(held(&h).await, 0);
+    assert!(held(&h).await);
     let epoch = h.server.repositories.by_id(id).unwrap().ownership_epoch;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -3465,7 +3521,7 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
     assert!(!host.installed(&run));
     let worker = start_output_worker(&mut h);
     tokio::time::timeout(Duration::from_secs(90), async {
-        while held(&h).await > 0 {
+        while held(&h).await {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
@@ -3517,14 +3573,7 @@ async fn a_deleted_repository_removes_its_private_refs_once_it_is_restored() {
     assert_eq!(sent.status(), StatusCode::ACCEPTED);
     let wait = Duration::from_secs(90);
     let first = timeout(wait, requests.recv()).await.unwrap().unwrap();
-    let held = async || {
-        let view = repo.open_ref_view().await.unwrap();
-        let names = view.refs().keys();
-        names
-            .filter(|name| name.starts_with(crate::git::ACTIONS_EVENTS))
-            .count()
-    };
-    assert_ne!(held().await, 0);
+    assert!(!event_refs(&repo).await.is_empty());
 
     let deletion = organizations::delete(&h, &alice, &repo).await;
     let (forward, items) = tokio::sync::mpsc::channel(1);
@@ -3537,7 +3586,7 @@ async fn a_deleted_repository_removes_its_private_refs_once_it_is_restored() {
         }
     };
     timeout(wait, quiet).await.unwrap();
-    assert_ne!(held().await, 0);
+    assert!(!event_refs(&repo).await.is_empty());
 
     let path = format!(
         "/api/organizations/{organization}/deleted-repositories/{}",
@@ -3547,7 +3596,7 @@ async fn a_deleted_repository_removes_its_private_refs_once_it_is_restored() {
     let restored = h.write(Method::PUT, &path, &alice, restore).await;
     restored.error_for_status().unwrap();
     timeout(wait, async {
-        while held().await > 0 {
+        while !event_refs(&repo).await.is_empty() {
             if let Ok(item) = timeout(Duration::from_millis(200), requests.recv()).await {
                 forward.send(item.unwrap()).await.unwrap();
             }
@@ -3702,11 +3751,8 @@ async fn a_recovered_dispatch_needs_the_current_access_of_its_requester() {
 // the head lands, so neither push alone knows the comparison to test.
 #[tokio::test(flavor = "multi_thread")]
 async fn overlapping_pushes_test_the_comparison_that_both_leave() {
-    use crate::tests::auth_state::{DelayedAuth, PausedGet};
-    use sha2::Digest;
-
     let keys = tempfile::tempdir().unwrap();
-    let origin = std::sync::Arc::new(DelayedAuth::default());
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
     let mut h = skipping_host(crab_storage::Store::new(origin.clone()), keys.path()).await;
     let worker = start_output_worker(&mut h);
     let alice = h.login().await;
@@ -3720,39 +3766,14 @@ async fn overlapping_pushes_test_the_comparison_that_both_leave() {
     ended(&h, &alice, 2).await;
     h.server.finish_maintenance().await.unwrap();
 
-    // A push proves its LFS content after it has read every branch. Only then
-    // does it wait for its turn to publish.
-    let repo = h.server.repositories.values()[0].clone();
-    let lfs = crab_lfs::LfsObjectStore::new(repo.store.clone(), repo.layout.repo_prefix());
-    let content = bytes::Bytes::from_static(b"second");
-    let pointer = crab_git::LfsPointer {
-        oid: sha2::Sha256::digest(&content).into(),
-        size: content.len() as u64,
-        extensions: Vec::new(),
-    };
-    lfs.put(&pointer.oid, content).await.unwrap();
-    let text = String::from_utf8(pointer.serialize()).unwrap();
-    let head = checkout.commit("topic", &text).await;
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    let (resume, release) = tokio::sync::oneshot::channel();
-    *origin.next_get.lock().unwrap() = Some(PausedGet {
-        path: lfs.object_path_for(&pointer.oid),
-        entered,
-        release,
-    });
-    let mut pushing = Box::pin(checkout.push("topic"));
-    tokio::select! {
-        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("the head push did not prove its content"),
-        ready = waiting => ready.unwrap(),
-        _ = &mut pushing => panic!("the head push landed without a proof"),
-    }
+    let (head, resume, pushing) = checkout.hold_push(&h, &origin, "topic").await;
     // The paused push leases its branch, so the moved base is not tested yet.
     checkout.git(&["switch", "main"]).await;
     let base = checkout.commit("base", "moved").await;
     checkout.push("main").await;
     ended(&h, &alice, 3).await;
     resume.send(()).unwrap();
-    pushing.await;
+    assert!(pushing.await.status.success());
 
     let tested = async {
         loop {
@@ -3769,6 +3790,431 @@ async fn overlapping_pushes_test_the_comparison_that_both_leave() {
         .await
         .unwrap();
     close_with_worker(h, worker).await;
+}
+
+// The trusted branch has run its first commit. In these tests Crab itself moves
+// the branch, so no push from Git announces the commit that has to run next.
+struct Merging {
+    h: Harness,
+    worker: tokio::task::JoinHandle<crate::Result<()>>,
+    alice: String,
+    checkout: Checkout,
+    first: String,
+    _keys: tempfile::TempDir,
+}
+
+const PULLS: &str = "/api/repos/team/private/pulls";
+
+impl Merging {
+    async fn new(store: crab_storage::Store) -> Self {
+        let keys = tempfile::tempdir().unwrap();
+        let mut h = skipping_host(store, keys.path()).await;
+        let worker = start_output_worker(&mut h);
+        let alice = h.login().await;
+        let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+        let first = checkout.commit(CI, SKIPPED).await;
+        checkout.push("main").await;
+        ended(&h, &alice, 1).await;
+        Self {
+            h,
+            worker,
+            alice,
+            checkout,
+            first,
+            _keys: keys,
+        }
+    }
+
+    // Adds a commit to a new branch. Returns the pull request that offers it.
+    async fn propose(&self, branch: &str, start: &str) -> Value {
+        self.checkout.git(&["switch", "-c", branch, start]).await;
+        self.checkout.commit(branch, branch).await;
+        self.checkout.push(branch).await;
+        propose(&self.h, &self.alice, branch).await
+    }
+
+    // A request to merge the two commits that the pull request compares now.
+    async fn request(&self, pull: &Value, method: &str) -> Value {
+        let detail = self.h.json(&format!("{PULLS}/{pull}"), &self.alice).await;
+        json!({"request_id":uuid::Uuid::now_v7(),"version":detail["version"],"method":method,
+            "base_oid":detail["base_oid"],"head_oid":detail["head_oid"]})
+    }
+
+    async fn write(&self, method: Method, path: &str, body: &Value) -> Value {
+        let sent = self.h.write(method, path, &self.alice, body.clone()).await;
+        let status = sent.status();
+        let text = sent.text().await.unwrap();
+        assert!(status.is_success(), "{path}: {status} {text}");
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    // Returns the commit that the merge leaves on the trusted branch.
+    async fn merge(&self, pull: &Value, request: &Value) -> Value {
+        let path = format!("{PULLS}/{pull}/merge");
+        self.write(Method::POST, &path, request).await["merge"]["commit_oid"].take()
+    }
+
+    // The newest of exactly this many runs tests this commit as a push.
+    async fn pushed(&self, count: usize, commit: &Value) {
+        let run = ended(&self.h, &self.alice, count).await["run"].take();
+        assert_eq!(run["commit"], *commit);
+        assert_eq!(run["reference"], "refs/heads/main");
+        assert!(run["push"].is_object());
+    }
+
+    async fn command<M: crate::cells::application::Mutation>(&self, input: M::Input) -> M::Output {
+        let repo = &self.h.server.repositories.values()[0];
+        let cell = self.h.server.cells().unwrap().repository(repo.id).unwrap();
+        let request = crate::app::mutation_identity().unwrap();
+        let sent = cell.client.command::<M>(&cell.target, request, input);
+        sent.await.unwrap().output
+    }
+
+    async fn close(self) {
+        close_with_worker(self.h, self.worker).await;
+    }
+}
+
+fn memory() -> crab_storage::Store {
+    crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_merge_method_runs_the_push_workflow_of_the_base_branch() {
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    let site = Merging::new(crab_storage::Store::new(origin.clone())).await;
+    let mut runs = 1;
+    for method in ["merge_commit", "squash", "rebase", "fast_forward"] {
+        let mut start = site.first.clone();
+        if method == "fast_forward" {
+            let checkout = &site.checkout;
+            let fetch = ["fetch", &checkout.remote, "main"];
+            assert!(git::with_http_token(checkout.dir.path(), &checkout.token, &fetch).await);
+            start = "FETCH_HEAD".into();
+        }
+        let pull = site.propose(method, &start).await;
+        ended(&site.h, &site.alice, runs + 1).await;
+        let request = site.request(&pull, method).await;
+        let _ = calls();
+        let commit = site.merge(&pull, &request).await;
+        runs += 2;
+        site.pushed(runs, &commit).await;
+        let cost = calls();
+        assert!(
+            cost.gets + cost.heads <= 2048 && cost.puts <= 160,
+            "{cost:?}"
+        );
+        assert!(cost.lists <= 64 && cost.deletes <= 16, "{cost:?}");
+    }
+    site.close().await;
+}
+
+// The queue moves the branch to a commit that Crab prepared and tested before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_merge_runs_the_push_workflow_of_the_base_branch() {
+    let site = Merging::new(memory()).await;
+    let settings = "/api/repos/team/private/settings";
+    let methods = json!({"expected_version":0,"enabled":["merge_commit"],
+        "merge_queue_branches":[{"branch":"main","builds":1}]});
+    let path = format!("{settings}/merge-methods");
+    site.write(Method::PUT, &path, &methods).await;
+    let rules = json!({"expected_version":1,"rules":[{"branch":"main","required_approvals":0,
+        "required_checks":["gate"],"require_merge_queue":true}]});
+    let path = format!("{settings}/branch-protections");
+    site.write(Method::PUT, &path, &rules).await;
+    let pull = site.propose("topic", &site.first).await;
+    ended(&site.h, &site.alice, 2).await;
+    let mut request = site.request(&pull, "merge_commit").await;
+    request["queue"] = json!(true);
+    let succeed = async |commit: &Value| {
+        let path = format!(
+            "/api/repos/team/private/statuses/{}",
+            commit.as_str().unwrap()
+        );
+        let status = json!({"request_id":uuid::Uuid::now_v7(),"context":"gate","state":"success"});
+        site.write(Method::POST, &path, &status).await;
+    };
+    succeed(&request["head_oid"]).await;
+    let path = format!("{PULLS}/{pull}/auto-merge");
+    site.write(Method::PUT, &path, &request).await;
+    let queue = tokio::spawn(crate::api::auto_merge::run(site.h.server.clone()));
+    let path = format!("{PULLS}/{pull}/merge-candidate");
+    let prepared = async {
+        loop {
+            let candidate = site.h.json(&path, &site.alice).await["candidate"].take();
+            if candidate["current"] == true {
+                return candidate["commit"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let commit = tokio::time::timeout(std::time::Duration::from_secs(60), prepared)
+        .await
+        .unwrap();
+    succeed(&commit).await;
+    site.pushed(3, &commit).await;
+    site.h.server.cancellation.cancel();
+    queue.await.unwrap().unwrap();
+    site.close().await;
+}
+
+// Until the merge copies them, these commits exist only in the fork.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_fork_runs_the_push_workflow_of_its_upstream() {
+    use crate::catalog::{MembershipActor, visibility};
+
+    let site = Merging::new(memory()).await;
+    let Merging { h, checkout, .. } = &site;
+    h.initialize_directory().await;
+    let catalog = h.server.catalog().unwrap();
+    let id = h.server.repositories.values()[0].id;
+    catalog.mark_cell_ready(id).await.unwrap();
+    let (document, _) = catalog.load_snapshot().await.unwrap();
+    let public = visibility::Setting {
+        version: 0,
+        value: visibility::Visibility::Public,
+    };
+    let owner = MembershipActor {
+        issuer: h.provider.issuer.clone(),
+        subject: "alice-id".into(),
+    };
+    let public = catalog
+        .change_visibility(document.version, id, public, owner, 1)
+        .await
+        .unwrap();
+    h.server.install_catalog(public).await.unwrap();
+
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    h.choose_username(&bob, "bob").await;
+    let send = async |path: &str, body: Value| {
+        let sent = h.write(Method::POST, path, &bob, body).await;
+        let status = sent.status();
+        let text = sent.text().await.unwrap();
+        assert!(status.is_success(), "{path}: {status} {text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let job = uuid::Uuid::now_v7();
+    let input = json!({"request_id":job,"name":"fork","destination":"personal"});
+    send("/api/repos/team/private/forks", input).await;
+    let path = format!("/api/imports/git/{job}");
+    let ready = async {
+        while h.json(&path, &bob).await["state"] != "succeeded" {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), ready)
+        .await
+        .unwrap();
+    let input = json!({"owner":"bob","repository":"fork","access":"write"});
+    let token = send("/api/git-token", input).await["token"].take();
+    let remote = format!("{}/git/bob/fork.git", h.origin);
+    let fork = h.server.repositories.get(&("bob".into(), "fork".into()));
+    let fork = fork.unwrap().id;
+
+    let mut runs = 1;
+    for method in ["fast_forward", "merge_commit"] {
+        checkout.git(&["switch", "-c", method, &site.first]).await;
+        let head = checkout.commit(method, method).await;
+        let push = ["push", &remote, method];
+        assert!(git::with_http_token(checkout.dir.path(), token.as_str().unwrap(), &push).await);
+        let main = h.server.repositories.by_id(id).unwrap();
+        let base = main.ref_oid("refs/heads/main").await.unwrap();
+        let input = json!({"request_id":uuid::Uuid::now_v7(),"title":method,"body":"",
+            "base_ref":"refs/heads/main","head_ref":format!("refs/heads/{method}"),
+            "head_repository":fork,"expected":{"base_oid":base,"head_oid":head}});
+        let pull = send(PULLS, input).await["number"].take();
+        let request = site.request(&pull, method).await;
+        let commit = site.merge(&pull, &request).await;
+        runs += 1;
+        site.pushed(runs, &commit).await;
+    }
+    site.close().await;
+}
+
+// Storage fails once the merge is decided. A retry or the next push publishes
+// it with its private refs. The pull request then has to recognize a receipt
+// that names more refs than its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_merge_completes_and_runs_its_push_workflow_once() {
+    let (store, fail) = crate::git::receive::fault_plan_intent();
+    let site = Merging::new(store).await;
+    let mut runs = 1;
+    for recovery in ["retry", "push"] {
+        let pull = site.propose(recovery, &site.first).await;
+        ended(&site.h, &site.alice, runs + 1).await;
+        let request = site.request(&pull, "merge_commit").await;
+        let path = format!("{PULLS}/{pull}/merge");
+        fail(true);
+        let failed = site
+            .h
+            .write(Method::POST, &path, &site.alice, request.clone())
+            .await;
+        fail(false);
+        assert!(failed.status().is_server_error());
+        if recovery == "push" {
+            site.checkout.git(&["branch", "other"]).await;
+            site.checkout.push("other").await;
+        }
+        let commit = site.merge(&pull, &request).await;
+        runs += 2;
+        site.pushed(runs, &commit).await;
+    }
+    site.close().await;
+}
+
+// A pull request can offer the trusted branch to a release. Updating its head
+// changes the trusted branch, and a replay has to find the same commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_update_runs_the_push_workflow_and_replays_its_commit() {
+    let site = Merging::new(memory()).await;
+    let checkout = &site.checkout;
+    checkout.git(&["switch", "-c", "release"]).await;
+    checkout.commit("release", "release").await;
+    checkout.push("release").await;
+    checkout.git(&["switch", "main"]).await;
+    checkout.commit("next", "next").await;
+    checkout.push("main").await;
+    ended(&site.h, &site.alice, 2).await;
+    let input = json!({"request_id":uuid::Uuid::now_v7(),"title":"Release","body":"",
+        "base_ref":"refs/heads/release","head_ref":"refs/heads/main"});
+    let pull = site.write(Method::POST, PULLS, &input).await["number"].take();
+    let path = format!("{PULLS}/{pull}/update-branch");
+    let input = site.h.json(&path, &site.alice).await["update"].take();
+    let updated = site.write(Method::POST, &path, &input).await;
+    site.pushed(3, &updated["commit"]).await;
+    assert_eq!(site.write(Method::POST, &path, &input).await, updated);
+    site.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_queue_names_itself_and_accepts_the_same_request_later() {
+    let reason =
+        "The Actions queue is full; retry after some workflow runs finish or are cancelled";
+    let site = Merging::new(memory()).await;
+    site.command::<SetQueue>(Some(100)).await;
+    site.checkout.commit("refused", "refused").await;
+    let push = site.checkout.try_push("main").await;
+    let text = String::from_utf8_lossy(&push.stderr);
+    assert!(!push.status.success() && text.contains(reason), "{text}");
+
+    // Both kinds of request have an ID. If Crab stored the refusal as their
+    // result, sending them again could never succeed.
+    let refuse = async |path: &str, change: &Value| {
+        site.command::<SetQueue>(Some(100)).await;
+        let sent = site
+            .h
+            .write(Method::POST, path, &site.alice, change.clone());
+        let refused = sent.await;
+        let status = refused.status();
+        let answer: Value = refused.json().await.unwrap();
+        assert_eq!(answer["error"]["message"], reason, "{answer}");
+        site.command::<SetQueue>(Some(0)).await;
+        status
+    };
+    let files = "/api/repos/team/private/contents";
+    let edit = json!({"request_id":uuid::Uuid::now_v7(),"branch":"refs/heads/main",
+        "expected_head":site.first,"path_hex":"65646974","content":"edit","message":"Edit"});
+    assert_eq!(refuse(files, &edit).await, StatusCode::TOO_MANY_REQUESTS);
+    let commit = site.write(Method::POST, files, &edit).await["commit"].take();
+    site.pushed(2, &commit).await;
+
+    let tables = "/api/repos/team/private/tables";
+    let create = json!({"request_id":uuid::Uuid::now_v7(),"reference":"refs/heads/main",
+        "expected_head":commit,"change":{"kind":"create_namespace","namespace":"sales"}});
+    assert_eq!(
+        refuse(tables, &create).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    site.write(Method::POST, tables, &create).await;
+    let head = "/api/repos/team/private/tables?rev=main";
+    let commit = site.h.json(head, &site.alice).await["commit"].take();
+    site.pushed(3, &commit).await;
+    site.close().await;
+}
+
+// The queue fills after the push has passed the first check, so the decision
+// refuses it. A pin that stays then blocks collection until another server owns
+// the repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_refused_at_its_decision_does_not_block_garbage_collection() {
+    use crab_coordination::GcFenceLease;
+
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let site = Merging::new(crab_storage::Store::new(origin.clone())).await;
+    let (head, resume, pushing) = site.checkout.hold_push(&site.h, &origin, "main").await;
+    site.command::<SetQueue>(Some(100)).await;
+    resume.send(()).unwrap();
+    assert!(!pushing.await.status.success());
+    let repo = site.h.server.repositories.values()[0].clone();
+    // Indexing after the first push holds writer fences of its own.
+    repo.finish_maintenance().await.unwrap();
+    for domain in [repo.layout.repo_prefix(), repo.layout.global_prefix()] {
+        let ttl = std::time::Duration::from_secs(30);
+        let sweep = GcFenceLease::acquire_sweep(repo.store.inner(), domain, ttl).await;
+        sweep.unwrap().release().await.unwrap();
+    }
+    site.command::<SetQueue>(Some(0)).await;
+    site.checkout.push("main").await;
+    site.pushed(2, &json!(head)).await;
+    site.close().await;
+}
+
+// Nobody could finish a merge that its own run refuses. It takes one slot more
+// than the limit until its private refs are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_queue_only_skips_the_run_of_a_merge() {
+    let site = Merging::new(memory()).await;
+    let pull = site.propose("topic", &site.first).await;
+    ended(&site.h, &site.alice, 2).await;
+    let repo = site.h.server.repositories.values()[0].clone();
+    site.command::<SetQueue>(Some(100)).await;
+    let request = site.request(&pull, "merge_commit").await;
+    let commit = site.merge(&pull, &request).await;
+    let settled = async {
+        loop {
+            let path = "/api/repos/team/private/actions/skipped";
+            let event = site.h.json(path, &site.alice).await["events"][0].take();
+            let refs = event_refs(&repo).await;
+            if event.is_object() && refs.iter().all(|(_, oid)| commit != *oid) {
+                return event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let event = tokio::time::timeout(std::time::Duration::from_secs(60), settled)
+        .await
+        .unwrap();
+    assert_eq!(event["code"], "queue_full");
+    assert_eq!(event["trigger"], "push");
+    assert_eq!(event["commit"], commit);
+    ended(&site.h, &site.alice, 2).await;
+    site.close().await;
+}
+
+// An operator can approve an existing repository and forget to prepare it. Its
+// writers could not repair that, so they must still be able to merge and push.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unprepared_repository_accepts_merges_and_pushes_without_a_run() {
+    use crate::cells::repository::{actions::Prepare, collaboration::lifecycle};
+
+    let site = Merging::new(memory()).await;
+    let pull = site.propose("topic", &site.first).await;
+    ended(&site.h, &site.alice, 2).await;
+    site.command::<SetQueue>(None).await;
+    let request = site.request(&pull, "fast_forward").await;
+    site.merge(&pull, &request).await;
+    site.checkout.git(&["switch", "-C", "main"]).await;
+    site.checkout.commit("unprepared", "unprepared").await;
+    site.checkout.push("main").await;
+
+    let input = lifecycle::PrepareLifecycleInput { version: 0 };
+    site.command::<Prepare>(input).await;
+    let commit = site.checkout.commit("prepared", "prepared").await;
+    site.checkout.push("main").await;
+    site.pushed(3, &json!(commit)).await;
+    site.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

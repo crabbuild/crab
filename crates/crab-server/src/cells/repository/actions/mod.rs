@@ -15,7 +15,7 @@ pub(crate) mod rerun;
 pub(crate) mod retention;
 pub(crate) mod skips;
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 use crate::actions::plan::{Change, Concurrency};
 
@@ -39,6 +39,7 @@ const SOURCE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const STATE: &str = "actions/v1/state";
 const WAKE: &str = "actions/v1/wake/";
 const QUEUE_MS: i64 = 3_600_000;
+const MAX_QUEUED: u32 = 100;
 
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -559,7 +560,7 @@ impl Mutation for Reserve {
         if !intent.plan.matches_catalog() {
             return Err(Error::Invalid("Actions planning catalog mismatch"));
         }
-        if ledger.queued >= 100 {
+        if ledger.queued >= MAX_QUEUED {
             return Ok(MutationResult::Rejected(Decision::Full));
         }
         ledger.registry = Registry::reconcile(

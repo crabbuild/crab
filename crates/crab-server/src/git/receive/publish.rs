@@ -616,7 +616,8 @@ async fn run_request(
             &input.publication,
             &request.updates,
             plan,
-        )?
+        )
+        .await?
     {
         capture = Some(ActionSource::for_event(
             &entry,
@@ -870,7 +871,8 @@ async fn run_request(
                 Err(
                     error @ (ReceiveError::Write(_)
                     | ReceiveError::Protected
-                    | ReceiveError::RefRule(_)),
+                    | ReceiveError::RefRule(_)
+                    | ReceiveError::ActionsQueueFull),
                 )
                 | Err(
                     error @ ReceiveError::Metadata(
@@ -895,6 +897,7 @@ fn report_rejection(
     let reason = match &error {
         ReceiveError::Protected => Some("protected branch requires a pull request"),
         ReceiveError::RefRule(message) => Some(*message),
+        ReceiveError::ActionsQueueFull => Some(super::ACTIONS_QUEUE_FULL),
         ReceiveError::Settings(error) => match error.as_ref() {
             crate::app::Error::StackedDeletionBlocked(message) => Some(*message),
             crate::app::Error::PullBranchInUse => {
@@ -1305,6 +1308,9 @@ async fn publish_attempt(
         .bypass_context(entry.id)
         .organization_teams(organization_teams.as_deref());
     mutation.check_policy(&policy, view.head(), actor)?;
+    if let Some(push) = mutation.fence.as_ref().and_then(|f| f.push.as_deref()) {
+        super::action_push::check_queue(server, entry, push).await?;
+    }
     let active = policy.active()?;
     let linear_refs = request
         .updates
@@ -1821,19 +1827,12 @@ async fn committed_transaction(
     else {
         return Ok(None);
     };
-    let receipt_updates = receipt
-        .transaction()
-        .edits()
-        .iter()
+    let edits = receipt.transaction().edits();
+    let receipt_updates = super::requested_edits(entry.id, plan_id, edits)
+        .into_iter()
         .map(|edit| (edit.ref_name(), (edit.expected_old(), edit.new_oid())))
         .collect::<BTreeMap<_, _>>();
-    if (updates.len() != receipt_updates.len()
-        && !super::action_push::has_capture(
-            entry.id,
-            plan_id,
-            updates,
-            receipt.transaction().edits(),
-        ))
+    if updates.len() != receipt_updates.len()
         || updates.iter().any(|update| {
             let expected_old = update.old.map(|oid| oid.to_string());
             let new_oid = update.new.map(|oid| oid.to_string());

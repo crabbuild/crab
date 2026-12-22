@@ -104,7 +104,7 @@ impl Skip {
             Reason::QueueFull => (
                 "queue_full",
                 "the repository queue is full",
-                "Wait for queued runs or cancel some, then update the pull request again.",
+                "Wait for queued runs or cancel some, then update the branch or pull request again.",
             ),
             Reason::Missing => (
                 "missing",

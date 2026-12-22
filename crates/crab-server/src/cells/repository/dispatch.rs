@@ -410,6 +410,8 @@ pub(in crate::cells) fn dispatch_mutation(
         #[cfg(test)]
         actions::tests::Exercise::ID => invoke_mutation::<actions::tests::Exercise>(context, input),
         #[cfg(test)]
+        actions::tests::SetQueue::ID => invoke_mutation::<actions::tests::SetQueue>(context, input),
+        #[cfg(test)]
         actions::skips::Exercise::ID => invoke_mutation::<actions::skips::Exercise>(context, input),
         actions::rerun::Rerun::ID => invoke_mutation::<actions::rerun::Rerun>(context, input),
         actions::Admit::ID => invoke_mutation::<actions::Admit>(context, input),
@@ -796,6 +798,7 @@ pub(in crate::cells) fn dispatch_read(
         actions::Submission::ID => invoke_read::<actions::Submission>(context, input),
         actions::History::ID => invoke_read::<actions::History>(context, input),
         actions::caches::List::ID => invoke_read::<actions::caches::List>(context, input),
+        actions::push::QueueFull::ID => invoke_read::<actions::push::QueueFull>(context, input),
         actions::skips::List::ID => invoke_read::<actions::skips::List>(context, input),
         actions::rerun::Attempt::ID => invoke_read::<actions::rerun::Attempt>(context, input),
         actions::Lookup::ID => invoke_read::<actions::Lookup>(context, input),

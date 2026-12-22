@@ -958,6 +958,7 @@ fn publication_error(error: &ReceiveError) -> S3Error {
         ReceiveError::Busy | ReceiveError::Staging(crate::local_disk::Error::Busy(_)) => {
             (S3ErrorCode::SlowDown, "Git writes are busy; retry shortly")
         }
+        ReceiveError::ActionsQueueFull => (S3ErrorCode::SlowDown, receive::ACTIONS_QUEUE_FULL),
         ReceiveError::TooLarge => (S3ErrorCode::EntityTooLarge, "The commit is too large"),
         error if error.branch_moved() => (
             S3ErrorCode::OperationAborted,

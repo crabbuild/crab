@@ -594,11 +594,26 @@ writer is trusted to run arbitrary code. The workflow must be present
 on the default branch and match the signed push plan. No external
 webhook subscription or GitHub access is required.
 
-For a matching Git push or browser file publication, Crab reserves
-capacity and commits private source and definition refs alongside the
-branch. Updates also retain the previous tip, even after a force push.
-A full queue can block the publication. After publication, Crab
-plans from that exact commit even if another push has moved the branch.
+Every update of that branch through the server counts as a push, except an
+import or a mirror sync.
+
+| Update | If the Actions queue is full |
+| --- | --- |
+| Git push, browser file edit, S3, Hugging Face or table write | Crab refuses it. Retry after some runs finish |
+| Merged pull request, also by auto-merge or the merge queue | It completes without a run |
+| Committed review suggestion, pull request branch update or fork sync | It completes without a run |
+| Restored branch or branch created from an issue | It completes without a run |
+
+A merge runs the merged code, even if the pull request came from a fork.
+
+An existing repository needs its
+[Actions state prepared](#queue-a-manual-run-for-planning) first. Until then,
+updates complete without a run and the server logs a warning.
+
+Crab commits private source and definition refs alongside the branch.
+Updates also retain the previous tip, even after a force push. After
+publication, Crab plans from that exact commit even if another push has
+moved the branch.
 If the definition has changed, the plan cannot be approved or the event
 does not match, Crab releases those refs without starting a job. Look
 for admitted runs under **Actions**. For other pushes,
@@ -817,13 +832,13 @@ the text can change.
 | `comparison` | The changed paths have no proven base or exceed the limits | Change fewer files at once or remove the path filters |
 | `merge_limit` | The test merge exceeds the read limits | Update the head branch from its base, or split the pull request |
 | `missing` | The pushed commit has no workflow at the approved path | Restore the file |
-| `queue_full` | The repository queue was full | Cancel or wait for queued runs, then update the pull request |
+| `queue_full` | The repository queue was full | Cancel or wait for queued runs, then update the branch or pull request |
 | `archived` | The repository is archived | Unarchive it, then push or reopen the pull request |
 
 Crab keeps the last 50 pushes and the latest reason for up to 50 pull
 requests. The list leaves out events that a newer one replaced, forks, and
-events without a signed approval. A full queue refuses an observed push
-instead of skipping its run, so Git reports that failure.
+events without a signed approval. It also leaves out a push or file edit
+that Crab refused because the queue was full.
 
 ### Queue a manual run for planning
 

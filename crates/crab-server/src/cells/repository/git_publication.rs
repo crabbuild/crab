@@ -302,7 +302,9 @@ fn decide(
             if !capsule {
                 return Err(Error::RequestConflict);
             }
-            super::actions::push::reserve(context, push)?;
+            if !super::actions::push::reserve(context, push)? {
+                return Ok(MutationResult::Rejected(false));
+            }
         }
         if let Some(changes) = changes.filter(|_| capsule) {
             super::actions::refresh::capture(context, decision.attempt, changes)?;
