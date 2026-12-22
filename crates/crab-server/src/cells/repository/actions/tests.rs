@@ -2,7 +2,7 @@
 use super::*;
 use crate::actions::{
     Planned,
-    plan::{Event, Observation, Plan, fixture_event},
+    plan::{Event, Observation, Plan, fixture, fixture_event},
 };
 use crate::cells::{
     application,
@@ -51,6 +51,15 @@ jobs:
     strategy: {max-parallel: 1, matrix: {leg: [a, b]}}
     concurrency: production
     steps: [{run: "echo ${{ github.event_name }}"}]
+"#;
+
+const MANUAL: &str = r#"on: workflow_dispatch
+concurrency: {group: deploy, cancel-in-progress: true}
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    concurrency: production
+    steps: [{run: exit}]
 "#;
 
 fn oid(digit: char) -> String {
@@ -178,6 +187,12 @@ fn publish(
     commit: String,
     plan: Plan,
 ) -> Result<Uuid> {
+    let event = announce(ctx, repository, commit)?;
+    start(ctx, event, plan)?;
+    Ok(event)
+}
+
+fn announce(ctx: &mut Transaction<'_>, repository: Uuid, commit: String) -> Result<Uuid> {
     let submission = Uuid::now_v7();
     let push = push::Push {
         binding: Binding {
@@ -198,17 +213,21 @@ fn publish(
     };
     push::reserve(ctx, &push)?;
     push::published(ctx, push, transaction())?;
+    Ok(submission)
+}
+
+fn start(ctx: &mut Transaction<'_>, event: Uuid, plan: Plan) -> Result<()> {
     let planned = Planned {
         plan,
         revision: None,
     };
     let resolve = push::Resolve {
-        event: submission,
+        event,
         transaction: transaction(),
         outcome: push::Outcome::Planned(Ok(Box::new(planned))),
     };
     push::Resolve::execute(ctx, resolve)?;
-    Ok(submission)
+    Ok(())
 }
 
 fn pushes(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
@@ -517,11 +536,23 @@ fn capture(ctx: &Transaction<'_>, base: char, head: Option<char>) -> Result<Uuid
     Ok(push)
 }
 
+fn pending(ctx: &Transaction<'_>, pull: &PullRecord) -> Result<pull::Pending> {
+    Ok(ctx.document(&pull::key(latest(ctx, pull)?))?.unwrap())
+}
+
 // The base and head that the latest event is waiting to test.
 fn waiting(ctx: &Transaction<'_>, pull: &PullRecord) -> Result<(String, String)> {
-    let event = latest(ctx, pull)?;
-    let pending: pull::Pending = ctx.document(&pull::key(event))?.unwrap();
-    Ok((pending.origin.base_oid, pending.origin.head_oid))
+    let origin = pending(ctx, pull)?.origin;
+    Ok((origin.base_oid, origin.head_oid))
+}
+
+// Pretend that Crab received the latest event a second earlier.
+fn delay(ctx: &Transaction<'_>, pull: &PullRecord) -> Result<Uuid> {
+    let mut pending = pending(ctx, pull)?;
+    pending.received_ms -= 1000;
+    let event = pending.binding.submission;
+    ctx.put_document(&pull::key(event), &pending)?;
+    Ok(event)
 }
 
 fn page(ctx: &mut Transaction<'_>) -> Result<refresh::Page> {
@@ -556,9 +587,10 @@ fn absent(
 // one follows them, and a sweep must not schedule the same tips again.
 fn moves(ctx: &mut Transaction<'_>) -> Result<()> {
     let pull = open(ctx)?;
-    let first = latest(ctx, &pull)?;
+    let first = delay(ctx, &pull)?;
     absent(ctx, first, None, Some(('c', 'd')))?;
     assert_eq!(latest(ctx, &pull)?, first);
+    assert_eq!(pending(ctx, &pull)?.received_ms, ctx.now_ms());
     assert_eq!(waiting(ctx, &pull)?, (oid('c'), oid('d')));
 
     let push = capture(ctx, 'c', Some('e'))?;
@@ -832,6 +864,248 @@ fn legs(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     launch(ctx, &run, 1)
 }
 
+// The new owner has not published yet. The old run must not start, and the
+// old approval must not reserve another one.
+fn transferred(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let event = publish(ctx, repository, oid('a'), push_plan())?;
+    let run = receipt(ctx, event)?.run;
+    for epoch in [2, 1] {
+        publication::Transferred::execute(ctx, epoch)?;
+        let registry = state(ctx)?.unwrap().registry.unwrap();
+        assert_eq!((registry.epoch, registry.head), (2, None));
+        assert!(registry.workflows.is_empty());
+    }
+    report(ctx, &run, &[0])?;
+    assert!(entry(ctx, &run)?.permitted.is_empty());
+    let pull = open(ctx)?;
+    let reserved = ctx.document::<(Uuid, Option<Uuid>)>(&pull::latest(pull.number))?;
+    assert!(reserved.is_none());
+    Ok(())
+}
+
+fn request(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<Binding> {
+    let binding = Binding {
+        repository,
+        owner_epoch: 1,
+        actor: identity("writer"),
+        submission: Uuid::now_v7(),
+        fingerprint: "f".repeat(64),
+    };
+    let intent = Intent {
+        short_queue: false,
+        short_source: false,
+        binding: binding.clone(),
+        generation: 1,
+        head: (BRANCH.into(), oid('a')),
+        paths: [PATH.into()].into(),
+        reference: BRANCH.into(),
+        path: PATH.into(),
+        commit: oid('a'),
+        plan: fixture(MANUAL).unwrap(),
+        revision: None,
+    };
+    let reserved = Reserve::execute(ctx, intent)?;
+    assert!(matches!(
+        reserved,
+        MutationResult::Success(Decision::Reserved(_))
+    ));
+    Ok(binding)
+}
+
+fn check_due(ctx: &mut Transaction<'_>) -> Result<captures::Unconfirmed> {
+    match captures::due(ctx)? {
+        Some(push::Work::Capture(pending)) => Ok(*pending),
+        _ => panic!("expected an unconfirmed request"),
+    }
+}
+
+fn settle(ctx: &mut Transaction<'_>, binding: &Binding, published: bool) -> Result<bool> {
+    let settle = captures::Settle {
+        binding: binding.clone(),
+        transaction: published.then(transaction),
+    };
+    let (MutationResult::Success(settled) | MutationResult::Rejected(settled)) =
+        captures::Settle::execute(ctx, settle)?;
+    Ok(settled)
+}
+
+fn submitted(ctx: &mut Transaction<'_>, binding: &Binding) -> Result<Entry> {
+    let saved = ctx.document::<Saved>(&submission_key(binding.submission))?;
+    entry(ctx, &saved.unwrap().run)
+}
+
+// Announce a push whose planning takes longer than that of a newer one.
+fn late(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<Uuid> {
+    let event = announce(ctx, repository, oid('a'))?;
+    let mut pending = ctx.document::<push::Pending>(&push::key(event))?.unwrap();
+    pending.published_ms -= 1000;
+    ctx.put_document(&push::key(event), &pending)?;
+    Ok(event)
+}
+
+fn manual(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<Run> {
+    let binding = request(ctx, repository)?;
+    assert!(settle(ctx, &binding, true)?);
+    Ok(submitted(ctx, &binding)?.run)
+}
+
+// The older push and pull request are planned last. The executor never
+// approved the manual run. None may stop the newer run or take its check.
+fn outranked(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let (first, second) = (late(ctx, repository)?, late(ctx, repository)?);
+    let pull = open(ctx)?;
+    let opened = delay(ctx, &pull)?;
+    let event = publish(ctx, repository, oid('a'), on_push(GROUPED))?;
+    let newest = receipt(ctx, event)?.run;
+    start(ctx, first, on_push(GROUPED))?;
+    admit(ctx, opened, oid('d'), None, on_pull(GROUPED))?;
+    let first = receipt(ctx, first)?.run;
+    assert_eq!(first.queue_deadline_ms, newest.queue_deadline_ms);
+    let others = [first, receipt(ctx, opened)?.run, manual(ctx, repository)?];
+    for run in others {
+        let ended = entry(ctx, &run)?.superseded_by();
+        assert_eq!(ended, Some(newest.key.run));
+    }
+    let row = entry(ctx, &newest)?;
+    assert!(row.stop.is_none() && row.groups.len() == 2);
+    let number = check(ctx, &newest)?;
+    assert!(native::owned(ctx, &newest, number)?.is_some());
+
+    report(ctx, &newest, &[0])?;
+    launch(ctx, &newest, 0)?;
+    let unapproved = manual(ctx, repository)?;
+    let ended = entry(ctx, &unapproved)?.superseded_by();
+    assert_eq!(ended, Some(newest.key.run));
+    assert!(entry(ctx, &newest)?.stop.is_none());
+
+    // A cancelled run keeps nobody out. An older push waits for its sandbox.
+    let cancel = CancelRun {
+        attempt: newest.key.attempt,
+        repository,
+        owner_epoch: newest.owner_epoch,
+        run: newest.key.run,
+    };
+    CancelRun::execute(ctx, cancel)?;
+    start(ctx, second, on_push(GROUPED))?;
+    let second = receipt(ctx, second)?.run;
+    let row = entry(ctx, &second)?;
+    assert_eq!(row.superseded_by(), None);
+    assert_eq!(row.behind(None), Some(newest.key.run));
+    Ok(())
+}
+
+// The second manual run claims the group of its job once the first one is
+// gone. The executor approved neither, so a push keeps its place in that group.
+fn promoted(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let push = |ctx: &mut Transaction<'_>, digit| {
+        let event = publish(ctx, repository, oid(digit), on_push(SERIAL))?;
+        let run = receipt(ctx, event)?.run;
+        report(ctx, &run, &[0])?;
+        Ok::<_, Error>(run)
+    };
+    let running = push(ctx, 'a')?;
+    launch(ctx, &running, 0)?;
+    let waiting = push(ctx, 'b')?;
+    let first = manual(ctx, repository)?;
+    let second = manual(ctx, repository)?;
+    for run in [&first, &second] {
+        report(ctx, run, &[0])?;
+    }
+    assert_eq!(entry(ctx, &second)?.behind(None), Some(first.key.run));
+    Finish::execute(ctx, (first, "cancelled".into()))?;
+    let row = entry(ctx, &second)?;
+    assert!(row.behind(None).is_none() && row.unclaimed.is_empty());
+    assert!(row.groups.len() == 1 && row.update.is_some());
+    let row = entry(ctx, &waiting)?;
+    assert_eq!(row.behind(Some(0)), Some(running.key.run));
+    assert!(row.update.is_none());
+    Ok(())
+}
+
+// Its group would let either run cancel the other. Only the request time
+// shows that the recovered one is older.
+fn recovered(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let older = request(ctx, repository)?;
+    captures::age(ctx, older.submission, 600_000)?;
+    assert!(!check_due(ctx)?.expired);
+    let newer = request(ctx, repository)?;
+    let proof = Admit {
+        binding: newer.clone(),
+        commit: oid('a'),
+        transaction: transaction(),
+    };
+    Admit::execute(ctx, proof)?;
+    assert!(settle(ctx, &older, true)?);
+    let newer = submitted(ctx, &newer)?;
+    let older = submitted(ctx, &older)?;
+    assert_eq!(older.superseded_by(), Some(newer.run.key.run));
+    assert!(newer.stop.is_none() && newer.groups.len() == 2);
+    let requested = ctx.now_ms() - 600_000;
+    assert_eq!(older.run.queued_ms, requested);
+    assert_eq!(older.run.queue_deadline_ms, requested + QUEUE_MS);
+
+    let expired = request(ctx, repository)?;
+    captures::age(ctx, expired.submission, QUEUE_MS)?;
+    assert!(check_due(ctx)?.expired);
+    assert!(settle(ctx, &expired, true)?);
+    let expired = submitted(ctx, &expired)?;
+    assert!(expired.stop.is_none() && expired.groups.is_empty());
+    assert_eq!(expired.run.queue_deadline_ms, ctx.now_ms());
+    Ok(())
+}
+
+// Each check waits as long as the request has. An accepted decision can still
+// publish a capture that has no receipt, so the request keeps its place.
+fn released(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    use crate::cells::repository::git_publication::{self as git, Decide, Head, Update};
+
+    let binding = request(ctx, repository)?;
+    let id = binding.submission;
+    let now = ctx.now_ms();
+    assert_eq!(captures::next(ctx)?, Some((now + 60_000, id)));
+    assert!(captures::due(ctx)?.is_none());
+    for (age, wait) in [(600_000, 600_000), (QUEUE_MS, 3_600_000)] {
+        captures::age(ctx, id, age)?;
+        check_due(ctx)?;
+        assert_eq!(captures::next(ctx)?, Some((now + wait, id)));
+    }
+    let attempt = Uuid::now_v7();
+    let decision = git::Decision {
+        attempt,
+        epoch: ctx.owner_epoch()?,
+        placement: 1,
+        update: Update::Head(Head {
+            expected: "0".repeat(64),
+            branch: BRANCH.into(),
+            oid: oid('a'),
+        }),
+        materialized: false,
+        policy: None,
+        push: None,
+        billing_owner: None,
+        billing_acknowledged_at_ms: None,
+        billing_sequence: None,
+        billing_activation: None,
+    };
+    Decide::execute(ctx, (decision, None))?;
+    assert!(!settle(ctx, &binding, false)?);
+    assert_eq!(state(ctx)?.unwrap().queued, 1);
+    for completion in [
+        git::Completion::Materialized(attempt),
+        git::Completion::PinsRetired(attempt),
+    ] {
+        git::Finish::execute(ctx, completion)?;
+    }
+    // A lost reply repeats the command.
+    for _ in 0..2 {
+        assert!(settle(ctx, &binding, false)?);
+        assert_eq!(state(ctx)?.unwrap().queued, 0);
+        assert_eq!(captures::next(ctx)?, None);
+    }
+    assert!(Submission::execute(ctx, binding)?.is_none());
+    Ok(())
+}
+
 #[derive(Deserialize, Serialize)]
 pub(in crate::cells::repository) enum Case {
     Reruns,
@@ -842,13 +1116,18 @@ pub(in crate::cells::repository) enum Case {
     Refusals,
     Groups,
     Legs,
+    Outranked,
+    Promoted,
+    Recovered,
+    Released,
+    Transferred,
 }
 
 impl Case {
     fn source(&self) -> &'static str {
         match self {
-            Self::Groups => GROUPED,
-            Self::Legs => SERIAL,
+            Self::Groups | Self::Outranked => GROUPED,
+            Self::Legs | Self::Promoted => SERIAL,
             _ => PLAIN,
         }
     }
@@ -888,6 +1167,11 @@ impl Mutation for Exercise {
             Case::Refusals => refusals(ctx, workflow)?,
             Case::Groups => groups(ctx, repository)?,
             Case::Legs => legs(ctx, repository)?,
+            Case::Outranked => outranked(ctx, repository)?,
+            Case::Promoted => promoted(ctx, repository)?,
+            Case::Recovered => recovered(ctx, repository)?,
+            Case::Released => released(ctx, repository)?,
+            Case::Transferred => transferred(ctx, repository)?,
         }
         // Discard the runs before their alarm can deliver them.
         Ok(MutationResult::Rejected(()))
@@ -979,6 +1263,31 @@ async fn a_refused_event_explains_the_merge_gate_until_a_newer_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_newer_run_waits_for_its_group_unless_it_may_cancel() {
     exercise(Case::Groups).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_planned_late_or_without_approval_does_not_replace_newer_work() {
+    exercise(Case::Outranked).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promoted_run_without_approval_does_not_replace_waiting_jobs() {
+    exercise(Case::Promoted).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovered_request_keeps_its_time_and_yields_to_newer_runs() {
+    exercise(Case::Recovered).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unpublished_request_leaves_the_queue_once_git_has_settled() {
+    exercise(Case::Released).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_fences_the_runs_and_approval_of_the_former_owner() {
+    exercise(Case::Transferred).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -856,6 +856,17 @@ or displace another run before Git confirms the capture.
 A planning rejection returns 422 with `path`, `reason`, `remediation` and
 `line` when available. A full queue returns 429.
 
+Crab also settles an interrupted request that is never retried. The first
+check comes after one minute. Each later one waits as long as the request
+already has, up to one hour. The leases of a crashed server last up to five
+minutes, so the check after eight minutes usually settles its requests.
+
+| Capture | Result |
+| --- | --- |
+| Published | The run keeps the request time and its queue deadline. It ends instead of replacing a run that was requested later in the same [concurrency group](#concurrency). |
+| Published, but the requester lost write access or the repository was transferred | The run never starts and ends as `timed_out` after its queue deadline. Access that comes only from a sign-in group cannot be confirmed without the requester, so it counts as lost. |
+| Never published | The reservation is released, and the submission ID can be used again. |
+
 HTTP 202 records the intent. Read `run.key.run` from the response and poll
 `GET /api/repos/{owner}/{name}/actions/runs/{run}`. During durable delivery
 the status is `pending`. A run that waits for its
@@ -1034,6 +1045,21 @@ HTTP 202 means cancellation is pending. Poll the same run until it leaves
 committed still wins. Repeating the request after the terminal receipt
 returns 204. Unknown runs and runs from a previous ownership epoch return
 404. A writer cancellation leaves the run's `superseded_by` empty.
+
+#### Runs after a repository transfer
+
+A transfer starts a new ownership epoch. Runs of the former owner are no
+longer listed and cannot start another job.
+
+| Work of the former owner | Result |
+| --- | --- |
+| Running job | Loses its lease and stops within about a minute |
+| Queued run | Ends at its queue deadline. It keeps its queue slot, and a job slot if a job was already granted, until then. |
+| Push or pull request without a run | Starts no run |
+| Source, cache, log or artifact | Is removed on its usual schedule. A cache counts toward the repository limits until then. |
+
+An executor approval names one ownership epoch. Sign a new one before the new
+owner's workflows can run.
 
 #### Workflow artifacts
 
@@ -1268,9 +1294,17 @@ happens to an older one.
 | Waits for the group | Is replaced | Is replaced |
 
 In every case the next run starts only after the holder's sandbox is gone,
-so two deployments in the same group never overlap. A holder with nothing
-running that the enrolled executor cannot start, such as a planning-only
-run, always gives way.
+so two deployments in the same group never overlap.
+
+Runs compete in the order Crab received their events, even if planning
+finishes in another order. An older run that joins late is cancelled instead
+of replacing a newer one. As on GitHub, a job with `needs` joins its group
+when it is ready, so a slow older run can still deploy after a newer one.
+Put the whole workflow in a group to prevent that.
+
+Work that the enrolled executor cannot start, such as a planning-only run,
+never replaces work it can start. As a holder with nothing running, it
+always gives way.
 
 A waiting run is `pending` and names the holder in `waiting_for`. For job
 groups, `waiting_jobs` maps each waiting job to the run that holds its

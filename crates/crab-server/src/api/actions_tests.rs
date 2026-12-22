@@ -3398,6 +3398,217 @@ async fn a_run_over_the_check_limit_cannot_be_rerun() {
     close_with_worker(h, worker).await;
 }
 
+// The former owner leaves two unplanned events and an ended run. None of them
+// can start, but each holds private refs that only the new owner can remove.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
+    use std::{sync::Arc, time::Duration};
+
+    let keys = tempfile::tempdir().unwrap();
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let mut h = remote_host(store, keys.path(), "b".repeat(64), "a".repeat(64)).await;
+    let id = h.server.repositories.values()[0].id;
+    let alice = h.login().await;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    let workflow = "on: [push, pull_request, workflow_dispatch]\npermissions: {}\njobs:\n  ci:\n    if: false\n    runs-on: ubuntu-latest\n    steps: [{run: exit}]\n";
+    let commit = checkout.commit(CI, workflow).await;
+    checkout.push("main").await;
+    checkout.git(&["switch", "-c", "topic"]).await;
+    checkout.commit("topic", "first").await;
+    checkout.push("topic").await;
+    propose(&h, &alice, "topic").await;
+    let body = json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit,
+        "inputs":{},"short_source":true});
+    let path = format!("{ROUTE}/ci.yml/dispatch");
+    let sent = h.write(Method::POST, &path, &alice, body).await;
+    assert_eq!(sent.status(), StatusCode::ACCEPTED);
+    ended(&h, &alice, 1).await;
+    h.server.finish_maintenance().await.unwrap();
+
+    let held = async |h: &Harness| {
+        let repo = h.server.repositories.by_id(id).unwrap();
+        let view = repo.open_ref_view().await.unwrap();
+        let names = view.refs().keys();
+        names
+            .filter(|name| name.starts_with(crate::git::ACTIONS_EVENTS))
+            .count()
+    };
+    assert_ne!(held(&h).await, 0);
+    let epoch = h.server.repositories.by_id(id).unwrap().ownership_epoch;
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let profile = json!({"request_id":uuid::Uuid::now_v7(),"handle":"bob","name":"Bob"});
+    let offer = json!({"request_id":uuid::Uuid::now_v7(),"version":0,"name":"private",
+        "recipient":{"kind":"account","handle":"bob"}});
+    let send = async |path: &str, cookie: &str, body| {
+        let response = h.write(Method::POST, path, cookie, body).await;
+        response.error_for_status().unwrap()
+    };
+    send("/api/profile", &bob, profile).await;
+    let path = format!("/api/repositories/{id}/transfer");
+    let offer: Value = send(&path, &alice, offer).await.json().await.unwrap();
+    let path = format!(
+        "/api/repository-transfers/{}",
+        offer["id"].as_str().unwrap()
+    );
+    let accept = json!({"decision":"accept"});
+    let accepted = h.write(Method::PUT, &path, &bob, accept).await;
+    accepted.error_for_status().unwrap();
+    assert_ne!(
+        h.server.repositories.by_id(id).unwrap().ownership_epoch,
+        epoch
+    );
+    let worker = start_output_worker(&mut h);
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while held(&h).await > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    close_with_worker(h, worker).await;
+}
+
+// The directory of every object that is stored like this one.
+fn collection(path: &object_store::path::Path) -> object_store::path::Path {
+    let parts: Vec<_> = path.parts().collect();
+    parts[..parts.len() - 2].iter().cloned().collect()
+}
+
+struct Dispatcher {
+    h: Harness,
+    origin: std::sync::Arc<crate::tests::auth_state::DelayedAuth>,
+    alice: String,
+    commit: String,
+}
+
+impl Dispatcher {
+    // Its approval matches no plan, but it enables real publication decisions.
+    async fn new(keys: &std::path::Path) -> Self {
+        let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+        let store = crab_storage::Store::new(origin.clone());
+        let h = remote_host(store, keys, "b".repeat(64), "a".repeat(64)).await;
+        let alice = h.login().await;
+        let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+        let workflow = "on: {workflow_dispatch: {inputs: {lane: {type: string}}}}\npermissions: {}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps: [{run: exit}]\n";
+        let commit = checkout.commit(CI, workflow).await;
+        checkout.push("main").await;
+        h.server.finish_maintenance().await.unwrap();
+        Self {
+            h,
+            origin,
+            alice,
+            commit,
+        }
+    }
+
+    async fn dispatch(&self, id: uuid::Uuid, lane: &str) -> StatusCode {
+        let body = json!({"submission_id":id,"expected_commit":self.commit,
+            "inputs":{"lane":lane},"short_source":true});
+        let path = format!("{ROUTE}/ci.yml/dispatch");
+        let response = self.h.write(Method::POST, &path, &self.alice, body).await;
+        response.status()
+    }
+
+    // The publisher unwinds at its first write to this collection.
+    async fn interrupt(&self, example: object_store::path::Path) -> uuid::Uuid {
+        let id = uuid::Uuid::now_v7();
+        let (entered, _) = tokio::sync::oneshot::channel();
+        let (_, release) = tokio::sync::oneshot::channel();
+        *self.origin.next_create_prefix.lock().unwrap() =
+            Some(crate::tests::auth_state::PausedPut {
+                path: collection(&example),
+                entered,
+                release,
+            });
+        // An earlier publisher that unwound can still hold its branch lease.
+        let wait = async {
+            while self.origin.next_create_prefix.lock().unwrap().is_some() {
+                let status = self.dispatch(id, "first").await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(90), wait)
+            .await
+            .unwrap();
+        id
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_dispatch_is_settled_without_its_requester() {
+    use std::time::Duration;
+
+    let keys = tempfile::tempdir().unwrap();
+    let mut site = Dispatcher::new(keys.path()).await;
+    let layout = site.h.server.repositories.values()[0].layout.clone();
+    let hash = "0".repeat(64);
+    // Git accepts a capture after its capsule is stored and before its plan is.
+    let unpublished = site.interrupt(layout.capsule_path(&hash)).await;
+    let published = site.interrupt(layout.capsule_plan_intent_path(&hash)).await;
+    let interrupted_ms = crate::cells::unix_now_ms().unwrap();
+    let worker = start_output_worker(&mut site.h);
+    let run = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let runs = site.h.json(RUNS, &site.alice).await["runs"].take();
+            if let Some(run) = runs[0]["id"].as_str() {
+                return site.h.json(&format!("{RUNS}/{run}"), &site.alice).await["run"].take();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["event"], json!(published));
+    assert!(run["queued_ms"].as_i64().unwrap() < interrupted_ms);
+    // Another request can use the ID only after its reservation is gone.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while site.dispatch(unpublished, "second").await != StatusCode::ACCEPTED {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let page = site.h.json(RUNS, &site.alice).await;
+    assert_eq!(page["runs"].as_array().unwrap().len(), 2);
+    close_with_worker(site.h, worker).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovered_dispatch_needs_the_current_access_of_its_requester() {
+    use crate::cells::repository::actions::push::Work;
+
+    let keys = tempfile::tempdir().unwrap();
+    let mut site = Dispatcher::new(keys.path()).await;
+    let mut work = site.h.source_work.take().unwrap();
+    let repo = site.h.server.repositories.values()[0].clone();
+    let example = repo.layout.capsule_plan_intent_path(&"0".repeat(64));
+    site.interrupt(example).await;
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Work::Capture(pending) = work.recv().await.unwrap() {
+                return pending;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let members = repo.config.members.clone();
+    let mut revoked = members.clone();
+    revoked[0].access = crate::RepositoryAccess::Read;
+    revoked[1].access = crate::RepositoryAccess::Admin;
+    let catalog = site.h.server.catalog().unwrap();
+    catalog
+        .set_members("team", "private", revoked, true)
+        .await
+        .unwrap();
+    let repo = site.h.server.repositories.values()[0].clone();
+    let settled = super::settle_capture(&site.h.server, &repo, *pending).await;
+    assert!(matches!(settled, Err(crate::app::Error::Forbidden)));
+    assert_eq!(site.h.json(RUNS, &site.alice).await["runs"], json!([]));
+    site.h.close().await;
+}
+
 // The head push reads the base branch and then waits. The base moves before
 // the head lands, so neither push alone knows the comparison to test.
 #[tokio::test(flavor = "multi_thread")]

@@ -93,6 +93,8 @@ pub(crate) struct Pending {
     pub path: String,
     pub commit: Option<String>,
     pub deleting: Option<String>,
+    /// When Crab received the comparison that this event tests.
+    pub received_ms: i64,
     at: i64,
 }
 
@@ -123,7 +125,11 @@ pub(super) fn policy(ctx: &Transaction<'_>) -> Result<Option<Policy>> {
         )?
         .rows
         == [vec![SqlValue::Blob(policy.repository.as_bytes().to_vec())]];
-    Ok(local.then_some(policy))
+    // An approval names one owner. It reserves nothing for the next one.
+    let owned = state(ctx)?
+        .and_then(|s| s.registry)
+        .is_none_or(|registry| registry.epoch <= policy.epoch);
+    Ok((local && owned).then_some(policy))
 }
 
 pub(in crate::cells::repository) fn changed(
@@ -227,6 +233,7 @@ pub(super) fn reserve(
         path: policy.path.clone(),
         commit,
         deleting: None,
+        received_ms: ctx.now_ms(),
         at: 0,
     };
     // The private merge publication will observe the default branch even
@@ -332,6 +339,7 @@ impl Pending {
         self.origin.base_oid = base;
         self.origin.head_oid = head;
         self.origin.transaction = None;
+        self.received_ms = ctx.now_ms();
         // A running base sweep need not reserve this comparison again.
         let newest = (self.binding.submission, refresh::active(ctx)?);
         ctx.put_document(&latest(self.origin.number), &newest)?;
@@ -473,7 +481,7 @@ impl Mutation for Resolve {
                         origin.reference(),
                         pending.path.clone(),
                         *plan,
-                        Trigger::Pull(origin.clone()),
+                        Trigger::Pull(origin.clone(), pending.received_ms),
                     )?;
                     accepted = matches!(decision, MutationResult::Success(Decision::Accepted(_)));
                     reason = Some(skips::Reason::Unapproved);

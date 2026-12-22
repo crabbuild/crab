@@ -62,6 +62,7 @@ pub(crate) mod read_admission;
 mod representation;
 mod response_json;
 pub(crate) mod revalidation;
+pub(crate) use actions::settle_capture as settle_action_capture;
 pub(crate) use branches::branch_ref;
 pub(crate) use integrations::{Pipelines, pipelines};
 pub(crate) use pulls::action_merge;

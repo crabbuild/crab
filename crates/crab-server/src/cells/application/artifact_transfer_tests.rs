@@ -146,21 +146,16 @@ async fn artifact_storage_is_immutable_scoped_verified_and_collected_by_exact_ke
     assert_eq!(reads.gets, 1);
     assert_eq!(reads.heads + reads.lists, 0);
     assert_eq!(reads.read_bytes, body.len() as u64);
-    for epoch in [
-        repo.ownership_epoch + 1,
-        repo.ownership_epoch,
-        repo.ownership_epoch,
-    ] {
+    for repository in [Uuid::now_v7(), repo.id, repo.id] {
         let (done, ack) = tokio::sync::oneshot::channel();
         let result = Delete {
-            key,
+            key: Key { repository, ..key },
             target: Target::Artifact(upload.id),
-            epoch,
             done,
         }
         .collect(&h.server)
         .await;
-        if epoch == repo.ownership_epoch {
+        if repository == repo.id {
             result.unwrap();
             ack.await.unwrap();
         } else {
@@ -204,7 +199,6 @@ async fn lost_artifact_delete_waits_for_alarm_redelivery_and_preserves_the_next_
         let (done, ack) = tokio::sync::oneshot::channel();
         let result = Delete {
             key,
-            epoch: repo.ownership_epoch,
             target: Target::Artifact(upload.id),
             done,
         }

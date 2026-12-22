@@ -1,6 +1,7 @@
 //! Repository-owned intent, quota and durable delivery to ActionRun.
 pub(crate) mod cache;
 pub(crate) mod caches;
+pub(crate) mod captures;
 pub(crate) mod gate;
 mod groups;
 pub(crate) mod permits;
@@ -196,10 +197,6 @@ impl Binding {
         }
         Ok(())
     }
-
-    fn pending(&self) -> String {
-        format!("actions/v1/captures/{}", self.submission)
-    }
 }
 
 fn submission_key(id: Uuid) -> String {
@@ -383,7 +380,7 @@ impl Read for Submission {
         {
             return Ok(Some(Decision::Conflict));
         }
-        if let Some(pending) = ctx.document::<Reservation>(&binding.pending())? {
+        if let Some(pending) = captures::Reservation::load(ctx, binding.submission)? {
             return Ok(Some(if pending.intent.binding == binding {
                 Decision::Reserved(pending.intent.commit)
             } else {
@@ -541,12 +538,6 @@ pub(crate) struct Intent {
     pub revision: Option<crate::actions::RevisionInfo>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Reservation {
-    intent: Intent,
-    workflow: Uuid,
-}
-
 pub(crate) struct Reserve;
 
 impl Mutation for Reserve {
@@ -588,7 +579,7 @@ impl Mutation for Reserve {
         ledger.queued += 1;
         ctx.put_document(STATE, &ledger)?;
         let commit = intent.commit.clone();
-        ctx.put_document(&binding.pending(), &Reservation { intent, workflow })?;
+        captures::Reservation::create(ctx, intent, workflow)?;
         super::advance_revision(ctx)?;
         Ok(MutationResult::Success(Decision::Reserved(commit)))
     }
@@ -614,8 +605,7 @@ impl Mutation for Admit {
             transaction,
         } = proof;
         binding.validate(ctx)?;
-        let key = binding.pending();
-        let Some(Reservation { intent, workflow }) = ctx.document::<Reservation>(&key)? else {
+        let Some(saved) = captures::Reservation::load(ctx, binding.submission)? else {
             return match Submission::execute(ctx, binding)? {
                 Some(Decision::Accepted(run))
                     if run.commit == commit && run.source_transaction == transaction =>
@@ -625,46 +615,23 @@ impl Mutation for Admit {
                 _ => Ok(MutationResult::Rejected(Decision::Conflict)),
             };
         };
-        if intent.binding != binding
-            || intent.commit != commit
+        if saved.intent.binding != binding
+            || saved.intent.commit != commit
             || blake3::Hash::from_hex(&transaction).is_err()
         {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         }
-        let trigger = Trigger::Manual {
-            #[cfg(test)]
-            short_queue: intent.short_queue,
-            #[cfg(test)]
-            short_source: intent.short_source,
-        };
-        let Intent {
-            revision,
-            reference,
-            path,
-            plan,
-            ..
-        } = intent;
-        ctx.delete_document(&key)?;
-        Self {
-            binding,
-            commit,
-            transaction,
-        }
-        .enqueue(
-            ctx,
-            workflow,
-            reference,
-            path,
-            crate::actions::Planned { plan, revision },
-            trigger,
-        )
+        let now = ctx.now_ms();
+        saved.admit(ctx, transaction, now)
     }
 }
 
 enum Trigger {
-    Push(push::Origin),
-    Pull(pull::Origin),
+    // Planning can finish long after Crab received the event.
+    Push(push::Origin, i64),
+    Pull(pull::Origin, i64),
     Manual {
+        queued_ms: i64,
         #[cfg(test)]
         short_queue: bool,
         #[cfg(test)]
@@ -701,16 +668,18 @@ impl Admit {
             Trigger::Push(..) | Trigger::Pull(..) if !plan.all_skipped() => 1000,
             _ => retention_ms,
         };
-        let (push, pull, queue_ms) = match trigger {
+        let (push, pull, queued_ms, queue_deadline_ms) = match trigger {
             // Only the restart test waits for queue expiry. Shortening other
             // runs can retire them during slow Git operations in HTTP tests.
             #[cfg(test)]
             Trigger::Manual {
-                short_queue: true, ..
-            } => (None, None, 45_000),
-            Trigger::Manual { .. } => (None, None, QUEUE_MS),
-            Trigger::Push(push) => (Some(push), None, QUEUE_MS),
-            Trigger::Pull(pull) => (None, Some(pull), QUEUE_MS),
+                short_queue: true,
+                queued_ms,
+                ..
+            } => (None, None, queued_ms, queued_ms + 45_000),
+            Trigger::Manual { queued_ms, .. } => (None, None, queued_ms, queued_ms + QUEUE_MS),
+            Trigger::Push(push, received_ms) => (Some(push), None, received_ms, now + QUEUE_MS),
+            Trigger::Pull(pull, received_ms) => (None, Some(pull), received_ms, now + QUEUE_MS),
         };
         let mut run = Run {
             enrollment: None,
@@ -729,9 +698,9 @@ impl Admit {
             commit,
             owner_epoch: binding.owner_epoch,
             plan_digest: plan.digest()?,
-            queued_ms: now,
+            queued_ms,
             source_expires_ms: now + retention_ms,
-            queue_deadline_ms: now + queue_ms,
+            queue_deadline_ms,
             deadline_ms: now + RUN_MS,
         };
         if let Some(host) = ctx.executor
@@ -757,7 +726,7 @@ impl Admit {
     ) -> Result<MutationResult<Decision>> {
         let states = replay.states(&plan)?;
         let id = run.key.run;
-        let now = run.queued_ms;
+        let now = ctx.now_ms();
         let mut check = None;
         if run.automatic() {
             check = native::reserve(ctx, &run)?;
@@ -815,8 +784,11 @@ impl Admit {
             schedule(ctx)?;
             return Ok(MutationResult::Success(Decision::Accepted(Box::new(run))));
         }
-        // A terminal capture has no pending work to replace a group owner.
+        // Neither a terminal capture nor one recovered after its deadline has
+        // work that may replace a group owner.
+        let live = run.queue_deadline_ms > now;
         if let Some(policy) = &plan.concurrency
+            && live
             && !plan.all_skipped()
         {
             entry.claim(ctx, policy, None)?;
@@ -827,7 +799,8 @@ impl Admit {
         // hold the group that the other needs.
         for (&i, policy) in &plan.job_groups {
             let state = states.get(i).ok_or(Error::Invalid("Invalid grouped job"))?;
-            if state == "queued" && entry.behind(None).is_none() {
+            let ready = live && entry.stop.is_none() && entry.behind(None).is_none();
+            if state == "queued" && ready {
                 entry.claim(ctx, policy, Some(i))?;
             } else if matches!(state.as_str(), "queued" | "blocked") {
                 entry.unclaimed.insert(i, policy.clone());
@@ -862,6 +835,7 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
         .into_iter()
         .chain(cache::next(ctx)?)
         .chain(retention::next(ctx)?)
+        .chain(captures::next(ctx)?)
         .chain(push::next(ctx)?)
         .chain(pull::next(ctx)?)
         .chain(refresh::next(ctx)?)

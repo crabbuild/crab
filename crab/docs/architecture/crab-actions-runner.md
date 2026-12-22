@@ -584,9 +584,9 @@ leases until capture-root publication is proven, then commit/admit the event.
 Release those guards only after durable roots exist or a proven nonpublication.
 No later background task may try to pin a SHA already left unprotected.
 
-The target recovery protocol below still needs automatic reconciliation,
-reference accounting for shared roots and cleanup after ownership transfer. Manual dispatch currently requires
-the original request to retry an uncertain capture.
+The target recovery protocol below still needs reference accounting for
+shared roots. A Repository alarm settles an uncertain manual capture from its
+Git receipt.
 
 Capture intent records the plan, exact before/after values and expected roots.
 The reconciler admits work only from a matching committed publication receipt;
@@ -2269,9 +2269,11 @@ The ActionRun owns the job
 rows, queue expiry and cancellation. One run or queued job holds a
 concurrency group and the newest other claimant waits. A newer one replaces
 the waiting claimant in the admission transaction. It stops the holder
-only when its `cancel-in-progress` is true. The group passes on once the
-holder's sandbox retires. A job replacement cancels only the displaced
-matrix leg and records the replacing run.
+only when its `cancel-in-progress` is true. A claimant that the enrolled
+executor cannot start ends instead of replacing one that it can. So does a
+run whose event is older. The group passes on once the holder's sandbox
+retires. A job replacement cancels only the displaced matrix leg and
+records the replacing run.
 The planner freezes the inputs, event fields, conditions and expanded
 ranges of each dependency and matrix leg. Admission and cancellation
 walk the same graph in dependency order. Each reusable workflow applies
@@ -4553,7 +4555,11 @@ only establishes eligibility. The server verifies both creates against
 the plan receipt and records its transaction ID with the run. A retry
 can finish confirmation without resolving a moved branch. A tracked task
 drains leases even if the client disconnects. An uncertain capture stays
-charged pending recovery. The Git refs survive cancellation and terminal
+charged until a Repository alarm settles it. The worker first recovers any
+accepted publication. A committed receipt admits the run with its original
+request time. Without one, the plan lease proves that no publisher is left,
+and the reservation is released unless another decision is pending. The Git
+refs survive cancellation and terminal
 delivery. Terminal acceptance schedules one durable Repository alarm entry
 for 30 days after admission. A bounded worker and the private
 [cleanup route](../../../crates/crab-server/docs/checks.md#queue-a-manual-run-for-planning)
@@ -4564,8 +4570,13 @@ permanent. Only the latest attempt owns cleanup of the shared Git roots.
 A rerun disarms the old alarm in the admission transaction. When that
 attempt finishes, it schedules cleanup at the original deadline. The
 worker records a retry before handing off deletion, so a dropped delivery
-can retry after one hour. Automatic recovery of unconfirmed captures,
-ownership transfers and accounting for shared roots remain open.
+can retry after one hour. Accounting for shared roots remains open.
+
+A transfer moves the workflow registry to the new ownership epoch. Work of the
+former owner can no longer start a job, renew its lease or report a result.
+Events without a run give back their refs and queue slots. The worker removes
+expired sources, caches and outputs with the current owner's authority,
+because the transfer moved their storage claims as well.
 
 A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
 publishes independent orphan histories for source and definition in one
@@ -5158,7 +5169,8 @@ output readers on this profile still need qualification.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
 - Add settings mutation, policy/definition re-evaluation, expiration/collection
-  and repository deletion/transfer draining.
+  and repository deletion draining. A transfer fences the former owner's runs,
+  but queued ones hold their slots until the queue deadline.
 
 **First release gate:** pass every first-release case in section 10 on a fresh
 installation. Push the unchanged workflow, open a PR, watch logs and merge

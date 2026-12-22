@@ -821,7 +821,7 @@ async fn track_workflows(server: &Server, repo: &Repository, attempt: Uuid) -> R
     use crate::cells::repository::actions::publication::{Published, Tracking};
     let client = server.cells().ok_or_else(unavailable)?;
     let Some(previous) = client
-        .query::<Tracking>(repo.id, None, attempt)
+        .query::<Tracking>(repo.id, None, (attempt, repo.ownership_epoch))
         .await
         .map_err(authority)?
         .output

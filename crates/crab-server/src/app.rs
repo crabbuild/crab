@@ -1544,6 +1544,32 @@ pub(crate) fn actor(principal: &Principal) -> Result<Identity> {
     Ok(identity)
 }
 
+/// Current write access of a stored account, or `None` once it has lost it.
+pub(crate) async fn durable_writer(
+    server: &Server,
+    repo: &Repository,
+    actor: Identity,
+) -> Result<Option<Principal>> {
+    let local = Principal::local();
+    let operator = server.auth.is_none()
+        && local.identity().is_some_and(|operator| {
+            operator.issuer == actor.issuer && operator.subject == actor.subject
+        });
+    let principal = if operator {
+        local.scoped_to_repository(Some(repo.id))
+    } else {
+        Principal::auto_merge(repo.id, actor)
+    };
+    match membership(server, &principal, repo).await {
+        Ok(grant) => Ok(grant
+            .principal
+            .can_write(repo.id)
+            .then_some(grant.principal)),
+        Err(Error::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn number(value: u64) -> Result<u64> {
     if value == 0 || value >= MAX_NUMBER {
         return Err(Error::NotFound);

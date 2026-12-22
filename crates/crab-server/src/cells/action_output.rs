@@ -26,24 +26,24 @@ impl Target {
 // The worker never needs an executor key or a live workflow approval.
 pub(crate) struct Delete {
     pub key: Key,
-    pub epoch: u32,
     pub target: Target,
     pub done: tokio::sync::oneshot::Sender<()>,
 }
 
 impl Delete {
     pub(crate) async fn collect(self, server: &Server) -> Result<()> {
-        remove(server, self.key, self.epoch, self.target).await?;
+        remove(server, self.key, self.target).await?;
         let _ = self.done.send(());
         Ok(())
     }
 }
 
-pub(crate) async fn remove(server: &Server, key: Key, epoch: u32, output: Target) -> Result<()> {
+// A transfer moves the storage claims with the repository. Only its current
+// owner can delete and release what a former one left.
+pub(crate) async fn remove(server: &Server, key: Key, output: Target) -> Result<()> {
     let repo = server
         .repositories
         .by_id(key.repository)
-        .filter(|r| r.ownership_epoch == epoch)
         .ok_or(Error::AccessDenied)?;
     let paths = match output {
         Target::Artifact(id) => vec![action_artifacts::path(&repo, key, id)],

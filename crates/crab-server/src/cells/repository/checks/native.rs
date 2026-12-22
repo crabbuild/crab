@@ -1,6 +1,7 @@
 //! Advisory commit checks owned by automatic runs.
 use super::*;
 use crate::cells::{Error, Result, actions::Run};
+use uuid::Uuid;
 
 pub(crate) const ISSUER: &str = "urn:crab:actions";
 
@@ -47,6 +48,17 @@ fn output(run: &Run, title: &str) -> CheckOutputRecord {
     }
 }
 
+// Whether the check reports a run whose event Crab received later.
+fn newer(ctx: &mut Transaction<'_>, run: &Run, number: u64) -> Result<bool> {
+    let owner = load_current_check(ctx, target(run), number)?
+        .and_then(|check| Uuid::parse_str(&check.run.author.subject).ok());
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    let entry = actions::Lookup::execute(ctx, owner)?;
+    Ok(entry.is_some_and(|entry| entry.run.queued_ms > run.queued_ms))
+}
+
 pub(in crate::cells::repository) fn reserve(
     ctx: &mut Transaction<'_>,
     run: &Run,
@@ -64,7 +76,11 @@ pub(in crate::cells::repository) fn reserve(
     ))?;
     let slot = format!("actions/v1/push-checks/{}", blake3::hash(&identity));
     if let Some(number) = ctx.document::<u64>(&slot)? {
-        publish(ctx, run, number, Phase::Queued)?;
+        // An event planned late shares the slot with a newer run of the same
+        // commit. That run keeps the check, even if it has already ended.
+        if !newer(ctx, run, number)? {
+            publish(ctx, run, number, Phase::Queued)?;
+        }
         return Ok(Some(number));
     }
     let filename = run

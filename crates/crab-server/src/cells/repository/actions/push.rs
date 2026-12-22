@@ -94,6 +94,7 @@ pub(crate) struct Pending {
     pub transaction: String,
     pub workflow: Option<Uuid>,
     pub deleting: bool,
+    pub(super) published_ms: i64,
     at: i64,
 }
 
@@ -115,6 +116,7 @@ pub(in crate::cells::repository) fn published(
             transaction,
             workflow,
             deleting: false,
+            published_ms: at,
             at,
         },
     )?;
@@ -134,6 +136,7 @@ pub(crate) enum Work {
     DeleteOutput(crate::cells::action_output::Delete),
     DeleteCache(cache::Collect),
     Expire(Key),
+    Capture(Box<captures::Unconfirmed>),
     Plan(Box<Pending>),
     Pull(Box<pull::Pending>),
     Refresh(Box<refresh::Page>),
@@ -213,7 +216,7 @@ impl Mutation for Resolve {
                         push.reference.clone(),
                         push.path.clone(),
                         *plan,
-                        Trigger::Push(push.origin.clone()),
+                        Trigger::Push(push.origin.clone(), pending.published_ms),
                     )?;
                     accepted = matches!(decision, MutationResult::Success(Decision::Accepted(_)));
                 }

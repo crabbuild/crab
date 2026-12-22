@@ -321,14 +321,7 @@ fn check_logs(
         };
         let delete = async |target| {
             let (done, ack) = tokio::sync::oneshot::channel();
-            let result = Delete {
-                key,
-                epoch: run.owner_epoch,
-                target,
-                done,
-            }
-            .collect(&server)
-            .await;
+            let result = Delete { key, target, done }.collect(&server).await;
             (result, ack.await)
         };
         // A lost reply in the middle of a batch must leave its cursor

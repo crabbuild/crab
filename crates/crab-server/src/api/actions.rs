@@ -25,7 +25,7 @@ use crate::repository::{Repository, settings};
 use crate::{
     actions,
     app::{self, Result},
-    auth::Principal,
+    auth::{Identity, Principal},
     server::Server,
 };
 
@@ -453,11 +453,11 @@ async fn authorize(server: &Server, principal: &Principal, repo: &Repository) ->
     Ok(())
 }
 
-async fn confirm<C: Mutation<Input = C, Output = Decision>>(
+async fn confirm<C: Mutation<Input = C>>(
     server: &Server,
     repo: &Repository,
     proof: C,
-) -> Result<Decision> {
+) -> Result<C::Output> {
     app::command_output(
         app::repository_cell(server, repo)?
             .client
@@ -466,12 +466,12 @@ async fn confirm<C: Mutation<Input = C, Output = Decision>>(
     )
 }
 
-async fn confirm_under_lease<C: Mutation<Input = C, Output = Decision>>(
+async fn confirm_under_lease<C: Mutation<Input = C>>(
     server: &Server,
     principal: &Principal,
     repo: &Repository,
     proof: C,
-) -> Result<Decision> {
+) -> Result<C::Output> {
     settings::with_ruleset_lease::<_, ReceiveError, _, _>(
         server,
         settings::RulesetScope::Repository(repo),
@@ -570,6 +570,63 @@ async fn admit(
         .await;
     }
     outcome.map_err(source_error)
+}
+
+/// Finish a request that lost its publication or the reply that confirmed it.
+pub(crate) async fn settle_capture(
+    server: &Server,
+    repo: &Repository,
+    pending: queue::captures::Unconfirmed,
+) -> Result<()> {
+    use queue::captures::{Settle, Unconfirmed};
+    let Unconfirmed {
+        binding,
+        commit,
+        expired,
+    } = pending;
+    let source = ActionSource::capture(repo, binding.submission, &commit).map_err(source_error)?;
+    // Recover an accepted publication before trusting a missing receipt.
+    Fence::start(server, None, repo, &server.cancellation)
+        .await
+        .map_err(source_error)?;
+    let transaction = source.receipt(repo).await.map_err(source_error)?;
+    let published = transaction.is_some();
+    let transferred = binding.owner_epoch != repo.ownership_epoch;
+    let requester = Identity {
+        issuer: binding.actor.issuer.clone(),
+        subject: binding.actor.subject.clone(),
+        name: String::new(),
+    };
+    let proof = Settle {
+        binding,
+        transaction,
+    };
+    let settled = if !published {
+        // A request that is still publishing holds this plan lease.
+        source
+            .with_leases(server, repo, Default::default(), |_, cancel| async move {
+                if cancel.is_cancelled() {
+                    return Err(ReceiveError::Cancelled);
+                }
+                Ok(confirm(server, repo, proof).await?)
+            })
+            .await
+            .map_err(source_error)?
+    } else if expired {
+        confirm(server, repo, proof).await?
+    } else {
+        // A request that may no longer start waits for its deadline and ends.
+        let writer = app::durable_writer(server, repo, requester)
+            .await?
+            .filter(|_| !transferred)
+            .ok_or(Error::Forbidden)?;
+        confirm_under_lease(server, &writer, repo, proof).await?
+    };
+    if settled {
+        Ok(())
+    } else {
+        Err(Error::Conflict)
+    }
 }
 
 #[derive(Deserialize)]

@@ -25,12 +25,23 @@ impl Entry {
     }
 
     // Planning-only runs never start, and a replaced approval cannot start
-    // the rest. Neither may hold a group until its queue deadline.
+    // the rest.
+    fn startable(&self, ctx: &Transaction<'_>) -> bool {
+        ctx.executor
+            .is_some_and(|host| host.authorizes(&self.run, ctx.now_ms()))
+    }
+
+    // Such a run must not hold a group until its queue deadline.
     fn stalled(&self, ctx: &Transaction<'_>) -> bool {
-        self.executing.is_empty()
-            && ctx
-                .executor
-                .is_none_or(|host| !host.authorizes(&self.run, ctx.now_ms()))
+        self.executing.is_empty() && !self.startable(ctx)
+    }
+
+    // Work that was cancelled, or a job with only its sandbox left to retire.
+    fn ending(&self, job: Option<usize>) -> bool {
+        self.stop.is_some()
+            || job.is_some_and(|i| {
+                !self.pending && !self.permitted.contains(&i) && !self.waiting.contains(&i)
+            })
     }
 
     // Jobs of one run can share a group. Its stored row is older than the
@@ -61,6 +72,23 @@ impl Entry {
         let digest = blake3::hash(policy.group.as_bytes());
         let slot = format!("actions/v1/groups/{}/{digest}", self.run.owner_epoch);
         let mut members = ctx.document::<Vec<Member>>(&slot)?.unwrap_or_default();
+        // Work that cannot start ends here. It would only stop work that can.
+        // So does a run admitted after a newer event, because its planning or
+        // recovery took longer. A job that waited for other jobs joins when it
+        // is ready, so the age of its run no longer decides.
+        let admitting = self.pending;
+        let rank = |entry: &Self| {
+            let queued = admitting.then_some(entry.run.queued_ms);
+            (entry.startable(ctx), queued)
+        };
+        for &(run, member) in members.iter().filter(|(run, _)| *run != id) {
+            let other = ctx
+                .document::<Self>(&index(run))?
+                .ok_or(Error::Invalid("Missing group member"))?;
+            if !other.ending(member) && rank(&other) > rank(self) {
+                return self.displace(ctx, job, run);
+            }
+        }
         if members.len() > 1
             && let Some((run, older)) = members.pop()
         {
@@ -92,17 +120,11 @@ impl Entry {
         if self.finished() {
             return Err(Error::Invalid("Terminal group member"));
         }
-        if self.stop.is_some() {
+        // ActionRun refuses a second result for a job that has ended.
+        if self.ending(job) {
             return Ok(());
         }
         match job {
-            // This job has already ended. Only its sandbox is left to retire,
-            // and ActionRun refuses a second result.
-            Some(i)
-                if !self.pending && !self.permitted.contains(&i) && !self.waiting.contains(&i) =>
-            {
-                Ok(())
-            }
             Some(i) => self.observe(ctx, i, Change::Replaced(by)),
             None => self.stop(ctx, Stop::Replacement(by)),
         }

@@ -657,7 +657,7 @@ pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -
 }
 
 pub(super) enum Work {
-    Purge(Key, u32, Vec<super::action_output::Target>),
+    Purge(Key, Vec<super::action_output::Target>),
     Dispatch(Run, BTreeSet<usize>),
     Retire(Run, BTreeSet<usize>),
     Finish(Run, String),
@@ -673,11 +673,7 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
                 .map(super::action_output::Target::Artifact);
             // Let either namespace make progress even if the other fails.
             let targets: Vec<_> = logs.into_iter().chain(artifact).collect();
-            return Ok((!targets.is_empty()).then_some(Work::Purge(
-                run.key,
-                run.owner_epoch,
-                targets,
-            )));
+            return Ok((!targets.is_empty()).then_some(Work::Purge(run.key, targets)));
         }
         Some(result) => result.status,
         None if ctx.now_ms() < run.queue_deadline_ms => {

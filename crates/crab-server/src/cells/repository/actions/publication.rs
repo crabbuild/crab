@@ -7,10 +7,10 @@ pub(crate) struct Tracking;
 impl Read for Tracking {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6109;
-    type Input = Uuid;
+    type Input = (Uuid, u32);
     type Output = Option<(String, String)>;
 
-    fn execute(ctx: &mut Transaction<'_>, attempt: Uuid) -> Result<Self::Output> {
+    fn execute(ctx: &mut Transaction<'_>, (attempt, epoch): Self::Input) -> Result<Self::Output> {
         let Some(registry) = state(ctx)?.and_then(|s| s.registry) else {
             return Ok(None);
         };
@@ -19,7 +19,9 @@ impl Read for Tracking {
         if git_publication::Get::execute(ctx, ())?.is_none_or(|p| p.attempt != attempt) {
             return Ok(None);
         }
-        Ok(Some(registry.head.unwrap_or_default()))
+        // An unmoved branch still needs new identities after a transfer.
+        let head = registry.head.filter(|_| registry.epoch == epoch);
+        Ok(Some(head.unwrap_or_default()))
     }
 }
 
@@ -44,13 +46,35 @@ impl Mutation for Published {
     type Output = ();
 
     fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<MutationResult<()>> {
-        if Tracking::execute(ctx, input.attempt)?.is_none() {
+        if Tracking::execute(ctx, (input.attempt, input.epoch))?.is_none() {
             return Ok(MutationResult::Success(()));
         }
         let mut ledger = state(ctx)?.ok_or(Error::NotInitialized)?;
         let registry = ledger.registry.as_mut().ok_or(Error::NotInitialized)?;
         if input.epoch >= registry.epoch {
             registry.published(input.epoch, input.snapshot);
+            ctx.put_document(STATE, &ledger)?;
+            super::super::advance_revision(ctx)?;
+        }
+        Ok(MutationResult::Success(()))
+    }
+}
+
+/// Fences the work of every former owner. It can no longer start a job, renew
+/// a lease or report a result.
+pub(crate) struct Transferred;
+
+impl Mutation for Transferred {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6125;
+    type Input = u32;
+    type Output = ();
+
+    fn execute(ctx: &mut Transaction<'_>, epoch: u32) -> Result<MutationResult<()>> {
+        if let Some(mut ledger) = state(ctx)?
+            && let Some(registry) = ledger.registry.as_mut().filter(|r| r.epoch < epoch)
+        {
+            registry.published(epoch, None);
             ctx.put_document(STATE, &ledger)?;
             super::super::advance_revision(ctx)?;
         }

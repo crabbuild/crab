@@ -3,6 +3,7 @@ use crate::{
     cells::repository::actions::{
         Lookup,
         cache::Collect,
+        captures::Unconfirmed,
         push::{Outcome, Pending, Resolve, Work},
         retention::{Expire, Source},
         skips::{self, Planning, Reason},
@@ -43,17 +44,18 @@ pub(crate) async fn run(
             }
         };
         // The alarm conveys a hint, never repository authority. Resolve the
-        // current catalog and accept only its original UUID and owner epoch.
+        // current catalog and accept only its original UUID. A former owner
+        // leaves refs, objects and queue slots that only its successor removes.
         let key = match item {
             Work::DeleteOutput(request) => {
                 if let Err(error) = request.collect(&server).await {
-                    tracing::warn!(%error,"Actions output expiration pending");
+                    tracing::warn!(?error, "Actions output expiration pending");
                 }
                 continue;
             }
             Work::DeleteCache(receipt) => {
                 if let Err(error) = collect_cache(&server, receipt).await {
-                    tracing::warn!(run=%receipt.source.run,%error,"Actions cache collection pending");
+                    tracing::warn!(run=%receipt.source.run,?error,"Actions cache collection pending");
                 }
                 continue;
             }
@@ -61,7 +63,7 @@ pub(crate) async fn run(
             Work::Refresh(page) => {
                 let event = page.sweep.id;
                 if let Err(error) = super::action_pulls::refresh(&server, *page).await {
-                    tracing::warn!(%event,%error,"Actions pull refresh pending");
+                    tracing::warn!(%event,?error,"Actions pull refresh pending");
                 }
                 continue;
             }
@@ -75,14 +77,28 @@ pub(crate) async fn run(
                     .map_err(|_| Error::CellUnavailable)
                     .and_then(|result| result);
                 if let Err(error) = processed {
-                    tracing::warn!(%event,%error,"Actions pull planning pending");
+                    tracing::warn!(%event,?error,"Actions pull planning pending");
+                }
+                continue;
+            }
+            Work::Capture(pending) => {
+                let submission = pending.binding.submission;
+                let host = server.clone();
+                let settled = server
+                    .receives
+                    .spawn(async move { settle_capture(&host, *pending).await })
+                    .await
+                    .map_err(|_| Error::CellUnavailable)
+                    .and_then(|result| result);
+                if let Err(error) = settled {
+                    tracing::warn!(%submission,?error,"Actions request recovery pending");
                 }
                 continue;
             }
             Work::Plan(pending) => {
                 let event = pending.push.binding.submission;
                 if let Err(error) = process(&server, *pending).await {
-                    tracing::warn!(%event,%error,"Actions push planning pending");
+                    tracing::warn!(%event,?error,"Actions push planning pending");
                 }
                 continue;
             }
@@ -90,9 +106,22 @@ pub(crate) async fn run(
         if let Some(repo) = server.repositories.by_id(key.repository)
             && let Err(error) = cleanup(server.clone(), repo, key.run).await
         {
-            tracing::warn!(run=%key.run, %error, "Actions source expiration pending");
+            tracing::warn!(run=%key.run, ?error, "Actions source expiration pending");
         }
     }
+}
+
+async fn settle_capture(server: &Server, pending: Unconfirmed) -> Result<()> {
+    let _permit = server
+        .maintenance_admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::CellUnavailable)?;
+    let repo = server
+        .repositories
+        .by_id(pending.binding.repository)
+        .ok_or(Error::NotFound)?;
+    crate::api::settle_action_capture(server, &repo, pending).await
 }
 
 async fn collect_cache(server: &Arc<Server>, receipt: Collect) -> Result<()> {
@@ -100,17 +129,11 @@ async fn collect_cache(server: &Arc<Server>, receipt: Collect) -> Result<()> {
     let repo = server
         .repositories
         .by_id(receipt.source.repository)
-        .filter(|r| r.ownership_epoch == receipt.epoch)
         .ok_or(Error::NotFound)?;
     let cell = app::repository_cell(server, &repo)?;
-    remove(
-        server,
-        receipt.source,
-        receipt.epoch,
-        Target::Artifact(receipt.id),
-    )
-    .await
-    .map_err(Error::Cell)?;
+    remove(server, receipt.source, Target::Artifact(receipt.id))
+        .await
+        .map_err(Error::Cell)?;
     let output = cell
         .client
         .command::<Collect>(repo.id, app::mutation_identity()?, receipt)
@@ -126,9 +149,7 @@ async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result
         .map_err(|_| Error::CellUnavailable)?;
     let cell = app::repository_cell(&server, &repo)?;
     let row = app::query_output(cell.client.query::<Lookup>(repo.id, None, id).await)?
-        .filter(|row| {
-            row.run.key.repository == repo.id && row.run.owner_epoch == repo.ownership_epoch
-        })
+        .filter(|row| row.run.key.repository == repo.id)
         .ok_or(Error::NotFound)?;
     if matches!(row.source, Source::Expired { .. }) {
         return Ok(StatusCode::NO_CONTENT);
@@ -157,7 +178,7 @@ async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result
             let removal = ActionSource::removal(&repo, &run)
                 .await
                 .map_err(|error| Error::ActionSource(Box::new(error)))?;
-            let transaction = remove(&server, &repo, run.owner_epoch, removal)
+            let transaction = remove(&server, &repo, removal)
                 .await
                 .map_err(|error| Error::ActionSource(Box::new(error)))?;
             change(Some(transaction)).await?;
@@ -170,7 +191,6 @@ async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result
 pub(super) async fn remove(
     server: &Server,
     repo: &Repository,
-    owner_epoch: u32,
     removal: ActionSource,
 ) -> std::result::Result<String, ReceiveError> {
     if let Some(transaction) = removal.receipt(repo).await? {
@@ -188,7 +208,9 @@ pub(super) async fn remove(
                     .repositories
                     .by_id(repo.id)
                     .ok_or(ReceiveError::NotFound)?;
-                if current.identity != repo.identity || current.ownership_epoch != owner_epoch {
+                if current.identity != repo.identity
+                    || current.ownership_epoch != repo.ownership_epoch
+                {
                     return Err(ReceiveError::BranchChanged);
                 }
                 removal
@@ -209,7 +231,6 @@ async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
     let repo = server
         .repositories
         .by_id(binding.repository)
-        .filter(|repo| repo.ownership_epoch == binding.owner_epoch)
         .ok_or(Error::NotFound)?;
     let roots = ActionSource::push_roots(&repo, &pending)
         .await
@@ -229,7 +250,8 @@ async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
     };
     // Always confirm the durable deletion state, including after a lost reply.
     // A stale channel item cannot race another worker's admission into cleanup.
-    let plan = if pending.deleting {
+    // An event of a former owner never starts a run for the current one.
+    let plan = if pending.deleting || repo.ownership_epoch != binding.owner_epoch {
         Err(None)
     } else if pending.workflow.is_none() {
         Err(Some(Reason::Missing))
@@ -245,12 +267,11 @@ async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
         let removal = roots.deletion(&pending.transaction);
         // Drain the ref leases with ordinary receives if shutdown interrupts
         // this worker. An unacknowledged deletion replays its own Git receipt.
-        let owner = binding.owner_epoch;
         let target = repo.clone();
         let host = server.clone();
         let tx = server
             .receives
-            .spawn(async move { remove(&host, &target, owner, removal).await })
+            .spawn(async move { remove(&host, &target, removal).await })
             .await
             .map_err(|_| Error::CellUnavailable)?
             .map_err(|e| Error::ActionSource(Box::new(e)))?;

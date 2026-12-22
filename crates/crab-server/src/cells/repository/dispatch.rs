@@ -40,10 +40,12 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == actions::CancelRun::ID
         || id == actions::permits::ExecutorPermit::ID
         || id == actions::publication::Published::ID
+        || id == actions::publication::Transferred::ID
         || id == actions::cache::Reserve::ID
         || id == actions::cache::Find::ID
         || id == actions::cache::Collect::ID
         || id == actions::caches::Remove::ID
+        || id == actions::captures::Settle::ID
         || id == actions::reports::Report::ID
         || id == actions::retention::Expire::ID
         || id == actions::push::Resolve::ID
@@ -370,12 +372,18 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::publication::Published::ID => {
             invoke_mutation::<actions::publication::Published>(context, input)
         }
+        actions::publication::Transferred::ID => {
+            invoke_mutation::<actions::publication::Transferred>(context, input)
+        }
         #[cfg(test)]
         actions::cache::Exercise::ID => invoke_mutation::<actions::cache::Exercise>(context, input),
         actions::cache::Find::ID => invoke_mutation::<actions::cache::Find>(context, input),
         actions::cache::Collect::ID => invoke_mutation::<actions::cache::Collect>(context, input),
         actions::cache::Reserve::ID => invoke_mutation::<actions::cache::Reserve>(context, input),
         actions::caches::Remove::ID => invoke_mutation::<actions::caches::Remove>(context, input),
+        actions::captures::Settle::ID => {
+            invoke_mutation::<actions::captures::Settle>(context, input)
+        }
         actions::reports::Report::ID => invoke_mutation::<actions::reports::Report>(context, input),
         actions::permits::ExecutorPermit::ID => {
             invoke_mutation::<actions::permits::ExecutorPermit>(context, input)

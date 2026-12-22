@@ -383,7 +383,10 @@ impl Harness {
             false,
             false,
             store,
-            "",
+            // Receipts name the storage path. Without a prefix the catalog
+            // would reopen the repository, for example after a transfer, at
+            // another path than this fixture first gives it.
+            "actions",
             Some(TestAuthFiles {
                 executor: Some(Box::new(configure)),
                 ..Default::default()

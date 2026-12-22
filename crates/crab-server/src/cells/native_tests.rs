@@ -1330,7 +1330,7 @@ jobs:
     strategy:
       max-parallel: 1
       matrix: {variant: [a, b]}
-    concurrency: 'build-${{ matrix.variant }}'
+    concurrency: {group: 'build-${{ matrix.variant }}', cancel-in-progress: true}
     steps: [{run: echo hi}]
 "#;
     let plan = crate::actions::plan::fixture(source).unwrap();
@@ -1584,9 +1584,7 @@ jobs:
     cancel(other.run.key.run).await;
     // Displace only the open leg. Its sibling needs the same parent's
     // catalog and the sole enrolled slot after the interrupted open.
-    let replacement = submit(client, repository,
-        "on: workflow_dispatch\njobs: {work: {concurrency: {group: build-a, cancel-in-progress: true}, runs-on: ubuntu-latest, steps: [{run: echo hi}]}}",
-    ).await;
+    let replacement = submit(client, repository, source).await;
     let sibling = tokio::time::timeout(Duration::from_secs(45), async {
         while let Some((names, state)) = witness.recv().await {
             if let Some(target) = names.into_iter().find(|target| target != &name) {
@@ -1616,26 +1614,24 @@ jobs:
         .output;
     assert_eq!(view.jobs[0].superseded_by, Some(replacement.run.key.run));
     assert_eq!(view.permits, [1].into());
-    let queued = submit(client, repository, source).await;
-    assert!(queued.permitted.is_empty());
+    let lookup = async |run| {
+        client
+            .query::<Lookup>(repository, None, run)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+    };
+    let queued = lookup(replacement.run.key.run).await;
+    assert!(queued.behind(Some(0)).is_none() && queued.permitted.is_empty());
     cancel(run).await;
     tokio::time::timeout(Duration::from_secs(45), async {
         loop {
-            let prior = client
-                .query::<Lookup>(repository, None, run)
-                .await
-                .unwrap()
-                .output
-                .unwrap();
+            let prior = lookup(run).await;
             if prior.finished() {
                 assert_eq!(prior.phase(), "cancelled");
                 assert!(prior.executing.is_empty());
-                let next = client
-                    .query::<Lookup>(repository, None, queued.run.key.run)
-                    .await
-                    .unwrap()
-                    .output
-                    .unwrap();
+                let next = lookup(replacement.run.key.run).await;
                 assert_eq!(next.permitted, [0].into());
                 break;
             }

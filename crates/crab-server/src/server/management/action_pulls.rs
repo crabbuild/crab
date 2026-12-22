@@ -41,13 +41,13 @@ pub(super) async fn refresh(server: &Server, page: Page) -> Result<()> {
     let repo = server
         .repositories
         .by_id(sweep.repository)
-        .filter(|repo| repo.ownership_epoch == sweep.epoch)
         .ok_or(Error::NotFound)?;
     let cell = app::repository_cell(server, &repo)?;
     let mut names = BTreeSet::from([sweep.reference.clone()]);
     names.extend(page.heads.iter().map(|(_, name)| name.clone()));
     let live = repo.ref_view_for_refs(&names).await?;
-    let current = live.head() == sweep.reference
+    let current = repo.ownership_epoch == sweep.epoch
+        && live.head() == sweep.reference
         && live.refs().get(&sweep.reference) == Some(&sweep.base)
         && sweep
             .transaction
@@ -72,10 +72,20 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
     let repo = server
         .repositories
         .by_id(binding.repository)
-        .filter(|repo| repo.ownership_epoch == binding.owner_epoch)
         .ok_or(Error::NotFound)?;
     let repo = repo.as_ref();
     let origin = &pending.origin;
+    // An event of a former owner only has to give back what it holds.
+    let owned = repo.ownership_epoch == binding.owner_epoch;
+    if !owned && pending.commit.is_none() {
+        let step = Step::Absent {
+            commit: None,
+            reason: None,
+            moved: None,
+        };
+        resolve(server, repo, event, step).await?;
+        return Ok(());
+    }
     let fence = Fence::start(server, None, repo, &server.cancellation)
         .await
         .map_err(source_error)?;
@@ -148,10 +158,11 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
             } else {
                 &origin.head_ref
             };
-            let matches = origin
-                .transaction
-                .as_ref()
-                .is_none_or(|tx| live.visible_ref_transactions().get(changed) == Some(tx))
+            let matches = owned
+                && origin
+                    .transaction
+                    .as_ref()
+                    .is_none_or(|tx| live.visible_ref_transactions().get(changed) == Some(tx))
                 && origin.group().is_none_or(|g| {
                     let name = origin.reference();
                     g.publication.commit == commit
@@ -235,7 +246,7 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
     };
     if let Some(transaction) = deletion {
         let deletion = source.deletion(&transaction);
-        let removal = super::action_sources::remove(server, repo, binding.owner_epoch, deletion)
+        let removal = super::action_sources::remove(server, repo, deletion)
             .await
             .map_err(source_error)?;
         resolve(

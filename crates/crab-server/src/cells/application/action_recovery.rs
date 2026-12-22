@@ -9,13 +9,17 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
         && let Some(event) = storage
             .transaction_sync(|s| {
                 let mut ctx = Transaction::alarm(s, now);
-                Ok(match queue::push::due(&mut ctx)? {
-                    Some(work) => Some(work),
-                    None => match queue::pull::due(&mut ctx)? {
-                        Some(work) => Some(work),
-                        None => queue::refresh::due(&mut ctx)?,
-                    },
-                })
+                for due in [
+                    queue::push::due,
+                    queue::pull::due,
+                    queue::refresh::due,
+                    queue::captures::due,
+                ] {
+                    if let Some(work) = due(&mut ctx)? {
+                        return Ok(Some(work));
+                    }
+                }
+                Ok(None)
             })
             .map_err(Error::sdk)?
     {
@@ -130,14 +134,13 @@ pub(super) async fn run(
         .map_err(Error::sdk)?;
     let Some(work) = work else { return Ok(()) };
     let (run, jobs) = match &work {
-        actions::Work::Purge(key, epoch, targets) => {
+        actions::Work::Purge(key, targets) => {
             use crate::cells::action_output::Delete;
             storage.sync().await.map_err(Error::sdk)?;
             for &target in targets {
                 let (done, ack) = tokio::sync::oneshot::channel();
                 let request = Delete {
                     key: *key,
-                    epoch: *epoch,
                     target,
                     done,
                 };
