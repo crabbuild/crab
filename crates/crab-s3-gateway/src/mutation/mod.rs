@@ -33,6 +33,7 @@ mod scaling_profile;
 mod manifest_checkpoint_tests;
 
 mod physical_checkpoints;
+pub(crate) use physical_checkpoints::background_scratch;
 use physical_checkpoints::revalidate_cached_branch;
 mod tree_appends;
 use tree_appends::PreparedAppends;
@@ -57,10 +58,6 @@ const FOREGROUND_CAPSULE_THRESHOLD: u32 = 500;
 const FOREGROUND_CAPSULE_BYTES: u64 = MAX_CAPSULE_READ_BYTES / 2;
 const TREE_PAGE_SIZE: usize = 4_096;
 const CHECKPOINT_PUBLICATION_CONCURRENCY: usize = 4;
-// Consolidate before the 8 MiB checkpoint footer forces physical work into
-// foreground admission. Small checkpoints benefit from retaining their packs.
-const PHYSICAL_CHECKPOINT_CONTROL_BYTES: u64 = 4 * 1024 * 1024;
-const PHYSICAL_CHECKPOINT_MIN_PACKS: u32 = 1_024;
 const GENERATED_TREE_DELTA_DEPTH: u32 = 8;
 const GENERATED_TREE_ANCHOR_REUSE_BATCHES: u32 = 64;
 const MAX_GENERATED_TREE_DELTA_BYTES: usize = 32 * 1024 * 1024;
@@ -450,6 +447,7 @@ impl Coordinator {
                 maintenance_cancel,
                 epoch,
                 &context.tasks,
+                context.metrics.clone(),
             );
         }
     }
@@ -1619,31 +1617,26 @@ async fn prepare_and_upload_batch(
             // frontier remains after another writer's concurrent checkpoint.
             1,
             MAX_CAPSULE_READ_BYTES,
+            request.metrics.background_scratch_budget(0)?,
             cancel,
         )
         .await?;
-        // Charge immutable metadata before the next I/O. Queue retention shares
-        // the existing attribute-manifest budget; misses retain the cold path.
-        let (published_checkpoint, retained) = match checkpointed.committed {
-            Some((root, checkpoint)) => (
-                Some(root),
-                request
-                    .checkpoints
-                    .and_then(|scheduler| scheduler.retain_checkpoint(checkpoint)),
-            ),
-            None => (None, None),
-        };
+        let mut published_checkpoint = None;
+        let mut physical = None;
+        if let Some((root, checkpoint)) = checkpointed.committed {
+            published_checkpoint = Some(root);
+            // Charge immutable metadata before the next I/O. Queue retention shares
+            // the existing attribute-manifest budget; misses retain the cold path.
+            physical = request
+                .checkpoints
+                .filter(|scheduler| scheduler.physical_is_due(&checkpoint))
+                .map(|scheduler| (scheduler, scheduler.retain_checkpoint(checkpoint)));
+        }
         repository.invalidate_read_views().await;
         current_view = None;
         base = Box::new(crab_metadata::capsule_protocol::load_root(&repository.layout).await?);
-        if checkpointed.work.published
-            && base.record().root().checkpoint().is_some_and(|pointer| {
-                pointer.control_size() >= PHYSICAL_CHECKPOINT_CONTROL_BYTES
-                    && pointer.pack_count() >= PHYSICAL_CHECKPOINT_MIN_PACKS
-            })
-            && let Some(checkpoints) = request.checkpoints
-        {
-            checkpoints.schedule_physical(repository, (*base).clone(), retained);
+        if let Some((scheduler, retained)) = physical {
+            scheduler.schedule_physical(repository, retained);
         }
         cached = revalidate_cached_branch(
             repository,

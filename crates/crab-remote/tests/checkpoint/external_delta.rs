@@ -10,19 +10,11 @@ async fn publish_dependent_blob(
     base: &[u8],
     target: &[u8],
 ) {
-    let (root, capsule) = dependent_blob_capsule(layout, name, base, target).await;
-    let transaction = capsule.transaction().unwrap();
-    crab_write::capsule_protocol::publish(layout, root, &transaction, capsule)
-        .await
-        .unwrap();
+    advance_tag(layout, name, None, dependent_blob_pack(base, target)).await;
 }
 
-async fn dependent_blob_capsule(
-    layout: &StoreLayout<Store>,
-    name: &str,
-    base: &[u8],
-    target: &[u8],
-) -> (crab_metadata::capsule_protocol::RootSnapshot, Capsule) {
+/// Pack `target` as a delta against a blob that the pack leaves out.
+fn dependent_blob_pack(base: &[u8], target: &[u8]) -> (String, CapsuleGitPack) {
     let kind = gix_object::Kind::Blob;
     let base_oid = crab_remote::objects::object_id(kind, base).unwrap();
     let target_oid = crab_remote::objects::object_id(kind, target).unwrap();
@@ -66,36 +58,7 @@ async fn dependent_blob_capsule(
         vec![base_oid.to_string()],
     )
     .unwrap();
-    let root = crab_write::capsule_protocol::open_root(layout)
-        .await
-        .unwrap();
-    let ref_name = format!("refs/tags/{name}");
-    let oid = target_oid.to_string();
-    let transaction = CapsuleTransaction::new(
-        root.record().digest(),
-        vec![CapsuleRefEdit::new(
-            &ref_name,
-            None,
-            Some(oid.clone()),
-            None,
-        )],
-    )
-    .unwrap();
-    let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
-        ref_name,
-        GitVisibilityEdit::from_replacement_objects(None, oid.clone(), vec![oid]),
-    )]))
-    .unwrap();
-    let capsule = Capsule::build(
-        &transaction,
-        vec![pack],
-        vec![CapsuleSection::new(
-            CapsuleSectionKind::VisibilityDelta,
-            visibility.encode().unwrap(),
-        )],
-    )
-    .unwrap();
-    (root, capsule)
+    (target_oid.to_string(), pack)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -119,7 +82,8 @@ async fn candidate_install_shares_intake_and_resolves_captured_external_bases() 
         let captured = crab_read::capsule_protocol::open_git_view_from_root(&layout, root, LIMITS)
             .await
             .unwrap();
-        let (root, candidate) = dependent_blob_capsule(&layout, "candidate", &base, &target).await;
+        let pack = dependent_blob_pack(&base, &target);
+        let (root, candidate) = tag_capsule(&layout, "candidate", None, pack).await;
         assert_eq!(root.record().digest(), captured.root().digest());
         let candidate_size = candidate
             .section_bytes(candidate.git_packs()[0].pack_section())
@@ -666,4 +630,92 @@ async fn external_base_verification_rejects_transitive_source_corruption() {
             }
         }
     }
+}
+
+/// A large commit whose object later deltas build on must not fail every later checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_resolves_deltas_against_a_large_pending_commit() {
+    let (layout, _) = empty_fixture().await;
+    publish_blob(&layout, "checkpointed").await;
+    checkpoint(&layout).await;
+    let base = noise(1, 1024 * 1024);
+    publish_blobs(&layout, &[("base", &base)]).await;
+    let deltas = (0..63_usize)
+        .map(|ordinal| {
+            let mut target = base.clone();
+            target[ordinal * 16] ^= 0xa5;
+            (format!("delta-{ordinal:02}"), target)
+        })
+        .collect::<Vec<_>>();
+    for (name, target) in &deltas {
+        publish_dependent_blob(&layout, name, &base, target).await;
+    }
+
+    let after = checkpoint(&layout).await;
+
+    assert!(after.layered_checkpoint().unwrap().sources().len() <= 64);
+    let mut expected = vec![
+        ("checkpointed", b"checkpointed".as_slice()),
+        ("base", base.as_slice()),
+    ];
+    expected.extend(
+        deltas
+            .iter()
+            .map(|(name, target)| (name.as_str(), target.as_slice())),
+    );
+    verify_git_blobs(&layout, &after, &expected).await;
+}
+
+/// Pending commits that exceed one merge are split. Later groups then build on
+/// earlier ones, also where a group ends inside a branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_merges_keep_deltas_of_each_branch_readable() {
+    let (layout, _) = empty_fixture().await;
+    publish_blob(&layout, "checkpointed").await;
+    checkpoint(&layout).await;
+    let mut tips = Vec::new();
+    for (seed, name, commits) in [(0, "first", 30), (100, "second", 42)] {
+        let base = noise(seed, 512 * 1024);
+        let mut tip = base.clone();
+        let mut previous = advance_tag(&layout, name, None, blob_pack(&base)).await;
+        for ordinal in 1..commits {
+            // Large commits push later deltas away from the pack with their base.
+            let pack = if ordinal % 9 == 0 {
+                tip = noise(seed + ordinal, 512 * 1024);
+                blob_pack(&tip)
+            } else {
+                tip.clone_from(&base);
+                tip[ordinal as usize] ^= 0xa5;
+                dependent_blob_pack(&base, &tip)
+            };
+            previous = advance_tag(&layout, name, previous, pack).await;
+        }
+        tips.push((name, tip));
+    }
+    let blobs = tips
+        .iter()
+        .map(|(name, tip)| (*name, tip.as_slice()))
+        .collect::<Vec<_>>();
+    let before = view(&layout).await;
+    assert_eq!(before.capsule_run_sources().len(), 72);
+
+    let outcome = crab_remote::checkpoint::publish_capsule_checkpoint_from_view(
+        &layout,
+        &before,
+        0,
+        LIMIT / 2,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(outcome.published);
+    let after = view(&layout).await;
+    let groups = &after.layered_checkpoint().unwrap().sources()[1..];
+    let outside_bases = groups
+        .iter()
+        .map(|group| group.members()[0].external_delta_bases().len())
+        .collect::<Vec<_>>();
+    assert_eq!(outside_bases, [0, 1, 1, 1]);
+    verify_git_blobs(&layout, &after, &blobs).await;
 }

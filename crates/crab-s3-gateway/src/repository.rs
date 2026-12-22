@@ -16,7 +16,7 @@ use crab_storage::{Store, StoreLayout};
 use tokio::sync::{Mutex, OnceCell, RwLock};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::gateway::Repository;
+use crate::{gateway::Repository, metrics::Metrics};
 
 const FULL_MAINTENANCE_IDLE_DELAY: Duration = Duration::from_secs(5);
 const MAX_CACHED_SNAPSHOTS: usize = 64;
@@ -381,6 +381,7 @@ pub(crate) fn schedule_readability(
     cancel: CancellationToken,
     epoch: u64,
     tasks: &TaskTracker,
+    metrics: Metrics,
 ) {
     let layout = repository.layout.clone();
     let maintenance = Arc::clone(&repository.maintenance);
@@ -390,10 +391,13 @@ pub(crate) fn schedule_readability(
             return;
         }
         loop {
+            // A disk that cannot be measured has no room for merges.
+            let scratch = crate::mutation::background_scratch(&metrics).unwrap_or_default();
             let result = crab_remote::checkpoint::maintain_capsule_repository(
                 &layout,
                 CAPSULE_CHECKPOINT_THRESHOLD,
                 MAX_CAPSULE_READ_BYTES,
+                scratch,
                 &cancel,
             )
             .await;

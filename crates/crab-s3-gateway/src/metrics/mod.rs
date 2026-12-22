@@ -164,7 +164,7 @@ impl Metrics {
         Self::new_with_scratch_path(std::env::temp_dir())
     }
 
-    fn new_with_scratch_path(
+    pub(crate) fn new_with_scratch_path(
         scratch_path: std::path::PathBuf,
     ) -> Result<Self, metrics_exporter_prometheus::BuildError> {
         let recorder = PrometheusBuilder::new()

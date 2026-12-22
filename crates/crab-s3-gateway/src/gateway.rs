@@ -3949,6 +3949,9 @@ fn mutation_error(error: mutation::Error) -> s3s::S3Error {
             slow_down_error()
         }
         mutation::Error::Capacity(error) => scratch_capacity_error(error),
+        mutation::Error::Checkpoint(error) if error.is_out_of_capacity() => {
+            checkpoint_capacity_error(&error)
+        }
         mutation::Error::PreconditionFailed => s3_error!(PreconditionFailed),
         mutation::Error::ConditionalTargetMissing => s3_error!(NoSuchKey),
         mutation::Error::Write(crab_write::WriteError::RefChanged { .. }) => {
@@ -3986,6 +3989,9 @@ fn shared_mutation_error(error: Arc<mutation::Error>) -> s3s::S3Error {
         | mutation::Error::AdmissionTimeout
         | mutation::Error::Remote(crab_remote_git::Error::LimitExceeded { .. })
         | mutation::Error::Capacity(_) => slow_down_error(),
+        mutation::Error::Checkpoint(error) if error.is_out_of_capacity() => {
+            checkpoint_capacity_error(error)
+        }
         mutation::Error::Write(crab_write::WriteError::RefChanged { .. }) => s3_error!(
             OperationAborted,
             "A conflicting branch write won; retry the request"
@@ -4052,6 +4058,13 @@ fn content_error(error: crate::content::Error) -> s3s::S3Error {
 fn scratch_capacity_error(error: crate::metrics::ScratchCapacityError) -> s3s::S3Error {
     tracing::warn!(%error, "S3 scratch capacity rejected work");
     slow_down_error()
+}
+
+fn checkpoint_capacity_error(error: &crab_remote::checkpoint::CheckpointError) -> s3s::S3Error {
+    tracing::error!(%error, "S3 write needs a checkpoint that has no room to merge packs");
+    let mut response = slow_down_error();
+    response.set_message("The gateway is out of capacity to merge this repository's packs");
+    response
 }
 
 pub(crate) fn md5_hex(bytes: &[u8]) -> String {

@@ -496,15 +496,18 @@ the omitted catalog or full visibility proof.
 Logical checkpointing preserves existing source descriptors and admits newly
 stable capsule-run descriptors without copying Git bodies. Physical maintenance
 selects a weighted geometric or member-heavy suffix, publishes verified
-replacement layers, and leaves the stable prefix unchanged. Only exceeding
-the hard 64-source format bound makes admission consolidation a
+replacement layers, and leaves the stable prefix unchanged. When that suffix
+needs no work, it merges older neighbours of similar size to free places. Only
+exceeding the hard 64-source format bound makes admission consolidation a
 logical-publication prerequisite.
 
-That forced work uses the compressed-byte
-geometric cut within its 512 MiB budget, so continuous writes do not repeatedly
-rewrite an ever-growing tail behind a fixed prefix. Above the budget, only the
-minimum admission suffix is consolidated. Neither ordinary checkpointing nor repack
-implicitly rewrites the complete repository.
+That forced work merges newly captured runs with each other and leaves
+checkpointed packs alone while they fit. Otherwise it merges the cheapest
+neighbours, so no pack grows with every checkpoint. Each merge fits the caller's
+memory and scratch limits, as described in
+[merge sizes](../../../crates/crab-remote/docs/checkpoints.md#choose-a-merge-size).
+Neither ordinary checkpointing nor repack implicitly rewrites the complete
+repository.
 
 The source-local locator binds Git IDs to authenticated member ranges, entry
 CRCs, kinds, and delta-base evidence. Physical reads add the source's pack-section

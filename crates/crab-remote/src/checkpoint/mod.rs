@@ -1,6 +1,7 @@
 //! Verified Git-pack consolidation for capsule-protocol checkpoints.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -19,11 +20,14 @@ use crab_storage::{Store, StoreLayout};
 use tokio_util::sync::CancellationToken;
 
 mod base_verification;
+use base_verification::BASE_VERIFICATION_BYTES;
 mod format_upgrade;
 pub use format_upgrade::upgrade_repository_format;
+mod merge_plan;
+use merge_plan::{REWRITE_COPIES, admission_merges, maintenance_merge, merge_limit, repack_merges};
 mod scratch;
 pub use scratch::{
-    repack_capsule_checkpoint_from_receipt_with_scratch_limit,
+    maintenance_is_due, repack_capsule_checkpoint_from_receipt_with_scratch_limit,
     repack_capsule_checkpoint_from_root_with_scratch_limit,
 };
 
@@ -33,6 +37,8 @@ const LAYERED_PACK_MEMBER_TARGET: usize = 8;
 // Physical maintenance is bounded independently of logical checkpointing.
 // The format's source-count and footer-byte bounds can require admission roll-up.
 const LAYERED_SUFFIX_BYTE_BUDGET: u64 = 512 * 1024 * 1024;
+// For callers that do not measure the disk behind their temporary directory.
+const UNMEASURED_SCRATCH: u64 = u64::MAX;
 
 /// Publication status and logical pack-body work completed by maintenance.
 ///
@@ -148,8 +154,28 @@ pub enum CheckpointError {
     GitInit { stderr: String },
     #[error("checkpoint output exceeds the {maximum}-byte limit")]
     OutputLimit { maximum: u64 },
+    #[error(
+        "checkpoint has too many pack sources ({sources}) and no neighbours fit a {maximum}-byte merge"
+    )]
+    Capacity { sources: usize, maximum: u64 },
     #[error("checkpoint pack path has no canonical content identifier: {path}")]
     InvalidPackPath { path: PathBuf },
+}
+
+impl CheckpointError {
+    /// Whether the pass lacked merge capacity or scratch space.
+    ///
+    /// Nothing was published and stored data is intact. A retry can succeed once
+    /// maintenance or an operator has made room.
+    #[must_use]
+    pub fn is_out_of_capacity(&self) -> bool {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+
+        matches!(self, Self::Capacity { .. })
+            || std::iter::successors(std::error::Error::source(self), |error| error.source())
+                .filter_map(|error| error.downcast_ref::<std::io::Error>())
+                .any(|error| matches!(error.kind(), StorageFull | QuotaExceeded))
+    }
 }
 
 impl From<crab_read::ReadError> for CheckpointError {
@@ -167,8 +193,9 @@ impl From<crab_read::ReadError> for CheckpointError {
 ///
 /// The root and every ref position remain pinned through publication. A
 /// concurrent root replacement is benign: its owner won publication and a
-/// later maintenance pass can retry from that newer authority. Layered pack
-/// bodies are unchanged unless admitting sources would exceed the format limit.
+/// later maintenance pass can retry from that newer authority. Pack bodies are
+/// copied only when the sources exceed the format limit. New sources then merge
+/// with each other, and older packs join only if that leaves too many.
 pub async fn publish_capsule_checkpoint(
     layout: &StoreLayout<Store>,
     threshold: u32,
@@ -176,7 +203,7 @@ pub async fn publish_capsule_checkpoint(
     cancel: &CancellationToken,
 ) -> Result<CheckpointOutcome, CheckpointError> {
     Ok(
-        publish_capsule_checkpoint_with_receipt(layout, threshold, maximum_bytes, cancel)
+        publish_capsule_checkpoint_observed(layout, threshold, maximum_bytes, cancel, None)
             .await?
             .work,
     )
@@ -186,13 +213,24 @@ pub async fn publish_capsule_checkpoint(
 ///
 /// Admission, cancellation and root CAS rules match [`publish_capsule_checkpoint`].
 /// A CAS loss yields no receipt; retaining metadata never confers publication authority.
+/// Merges stay within `maximum_scratch_bytes`, the free space the caller can spare,
+/// except those that shrink an oversized footer.
 pub async fn publish_capsule_checkpoint_with_receipt(
     layout: &StoreLayout<Store>,
     threshold: u32,
     maximum_bytes: u64,
+    maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<CheckpointPublication, CheckpointError> {
-    publish_capsule_checkpoint_observed(layout, threshold, maximum_bytes, cancel, None).await
+    publish_due_checkpoint(
+        layout,
+        threshold,
+        maximum_bytes,
+        maximum_scratch_bytes,
+        cancel,
+        None,
+    )
+    .await
 }
 
 /// Publish one logical checkpoint with evidence at its exact root CAS.
@@ -200,6 +238,25 @@ pub async fn publish_capsule_checkpoint_observed(
     layout: &StoreLayout<Store>,
     threshold: u32,
     maximum_bytes: u64,
+    cancel: &CancellationToken,
+    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+) -> Result<CheckpointPublication, CheckpointError> {
+    publish_due_checkpoint(
+        layout,
+        threshold,
+        maximum_bytes,
+        UNMEASURED_SCRATCH,
+        cancel,
+        observer,
+    )
+    .await
+}
+
+async fn publish_due_checkpoint(
+    layout: &StoreLayout<Store>,
+    threshold: u32,
+    maximum_bytes: u64,
+    maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
     observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<CheckpointPublication, CheckpointError> {
@@ -228,8 +285,16 @@ pub async fn publish_capsule_checkpoint_observed(
     };
     let view = capture.metadata_view(limits).await?;
     checkpoint_phase("capture", started);
-    checkpoint_publication_from_view(layout, &view, threshold, maximum_bytes, cancel, observer)
-        .await
+    checkpoint_publication_from_view(
+        layout,
+        &view,
+        threshold,
+        maximum_bytes,
+        maximum_scratch_bytes,
+        cancel,
+        observer,
+    )
+    .await
 }
 
 /// Run logical checkpointing followed by independently pinned physical maintenance.
@@ -237,13 +302,24 @@ pub async fn publish_capsule_checkpoint_observed(
 /// Background owners use this pass even below the frontier threshold so a
 /// previously interrupted physical repack can finish without another push.
 /// Foreground admission must call [`publish_capsule_checkpoint`] instead.
+/// Merges stay within `maximum_scratch_bytes`, the free space the caller can spare,
+/// except those that shrink an oversized footer.
 pub async fn maintain_capsule_repository(
     layout: &StoreLayout<Store>,
     threshold: u32,
     maximum_bytes: u64,
+    maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<CheckpointOutcome, CheckpointError> {
-    maintain_capsule_repository_observed(layout, threshold, maximum_bytes, cancel, None).await
+    maintain_repository(
+        layout,
+        threshold,
+        maximum_bytes,
+        maximum_scratch_bytes,
+        cancel,
+        None,
+    )
+    .await
 }
 
 /// Observe each logical or physical root replacement in a maintenance pass.
@@ -251,6 +327,25 @@ pub async fn maintain_capsule_repository_observed(
     layout: &StoreLayout<Store>,
     threshold: u32,
     maximum_bytes: u64,
+    cancel: &CancellationToken,
+    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+) -> Result<CheckpointOutcome, CheckpointError> {
+    maintain_repository(
+        layout,
+        threshold,
+        maximum_bytes,
+        UNMEASURED_SCRATCH,
+        cancel,
+        observer,
+    )
+    .await
+}
+
+async fn maintain_repository(
+    layout: &StoreLayout<Store>,
+    threshold: u32,
+    maximum_bytes: u64,
+    maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
     observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<CheckpointOutcome, CheckpointError> {
@@ -265,8 +360,16 @@ pub async fn maintain_capsule_repository_observed(
         },
     )
     .await?;
-    let outcome =
-        maintain_from_view(layout, &view, threshold, maximum_bytes, cancel, observer).await?;
+    let outcome = maintain_from_view(
+        layout,
+        &view,
+        threshold,
+        maximum_bytes,
+        maximum_scratch_bytes,
+        cancel,
+        observer,
+    )
+    .await?;
     outcome.checkpointed.combine(outcome.repacked)
 }
 
@@ -282,7 +385,16 @@ pub async fn maintain_capsule_repository_from_view(
     maximum_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<MaintenanceOutcome, CheckpointError> {
-    maintain_from_view(layout, view, threshold, maximum_bytes, cancel, None).await
+    maintain_from_view(
+        layout,
+        view,
+        threshold,
+        maximum_bytes,
+        UNMEASURED_SCRATCH,
+        cancel,
+        None,
+    )
+    .await
 }
 
 async fn maintain_from_view(
@@ -290,6 +402,7 @@ async fn maintain_from_view(
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     threshold: u32,
     maximum_bytes: u64,
+    maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
     observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<MaintenanceOutcome, CheckpointError> {
@@ -307,6 +420,7 @@ async fn maintain_from_view(
                     .map(Box::new),
             ),
             maximum_bytes,
+            maximum_scratch_bytes,
             cancel,
             observer,
         )
@@ -337,7 +451,15 @@ async fn maintain_from_view(
         .transpose()?;
     let physical = match compacted.as_ref() {
         Some(compacted) => {
-            repack_checkpoint_from_view(layout, compacted, maximum_bytes, cancel, observer).await?
+            repack_checkpoint_from_view(
+                layout,
+                compacted,
+                maximum_bytes,
+                maximum_scratch_bytes,
+                cancel,
+                observer,
+            )
+            .await?
         }
         None => CheckpointPublication::default(),
     };
@@ -361,26 +483,34 @@ async fn maintain_from_view(
     })
 }
 
-fn repack_suffix_start(sources: &[PackSourceDescriptor]) -> Result<Option<usize>, CheckpointError> {
-    let geometric = layered_suffix_start(sources)?;
-    let admission =
-        (sources.len() > LAYERED_MAX_PHYSICAL_SOURCES).then_some(LAYERED_MAX_PHYSICAL_SOURCES - 1);
-    Ok(geometric.into_iter().chain(admission).min())
+fn repack_plan(
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    sources: &[PackSourceDescriptor],
+    maximum_bytes: u64,
+) -> Result<Vec<Range<usize>>, CheckpointError> {
+    repack_merges(
+        sources,
+        existing_sources(view),
+        merge_limit(maximum_bytes, UNMEASURED_SCRATCH, REWRITE_COPIES),
+    )
 }
 
-/// Sum compressed Git member bytes in the exact candidate suffix, excluding sidecars.
+/// Sum the compressed Git member bytes that a repack would merge, excluding sidecars.
+///
+/// Pass the same `maximum_bytes` as [`repack_capsule_repository_from_view`].
 pub fn repack_input_bytes(
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    maximum_bytes: u64,
 ) -> Result<u64, CheckpointError> {
     let sources = checkpoint_sources(view);
-    let Some(start) = repack_suffix_start(&sources)? else {
-        return Ok(0);
-    };
-    sources[start..].iter().try_fold(0_u64, |total, source| {
-        total
-            .checked_add(source.compressed_bytes()?)
-            .ok_or(CheckpointError::AccountingOverflow)
-    })
+    repack_plan(view, &sources, maximum_bytes)?
+        .into_iter()
+        .flat_map(|range| &sources[range])
+        .try_fold(0_u64, |total, source| {
+            total
+                .checked_add(source.compressed_bytes()?)
+                .ok_or(CheckpointError::AccountingOverflow)
+        })
 }
 
 /// Checkpoint and geometrically compact one pinned view with a single root CAS.
@@ -395,54 +525,22 @@ pub async fn repack_capsule_repository_from_view(
 ) -> Result<CapsuleRepackOutcome, CheckpointError> {
     check_cancelled(cancel)?;
     let sources = checkpoint_sources(view);
-    let logical_due = view.capsule_count()? > 0;
+    let merges = repack_plan(view, &sources, maximum_bytes)?;
+    let logical_due = !sources.is_empty() && view.capsule_count()? > 0;
     let mut publication = CheckpointPublication::default();
-
-    if !sources.is_empty() {
-        if let Some(selected_start) = repack_suffix_start(&sources)? {
-            view.root().root().require_current_format()?;
-            let consolidation = consolidate_layered_suffix(
-                layout,
-                view,
-                sources,
-                selected_start,
-                maximum_bytes,
-                cancel,
-            )
-            .await?;
-            let mut member_oids = view.capsule_run_member_oids().clone();
-            member_oids.extend(consolidation.member_oids);
-            publication = publish_layered_sources(
-                layout,
-                view,
-                consolidation.sources,
-                member_oids,
-                CatalogInput::Durable(
-                    prepare_capsule_catalog_from_view(layout, view, maximum_bytes)
-                        .await?
-                        .map(Box::new),
-                ),
-                maximum_bytes,
-                cancel,
-                None,
-            )
-            .await?;
-            publication.work = consolidation.work.combine(publication.work)?;
-        } else if logical_due {
-            publication = publish_checkpoint(
-                layout,
-                view,
-                CatalogInput::Durable(
-                    prepare_capsule_catalog_from_view(layout, view, maximum_bytes)
-                        .await?
-                        .map(Box::new),
-                ),
-                maximum_bytes,
-                cancel,
-                None,
-            )
-            .await?;
-        }
+    if logical_due || !merges.is_empty() {
+        let catalog = prepare_capsule_catalog_from_view(layout, view, maximum_bytes).await?;
+        publication = merge_and_publish(
+            layout,
+            view,
+            sources,
+            merges,
+            CatalogInput::Durable(catalog.map(Box::new)),
+            maximum_bytes,
+            cancel,
+            None,
+        )
+        .await?;
     }
 
     let limits = crab_read::capsule_protocol::CapsuleReadLimits {
@@ -479,11 +577,17 @@ pub async fn publish_capsule_checkpoint_from_view(
     maximum_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<CheckpointOutcome, CheckpointError> {
-    Ok(
-        checkpoint_publication_from_view(layout, view, threshold, maximum_bytes, cancel, None)
-            .await?
-            .work,
+    Ok(checkpoint_publication_from_view(
+        layout,
+        view,
+        threshold,
+        maximum_bytes,
+        UNMEASURED_SCRATCH,
+        cancel,
+        None,
     )
+    .await?
+    .work)
 }
 
 async fn checkpoint_publication_from_view(
@@ -491,6 +595,7 @@ async fn checkpoint_publication_from_view(
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     threshold: u32,
     maximum_bytes: u64,
+    maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
     observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<CheckpointPublication, CheckpointError> {
@@ -505,7 +610,16 @@ async fn checkpoint_publication_from_view(
             .map(Box::new),
     );
     checkpoint_phase("catalog", started);
-    publish_checkpoint(layout, view, catalog, maximum_bytes, cancel, observer).await
+    publish_checkpoint(
+        layout,
+        view,
+        catalog,
+        maximum_bytes,
+        maximum_scratch_bytes,
+        cancel,
+        observer,
+    )
+    .await
 }
 
 /// Publish one checkpoint from a pinned view with a replacement pointer catalog.
@@ -528,6 +642,7 @@ pub async fn publish_capsule_checkpoint_with_catalog_from_view(
         view,
         CatalogInput::New(catalog),
         maximum_bytes,
+        UNMEASURED_SCRATCH,
         cancel,
         None,
     )
@@ -553,6 +668,7 @@ pub async fn publish_capsule_checkpoint_with_catalog_root_from_view(
         view,
         CatalogInput::Durable(catalog.map(Box::new)),
         maximum_bytes,
+        UNMEASURED_SCRATCH,
         cancel,
         None,
     )
@@ -609,79 +725,108 @@ async fn publish_checkpoint(
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     catalog: CatalogInput,
     maximum_bytes: u64,
+    maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
     observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     view.root().root().require_current_format()?;
     check_cancelled(cancel)?;
-    let started = Instant::now();
-    let mut sources = checkpoint_sources(view);
+    let sources = checkpoint_sources(view);
     if sources.is_empty() {
         return Ok(CheckpointPublication::default());
     }
-    let mut member_oids = view.capsule_run_member_oids().clone();
-    let mut work = CheckpointOutcome::default();
-    if sources.len() > LAYERED_MAX_PHYSICAL_SOURCES {
-        // Once admission requires copying bodies, preserve their geometric
-        // tiers. A fixed cut leaves a growing tail that every later checkpoint
-        // would rewrite again while foreground writes prevent idle maintenance.
-        let weights = sources
-            .iter()
-            .map(PackSourceDescriptor::compressed_bytes)
-            .collect::<Result<Vec<_>, _>>()?;
-        let selected_start = layered_suffix_start_for_weights(&weights).ok_or_else(|| {
-            layered_admission_error("overflowing source inventory has no admission suffix")
-        })?;
-        let consolidation = consolidate_layered_suffix(
-            layout,
-            view,
-            sources,
-            selected_start,
-            maximum_bytes,
-            cancel,
-        )
-        .await?;
-        sources = consolidation.sources;
-        member_oids.extend(consolidation.member_oids);
-        work = consolidation.work;
-    }
-    checkpoint_phase("source_admission", started);
-    let mut publication = publish_layered_sources(
+    let merges = admission_merges(
+        &sources,
+        existing_sources(view),
+        merge_limit(maximum_bytes, maximum_scratch_bytes, REWRITE_COPIES),
+    )?;
+    merge_and_publish(
         layout,
         view,
         sources,
-        member_oids,
+        merges,
         catalog,
         maximum_bytes,
         cancel,
         observer,
     )
+    .await
+}
+
+/// Publish `sources` as one checkpoint after replacing each planned range.
+async fn merge_and_publish(
+    layout: &StoreLayout<Store>,
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    sources: Vec<PackSourceDescriptor>,
+    merges: Vec<Range<usize>>,
+    catalog: CatalogInput,
+    maximum_bytes: u64,
+    cancel: &CancellationToken,
+    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+) -> Result<CheckpointPublication, CheckpointError> {
+    view.root().root().require_current_format()?;
+    let started = Instant::now();
+    let merged = merge_sources(
+        layout,
+        view,
+        sources,
+        merges,
+        MergePolicy {
+            maximum_bytes,
+            cancel,
+            compressed_only: false,
+        },
+    )
     .await?;
-    publication.work = work.combine(publication.work)?;
+    let mut member_oids = view.capsule_run_member_oids().clone();
+    member_oids.extend(merged.member_oids);
+    checkpoint_phase("source_admission", started);
+    let mut publication = publish_layered_sources(
+        layout,
+        view,
+        merged.sources,
+        member_oids,
+        catalog,
+        PublicationPolicy {
+            maximum_bytes,
+            cancel,
+            allow_footer_consolidation: true,
+            upgrade_epoch: None,
+            observer,
+        },
+    )
+    .await?;
+    publication.work = merged.work.combine(publication.work)?;
     Ok(publication)
+}
+
+/// Checkpointed sources, which [`checkpoint_sources`] lists before newer ones.
+fn existing_sources(view: &crab_read::capsule_protocol::CapsuleRepositoryView) -> usize {
+    view.layered_checkpoint()
+        .map_or(0, |checkpoint| checkpoint.sources().len())
 }
 
 fn checkpoint_sources(
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
 ) -> Vec<PackSourceDescriptor> {
-    let mut sources = Vec::new();
-    let mut source_hashes = BTreeSet::new();
-    if let Some(existing) = view.layered_checkpoint() {
-        for source in existing.sources() {
-            if source_hashes.insert(source.object_hash().to_owned()) {
-                sources.push(source.clone());
-            }
-        }
-    }
-    for source in view.capsule_run_sources() {
-        if source_hashes.insert(source.object_hash().to_owned()) {
-            sources.push(source.clone());
-        }
-    }
-    sources
+    let existing = view
+        .layered_checkpoint()
+        .map_or(&[][..], LayeredCheckpoint::sources);
+    unique_sources(existing.iter().chain(view.capsule_run_sources()).cloned())
 }
 
-/// Repack a bounded source suffix belonging to one already published checkpoint.
+/// Keep the first entry of each source, so delta bases stay before their users.
+fn unique_sources(
+    sources: impl IntoIterator<Item = PackSourceDescriptor>,
+) -> Vec<PackSourceDescriptor> {
+    let mut listed = BTreeSet::new();
+    sources
+        .into_iter()
+        .filter(|source| listed.insert(source.object_hash().to_owned()))
+        .collect()
+}
+
+/// Repack one bounded group of neighbouring sources in a published checkpoint.
 ///
 /// Newer per-ref heads are neither folded nor rewritten. The replacement keeps
 /// the checkpoint's refs, transaction positions and history, and uses its exact
@@ -705,17 +850,23 @@ pub async fn repack_capsule_checkpoint_from_root(
         },
     )
     .await?;
-    Ok(
-        repack_checkpoint_from_view(layout, &view, maximum_bytes, cancel, None)
-            .await?
-            .work,
+    Ok(repack_checkpoint_from_view(
+        layout,
+        &view,
+        maximum_bytes,
+        UNMEASURED_SCRATCH,
+        cancel,
+        None,
     )
+    .await?
+    .work)
 }
 
 async fn repack_checkpoint_from_view(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     maximum_bytes: u64,
+    maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
     observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
 ) -> Result<CheckpointPublication, CheckpointError> {
@@ -723,58 +874,19 @@ async fn repack_checkpoint_from_view(
     let checkpoint = view.layered_checkpoint().ok_or_else(|| {
         layered_admission_error("physical maintenance requires a layered checkpoint")
     })?;
-    let Some(selected_start) = layered_suffix_start(checkpoint.sources())? else {
+    let limit = merge_limit(maximum_bytes, maximum_scratch_bytes, REWRITE_COPIES);
+    let Some(merge) = maintenance_merge(checkpoint.sources(), limit)? else {
         return Ok(CheckpointPublication::default());
     };
-    view.root().root().require_current_format()?;
-    let catalog = CatalogInput::Durable(checkpoint.catalog().cloned().map(Box::new));
-    let consolidation = consolidate_layered_suffix(
+    merge_and_publish(
         layout,
         view,
         checkpoint.sources().to_vec(),
-        selected_start,
-        maximum_bytes,
-        cancel,
-    )
-    .await?;
-    let mut publication = publish_layered_sources(
-        layout,
-        view,
-        consolidation.sources,
-        consolidation.member_oids,
-        catalog,
+        vec![merge],
+        CatalogInput::Durable(checkpoint.catalog().cloned().map(Box::new)),
         maximum_bytes,
         cancel,
         observer,
-    )
-    .await?;
-    publication.work = consolidation.work.combine(publication.work)?;
-    Ok(publication)
-}
-
-async fn publish_layered_sources(
-    layout: &StoreLayout<Store>,
-    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
-    sources: Vec<PackSourceDescriptor>,
-    member_oids: BTreeMap<String, Vec<Vec<[u8; 20]>>>,
-    catalog: CatalogInput,
-    maximum_bytes: u64,
-    cancel: &CancellationToken,
-    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
-) -> Result<CheckpointPublication, CheckpointError> {
-    publish_layered_sources_with_policy(
-        layout,
-        view,
-        sources,
-        member_oids,
-        catalog,
-        PublicationPolicy {
-            maximum_bytes,
-            cancel,
-            allow_footer_consolidation: true,
-            upgrade_epoch: None,
-            observer,
-        },
     )
     .await
 }
@@ -787,7 +899,7 @@ struct PublicationPolicy<'a> {
     observer: Option<&'a dyn crab_write::capsule_protocol::RootTransitionObserver>,
 }
 
-async fn publish_layered_sources_with_policy(
+async fn publish_layered_sources(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     mut sources: Vec<PackSourceDescriptor>,
@@ -856,13 +968,23 @@ async fn publish_layered_sources_with_policy(
                 // count limit. Admit the replacement before any root publication.
                 let started = Instant::now();
                 let start = footer_admission_suffix_start(&sources, bytes, maximum)?;
-                let consolidation =
-                    consolidate_layered_suffix(layout, view, sources, start, maximum_bytes, cancel)
-                        .await?;
+                let suffix = start..sources.len();
+                let merged = merge_sources(
+                    layout,
+                    view,
+                    sources,
+                    vec![suffix],
+                    MergePolicy {
+                        maximum_bytes,
+                        cancel,
+                        compressed_only: false,
+                    },
+                )
+                .await?;
                 checkpoint_phase("footer_consolidation", started);
-                sources = consolidation.sources;
-                member_oids.extend(consolidation.member_oids);
-                work = work.combine(consolidation.work)?;
+                sources = merged.sources;
+                member_oids.extend(merged.member_oids);
+                work = work.combine(merged.work)?;
             }
             Err(error) => return Err(error.into()),
         }
@@ -965,55 +1087,52 @@ fn footer_admission_suffix_start(
     }
 }
 
-async fn consolidate_layered_suffix(
-    layout: &StoreLayout<Store>,
-    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
-    sources: Vec<PackSourceDescriptor>,
-    selected_start: usize,
-    maximum_bytes: u64,
-    cancel: &CancellationToken,
-) -> Result<LayeredConsolidation, CheckpointError> {
-    consolidate_layered_suffix_with_policy(
-        layout,
-        view,
-        sources,
-        selected_start,
-        ConsolidationPolicy {
-            maximum_bytes,
-            cancel,
-            compressed_only: false,
-        },
-    )
-    .await
-}
-
-struct ConsolidationPolicy<'a> {
+#[derive(Clone, Copy)]
+struct MergePolicy<'a> {
     maximum_bytes: u64,
     cancel: &'a CancellationToken,
     compressed_only: bool,
 }
 
-async fn consolidate_layered_suffix_with_policy(
+/// Replace each range of neighbouring sources with one merged pack layer.
+///
+/// `merges` must be ascending and disjoint.
+async fn merge_sources(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     sources: Vec<PackSourceDescriptor>,
-    selected_start: usize,
-    policy: ConsolidationPolicy<'_>,
+    merges: Vec<Range<usize>>,
+    policy: MergePolicy<'_>,
 ) -> Result<LayeredConsolidation, CheckpointError> {
-    let ConsolidationPolicy {
+    let mut merged = LayeredConsolidation {
+        sources,
+        member_oids: BTreeMap::new(),
+        work: CheckpointOutcome::default(),
+    };
+    // Later ranges go first, so that earlier ones keep their positions.
+    for range in merges.into_iter().rev() {
+        let group = merge_group(layout, view, &merged.sources[range.clone()], policy).await?;
+        merged.sources.splice(range, group.sources);
+        merged.member_oids.extend(group.member_oids);
+        merged.work = merged.work.combine(group.work)?;
+    }
+    // Repeated pushes of one commit can merge into a pack that is listed already.
+    merged.sources = unique_sources(merged.sources);
+    Ok(merged)
+}
+
+async fn merge_group(
+    layout: &StoreLayout<Store>,
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    group: &[PackSourceDescriptor],
+    policy: MergePolicy<'_>,
+) -> Result<LayeredConsolidation, CheckpointError> {
+    let MergePolicy {
         maximum_bytes,
         cancel,
         compressed_only,
     } = policy;
-    if selected_start >= sources.len() {
-        return Err(CheckpointError::Repack(
-            crab_git::repack::RepackError::SourceIntegrity {
-                pack_id: "layered-suffix".to_owned(),
-                reason: "layered suffix start is outside the source inventory".to_owned(),
-            },
-        ));
-    }
-    let selected = sources[selected_start..]
+    let selected = group
         .iter()
         .flat_map(|source| source.members())
         .map(|member| member.pack().blake3().to_owned())
@@ -1021,19 +1140,19 @@ async fn consolidate_layered_suffix_with_policy(
     if selected.is_empty() {
         return Err(CheckpointError::Repack(
             crab_git::repack::RepackError::SourceIntegrity {
-                pack_id: "layered-suffix".to_owned(),
-                reason: "layered suffix has no packs to consolidate".to_owned(),
+                pack_id: "layered-merge".to_owned(),
+                reason: "layered merge selects no packs from the source inventory".to_owned(),
             },
         ));
     }
-    let mut delta_base_ids = sources[selected_start..]
+    let mut delta_base_ids = group
         .iter()
         .flat_map(|source| source.members())
         .flat_map(|member| member.external_delta_bases())
         .map(|base| {
             gix_hash::ObjectId::from_hex(base.as_bytes()).map_err(|error| {
                 CheckpointError::Repack(crab_git::repack::RepackError::SourceIntegrity {
-                    pack_id: "layered-suffix".to_owned(),
+                    pack_id: "layered-merge".to_owned(),
                     reason: format!("external REF_DELTA base is invalid: {error}"),
                 })
             })
@@ -1044,13 +1163,13 @@ async fn consolidate_layered_suffix_with_policy(
     let git_dir = workspace.path().join("repository.git");
     let init_path = git_dir.clone();
     tokio::task::spawn_blocking(move || initialize_bare_repository(&init_path)).await??;
-    // Pack identities may occur in both the stable prefix and selected suffix.
+    // Pack identities may occur in both retained and selected sources.
     // Restrict physical sources as well as members so duplicates cannot pull
     // stable bodies into maintenance or move their authenticated member slots.
     let capsules = view.repack_capsules()?;
     let installed =
         crab_read::capsule_protocol::install_layered_git_packs_from_store_sources_selected(
-            &sources[selected_start..],
+            group,
             &[],
             &capsules,
             layout,
@@ -1067,37 +1186,37 @@ async fn consolidate_layered_suffix_with_policy(
     {
         return Err(CheckpointError::MaintenanceRequiresRewrite);
     }
+    let pack_bytes_read = sources_for_repack.iter().try_fold(0_u64, |total, source| {
+        total
+            .checked_add(source.size)
+            .ok_or(CheckpointError::AccountingOverflow)
+    })?;
     // Compressed concatenation preserves REF_DELTA streams. Re-verify their
     // admitted external source/dependency bytes in a fixed-size buffer instead
     // of reconstructing historical objects that this strategy does not consume.
-    // Native rewriting and older checkpoints still use verified inflated bases.
+    // Native rewriting needs the inflated bases. So do bases that only pending
+    // runs hold, and those whose verification would read more than the merge.
     let required_bases = crab_git::repack::selected_pack_ref_delta_base_ids(&sources_for_repack)?;
     let declared_bases = delta_base_ids.len();
     let started = Instant::now();
-    let mut verified_source_bytes = 0;
-    let delta_bases = if required_bases.is_empty() {
-        match base_verification::verify_sources(
+    let verified_source_bytes = if required_bases.is_empty() {
+        base_verification::verify_sources(
             layout,
             view,
             &delta_base_ids,
-            maximum_bytes,
+            pack_bytes_read.max(BASE_VERIFICATION_BYTES),
             cancel,
         )
         .await?
-        {
-            Some(bytes) => {
-                verified_source_bytes = bytes;
-                Vec::new()
-            }
-            None if compressed_only => return Err(CheckpointError::MaintenanceRequiresRewrite),
-            None => {
-                read_layered_delta_bases(layout, view, &delta_base_ids, maximum_bytes, cancel)
-                    .await?
-            }
-        }
     } else {
         delta_base_ids.extend(required_bases);
-        read_layered_delta_bases(layout, view, &delta_base_ids, maximum_bytes, cancel).await?
+        None
+    };
+    let delta_bases = match verified_source_bytes {
+        Some(_) => Vec::new(),
+        None => {
+            read_layered_delta_bases(layout, view, &delta_base_ids, maximum_bytes, cancel).await?
+        }
     };
     // Compressed-only maintenance runs beside foreground writes. One index
     // worker avoids competing with their CPU preparation pool; explicit
@@ -1112,15 +1231,10 @@ async fn consolidate_layered_suffix_with_policy(
         declared_bases,
         inflated_bases = delta_bases.len(),
         index_workers = index_concurrency,
-        bytes = verified_source_bytes,
+        bytes = verified_source_bytes.unwrap_or_default(),
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git checkpoint phase completed"
     );
-    let pack_bytes_read = sources_for_repack.iter().try_fold(0_u64, |total, source| {
-        total
-            .checked_add(source.size)
-            .ok_or(CheckpointError::AccountingOverflow)
-    })?;
     let worker_cancel = cancel.clone();
     let packs = tokio::task::spawn_blocking(move || {
         let replacement = crab_git::repack::consolidate_committed_pack_suffix_with_delta_bases(
@@ -1163,12 +1277,12 @@ async fn consolidate_layered_suffix_with_policy(
     if packs.is_empty() {
         return Err(CheckpointError::Repack(
             crab_git::repack::RepackError::SourceIntegrity {
-                pack_id: "layered-suffix".to_owned(),
-                reason: "layered suffix consolidation produced no pack".to_owned(),
+                pack_id: "layered-merge".to_owned(),
+                reason: "layered merge produced no pack".to_owned(),
             },
         ));
     }
-    let mut retained = sources[..selected_start].to_vec();
+    let mut sources = Vec::with_capacity(packs.len());
     let mut member_oids = BTreeMap::new();
     let mut pack_bytes_written = 0_u64;
     for pack in packs {
@@ -1202,7 +1316,7 @@ async fn consolidate_layered_suffix_with_policy(
         pack_bytes_written = pack_bytes_written
             .checked_add(pack.pack_size())
             .ok_or(CheckpointError::AccountingOverflow)?;
-        retained.push(layer.source_descriptor()?);
+        sources.push(layer.source_descriptor()?);
         member_oids.insert(
             layer_hash,
             vec![
@@ -1223,7 +1337,7 @@ async fn consolidate_layered_suffix_with_policy(
         );
     }
     Ok(LayeredConsolidation {
-        sources: retained,
+        sources,
         member_oids,
         work: CheckpointOutcome {
             published: false,
@@ -1307,7 +1421,14 @@ fn layered_member_admission(
             let member_index = u16::try_from(member_index)
                 .map_err(|_| layered_admission_error("layered member index overflows"))?;
             for oid in object_ids {
-                by_oid.insert(*oid, LayeredObjectMember::new(source_index, member_index));
+                // A merged group can precede retained sources that hold a newer
+                // copy. Keep that copy, as reading sources in order would.
+                let admitted = by_oid
+                    .entry(*oid)
+                    .or_insert(LayeredObjectMember::new(source_index, member_index));
+                if admitted.source_index() <= source_index {
+                    *admitted = LayeredObjectMember::new(source_index, member_index);
+                }
             }
         }
     }
@@ -1387,7 +1508,7 @@ async fn read_layered_delta_bases(
     {
         return Err(CheckpointError::Repack(
             crab_git::repack::RepackError::SourceIntegrity {
-                pack_id: "layered-suffix".to_owned(),
+                pack_id: "layered-merge".to_owned(),
                 reason: "external REF_DELTA base read returned the wrong object set".to_owned(),
             },
         ));
@@ -1400,90 +1521,6 @@ async fn read_layered_delta_bases(
             data: object.data.to_vec(),
         })
         .collect())
-}
-
-fn layered_suffix_start(
-    sources: &[PackSourceDescriptor],
-) -> Result<Option<usize>, CheckpointError> {
-    let weights = sources
-        .iter()
-        .map(PackSourceDescriptor::compressed_bytes)
-        .collect::<Result<Vec<_>, _>>()?;
-    let member_counts = sources
-        .iter()
-        .map(|source| source.members().len())
-        .collect::<Vec<_>>();
-    Ok(layered_suffix_start_for_inventory(&weights, &member_counts))
-}
-
-fn layered_suffix_start_for_inventory(weights: &[u64], member_counts: &[usize]) -> Option<usize> {
-    if weights.len() != member_counts.len() {
-        return None;
-    }
-    let geometric = layered_suffix_start_for_weights(weights);
-    let member_bound = layered_member_suffix_start(member_counts).filter(|start| {
-        weights[*start..]
-            .iter()
-            .copied()
-            .fold(0_u64, u64::saturating_add)
-            <= LAYERED_SUFFIX_BYTE_BUDGET
-    });
-    match (geometric, member_bound) {
-        (Some(geometric), Some(member_bound)) => Some(geometric.min(member_bound)),
-        (Some(geometric), None) => Some(geometric),
-        (None, Some(member_bound)) => Some(member_bound),
-        (None, None) => None,
-    }
-}
-
-fn layered_member_suffix_start(member_counts: &[usize]) -> Option<usize> {
-    let total_members = member_counts
-        .iter()
-        .copied()
-        .fold(0_usize, usize::saturating_add);
-    if total_members <= LAYERED_PACK_MEMBER_TARGET {
-        return None;
-    }
-
-    let members_to_replace = total_members - LAYERED_PACK_MEMBER_TARGET + 1;
-    let mut selected_members = 0_usize;
-    for (index, member_count) in member_counts.iter().enumerate().rev() {
-        selected_members = selected_members.saturating_add(*member_count);
-        if selected_members >= members_to_replace {
-            return Some(index);
-        }
-    }
-    None
-}
-
-fn layered_suffix_start_for_weights(weights: &[u64]) -> Option<usize> {
-    if weights.len() < 2 {
-        return None;
-    }
-    let geometric_rollup = crab_git::repack::incremental_repack_cut_in_order(weights, 2);
-    let minimum_rollup = weights
-        .len()
-        .saturating_sub(LAYERED_MAX_PHYSICAL_SOURCES.saturating_sub(1));
-    let rollup_count = geometric_rollup.max(minimum_rollup);
-    if rollup_count == 0 {
-        return None;
-    }
-    let rollup_count = rollup_count.max(2).min(weights.len());
-    let start = weights.len() - rollup_count;
-    let suffix_bytes = weights[start..]
-        .iter()
-        .copied()
-        .fold(0_u64, u64::saturating_add);
-    if suffix_bytes > LAYERED_SUFFIX_BYTE_BUDGET {
-        if minimum_rollup == 0 {
-            return None;
-        }
-        // A source-count overflow is the only case where we accept a budget
-        // overrun: retaining all sources would make the checkpoint invalid.
-        let forced_start = weights.len() - minimum_rollup.max(2).min(weights.len());
-        return Some(forced_start);
-    }
-    Some(start)
 }
 
 fn repack_sources(

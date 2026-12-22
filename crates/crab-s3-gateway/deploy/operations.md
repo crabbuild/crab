@@ -172,7 +172,8 @@ Applies to `CrabS3GatewayAdmissionPressure`,
 `CrabS3GatewayScratchIoFailures`, and `CrabS3GatewayScratchLow`.
 
 Trigger: bounded request queues return `SlowDown`, scratch reservations cannot
-retain headroom, the filesystem probe fails, or scratch I/O fails.
+retain headroom, a checkpoint has [no room to merge packs](#make-room-for-checkpoint-merges),
+the filesystem probe fails, or scratch I/O fails.
 
 Diagnose admission by class. A full transfer pool with idle control/read pools
 is upload pressure; all pools busy suggests general saturation. Compare active
@@ -265,6 +266,36 @@ Recovery proof: queue depth returns to zero, pending scratch bytes drain,
 filesystem probe health is one, available capacity stays above the alert
 threshold, and a concurrent signed metadata/range probe remains successful
 during a representative multipart upload.
+
+### Make room for checkpoint merges
+
+After 500 commits or 1 GiB of pending writes on a branch, the next write
+publishes a checkpoint first. A checkpoint lists at most 64 packs, so it often
+merges the new ones, which needs scratch.
+
+If no merge fits, the client gets `SlowDown`, `CrabS3GatewayServerErrors` fires
+and the gateway logs `S3 write needs a checkpoint that has no room to merge
+packs`. Acknowledged writes stay intact and readable.
+
+| Logged reason | Cause | Action |
+| --- | --- | --- |
+| The disk is full | Another job used the scratch at the same time | Let clients retry. If it repeats, add scratch as in step 4. |
+| `no neighbours fit a N-byte merge` | The repository's packs outgrew the merge limit N | Retries keep failing. If N is below 1073741824, add scratch. |
+
+If the disk fills inside a Git process, a pack install or an upload, the client
+gets `InternalError` instead. Treat that as a full disk too.
+
+N is a quarter of the free scratch, after headroom and 32 MiB of overhead. A disk
+under about 100 MiB therefore cannot merge at all. An empty 5 GiB disk reaches
+the 1 GiB maximum, and more scratch does not raise it. A repository needs over
+32 GiB of packs to outgrow that maximum.
+
+On Kubernetes, the gateway may see the node's disk instead of
+`scratch.sizeLimit`. A write and a background job that both merge at the maximum
+can use about 7 GiB, so keep that limit at its default of 8 GiB or more.
+
+At the maximum, run `crab repack` from a host with more memory and disk. Each run
+makes room for up to about 1 GiB of new packs, so treat it as a stopgap.
 
 ## Cache degradation
 
