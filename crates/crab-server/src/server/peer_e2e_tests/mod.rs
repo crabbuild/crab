@@ -119,11 +119,13 @@ impl Host {
         let peers =
             crate::peer::incoming(internal.local_addr().unwrap(), work.clone(), stop.clone())
                 .unwrap();
-        let budget = crate::server::capacity::CellRuntimeBudget::from_resources(
+        let budget = crate::server::capacity::CellCapacityReport::from_resources(
             crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes)
                 .unwrap(),
+            config.cells.local_action_slots(),
         )
-        .unwrap();
+        .unwrap()
+        .admission;
         let cells = crate::cells::runtime::start_with_buckets(
             &config,
             public.local_addr().unwrap(),

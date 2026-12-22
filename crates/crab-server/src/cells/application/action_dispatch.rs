@@ -1,0 +1,473 @@
+//! Drive a single already-granted job from the owning ActionRun alarm.
+use super::*;
+use crate::actions::plan::Observation;
+use crate::cells::{
+    enrollment::Enrollment,
+    executor,
+    repository::actions::{
+        permits::{Assignment, Authority, Evidence, ExecutorPermit, Receipt},
+        reports::{LEASE_MS, Lease, Report},
+    },
+    unix_now_ms,
+};
+use cellar::sdk::containers::{SandboxAllocationState, SandboxFailure, SandboxFailureKind};
+use ed25519_dalek::Signer;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+
+pub(super) async fn authority(
+    context: &Context,
+    assignment: &Assignment,
+) -> Result<Option<(Evidence, Lease)>> {
+    let request = Request {
+        target: Address::Repository(assignment.run.key.repository),
+        operation: Authority::ID,
+        mutation: None,
+        minimum: None,
+        input: serde_json::to_value(assignment)?,
+    };
+    Ok(serde_json::from_value(
+        fetch_cell(context, request).await?.output,
+    )?)
+}
+
+pub(super) async fn report(
+    context: &Context,
+    host: &Enrollment,
+    permit: &ExecutorPermit,
+    lease: Lease,
+    result: Option<Observation>,
+) -> Result<Option<i64>> {
+    let mut report = Report {
+        assignment: permit.assignment.clone(),
+        sequence: lease
+            .sequence
+            .checked_add(1)
+            .ok_or(Error::RequestConflict)?,
+        valid_until_ms: if result.is_some() {
+            lease.until
+        } else {
+            lease.deadline.min(unix_now_ms()?.saturating_add(LEASE_MS))
+        },
+        result,
+        signature: Vec::new(),
+    };
+    report.signature = host.key.sign(&report.message(permit)?).to_bytes().to_vec();
+    let target = Address::Repository(permit.assignment.run.key.repository);
+    command_from_alarm::<Report>(context, target, report).await
+}
+
+pub(super) async fn deliver_lease(
+    context: &Context,
+    host: &Enrollment,
+    child: &cellar::sdk::containers::SandboxAllocation,
+    until: i64,
+) -> Result<()> {
+    // Only a committed expiry can cross the sandbox boundary. Bind the
+    // signature to this allocation so another job cannot extend the clock.
+    let message = format!("crab/actions/lease/v1/{}/{until}", child.execution_scope);
+    let signature = host.key.sign(message.as_bytes()).to_bytes().to_vec();
+    let ticket = serde_json::to_vec(&(until, signature))?;
+    executor::publish(context, child, "/tmp/job/lease", &ticket)
+        .await
+        .map_err(Error::sdk)?;
+    Ok(())
+}
+
+// Recover the Repository sequence even if the heartbeat reply was lost.
+// Keep the delivery receipt separate from the immutable frame ack digest.
+async fn heartbeat(
+    context: &Context,
+    host: &Enrollment,
+    permit: &ExecutorPermit,
+    lease: Lease,
+) -> Result<bool> {
+    let Evidence::Catalog(child) = &permit.evidence else {
+        return Err(Error::RequestConflict);
+    };
+    let storage = context.storage().map_err(Error::sdk)?;
+    let key = format!("actions/v1/renewal/{}", child.execution_scope);
+    let delivered = storage.get_json(&key).map_err(Error::sdk)?;
+    let until = if lease.sequence > 0 && delivered != Some(Value::from(lease.until)) {
+        lease.until
+    } else {
+        if lease.until >= lease.deadline || lease.until > unix_now_ms()? + LEASE_MS / 2 {
+            return Ok(false);
+        }
+        // Submit intent alone is ambiguous. Never keep a missing, cancelled
+        // or terminated execution alive just because the alarm still runs.
+        let input = executor::execution(&permit.assignment.manifest);
+        let status = cellar::sdk::containers::SandboxCatalog::open(context)
+            .map_err(Error::sdk)?
+            .execute_child(context, child, "container.execution.observe", input)
+            .await
+            .map_err(Error::sdk)?;
+        if status["state"] != "running" || status["cancel_requested"] != false {
+            return Ok(false);
+        }
+        report(context, host, permit, lease, None)
+            .await?
+            .ok_or(Error::RequestConflict)?
+    };
+    deliver_lease(context, host, child, until).await?;
+    storage
+        .put_json(&key, &Value::from(until))
+        .map_err(Error::sdk)?;
+    storage.sync().await.map_err(Error::sdk)?;
+    Ok(true)
+}
+
+async fn stage_checkout(
+    context: &Context,
+    host: &Enrollment,
+    permit: &ExecutorPermit,
+    mut lease: Lease,
+) -> Result<(Value, Lease)> {
+    let Evidence::Catalog(child) = &permit.evidence else {
+        return Err(Error::RequestConflict);
+    };
+    let assignment = &permit.assignment;
+    let server = host
+        .server
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or(Error::Unavailable)?;
+    let pack = checkout::pack(&server, &assignment.run).await?;
+    let mut file = tokio::fs::File::open(pack.path())
+        .await
+        .map_err(Error::sdk)?;
+    let mut buffer = vec![0; executor::PACK_CHUNK_BYTES];
+    let mut digest = Sha256::new();
+    let mut remaining = pack.size();
+    let mut chunks = 0_usize;
+    while remaining > 0 {
+        // Bound unobserved revocation to eight writes. Until submit, the
+        // trusted writer can replace a numbered slot after an uncertain reply.
+        if chunks.is_multiple_of(8)
+            && authority(context, assignment).await? != Some((permit.evidence.clone(), lease))
+        {
+            return Err(Error::RequestConflict);
+        }
+        let size = remaining.min(buffer.len() as u64) as usize;
+        let bytes = &mut buffer[..size];
+        file.read_exact(bytes).await.map_err(Error::sdk)?;
+        if lease.until <= unix_now_ms()? {
+            return Err(Error::RequestConflict);
+        }
+        let path = format!("/tmp/job/pack-{chunks}");
+        executor::publish(context, child, &path, bytes)
+            .await
+            .map_err(Error::sdk)?;
+        digest.update(bytes);
+        remaining -= size as u64;
+        chunks += 1;
+        // Renew only after a confirmed write. The durable sequence limits
+        // retries across owner loss. No workload can run until the host arms.
+        if lease.sequence < 4
+            && lease.until < lease.deadline
+            && lease.until <= unix_now_ms()? + LEASE_MS / 2
+        {
+            lease.until = report(context, host, permit, lease, None)
+                .await?
+                .ok_or(Error::RequestConflict)?;
+            lease.sequence += 1;
+        }
+    }
+    let source = serde_json::json!({
+        "commit": assignment.run.commit,
+        "chunks": chunks,
+        "sha256": format!("{:x}", digest.finalize()),
+    });
+    Ok((source, lease))
+}
+
+pub(super) async fn drive(
+    context: &Context,
+    opening: &[tokio::sync::Mutex<()>],
+    host: &Enrollment,
+    run: &actions::Run,
+    job: usize,
+) -> Result<()> {
+    let now = unix_now_ms()?;
+    if !host.authorizes(run, now) {
+        return Err(Error::AccessDenied);
+    }
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "ARM64",
+        "x86_64" => "X64",
+        _ => return Err(Error::Invalid("Unsupported Actions architecture")),
+    };
+    let runner = serde_json::json!({"os":"Linux", "arch":arch, "environment":"self-hosted"});
+    let storage = context.storage().map_err(Error::sdk)?;
+    let prepare = |step, observation| {
+        let request = actions::PrepareStep {
+            run: run.clone(),
+            job,
+            step,
+            observation,
+        };
+        let now = unix_now_ms()?;
+        storage
+            .transaction_sync(|s| Ok(request.instruction(&mut Transaction::alarm(s, now))?))
+            .map_err(Error::sdk)
+    };
+    let first = prepare(
+        0,
+        Observation {
+            runner: serde_json::from_value(runner.clone())?,
+            files: Some(Default::default()),
+            ..Default::default()
+        },
+    )?;
+    let count = first.count;
+    let output_files = first.output_files;
+    let mut step = serde_json::to_value(&first)?;
+    step["log_lines"] = serde_json::to_value(host.log_lines())?;
+    // The lease is assigned after reservation. Bind all static command
+    // bytes first, then obtain the deadline only from Repository authority.
+    let template = executor::command(step.clone(), runner.clone(), 0);
+    let manifest = format!("{:x}", Sha256::digest(serde_json::to_vec(&template)?));
+    let assignment = Assignment {
+        run: run.clone(),
+        job,
+        executor: host.executor().to_owned(),
+        manifest,
+    };
+    let target = Address::Repository(run.key.repository);
+    let record = async |evidence| {
+        command_from_alarm::<ExecutorPermit>(
+            context,
+            target,
+            ExecutorPermit {
+                assignment: assignment.clone(),
+                evidence,
+            },
+        )
+        .await
+    };
+    let (evidence, mut lease) = match authority(context, &assignment).await? {
+        None => {
+            // Do not cross the create gate on a replayed or uncertain claim.
+            if !matches!(record(Evidence::Open).await?, Receipt::Reserve(_)) {
+                return Ok(());
+            }
+            let Some((Evidence::Open, lease)) = authority(context, &assignment).await? else {
+                return Ok(());
+            };
+            (Evidence::Open, lease)
+        }
+        Some(claim) => claim,
+    };
+    if lease.until <= unix_now_ms()? {
+        return Ok(());
+    }
+    let child = match evidence {
+        Evidence::Open => {
+            let name = assignment.name()?;
+            let guard = opening
+                .get(job)
+                .ok_or(Error::RequestConflict)?
+                .try_lock()
+                .map_err(|_| Error::Unavailable)?;
+            let retry = storage
+                .transaction_sync(|s| {
+                    actions::begin_open(&Transaction::alarm(s, now), job, &name)?;
+                    executor::take_capacity_retry(s, &name)
+                })
+                .map_err(Error::sdk)?;
+            storage.sync().await.map_err(Error::sdk)?;
+            // A cancellation can commit during sync. Keep the last permit
+            // check and open together so retirement cannot certify absence
+            // while this activation can still create the named child.
+            let now = unix_now_ms()?;
+            if lease.until <= now
+                || !storage
+                    .transaction_sync(|s| {
+                        Ok(actions::permits(&Transaction::alarm(s, now))?.contains(&job))
+                    })
+                    .map_err(Error::sdk)?
+            {
+                return Ok(());
+            }
+            let result = executor::open(context, &name, retry).await;
+            drop(guard);
+            let child = match result {
+                Ok(child) => child,
+                Err(error) => {
+                    match error.downcast_ref::<SandboxFailure>().map(|f| f.kind) {
+                        // The next alarm rechecks authority. Do not renew the
+                        // lease or release a slot while waiting for placement.
+                        Some(SandboxFailureKind::Capacity) => return Ok(()),
+                        Some(SandboxFailureKind::Refused) => {
+                            record(Evidence::OpenRefused(SandboxFailureKind::Refused)).await?;
+                            return Ok(());
+                        }
+                        _ => return Err(Error::sdk(error)),
+                    }
+                }
+            };
+            record(Evidence::Catalog(child.clone())).await?;
+            if child.state != SandboxAllocationState::Ready {
+                storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
+                return Ok(());
+            }
+            // Continue in this alarm only after Repository acknowledges
+            // the exact allocation and the original live lease.
+            if authority(context, &assignment).await?
+                != Some((Evidence::Catalog(child.clone()), lease))
+                || lease.until <= unix_now_ms()?
+            {
+                return Ok(());
+            }
+            child
+        }
+        Evidence::Catalog(child) if child.state == SandboxAllocationState::Reserved => {
+            if let Some(ready) = executor::reconcile_open(context, child)
+                .await
+                .map_err(Error::sdk)?
+            {
+                record(Evidence::Catalog(ready)).await?;
+                storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
+            }
+            return Ok(());
+        }
+        Evidence::Catalog(child) if child.state == SandboxAllocationState::Ready => child,
+        _ => return Ok(()),
+    };
+    let permit = ExecutorPermit {
+        assignment: assignment.clone(),
+        evidence: Evidence::Catalog(child.clone()),
+    };
+    let launch = executor::launch(context, &child).map_err(Error::sdk)?;
+    if launch == executor::Launch::Observe
+        && Box::pin(heartbeat(context, host, &permit, lease)).await?
+    {
+        // Never report completion using the sequence from before renewal.
+        storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
+        return Ok(());
+    }
+    step["guard"] = serde_json::json!({"scope":child.execution_scope,"key":host.executor()});
+    if step["step"]["uses"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("actions/checkout@"))
+        && launch == executor::Launch::Prepare
+    {
+        let (source, renewed) = Box::pin(stage_checkout(context, host, &permit, lease)).await?;
+        step["source"] = source;
+        lease = renewed;
+        // A transfer may outlive the grant or ownership epoch. The signed
+        // attempt binds the Git commit, not a particular pack encoding.
+        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
+            || lease.until <= unix_now_ms()?
+        {
+            return Ok(());
+        }
+    }
+    if launch == executor::Launch::Prepare {
+        Box::pin(super::artifact_transfer::stage(
+            context, host, &permit, &mut lease, 0, &mut step,
+        ))
+        .await?;
+        // A lost submit reply must never leave an unguarded command. Arm
+        // the child host before crossing the managed execution boundary.
+        deliver_lease(context, host, &child, lease.until).await?;
+    }
+    // Capacity retries keep the original signed expiry. Only an observed
+    // running command can renew after staging.
+    if launch != executor::Launch::Observe
+        && (authority(context, &assignment).await?
+            != Some((Evidence::Catalog(child.clone()), lease))
+            || lease.until <= unix_now_ms()?)
+    {
+        return Ok(());
+    }
+    let cmd = executor::command(step, runner.clone(), lease.until);
+    let Some(mut progress) =
+        executor::advance(context, child.clone(), &assignment.manifest, launch, cmd)
+            .await
+            .map_err(Error::sdk)?
+    else {
+        return Ok(());
+    };
+    let partial = progress.remainder.is_some();
+    if (!partial && progress.observation["runner"] != runner) || progress.index >= count {
+        return Err(Error::Invalid("Invalid Actions step observation"));
+    }
+    let field = if partial { "chunk" } else { "log" };
+    let log = progress
+        .observation
+        .as_object_mut()
+        .and_then(|o| o.remove(field))
+        .ok_or(Error::Invalid("Missing Actions log"))?;
+    let observation = (!partial)
+        .then(|| serde_json::from_value::<Observation>(progress.observation))
+        .transpose()?;
+    let next = progress.index + 1;
+    let receipt = crate::cells::action_logs::Record {
+        run,
+        job,
+        index: progress.index,
+        label: first.labels.get(progress.index).map(String::as_str),
+        approved: host.log_lines(),
+        partial,
+        seal: !partial && next == count && progress.terminated,
+    };
+    // The durable frame checkpoint survives a lost PUT reply. Sync the
+    // exact page intent before writing, then commit its manifest and the
+    // remaining frame together before releasing another step or result.
+    let page = storage
+        .transaction_sync(|s| Ok(receipt.reserve(&Transaction::alarm(s, unix_now_ms()?), log)?))
+        .map_err(Error::sdk)?;
+    storage.sync().await.map_err(Error::sdk)?;
+    let server = host
+        .server
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or(Error::Unavailable)?;
+    let page = page.store(&server, run, job).await?;
+    storage
+        .transaction_sync(|s| {
+            let now = unix_now_ms()?;
+            receipt.commit(&Transaction::alarm(s, now), page)?;
+            if let Some((key, saved)) = progress.remainder {
+                s.put_json(&key, &saved)?;
+                s.set_alarm(now)?;
+            }
+            Ok(())
+        })
+        .map_err(Error::sdk)?;
+    storage.sync().await.map_err(Error::sdk)?;
+    let Some(mut result) = observation else {
+        return Ok(());
+    };
+    if next < count {
+        let instruction = prepare(next, result)?;
+        if progress.terminated
+            || authority(context, &assignment).await?
+                != Some((Evidence::Catalog(child.clone()), lease))
+            || lease.until <= unix_now_ms()?
+        {
+            return Ok(());
+        }
+        let mut value = serde_json::to_value(instruction)?;
+        Box::pin(super::artifact_transfer::stage(
+            context, host, &permit, &mut lease, next, &mut value,
+        ))
+        .await?;
+        executor::resume(context, child, progress.index, value)
+            .await
+            .map_err(Error::sdk)?;
+        return Ok(());
+    }
+    if !progress.terminated {
+        return Ok(());
+    }
+    // Keep step inventories out of the bounded job result when no
+    // job output needs them for hashFiles.
+    if !output_files {
+        result.files = None;
+        result.file_suffixes = None;
+    }
+    report(context, host, &permit, lease, Some(result)).await?;
+    Ok(())
+}

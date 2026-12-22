@@ -194,6 +194,7 @@ async fn input(
                 allow_deletions: false,
                 required_checks: vec![],
                 required_integrations: vec![],
+                required_workflows: Vec::new(),
             }],
         }),
         ..Default::default()
@@ -364,6 +365,7 @@ async fn source_changes_invalidate_cursors_and_rollups_retain_the_filtered_snaps
                 allow_deletions: false,
                 required_checks: vec![],
                 required_integrations: vec![],
+                required_workflows: Vec::new(),
             }],
         },
     )
@@ -394,6 +396,7 @@ async fn source_changes_invalidate_cursors_and_rollups_retain_the_filtered_snaps
                 allow_deletions: false,
                 required_checks: vec![],
                 required_integrations: vec![],
+                required_workflows: Vec::new(),
             }],
         },
     )
@@ -707,6 +710,7 @@ async fn review_filters_apply_rulesets_to_the_default_ref_in_the_search_snapshot
                 require_linear_history: false,
                 required_checks: Vec::new(),
                 required_integrations: Vec::new(),
+                required_workflows: Vec::new(),
                 bypass_actors: Vec::new(),
                 review_dismissal: None,
             }],

@@ -412,6 +412,44 @@ fn key(prefix: &str, number: u64) -> String {
     format!("{prefix}{number:016x}")
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Attempt {
+    pub candidate: Uuid,
+    request: Uuid,
+    settings: u64,
+}
+
+// Action leases and check reads need only the active attempt. Loading
+// the queue window here would read up to 99 unrelated pulls per heartbeat.
+pub(in crate::cells::repository) fn attempt(
+    context: &Transaction<'_>,
+    pull: u64,
+    prefix: &str,
+    head: &str,
+) -> crate::cells::Result<Option<Attempt>> {
+    let Some(job) = context.document::<Job>(&key(ACTIVE, pull))? else {
+        return Ok(None);
+    };
+    let Some(test) = job.queue.as_ref().and_then(|q| q.testing.as_ref()) else {
+        return Ok(None);
+    };
+    let order = priority::revision(context, &job.base_ref)?;
+    let settings = settings::merge_methods::load_for_ref(context, &job.base_ref)?;
+    if test.order_revision != order
+        || test.base_oid != prefix
+        || job.head_oid != head
+        || job.head_repository.is_some()
+        || !job.queue_method_matches(&settings)
+    {
+        return Ok(None);
+    }
+    Ok(Some(Attempt {
+        candidate: job.candidate_id(order),
+        request: test.request_id,
+        settings: settings.version,
+    }))
+}
+
 pub(crate) struct Get;
 
 impl Read for Get {
@@ -699,6 +737,9 @@ impl Mutation for Edit {
                 let Some(queue) = job.queue.as_mut() else {
                     return Ok(Rejected(Outcome::Changed));
                 };
+                if queue.testing.as_ref() != Some(&attempt) {
+                    super::super::actions::queue::invalidate(context, pull)?;
+                }
                 queue.testing = Some(attempt);
                 context.put_document(&active, &job)?;
             }
@@ -751,6 +792,7 @@ impl Mutation for Edit {
                     }
                 }
                 if let Some(queue) = &job.queue {
+                    super::super::actions::queue::invalidate(context, pull)?;
                     context.delete_document(&queue_key(&job.base_ref, queue))?;
                     context.query(
                         "DELETE FROM discussion_index_merge_queue WHERE pull=?",

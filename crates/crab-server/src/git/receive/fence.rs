@@ -22,6 +22,8 @@ pub(crate) enum Proposal {
 }
 
 pub(crate) struct Fence {
+    pub(super) pulls: Option<crate::cells::repository::actions::refresh::Changes>,
+    pub(super) push: Option<Box<crate::cells::repository::actions::push::Push>>,
     epoch: u64,
     attempt: Uuid,
 }
@@ -34,7 +36,10 @@ impl Fence {
         cancel: &CancellationToken,
     ) -> Result<Option<Self>> {
         #[cfg(test)]
-        if server.billing.is_none() && server.catalog().is_none_or(|catalog| catalog.is_fixture()) {
+        if server.actions_policy.is_none()
+            && server.billing.is_none()
+            && server.catalog().is_none_or(|catalog| catalog.is_fixture())
+        {
             return Ok(None);
         }
         let client = server.cells().ok_or_else(unavailable)?;
@@ -51,8 +56,13 @@ impl Fence {
                 proof.epoch
             }
         };
+        // Both Git and Actions run recovery before acquiring their plan
+        // and ref leases. Wait for any local publisher to finish first.
+        let _turn = super::publish::publication_turn(repo, cancel).await?;
         recover_and_reap(server, repo, epoch, cancel).await?;
         Ok(Some(Self {
+            pulls: None,
+            push: None,
             epoch,
             attempt: Uuid::now_v7(),
         }))
@@ -133,17 +143,21 @@ impl Fence {
             .command::<git_publication::Decide>(
                 repo.id,
                 identity,
-                git_publication::Decision {
-                    attempt: self.attempt,
-                    epoch: self.epoch,
-                    placement: repo.identity.placement_generation(),
-                    update,
-                    materialized: false,
-                    billing_owner,
-                    billing_acknowledged_at_ms: None,
-                    billing_sequence: None,
-                    billing_activation: None,
-                },
+                (
+                    git_publication::Decision {
+                        attempt: self.attempt,
+                        epoch: self.epoch,
+                        placement: repo.identity.placement_generation(),
+                        update,
+                        materialized: false,
+                        push: self.push.clone(),
+                        billing_owner,
+                        billing_acknowledged_at_ms: None,
+                        billing_sequence: None,
+                        billing_activation: None,
+                    },
+                    self.pulls.clone(),
+                ),
             )
             .await
             .map_err(authority)?;
@@ -217,6 +231,8 @@ pub(crate) async fn retarget(
     change: git_publication::Head,
 ) -> crab_write::Result<()> {
     let fence = fence.map(|parent| Fence {
+        pulls: None,
+        push: None,
         epoch: parent.epoch,
         attempt: Uuid::now_v7(),
     });
@@ -464,6 +480,54 @@ async fn recover_head(
     .await
 }
 
+// The pending decision still excludes another visible publication. Check
+// just the old default ref before opening any Git packs or reading a tree.
+async fn workflow_snapshot(
+    server: &Server,
+    repo: &Repository,
+    previous: (String, String),
+) -> Result<Option<crate::cells::repository::actions::publication::Snapshot>> {
+    use crate::cells::repository::actions::publication::Snapshot;
+    use crab_remote_git::{OperationKind, RepositoryOptions, Revision};
+    if !previous.0.is_empty() {
+        let refs = repo.ref_view_for_refs(&[previous.0.clone()].into()).await?;
+        if refs.head() == previous.0 && refs.refs().get(&previous.0) == Some(&previous.1) {
+            return Ok(None);
+        }
+    }
+    let options = RepositoryOptions::default().without_ref_namespace(crate::git::ACTIONS_EVENTS);
+    let (_, git) = repo
+        .open_capsule_repository(server, options, &server.cancellation)
+        .await?;
+    let generation = git.generation();
+    let Some(head) = git.refs().head.as_ref() else {
+        return Ok(Some(Snapshot {
+            generation,
+            head: Default::default(),
+            paths: Default::default(),
+        }));
+    };
+    let operation = git
+        .operation(OperationKind::Tree, &server.cancellation)
+        .await?;
+    let outcome = async {
+        let snapshot = git
+            .snapshot(&Revision::Reference(head.name.clone()), &operation)
+            .await?;
+        crate::actions::published_paths(&snapshot, &operation).await
+    }
+    .await;
+    let paths = operation
+        .finish(outcome)
+        .await?
+        .ok_or(ReceiveError::Request("Incomplete workflow directory"))?;
+    Ok(Some(Snapshot {
+        generation,
+        head: (head.name.clone(), head.target.to_string()),
+        paths,
+    }))
+}
+
 async fn finish(
     server: &Server,
     repo: &Repository,
@@ -491,6 +555,36 @@ async fn finish(
             .record_git_publication(repo.id, &repo.layout, &committed)
             .await
             .map_err(authority)?;
+    }
+    use crate::cells::repository::actions::publication::{Published, Tracking};
+    if let Some(previous) = client
+        .query::<Tracking>(repo.id, None, pin.attempt)
+        .await
+        .map_err(authority)?
+        .output
+    {
+        let snapshot = match workflow_snapshot(server, repo, previous).await {
+            Ok(None) => None,
+            Ok(Some(value)) => Some(Some(value)),
+            Err(error) => {
+                tracing::warn!(repository=%repo.id,%error,"Workflow continuity could not be confirmed");
+                Some(None)
+            }
+        };
+        if let Some(snapshot) = snapshot {
+            client
+                .command::<Published>(
+                    repo.id,
+                    crate::app::mutation_identity()?,
+                    Published {
+                        attempt: pin.attempt,
+                        epoch: repo.ownership_epoch,
+                        snapshot,
+                    },
+                )
+                .await
+                .map_err(authority)?;
+        }
     }
     retire_pin(repo, pin).await.map_err(authority)?;
     client

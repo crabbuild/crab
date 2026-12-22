@@ -60,6 +60,7 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
 
 #[derive(Default)]
 struct TestAuthFiles {
+    executor: Option<Box<dyn FnOnce(Uuid, u32) -> crate::ActionsExecutorConfig + Send>>,
     query: Option<(
         Arc<crate::cells::CellClient>,
         crate::iceberg::scheduler::Fleet,
@@ -76,6 +77,8 @@ type TestPipelines =
     Box<dyn FnOnce(Uuid) -> futures_util::future::BoxFuture<'static, crate::api::Pipelines> + Send>;
 
 pub(crate) struct Harness {
+    pub(crate) source_work:
+        Option<tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>>,
     pub(crate) origin: String,
     pub(crate) http: reqwest::Client,
     pub(crate) provider: Arc<Provider>,
@@ -372,6 +375,27 @@ impl Harness {
         Self::new_with_store(confidential, github, store).await
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn with_executor(
+        store: Store,
+        configure: impl FnOnce(Uuid, u32) -> crate::ActionsExecutorConfig + Send + 'static,
+    ) -> Self {
+        Self::configured(
+            false,
+            false,
+            store,
+            "",
+            Some(TestAuthFiles {
+                executor: Some(Box::new(configure)),
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
     pub(crate) async fn new_with_store(confidential: bool, github: bool, store: Store) -> Self {
         Self::new_with_store_and_prefix(confidential, github, store, "").await
     }
@@ -605,6 +629,7 @@ impl Harness {
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
         let mut auth_files = auth_files;
+        let configure = auth_files.as_mut().and_then(|files| files.executor.take());
         let query = auth_files.as_mut().and_then(|files| files.query.take());
         let root = auth_files
             .as_mut()
@@ -679,6 +704,7 @@ impl Harness {
             allow_deletions: false,
             required_checks: vec!["ci/test".into()],
             required_integrations: vec![],
+            required_workflows: Vec::new(),
         }];
         let admission_store = store.clone();
         // Most fixtures place their seed repo at the bucket root. Exercise
@@ -736,11 +762,19 @@ impl Harness {
             .unwrap();
         repository.id = record.id;
         let mut runtime = None;
+        let mut source_work = None;
+        let mut executor = None;
         let external = query.as_ref().map(|(client, _)| client.clone());
         let client = match external {
             Some(client) => client,
             None => {
-                let cells = crate::cells::runtime::TestRuntime::start(address).await;
+                let (cells, work) = crate::cells::runtime::TestRuntime::start_with_source_work(
+                    address,
+                    configure.map(|f| f(repository.id, repository.ownership_epoch)),
+                )
+                .await;
+                executor = cells.executor.clone();
+                source_work = Some(work);
                 let client = cells.client.clone();
                 runtime = Some(cells as Arc<dyn crate::cells::runtime::TestShutdown>);
                 client
@@ -755,7 +789,8 @@ impl Harness {
             .unwrap();
         // Match the deployed catalog boundary before exposing the ready repository.
         catalog.mark_cell_ready(repository.id).await.unwrap();
-        let billing_owner_node = if billing.is_some() {
+        let actions_policy = executor.as_ref().and_then(|host| host.automatic_policy());
+        let owner_node = if billing.is_some() || actions_policy.is_some() {
             Some(client.repository_owner(repository.id).await.unwrap().node)
         } else {
             None
@@ -806,7 +841,8 @@ impl Harness {
             server.auth = auth;
             server.s3 = s3;
             server.billing = billing;
-            if let Some(node) = billing_owner_node {
+            server.actions_policy = actions_policy;
+            if let Some(node) = owner_node {
                 // The billing fixture must take the same owner admission and
                 // publication fence as a managed write in a deployed server.
                 server.route_test_repository_owners(node);
@@ -839,6 +875,9 @@ impl Harness {
             server.git_import = Some(crate::git_import::ImportContext::for_test(address));
             server
         });
+        if let Some(executor) = executor {
+            assert!(executor.server.set(Arc::downgrade(&server)).is_ok());
+        }
         let drop_next_git_push_reply = Arc::new(AtomicBool::new(false));
         let drop_next_import_reply = Arc::new(AtomicBool::new(false));
         let drop_next_fork_sync_reply = Arc::new(AtomicBool::new(false));
@@ -926,6 +965,7 @@ impl Harness {
             drop_next_branch_update_reply,
             drop_next_suggestion_reply,
             download_requests,
+            source_work,
             tasks: vec![task, provider_task],
         }
     }

@@ -166,6 +166,13 @@ The plan applies all old-tip comparisons before reading objects, validates the
 final ref namespace, requires commits for branch tips, checks ancestry when force
 updates are prohibited, and peels annotated tags without changing submitted OIDs.
 
+For a new branch, `ValidatedRefUpdates::creation_base` reports where the
+introduced linear history meets the previously visible graph. A new root
+history yields `BranchBase::Empty`. A merge in the introduced history or
+an already visible tip provides no such proof. The traversal reuses the
+verified nodes without additional storage reads. The lock check still
+covers intermediate edits, including changes later reverted in the push.
+
 The caller supplies per-ref deletion/non-fast-forward policy; Git's wire protocol
 has no separate force flag. Returned pointer dependencies still require artifact
 storage checks.

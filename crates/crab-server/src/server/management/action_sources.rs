@@ -1,0 +1,325 @@
+use crate::{
+    app::{self, Error, Result},
+    cells::repository::actions::{
+        Lookup,
+        push::{Outcome, Pending, Resolve, Work},
+        retention::{Expire, Source},
+    },
+    git::receive::{ActionSource, ReceiveError, fence::Fence},
+    repository::Repository,
+    server::Server,
+};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+};
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub(super) async fn expire(
+    State(server): State<Arc<Server>>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+) -> Result<StatusCode> {
+    let repo = server
+        .repositories
+        .get(&(owner, name))
+        .ok_or(Error::NotFound)?;
+    cleanup(server, repo, id).await
+}
+
+pub(crate) async fn run(
+    server: Arc<Server>,
+    mut work: tokio::sync::mpsc::Receiver<Work>,
+) -> crate::Result<()> {
+    loop {
+        let item = tokio::select! {
+            biased;
+            _ = server.cancellation.cancelled() => return Ok(()),
+            item = work.recv() => match item {
+                Some(key) => key,
+                None => return Ok(()),
+            }
+        };
+        // The alarm conveys a hint, never repository authority. Resolve the
+        // current catalog and accept only its original UUID and owner epoch.
+        let key = match item {
+            Work::DeleteOutput(request) => {
+                if let Err(error) = request.collect(&server).await {
+                    tracing::warn!(%error,"Actions output expiration pending");
+                }
+                continue;
+            }
+            Work::Expire(key) => key,
+            Work::Refresh(page) => {
+                let event = page.sweep.id;
+                if let Err(error) = super::action_pulls::refresh(&server, *page).await {
+                    tracing::warn!(%event,%error,"Actions pull refresh pending");
+                }
+                continue;
+            }
+            Work::Pull(pending) => {
+                let event = pending.binding.submission;
+                let host = server.clone();
+                let processed = server
+                    .receives
+                    .spawn(async move { super::action_pulls::process(&host, *pending).await })
+                    .await
+                    .map_err(|_| Error::CellUnavailable)
+                    .and_then(|result| result);
+                if let Err(error) = processed {
+                    tracing::warn!(%event,%error,"Actions pull planning pending");
+                }
+                continue;
+            }
+            Work::Plan(pending) => {
+                let event = pending.push.binding.submission;
+                if let Err(error) = process(&server, *pending).await {
+                    tracing::warn!(%event,%error,"Actions push planning pending");
+                }
+                continue;
+            }
+        };
+        if let Some(repo) = server.repositories.by_id(key.repository)
+            && let Err(error) = cleanup(server.clone(), repo, key.run).await
+        {
+            tracing::warn!(run=%key.run, %error, "Actions source expiration pending");
+        }
+    }
+}
+
+async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result<StatusCode> {
+    let permit = server
+        .maintenance_admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::CellUnavailable)?;
+    let cell = app::repository_cell(&server, &repo)?;
+    let row = app::query_output(cell.client.query::<Lookup>(repo.id, None, id).await)?
+        .filter(|row| {
+            row.run.key.repository == repo.id && row.run.owner_epoch == repo.ownership_epoch
+        })
+        .ok_or(Error::NotFound)?;
+    if matches!(row.source, Source::Expired { .. }) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let run = row.run;
+    // Publication must drain leases even if the operator disconnects.
+    let tracker = server.receives.clone();
+    tracker
+        .spawn(async move {
+            let _permit = permit;
+            let change = async |transaction| {
+                let input = Expire {
+                    run: run.clone(),
+                    transaction,
+                };
+                let output = cell
+                    .client
+                    .command::<Expire>(repo.id, app::mutation_identity()?, input)
+                    .await;
+                if !app::command_output(output)? {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            };
+            change(None).await?;
+            let removal = ActionSource::removal(&repo, &run)
+                .await
+                .map_err(|error| Error::ActionSource(Box::new(error)))?;
+            let transaction = remove(&server, &repo, run.owner_epoch, removal)
+                .await
+                .map_err(|error| Error::ActionSource(Box::new(error)))?;
+            change(Some(transaction)).await?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+        .map_err(|_| Error::CellUnavailable)?
+}
+
+pub(super) async fn remove(
+    server: &Server,
+    repo: &Repository,
+    owner_epoch: u32,
+    removal: ActionSource,
+) -> std::result::Result<String, ReceiveError> {
+    if let Some(transaction) = removal.receipt(repo).await? {
+        return Ok(transaction);
+    }
+    let fence = Fence::start(server, None, repo, &server.cancellation).await?;
+    let removal = &removal;
+    removal
+        .with_leases(
+            server,
+            repo,
+            Default::default(),
+            |writers, cancel| async move {
+                let current = server
+                    .repositories
+                    .by_id(repo.id)
+                    .ok_or(ReceiveError::NotFound)?;
+                if current.identity != repo.identity || current.ownership_epoch != owner_epoch {
+                    return Err(ReceiveError::BranchChanged);
+                }
+                removal
+                    .publish(server, repo, fence.as_ref(), &writers, &cancel, Vec::new())
+                    .await
+            },
+        )
+        .await
+}
+
+async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
+    let _permit = server
+        .maintenance_admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::CellUnavailable)?;
+    let binding = &pending.push.binding;
+    let repo = server
+        .repositories
+        .by_id(binding.repository)
+        .filter(|repo| repo.ownership_epoch == binding.owner_epoch)
+        .ok_or(Error::NotFound)?;
+    let roots = ActionSource::push_roots(&repo, &pending)
+        .await
+        .map_err(|e| Error::ActionSource(Box::new(e)))?;
+    let cell = app::repository_cell(server, &repo)?;
+    let resolve = async |outcome| {
+        let request = Resolve {
+            event: binding.submission,
+            transaction: pending.transaction.clone(),
+            outcome,
+        };
+        app::command_output(
+            cell.client
+                .command::<Resolve>(repo.id, app::mutation_identity()?, request)
+                .await,
+        )
+    };
+    // Always confirm the durable deletion state, including after a lost reply.
+    // A stale channel item cannot race another worker's admission into cleanup.
+    let plan = if pending.deleting
+        || pending.workflow.is_none()
+        || crate::repository::settings::load_lifecycle(server, &repo)
+            .await?
+            .archived
+    {
+        None
+    } else {
+        plan_push(server, &repo, &pending.push).await?
+    };
+    if resolve(Outcome::Planned(plan)).await? {
+        let removal = roots.deletion(&pending.transaction);
+        // Drain the ref leases with ordinary receives if shutdown interrupts
+        // this worker. An unacknowledged deletion replays its own Git receipt.
+        let owner = binding.owner_epoch;
+        let target = repo.clone();
+        let host = server.clone();
+        let tx = server
+            .receives
+            .spawn(async move { remove(&host, &target, owner, removal).await })
+            .await
+            .map_err(|_| Error::CellUnavailable)?
+            .map_err(|e| Error::ActionSource(Box::new(e)))?;
+        resolve(Outcome::Removed(tx)).await?;
+    }
+    Ok(())
+}
+
+async fn plan_push(
+    server: &Server,
+    repo: &Repository,
+    push: &crate::cells::repository::actions::push::Push,
+) -> Result<Option<Box<crate::actions::Planned>>> {
+    use crate::actions::{changes, discover, plan};
+    use crate::cells::repository::actions::push::Comparison;
+    use crab_remote_git::{OperationKind, RepositoryOptions};
+    let commit =
+        gix_hash::ObjectId::from_hex(push.commit.as_bytes()).map_err(|_| Error::Conflict)?;
+    let branch = push
+        .reference
+        .strip_prefix("refs/heads/")
+        .ok_or(Error::Conflict)?
+        .to_owned();
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let (_, git) = repo
+        .open_capsule_repository(server, RepositoryOptions::default(), &cancel)
+        .await?;
+    let operation = git
+        .operation(OperationKind::Tree, &cancel)
+        .await
+        .map_err(crate::Error::from)?;
+    // Read the retained revision even if another publication has already
+    // replaced or deleted this branch. Never substitute the current tip.
+    let outcome = async {
+        let snapshot = git.snapshot_retained(commit, &operation).await?;
+        let discovery = discover(&snapshot, &operation).await?;
+        let revision =
+            crate::actions::RevisionInfo::from_commit(&snapshot.commit(&operation).await?);
+        Ok((snapshot, discovery, revision))
+    }
+    .await;
+    let (snapshot, discovery, revision) = operation
+        .finish(outcome)
+        .await
+        .map_err(crate::Error::from)?;
+    let discovery = Arc::new(discovery);
+    let preview = async |changed_paths| {
+        let discovery = discovery.clone();
+        let reference = push.reference.clone();
+        let path = push.path.clone();
+        let event = plan::Event::Push {
+            branch: branch.clone(),
+            changed_paths,
+        };
+        tokio::task::spawn_blocking(move || plan::preview(&discovery, &path, event, &reference))
+            .await
+            .map_err(crate::Error::from)
+    };
+    // Resolve trigger and branch filters before spending a second Git read
+    // budget. No client-supplied paths participate in this decision.
+    let mut result = preview(None).await?;
+    if result.as_ref().is_err_and(|issue| issue.needs_comparison()) {
+        let base = match &push.origin.comparison {
+            Some(Comparison::Previous) => {
+                Some(push.origin.previous.as_deref().ok_or(Error::Conflict)?)
+            }
+            Some(Comparison::Ancestor(oid)) => Some(oid.as_str()),
+            Some(Comparison::Empty) => None,
+            None => {
+                tracing::warn!(event=%push.binding.submission,"Actions push has no proven comparison base");
+                return Ok(None);
+            }
+        };
+        let base = base
+            .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()))
+            .transpose()
+            .map_err(|_| Error::Conflict)?;
+        let limits = changes::limits();
+        let op = git
+            .operation_with_limits(OperationKind::Compare, &cancel, limits)
+            .await
+            .map_err(crate::Error::from)?;
+        let paths = changes::paths(&git, &snapshot, base, &op).await;
+        match op.finish(paths).await {
+            Ok(Some(paths)) => result = preview(Some(paths)).await?,
+            Ok(None) | Err(crab_remote_git::Error::LimitExceeded { .. }) => {
+                tracing::warn!(event=%push.binding.submission,"Actions push comparison incomplete or over budget");
+                return Ok(None);
+            }
+            Err(error) => return Err(crate::Error::from(error).into()),
+        }
+    }
+    match result {
+        Ok(plan) if !plan.jobs.is_empty() => Ok(Some(Box::new(crate::actions::Planned {
+            revision: Some(revision.with_jobs(&plan)),
+            plan,
+        }))),
+        Ok(_) => Ok(None),
+        Err(_) => {
+            tracing::warn!(event=%push.binding.submission,"Captured Actions workflow could not be planned");
+            Ok(None)
+        }
+    }
+}

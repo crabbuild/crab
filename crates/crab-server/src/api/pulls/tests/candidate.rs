@@ -64,6 +64,9 @@ async fn candidate_refs_bind_the_comparison_and_recover_without_recreating_remov
     for spec in [
         format!(":{target}"),
         "HEAD:refs/crab/merge-queue/2".to_owned(),
+        "HEAD:refs/crab/actions".to_owned(),
+        "HEAD:refs/crab/actions/events".to_owned(),
+        "HEAD:refs/crab/actions/events/capture/source".to_owned(),
     ] {
         assert!(
             !git::git(path, &["push", remote.as_str(), &spec])
@@ -72,6 +75,12 @@ async fn candidate_refs_bind_the_comparison_and_recover_without_recreating_remov
                 .success()
         );
     }
+    git(&[
+        "push",
+        remote.as_str(),
+        "HEAD:refs/crab/actions/events-other",
+    ])
+    .await;
     git(&[
         "commit",
         "--allow-empty",

@@ -41,7 +41,7 @@ uses Git over HTTPS for managed repositories and can also
 ## How it works
 
 Crab owns HTTP authorization, product policy, the repository catalog, and Git
-publication. The embedded [Cellar 0.2.4](https://github.com/crabbuild/cellar)
+publication. The embedded [Cellar 0.3.0](https://github.com/crabbuild/cellar)
 SDK runs one native Cell per repository, plus Cells for organizations and the
 account directory. Cellar owns Cell execution, leases, routing, SQLite/LTX
 persistence, and output durability.
@@ -106,6 +106,9 @@ npm ci --prefix packages/ui
 npm run build --prefix packages/ui
 cargo build -p crab-server --release --locked
 ```
+
+For [native Actions qualification](CELLAR.md#actions-executor-enrollment),
+build from a clean checkout with `GIT_SHA` set to the full server commit.
 
 Write a configuration from the
 [development example](docs/development.md#configure-one-storage-root).

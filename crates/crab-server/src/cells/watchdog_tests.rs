@@ -1,0 +1,207 @@
+use super::*;
+
+#[test]
+fn enrollment_requires_compute_capacity_and_the_qualified_runsc_overlay() {
+    let overlay = "--overlay2=root:self,size=134217728";
+    let info = |cpus: u64, args: Value| json!({"NCPU": cpus,"MemTotal": 12_u64 << 30,"Runtimes":{"runsc":{"runtimeArgs":args}}});
+    assert!(check_host(&info(2, json!([overlay])), 1).is_ok());
+    assert!(check_host(&info(1, json!([overlay])), 1).is_err());
+    assert!(
+        check_host(
+            &json!({"NCPU": 2,"MemTotal": 12_u64 << 30,"Runtimes":{}}),
+            1
+        )
+        .is_err()
+    );
+    assert!(check_host(&info(3, json!([overlay])), 2).is_err());
+    let mut host = info(4, json!([overlay]));
+    assert!(check_host(&host, 2).is_ok());
+    host["MemTotal"] = json!(8_u64 << 30);
+    assert!(check_host(&host, 2).is_err());
+    assert!(check_host(&host, 1).is_ok());
+    for args in [
+        json!([]),
+        json!(["--overlay2=root:self"]),
+        json!([overlay, "--overlay=false"]),
+    ] {
+        assert!(check_host(&info(2, args), 1).is_err());
+    }
+}
+
+#[test]
+fn host_stop_rejects_ambiguous_targets_and_changed_identity() {
+    let id = "a".repeat(64);
+    let row = json!({"Id":id,"Labels":{"cellar.cell":"scope","cellar.class":CLASS},"ImageID":"image","State":"running"});
+    assert_eq!(target(&json!([row]), "scope", "image").unwrap(), id);
+    for rows in [json!([]), json!([row, row])] {
+        assert!(target(&rows, "scope", "image").is_err());
+    }
+    for path in [
+        "/Id",
+        "/Labels/cellar.cell",
+        "/Labels/cellar.class",
+        "/ImageID",
+        "/State",
+    ] {
+        let mut changed = row.clone();
+        *changed.pointer_mut(path).unwrap() = json!("wrong");
+        assert!(
+            target(&json!([changed]), "scope", "image").is_err(),
+            "{path}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the isolated Linux runsc qualification daemon"]
+async fn host_stops_sandbox_without_guest_or_parent_progress() {
+    use crate::tests::actions::{docker, image};
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&rand::random());
+    let runner = image("crab-runsc-probe");
+    let fence = image("crab-probe-fence");
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "amd64"
+    };
+    let guard = Watchdog::install(
+        "a".repeat(64),
+        key.verifying_key(),
+        &runner,
+        &fence,
+        arch,
+        1,
+    )
+    .await
+    .unwrap();
+    // A stop can be retried after a lost reply. Never restart that same
+    // container for another lease, even after observing its exit.
+    let start = || {
+        let scope = format!("ActionSandbox:{}", uuid::Uuid::now_v7());
+        // No collector or agent exists in this sandbox. Only the host can stop it.
+        let id = docker(&[
+            "run",
+            "-d",
+            "--network=none",
+            "--cap-drop=ALL",
+            "--runtime=runsc",
+            "--label",
+            "cellar.class=ActionSandbox",
+            "--label",
+            &format!("cellar.cell={scope}"),
+            "--entrypoint",
+            "/bin/sleep",
+            &runner,
+            "120",
+        ]);
+        (scope, id)
+    };
+    let (scope, id) = start();
+    let until = unix_now_ms().unwrap() + 4000;
+    let sign = |scope: &str, until: i64| {
+        let message = format!("crab/actions/lease/v1/{scope}/{until}");
+        serde_json::to_vec(&(until, key.sign(message.as_bytes()).to_bytes().to_vec())).unwrap()
+    };
+    let wrong = guard.arm(&scope, &sign("another", until)).await;
+    let armed = guard.arm(&scope, &sign(&scope, until)).await;
+    let renewal = guard.arm(&scope, &sign(&scope, until + 4000)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let running = docker(&["inspect", "--format", "{{.State.Running}}", &id]);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let status = docker(&[
+        "inspect",
+        "--format",
+        "{{.State.Running}} {{.State.ExitCode}}",
+        &id,
+    ]);
+    docker(&["rm", "-f", &id]);
+    let (scope, id) = start();
+    // End only the guard while the lease still has almost a minute.
+    // The owner must notice even a clean exit without another heartbeat.
+    let distant = unix_now_ms().unwrap() + 55_000;
+    guard.arm(&scope, &sign(&scope, distant)).await.unwrap();
+    {
+        let mut timers = guard.timers.lock().await;
+        let timer = timers.get_mut(&scope).unwrap();
+        timer.pipe.write_all(b"D").await.unwrap();
+    }
+    let stopped = async |id: &str| {
+        let mut state = String::new();
+        for _ in 0..50 {
+            state = docker(&[
+                "inspect",
+                "--format",
+                "{{.State.Running}} {{.State.ExitCode}}",
+                id,
+            ]);
+            if state == "false 137" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        state
+    };
+    let after_guard = stopped(&id).await;
+    let stopped_at = unix_now_ms().unwrap();
+    docker(&["rm", "-f", &id]);
+    let (_, id) = start();
+    let mut worker = Command::new("/proc/self/exe")
+        .args([
+            "--exact",
+            "cells::watchdog::tests::crashing_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("CRAB_TEST_GUARD_ID", &id)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut ready = BufReader::new(worker.stdout.take().unwrap());
+    let mut ack = Vec::new();
+    let started =
+        tokio::time::timeout(Duration::from_secs(10), ready.read_until(6, &mut ack)).await;
+    let before = docker(&["inspect", "--format", "{{.State.Running}}", &id]);
+    let killed = worker.kill().await;
+    let after = stopped(&id).await;
+    docker(&["rm", "-f", &id]);
+    started.unwrap().unwrap();
+    assert_eq!(ack.last(), Some(&6));
+    killed.unwrap();
+    assert_eq!(before, "true");
+    assert_eq!(after, "false 137");
+    assert_eq!(after_guard, "false 137");
+    assert!(stopped_at < distant);
+    assert!(wrong.is_err());
+    armed.unwrap();
+    renewal.unwrap();
+    assert_eq!(running, "true");
+    assert_eq!(status, "false 137");
+}
+
+#[test]
+#[ignore = "private subprocess of the Actions watchdog"]
+fn guard_process() {
+    let result = actions_guard();
+    // The parent has closed its copy of the readiness pipe.
+    std::process::exit(if result == std::process::ExitCode::SUCCESS {
+        0
+    } else {
+        1
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "private subprocess of the worker crash test"]
+async fn crashing_worker() {
+    use std::io::Write;
+    let id = std::env::var("CRAB_TEST_GUARD_ID").unwrap();
+    let _guard = guard(&id).await.unwrap();
+    std::io::stdout().write_all(&[6]).unwrap();
+    std::io::stdout().flush().unwrap();
+    std::future::pending::<()>().await;
+}

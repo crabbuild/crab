@@ -5,6 +5,7 @@ use crate::{
     repository::catalog::RepositorySet, transfer_admission::TransferAdmission,
 };
 use capacity::CellCapacityReport;
+use cellar::sdk::NodeOutcome;
 use crab_remote_git::{ObjectLimits, OperationLimits, RemoteGitRuntime, RepositoryOptions};
 use std::{
     sync::{
@@ -112,6 +113,7 @@ pub(crate) struct Server {
     pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
     pub(crate) oci_token_key: [u8; 32],
     pub(crate) pipelines: crate::api::Pipelines,
+    pub(crate) actions_policy: Option<crate::cells::repository::actions::push::Policy>,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
     pub(crate) billing: Option<Arc<crate::billing::Billing>>,
@@ -186,6 +188,7 @@ impl Server {
             package_storage,
             oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
             pipelines: Default::default(),
+            actions_policy: None,
             webhook_sender: None,
             email: None,
             billing: None,
@@ -202,8 +205,8 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn query_memory(&mut self, bytes: u64) {
         self.cell_capacity.resources.memory_bytes = bytes;
-        self.cell_capacity.admission =
-            capacity::CellRuntimeBudget::from_resources(self.cell_capacity.resources).unwrap();
+        self.cell_capacity =
+            CellCapacityReport::from_resources(self.cell_capacity.resources, 0).unwrap();
         self.iceberg =
             crate::iceberg::State::new(self.local_staging.test_cache_root(), &self.cell_capacity);
     }
@@ -475,6 +478,31 @@ impl Config {
 
 /// Serve configured repositories and compiled React assets until shutdown.
 pub async fn serve(config: Config) -> Result<()> {
+    run(config, Role::Server).await
+}
+
+/// Host enrolled Actions sandboxes on a private Cellar peer.
+pub async fn runner(config: Config) -> Result<()> {
+    if config.cells.local_action_slots() == 0 {
+        return Err(crate::Error::Config(
+            "runner requires a local cells.actions_executor enrollment",
+        ));
+    }
+    if config.s3.is_some() || config.s3_gateway.is_some() || config.huggingface.is_some() {
+        return Err(crate::Error::Config(
+            "runner cannot host S3, S3 gateway or Hugging Face listeners",
+        ));
+    }
+    run(config, Role::Runner).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Server,
+    Runner,
+}
+
+async fn run(config: Config, role: Role) -> Result<()> {
     config.validate()?;
     let s3_gateway = config.s3_gateway()?;
     let root = crate::storage_root::StorageRoot::build(&config.storage)?;
@@ -524,8 +552,7 @@ pub async fn serve(config: Config) -> Result<()> {
     )?);
     let pipelines = crate::api::Pipelines::load(&config.pipelines).await?;
     std::fs::create_dir_all(&config.cells.data_dir)?;
-    let capacity =
-        CellCapacityReport::measure(&config.cells.data_dir, config.cells.local_disk_limit_bytes)?;
+    let capacity = CellCapacityReport::measure(&config.cells)?;
     let budget = capacity.admission;
     let session_dir = config
         .cells
@@ -584,9 +611,17 @@ pub async fn serve(config: Config) -> Result<()> {
     )?);
     let tls = crate::peer::tls::LoadedPeerTls::load(&config.cells)?;
     let node_name = config.cell_node_name();
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let public_address = listener.local_addr()?;
     let management_listener = tokio::net::TcpListener::bind(config.management_listen).await?;
+    // Cellar requires a bound ingress address distinct from its internal
+    // listener. Only authenticated peers can reach a runner's ingress.
+    let (listener, public_address) = match role {
+        Role::Server => {
+            let listener = tokio::net::TcpListener::bind(config.listen).await?;
+            let address = listener.local_addr()?;
+            (Some(listener), address)
+        }
+        Role::Runner => (None, management_listener.local_addr()?),
+    };
     // Bind before Cell startup so a taken port fails fast; accept only after
     // verification, like the public listener.
     let mut s3_listener = match &config.s3 {
@@ -639,7 +674,8 @@ pub async fn serve(config: Config) -> Result<()> {
                 .shutdown(cellar::sdk::ShutdownMode::Preserve)
                 .await
                 .map_err(crate::cells::Error::sdk)
-                .and_then(crate::cells::runtime::finish_shutdown);
+                .map_err(crate::Error::Cell)
+                .and_then(serving_shutdown);
             let transport_result = transport.shutdown().await;
             stopped?;
             transport_result?;
@@ -731,6 +767,10 @@ pub async fn serve(config: Config) -> Result<()> {
         package_storage,
         oci_token_key,
         pipelines,
+        actions_policy: started
+            .executor
+            .as_ref()
+            .and_then(|host| host.automatic_policy()),
         webhook_sender,
         email,
         billing,
@@ -742,6 +782,12 @@ pub async fn serve(config: Config) -> Result<()> {
         metrics,
         security_audit_scan: Default::default(),
     });
+    if let Some(executor) = started.executor {
+        executor
+            .server
+            .set(Arc::downgrade(&server))
+            .map_err(|_| crate::cells::Error::Invalid("Actions server already installed"))?;
+    }
     let public_app = http::router(server.clone());
     let s3_app = server
         .s3
@@ -782,9 +828,17 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut background = tokio::task::JoinSet::new();
     let stop = cancellation.clone();
     let public = async move {
-        axum::serve(listener, public_app)
-            .with_graceful_shutdown(stop.cancelled_owned())
-            .await
+        match listener {
+            Some(listener) => {
+                axum::serve(listener, public_app)
+                    .with_graceful_shutdown(stop.cancelled_owned())
+                    .await
+            }
+            None => {
+                stop.cancelled().await;
+                Ok(())
+            }
+        }
     };
     tokio::pin!(public);
     let mut management_ended = false;
@@ -804,6 +858,7 @@ pub async fn serve(config: Config) -> Result<()> {
         let shutdown = shutdown_signal();
         tokio::pin!(recovery, shutdown);
         let mut verified = false;
+        let mut source_work = Some(started.source_work);
         // Startup participates in the same lifecycle loop as serving. Signals,
         // peer/runtime failures and management cancellation must drain a restoring
         // node too; readiness probes must not launch maintenance before verification.
@@ -813,6 +868,18 @@ pub async fn serve(config: Config) -> Result<()> {
                   if let Err(error) = result { break Err(error); }
                   verified = true;
                   server.node_healthy.store(true, Ordering::Release);
+                  // Either peer can own Repository and ActionRun Cells. Keep
+                  // catalog and Actions outboxes live without starting public
+                  // services or unrelated maintenance on runner nodes.
+                  let refresh = server.clone();
+                  let (updates, discovery) = tokio::sync::watch::channel(None);
+                  background.spawn(async move { background::refresh_catalog(refresh, updates).await; Ok(()) });
+                  if let Some(work) = source_work.take() {
+                      background.spawn(management::action_sources::run(server.clone(), work));
+                  }
+                  if role == Role::Runner {
+                      continue;
+                  }
                   if let Some(billing) = server.billing.clone() {
                       let service = server.clone();
                       let capture = billing.clone();
@@ -861,9 +928,6 @@ pub async fn serve(config: Config) -> Result<()> {
                           cancellation.clone().cancelled_owned(),
                       )))
                   });
-                  let refresh = server.clone();
-                  let (updates, discovery) = tokio::sync::watch::channel(None);
-                  background.spawn(async move { background::refresh_catalog(refresh, updates).await; Ok(()) });
                   background.spawn(background::sweep_git_publications(server.clone()));
                   let projection = server.clone();
                   background.spawn(async move { background::sweep_projections(projection).await });
@@ -964,6 +1028,8 @@ pub async fn serve(config: Config) -> Result<()> {
     server.node_healthy.store(false, Ordering::Release);
     cancellation.cancel();
     let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
+    // Keep the joined node's outcome even if a later peer drain times out.
+    let mut cells = Ok(());
     let cleanup = async {
         // HTTP and Git work must finish before Cellar closes its event domain.
         let public_result = if public_ended {
@@ -1018,17 +1084,14 @@ pub async fn serve(config: Config) -> Result<()> {
         // Restarts preserve this logical node. Explicit scale-down releases
         // ownership and waits for a successor before the transport closes.
         let shutdown_mode = *server.shutdown_mode.borrow();
-        let cells = if node_ended {
-            Ok(())
-        } else {
-            node.shutdown(shutdown_mode)
+        if !node_ended {
+            cells = node
+                .shutdown(shutdown_mode)
                 .await
                 .map_err(crate::cells::Error::sdk)
                 .map_err(crate::Error::Cell)
-                .and_then(|outcome| {
-                    crate::cells::runtime::finish_shutdown(outcome).map_err(crate::Error::Cell)
-                })
-        };
+                .and_then(serving_shutdown);
+        }
         runtime.shutdown().await;
         management_shutdown.cancel();
         let management = if management_ended {
@@ -1049,14 +1112,34 @@ pub async fn serve(config: Config) -> Result<()> {
             .and(retention)
             .and(maintenance)
             .and(background_result)
-            .and(cells)
             .and(management)
             .and(peers)
     };
     let cleaned = tokio::time::timeout_at(deadline, cleanup)
         .await
-        .map_err(|_| crate::Error::ShutdownTimeout)?;
-    primary.and(cleaned)
+        .unwrap_or(Err(crate::Error::ShutdownTimeout));
+    serving_result(primary, cells, cleaned)
+}
+
+fn serving_shutdown(outcome: NodeOutcome) -> Result<()> {
+    if matches!(outcome, NodeOutcome::Fenced { .. }) {
+        return Err(crate::Error::CellStopped(outcome));
+    }
+    crate::cells::runtime::finish_shutdown(outcome).map_err(crate::Error::Cell)
+}
+
+fn serving_result(primary: Result<()>, cells: Result<()>, cleanup: Result<()>) -> Result<()> {
+    // A failed verification or worker can win the select before finished().
+    // Only Cellar's explicit fence authorizes replacement after process exit.
+    if matches!(cleanup, Err(crate::Error::ShutdownTimeout)) {
+        tracing::error!("server shutdown exceeded its deadline");
+    }
+    match (primary, cells, cleanup) {
+        (Err(fence @ crate::Error::CellStopped(NodeOutcome::Fenced { .. })), _, _)
+        | (_, Err(fence @ crate::Error::CellStopped(NodeOutcome::Fenced { .. })), _) => Err(fence),
+        (_, _, Err(crate::Error::ShutdownTimeout)) => Err(crate::Error::ShutdownTimeout),
+        (primary, cells, cleanup) => primary.and(cleanup).and(cells),
+    }
 }
 
 /// A hosted listener task's completion, or never while it is not running.

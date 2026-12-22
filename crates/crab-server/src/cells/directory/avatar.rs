@@ -113,3 +113,90 @@ impl Mutation for SetOwnAvatar {
         Ok(MutationResult::Success(input.avatar))
     }
 }
+
+// Store only fixed-size RGB pixels. No image decoders, metadata, remote
+// URLs or variable-sized uploads enter the Directory or general roster.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Photo {
+    // Only an explicit null removes a photo. Reject missing properties.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub rgb: Option<String>,
+}
+
+impl Photo {
+    pub(crate) fn validate(&self) -> std::result::Result<(), &'static str> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if let Some(rgb) = &self.rgb
+            && (rgb.len() != 40 * 40 * 4
+                || !matches!(STANDARD.decode(rgb), Ok(bytes) if bytes.len() == 40*40*3))
+        {
+            return Err("Expected a 40 by 40 RGB profile photo");
+        }
+        Ok(())
+    }
+}
+
+fn photo_key(id: Uuid) -> String {
+    format!("directory/v1/photo/{id}")
+}
+
+pub(crate) struct SetPhoto;
+
+impl Mutation for SetPhoto {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 88;
+    type Input = (IdentityKey, Photo);
+    type Output = Photo;
+
+    fn execute(
+        ctx: &mut Transaction<'_>,
+        (identity, photo): Self::Input,
+    ) -> Result<MutationResult<Photo>> {
+        identity.validate()?;
+        photo.validate().map_err(Error::Invalid)?;
+        let actor =
+            own_profile(ctx, &identity)?.ok_or(Error::Invalid("Create a public profile first"))?;
+        let key = photo_key(actor.id);
+        if let Some(rgb) = &photo.rgb {
+            ctx.put_document(&key, rgb)?;
+        } else {
+            ctx.delete_document(&key)?;
+        }
+        advance(ctx)?;
+        Ok(MutationResult::Success(photo))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Portrait {
+    pub profile: ActorSummary,
+    pub rgb: Option<String>,
+}
+
+pub(crate) struct Portraits;
+
+impl Read for Portraits {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 88;
+    type Input = Vec<IdentityKey>;
+    type Output = Vec<Option<Portrait>>;
+
+    fn execute(ctx: &mut Transaction<'_>, keys: Self::Input) -> Result<Self::Output> {
+        if keys.len() > 20 {
+            return Err(Error::Invalid("Too many profile photos"));
+        }
+        LookupActors::execute(ctx, keys)?
+            .into_iter()
+            .map(|p| {
+                p.map(|profile| {
+                    Ok(Portrait {
+                        rgb: ctx.document(&photo_key(profile.id))?,
+                        profile,
+                    })
+                })
+                .transpose()
+            })
+            .collect()
+    }
+}

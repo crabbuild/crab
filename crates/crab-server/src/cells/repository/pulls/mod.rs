@@ -313,8 +313,8 @@ pub(crate) struct UpdatePullInput {
     pub title: Option<String>,
     pub body: Option<String>,
     pub state: Option<PullState>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reopen_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_comparison: Option<collaboration::creation::Comparison>,
     pub label_ids: Option<Vec<u64>>,
     pub assignees: Option<Vec<super::assignments::Assignee>>,
 }

@@ -8,7 +8,11 @@ use object_store::{
 };
 
 use super::{Bucket, Host, ShutdownMode};
-use crate::{storage_root::StorageRoot, tests::git::success};
+use crate::{
+    repository::Repository,
+    storage_root::StorageRoot,
+    tests::{git::success, tls::IdentityFiles},
+};
 
 /// In-memory provider that records the location of every request.
 #[derive(Debug, Default)]
@@ -97,16 +101,17 @@ impl ObjectStore for Requests {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn push_decision_pins_through_the_receive_gc_admission() {
-    let local = tempfile::tempdir().unwrap();
-    let bucket = Bucket::open_dev(&local.path().join("cellar.sqlite")).unwrap();
-    let files = crate::tests::tls::IdentityFiles::generate();
+async fn start(
+    local: &std::path::Path,
+    files: &IdentityFiles,
+    checkout: &std::path::Path,
+) -> (Host, Arc<Repository>, Arc<Requests>) {
+    let bucket = Bucket::open_dev(&local.join("cellar.sqlite")).unwrap();
     let requests = Arc::new(Requests::default());
     let host = Host::start_with_catalog(
-        local.path(),
+        local,
         "fence-requests",
-        &files,
+        files,
         (bucket.clone(), bucket),
         crate::CellDurabilityMode::Object,
         Some(StorageRoot::memory(
@@ -134,6 +139,22 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
         .await
         .unwrap();
     let repo = server.repositories.by_id(record.id).unwrap();
+    success(
+        checkout,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    (host, repo, requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_decision_pins_through_the_receive_gc_admission() {
+    let local = tempfile::tempdir().unwrap();
+    let files = IdentityFiles::generate();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (host, repo, requests) = start(local.path(), &files, path).await;
+    let server = host.server.as_ref().unwrap();
     // Deferred maintenance keeps its own generation-owner fences out of the window.
     let permits = u32::try_from(server.maintenance_admission.available_permits()).unwrap();
     let maintenance = server
@@ -143,13 +164,6 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
         .await
         .unwrap();
     let url = format!("{}/git/team/repo.git", host.origin);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    success(
-        path,
-        &["init", "--initial-branch=main", "--object-format=sha1", "."],
-    )
-    .await;
     std::fs::write(path.join("README.md"), "first\n").unwrap();
     success(path, &["add", "README.md"]).await;
     success(path, &["commit", "-m", "first"]).await;
@@ -162,6 +176,8 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
     success(path, &["push", &url, "main"]).await;
 
     let paths = requests.take();
+    drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
     let fence_requests = |domain: &str| {
         let fence = format!(
             "{}/internal/gc-fence/",
@@ -181,6 +197,63 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
         ),
         ((14, 6), (8, 0))
     );
-    drop(maintenance);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_recreation_replaces_only_the_deleted_workflow_id() {
+    let local = tempfile::tempdir().unwrap();
+    let files = IdentityFiles::generate();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (host, repo, _) = start(local.path(), &files, path).await;
+    let url = format!("{}/git/team/repo.git", host.origin);
+    // The ordinary HTTP fixture bypasses the publication fence. Exercise
+    // continuity through a real owner and two pushes with no dispatch between.
+    let workflows = path.join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let source = "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo build}]}}";
+    std::fs::write(workflows.join("keep.yml"), source).unwrap();
+    let publish = async |present: bool| {
+        let file = workflows.join("ci.yml");
+        if present {
+            std::fs::write(file, source).unwrap();
+        } else {
+            std::fs::remove_file(file).unwrap();
+        }
+        success(path, &["add", ".github"]).await;
+        success(path, &["commit", "-m", "update workflows"]).await;
+        success(path, &["push", &url, "main"]).await;
+    };
+    let client = reqwest::Client::new();
+    let dispatch = async |name: &str| {
+        let commit = success(path, &["rev-parse", "HEAD"]).await;
+        let response = client
+            .post(format!(
+                "{}/api/repos/team/repo/actions/workflows/{name}/dispatch",
+                host.origin
+            ))
+            .header("origin", &host.origin)
+            .header("x-crab-repository-id", repo.id.to_string())
+            .json(
+                &serde_json::json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit}),
+            )
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["run"]["workflow"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    publish(true).await;
+    let prior = dispatch("ci.yml").await;
+    let stable = dispatch("keep.yml").await;
+    publish(false).await;
+    publish(true).await;
+    assert_ne!(dispatch("ci.yml").await, prior);
+    assert_eq!(dispatch("keep.yml").await, stable);
     host.stop(ShutdownMode::Preserve).await;
 }

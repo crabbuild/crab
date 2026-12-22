@@ -34,6 +34,13 @@ that receives a Cellar `Fenced` outcome exits with status 75. It has lost
 authority and cannot resume serving. The external process manager can
 start a fresh generation after that exit.
 
+Crab preserves a confirmed fence even if catalog loading, repository
+verification or a worker fails first. A later drain timeout is logged
+and the child still exits with status 75. A timeout, closed domain or
+HTTP 503 alone cannot authorize a replacement. Check the old host for
+outstanding sandboxes after an incomplete drain. A restart alone does
+not prove that a job stopped or that its capacity can be released.
+
 For a standalone Unix deployment without a process manager, use the
 [supervisor](../src/cli/supervise.rs) with the existing server config.
 

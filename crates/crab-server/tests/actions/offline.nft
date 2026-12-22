@@ -1,0 +1,36 @@
+# Disposable Linux qualification VM only. The only external connection
+# permitted is the reply direction of inbound SSH on port 22.
+create table inet crab_actions_trial
+table inet crab_actions_trial {
+    counter ssh_replies {}
+    counter clock_dns {}
+    counter clock_sync {}
+    counter ipv4_membership {}
+    counter ipv6_control {}
+    counter dns {}
+    counter other_output {}
+    counter forwarded {}
+
+    chain output {
+        type filter hook output priority -15; policy drop;
+        # Count DNS before loopback, including queries to a local resolver.
+        meta skuid "systemd-timesync" udp dport 53 counter name clock_dns drop
+        meta skuid "systemd-timesync" tcp dport 53 counter name clock_dns drop
+        udp dport 53 counter name dns drop
+        tcp dport 53 counter name dns drop
+        oifname "lo" accept
+        tcp sport 22 ct direction reply counter name ssh_replies accept
+        meta skuid "systemd-timesync" udp dport 123 counter name clock_sync drop
+        # Docker bridge creation generates IGMPv3 membership reports.
+        ip protocol igmp ip daddr 224.0.0.22 counter name ipv4_membership drop
+        icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld2-listener-report } counter name ipv6_control drop
+        counter name other_output drop
+    }
+
+    chain forward {
+        type filter hook forward priority -15; policy drop;
+        udp dport 53 counter name dns drop
+        tcp dport 53 counter name dns drop
+        counter name forwarded drop
+    }
+}

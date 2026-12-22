@@ -1,0 +1,106 @@
+//! Observe default-branch changes before the Git publication fence is released.
+use super::*;
+use crate::cells::repository::git_publication;
+
+pub(crate) struct Tracking;
+
+impl Read for Tracking {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6109;
+    type Input = Uuid;
+    type Output = Option<(String, String)>;
+
+    fn execute(ctx: &mut Transaction<'_>, attempt: Uuid) -> Result<Self::Output> {
+        let Some(registry) = state(ctx)?.and_then(|s| s.registry) else {
+            return Ok(None);
+        };
+        if !git_publication::Get::execute(ctx, ())?
+            .is_some_and(|p| p.attempt == attempt && p.materialized)
+        {
+            return Ok(None);
+        }
+        Ok(Some(registry.head.unwrap_or_default()))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Published {
+    pub attempt: Uuid,
+    pub epoch: u32,
+    pub snapshot: Option<Snapshot>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Snapshot {
+    pub generation: u64,
+    pub head: (String, String),
+    pub paths: BTreeSet<String>,
+}
+
+impl Mutation for Published {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6109;
+    type Input = Self;
+    type Output = ();
+
+    fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<MutationResult<()>> {
+        if Tracking::execute(ctx, input.attempt)?.is_none() {
+            return Ok(MutationResult::Success(()));
+        }
+        let mut ledger = state(ctx)?.ok_or(Error::NotInitialized)?;
+        let registry = ledger.registry.as_mut().ok_or(Error::NotInitialized)?;
+        if input.epoch >= registry.epoch {
+            registry.published(input.epoch, input.snapshot);
+            ctx.put_document(STATE, &ledger)?;
+            super::super::advance_revision(ctx)?;
+        }
+        Ok(MutationResult::Success(()))
+    }
+}
+
+impl Registry {
+    fn published(&mut self, epoch: u32, snapshot: Option<Snapshot>) {
+        if epoch != self.epoch {
+            self.workflows.clear();
+            self.epoch = epoch;
+        }
+        // An incomplete observation breaks continuity. A future capture
+        // must allocate fresh identities, never reuse an unproven gate.
+        let Some(snapshot) = snapshot.filter(|s| s.paths.len() <= crate::actions::MAX_FILES) else {
+            self.workflows.clear();
+            self.head = None;
+            return;
+        };
+        if snapshot.generation < self.generation {
+            return;
+        }
+        self.workflows
+            .retain(|path, _| snapshot.paths.contains(path));
+        for path in snapshot.paths {
+            self.workflows.entry(path).or_insert_with(Uuid::now_v7);
+        }
+        self.generation = snapshot.generation;
+        self.head = Some(snapshot.head);
+    }
+}
+
+#[test]
+fn deletion_recreation_and_unknown_publications_break_continuity() {
+    let paths = BTreeSet::from(["build.yml".to_owned(), "keep.yml".to_owned()]);
+    let mut r = Registry::reconcile(None, 1, 1, paths.clone()).unwrap();
+    let old = r.workflows.clone();
+    let snapshot = |generation, paths| {
+        Some(Snapshot {
+            generation,
+            head: ("refs/heads/main".into(), "a".repeat(40)),
+            paths,
+        })
+    };
+    r.published(1, snapshot(2, ["keep.yml".into()].into()));
+    r.published(1, snapshot(3, paths.clone()));
+    assert_ne!(r.workflows["build.yml"], old["build.yml"]);
+    assert_eq!(r.workflows["keep.yml"], old["keep.yml"]);
+    r.published(1, None);
+    let new = Registry::reconcile(Some(r), 1, 3, paths).unwrap();
+    assert_ne!(new.workflows["keep.yml"], old["keep.yml"]);
+}

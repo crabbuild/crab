@@ -57,7 +57,8 @@ interface CheckRun {
   details_url: string | null;
   output_title: string;
   author: string;
-  provider?: "crab" | IntegrationProvider;
+  provider?: "crab" | "crab_actions" | IntegrationProvider;
+  actions_run_id?: string;
   version: number;
   started_at: number | null;
   completed_at: number | null;
@@ -65,6 +66,10 @@ interface CheckRun {
   updated_at: number;
   output?: CheckOutput;
   scan_comparison?: ScanComparison;
+}
+
+function checkProvider(provider: "crab_actions" | IntegrationProvider) {
+  return provider === "crab_actions" ? "Crab Actions" : providerName(provider);
 }
 
 type FindingState = "introduced" | "existing" | "unclassified";
@@ -238,7 +243,7 @@ export function CheckRuns({
                         <strong>{run.name}</strong>
                         <small>{label(run)}</small>
                         {run.provider && run.provider !== "crab" && (
-                          <small>{providerName(run.provider)}</small>
+                          <small>{checkProvider(run.provider)}</small>
                         )}
                       </span>
                     </Link>
@@ -265,6 +270,7 @@ export function CheckRuns({
                 <Result state={detail} timingLabel="Check details">
                   {(run) => (
                     <CheckRunDetail
+                      repo={repo}
                       run={run}
                       sourceRepo={scopeToPull || candidate ? undefined : repo}
                     />
@@ -292,9 +298,11 @@ export function CheckRuns({
 }
 
 function CheckRunDetail({
+  repo,
   run,
   sourceRepo,
 }: {
+  repo: Repository;
   run: CheckRun;
   sourceRepo?: Repository;
 }) {
@@ -309,7 +317,7 @@ function CheckRunDetail({
           <h3>{run.name}</h3>
           {run.provider && run.provider !== "crab" && (
             <p className="text-sm font-medium">
-              Provider · {providerName(run.provider)}
+              Provider · {checkProvider(run.provider)}
             </p>
           )}
           <p className="muted">
@@ -318,6 +326,13 @@ function CheckRunDetail({
             {run.completed_at && ` · completed ${timestamp(run.completed_at)}`}
           </p>
         </div>
+        {run.provider === "crab_actions" && run.actions_run_id && (
+          <Link
+            href={repoHref(repo, { view: "actions", run: run.actions_run_id })}
+          >
+            View workflow run
+          </Link>
+        )}
         {run.details_url && (
           <a href={run.details_url} target="_blank" rel="noreferrer">
             External details

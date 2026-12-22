@@ -10,6 +10,21 @@ test("a pipeline can be connected, required by a branch, rotated, and disconnect
 }) => {
   const { lifecycle, pull } = await mockPullRequest(page);
   const binding = "01900000-0000-7000-8000-000000000201";
+  const workflow = "01900000-0000-7000-8000-000000000204";
+  const nativeRun = "01900000-0000-7000-8000-000000000205";
+  await page.route(
+    (url) => url.pathname.endsWith("/actions/workflows"),
+    (route) =>
+      route.fulfill({
+        json: {
+          pull_request_workflow: {
+            id: workflow,
+            path: ".github/workflows/ci.yml",
+            reference: "refs/heads/main",
+          },
+        },
+      }),
+  );
   let rules: BranchProtection[] = [];
   let protectionVersion = 0;
   let connection: Connection | undefined;
@@ -164,6 +179,7 @@ test("a pipeline can be connected, required by a branch, rotated, and disconnect
             require_linear_history: true,
             required_checks: [],
             required_integrations: [connection!.id],
+            required_workflows: [workflow],
           },
         ],
       });
@@ -196,6 +212,17 @@ test("a pipeline can be connected, required by a branch, rotated, and disconnect
                 provider: "github_actions",
                 head_sha: base.head_oid,
                 integration_id: connection?.id,
+              },
+              {
+                context: "Actions / PR #1 / ci.yml",
+                provider: "crab_actions",
+                workflow_id: workflow,
+                head_sha: base.head_oid,
+                actions_run_id: nativeRun,
+                tested_sha: "e".repeat(40),
+                state: "success",
+                run_id: 11,
+                conclusion: "success",
               },
             ],
           },
@@ -290,6 +317,12 @@ test("a pipeline can be connected, required by a branch, rotated, and disconnect
     .getByRole("checkbox", { name: "Require conversation resolution" })
     .check();
   await page.getByRole("checkbox", { name: "Require linear history" }).check();
+  await page
+    .getByRole("button", { name: "Require a Crab Actions workflow" })
+    .click();
+  await page
+    .getByRole("checkbox", { name: ".github/workflows/ci.yml" })
+    .check();
   await page.getByRole("button", { name: "Require a CI connection" }).click();
   await page
     .getByRole("checkbox", { name: "ci/test · GitHub Actions" })
@@ -316,6 +349,12 @@ test("a pipeline can be connected, required by a branch, rotated, and disconnect
   await expect(
     page.getByText("Waiting for GitHub Actions on this commit."),
   ).toBeVisible();
+  await expect(
+    page.getByText("Required workflow · Crab Actions"),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: /Tested merge/ }),
+  ).toHaveAttribute("href", new RegExp(nativeRun));
   reported = true;
   await page.getByRole("button", { name: "Refresh checks" }).click();
   await page.getByRole("link", { name: "Details", exact: true }).click();

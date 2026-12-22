@@ -1,0 +1,63 @@
+on: workflow_dispatch
+permissions: {contents: read}
+env:
+  ORIGINAL_SHA: ${{ github.sha }}
+  PROJECT: ${{ github.workspace }}/project/src
+defaults:
+  run:
+    working-directory: project/src
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        id: source
+        with: {path: project/src, persist-credentials: false}
+      - run: |
+          test "$PWD" = "$GITHUB_WORKSPACE/project/src"
+          test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
+          test "$PWD" = "$PROJECT"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$ORIGINAL_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_JOB" = build
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REF_NAME" = main
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = "${{ runner.arch }}"
+          test "$(cat message)" = captured
+          test "$GITHUB_RUN_ATTEMPT" = "${{ github.run_attempt }}"
+          for i in {1..512}; do echo private; done
+          echo "attempt $GITHUB_RUN_ATTEMPT"
+          mkdir -p dist/sub
+          printf '%s-%s' "$(cat message)" "$GITHUB_RUN_ATTEMPT" > dist/sub/note
+          head -c 300000 /dev/zero > dist/data
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: bundle
+          path: ${{ github.workspace }}/project/src/dist
+          if-no-files-found: error
+          retention-days: ${{ github.run_attempt }}
+      - working-directory: ${{ github.workspace }}
+        run: |
+          test "$PWD" = "$GITHUB_WORKSPACE"
+          test -n "${{ hashFiles('project/src/message') }}"
+          link="${{ steps.upload.outputs.artifact-url }}"
+          test "${link##*/}" = "${{ steps.upload.outputs.artifact-id }}?attempt=$GITHUB_RUN_ATTEMPT"
+  check:
+    needs: build
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}/out
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: bundle, path: out}
+      - run: |
+          test "$PWD" = "$GITHUB_WORKSPACE/out"
+          test "$GITHUB_JOB" = check
+          test "$GITHUB_SHA" = "$ORIGINAL_SHA"
+          test ! -e "$GITHUB_WORKSPACE/project"
+          test "$(cat sub/note)" = "captured-$GITHUB_RUN_ATTEMPT"
+          head -c 300000 /dev/zero | cmp - data

@@ -212,7 +212,7 @@ fn apply_item(
                         PullState::Closed
                     }
                 }),
-                reopen_available: input.reopen_available.contains(&item.subject.number),
+                reopen_comparison: input.reopen_comparison.get(&item.subject.number).cloned(),
                 label_ids: labels,
                 assignees,
             },

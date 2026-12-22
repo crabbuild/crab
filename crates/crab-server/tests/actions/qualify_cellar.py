@@ -58,6 +58,7 @@ def main():
             "crates/cellar/tests/support/html.rs",
             "crates/cellar/tests/support/container_engine.rs",
             "crates/cellar/tests/support/container_files.rs",
+            "crates/cellar/tests/support/store_outage.rs",
             "tools/qualification/provider_contract.rs",
         ):
             target = Path(temporary) / path
@@ -70,6 +71,10 @@ def main():
             # Register one additional integration test in the temporary test
             # harness. Keep the adapter sources, dependencies and lock unchanged.
             shutil.copytree(Path(__file__).with_name("runsc"), source / "tests/runsc")
+            # Compile the server's real managed execution and observation code.
+            for name in ("executor.rs", "sandbox.rs", "shell.cjs"):
+                shutil.copyfile(root / "crates/crab-server/src/cells" / name,
+                                source / "tests/runsc" / name)
             with (source / "Cargo.toml").open("a") as manifest:
                 manifest.write('\n[[test]]\nname = "runsc"\npath = "tests/runsc/main.rs"\n')
             output = subprocess.check_output([

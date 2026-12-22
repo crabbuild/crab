@@ -28,12 +28,12 @@ defines the transaction boundary.
    [Repository materialization](../src/repository/catalog.rs), [Typed address](../src/cells/address.rs),
    [Repository schema bootstrap](../src/cells/repository/schema.rs)
 3. **Route and persist the Cell.** Each `crab-server` process starts one native
-   node from the published `cellar-main = 0.2.4` SDK. Cellar routes a request to
+   node from the published `cellar-main = 0.3.0` SDK. Cellar routes a request to
    the active owner, which may be on another server reached through private
    mTLS. It manages ownership leases, activation, recovery, and the local
    SQLite/LTX state. The durable Cellar namespace sits below
    `storage.url/.crab/cellar/`. The catalog uses that same Cellar namespace. [Runtime composition](../src/cells/runtime.rs),
-   [Native runtime contract](../CELLAR.md#runtime-and-persistence), [Pinned Cellar release](https://crates.io/crates/cellar-main/0.2.4)
+   [Native runtime contract](../CELLAR.md#runtime-and-persistence), [Pinned Cellar release](https://crates.io/crates/cellar-main/0.3.0)
 
 Crab explicitly prepares a pending repository's Cell before catalog readiness.
 Serving nodes prepare new repositories through the active Cellar runtime.

@@ -1,0 +1,26 @@
+name: Verify
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: ${{ format('ubuntu-{0}', matrix.os) }}
+    strategy:
+      matrix:
+        os: [latest, '24.04']
+    steps:
+      - uses: actions/checkout@v4
+      - id: record
+        if: runner.os == 'Linux' && hashFiles('**/Cargo.lock') != ''
+        run: |
+          echo "target=${{ matrix['os'] }}" >> "$GITHUB_OUTPUT"
+    outputs:
+      target: ${{ steps.record.outputs.target }}
+  report:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.build.outputs.target }}"

@@ -20,6 +20,8 @@ pub(crate) struct Decision {
     pub(crate) update: Update,
     pub(crate) materialized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) push: Option<Box<super::actions::push::Push>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) billing_owner: Option<BillingOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) billing_acknowledged_at_ms: Option<i64>,
@@ -68,10 +70,13 @@ pub(crate) struct Decide;
 impl Mutation for Decide {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 490;
-    type Input = Decision;
+    type Input = (Decision, Option<super::actions::refresh::Changes>);
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, decision: Decision) -> Result<MutationResult<bool>> {
+    fn execute(
+        context: &mut Transaction<'_>,
+        (decision, changes): Self::Input,
+    ) -> Result<MutationResult<bool>> {
         if decision.attempt.is_nil()
             || decision.placement == 0
             || decision.materialized
@@ -99,6 +104,17 @@ impl Mutation for Decide {
         }
         // The native output gate must acknowledge this decision before the
         // publisher can issue any provider request that makes refs visible.
+        if let Some(push) = &decision.push {
+            if !matches!(decision.update, Update::Capsule(_)) {
+                return Err(Error::RequestConflict);
+            }
+            super::actions::push::reserve(context, push)?;
+        }
+        if let Some(changes) = changes
+            && matches!(decision.update, Update::Capsule(_))
+        {
+            super::actions::refresh::capture(context, decision.attempt, changes)?;
+        }
         context.put_document(PENDING, &decision)?;
         Ok(MutationResult::Success(true))
     }
@@ -133,6 +149,24 @@ impl Mutation for Finish {
                 } => (attempt, Some(activation)),
                 Completion::PinsRetired(attempt) => {
                     if pending.attempt == attempt && pending.materialized {
+                        // The same decision also fences recovery after the public
+                        // ref commit. Hand off its roots once, after identity tracking.
+                        if let Update::Capsule(capsule) = &pending.update {
+                            super::actions::refresh::published(
+                                context,
+                                attempt,
+                                &capsule.transaction_id,
+                            )?;
+                        }
+                        if let (Some(push), Update::Capsule(capsule)) =
+                            (pending.push, pending.update)
+                        {
+                            super::actions::push::published(
+                                context,
+                                *push,
+                                capsule.transaction_id,
+                            )?;
+                        }
                         context.delete_document(PENDING)?;
                     }
                     return Ok(MutationResult::Success(None));

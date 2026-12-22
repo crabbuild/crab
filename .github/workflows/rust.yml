@@ -172,7 +172,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: packages/ui/package-lock.json
+          cache-dependency-path: |
+            packages/ui/package-lock.json
+            crates/crab-server/tests/actions/language/package-lock.json
 
       - name: Build and verify embedded repository frontend
         run: |
@@ -181,10 +183,22 @@ jobs:
           npm test --prefix packages/ui
           npm run build --prefix packages/ui
 
+      - name: Verify offline Actions catalog and runner probes
+        run: |
+          python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
+          cd crates/crab-server/tests/actions
+          python3 -B -m unittest test_qualify_process test_qualify_pressure test_verify_catalog
+          node --test workspace.test.cjs
+
       - name: Check HTTP server
         run: |
           cargo clippy -p crab-server --all-targets --locked -- -D warnings
           cargo test -p crab-server --example qualify_http_load --locked
+
+      - name: Compare native planning with GitHub Actions language services
+        run: |
+          npm ci --prefix crates/crab-server/tests/actions/language --ignore-scripts
+          cargo test -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
 
       - name: Run Clippy
         run: >-

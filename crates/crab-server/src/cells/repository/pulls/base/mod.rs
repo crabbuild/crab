@@ -165,6 +165,16 @@ impl Mutation for Retarget {
             },
         )?;
         webhooks::sync::route_changed(context, pull.number)?;
+        if let Some(tips) = &pull.retargeted_base {
+            use crate::cells::repository::actions::pull as actions;
+            actions::changed(
+                context,
+                &pull,
+                actions::Activity::Synchronize,
+                &tips.base_oid,
+                &tips.head_oid,
+            )?;
+        }
         webhooks::pull(context, &pull, webhooks::PullAction::Edited)?;
         if !pull.draft {
             review_requests::automatic::apply(

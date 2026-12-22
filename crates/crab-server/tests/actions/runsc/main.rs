@@ -10,9 +10,13 @@ use std::{
     sync::OnceLock,
 };
 
+mod cleanup;
+mod executor;
 mod host;
 #[path = "../../../cellar-javascript/tests/support/native.rs"]
 mod native;
+mod sandbox;
+use cleanup::{docker, finish_test_host};
 use host::start;
 
 struct App(Arc<dyn SandboxExecutor>);
@@ -29,21 +33,24 @@ fn allocation_key(child: &SandboxAllocation) -> Value {
     ])
 }
 
-// Withhold the real provider's reply while the child still has durable
-// Starting intent. Only the fault subprocess registers this executor.
-struct StalledStart(Arc<ChildExecutor>);
+// Both faults leave durable Starting intent after a real provider start.
+// The owner-loss subprocess also needs an RPC timeout before exiting.
+struct StartFault {
+    provider: Arc<ChildExecutor>,
+    stall: bool,
+}
 
-impl SandboxExecutor for StalledStart {
+impl SandboxExecutor for StartFault {
     fn configuration_digest(&self) -> &str {
-        self.0.configuration_digest()
+        self.provider.configuration_digest()
     }
 
     fn requires_native_capacity(&self) -> bool {
-        self.0.requires_native_capacity()
+        self.provider.requires_native_capacity()
     }
 
     fn managed_executions(&self) -> bool {
-        self.0.managed_executions()
+        self.provider.managed_executions()
     }
 
     fn execute(
@@ -53,10 +60,28 @@ impl SandboxExecutor for StalledStart {
         input: Value,
     ) -> HandlerFuture<Value> {
         Box::pin(async move {
+            if !self.stall {
+                let start = operation == "container.start";
+                let result = self
+                    .provider
+                    .clone()
+                    .execute(context, operation, input)
+                    .await?;
+                if start {
+                    return Err(SandboxFailure {
+                        kind: SandboxFailureKind::Unknown,
+                    }
+                    .into());
+                }
+                return Ok(result);
+            }
             assert_eq!(operation, "container.start");
             let scope = context.identity().unwrap().scope.clone();
             fs::File::create_new("entered")?.write_all(scope.as_bytes())?;
-            self.0.clone().execute(context, operation, input).await?;
+            self.provider
+                .clone()
+                .execute(context, operation, input)
+                .await?;
             fs::File::create_new("started")?.write_all(scope.as_bytes())?;
             std::future::pending().await
         })
@@ -88,7 +113,14 @@ impl Application for App {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
-            let parent = ctx.namespace("PARENTS")?.get_by_name("probe");
+            // A second parent exercises host-wide admission while the first
+            // still holds both of its own execution permits.
+            let owner = if request.url.split('/').nth(3) == Some("spool-next") {
+                "competitor"
+            } else {
+                "probe"
+            };
+            let parent = ctx.namespace("PARENTS")?.get_by_name(owner);
             Ok(Output::Http(parent.fetch(&ctx, request).await?))
         })
     }
@@ -134,16 +166,24 @@ const TASK_LIMIT: &str = r#"
 exec /probe/runtime/bin/node -e '
 const children = [];
 const spawn = require("node:child_process").spawn;
-// Keep every leaf alive, but let the runtime finish each spawn before
-// the next. A burst of transient startup threads is a different workload.
+// The paced case lets startup threads settle. The burst yields only
+// after the first refusal so its asynchronous error can reach the parent.
 async function load() {
+    if (process.argv[1] === "guarded") {
+        const limits = require("node:fs").readFileSync("/proc/self/limits", "utf8");
+        require("node:assert").match(limits, /^Max processes\s+400\s+400\s+processes/m);
+    }
     let refused;
     try {
         for (let i = 0; i < 1024; ++i) {
             const child = spawn("/bin/sleep", ["60"], {stdio:"ignore"});
             child.on("error", error => { refused = error.code; });
             if (child.pid) children.push(child);
-            await new Promise(resolve => setTimeout(resolve, 5));
+            if (process.argv[1] === "tasks") {
+                await new Promise(resolve => setTimeout(resolve, 5));
+            } else if (!child.pid) {
+                await new Promise(resolve => setImmediate(resolve));
+            }
             if (!child.pid || refused) break;
         }
     } catch (error) {
@@ -154,7 +194,7 @@ async function load() {
     setTimeout(() => process.exit(1), 30000);
 }
 load();
-'
+' "$1"
 "#;
 
 const WORKFLOW: &str = r#"
@@ -185,7 +225,8 @@ impl Cell for Parent {
                 let storage = ctx.storage()?;
                 let deadline = storage.get_json("deadline")?.unwrap();
                 let catalog = SandboxCatalog::open(&ctx)?;
-                let child = catalog.get(&ctx, "timeout")?.unwrap();
+                let name = deadline["name"].as_str().unwrap();
+                let child = catalog.get(&ctx, name)?.unwrap();
                 if child.state != SandboxAllocationState::Ready
                     || deadline["scope"] != child.execution_scope
                     || scheduled_ms < deadline["at"].as_i64().unwrap()
@@ -196,8 +237,15 @@ impl Cell for Parent {
                     return Ok(Output::Done);
                 }
                 let permits = storage.get_json("permits")?.unwrap();
-                assert_eq!(permits["timeout"]["executor"], self.executor);
-                assert_eq!(permits["timeout"]["target"], allocation_key(&child));
+                assert_eq!(permits[name]["executor"], self.executor);
+                assert_eq!(permits[name]["target"], allocation_key(&child));
+                if name == "lease" {
+                    let manifest = permits[name]["manifest"].as_str().unwrap();
+                    assert_eq!(deadline["input"], executor::execution(manifest));
+                    let deleted = executor::retire(&ctx, child, manifest).await?.unwrap();
+                    assert_eq!(deleted.state, SandboxAllocationState::Deleted);
+                    return Ok(Output::Done);
+                }
                 let input = deadline["input"].clone();
                 let state = catalog
                     .execute_child(&ctx, &child, "container.execution.observe", input.clone())
@@ -234,6 +282,122 @@ impl Cell for Parent {
                         .into_http(&ctx)?,
                 ));
             }
+            if matches!(name, "workspace" | "partition") {
+                let storage = ctx.storage()?;
+                let catalog = SandboxCatalog::open(&ctx)?;
+                let step = json!({"id":"record","env":{"TARGET":"bin"},"run":
+                    "printf locked > Cargo.lock\necho target=$TARGET >> \"$GITHUB_OUTPUT\"\necho VALUE=ok >> \"$GITHUB_ENV\""});
+                let runner = json!({"os":"Linux","arch":"ARM64","environment":"self-hosted"});
+                let step = if name == "partition" {
+                    json!({"step":{"run":"touch /tmp/job/started; (sleep 7; touch /tmp/job/escaped) & wait"},"count":1})
+                } else {
+                    json!({"step":step,"id":"record","count":2})
+                };
+                let template = executor::command(step.clone(), runner.clone(), 0);
+                let manifest = digest(&serde_json::to_vec(&template)?);
+                let result = match action {
+                    "lose" => {
+                        let error = executor::open(&ctx, name, None).await.unwrap_err();
+                        assert_eq!(
+                            error.downcast_ref::<SandboxFailure>().unwrap().kind,
+                            SandboxFailureKind::Unknown
+                        );
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        assert_eq!(child.state, SandboxAllocationState::Reserved);
+                        assert!(storage
+                            .transaction_sync(|tx| executor::take_capacity_retry(tx, name))?
+                            .is_none());
+                        serde_json::to_value(child)?
+                    }
+                    "open" | "recover" => {
+                        let now =
+                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                        storage
+                            .put_json("until", &json!(i64::try_from(now.as_millis())? + 60_000))?;
+                        storage.sync().await?;
+                        let child = executor::open(&ctx, name, None).await?;
+                        let child = if action == "recover" {
+                            let mut stale = child.clone();
+                            stale.execution_scope.push('0');
+                            assert!(executor::reconcile_open(&ctx, stale).await?.is_none());
+                            let ready = executor::reconcile_open(&ctx, child.clone())
+                                .await?
+                                .unwrap();
+                            assert_eq!(
+                                executor::reconcile_open(&ctx, child).await?,
+                                Some(ready.clone())
+                            );
+                            ready
+                        } else {
+                            child
+                        };
+                        assert_eq!(child.state, SandboxAllocationState::Ready);
+                        assert_eq!(executor::open(&ctx, name, None).await?, child);
+                        if action == "recover" {
+                            serde_json::to_value(child)?
+                        } else {
+                            json!(true)
+                        }
+                    }
+                    "submit" if name == "partition" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        let now =
+                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                        let cmd = executor::command(
+                            step,
+                            runner,
+                            i64::try_from(now.as_millis())? + 10_000,
+                        );
+                        assert!(executor::advance(
+                            &ctx,
+                            child,
+                            &manifest,
+                            executor::Launch::Prepare,
+                            cmd
+                        )
+                        .await?
+                        .is_none());
+                        json!(true)
+                    }
+                    "observe" if name == "partition" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        catalog
+                            .execute_child(
+                                &ctx,
+                                &child,
+                                "container.execution.observe",
+                                executor::execution(&manifest),
+                            )
+                            .await?
+                    }
+                    "advance" if name == "workspace" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        let until = storage.get_json("until")?.unwrap().as_i64().unwrap();
+                        let cmd = executor::command(step, runner, until);
+                        let launch = executor::launch(&ctx, &child)?;
+                        match executor::advance(&ctx, child.clone(), &manifest, launch, cmd).await?
+                        {
+                            Some(progress) if progress.index == 0 => {
+                                assert_eq!(launch, executor::Launch::Observe);
+                                assert!(progress.remainder.is_none());
+                                assert_eq!(progress.observation["env"]["VALUE"], "ok");
+                                executor::resume(&ctx, child, 0, json!({"count":2,"step":{"run":"test -s Cargo.lock && touch next"}})).await?;
+                                Value::Null
+                            }
+                            Some(progress) if progress.terminated => progress.observation,
+                            _ => Value::Null,
+                        }
+                    }
+                    "retire" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        json!(executor::retire(&ctx, child, &manifest).await?.is_some())
+                    }
+                    _ => return Ok(Output::Done),
+                };
+                return Ok(Output::Http(
+                    http::Response::from_json(&result)?.into_http(&ctx)?,
+                ));
+            }
             // Only fixed fixtures can run. The live test never accepts a caller's command.
             let script = match name {
                 "workflow" => WORKFLOW,
@@ -241,10 +405,13 @@ impl Cell for Parent {
                 "failure" | "sealed" | "retired" => "echo started; sleep 3; exit 23",
                 "node" | "broken" => NODE,
                 "pressure" | "oom" => PRESSURE,
-                "tasks" => TASK_LIMIT,
-                "cancel" => "sleep 120 & echo child-started; wait",
+                "tasks" | "burst" | "guarded" => TASK_LIMIT,
+                "lease" | "cancel" => "sleep 120 & echo child-started; wait",
                 "timeout" => "sleep 120",
                 "lost" => "echo unread; sleep 120",
+                "spool-out" => "head -c 6291456 /dev/zero",
+                "spool-err" => "head -c 6291456 /dev/zero >&2",
+                "spool-next" => "echo reused",
                 "overflow" => "head -c 9437184 /dev/zero; sleep 120",
                 _ => return Ok(Output::Done),
             };
@@ -258,7 +425,12 @@ impl Cell for Parent {
                     address.ip().to_string(),
                     address.port().to_string()
                 ])
-            } else if matches!(name, "node" | "broken" | "pressure" | "oom") {
+            } else if name == "guarded" {
+                executor::job_command(&["/bin/sh", "-c", script, "probe", "guarded"])
+            } else if matches!(
+                name,
+                "node" | "broken" | "pressure" | "oom" | "tasks" | "burst"
+            ) {
                 let case = match name {
                     "node" => "branch_moved",
                     "broken" => "broken_test",
@@ -274,7 +446,7 @@ impl Cell for Parent {
             let child = if matches!(action, "open" | "interrupt" | "deadline") {
                 // The fixed fixture assigns one name per job. Charge the executor
                 // before crossing the start gate, including a lost allocation reply.
-                storage.transaction_sync(|tx| {
+                let retry = storage.transaction_sync(|tx| {
                     let mut permits = tx.get_json("permits")?.unwrap_or_else(|| json!({}));
                     if permits[name].is_null() {
                         assert!(permits.as_object().unwrap().len() < 2);
@@ -283,17 +455,16 @@ impl Cell for Parent {
                     } else {
                         assert_eq!(permits[name]["executor"], self.executor);
                     }
-                    Ok(())
+                    executor::take_capacity_retry(tx, name)
                 })?;
                 storage.sync().await?;
-                let result = catalog
-                    .start_child(
-                        &ctx,
-                        name,
-                        "SANDBOXES",
-                        json!({"options":{"enable_internet":false}}),
-                    )
-                    .await;
+                if let Some(reserved) = &retry {
+                    assert_eq!(catalog.get(&ctx, name)?.as_ref(), Some(reserved));
+                    assert!(storage
+                        .transaction_sync(|tx| executor::take_capacity_retry(tx, name))?
+                        .is_none());
+                }
+                let result = executor::open(&ctx, name, retry.clone()).await;
                 if action == "open"
                     && result.as_ref().is_err_and(|error| {
                         error
@@ -301,16 +472,14 @@ impl Cell for Parent {
                             .is_some_and(|failure| failure.kind == SandboxFailureKind::Capacity)
                     })
                 {
-                    // Only a refused open can release a slot without a tombstone.
-                    // A command refusal on a ready child must keep its permit.
+                    // Keep the charge across placement retries. A replacement
+                    // generation must never inherit the refusal.
                     let reserved = catalog.get(&ctx, name)?.unwrap();
                     assert_eq!(reserved.state, SandboxAllocationState::Reserved);
-                    storage.transaction_sync(|tx| {
-                        let mut permits = tx.get_json("permits")?.unwrap();
-                        assert!(permits[name]["target"].is_null());
-                        permits.as_object_mut().unwrap().remove(name).unwrap();
-                        tx.put_json("permits", &permits)
-                    })?;
+                    assert_eq!(reserved.generation, 1);
+                    let permits = storage.get_json("permits")?.unwrap();
+                    assert_eq!(permits[name]["executor"], self.executor);
+                    assert!(permits[name]["target"].is_null());
                     storage.sync().await?;
                     return Ok(Output::Http(
                         http::Response::from_json(&SandboxFailureKind::Capacity)?
@@ -336,6 +505,11 @@ impl Cell for Parent {
                     exit_owner(&observed);
                 }
                 let allocation = result?;
+                if let Some(reserved) = retry {
+                    assert!(executor::same_child(reserved, &allocation));
+                    assert_eq!(allocation.state, SandboxAllocationState::Ready);
+                    println!("placement retry recovered original reservation");
+                }
                 if action == "interrupt" {
                     // Exit before replying. The observer's file is never used for recovery.
                     assert_eq!(fs::read_to_string("fault")?, "open");
@@ -345,6 +519,21 @@ impl Cell for Parent {
             } else {
                 catalog.get(&ctx, name)?.unwrap()
             };
+            // Observe without repairing the binding or releasing a charge.
+            // This read must also succeed while the execution host is down.
+            if action == "charged" {
+                let permits = storage.get_json("permits")?.unwrap();
+                let held = permits.as_object().unwrap().get(name);
+                if let Some(permit) = held {
+                    assert_eq!(permit["executor"], self.executor);
+                    assert_eq!(permit["manifest"], manifest);
+                    assert_eq!(permit["target"], allocation_key(&child));
+                }
+                let charged = held.is_some();
+                return Ok(Output::Http(
+                    http::Response::from_json(&charged)?.into_http(&ctx)?,
+                ));
+            }
             if child.state != SandboxAllocationState::Deleted {
                 // Recover a missing start reply only from the original named
                 // catalog entry. A retry cannot change executor or command.
@@ -374,15 +563,45 @@ impl Cell for Parent {
                     storage.sync().await?;
                 }
             }
-            let child = if action == "retire" && child.state != SandboxAllocationState::Deleted {
-                let retired = catalog.destroy_child(&ctx, &child).await?;
-                if name == "retired" {
+            if action == "partition" {
+                // Exercise real teardown while both peers still have storage.
+                // No reply from the runner can authorize freeing its slot.
+                let error = executor::retire(&ctx, child.clone(), &manifest)
+                    .await
+                    .unwrap_err();
+                let delivery = error.downcast_ref::<event_stream::DeliveryError>();
+                assert!(
+                    matches!(
+                        delivery.map(|e| e.code),
+                        Some(
+                            event_stream::ErrorCode::Unavailable
+                                | event_stream::ErrorCode::Ambiguous
+                        )
+                    ),
+                    "{error:#}"
+                );
+                let pending = catalog.get(&ctx, name)?.unwrap();
+                assert_eq!(pending.state, SandboxAllocationState::Deleting);
+                assert!(executor::same_child(child, &pending));
+                return Ok(Output::Http(
+                    http::Response::from_json(&pending)?.into_http(&ctx)?,
+                ));
+            }
+            let child = if action == "retire" {
+                // Crash at the transition only. A new owner replaying a
+                // tombstone must reach permit reconciliation below.
+                let deleting = child.state != SandboxAllocationState::Deleted;
+                let retired = executor::retire(&ctx, child, &manifest).await?.unwrap();
+                if name == "retired" && deleting {
                     assert_eq!(retired.state, SandboxAllocationState::Deleted);
                     assert_eq!(fs::read_to_string("fault")?, name);
-                    let receipt = storage
-                        .get_json(&format!("result/{}", retired.execution_scope))?
-                        .unwrap();
-                    exit_owner(&receipt);
+                    // A failed probe also retires its child. Only inject the
+                    // lost acknowledgement once the result has been sealed.
+                    if let Some(receipt) =
+                        storage.get_json(&format!("result/{}", retired.execution_scope))?
+                    {
+                        exit_owner(&receipt);
+                    }
                 }
                 retired
             } else {
@@ -419,21 +638,69 @@ impl Cell for Parent {
                 } else {
                     Value::Null
                 }
+            } else if action == "stale" {
+                let mut wrong = child.clone();
+                wrong.generation += 1;
+                assert!(executor::retire(&ctx, wrong, &manifest).await?.is_none());
+                assert_eq!(catalog.get(&ctx, name)?.unwrap(), child);
+                json!(true)
             } else if action == "allocation" {
                 serde_json::to_value(&child)?
             } else if action == "inspect" {
-                catalog.inspect_child(&ctx, &child).await?
+                let observed = catalog.inspect_child(&ctx, &child).await?;
+                if child.state == SandboxAllocationState::Reserved
+                    && observed["provider"]["state"] == "stopped"
+                {
+                    assert!(executor::reconcile_open(&ctx, child.clone())
+                        .await?
+                        .is_none());
+                    assert_eq!(catalog.get(&ctx, name)?.unwrap(), child);
+                }
+                observed
             } else if action == "retire" {
                 json!(child.state == SandboxAllocationState::Deleted)
             } else {
-                let mut input = json!({"execution_id":"probe", "manifest_digest":manifest});
+                let mut input = executor::execution(&manifest);
                 let operation = match action {
                     "open" => {
                         input = json!({});
                         "container.capabilities"
                     }
+                    "submit" if name == "spool-next" => {
+                        // Only the first alarm has the staged command. On subsequent
+                        // turns the executor must use its saved, refused submission.
+                        let launch = executor::launch(&ctx, &child)?;
+                        let cmd = match launch {
+                            executor::Launch::Prepare => command,
+                            executor::Launch::Retry => Value::Null,
+                            executor::Launch::Observe => panic!("unexpected resubmission"),
+                        };
+                        assert!(
+                            executor::advance(&ctx, child.clone(), &manifest, launch, cmd)
+                                .await?
+                                .is_none()
+                        );
+                        if executor::launch(&ctx, &child)? == executor::Launch::Retry {
+                            // Simulate an observer that yielded before the refusal.
+                            assert!(executor::advance(
+                                &ctx,
+                                child.clone(),
+                                &manifest,
+                                executor::Launch::Observe,
+                                Value::Null
+                            )
+                            .await?
+                            .is_none());
+                            assert_eq!(executor::launch(&ctx, &child)?, executor::Launch::Retry);
+                            return Ok(Output::Http(
+                                http::Response::from_json(&SandboxFailureKind::Capacity)?
+                                    .into_http(&ctx)?,
+                            ));
+                        }
+                        "container.execution.observe"
+                    }
                     "submit" => {
-                        if name == "timeout" {
+                        if matches!(name, "timeout" | "lease") {
                             let storage = ctx.storage()?;
                             // Never commit a deadline without its wake, or
                             // extend it on an identical submit retry.
@@ -449,7 +716,7 @@ impl Cell for Parent {
                                 let at = i64::try_from(now.as_millis())? + 2_000;
                                 tx.put_json(
                                     "deadline",
-                                    &json!({"at":at,"scope":child.execution_scope,"input":input}),
+                                    &json!({"name":name,"at":at,"scope":child.execution_scope,"input":input}),
                                 )?;
                                 tx.set_alarm(at)
                             })?;
@@ -557,22 +824,6 @@ impl Cell for Parent {
     }
 }
 
-// Cellar owns child lifecycle. Only disposable host networks are removed by
-// the fixture, after shutdown and the late-helper observation window.
-fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker")
-        .args(["--host", "unix:///var/run/docker.sock"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Allocation {
     group: std::path::PathBuf,
@@ -580,6 +831,10 @@ struct Allocation {
 }
 
 fn profile(id: &str, image: &str) -> Allocation {
+    check_profile(id, image, "basic")
+}
+
+fn check_profile(id: &str, image: &str, instance: &str) -> Allocation {
     let data: Vec<Value> = serde_json::from_str(&docker(&["container", "inspect", id])).unwrap();
     let container = &data[0];
     assert_eq!(container["Id"], id);
@@ -616,11 +871,19 @@ fn profile(id: &str, image: &str) -> Allocation {
     let pids = limit("pids.max");
     println!("{id} runsc internal={network} cpu={cpu} memory={memory} pids={pids}");
     let (quota, period) = cpu.split_once(' ').unwrap();
-    assert_eq!(
-        quota.parse::<u64>().unwrap() * 4,
-        period.parse::<u64>().unwrap()
-    );
-    assert_eq!(memory, "1073741824");
+    let quota = quota.parse::<u64>().unwrap();
+    let period = period.parse::<u64>().unwrap();
+    match instance {
+        "basic" => {
+            assert_eq!(quota * 4, period);
+            assert_eq!(memory, "1073741824");
+        }
+        "compute-2" => {
+            assert_eq!(quota, period * 2);
+            assert_eq!(memory, "4294967296");
+        }
+        _ => panic!("unexpected instance {instance}"),
+    }
     assert_eq!(pids, "1024");
     Allocation {
         group: dir,
@@ -695,20 +958,40 @@ async fn admit(client: &reqwest::Client, address: &str, name: &str) {
     }
 }
 
+// Only synthetic fixture output enters this immutable test sink. Sync
+// the frame and its directory entry before allowing Cellar to evict it.
+fn commit_frame(logs: &Path, name: &str, sequence: u64, page: &Value) -> (Vec<u8>, String) {
+    assert_eq!(page["sequence"], sequence);
+    let raw = STANDARD.decode(page["data"].as_str().unwrap()).unwrap();
+    let chunk = digest(&raw);
+    assert_eq!(page["chunk_digest"], chunk);
+    let bytes = serde_json::to_vec(page).unwrap();
+    let mut entry = fs::File::create_new(logs.join(format!("{name}-{sequence}"))).unwrap();
+    entry.write_all(&bytes).unwrap();
+    entry.sync_all().unwrap();
+    fs::File::open(logs).unwrap().sync_all().unwrap();
+    let ack = format!("ack/{sequence}/{chunk}/{}", digest(&bytes));
+    (raw, ack)
+}
+
+const SETTLE_BUDGET: Duration = Duration::from_secs(80);
+
 async fn exercise(
     client: &reqwest::Client,
     address: &str,
     name: &str,
     image: &str,
+    instance: &str,
     logs: &Path,
-) -> Result<Option<Value>, String> {
+    budget: Duration,
+) -> Result<Option<Value>, (String, &'static str)> {
     let request = async |action: &str| call(client, address, name, action).await;
     admit(client, address, name).await;
     // Check the actual child before any workflow code runs, including jobs
     // whose collector may stop the sandbox before the first observation.
     let only = jobs(image);
     assert_eq!(only.len(), 64);
-    let allocation = profile(&only, image);
+    let allocation = check_profile(&only, image, instance);
     if matches!(name, "cancel" | "timeout" | "retired") {
         // After the stop there is no PID to locate the original cgroup.
         // Save the observer's cleanup evidence before arming the alarm.
@@ -735,7 +1018,7 @@ async fn exercise(
             .parse::<u64>()
             .unwrap()
     };
-    let initial_refusals = (name == "tasks").then(refusals);
+    let initial_refusals = matches!(name, "tasks" | "burst" | "guarded").then(refusals);
     let listener = if name == "workflow" {
         assert_eq!(
             call(client, address, "cancel", "open").await,
@@ -758,21 +1041,32 @@ async fn exercise(
     let mut live = false;
     let mut loaded = false;
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(80);
-    loop {
+    let retire = async || {
+        assert_eq!(request("retire").await, true);
+        assert_absent(id);
         assert!(
-            std::time::Instant::now() < deadline,
-            "{name} did not settle"
+            !allocation.group.try_exists().unwrap(),
+            "{name} retained its cgroup"
         );
+    };
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            // Preserve the failure, but leave teardown to the owner of the
+            // exact allocation before the test loses its Cellar state.
+            eprintln!("{name} did not settle target={id} acknowledged={cursor}");
+            retire().await;
+            return Err((allocation.host, "did not settle"));
+        }
         if name == "timeout" {
             // Disconnect the client. Only the Parent alarm can stop this
             // quiet command. Check Docker before any further Cell request.
             let until = std::time::Instant::now() + Duration::from_secs(15);
             while !docker(&["ps", "--quiet", "--filter", &format!("id={id}")]).is_empty() {
-                assert!(
-                    std::time::Instant::now() < until,
-                    "alarm did not stop the job"
-                );
+                if std::time::Instant::now() >= until {
+                    retire().await;
+                    return Err((allocation.host, "alarm did not stop the job"));
+                }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
         }
@@ -795,22 +1089,12 @@ async fn exercise(
             }
             let page = request(&format!("read/{cursor}")).await;
             cursor += 1;
-            assert_eq!(page["sequence"], cursor);
-            let raw = STANDARD.decode(page["data"].as_str().unwrap()).unwrap();
-            let chunk = digest(&raw);
-            assert_eq!(page["chunk_digest"], chunk);
+            let (raw, ack) = commit_frame(logs, name, cursor, &page);
             match page["channel"].as_str().unwrap() {
                 "stdout" => stdout.extend_from_slice(&raw),
                 "stderr" => stderr.extend_from_slice(&raw),
                 other => panic!("unexpected stream {other}"),
             }
-            // Only synthetic fixture output enters this local immutable test sink.
-            let bytes = serde_json::to_vec(&page).unwrap();
-            let mut entry = fs::File::create_new(logs.join(format!("{name}-{cursor}"))).unwrap();
-            entry.write_all(&bytes).unwrap();
-            entry.sync_all().unwrap();
-            fs::File::open(logs).unwrap().sync_all().unwrap();
-            let ack = format!("ack/{cursor}/{chunk}/{}", digest(&bytes));
             let receipt = request(&ack).await;
             assert_eq!(receipt["sequence"], cursor);
             if cursor == 1 {
@@ -834,13 +1118,22 @@ async fn exercise(
             if let Some(initial) = initial_refusals.filter(|_| stdout.ends_with(b"\n")) {
                 let line = std::str::from_utf8(&stdout).unwrap().trim();
                 let (children, errno) = line.split_once(' ').unwrap();
-                assert!((1..1024).contains(&children.parse::<u64>().unwrap()));
-                assert!(matches!(errno, "EAGAIN" | "ENOMEM"), "{line}");
-                // The guest error alone cannot distinguish PID limits from
-                // memory pressure. Require a new kernel refusal on this child.
+                let children = children.parse::<u64>().unwrap();
                 let hits = refusals().checked_sub(initial).unwrap();
-                assert!(hits > 0);
-                println!("tasks children={children} errno={errno} pids_limit_hits={hits}");
+                if name == "guarded" {
+                    assert!((350..400).contains(&children), "{line}");
+                    assert_eq!(errno, "EAGAIN");
+                    assert_eq!(hits, 0);
+                    let peak = usage("pids.peak");
+                    assert!(peak < 1024);
+                    println!("guarded peak_host_tasks={peak}");
+                } else {
+                    // A guest error alone cannot prove the kernel refused a task.
+                    assert!((1..1024).contains(&children));
+                    assert!(matches!(errno, "EAGAIN" | "ENOMEM"), "{line}");
+                    assert!(hits > 0);
+                }
+                println!("{name} children={children} errno={errno} pids_limit_hits={hits}");
                 let cancelled = request("cancel").await;
                 assert_eq!(cancelled["target"], *target);
                 assert_eq!(cancelled["cancel_requested"], true);
@@ -947,10 +1240,16 @@ async fn exercise(
     }
     // Collection failure is recorded before the asynchronous stop. Prove that
     // stop independently so deletion cannot conceal a missed cancellation.
-    if matches!(name, "cancel" | "overflow" | "pressure" | "oom" | "tasks") {
+    if matches!(
+        name,
+        "cancel" | "overflow" | "pressure" | "oom" | "tasks" | "burst" | "guarded"
+    ) {
         let stop = std::time::Instant::now() + Duration::from_secs(10);
         while !docker(&["ps", "--quiet", "--filter", &format!("id={id}")]).is_empty() {
-            assert!(std::time::Instant::now() < stop, "{name} left {id} running");
+            if std::time::Instant::now() >= stop {
+                retire().await;
+                return Err((allocation.host, "container remained running"));
+            }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
@@ -977,15 +1276,10 @@ async fn exercise(
         assert_eq!(request("seal").await, true);
         assert!(request("result").await.is_null());
     }
-    assert_eq!(request("retire").await, true);
-    assert_absent(id);
-    assert!(
-        !allocation.group.try_exists().unwrap(),
-        "{name} retained its cgroup"
-    );
+    retire().await;
     println!("{name} target={id} live_output={live} acknowledged={cursor} retired=true");
     if cursor > 0 && !live {
-        return Err(allocation.host);
+        return Err((allocation.host, "expected output before exit"));
     }
     Ok(if let Some(outcome) = outcome {
         let receipt = request("result").await;
@@ -1049,8 +1343,8 @@ async fn stop_local(node: Node, host: &str) {
     // Local SQLite has no replica or fleet wake index. Preserve drains the
     // local owner. The two-node fleet test separately proves real handoff.
     let result = node.shutdown(ShutdownMode::Preserve).await;
-    finish_test_host(host).await;
     assert_stopped(result.unwrap(), ShutdownMode::Preserve, false);
+    finish_test_host(host).await;
 }
 
 fn jobs(image: &str) -> String {
@@ -1067,6 +1361,176 @@ fn jobs(image: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn managed_workspace_observations() {
+    workspace_steps(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_start_reply_recovers_running_workspace_without_replacement() {
+    workspace_steps(true).await;
+}
+
+async fn workspace_steps(lose_reply: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = host::workspace(directory.path(), lose_reply).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let request = async |action: &str| call(&client, &address, "workspace", action).await;
+    let reserved = if lose_reply {
+        Some(serde_json::from_value(request("lose").await).unwrap())
+    } else {
+        assert_eq!(request("open").await, true);
+        None
+    };
+    let id = docker(&[
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        &format!("ancestor={image}"),
+        "--filter",
+        &format!("label=cellar.class={}", sandbox::CLASS),
+    ]);
+    let allocation = profile(&id, &image);
+    if let Some(original) = reserved {
+        let ready = serde_json::from_value(request("recover").await).unwrap();
+        assert!(executor::same_child(original, &ready));
+        profile(&id, &image);
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(40);
+    let observation = loop {
+        let result = request("advance").await;
+        if !result.is_null() || std::time::Instant::now() >= until {
+            break result;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    assert_eq!(request("advance").await, observation);
+    assert_eq!(request("retire").await, true);
+    assert_absent(&id);
+    assert!(!allocation.group.try_exists().unwrap());
+    stop_local(node, &allocation.host).await;
+    assert_eq!(observation["failed"], false);
+    assert_eq!(observation["env"]["VALUE"], "ok");
+    assert_eq!(observation["steps"]["record"]["outputs"]["target"], "bin");
+    assert_eq!(
+        observation["files"],
+        json!({"Cargo.lock":Sha256::digest(b"locked").to_vec(), "next":Sha256::digest(b"").to_vec()})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnected_collector_stops_the_command_group_without_parent_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = host::workspace(directory.path(), false).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let request = async |action: &str| call(&client, &address, "partition", action).await;
+    assert_eq!(request("open").await, true);
+    let id = docker(&[
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        &format!("ancestor={image}"),
+        "--filter",
+        &format!("label=cellar.class={}", sandbox::CLASS),
+    ]);
+    let allocation = profile(&id, &image);
+    assert_eq!(request("submit").await, true);
+    // Withhold all parent operations until the background write would have
+    // completed. Inspect before cancellation or destruction can mask a leak.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let status = request("observe").await;
+    let marker = docker(&[
+        "exec",
+        &id,
+        "/bin/sh",
+        "-c",
+        "test -f /tmp/job/started && echo started; test ! -f /tmp/job/escaped || echo escaped",
+    ]);
+    assert_eq!(request("retire").await, true);
+    assert_absent(&id);
+    assert!(!allocation.group.try_exists().unwrap());
+    stop_local(node, &allocation.host).await;
+    assert_eq!(marker, "started");
+    assert_eq!(status["state"], "terminated");
+    assert_eq!(status["cancel_requested"], false);
+    assert_eq!(status["exit_code"], 1);
+    assert_eq!(status["position"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_lease_retires_running_child() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = start(directory.path(), false).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    admit(&client, &address, "lease").await;
+    let request = async |action: &str| call(&client, &address, "lease", action).await;
+    let id = jobs(&image);
+    let allocation = profile(&id, &image);
+    let original: SandboxAllocation = serde_json::from_value(request("allocation").await).unwrap();
+    assert_eq!(request("stale").await, true);
+    let submitted = request("submit").await;
+    assert_eq!(submitted["target"]["container_id"], id);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = request("observe").await;
+        if state["state"] == "running" && state["position"].as_u64().unwrap() > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // No client cancellation or renewal. Only the durable parent wake
+    // can stop the sleeping process and erase this generation.
+    loop {
+        let child: SandboxAllocation = serde_json::from_value(request("allocation").await).unwrap();
+        if child.state == SandboxAllocationState::Deleted {
+            assert!(executor::same_child(original, &child));
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_absent(&id);
+    assert!(!allocation.group.try_exists().unwrap());
+    assert!(request("result").await.is_null());
+    stop_local(node, &allocation.host).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn observer_timeout_retires_the_child_without_a_result() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = start(directory.path(), false).await;
+    let client = reqwest::Client::new();
+    let (host, reason) = exercise(
+        &client,
+        &address,
+        "lost",
+        &image,
+        "basic",
+        directory.path(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+    let result = call(&client, &address, "lost", "result").await;
+    stop_local(node, &host).await;
+    assert_eq!(reason, "did not settle");
+    assert!(result.is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn managed_runsc() {
     let directory = tempfile::tempdir().unwrap();
     let logs = tempfile::tempdir().unwrap();
@@ -1080,19 +1544,29 @@ async fn managed_runsc() {
         "workflow", "failure", "cancel", "timeout", "pressure", "oom", "node", "broken",
         "overflow", "tasks",
     ] {
-        match exercise(&client, &address, name, &image, logs.path()).await {
+        match exercise(
+            &client,
+            &address,
+            name,
+            &image,
+            "basic",
+            logs.path(),
+            SETTLE_BUDGET,
+        )
+        .await
+        {
             Ok(Some(result)) => receipts.push((name, result)),
             Ok(None) => {}
-            Err(host) => {
+            Err((host, reason)) => {
                 stop_local(node, &host).await;
-                panic!("{name}: expected output before exit");
+                panic!("{name}: {reason}");
             }
         }
     }
 
     // A lost output spool must leave the original target unknown. Resubmission
     // after reopening the same parent must never create a replacement exec.
-    let first = unread(&client, &address).await;
+    let first = unread(&client, &address, "lost").await;
     let id = first["target"]["container_id"].as_str().unwrap();
     let allocation = profile(id, &image);
     assert_stopped(
@@ -1110,12 +1584,12 @@ async fn managed_runsc() {
     retire(&client, &address, id, allocation, node, Some(&first)).await;
 }
 
-async fn unread(client: &reqwest::Client, address: &str) -> Value {
-    admit(client, address, "lost").await;
-    assert_eq!(call(client, address, "lost", "seal").await, false);
-    let first = call(client, address, "lost", "submit").await;
+async fn unread(client: &reqwest::Client, address: &str, name: &str) -> Value {
+    admit(client, address, name).await;
+    assert_eq!(call(client, address, name, "seal").await, false);
+    let first = call(client, address, name, "submit").await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while call(client, address, "lost", "read/0").await.is_null() {
+        while call(client, address, name, "read/0").await.is_null() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -1165,53 +1639,6 @@ async fn retire(
     stop_local(node, &allocation.host).await;
 }
 
-async fn finish_test_host(host: &str) {
-    assert!(host.len() == 64 && host.bytes().all(|c| c.is_ascii_hexdigit()));
-    // The daemon can finish an in-flight create after the first empty list.
-    // Watch for late helpers through Cellar's ten-second cleanup budget.
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let remaining = docker(&[
-            "ps",
-            "--all",
-            "--no-trunc",
-            "--filter",
-            &format!("label=cellar.host={host}"),
-            "--format",
-            "{{.ID}} {{.State}} {{.Image}}",
-        ]);
-        assert!(
-            remaining.is_empty(),
-            "Cellar resources after shutdown: {remaining}"
-        );
-        if std::time::Instant::now() >= until {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    // Cellar retains the two bridges for a restart. These test hosts have
-    // unique temporary state directories and will never reopen after this point.
-    let filter = format!("label=cellar.host={host}");
-    let networks = || docker(&["network", "ls", "--no-trunc", "-q", "--filter", &filter]);
-    let prefix = format!("cellar-{}", &host[..24]);
-    for id in networks().lines() {
-        let data: Vec<Value> = serde_json::from_str(&docker(&["network", "inspect", id])).unwrap();
-        let network = &data[0];
-        assert_eq!(network["Id"], id);
-        assert_eq!(network["Labels"]["cellar.host"], host);
-        assert_eq!(network["Containers"], json!({}));
-        let suffix = if network["Internal"].as_bool().unwrap() {
-            "-internal"
-        } else {
-            ""
-        };
-        assert_eq!(network["Name"], format!("{prefix}{suffix}"));
-        assert_eq!(docker(&["network", "rm", id]), id);
-    }
-    assert!(networks().is_empty());
-}
-
 // Only the subprocess can reach these fault points. Exit without running
 // destructors or Cellar shutdown so Docker and the on-disk state survive.
 fn exit_owner(observed: &Value) -> ! {
@@ -1228,7 +1655,7 @@ async fn interrupted_owner() {
     let fault = fs::read_to_string("fault").unwrap();
     let state = Path::new("state").canonicalize().unwrap();
     let stalled = matches!(fault.as_str(), "created" | "deadline");
-    let (_node, address, image) = start(&state, stalled).await;
+    let (node, address, image) = start(&state, stalled).await;
     let client = reqwest::Client::new();
     match fault.as_str() {
         "open" | "created" | "deadline" => {
@@ -1240,11 +1667,22 @@ async fn interrupted_owner() {
             call(&client, &address, "lost", action).await;
             panic!("unexpected allocation reply")
         }
-        "unread" => exit_owner(&unread(&client, &address).await),
+        "unread" => exit_owner(&unread(&client, &address, "lost").await),
         "sealed" | "cancel" | "timeout" | "exited" | "retired" => {
-            exercise(&client, &address, &fault, &image, Path::new("."))
-                .await
-                .unwrap();
+            if let Err((host, reason)) = exercise(
+                &client,
+                &address,
+                &fault,
+                &image,
+                "basic",
+                Path::new("."),
+                SETTLE_BUDGET,
+            )
+            .await
+            {
+                stop_local(node, &host).await;
+                panic!("{fault}: {reason}");
+            }
             panic!("unexpected completion reply");
         }
         _ => panic!("unknown fault"),

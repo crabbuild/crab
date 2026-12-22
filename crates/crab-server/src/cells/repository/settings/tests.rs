@@ -25,6 +25,7 @@ fn branch_protections_reopen_the_existing_record_format() {
             allow_deletions: false,
             required_checks: vec!["ci".into()],
             required_integrations: vec![],
+            required_workflows: Vec::new(),
         }
     );
 }
@@ -44,6 +45,7 @@ fn branch_protection_edits_preserve_earlier_record_formats() {
             allow_deletions: true,
             required_checks: vec!["ci".into()],
             required_integrations: vec![uuid::Uuid::from_bytes([1; 16])],
+            required_workflows: Vec::new(),
         },
         BranchProtectionRecord {
             branch: "stable".into(),
@@ -57,12 +59,19 @@ fn branch_protection_edits_preserve_earlier_record_formats() {
             allow_deletions: false,
             required_checks: Vec::new(),
             required_integrations: Vec::new(),
+            required_workflows: Vec::new(),
         },
     ];
     assert_eq!(
         codec::decode(&codec::encode(&rules).unwrap()).unwrap(),
         rules
     );
+
+    rules[0].required_workflows.push(uuid::Uuid::now_v7());
+    let native = codec::encode(&rules).unwrap();
+    assert_eq!(&native[..4], &109u32.to_be_bytes());
+    assert_eq!(codec::decode(&native).unwrap(), rules);
+    rules[0].required_workflows.clear();
 
     rules[0].allow_deletions = false;
     let previous = codec::encode(&rules).unwrap();

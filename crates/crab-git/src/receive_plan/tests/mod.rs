@@ -502,6 +502,52 @@ fn validation_budgets_and_cancellation_fail_before_publication() {
 }
 
 #[test]
+fn branch_creation_uses_only_its_introduced_history_and_never_guesses_a_merge_base() {
+    let (mut source, prior, root) = base();
+    let mut bodies = vec![];
+    let mut add = |parents: &[ObjectId], msg: &str| {
+        let body = commit(root, parents, msg);
+        let oid = object_id(Kind::Commit, &body);
+        bodies.push((Kind::Commit, body));
+        oid
+    };
+    let first = add(&[prior], "first");
+    let tip = add(&[first], "second");
+    let unrelated = add(&[], "root");
+    let merge = add(&[tip, unrelated], "merge");
+    let received = incoming(&bodies);
+    let updates = [
+        ("linear", tip),
+        ("root", unrelated),
+        ("merge", merge),
+        ("old", prior),
+        ("shared", first),
+    ]
+    .map(|(name, oid)| update(&format!("refs/heads/{name}"), None, Some(oid)));
+    let plan = validate(
+        &received,
+        &BTreeMap::new(),
+        &updates,
+        policy,
+        &mut source,
+        graph_limits(),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        ["linear", "root", "merge", "old", "shared"]
+            .map(|name| plan.creation_base(&format!("refs/heads/{name}"))),
+        [
+            Some(BranchBase::Commit(prior)),
+            Some(BranchBase::Empty),
+            None,
+            None,
+            Some(BranchBase::Commit(prior))
+        ]
+    );
+}
+
+#[test]
 fn changed_paths_include_intermediate_commits_even_when_the_tip_reverts() {
     let original = b"original".to_vec();
     let changed = b"changed".to_vec();

@@ -99,6 +99,7 @@ const PullRequests = lazy(() =>
     default: module.PullRequests,
   })),
 );
+const Actions = lazy(() => import("@/features/actions"));
 const ProjectsPage = lazy(() => import("@/features/projects"));
 const MilestonesPage = lazy(() => import("@/features/milestones"));
 const LabelsPage = lazy(() =>
@@ -659,7 +660,7 @@ function RepositoryPane({
           />
         )}
       <div
-        className={`repo-body${view === "projects" && route?.project ? " repo-project-workspace" : ""}${overview ? " repo-overview" : ""}${fileWorkspace ? " repo-file-workspace" : ""}${discussionNavigation ? " repo-discussion-workspace" : ""}${(view === "releases" && route?.action !== "new" && route?.action !== "edit") || view === "tags" ? " repo-release-workspace" : ""}${view === "pulls" && route?.pull && route.pullTab === "files" ? " repo-pull-files-workspace" : ""}${view === "settings" ? " repo-settings-workspace" : ""}`}
+        className={`repo-body${view === "projects" && route?.project ? " repo-project-workspace" : ""}${overview ? " repo-overview" : ""}${fileWorkspace ? " repo-file-workspace" : ""}${discussionNavigation || (view === "actions" && (!publicReader || publicView)) ? " repo-discussion-workspace" : ""}${(view === "releases" && route?.action !== "new" && route?.action !== "edit") || view === "tags" ? " repo-release-workspace" : ""}${view === "pulls" && route?.pull && route.pullTab === "files" ? " repo-pull-files-workspace" : ""}${view === "settings" ? " repo-settings-workspace" : ""}`}
       >
         {overview && !(publicReader && !publicView) && (
           <header className="repo-overview-header">
@@ -770,6 +771,27 @@ function RepositoryPane({
             <h2>Repository access required</h2>
             <Link href={repoHref(repo)}>Browse the public code</Link>
           </div>
+        ) : view === "actions" ? (
+          <Suspense
+            fallback={
+              <div role="status" className="notice">
+                Loading actions…
+              </div>
+            }
+          >
+            <Actions
+              key={JSON.stringify([
+                repo.id,
+                route?.run,
+                identity?.issuer,
+                identity?.subject,
+              ])}
+              repo={repo}
+              csrf={csrf}
+              run={route?.run}
+              before={url.searchParams.get("before") ?? undefined}
+            />
+          </Suspense>
         ) : view === "forks" ? (
           <section
             aria-labelledby="repository-forks"

@@ -16,14 +16,16 @@ use cellar::{
 use tokio::net::TcpListener;
 
 use super::{
-    CellClient, Error, Result, application, catalog, directory, organization, package_registry,
-    package_registry_catalog, repository, tenant, xet_index,
+    CellClient, Error, Result, actions, application, catalog, directory, organization,
+    package_registry, package_registry_catalog, repository, tenant, xet_index,
 };
 use crate::{CellDurabilityMode, Config};
 
 pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(crate) struct RunningCells {
+    pub executor: Option<Arc<super::enrollment::Enrollment>>,
+    pub source_work: tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
     pub node: Node,
     pub client: Arc<CellClient>,
     pub owner: application::OwnerNode,
@@ -268,7 +270,7 @@ pub(crate) async fn start_with_buckets(
         stream_http,
         peer_auth.clone(),
     ));
-    let services = ExternalNodeServices {
+    let mut services = ExternalNodeServices {
         wall_clock: None,
         http_client: None,
         host_executor: tokio::runtime::Handle::current(),
@@ -301,19 +303,43 @@ pub(crate) async fn start_with_buckets(
         containers: None,
         metrics: None,
     };
-    let application = match application {
-        Some(application) => application,
-        None => application::compiled(Some(owner.clone()))?,
+    let (sender, source_work) = tokio::sync::mpsc::channel(32);
+    let executor = match &config.cells.actions_executor {
+        Some(options) => Some(Arc::new(
+            super::enrollment::Enrollment::load(options).await?,
+        )),
+        None => None,
     };
+    let mut graph = graph();
+    let mut application = match application {
+        Some(application) => application,
+        None => application::compiled(Some(Arc::new(application::RepositoryHost {
+            node: owner.clone(),
+            source_work: sender,
+            executor: executor.clone(),
+        })))?,
+    };
+    if let Some(enrollment) = &executor {
+        application = enrollment
+            .install(
+                &mut services,
+                &mut graph,
+                application,
+                config.cells.local_action_slots() != 0,
+            )
+            .await?;
+    }
     let applications = CompiledApplications::default()
         .register(application::SCRIPT, application::VERSION, move || {
             Ok(application.clone())
         })
         .map_err(Error::sdk)?;
-    let (node, ingress) = Node::start_external(node_config, services, graph(), applications)
+    let (node, ingress) = Node::start_external(node_config, services, graph, applications)
         .await
         .map_err(Error::sdk)?;
     Ok(RunningCells {
+        executor,
+        source_work,
         fleet,
         node,
         client: Arc::new(CellClient::new(ingress)),
@@ -324,6 +350,7 @@ pub(crate) async fn start_with_buckets(
 // The deployment and test applications that wrap its factories must expose the same cells.
 pub(super) const CELL_BINDINGS: &[(&str, &str)] = &[
     (repository::NAMESPACE, repository::CLASS),
+    (actions::NAMESPACE, actions::CLASS),
     (directory::NAMESPACE, directory::CLASS),
     (organization::NAMESPACE, organization::CLASS),
     (tenant::NAMESPACE, tenant::CLASS),
@@ -383,7 +410,7 @@ pub(crate) async fn test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
 ) -> RunningCells {
-    start_test_node(directory, public_address, None).await
+    start_test_node(directory, public_address, None, None).await
 }
 
 #[cfg(test)]
@@ -392,7 +419,7 @@ pub(crate) async fn test_node_with_application(
     public_address: SocketAddr,
     application: Arc<dyn cellar::sdk::Application>,
 ) -> RunningCells {
-    start_test_node(directory, public_address, Some(application)).await
+    start_test_node(directory, public_address, Some(application), None).await
 }
 
 #[cfg(test)]
@@ -400,6 +427,7 @@ async fn start_test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
     application: Option<Arc<dyn cellar::sdk::Application>>,
+    actions_executor: Option<crate::ActionsExecutorConfig>,
 ) -> RunningCells {
     let internal = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = internal.local_addr().unwrap();
@@ -414,6 +442,7 @@ async fn start_test_node(
             region: None,
         },
         cells: crate::CellsConfig {
+            actions_executor,
             data_dir: directory.join("node"),
             local_disk_limit_bytes: 32 * 1024 * 1024 * 1024,
             peer_advertise: url::Url::parse(&format!("https://{address}")).unwrap(),
@@ -438,10 +467,12 @@ async fn start_test_node(
     };
     let bucket = Bucket::open_dev(&directory.join("objects.sqlite")).unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let budget = crate::server::capacity::CellRuntimeBudget::from_resources(
+    let budget = crate::server::capacity::CellCapacityReport::from_resources(
         crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes).unwrap(),
+        config.cells.local_action_slots(),
     )
-    .unwrap();
+    .unwrap()
+    .admission;
     start_with_buckets(
         &config,
         public_address,
@@ -460,6 +491,7 @@ async fn start_test_node(
 
 #[cfg(test)]
 pub(crate) struct TestRuntime {
+    pub executor: Option<Arc<super::enrollment::Enrollment>>,
     pub client: Arc<CellClient>,
     node: tokio::sync::Mutex<Option<Node>>,
     directory: Option<tempfile::TempDir>,
@@ -469,25 +501,47 @@ pub(crate) struct TestRuntime {
 #[cfg(test)]
 impl TestRuntime {
     pub(crate) async fn start(public_address: SocketAddr) -> Arc<Self> {
+        Self::start_with_source_work(public_address, None).await.0
+    }
+
+    pub(crate) async fn start_with_source_work(
+        public_address: SocketAddr,
+        executor: Option<crate::ActionsExecutorConfig>,
+    ) -> (
+        Arc<Self>,
+        tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
+    ) {
         let directory = tempfile::TempDir::new().unwrap();
-        let started = test_node(directory.path(), public_address).await;
-        Arc::new(Self {
-            client: started.client,
-            node: tokio::sync::Mutex::new(Some(started.node)),
-            directory: Some(directory),
-            closed: std::sync::atomic::AtomicBool::new(false),
-        })
+        let started = start_test_node(directory.path(), public_address, None, executor).await;
+        (
+            Arc::new(Self {
+                executor: started.executor,
+                client: started.client,
+                node: tokio::sync::Mutex::new(Some(started.node)),
+                directory: Some(directory),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            }),
+            started.source_work,
+        )
     }
 
     pub(crate) async fn shutdown(&self) -> crate::Result<()> {
         let Some(node) = self.node.lock().await.take() else {
             return Ok(());
         };
+        #[cfg(target_os = "linux")]
+        let host = self.executor.as_ref().map(|_| node.info().clone());
         let outcome = node
             .shutdown(cellar::sdk::ShutdownMode::Preserve)
             .await
             .map_err(Error::sdk)?;
         finish_shutdown(outcome)?;
+        // Only this disposable host has no restart. Keep its recovery
+        // directory until the SDK drain and container checks both succeed.
+        #[cfg(target_os = "linux")]
+        if let Some(info) = host {
+            crate::tests::actions::finish_host(info).await;
+        }
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(())

@@ -35,6 +35,7 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, R, S, C> {
         updates: &[RefUpdate],
         rewritten_refs: &BTreeSet<String>,
         inspected_trees: &mut HashSet<ObjectId>,
+        creation_bases: &mut BTreeMap<String, BranchBase>,
     ) -> Result<BTreeSet<[u8; 32]>> {
         let mut paths = BTreeSet::new();
         let mut pending = Vec::new();
@@ -125,6 +126,47 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, R, S, C> {
                 }
             }
             pending.extend(parents.into_iter().map(|parent| (parent, false)));
+        }
+        // Use only the verified graph visited above. An incoming pack may
+        // include old objects, unrelated refs and unreachable commits.
+        let mut bases = HashMap::new();
+        for update in updates {
+            if update.old.is_some() || !update.name.starts_with("refs/heads/") {
+                continue;
+            }
+            let Some(mut tip) = update.new.filter(|oid| commits.contains(oid)) else {
+                continue;
+            };
+            let mut chain = Vec::new();
+            let base = loop {
+                if let Some(base) = bases.get(&tip) {
+                    break *base;
+                }
+                if !commits.contains(&tip) {
+                    break Some(BranchBase::Commit(tip));
+                }
+                self.step()?;
+                let Some(node) = self.nodes.get(&tip) else {
+                    break None;
+                };
+                chain.push(tip);
+                let mut parents = node.links.iter().filter(|(_, kind)| *kind == Kind::Commit);
+                let Some((parent, _)) = parents.next() else {
+                    break Some(BranchBase::Empty);
+                };
+                // A merge can have several boundaries. Never choose its first
+                // parent as proof of the entire introduction.
+                if parents.next().is_some() {
+                    break None;
+                }
+                tip = *parent;
+            };
+            for oid in chain {
+                bases.insert(oid, base);
+            }
+            if let Some(base) = base {
+                creation_bases.insert(update.name.clone(), base);
+            }
         }
         Ok(paths)
     }

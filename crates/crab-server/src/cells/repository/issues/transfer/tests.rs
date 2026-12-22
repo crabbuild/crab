@@ -714,7 +714,7 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
         PrepareInput {
             request,
             source,
-            actor,
+            actor: actor.clone(),
             commitment: progress.commitment,
             ownership_epoch: 0,
         },
@@ -747,6 +747,42 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
             .output,
         Location::Missing
     );
+    // Both domains have a pending delivery on the same Repository. One alarm
+    // must recover both across restart even if either delivery finishes first.
+    use crate::cells::repository::actions as queue;
+    let source =
+        "on: workflow_dispatch\njobs: {a: {runs-on: ubuntu-latest, steps: [{run: echo hello}]}}";
+    let intent = queue::Intent {
+        short_queue: false,
+        short_source: false,
+        binding: queue::Binding {
+            actor,
+            repository: origin_id,
+            owner_epoch: 1,
+            submission: Uuid::now_v7(),
+            fingerprint: "a".repeat(64),
+        },
+        generation: 1,
+        head: ("refs/heads/main".into(), "a".repeat(40)),
+        paths: [".github/workflows/ci.yml".into()].into(),
+        reference: "refs/heads/main".into(),
+        path: ".github/workflows/ci.yml".into(),
+        commit: "a".repeat(40),
+        revision: None,
+        plan: crate::actions::plan::fixture(source).unwrap(),
+    };
+    let proof = queue::Admit {
+        binding: intent.binding.clone(),
+        commit: intent.commit.clone(),
+        transaction: "d".repeat(64),
+    };
+    assert!(matches!(
+        mutate::<queue::Reserve>(&origin, intent).await,
+        queue::Decision::Reserved(_)
+    ));
+    let queue::Decision::Accepted(run) = mutate::<queue::Admit>(&origin, proof).await else {
+        panic!("run refused")
+    };
     let NodeOutcome::Stopped(report) = started.node.shutdown(ShutdownMode::Preserve).await.unwrap()
     else {
         panic!("Native node did not drain");
@@ -793,6 +829,23 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
             .output,
         Location::Present
     );
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            let row = restored
+                .client
+                .query::<queue::Lookup>(origin_id, None, run.key.run)
+                .await
+                .unwrap()
+                .output
+                .unwrap();
+            if !row.pending {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
     let NodeOutcome::Stopped(report) = restored
         .node
         .shutdown(ShutdownMode::Preserve)

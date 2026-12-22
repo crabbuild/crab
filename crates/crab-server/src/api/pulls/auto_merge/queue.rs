@@ -22,6 +22,13 @@ pub(super) async fn reconcile(
     let commit = candidate::queue_commit(server, repo, git, pull, job, prospective).await?;
     let report =
         queue_requirements(server, repo, pull, &grant, (base, head), commit.as_deref()).await?;
+    if report.refreshing_workflow && queue.testing.is_some() && report.permits_method(job.method) {
+        return if state.first && check_timed_out(queue, timeout_minutes)? {
+            stop_front(server, repo, state, Stop::ChecksTimedOut).await
+        } else {
+            Ok(())
+        };
+    }
     if report.checks.is_empty() || !report.satisfied || !report.permits_method(job.method) {
         return if state.first {
             stop_front(server, repo, state, Stop::RequirementsChanged).await
@@ -129,6 +136,23 @@ pub(super) async fn reconcile(
                 // until that prefix becomes the actual base branch.
                 Ok(())
             };
+        }
+        // Only the queue worker can dispatch after queue_commit verified
+        // the immutable source, ordered prefix and comparison. Reads never run CI.
+        if let Some(request) = checks.iter().find_map(|c| c.queue_request())
+            && request.matches(job.candidate_id(state.order_revision))
+        {
+            let routed = app::repository_cell(server, repo)?;
+            app::command_output(
+                routed
+                    .client
+                    .command::<crate::cells::repository::actions::queue::Request>(
+                        &routed.target,
+                        app::mutation_identity()?,
+                        request.clone(),
+                    )
+                    .await,
+            )?;
         }
         let required: Vec<_> = checks
             .iter()

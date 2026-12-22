@@ -1,0 +1,476 @@
+//! Cellar child lifecycle shared by the ActionRun alarm and live host probe.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use cellar::sdk::{
+    Context, HandlerFuture, Storage,
+    containers::{
+        SandboxAllocation, SandboxAllocationState, SandboxCatalog, SandboxFailure,
+        SandboxFailureKind,
+    },
+};
+
+pub(super) const OBSERVATION_BYTES: usize = 32 * 1024;
+// Each request includes the writer and base64 data inside Cellar's 256 KiB envelope.
+pub(super) const PACK_CHUNK_BYTES: usize = 128 * 1024;
+
+// Both the parent and the ledger compare all immutable Cellar fields.
+// A name can be reused after deletion and never identifies a generation alone.
+pub(super) fn same_child(mut original: SandboxAllocation, current: &SandboxAllocation) -> bool {
+    if current.revision < original.revision
+        || (current.revision == original.revision && current.state != original.state)
+    {
+        return false;
+    }
+    original.revision = current.revision;
+    original.state = current.state;
+    original == *current
+}
+
+// Cellar permits one execution per child generation. Cancellation uses
+// the same identity even when the submit reply never reached the parent.
+pub(super) fn execution(manifest: &str) -> serde_json::Value {
+    serde_json::json!({"execution_id":"job","manifest_digest":manifest})
+}
+
+pub(super) fn retire(
+    context: &Context,
+    original: SandboxAllocation,
+    manifest: &str,
+) -> HandlerFuture<Option<SandboxAllocation>> {
+    let context = context.clone();
+    let input = execution(manifest);
+    Box::pin(async move {
+        let catalog = SandboxCatalog::open(&context)?;
+        let Some(child) = catalog
+            .get(&context, &original.name)?
+            .filter(|current| same_child(original.clone(), current))
+        else {
+            return Ok(None);
+        };
+        if child.state == SandboxAllocationState::Ready {
+            // Cellar persists cancellation before signalling, fencing a late
+            // submit. Even a lost cancel reply must not prevent destruction.
+            let _ = catalog
+                .execute_child(&context, &child, "container.execution.cancel", input)
+                .await;
+        }
+        // A lost destroy reply can leave the target already deleted. Only
+        // the exact catalog tombstone allows the parent to return its slot.
+        let deleted = if child.state == SandboxAllocationState::Deleted {
+            child
+        } else {
+            catalog.destroy_child(&context, &child).await?
+        };
+        Ok(
+            (deleted.state == SandboxAllocationState::Deleted && same_child(original, &deleted))
+                .then_some(deleted),
+        )
+    })
+}
+
+pub(super) fn command(first: Value, runner: Value, until: i64) -> Value {
+    let input = json!({"first": first, "runner":runner, "until":until});
+    job_command(&[
+        "/probe/runtime/bin/node",
+        "-e",
+        include_str!("shell.cjs"),
+        &input.to_string(),
+    ])
+}
+
+// gVisor's sentry and systrap threads share the 1,024-task host cgroup.
+// Bound the entire unprivileged job tree before it can starve the runtime.
+pub(super) fn job_command(args: &[&str]) -> Value {
+    let prefix = [
+        "/usr/bin/env",
+        "-i",
+        "PATH=/usr/bin:/bin",
+        "HOME=/tmp/job",
+        "TMPDIR=/tmp/job",
+        "/usr/bin/prlimit",
+        "--nproc=400:400",
+        "--",
+    ];
+    json!([prefix.as_slice(), args].concat())
+}
+
+// Consume the exact refusal in the transaction that arms the next open.
+// Sync it before calling Cellar so a lost reply cannot reuse a prior refusal.
+pub(super) fn take_capacity_retry(
+    storage: &Storage,
+    name: &str,
+) -> <HandlerFuture<Option<SandboxAllocation>> as std::future::Future>::Output {
+    let key = format!("actions/v1/capacity/{name}");
+    let Some(saved) = storage.get_json(&key)? else {
+        return Ok(None);
+    };
+    let reserved = serde_json::from_value(saved)?;
+    storage.delete(&key)?;
+    Ok(Some(reserved))
+}
+
+pub(super) fn open(
+    context: &Context,
+    name: &str,
+    retry: Option<SandboxAllocation>,
+) -> HandlerFuture<SandboxAllocation> {
+    let context = context.clone();
+    let name = name.to_owned();
+    Box::pin(async move {
+        let catalog = SandboxCatalog::open(&context)?;
+        let current = catalog.get(&context, &name)?;
+        if let Some(retry) = retry {
+            if retry.generation != 1
+                || retry.binding != super::sandbox::BINDING
+                || retry.state != SandboxAllocationState::Reserved
+                || current.as_ref() != Some(&retry)
+            {
+                return Err(std::io::Error::other("Sandbox capacity reservation changed").into());
+            }
+        } else if let Some(current) = current {
+            // Without proof of pre-submission refusal, only inspect the
+            // original reservation. Never repeat an ambiguous create.
+            return Ok(current);
+        }
+        let result = catalog
+            .start_child(
+                &context,
+                &name,
+                super::sandbox::BINDING,
+                json!({"options":{"enable_internet":false}}),
+            )
+            .await;
+        let Err(error) = result else {
+            return result;
+        };
+        if error.downcast_ref::<SandboxFailure>().map(|f| f.kind)
+            != Some(SandboxFailureKind::Capacity)
+        {
+            return Err(error);
+        }
+        // Cellar proves no provider submission only for this specific start.
+        // A dropped or uncheckpointed response must fall back to inspection.
+        if let Some(reserved) = catalog.get(&context, &name)?.filter(|child| {
+            child.state == SandboxAllocationState::Reserved && child.generation == 1
+        }) {
+            context.storage()?.put_json(
+                &format!("actions/v1/capacity/{name}"),
+                &serde_json::to_value(reserved)?,
+            )?;
+        }
+        Err(error)
+    })
+}
+
+// A lost start reply leaves the parent Reserved. Inspecting the exact
+// child lets Cellar reconcile Starting without issuing another create.
+pub(super) fn reconcile_open(
+    context: &Context,
+    reserved: SandboxAllocation,
+) -> HandlerFuture<Option<SandboxAllocation>> {
+    let context = context.clone();
+    Box::pin(async move {
+        let catalog = SandboxCatalog::open(&context)?;
+        let Some(current) = catalog.get(&context, &reserved.name)? else {
+            return Ok(None);
+        };
+        if reserved.state != SandboxAllocationState::Reserved
+            || reserved.generation != 1
+            || reserved.binding != super::sandbox::BINDING
+            || !same_child(reserved, &current)
+        {
+            return Ok(None);
+        }
+        if !matches!(
+            current.state,
+            SandboxAllocationState::Reserved | SandboxAllocationState::Ready
+        ) {
+            return Ok(None);
+        }
+        // Even a checkpointed Ready can outlive the provider on owner loss.
+        let observed = catalog.inspect_child(&context, &current).await?;
+        if observed["state"] != "ready" || observed["provider"]["state"] != "running" {
+            return Ok(None);
+        }
+        if current.state == SandboxAllocationState::Ready {
+            return Ok(Some(current));
+        }
+        catalog.confirm_ready(&context, &current).await.map(Some)
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Launch {
+    Prepare,
+    Retry,
+    Observe,
+}
+
+fn launch_state(checkpoint: Option<&Value>) -> Launch {
+    match checkpoint {
+        None => Launch::Prepare,
+        Some(saved) if saved.get("retry").is_some() => Launch::Retry,
+        Some(_) => Launch::Observe,
+    }
+}
+
+pub(super) fn launch(
+    context: &Context,
+    child: &SandboxAllocation,
+) -> <HandlerFuture<Launch> as std::future::Future>::Output {
+    let key = format!("actions/v1/command/{}", child.execution_scope);
+    Ok(launch_state(context.storage()?.get_json(&key)?.as_ref()))
+}
+
+pub(super) struct Progress {
+    pub index: usize,
+    pub observation: Value,
+    pub terminated: bool,
+    // Consume only in the transaction appending this page. The same
+    // checkpoint can contain several records or a partial next record.
+    pub remainder: Option<(String, Value)>,
+}
+
+fn delivery_request(path: &str, bytes: &[u8]) -> Value {
+    // Docker archive writes land below runsc's private root overlay.
+    // Publish inside that overlay with fixed code. Workflow data is a
+    // separate argument, never executable text in the delivery helper.
+    let writer = r#"const fs=require("node:fs"); const slot=process.argv[1]; const tmp=slot+"."+process.pid; fs.writeFileSync(tmp,Buffer.concat(process.argv.slice(2).map(s=>Buffer.from(s,"base64"))),{flag:"wx"}); fs.renameSync(tmp,slot)"#;
+    // Split before encoding to keep each argument below MAX_ARG_STRLEN.
+    // A lease ticket always fits one argument, inspected by the host guard.
+    let mut cmd = vec![
+        "/usr/bin/env",
+        "-i",
+        "/probe/runtime/bin/node",
+        "-e",
+        writer,
+        path,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    cmd.extend(bytes.chunks(64 * 1024).map(|part| STANDARD.encode(part)));
+    json!({"options":{"cmd":cmd},"max_bytes":1024})
+}
+
+#[test]
+fn full_checkout_chunk_fits_the_sandbox_message_and_each_linux_argument() {
+    use cellar::sdk::containers::MAX_SANDBOX_MESSAGE_BYTES;
+
+    let request = delivery_request("/tmp/job/pack-191", &vec![0xff; PACK_CHUNK_BYTES]);
+    assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_SANDBOX_MESSAGE_BYTES);
+    for arg in request["options"]["cmd"].as_array().unwrap() {
+        assert!(arg.as_str().unwrap().len() < 128 * 1024);
+    }
+}
+
+pub(super) async fn publish(
+    ctx: &Context,
+    child: &SandboxAllocation,
+    path: &str,
+    bytes: &[u8],
+) -> <HandlerFuture<()> as std::future::Future>::Output {
+    let request = delivery_request(path, bytes);
+    let delivery = SandboxCatalog::open(ctx)?
+        .execute_child(ctx, child, "container.exec_output", request)
+        .await?;
+    if delivery["exit_code"] != 0 || (path == "/tmp/job/lease" && delivery["armed"] != true) {
+        return Err(std::io::Error::other("Actions sandbox delivery failed").into());
+    }
+    Ok(())
+}
+
+// A reply can be lost after the process consumes its input. Retry only
+// the same numbered file. The running command reads each slot just once.
+pub(super) fn resume(
+    context: &Context,
+    child: SandboxAllocation,
+    index: usize,
+    step: Value,
+) -> HandlerFuture<()> {
+    let ctx = context.clone();
+    Box::pin(async move {
+        let storage = ctx.storage()?;
+        let key = format!("actions/v1/command/{}", child.execution_scope);
+        let mut saved = storage
+            .get_json(&key)?
+            .ok_or_else(|| std::io::Error::other("Missing Actions command"))?;
+        let mut bytes = serde_json::to_vec(&step)?;
+        bytes.push(b'\n');
+        if saved["index"] != index || bytes.len() > 65536 {
+            return Err(std::io::Error::other("Invalid Actions step").into());
+        }
+        let next = index + 1;
+        let path = format!("/tmp/job/step-{next}");
+        publish(&ctx, &child, &path, &bytes).await?;
+        saved["index"] = json!(next);
+        saved["data"] = json!("");
+        storage.put_json(&key, &saved)?;
+        storage.sync().await?;
+        Ok(())
+    })
+}
+
+// One managed execution per generation. Only Cellar's typed capacity
+// refusal proves submission never reached the provider.
+pub(super) fn advance(
+    context: &Context,
+    child: SandboxAllocation,
+    manifest: &str,
+    launch: Launch,
+    cmd: Value,
+) -> HandlerFuture<Option<Progress>> {
+    let ctx = context.clone();
+    let input = execution(manifest);
+    Box::pin(async move {
+        let storage = ctx.storage()?;
+        let catalog = SandboxCatalog::open(&ctx)?;
+        let key = format!("actions/v1/command/{}", child.execution_scope);
+        let checkpoint = storage.get_json(&key)?;
+        // Authority checks and staging can yield. Never turn an observation
+        // into a launch or reuse another turn's consumed retry permission.
+        if launch_state(checkpoint.as_ref()) != launch {
+            return Ok(None);
+        }
+        if checkpoint
+            .as_ref()
+            .is_some_and(|saved| saved["input"] != input)
+        {
+            return Err(std::io::Error::other("Actions execution identity changed").into());
+        }
+        let mut saved = match checkpoint {
+            Some(saved) if launch == Launch::Observe => saved,
+            pending => {
+                // Consume a proven refusal before crossing the launch gate. Losing
+                // the reply after sync must leave only an observation intent.
+                let argv = match pending {
+                    Some(mut saved) => saved["retry"].take(),
+                    None => cmd,
+                };
+                let mut intent = json!({"input":input,"cursor":0,"data":"","index":0,"bytes":0});
+                storage.put_json(&key, &intent)?;
+                storage.sync().await?;
+                let mut request = input;
+                request["cmd"] = argv.clone();
+                if let Err(error) = catalog
+                    .execute_child(&ctx, &child, "container.execution.submit", request)
+                    .await
+                {
+                    if error.downcast_ref::<SandboxFailure>().map(|f| f.kind)
+                        != Some(SandboxFailureKind::Capacity)
+                    {
+                        return Err(error);
+                    }
+                    // Cellar refused before creating the execution. Preserve the
+                    // exact staged inputs and deadline without repeating transfers.
+                    intent["retry"] = argv;
+                    storage.put_json(&key, &intent)?;
+                    storage.sync().await?;
+                }
+                return Ok(None);
+            }
+        };
+        let status = catalog
+            .execute_child(&ctx, &child, "container.execution.observe", input.clone())
+            .await?;
+        let terminated = status["state"] == "terminated";
+        if status["cancel_requested"] != false
+            || (terminated && status["exit_code"] != 0)
+            || (!terminated && status["state"] != "running")
+        {
+            return Ok(None);
+        }
+        let invalid = || std::io::Error::other("Invalid Actions observation");
+        let mut data = STANDARD.decode(saved["data"].as_str().ok_or_else(invalid)?)?;
+        let position = status["position"]
+            .as_u64()
+            .filter(|v| *v <= 256)
+            .ok_or_else(invalid)?;
+        let cursor = status["cursor"]
+            .as_u64()
+            .filter(|v| *v <= position)
+            .ok_or_else(invalid)?;
+        if let Some(end) = data
+            .iter()
+            .position(|b| *b == b'\n')
+            .filter(|_| saved["cursor"] == cursor)
+        {
+            let index = saved["index"]
+                .as_u64()
+                .filter(|v| *v < 8)
+                .ok_or_else(invalid)? as usize;
+            let observation: Value = serde_json::from_slice(&data[..end])?;
+            let remainder = if observation.get("chunk").is_some() {
+                if end > 4096 || observation.as_object().is_none_or(|o| o.len() != 1) {
+                    return Err(invalid().into());
+                }
+                saved["data"] = json!(STANDARD.encode(&data[end + 1..]));
+                Some((key, saved))
+            } else {
+                if end > OBSERVATION_BYTES + 4096 || end + 1 != data.len() {
+                    return Err(invalid().into());
+                }
+                None
+            };
+            return Ok(Some(Progress {
+                index,
+                observation,
+                terminated: terminated && cursor == position,
+                remainder,
+            }));
+        }
+        if cursor == position {
+            return Ok(None);
+        }
+        let sequence = cursor + 1;
+        if saved["cursor"] == cursor {
+            let mut request = input.clone();
+            request["cursor"] = json!(cursor);
+            let frame = catalog
+                .execute_child(&ctx, &child, "container.execution.read", request)
+                .await?;
+            let bytes = STANDARD.decode(frame["data"].as_str().ok_or_else(invalid)?)?;
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            if frame["channel"] != "stdout"
+                || frame["sequence"] != sequence
+                || frame["chunk_digest"] != digest
+                || data.len() > OBSERVATION_BYTES + 4096
+                || bytes.len() > 64 * 1024
+                || data.len() + bytes.len() > 72 * 1024
+            {
+                return Err(invalid().into());
+            }
+            // Eight observations and 64 redacted pages share a checkpoint
+            // budget. Only a new frame is charged, including on lost ack.
+            let total = saved["bytes"]
+                .as_u64()
+                .and_then(|n| n.checked_add(bytes.len() as u64))
+                .filter(|n| *n <= 512 * 1024)
+                .ok_or_else(invalid)?;
+            saved["bytes"] = json!(total);
+            data.extend(bytes);
+            saved["data"] = json!(STANDARD.encode(&data));
+            saved["cursor"] = json!(sequence);
+            saved["chunk_digest"] = json!(digest);
+            // A lost acknowledgement must replay the same durable receipt.
+            storage.put_json(&key, &saved)?;
+            storage.sync().await?;
+        }
+        if saved["cursor"] != sequence || sequence > position {
+            return Err(invalid().into());
+        }
+        let mut ack = input;
+        ack["sequence"] = json!(sequence);
+        ack["chunk_digest"] = saved["chunk_digest"].clone();
+        ack["commit_digest"] = json!(format!("{:x}", Sha256::digest(serde_json::to_vec(&saved)?)));
+        let receipt = catalog
+            .execute_child(&ctx, &child, "container.execution.ack", ack)
+            .await?;
+        if receipt["sequence"] != sequence {
+            return Err(invalid().into());
+        }
+        Ok(None)
+    })
+}

@@ -851,3 +851,62 @@ test("personal repository header links owner handle to personal home page", asyn
     page.getByRole("heading", { name: "Haiping Fu", exact: true }),
   ).toBeVisible();
 });
+
+test("native Actions photo preview saves square pixels and removes them after reload", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  state.profile = {
+    id,
+    handle: "alice",
+    name: "Alice",
+    version: 1,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+  };
+  let rgb: string | null = null;
+  await page.route("**/api/profile/photo", (route) => {
+    if (route.request().method() === "PUT") {
+      expect(route.request().headers()["x-csrf-token"]).toBe("csrf");
+      rgb = route.request().postDataJSON().rgb;
+    }
+    return route.fulfill({ json: { rgb } });
+  });
+  await page.goto("/-/profile");
+  const open = page.getByRole("button", { name: "Edit Actions photo" });
+  await open.click();
+  const dialog = page.getByRole("dialog", { name: "Actions photo" });
+  const file = dialog.getByLabel("Choose Actions photo");
+  await file.setInputFiles({
+    name: "unsafe.svg",
+    mimeType: "image/svg+xml",
+    buffer: Buffer.from("<svg/>"),
+  });
+  await expect(dialog.getByRole("alert")).toContainText("Choose a PNG");
+  const png = await page.evaluate(() => {
+    const c = document.createElement("canvas");
+    c.width = 80;
+    c.height = 40;
+    const ctx = c.getContext("2d")!;
+    ctx.fillStyle = "#123456";
+    ctx.fillRect(20, 0, 40, 40);
+    return c.toDataURL().split(",")[1];
+  });
+  await file.setInputFiles({
+    name: "photo.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(png, "base64"),
+  });
+  await expect(dialog.getByRole("img")).toBeVisible();
+  expect(rgb).toBeNull();
+  await dialog.getByRole("button", { name: "Save photo" }).click();
+  await expect(dialog.getByRole("status")).toHaveText("Photo saved.");
+  expect(rgb).toBe("EjRW".repeat(1600));
+  await page.reload();
+  await open.click();
+  await expect(dialog.getByRole("img")).toBeVisible();
+  await dialog.getByRole("button", { name: "Remove photo" }).click();
+  await expect(dialog.getByRole("status")).toHaveText("Photo removed.");
+  await expect(dialog.getByRole("img")).toHaveCount(0);
+  expect(rgb).toBeNull();
+});

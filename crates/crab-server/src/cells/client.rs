@@ -72,6 +72,12 @@ pub(crate) struct RepositoryCell {
     pub client: CellClient,
 }
 
+enum Delivery {
+    Once,
+    Mutation(MutationIdentity),
+    Snapshot,
+}
+
 impl CellClient {
     pub(crate) fn new(ingress: IngressHandle) -> Self {
         Self {
@@ -130,7 +136,7 @@ impl CellClient {
         self.call(
             target.into(),
             application::INITIALIZE,
-            None,
+            Delivery::Once,
             (),
             None,
             REQUEST_BUDGET,
@@ -144,7 +150,7 @@ impl CellClient {
             .call(
                 Address::Repository(id),
                 application::REPOSITORY_OWNER,
-                None,
+                Delivery::Once,
                 (),
                 None,
                 REQUEST_BUDGET,
@@ -173,7 +179,14 @@ impl CellClient {
             return Err(Error::Invalid("command belongs to another Cell authority"));
         }
         let (reply, timing) = self
-            .call(target, C::ID, Some(identity), input, None, REQUEST_BUDGET)
+            .call(
+                target,
+                C::ID,
+                Delivery::Mutation(identity),
+                input,
+                None,
+                REQUEST_BUDGET,
+            )
             .await?;
         let output = serde_json::from_value(reply.output)?;
         Ok((
@@ -215,7 +228,11 @@ impl CellClient {
             .call(
                 target,
                 Q::ID,
-                None,
+                if Q::RETRY_UNAVAILABLE {
+                    Delivery::Snapshot
+                } else {
+                    Delivery::Once
+                },
                 input,
                 minimum.map(|receipt| receipt.revision),
                 budget,
@@ -235,11 +252,15 @@ impl CellClient {
         &self,
         target: Address,
         operation: u32,
-        mutation: Option<MutationIdentity>,
+        delivery: Delivery,
         input: impl Serialize,
         minimum: Option<u64>,
         budget: Duration,
     ) -> Result<(application::Reply, CommandTiming)> {
+        let mutation = match delivery {
+            Delivery::Mutation(identity) => Some(identity),
+            _ => None,
+        };
         let request = application::Request {
             target,
             operation,
@@ -251,46 +272,76 @@ impl CellClient {
         if bytes.len() > 4 * 1024 * 1024 {
             return Err(Error::Invalid("Cell request exceeds its byte limit"));
         }
-        let attempt = || async {
-            let request = Request::post(format!("http://crab{}", target.path()))
-                .header("content-type", "application/json")
-                .body(Body::from(bytes.clone()))
-                .map_err(Error::sdk)?;
-            let start = timing::mark();
-            let response = self.ingress.call(request).await;
-            let timing = CommandTiming::read(start, response.headers()).unwrap_or_default();
-            let status = response.status();
-            let bytes = axum::body::to_bytes(Body::new(response.into_body()), 2 * 1024 * 1024)
-                .await
-                .map_err(Error::sdk)?;
-            match status {
-                StatusCode::OK => Ok((serde_json::from_slice(&bytes)?, timing)),
-                StatusCode::CONFLICT => Err(Error::RequestConflict),
-                StatusCode::FORBIDDEN => Err(Error::AccessDenied),
-                StatusCode::GONE => Err(Error::Expired),
-                StatusCode::PRECONDITION_FAILED => Err(Error::StaleRead),
-                StatusCode::PRECONDITION_REQUIRED => Err(Error::NotInitialized),
-                StatusCode::FAILED_DEPENDENCY => Err(Error::IndexUnavailable),
-                StatusCode::INSUFFICIENT_STORAGE => Err(Error::XetIndexFull),
-                StatusCode::LOCKED => Err(Error::SchemaUnavailable),
-                StatusCode::RANGE_NOT_SATISFIABLE => Err(Error::StaleSearch),
-                StatusCode::BAD_REQUEST => Err(Error::Invalid("Cell rejected the request")),
-                StatusCode::UNPROCESSABLE_ENTITY => Err(Error::AttachmentUnavailable),
-                _ => Err(Error::Unavailable),
-            }
-        };
         let result = tokio::time::timeout(budget, async {
-            let result = attempt().await;
-            // Cellar cannot replay ambiguous peer failures. Crab's atomic receipt
-            // permits one identical mutation retry, within the original deadline,
-            // without duplicating a write whose response was lost during handoff.
-            if matches!(result, Err(Error::Unavailable))
-                && mutation.is_some()
-                && !self.ingress.is_closed()
-            {
-                return attempt().await;
+            let mut first = true;
+            loop {
+                let request = Request::post(format!("http://crab{}", target.path()))
+                    .header("content-type", "application/json")
+                    .body(Body::from(bytes.clone()))
+                    .map_err(Error::sdk)?;
+                let start = timing::mark();
+                let response = self.ingress.call(request).await;
+                let timing = CommandTiming::read(start, response.headers()).unwrap_or_default();
+                let status = response.status();
+                let headers = response.headers();
+                let overloaded = headers.contains_key("x-cellar-overload");
+                let retry_after = headers.contains_key(axum::http::header::RETRY_AFTER);
+                let bytes = axum::body::to_bytes(Body::new(response.into_body()), 2 * 1024 * 1024)
+                    .await
+                    .map_err(Error::sdk)?;
+                let result = match status {
+                    StatusCode::OK => Ok((serde_json::from_slice(&bytes)?, timing)),
+                    StatusCode::CONFLICT => Err(Error::RequestConflict),
+                    StatusCode::FORBIDDEN => Err(Error::AccessDenied),
+                    StatusCode::GONE => Err(Error::Expired),
+                    StatusCode::PRECONDITION_FAILED => Err(Error::StaleRead),
+                    StatusCode::PRECONDITION_REQUIRED => Err(Error::NotInitialized),
+                    StatusCode::FAILED_DEPENDENCY => Err(Error::IndexUnavailable),
+                    StatusCode::INSUFFICIENT_STORAGE => Err(Error::XetIndexFull),
+                    StatusCode::LOCKED => Err(Error::SchemaUnavailable),
+                    StatusCode::RANGE_NOT_SATISFIABLE => Err(Error::StaleSearch),
+                    StatusCode::BAD_REQUEST => Err(Error::Invalid("Cell rejected the request")),
+                    StatusCode::UNPROCESSABLE_ENTITY => Err(Error::AttachmentUnavailable),
+                    _ => {
+                        // The upstream body may contain operator or repository data.
+                        // Identify the failed hop without exposing it or the payload.
+                        tracing::warn!(
+                            event = "cell_ingress_unavailable",
+                            class = target.class(),
+                            operation,
+                            status = status.as_u16(),
+                            elapsed_ms = (timing::mark() - start) / 1_000_000,
+                            overloaded,
+                            retry_after,
+                            replay = !first,
+                            "Cell ingress unavailable"
+                        );
+                        Err(Error::Unavailable)
+                    }
+                };
+                if !first || !matches!(result, Err(Error::Unavailable)) || self.ingress.is_closed()
+                {
+                    return result;
+                }
+                match delivery {
+                    // The atomic receipt protects a mutation whose reply was lost.
+                    Delivery::Mutation(_) => {}
+                    // Let a recovering owner settle. Explicit admission refusals
+                    // must reach the caller without adding load to a saturated node.
+                    Delivery::Snapshot
+                        if status == StatusCode::SERVICE_UNAVAILABLE
+                            && !overloaded
+                            && !retry_after =>
+                    {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if self.ingress.is_closed() {
+                            return result;
+                        }
+                    }
+                    _ => return result,
+                }
+                first = false;
             }
-            result
         })
         .await;
         match result {
@@ -318,3 +369,7 @@ impl CellClient {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;
