@@ -358,7 +358,9 @@ Foreground pushes continue to publish capsules and per-ref heads. Ordinary
 checkpoint maintenance folds eligible capsule-run descriptors into the pack
 set without copying their pack bytes. Repack maintenance applies a
 geometric suffix policy: it rewrites only the smallest colliding sources into
-one standalone layer and leaves the larger prefix byte-for-byte unchanged.
+one standalone layer and leaves the larger prefix byte-for-byte unchanged. Older
+sources merge only to stay within the 64-source limit, as described in
+[merge sizes](../../../crates/crab-remote/docs/checkpoints.md#choose-a-merge-size).
 
 This is the required structural fix. Merely putting the complete pack
 under a separate object key would not help: the pre-layered maintenance path
@@ -3473,8 +3475,8 @@ targets at most eight active physical sources so a cold control open fits in
 one small parallel wave.
 
 The hard limit protects correctness during a
-maintenance backlog; it is not the performance target. Crossing it requires a
-bounded suffix roll-up before another source can become visible, but never a
+maintenance backlog; it is not the performance target. Crossing it requires
+bounded merges before another source can become visible, but never a
 whole-repository foreground repack.
 
 The checkpoint remains a complete repository read view even though its Git
@@ -3577,7 +3579,7 @@ refs.
 
 A slow repack therefore does not hold checkpoint visibility hostage. The
 only exception is the hard 64-source admission limit, where another source
-cannot become visible until a bounded suffix roll-up succeeds.
+cannot become visible until bounded merges succeed.
 
 Suffix construction uses this ordered strategy:
 
