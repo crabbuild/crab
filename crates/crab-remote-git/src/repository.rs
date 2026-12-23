@@ -65,6 +65,22 @@ impl RepositoryIdentity {
         self.placement_generation
     }
 
+    /// The view of this placement that one capture pinned.
+    pub(crate) fn captured(self, snapshot_digest: &str) -> Self {
+        Self {
+            snapshot_digest: Some(Arc::from(snapshot_digest)),
+            ..self
+        }
+    }
+
+    /// The same placement without the view that one capture pinned.
+    pub(crate) fn placement(&self) -> Self {
+        Self {
+            snapshot_digest: None,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn hash_cache_identity(&self, hash: &mut blake3::Hasher) {
         for component in [
             self.provider_namespace.as_bytes(),
@@ -420,7 +436,7 @@ impl RemoteGitRepository {
     async fn from_snapshot_parts(
         layout: StoreLayout<Store>,
         snapshot: &crab_metadata::manifest_store::RepositorySnapshot,
-        mut identity: RepositoryIdentity,
+        identity: RepositoryIdentity,
         runtime: Arc<RemoteGitRuntime>,
         options: RepositoryOptions,
         cancellation: &CancellationToken,
@@ -453,7 +469,7 @@ impl RemoteGitRepository {
         });
         // Journal commits can change inventory without incrementing the base
         // generation. In particular, an old cached miss must not hide a new pack.
-        identity.snapshot_digest = Some(Arc::from(snapshot.digest()?));
+        let identity = identity.captured(&snapshot.digest()?);
         let mut manifest = snapshot.materialized_manifest();
         // A journal overlay can advance refs without changing the base generation.
         // Its old derived indexes must not attribute paths in the new Git state.

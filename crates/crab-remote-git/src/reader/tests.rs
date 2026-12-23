@@ -2202,14 +2202,11 @@ async fn embedded_index_windows_keep_participant_budgets_independent() {
     let generous = OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
     let cancel = CancellationToken::new();
     // Plan before either producer runs so both callers name the same cold window.
+    let packs = reader.inventory.values().copied().collect::<Vec<_>>();
     let mut first = reader
-        .plan_pack_index_reads(&reader.inventory, &cancel)
-        .await
+        .plan_pack_index_reads(packs.clone(), &cancel)
         .unwrap();
-    let mut second = reader
-        .plan_pack_index_reads(&reader.inventory, &cancel)
-        .await
-        .unwrap();
+    let mut second = reader.plan_pack_index_reads(packs, &cancel).unwrap();
     assert_eq!(first.len(), 1);
     let (limited, accepted) = tokio::join!(
         reader.load_pack_index_read(first.remove(0), &tight, &cancel),

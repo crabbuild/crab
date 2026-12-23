@@ -212,9 +212,9 @@ async fn index_windows_bound_gaps_span_overread_and_member_count() {
             1,
         )
         .unwrap();
+        let packs = reader.inventory.values().copied().collect();
         let reads = reader
-            .plan_pack_index_reads(&reader.inventory, &CancellationToken::new())
-            .await
+            .plan_pack_index_reads(packs, &CancellationToken::new())
             .unwrap();
         runtime.shutdown().await;
         assert_eq!(reads.len(), expected, "{name}");

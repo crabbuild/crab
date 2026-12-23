@@ -1520,24 +1520,24 @@ impl RemoteGitReader {
             return Ok(Vec::new());
         }
         check_cancelled(cancellation)?;
-        let pack_count = inventory.len();
-        let mut sorted = Vec::new();
-        sorted
-            .try_reserve_exact(requested.len())
-            .map_err(|source| Error::Allocation {
-                requested: requested
-                    .len()
-                    .saturating_mul(std::mem::size_of::<(gix_hash::ObjectId, usize)>()),
-                source,
-            })?;
-        sorted.extend(
-            requested
-                .iter()
-                .enumerate()
-                .map(|(position, oid)| (gix_hash::ObjectId::from(*oid), position)),
-        );
-        sorted.sort_unstable();
-        let reads = self.plan_pack_index_reads(inventory, cancellation).await?;
+        let mut found = index_batch::BatchLookup::new(requested)?;
+        let mut packs = inventory.values().copied().collect::<Vec<_>>();
+        packs.sort_unstable_by_key(|pack| pack.pack_id);
+        // Resident indexes answer most lookups. Read an index only for what they
+        // leave open: a push names objects in few of the packs that a view has.
+        let mut unread = Vec::new();
+        for pack in packs {
+            let key = crate::runtime::PackIndexCacheKey::new(&self.identity, pack.pack_id);
+            let maximum = self.limits.max_pack_index_bytes;
+            match self.runtime.cached_pack_index(&key, maximum).await {
+                Some(index) => found.visit(pack.pack_id, &index, cancellation)?,
+                None => unread.push(pack),
+            }
+            if found.is_complete() {
+                return Ok(found.into_lookups());
+            }
+        }
+        let reads = self.plan_pack_index_reads(unread, cancellation)?;
         // Keep only a bounded number of source windows alive. Each embedded
         // index retains its own integrity check and per-index admission limit.
         let mut indexes = stream::iter(reads.into_iter().map(|read| async move {
@@ -1546,96 +1546,22 @@ impl RemoteGitReader {
                 Err(error) => vec![Err(error)],
             }
         }))
-        .buffer_unordered(PACK_INDEX_LOAD_CONCURRENCY.min(pack_count).max(1))
+        .buffer_unordered(PACK_INDEX_LOAD_CONCURRENCY)
         .flat_map(stream::iter);
-
-        let mut lookups = vec![GitObjectLookup::Miss; requested.len()];
-        let mut remaining = requested.len();
         while let Some(result) = indexes.next().await {
             let (pack_id, index) = result?;
-            // A large index after small frontier members should probe only
-            // unresolved requests. Compact lazily so small members do not each
-            // rescan the complete batch just to discard resolved positions.
-            if remaining < sorted.len() && index.object_ids.len() >= remaining {
-                sorted.retain(|(_, position)| {
-                    !matches!(
-                        lookups[*position],
-                        GitObjectLookup::Hit(GitObjectLocator {
-                            metadata: crab_metadata::git_object_locator::GitObjectMetadata {
-                                delta_base_oid: None,
-                                ..
-                            },
-                            ..
-                        })
-                    )
-                });
-            }
-            index_batch::visit_index_matches(
-                &sorted,
-                &index.object_ids,
-                cancellation,
-                |position, index_position| {
-                    if matches!(
-                        lookups[position],
-                        GitObjectLookup::Hit(GitObjectLocator {
-                            metadata: crab_metadata::git_object_locator::GitObjectMetadata {
-                                delta_base_oid: None,
-                                ..
-                            },
-                            ..
-                        })
-                    ) {
-                        return Ok(());
-                    }
-                    let object_id = index.object_ids[index_position];
-                    let location = index.location_at(index_position)?;
-                    let delta_base_oid = index
-                        .external_delta_base(&object_id)
-                        .map(|base| base.as_bytes().try_into())
-                        .transpose()
-                        .map_err(|_| Error::UnsupportedObjectFormat)?;
-                    let candidate = GitObjectLocator {
-                        // Pack indexes provide a complete immutable location but
-                        // not the catalog's dense ordinal. Batch object reads use
-                        // only the location; catalog APIs continue to use the
-                        // authoritative locator session.
-                        ordinal: 0,
-                        pack_id,
-                        location,
-                        metadata: crab_metadata::git_object_locator::GitObjectMetadata {
-                            delta_base_oid,
-                            ..Default::default()
-                        },
-                    };
-                    let replace = match lookups[position] {
-                        GitObjectLookup::Miss => true,
-                        GitObjectLookup::Hit(existing) => {
-                            delta_base_oid.is_none()
-                                || (existing.metadata.delta_base_oid.is_some()
-                                    && pack_id < existing.pack_id)
-                        }
-                        GitObjectLookup::Corrupt => false,
-                    };
-                    if replace {
-                        if delta_base_oid.is_none() {
-                            remaining = remaining.saturating_sub(1);
-                        }
-                        lookups[position] = GitObjectLookup::Hit(candidate);
-                    }
-                    Ok(())
-                },
-            )?;
-            if remaining == 0 {
+            found.visit(pack_id, &index, cancellation)?;
+            if found.is_complete() {
                 break;
             }
         }
         tracing::debug!(
             locator_lookup_mode = "pack_index",
             requested_objects = requested.len(),
-            pack_count,
+            pack_count = inventory.len(),
             "immutable Git pack indexes resolved a large object batch"
         );
-        Ok(lookups)
+        Ok(found.into_lookups())
     }
 
     pub(crate) async fn read_many_with_session(

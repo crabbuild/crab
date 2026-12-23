@@ -117,7 +117,7 @@ impl Default for RuntimeOptions {
             max_pack_index_flights: 32,
             max_object_cache_entries: 16_384,
             max_object_cache_bytes: 128 * 1024 * 1024,
-            max_pack_index_cache_entries: 256,
+            max_pack_index_cache_entries: 4_096,
             max_pack_index_cache_bytes: 64 * 1024 * 1024,
             max_parsed_cache_entries: 16_384,
             max_parsed_cache_bytes: 64 * 1024 * 1024,
@@ -223,7 +223,7 @@ impl PackIndexBatchFlightKey {
         max_source_bytes: u64,
     ) -> Self {
         Self {
-            identity: identity.clone(),
+            identity: identity.placement(),
             source_ranges,
             max_source_bytes,
         }
@@ -239,9 +239,11 @@ struct GeneratedPackFlightKey {
 }
 
 impl PackIndexCacheKey {
+    /// Key what one immutable pack determines. Every push captures a new view,
+    /// so a key that named the view would discard all of it with each push.
     pub(crate) fn new(identity: &RepositoryIdentity, pack_id: MerkleHash) -> Self {
         Self {
-            identity: identity.clone(),
+            identity: identity.placement(),
             pack_id,
         }
     }

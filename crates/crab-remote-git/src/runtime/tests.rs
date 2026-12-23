@@ -270,6 +270,47 @@ async fn object_cache_isolates_provider_repository_and_placement_generation() {
 }
 
 #[tokio::test]
+async fn views_of_one_placement_share_pack_indexes_but_not_objects() {
+    let runtime = RemoteGitRuntime::default();
+    let repository = RepositoryIdentity::new("provider", "repository", 1).expect("identity");
+    let first = repository.clone().captured("first");
+    let second = repository.captured("second");
+    let pack_id = crab_xet::hash::compute_data_hash(b"pack");
+    let oid = ObjectId::empty_blob(gix_hash::Kind::Sha1);
+    runtime
+        .insert_pack_index(
+            PackIndexCacheKey::new(&first, pack_id),
+            Arc::new(PackIndex {
+                _reservation: None,
+                object_ids: Vec::new(),
+                pack_offsets: Vec::new(),
+                crc32: Vec::new(),
+                offset_order: Vec::new(),
+                pack_data_end: 0,
+                pack_checksum: [0; 20],
+                external_delta_bases: Vec::new(),
+                source_bytes: 32,
+            }),
+        )
+        .await;
+    runtime
+        .insert_object(
+            ObjectCacheKey::new(&first, 1, oid),
+            Arc::new(GitObject {
+                oid,
+                kind: gix_object::Kind::Blob,
+                data: Bytes::new(),
+            }),
+        )
+        .await;
+
+    let index = PackIndexCacheKey::new(&second, pack_id);
+    assert!(runtime.cached_pack_index(&index, 32).await.is_some());
+    let object = ObjectCacheKey::new(&second, 1, oid);
+    assert!(runtime.cached_object(&object).await.is_none());
+}
+
+#[tokio::test]
 async fn disabled_object_cache_never_retains_verified_bytes() {
     let options = RuntimeOptions {
         max_object_cache_entries: 0,

@@ -1625,7 +1625,6 @@ impl CapsuleRepositoryView {
                 maximum: max_input_bytes,
             });
         }
-        let workspace = tempfile::tempdir()?;
         let mut pack_sources = std::collections::HashMap::new();
         let mut inline_locators = std::collections::HashMap::new();
         let mut preferred_pack_indexes = Vec::new();
@@ -1853,6 +1852,7 @@ impl CapsuleRepositoryView {
         }
         let mut materialized_packs = BTreeSet::new();
         for capsule in &self.capsules {
+            let workspace = tempfile::tempdir()?;
             for descriptor in capsule.git_packs() {
                 let pack = capsule.section_bytes(descriptor.pack_section())?;
                 let pack_size = pack.len() as u64;
