@@ -36,6 +36,8 @@ class Traffic:
         self.receives = 0
         self.http_errors = Counter()
         self.storage_ms = []
+        self.storage_at = []
+        self.git_ms = []
         self.thread = None
 
     def observe(self, stdout):
@@ -53,6 +55,9 @@ class Traffic:
                 if event["request"]["uri"].endswith("/git-receive-pack") and event["status"] == 200:
                     self.receives += 1
                 timings = {"proxy": 1000 * event["duration"]}
+                path = urlsplit(event["request"]["uri"]).path
+                if path.endswith(("/info/refs", "/git-receive-pack", "/git-upload-pack")):
+                    self.git_ms.append((path.rsplit("/", 1)[1], timings["proxy"]))
                 for value in event.get("resp_headers", {}).get("Server-Timing", []):
                     for key, ms in re.findall(r"(\w+);dur=([\d.]+)", value):
                         timings[key] = float(ms)
@@ -139,6 +144,7 @@ http://{address} {{
                 counts[f"preconditions_{category}"] += 1
                 counts["precondition_us"] += micros
             traffic.storage_ms.append(1000 * event["duration"])
+            traffic.storage_at.append(event["ts"])
             counts["out_bytes"] += event["size"]
             counts["in_bytes"] += event["bytes_read"]
             if "/v2/" in unquote(request["uri"]):

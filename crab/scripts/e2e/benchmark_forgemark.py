@@ -1,4 +1,7 @@
-"""Compare ForgeMark branch pushes over isolated loopback HTTPS. Set TMPDIR to the workspace volume."""
+"""Compare ForgeMark workloads over isolated loopback HTTPS. Set TMPDIR to the workspace volume.
+
+The default strategy pushes branches. Clone and session read a seeded base branch.
+"""
 import argparse
 from collections import Counter
 from contextlib import contextmanager
@@ -7,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import random
 import re
 import socket
 import subprocess
@@ -104,6 +108,36 @@ def accepted_groups(lines):
     return groups
 
 
+def server_events(lines):
+    """Summarize fixed event names and their numbers. Raw lines name repositories."""
+    def number(name, line):
+        return float(re.search(name + rb"=([\d.eE+-]+)", line)[1])
+
+    phases, installs, leases, renewals = {}, Counter(), Counter(), []
+    fenced = expired = 0
+    for line in lines:
+        if b"Git receive phase completed" in line:
+            phase = re.search(rb'phase="(\w+)"', line)[1].decode()
+            phases.setdefault(phase, []).append(number(rb"elapsed_ms", line))
+        elif b"accepted Git pushes reached the origin" in line:
+            installs[int(number(rb"entries", line))] += 1
+            phases.setdefault("origin", []).append(number(rb"elapsed_ms", line))
+        elif b"Repository owner confirmed" in line:
+            # A replica that forwards a request and the owner that serves it
+            # each confirm the owner once.
+            phases.setdefault("owner", []).append(number(rb"elapsed_ms", line))
+        elif b"Git push authority expired" in line:
+            expired += 1
+        elif b'event="node_lease_attempt"' in line:
+            leases[re.search(rb'outcome="(\w+)"', line)[1].decode()] += 1
+            renewals.append(number(rb"elapsed_ms", line))
+        elif b"SELF-FENCE" in line:
+            fenced += 1
+    return dict(phase_ms={k: percentiles(v) for k, v in phases.items()}, origin_batches=installs,
+                lease_attempts=leases, slowest_lease_ms=max(renewals, default=None),
+                fenced=fenced, expired_authority=expired)
+
+
 def push_costs(counts, groups):
     # Each completed origin call belongs to exactly one path, including
     # range reads, failed conditionals, retries and batch deletes.
@@ -125,6 +159,12 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         return proc.stdout
 
     git("init", "-b", "main", "seed")
+    for number in range(args.seed_files):
+        # Incompressible content of a fixed size makes clone transfers comparable.
+        path = home / "seed" / f"dir{number % 64}" / f"file{number}.bin"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(random.Random(number).randbytes(args.seed_bytes))
+    git("-C", "seed", "add", "--all")
     git("-C", "seed", "commit", "--allow-empty", "-m", "seed")
     git("-C", "seed", "push", url, "main")
     uri = urlsplit(url)
@@ -136,35 +176,51 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
             start = os.fstat(log.fileno()).st_size
             before = traffic.counts.copy()
             storage_start = len(traffic.storage_ms)
+            git_start = len(traffic.git_ms)
+            window = [time.time()]
             receives = traffic.receives
             errors = traffic.http_errors.copy()
         command = ["forgemark", "-remote", f"https://{uri.netloc}", "-repos", uri.path.lstrip("/"),
-                   "-insecure", "-token-file", "-", "-ref-namespace", "refs/heads/", "-strategy", "branch", "-branch-prefix", f"load{writers}/",
+                   "-insecure", "-token-file", "-", "-ref-namespace", "refs/heads/",
+                   "-strategy", args.strategy, "-branch-prefix", f"load{writers}/",
                    "-concurrency", str(writers), "-duration", f"{args.seconds}s", "-warmup", f"{args.warmup}s",
                    "-files-min", "1", "-files-max", "1", "-file-size", "1024", "-out", str(output)]
+        if args.strategy != "branch":
+            command += ["-base-ref", "main", "-clone-depth", str(args.clone_depth)]
         subprocess.run(command, env=env, cwd=home, input=secret, capture_output=True, check=True,
                        timeout=args.seconds + args.warmup + 180)
         report = json.loads(output.read_bytes())
         result = report["levels"][0]
         counts = None
         if traffic:
+            window.append(time.time())
             time.sleep(0.3)
             end = traffic.counts.copy()
             # Read only this writer level without moving the live server's
             # file offset. Never emit raw log lines or repository identities.
             length = os.fstat(log.fileno()).st_size - start
-            groups = accepted_groups(os.pread(log.fileno(), length, start).splitlines())
-            counts = end - before
+            lines = os.pread(log.fileno(), length, start).splitlines()
+            groups = accepted_groups(lines)
+            counts = dict(end - before)
+            counts.update(server_events(lines))
             counts["receive_pack_http_200"] = traffic.receives - receives
             counts["http_errors"] = traffic.http_errors - errors
             durations = traffic.storage_ms[storage_start:]
             counts["storage_ms"] = percentiles(durations) if durations else []
+            requests = {}
+            for kind, elapsed in traffic.git_ms[git_start:]:
+                requests.setdefault(kind, []).append(elapsed)
+            counts["git_ms"] = {k: percentiles(v) for k, v in requests.items()}
+            # Even an idle node renews its lease, so a long gap is a stall.
+            times = sorted([*window, *(t for t in traffic.storage_at if window[0] < t < window[1])])
+            counts["longest_storage_gap_s"] = round(max(b - a for a, b in zip(times, times[1:])), 3)
             if args.settle_seconds:
                 # Keep delayed maintenance visible without changing the active sample.
                 time.sleep(args.settle_seconds)
                 counts.update({f"tail_{k}": v for k, v in (traffic.counts - end).items()})
             counts.update(push_costs(counts, groups))
         metrics = {k: v for k, v in result.items() if isinstance(v, (int, float))}
+        metrics["nodes"] = args.nodes if traffic else 1
         print(json.dumps(dict(target=name, storage=counts, **metrics)), flush=True)
         if not result["ok"] or result["ok"] != result["pushes"] or result["cancelled"]:
             failed = True
@@ -177,11 +233,11 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
                       "refs/heads/").splitlines())
     if tips != advertised:
         raise AssertionError("Mirror differs from the tips advertised after ForgeMark")
-    if len(tips) != 1 + sum(args.writers):
+    if args.strategy == "branch" and len(tips) != 1 + sum(args.writers):
         raise AssertionError(f"Unexpected number of branches after clone: {len(tips)}")
     print(json.dumps(dict(target=name, verified_branches=len(tips))), flush=True)
     if failed:
-        raise RuntimeError("ForgeMark push failures")
+        raise RuntimeError("ForgeMark operations failed")
 
 
 def control(args, name, root):
@@ -227,8 +283,13 @@ def hosted(root, env, binary, *, scenario, run_client, args):
         # ForgeMark resets each agent to an orphan history every 128 commits.
         # Only its disposable branches need rewrites. A policy rejection is
         # otherwise reported as a CAS loss even with one writer per branch.
-        identity = next(r["id"] for r in browser.request("/api/repos")["repositories"]
-                        if r["owner"] == "alice" and r["name"] == "perf")
+        # Another replica lists the repository after its next catalog refresh.
+        deadline = time.monotonic() + 60
+        while not (identity := next((r["id"] for r in browser.request("/api/repos")["repositories"]
+                                     if r["owner"] == "alice" and r["name"] == "perf"), None)):
+            if time.monotonic() > deadline:
+                raise RuntimeError("The new repository is missing from the catalog")
+            time.sleep(0.2)
         rule = dict(id=str(uuid.uuid4()), name="ForgeMark agent resets", target="branch",
                     enforcement="active", include=[f"load{n}/**" for n in args.writers],
                     exclude=[], force_pushes="allow", restrict_creations=False,
@@ -238,12 +299,14 @@ def hosted(root, env, binary, *, scenario, run_client, args):
                         "PUT", repository=identity)
         benchmark(args, "crab", home, client, url, token, traffic, lambda: restart(binary), log)
 
-    # Discard everything except accepted group sizes. Raw server logs never
-    # leave the isolated process and temporary workspace.
-    env.update(NO_COLOR="1", RUST_LOG="crab_server::git::receive::batch=info")
+    # Keep only fixed event names and numbers. Raw server logs never leave the
+    # isolated process and temporary workspace.
+    env.update(NO_COLOR="1", RUST_LOG="crab_server::git::receive=info,crab_remote::prepare=info,"
+                                      "crab_server::server::http::owner=debug,cellar::actor=info")
     with counted_storage(root, env) as traffic, tempfile.TemporaryFile() as log:
         try:
-            hosted_round_trip(root, env, binary, benchmark=exercise, observe=traffic.observe, server_stderr=log)
+            hosted_round_trip(root, env, binary, benchmark=exercise, observe=traffic.observe,
+                              server_stderr=log, nodes=args.nodes)
         finally:
             log.seek(0)
             print(json.dumps(dict(target="crab", accepted_groups=accepted_groups(log))), flush=True)
@@ -256,10 +319,18 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--settle-seconds", type=int, default=0, help="Sample idle storage traffic after each Crab level")
+    parser.add_argument("--strategy", choices=["branch", "clone", "session"], default="branch")
+    parser.add_argument("--clone-depth", type=int, default=1, help="Clone and session only. 0 clones the full history")
+    parser.add_argument("--seed-files", type=int, default=0, help="Files in the base branch")
+    parser.add_argument("--seed-bytes", type=int, default=4096, help="Size of each base branch file")
+    parser.add_argument("--nodes", type=int, default=1,
+                        help="Crab servers behind the proxy. With one, object storage proves each commit. "
+                             "With more, fsyncs on the nodes do")
     parser.add_argument("--bin", type=Path, default=Path("target/debug"))
     args = parser.parse_args()
-    if not __debug__ or min(args.writers) < 1 or args.seconds < 1 or min(args.warmup, args.settle_seconds) < 0:
-        parser.error("Require assertions, positive writers and seconds, and nonnegative warmup and settle times")
+    if not __debug__ or min(args.writers) < 1 or args.seconds < 1 or args.nodes < 1 or min(
+            args.warmup, args.settle_seconds, args.clone_depth, args.seed_files, args.seed_bytes) < 0:
+        parser.error("Require assertions, positive writers, seconds and nodes, and no negative values")
     if len(set(args.writers)) != len(args.writers):
         parser.error("Writer levels must be distinct")
     for target in args.targets:
