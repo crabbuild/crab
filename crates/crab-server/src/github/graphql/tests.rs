@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
-use super::{FieldError, FieldRequest, Object, Request, Resolved, Schema, execute, root_fields};
+use super::{FieldError, FieldRequest, Object, Request, Resolved, Schema, execute, find_root};
 
 static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
     Schema::parse(
@@ -208,30 +208,73 @@ async fn run_named(query: &str, operation: Option<&str>, variables: Map<String, 
 fn root_fields_carry_the_arguments_of_the_requested_operation() {
     let query = r#"
         query Other { viewer { login } }
-        query Requested($owner: String!, $name: String = "tools") {
+        query Requested($owner: String!, $name: String = "tools", $input: Edit!, $id: ID) {
           viewer { login }
           ...root
           ... on Query { node(id: "x") { id } }
+          nodes(ids: ["a", $owner, $id]) { id }
+          close(input: { id: "I_1", state: $name }) { id }
+          edit(input: $input) { id }
         }
         fragment root on Query { repository(owner: $owner, name: $name) { name } ...root }
     "#;
     let request = |operation: Option<&str>| Request {
         query: query.into(),
         operation_name: operation.map(str::to_owned),
-        variables: Map::from_iter([("owner".into(), "alice".into())]),
+        variables: Map::from_iter([
+            ("owner".into(), "alice".into()),
+            ("input".into(), json!({"id": "I_2"})),
+        ]),
     };
-    let mut fields = root_fields(&SCHEMA, &request(Some("Requested")));
-    fields.sort_by(|left, right| left.0.cmp(&right.0));
-    assert_eq!(
-        json!(fields),
-        json!([
-            ["node", {"id": "x"}],
-            ["repository", {"owner": "alice", "name": "tools"}],
-            ["viewer", {}],
-        ])
-    );
+    let read = |operation: Option<&str>, field: &str, path: &[&str]| {
+        find_root(&request(operation), |root| {
+            let (argument, path) = path.split_first()?;
+            let argument = root.argument(argument).filter(|_| root.name == field)?;
+            let value = path
+                .iter()
+                .try_fold(argument, |value, key| value.field(key))?;
+            let texts = value.items(2).into_iter().filter_map(|item| item.text());
+            Some(texts.collect::<Vec<_>>().join(" "))
+        })
+    };
+    for (field, path, expected) in [
+        ("node", &["id"][..], Some("x")),
+        ("repository", &["owner"], Some("alice")),
+        ("repository", &["name"], Some("tools")),
+        ("repository", &["other"], None),
+        ("nodes", &["ids"], Some("a alice")),
+        ("close", &["input", "id"], Some("I_1")),
+        ("close", &["input", "state"], Some("tools")),
+        ("edit", &["input", "id"], Some("I_2")),
+        ("edit", &["input", "state"], None),
+        ("viewer", &["id"], None),
+    ] {
+        let value = read(Some("Requested"), field, path);
+        assert_eq!(value.as_deref(), expected, "{field} {path:?}");
+    }
     // The document has two operations, so a request has to name one.
-    assert!(root_fields(&SCHEMA, &request(None)).is_empty());
+    assert_eq!(read(None, "node", &["id"]), None);
+}
+
+#[tokio::test]
+async fn a_short_document_copies_a_long_variable_only_up_to_a_limit() {
+    let query = |count: usize| {
+        let field = |index| format!("f{index}: repository(owner: $long, name: $long) {{ name }}\n");
+        let fields = (0..count).map(field).collect::<String>();
+        format!("query($long: String!) {{ {fields} }}")
+    };
+    let variables = json!({"long": "x".repeat(400 * 1024)});
+    let response = run(&query(10), variables.clone()).await;
+    assert_eq!(response.get("errors"), None);
+    let response = run(&query(200), variables).await;
+    assert_eq!(
+        json!([
+            response["data"]["f0"],
+            response["data"]["f199"],
+            response["errors"][0]["message"]
+        ]),
+        json!([{"name": "private"}, null, "The arguments of this request are too large"])
+    );
 }
 
 #[tokio::test]

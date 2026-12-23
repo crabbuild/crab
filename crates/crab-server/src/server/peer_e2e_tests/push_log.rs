@@ -9,6 +9,7 @@ use std::{
 
 use crab_lfs::LfsLockManager;
 use crab_storage::{Store, StoreLayout, VerifiedReadCache};
+use crab_write::capsule_protocol::{InstalledHeads, install_logged, open_root};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -18,10 +19,11 @@ use crate::{
         Address,
         repository::{
             GetRepositoryLifecycle, ReplaceRepositoryLifecycle, ReplaceRepositoryLifecycleInput,
+            git_log,
         },
     },
     git::receive::fence,
-    repository::{Repository, maintenance},
+    repository::{MaintenanceTrigger, Repository, maintenance},
     storage_root::StorageRoot,
     tests::{
         git::{git, success},
@@ -176,6 +178,56 @@ async fn the_next_owner_installs_pushes_that_a_lost_owner_accepted() {
     let fifth = commit(&path, "fifth").await;
     success(&path, &["push", &url(&second), "main"]).await;
     wait_for_origin(&other, &repo, "refs/heads/main", &fifth).await;
+    second.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_continues_from_a_head_on_any_page_of_the_log() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let first = fleet.start("lost-owner", &requests).await;
+    let (repo, path) = fleet.repository(&first).await;
+    requests.hold(LEAVES);
+    let mut tip = String::new();
+    for index in 0..=git_log::PAGE {
+        tip = commit(&path, &format!("push-{index}")).await;
+        success(&path, &["push", &url(&first), "main"]).await;
+    }
+    // The lost owner wrote its newest head and stopped before it told the log.
+    let mut entries: Vec<(u64, git_log::Entry)> = Vec::new();
+    loop {
+        let after = entries.last().map_or(0, |(sequence, _)| *sequence);
+        let query = first
+            .cells
+            .client
+            .query::<git_log::Load>(repo.id, None, after);
+        let page = query.await.unwrap().output;
+        if page.entries.is_empty() {
+            break;
+        }
+        entries.extend(page.entries);
+    }
+    assert!(entries.len() > git_log::PAGE);
+    let origin = StoreLayout::with_global_prefix(
+        requests.bucket(),
+        repo.layout.repo_prefix().to_owned(),
+        repo.layout.global_prefix().to_owned(),
+    );
+    let root = open_root(&origin).await.unwrap();
+    let heads: Vec<_> = entries.iter().map(|(_, entry)| &*entry.heads).collect();
+    let mut installed = InstalledHeads::default();
+    install_logged(&origin, root.record().root(), &heads, &mut installed)
+        .await
+        .unwrap();
+
+    let other = requests.peer();
+    let second = fleet.start("next-owner", &other).await;
+    first.stop(ShutdownMode::Handoff).await;
+    assert_eq!(remote_tip(&path, &second, "refs/heads/main").await, tip);
+    let clone = fleet.local.path().join("clone");
+    success(&path, &["clone", &url(&second), clone.to_str().unwrap()]).await;
+    success(&clone, &["fsck", "--strict"]).await;
+    requests.release();
     second.stop(ShutdownMode::Preserve).await;
 }
 
@@ -589,6 +641,48 @@ async fn pushes_wait_for_held_branches_and_then_publish_directly() {
     host.stop(ShutdownMode::Preserve).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_storage_may_refuse_is_published_directly() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let tip = success(&path, &["rev-parse", "HEAD"]).await;
+    // The key of this branch's head has a part of 257 bytes.
+    let name = format!("refs/heads/{}", "n".repeat(115));
+    success(&path, &["push", &url(&host), &format!("HEAD:{name}")]).await;
+    // The client hears of a refusal only if the origin answers before the reply.
+    let origin = origin_tip(&requests, &repo, &name).await;
+    assert_eq!(origin.as_deref(), Some(tip.as_str()));
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maintenance_that_waits_for_the_origin_leaves_room_for_other_repositories() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let server = host.server.as_ref().unwrap();
+    let (repo, path) = fleet.repository(&host).await;
+    while repo.maintenance_running().await {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A repair lets the next branch move start its pass at once.
+    let repair = repo.schedule_maintenance(server, MaintenanceTrigger::Repair);
+    repair.await.unwrap();
+    while repo.maintenance_running().await {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let free = server.maintenance_admission.available_permits();
+    requests.hold(LEAVES);
+    commit(&path, "second").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    assert!(repo.maintenance_running().await);
+    assert_eq!(server.maintenance_admission.available_permits(), free);
+    requests.release();
+    host.stop(ShutdownMode::Preserve).await;
+}
+
 /// Requests of steady pushes to one branch, before the reply and in total.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_steady_push_leaves_its_repository_writes_to_the_worker() {
@@ -673,7 +767,6 @@ async fn background_maintenance_reads_a_new_leaf_once() {
     let pass = maintenance::run(
         layout,
         Arc::new(tokio::sync::Semaphore::new(1)),
-        None,
         server.cancellation.clone(),
         maintenance::Pass::BackgroundMaintenance,
         None,
@@ -872,6 +965,102 @@ async fn graphql_requests_on_any_node_reach_the_owner() {
     assert_eq!(owner.owner_requests.load(Ordering::Relaxed), 3);
     other.stop(ShutdownMode::Preserve).await;
     owner.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_requests_for_unknown_repositories_create_no_cell() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let unknown = Uuid::now_v7();
+    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let stored = async || {
+        let objects = domain.run(fleet.cells.list("")).await.unwrap().unwrap();
+        let id = unknown.to_string();
+        objects
+            .iter()
+            .any(|object| object.location.as_ref().contains(&id))
+    };
+    let id = crate::github::ids::NodeId::Repository(unknown).encode();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = http
+        .post(format!("{}/api/graphql", host.origin))
+        .json(&json!({
+            "query": "query($id: ID!) { node(id: $id) { id } }",
+            "variables": {"id": id},
+        }));
+    assert_eq!(request.send().await.unwrap().status(), 200);
+    assert!(!stored().await);
+    // Looking for the owner is what creates the Cell.
+    let _ = host.cells.client.repository_owner(unknown).await;
+    assert!(stored().await);
+    domain.shutdown().await;
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_replaces_its_pull_request_branch_away_from_the_upstream_owner() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let upstream = fleet.start("upstream", &requests).await;
+    let (repo, path) = fleet.repository(&upstream).await;
+    let host = fleet.start("fork", &requests.peer()).await;
+    let fork = host.create_repository("fork").await.id;
+    let catalog = host.server.as_ref().unwrap().catalog().unwrap();
+    catalog.link_public_fork(repo.id, fork).await;
+    let (document, _) = catalog.load().await.unwrap();
+    for host in [&upstream, &host] {
+        let server = host.server.as_ref().unwrap();
+        server.install_catalog(document.clone()).await.unwrap();
+    }
+    let base = success(&path, &["rev-parse", "HEAD"]).await;
+    success(&path, &["checkout", "-b", "feature"]).await;
+    let head = commit(&path, "feature").await;
+    let remote = format!("{}/git/team/fork.git", host.origin);
+    success(&path, &["push", &remote, "main", "feature"]).await;
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = async |host: &Host, id: Uuid, route: &str, body: Value| {
+        let request = http
+            .post(format!("{}/api/repos/team/{route}", host.origin))
+            .header("origin", &host.origin)
+            .header("x-crab-repository-id", id.to_string())
+            .json(&body);
+        let reply = request.send().await.unwrap();
+        let (status, reply) = (reply.status(), reply.text().await.unwrap());
+        assert!(status.is_success(), "{route}: {status} {reply}");
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let pull = json!({
+        "request_id": Uuid::now_v7(), "title": "Feature", "body": "",
+        "base_ref": "refs/heads/main", "head_ref": "refs/heads/feature",
+        "head_repository": fork, "expected": {"base_oid": base, "head_oid": head},
+    });
+    post(&upstream, repo.id, "repo/pulls", pull).await;
+
+    success(&path, &["checkout", "main"]).await;
+    let advanced = commit(&path, "second").await;
+    success(&path, &["push", &url(&upstream), "main"]).await;
+    let route = "fork/upstream-pulls/1/update-branch";
+    let preview = format!("{}/api/repos/team/{route}", host.origin);
+    let preview: Value = http
+        .get(preview)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut update = preview["update"].clone();
+    // Object storage gets the new base after the push returned.
+    assert_eq!(update["base_oid"], advanced);
+    update["new_branch"] = json!("feature-2");
+    let updated = post(&host, fork, route, update).await;
+    assert_eq!(updated["pull_updated"], true, "{updated}");
+    let refs = success(&path, &["ls-remote", &remote, "feature-2"]).await;
+    assert_eq!(updated["commit"], refs.split_whitespace().next().unwrap());
+    host.stop(ShutdownMode::Preserve).await;
+    upstream.stop(ShutdownMode::Preserve).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

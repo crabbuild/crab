@@ -82,7 +82,7 @@ async fn discovery_stays_bounded_and_available_while_transfers_are_full() {
         .unwrap();
     let discovery = git(path, &["ls-remote", &url]).await;
     assert!(String::from_utf8_lossy(&discovery.stderr).contains("429"));
-    let queued = super::acquire_discovery(&server);
+    let queued = super::acquire_slot(&server, &server.git_discovery);
     tokio::pin!(queued);
     assert!(futures_util::poll!(&mut queued).is_pending());
     drop(permits);
@@ -91,6 +91,37 @@ async fn discovery_stays_bounded_and_available_while_transfers_are_full() {
         permit.release().await;
     }
     success(client.path(), &["clone", &url, "."]).await;
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unfinished_requests_do_not_keep_others_from_listing_refs() {
+    let server = fixtures::fixture().await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    linear_history(path).await;
+    success(path, &["push", &url, "main"]).await;
+    let slots = server.git_discovery.available_permits();
+    let mut unfinished = Vec::new();
+    for sent in [0, super::SMALL_BODY_BYTES + 1] {
+        for _ in 0..=slots {
+            let sent = axum::body::Bytes::from(vec![b'0'; sent]);
+            let sent = futures_util::stream::iter([Ok::<_, std::io::Error>(sent)]);
+            let body = sent.chain(futures_util::stream::pending());
+            let request = upload_pack(axum::body::Body::from_stream(body));
+            unfinished.push(tokio::spawn(router(Arc::clone(&server)).oneshot(request)));
+        }
+    }
+    eventually(|| server.git_bodies.available_permits() == 0).await;
+    let refs = success(path, &["ls-remote", &url, "refs/heads/main"]).await;
+    assert!(refs.ends_with("refs/heads/main"), "{refs}");
+    for request in unfinished {
+        request.abort();
+    }
     stop.cancel();
     http.await.unwrap();
     server.cancellation.cancel();
@@ -281,19 +312,23 @@ async fn large_history(server: &Arc<crate::server::Server>) -> String {
 
 /// Start a full clone of `tip` without reading its body.
 async fn fetch(server: &Arc<crate::server::Server>, tip: &str) -> axum::body::Body {
-    let request = axum::http::Request::builder()
+    let request = upload_pack(axum::body::Body::from(format!(
+        "0012command=fetch\n00010032want {tip}\n0009done\n0000"
+    )));
+    let response = router(Arc::clone(server)).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    response.into_body()
+}
+
+fn upload_pack(body: axum::body::Body) -> axum::extract::Request {
+    axum::http::Request::builder()
         .method("POST")
         .uri("/git/team/repo.git/git-upload-pack")
         .header("host", "localhost:8788")
         .header("content-type", "application/x-git-upload-pack-request")
         .header("git-protocol", "version=2")
-        .body(axum::body::Body::from(format!(
-            "0012command=fetch\n00010032want {tip}\n0009done\n0000"
-        )))
-        .unwrap();
-    let response = router(Arc::clone(server)).oneshot(request).await.unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    response.into_body()
+        .body(body)
+        .unwrap()
 }
 
 async fn eventually(condition: impl Fn() -> bool) {

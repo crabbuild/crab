@@ -565,7 +565,6 @@ async fn checkpoint_bounds_ref_frontier_and_next_push_starts_fresh() {
     crate::repository::maintenance::run(
         repo.layout.clone(),
         Arc::clone(&server.maintenance_admission),
-        None,
         CancellationToken::new(),
         crate::repository::maintenance::Pass::BackgroundMaintenance,
         None,

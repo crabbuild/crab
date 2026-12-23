@@ -3,11 +3,15 @@
 ## Git storage and recovery
 
 Git and the signed-in Crab CLI speak Git over HTTPS. The client sends ref
-commands and a Git pack. Crab Server validates the update, prepares the
-capsule and uploads its immutable objects. The Repository Cell decides the
-exact update under the owner epoch. Publication makes the refs visible in
-object storage before the server reports success. An uploaded pack alone
-cannot advance a branch. [Publication and recovery](cellar-architecture.md#end-to-end-read-and-write-path)
+commands and a Git pack. Crab Server validates the update and prepares the
+capsule. The Repository Cell then decides the exact update under the owner
+epoch. An uploaded pack alone cannot advance a branch.
+
+An ordinary branch or tag push commits in the Cell, with its objects. The server
+answers Git and writes object storage right afterwards. Every other publication
+uploads its objects and shows the refs in object storage before it reports
+success. [The push log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell) lists
+which pushes take which path. [Publication and recovery](cellar-architecture.md#end-to-end-read-and-write-path)
 describes how an owner resolves an interrupted decision.
 
 The direct `crab://` helper reads the same capsule-v2 repository from its
@@ -273,12 +277,14 @@ during a capture starts a new group. Git negotiation and LFS batch requests
 do not wake the webhook sender.
 
 Upload command parsing and receive advertisements share a per-process
-limit. Requests can wait up to two seconds for a slot before the server
-buffers the upload body or advertises refs. Fetch releases that slot after
-parsing and must take a transfer slot before planning. Push has its own slots
-and takes one before reading or staging the pack. Clones cannot use up the
-capacity for pushes. Each request waits up to two seconds for a slot, then
-returns HTTP 429.
+limit. A fetch request takes its slot once its body has arrived, so a client
+that sends nothing holds none. A body above 64 KiB takes a separate slot while
+it arrives. Fetch releases its slot after parsing and must take a transfer slot
+before planning.
+
+Push has its own slots and takes one before reading or staging the pack.
+Clones cannot use up the capacity for pushes. Each request waits up to two
+seconds for a slot, then returns HTTP 429.
 
 Slots belong to one server process, and taking one makes no storage request.
 Each process has 4 to 64 of each kind: half of its memory divided by 256 MiB.
@@ -661,6 +667,7 @@ for the owner and storage guarantees.
 | --- | ---: |
 | Request body and prepared pack | 8 GiB |
 | Cooperative receive budget | 30 minutes |
+| Pause while the body arrives | 60 seconds |
 | Incoming objects | 5,000,000 |
 | One Git object | 128 MiB |
 | Total inflation | 64 GiB |
@@ -675,7 +682,9 @@ for the owner and storage guarantees.
 | Aggregate dependency content | No separate logical-byte cap |
 | Publication lease lifetime | 5 minutes, renewed while owned work drains |
 
-Receive staging shares the Cell local-disk budget. Admission covers the received
+Receive staging shares the Cell local-disk budget. A push that declares its size
+reserves that much. One that streams its body starts with 256 MiB and grows in
+steps of that size. Admission covers the received
 body and every simultaneously live quarantine, inflated-object, decoded-object,
 prepared-pack and index-sidecar file. File growth reserves capacity first;
 directory cleanup releases it after owned workers drain. Overwriting or renaming

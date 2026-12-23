@@ -85,7 +85,7 @@ fn cell_runtime_budget_admits_small_volumes_with_headroom() {
     for free_disk in [3 * GIB, 20_000_000_000] {
         let budget =
             CellRuntimeBudget::from_resources(local_resources(3 * GIB, free_disk, 10_000)).unwrap();
-        assert!(budget.local_disk().capacity() >= crate::git::receive::INITIAL_RECEIVE_RESERVATION);
+        assert!(budget.local_disk().capacity() >= MIN_LOCAL_DISK_BYTES);
         assert!(budget.disk_reserve_bytes >= GIB);
         assert_eq!(
             budget.local_disk().capacity() + budget.lfs_cache_bytes() + budget.disk_reserve_bytes,

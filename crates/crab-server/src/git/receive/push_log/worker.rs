@@ -1,17 +1,13 @@
 //! Moves accepted pushes from the Cell log to the origin.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use crab_coordination::{PublicationPin, write_coordinator::CoordinatedCapsulePublication};
-use crab_metadata::capsule_protocol::{AcceptedRefHead, RepositoryRoot};
+use crab_metadata::capsule_protocol::RepositoryRoot;
 use crab_read::capsule_protocol::CapsuleRepositoryCapture;
 use crab_remote::publication::LogPin;
-use crab_write::capsule_protocol::{InstalledHead, install_logged_head, open_root};
+use crab_write::capsule_protocol::{InstalledHeads, install_logged, open_root};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -40,7 +36,6 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 /// Shutdown leaves the rest of the log to the next owner.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
 const TRANSFERS: usize = 8;
-const KNOWN_HEADS: usize = 1024;
 
 /// Writes log entries to the origin for one owner epoch.
 pub(super) struct Installer {
@@ -49,8 +44,7 @@ pub(super) struct Installer {
     repository: Uuid,
     placement: u64,
     epoch: u64,
-    /// Heads that this owner left at the origin, to extend without another read.
-    heads: HashMap<String, InstalledHead>,
+    heads: InstalledHeads,
 }
 
 impl Installer {
@@ -67,7 +61,7 @@ impl Installer {
             repository,
             placement,
             epoch,
-            heads: HashMap::new(),
+            heads: InstalledHeads::default(),
         }
     }
 
@@ -90,6 +84,9 @@ impl Installer {
     /// Install every entry after `after` from the Cell, then end its session.
     async fn replay(&mut self, mut after: u64) -> Result<()> {
         let root = open_root(&self.log.origin).await?;
+        // The origin can already show a head from any page, and an install accepts
+        // only what it knows. Load every page before the first head write.
+        let mut entries = Vec::new();
         loop {
             let query = self.client.query::<Load>(self.repository, None, after);
             let page = query.await.map_err(authority)?.output;
@@ -98,6 +95,8 @@ impl Installer {
                 return Err(unavailable());
             }
             let Some(&(last, _)) = page.entries.last() else {
+                self.install_heads(root.record().root(), entries.iter())
+                    .await?;
                 let mark = Mark {
                     epoch: self.epoch,
                     applied: after,
@@ -127,8 +126,7 @@ impl Installer {
                 .buffer_unordered(TRANSFERS)
                 .try_collect::<()>()
                 .await?;
-            let chains = chains(page.entries.iter().map(|(_, entry)| entry));
-            self.install_heads(root.record().root(), chains).await?;
+            entries.extend(page.entries.into_iter().map(|(_, entry)| entry));
             after = last;
         }
     }
@@ -161,8 +159,8 @@ impl Installer {
             .buffer_unordered(TRANSFERS)
             .try_collect::<()>()
             .await?;
-        let chains = chains(batch.values().map(|accepted| &accepted.entry));
-        self.install_heads(root, chains).await
+        let entries = batch.values().map(|accepted| &accepted.entry);
+        self.install_heads(root, entries).await
     }
 
     async fn upload(&self, publication: &CoordinatedCapsulePublication, leaf: Bytes) -> Result<()> {
@@ -172,43 +170,16 @@ impl Installer {
         Ok(())
     }
 
-    /// Install the newest state of each ref. The origin must have every leaf.
+    /// Show successive entries at the origin, which must have every leaf.
     async fn install_heads(
         &mut self,
         root: &RepositoryRoot,
-        chains: BTreeMap<String, Vec<AcceptedRefHead>>,
+        entries: impl Iterator<Item = &Entry>,
     ) -> Result<()> {
-        if self.heads.len() > KNOWN_HEADS {
-            self.heads.clear();
-        }
-        let origin = &self.log.origin;
-        let work = chains
-            .into_iter()
-            .map(|(name, chain)| {
-                let known = self.heads.remove(&name);
-                async move {
-                    let installed = install_logged_head(origin, root, &chain, known).await?;
-                    Ok::<_, ReceiveError>((name, installed))
-                }
-            })
-            .collect::<Vec<_>>();
-        let installed = stream::iter(work)
-            .buffer_unordered(TRANSFERS)
-            .try_collect::<Vec<_>>()
-            .await?;
-        self.heads.extend(installed);
+        let entries = entries.map(|entry| &*entry.heads).collect::<Vec<_>>();
+        install_logged(&self.log.origin, root, &entries, &mut self.heads).await?;
         Ok(())
     }
-}
-
-/// Successive heads of each ref, in log order.
-fn chains<'a>(entries: impl Iterator<Item = &'a Entry>) -> BTreeMap<String, Vec<AcceptedRefHead>> {
-    let mut chains = BTreeMap::<String, Vec<AcceptedRefHead>>::new();
-    for head in entries.flat_map(|entry| &entry.heads) {
-        let name = head.head.ref_name().to_owned();
-        chains.entry(name).or_default().push(head.clone());
-    }
-    chains
 }
 
 /// Backoff between failed attempts to write the origin.
@@ -363,11 +334,13 @@ impl Worker {
                 if progress.closing {
                     return None;
                 }
-                if !progress.entries.is_empty() {
-                    return Some(Step::Install);
-                }
+                // Steady pushes always leave entries here, and maintenance waits
+                // for its rebase.
                 if progress.rebased < progress.roots {
                     return Some(Step::Rebase(progress.roots));
+                }
+                if !progress.entries.is_empty() {
+                    return Some(Step::Install);
                 }
             }
             tokio::select! {
@@ -426,13 +399,7 @@ impl Worker {
         while let Err(error) = self.installer.install(root, &batch).await {
             retry.pause(&self.installer, error).await?;
         }
-        let log = &self.installer.log;
-        for accepted in batch.values().filter(|accepted| accepted.entry.chunks > 0) {
-            let path = log
-                .origin
-                .capsule_path(&accepted.entry.publication.run_hash);
-            log.pending.remove(&path).await?;
-        }
+        self.installer.log.forget_leaves(batch.values()).await?;
         self.session.progress.send_modify(|progress| {
             for sequence in batch.keys() {
                 progress.entries.remove(sequence);

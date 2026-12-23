@@ -11,10 +11,11 @@ use std::{io::Read, sync::Arc, time::Duration};
 use axum::{
     Extension,
     body::{Body, Bytes},
-    extract::{FromRequest, Path, Query, Request, State, rejection::BytesRejection},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use bytes::BytesMut;
 use crab_read::{
     PackPlan, UploadPackRequest, capsule_protocol::CapsuleRepositoryView, native_fetch,
     plan_upload_pack, upload_pack_repository_options, upload_pack_wire as wire,
@@ -22,7 +23,10 @@ use crab_read::{
 use crab_remote_git::{RemoteGitRepository, RepositoryRefs};
 use futures_util::StreamExt;
 use serde::Deserialize;
-use tokio::io::AsyncWrite;
+use tokio::{
+    io::AsyncWrite,
+    sync::{Semaphore, SemaphorePermit},
+};
 use tokio_util::{
     io::ReaderStream,
     sync::{CancellationToken, DropGuard},
@@ -37,6 +41,8 @@ use crate::{
 // The stdio helper separately emits response-end packets for stateless-connect.
 
 pub(crate) const MAX_BODY_BYTES: usize = wire::MAX_REQUEST_BYTES + 4 * 65_536;
+/// Largest request body that may arrive without a slot. Few are larger.
+const SMALL_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GitError {
@@ -53,7 +59,7 @@ pub(crate) enum GitError {
     #[error("Git request body exceeded its deadline")]
     BodyTimeout,
     #[error("Git request body could not be read")]
-    Body(#[from] BytesRejection),
+    Body(#[source] axum::Error),
     #[error("Unsupported Git request content encoding")]
     Encoding,
     #[error("Git request body exceeds its decoded size limit")]
@@ -95,9 +101,6 @@ impl IntoResponse for GitError {
         if let Self::Service(crate::Error::Worker(error)) = &self {
             tracing::error!(error = %error, "Git repository maintenance task failed");
         }
-        if let Self::Body(error) = self {
-            return error.into_response();
-        }
         if matches!(
             self,
             Self::Remote(_) | Self::Read(_) | Self::Coordination(_)
@@ -116,6 +119,10 @@ impl IntoResponse for GitError {
                 "Git transfer was cancelled",
             ),
             Self::BodyTimeout => (StatusCode::REQUEST_TIMEOUT, "Git request body timed out"),
+            Self::Body(_) => (
+                StatusCode::BAD_REQUEST,
+                "Git request body could not be read",
+            ),
             Self::Encoding => (
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "Use identity or gzip content encoding",
@@ -250,19 +257,45 @@ pub(crate) async fn upload_pack(
     upload_pack_read(server, entry, headers, request, None).await
 }
 
-async fn acquire_discovery(
+/// Wait a moment for one of `slots`, since a burst of clones can fill them all.
+async fn acquire_slot<'a>(
     server: &Server,
-) -> Result<tokio::sync::SemaphorePermit<'_>, crate::transfer_admission::Error> {
+    slots: &'a Semaphore,
+) -> Result<SemaphorePermit<'a>, crate::transfer_admission::Error> {
     use crate::transfer_admission::{Error, INTERACTIVE_WAIT};
-    // A burst of clones can fill discovery before any pack is requested.
-    // Queue before buffering the body, keeping the same bound on active parsers.
     tokio::select! {
         biased;
         () = server.cancellation.cancelled() => Err(Error::Cancelled),
-        permit = tokio::time::timeout(INTERACTIVE_WAIT, server.git_discovery.acquire()) => {
+        permit = tokio::time::timeout(INTERACTIVE_WAIT, slots.acquire()) => {
             permit.map_err(|_| Error::Busy)?.map_err(|_| Error::Cancelled)
         }
     }
+}
+
+/// Read a request body, and hold a slot for a large one until the caller drops it.
+///
+/// Anyone who can read a repository can open a request and send nothing. Such a client
+/// must not keep others from listing refs, so a request takes its discovery slot only
+/// after its body arrived. The slots for large bodies bound their memory until then.
+async fn read_body(
+    server: &Server,
+    body: Body,
+) -> Result<(Bytes, Option<SemaphorePermit<'_>>), GitError> {
+    let mut chunks = body.into_data_stream();
+    let mut received = BytesMut::new();
+    let mut slot = None;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(GitError::Body)?;
+        let size = received.len() + chunk.len();
+        if size > MAX_BODY_BYTES {
+            return Err(GitError::BodyTooLarge);
+        }
+        if size > SMALL_BODY_BYTES && slot.is_none() {
+            slot = Some(acquire_slot(server, &server.git_bodies).await?);
+        }
+        received.extend_from_slice(&chunk);
+    }
+    Ok((received.freeze(), slot))
 }
 
 pub(crate) async fn upload_pack_read(
@@ -287,9 +320,6 @@ pub(crate) async fn upload_pack_read(
         .extensions()
         .get::<Arc<Admission>>()
         .and_then(|owner| owner.epoch_for(entry.id));
-    // Bound body buffering and decompression even before the command is known.
-    // Only fetch needs a transfer slot.
-    let discovery = acquire_discovery(&server).await?;
     let pinned_import = server
         .git_import
         .as_ref()
@@ -298,12 +328,17 @@ pub(crate) async fn upload_pack_read(
             crate::git_import::InternalGit::Fetch(grant) => Some(grant.capture()),
             crate::git_import::InternalGit::Receive(_) => None,
         });
-    let body = tokio::select! {
+    let body = read_body(&server, request.into_body());
+    let (body, slot) = tokio::select! {
         () = cancel.cancelled() => return Err(wire::WireError::Cancelled.into()),
-        result = tokio::time::timeout(Duration::from_secs(30), Bytes::from_request(request, &server)) => {
+        result = tokio::time::timeout(Duration::from_secs(30), body) => {
             result.map_err(|_| GitError::BodyTimeout)??
         }
     };
+    // Bound decompression and parsing before the command is known. Only a fetch
+    // needs a transfer slot.
+    let discovery = acquire_slot(&server, &server.git_discovery).await?;
+    drop(slot);
     let body = decode_body(&headers, body).await?;
     // remote-curl probes authorization before a chunked POST, omitting Git-Protocol.
     // Authenticate and check membership above, then acknowledge without opening storage.
@@ -380,7 +415,7 @@ async fn fetch(
     entry: Arc<crate::repository::Repository>,
     request: wire::FetchRequest,
     band: Option<u8>,
-    pinned_import: Option<(CapsuleRepositoryView, RemoteGitRepository)>,
+    pinned_import: Option<(Arc<CapsuleRepositoryView>, RemoteGitRepository)>,
     scope: Option<(String, gix_hash::ObjectId)>,
     guard: DropGuard,
 ) -> Result<Response, GitError> {

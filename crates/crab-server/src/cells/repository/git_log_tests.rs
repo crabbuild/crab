@@ -10,8 +10,8 @@ use crate::{
     cells::{
         MutationIdentity, RepositoryCell,
         repository::{
-            CreateIssueInput, ReplaceRepositoryLifecycle, ReplaceRepositoryLifecycleInput,
-            RepositoryAuthor, issues,
+            CreateIssueInput, ListDiscussions, ReplaceRepositoryLifecycle,
+            ReplaceRepositoryLifecycleInput, RepositoryAuthor, SearchInput, issues,
         },
     },
     server::Server,
@@ -524,18 +524,23 @@ async fn deliveries_and_issue_closures_commit_only_with_their_push() {
     let effects = async || {
         let deliveries = owner.read::<webhooks::View>(()).await.deliveries;
         let issue = owner.read::<issues::GetIssue>(1).await.unwrap();
-        (deliveries, issue.state)
+        let open = SearchInput {
+            query: Some("is:open".into()),
+            ..Default::default()
+        };
+        let open = owner.read::<ListDiscussions>(open).await;
+        (deliveries, issue.state, open.items.len())
     };
 
     let mut refused = push().await;
     refused.policy.rulesets += 1;
     assert_eq!(owner.append(refused).await, Outcome::Policy);
-    let (deliveries, state) = effects().await;
-    assert!(deliveries.is_empty() && state == 0);
+    let (deliveries, state, open) = effects().await;
+    assert!(deliveries.is_empty() && state == 0 && open == 1);
 
     let accepted = Outcome::Accepted { sequence: 1 };
     assert_eq!(owner.append(push().await).await, accepted);
-    let (deliveries, state) = effects().await;
+    let (deliveries, state, open) = effects().await;
     let [delivery] = deliveries.as_slice() else {
         panic!("expected one delivery");
     };
@@ -544,7 +549,7 @@ async fn deliveries_and_issue_closures_commit_only_with_their_push() {
     };
     // The delivery needs no receipt, which can expire before its last retry.
     assert_eq!(updates[0].after, Some(oid(1)));
-    assert_eq!(state, 1);
+    assert_eq!((state, open), (1, 0));
     fixtures::close(&owner._server).await;
 }
 

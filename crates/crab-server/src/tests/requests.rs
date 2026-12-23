@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use crab_read::capsule_protocol::CapsuleRepositoryCapture;
@@ -71,6 +72,13 @@ impl Requests {
     /// Stop reads of keys that contain `key` before they reach the bucket.
     pub(crate) fn hold_reads(&self, key: &'static str) {
         self.reads.send_replace(Some(key));
+    }
+
+    /// Wait for a request whose key contains `key`. Its hold stops it afterwards.
+    pub(crate) async fn arrival(&self, key: &str) {
+        while !self.take().iter().any(|(_, path)| path.contains(key)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     pub(crate) fn release(&self) {

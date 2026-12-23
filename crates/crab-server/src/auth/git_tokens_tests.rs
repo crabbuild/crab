@@ -353,8 +353,8 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
     }
     {
         use tower::ServiceExt as _;
-        // Discovery gates the body read. Transfer permits only apply once a
-        // complete command has been decoded as a fetch.
+        // Discovery gates decoding. Transfer permits only apply once a complete
+        // command has been decoded as a fetch.
         let discovery = &h.server.git_discovery;
         let _busy = discovery
             .try_acquire_many(discovery.available_permits() as u32)
@@ -373,11 +373,7 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
                 "application/x-git-upload-pack-request",
             )
             .header("git-protocol", "version=2")
-            .body(axum::body::Body::from_stream(
-                futures_util::stream::pending::<
-                    std::result::Result<axum::body::Bytes, std::io::Error>,
-                >(),
-            ))
+            .body(axum::body::Body::from("0000"))
             .unwrap();
         let response = tokio::time::timeout(
             crate::transfer_admission::INTERACTIVE_WAIT + Duration::from_secs(1),

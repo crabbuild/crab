@@ -1950,6 +1950,27 @@ impl CatalogStore {
         Ok(())
     }
 
+    /// Record `fork` as a public fork of `source`. Both must have ready Cells.
+    #[cfg(test)]
+    pub(crate) async fn link_public_fork(&self, source: Uuid, fork: Uuid) {
+        let (mut document, etag) = self.load().await.unwrap();
+        for record in &mut document.repositories {
+            if record.id == source || record.id == fork {
+                record.creation_visibility = visibility::Visibility::Public;
+                record.visibility = visibility::Setting {
+                    version: 1,
+                    value: visibility::Visibility::Public,
+                };
+            }
+            if record.id == fork {
+                record.forked_from = Some(source);
+            }
+        }
+        document.version += 1;
+        document.validate(&self.root).unwrap();
+        assert!(self.write_document(&document, etag).await.unwrap());
+    }
+
     #[cfg(test)]
     async fn store_fixture_audit(
         &self,

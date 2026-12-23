@@ -478,7 +478,8 @@ These are the cross-path rules. Read them before changing any owner above.
 - A direct publication, and every other writer that holds ref leases, starts with `fence::hold_refs` or `Fence::start_for`. Both settle the log first. Writing the origin beside an open session forks the ref chain.
 - Read refs, roots and leaves of a managed repository through `push_log.capture()` or its layout. The origin alone lacks accepted pushes until the worker installs them.
 - Only the owner shows an accepted push before the origin has it. Background work that acts on refs runs on the owner, through `Server::owned_repositories` or `local_repository_owner`. A handler that decides something from another repository's refs calls `Server::catch_up` on it first. Forks need neither: their pushes are direct and they open no session.
-- The push log worker never overwrites a head that it did not expect and never drops an accepted push. It keeps the entry and retries.
+- The push log worker never overwrites a head that it did not expect and never drops an accepted push. It keeps the entry and retries. Recovery reads every page of the log before it installs, because the origin can already show a head from any of them.
+- Pushes and reads of an open push log session continue one opened Git view. Take it from `PushLog::git_view` or `Turn::git_view`, and never change a view in place.
 - Direct Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
 - Their branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
 - Browser uploads stage large files through `git::lfs::upload_object` before `api/contents/` builds the pointers and tracking rules. Browser file reservations contain metadata only. Resolve uncertain publication from the original Git plan and committed transaction proof retained through GC. See [browser file command persistence](CELLAR.md#browser-file-command-persistence).
@@ -515,7 +516,7 @@ These are the cross-path rules. Read them before changing any owner above.
 
 - `git/receive/push_attribution.rs` records attribution under the ref and policy leases. It checks durable upstream Write access, including for private fork pushes.
 - The active auto-merge request follows a continuous chain from its saved ref version. Final merge publication revalidates that version while holding the comparison leases.
-- `api/pulls/branch_update/replacement.rs` holds both comparison tips and the new ref through the Cell mutation.
+- `api/pulls/branch_update/replacement.rs` holds both comparison tips and the new ref through the Cell mutation. If another node owns the upstream, it installs the upstream's accepted pushes first and holds only the storage leases.
 - The worker uses the standard merge admission and publication under the per-PR merge lease. FIFO queue entries share this worker.
 - The Cell assigns queue order per target branch. It admits tests within the configured build window and guards merge reservation for the first entry.
 - A merge-when-ready request waits outside the queue index. The worker rechecks its exact head and current eligibility under the ref and ruleset leases.

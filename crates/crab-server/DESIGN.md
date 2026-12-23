@@ -965,7 +965,7 @@ before the reply. Only Cellar's own durability remains.
 | Publication | Path |
 | --- | --- |
 | Git pushes that change one to eight branches or tags | Log |
-| Other ref namespaces, more than eight refs, the first branch of a repository | Direct |
+| Other ref namespaces, more than eight refs, ref names above 125 bytes, the first branch of a repository | Direct |
 | Merges, browser edits, ref APIs and S3 or Hub writes | Direct |
 | Forks, mirrors, imports and organizations under billing | Direct |
 | Deletions that retarget stacked pull requests, issue closures in other repositories | Direct |
@@ -984,10 +984,12 @@ it, or publishes directly too.
 | Each push locks its refs locally, in name order. Pushes that create refs also share a lock for names | Two pushes build on one head, or create `a` and `a/b` |
 | Receipt, webhooks, pull request updates, issue closures and push hints commit with the push | An acknowledged push loses its side effects |
 | The worker extends only the exact head that it expects | It overwrites a ref that something else moved |
+| The refs of one push become visible together at the origin | A reader rejects a capture that shows only some of them |
 | One GC pin covers the session. The worker checks both gates every ten seconds and ends the session if one is closed | A sweep deletes an accepted leaf, or never gets its turn |
 
 Maintenance waits for the log, works on object storage, then moves the live
-view to the root it published.
+view to the root it published. It takes one of the server's maintenance slots
+only once the wait is over, so a repository whose storage fails blocks no other.
 
 #### Read from the live view
 
@@ -999,6 +1001,11 @@ seconds after the last push or Git read.
 Each request proves the current owner before it reads. Only that owner can
 accept a push, so the view was complete when the proof was made. A node that
 lost the repository closes its view and forwards requests to the new owner.
+
+An open session also keeps the last opened Git view: pack locators, proofs of
+what each ref reaches, and the layers of the last checkpoint. The next push or
+fetch adds only the leaves that were accepted since. Its cost therefore does
+not grow with the number of pushes since the last checkpoint.
 
 GitHub names the repository of a GraphQL request in its body. The handler finds
 it there and forwards the request like any other. Forks take no logged pushes
@@ -1012,7 +1019,7 @@ lags until the worker has installed the push.
 | Work | How it sees every accepted push |
 | --- | --- |
 | Auto-merge, CI pipelines, table maintenance, browse and code indexes | Runs on the owner. Other nodes skip the repository |
-| Fork sync, new forks, copies between repositories, linked branches, dataset jobs, file deliveries, CI checkouts | Calls `Server::catch_up`, which has the owner install its accepted pushes first |
+| Fork sync, new forks, fork pull request updates, copies between repositories, linked branches, dataset jobs, file deliveries, CI checkouts | Calls `Server::catch_up`, which has the owner install its accepted pushes first |
 | Dashboards, workspace search and other lists over many repositories | Can lag. Nothing is decided from them |
 
 Catching up costs two requests between nodes and none to object storage. It
@@ -1038,7 +1045,7 @@ push that executed before the change can still appear shortly after it.
 | The Cell refuses an append | Nothing committed. The push is checked again and retried, or published directly |
 | An append gets no answer | The session ends. Its worker installs what committed, and the receipt answers the push |
 | Object storage fails after replies | Pushes keep committing until 128 pushes or 32 MiB wait for the worker. Later pushes then wait up to 30 seconds for room |
-| The owner stops or crashes | The next owner installs the rest from the Cell |
+| The owner stops or crashes | The next owner reads the whole log from the Cell, finds which of its heads the origin shows, and installs the rest |
 | A head differs from the log | The worker keeps the push, retries and logs it. It never drops an acknowledged push |
 
 A client that repeats the same request within an hour gets the original answer

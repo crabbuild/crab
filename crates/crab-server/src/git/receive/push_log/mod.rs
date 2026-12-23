@@ -146,14 +146,39 @@ struct Session {
     view: Mutex<Arc<CapsuleRepositoryCapture>>,
     /// Serializes replacements of `view`.
     swap: tokio::sync::Mutex<()>,
+    /// The latest Git view of `view`, which the next one continues.
+    git_view: tokio::sync::Mutex<Option<Opened>>,
     progress: watch::Sender<Progress>,
     /// The worker has stopped. `Live::epoch` tells whether the log is settled.
     closed: CancellationToken,
 }
 
+/// One Git view and the refs that it was opened for.
+#[derive(Clone)]
+struct Opened {
+    refs: Arc<CapsuleRepositoryCapture>,
+    view: Arc<CapsuleRepositoryView>,
+}
+
 impl Session {
     fn view(&self) -> Arc<CapsuleRepositoryCapture> {
         Arc::clone(&lock(&self.view))
+    }
+
+    /// Open the current refs with their history.
+    ///
+    /// This costs what was pushed since the previous call. A view opened from
+    /// nothing costs what the repository gathered since its last checkpoint.
+    async fn git_view(&self) -> crab_read::Result<Opened> {
+        let mut git_view = self.git_view.lock().await;
+        let refs = self.view();
+        // An opening that fails or is abandoned leaves nothing to continue.
+        let view = match git_view.take() {
+            Some(last) if Arc::ptr_eq(&last.refs, &refs) => last.view,
+            Some(last) => Arc::new(refs.git_view_after(&last.view, GIT_VIEW_LIMITS).await?),
+            None => Arc::new(refs.git_view(GIT_VIEW_LIMITS).await?),
+        };
+        Ok(git_view.insert(Opened { refs, view }).clone())
     }
 
     /// Admit one push, which then keeps the GC pin until it ends.
@@ -273,6 +298,15 @@ impl PushLog {
     /// Current refs and history of an open session. Without one, read the origin.
     pub(crate) fn capture(&self) -> Option<Arc<CapsuleRepositoryCapture>> {
         self.live.borrow().session.as_ref().map(|s| s.view())
+    }
+
+    /// The same refs with their history, for readers of `layout`.
+    pub(crate) async fn git_view(&self) -> crab_read::Result<Option<Arc<CapsuleRepositoryView>>> {
+        let session = self.live.borrow().session.clone();
+        Ok(match session {
+            Some(session) => Some(session.git_view().await?.view),
+            None => None,
+        })
     }
 
     /// Note a Git read, and open a session once reads become frequent.
@@ -396,9 +430,24 @@ impl PushLog {
             unsettled = std::mem::take(&mut live.unsettled);
         });
         for session in unsettled {
+            // The recovery above gave the origin what this session left behind.
+            let entries = session.progress.borrow().entries.clone();
+            self.forget_leaves(entries.values()).await?;
             session.pin.release().await;
         }
         Ok(gate)
+    }
+
+    /// Stop serving leaves from memory that the origin now has.
+    async fn forget_leaves(
+        &self,
+        accepted: impl Iterator<Item = &Arc<Accepted>>,
+    ) -> crab_storage::Result<()> {
+        for accepted in accepted.filter(|accepted| accepted.entry.chunks > 0) {
+            let run = &accepted.entry.publication.run_hash;
+            self.pending.remove(&self.origin.capsule_path(run)).await?;
+        }
+        Ok(())
     }
 
     /// Give the origin every accepted push before a publication writes it directly.
@@ -603,6 +652,7 @@ impl PushLog {
             turns: TaskTracker::new(),
             view: Mutex::new(Arc::new(view)),
             swap: tokio::sync::Mutex::default(),
+            git_view: tokio::sync::Mutex::default(),
             progress: watch::Sender::new(Progress {
                 applied: state.applied,
                 recorded: state.applied,
@@ -744,8 +794,11 @@ impl Turn {
         Arc::clone(&self.session.rules)
     }
 
-    pub(super) async fn git_view(&self) -> Result<CapsuleRepositoryView> {
-        Ok(self.view.git_view(GIT_VIEW_LIMITS).await?)
+    /// Build on the newest refs. The turn keeps those that it changes from moving.
+    pub(super) async fn git_view(&mut self) -> Result<Arc<CapsuleRepositoryView>> {
+        let opened = self.session.git_view().await?;
+        self.view = opened.refs;
+        Ok(opened.view)
     }
 
     /// Heads that the push extends. A ref without one builds on the root.

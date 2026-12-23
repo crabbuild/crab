@@ -10,6 +10,7 @@ use crate::cells::{
             self,
             transfer::publication::{self, Destination},
         },
+        search::index,
     },
 };
 use uuid::Uuid;
@@ -185,15 +186,18 @@ impl Mutation for Reserve {
 }
 
 /// Close the issues that a branch update names in the transaction that commits it.
+///
+/// Its other records need no discussion index, so dispatch leaves that to this.
 pub(in crate::cells::repository) fn close_committed(
     context: &mut Transaction<'_>,
     reservation: Reservation,
 ) -> Result<()> {
+    index::ensure_ready(context)?;
     let plan = reservation.publication.plan.clone();
     Reserve::execute(context, reservation)?;
     // Without an open issue there is no job, and this changes nothing.
     Resolve::execute(context, Resolution::Committed(plan))?;
-    Ok(())
+    index::flush(context)
 }
 
 pub(crate) struct Cross;

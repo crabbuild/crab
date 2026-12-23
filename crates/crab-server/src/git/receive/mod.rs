@@ -5,6 +5,7 @@ use std::{
 
 use axum::{
     Extension,
+    body::{BodyDataStream, Bytes},
     extract::{Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -39,9 +40,11 @@ mod validate;
 const MAX_BODY: u64 = 8 * 1024 * 1024 * 1024;
 /// Pack framing and per-object headers above a generated pack's object bytes.
 const GENERATED_PACK_OVERHEAD: u64 = 1024 * 1024;
-pub(crate) const INITIAL_RECEIVE_RESERVATION: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) const IMPORT_RECEIVE_INITIAL_RESERVATION: u64 = 64 * 1024 * 1024;
 pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(30 * 60);
+/// Longest pause within the body of a push. A client that stopped sending must not
+/// keep the slot and the disk space that other pushes need.
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const MAX_POINTER_DEPENDENCIES: usize = 1024;
 pub(crate) const READ_ONLY_MIRROR: &str =
     "This repository is a read-only mirror; its branches and tags follow the upstream";
@@ -75,6 +78,8 @@ pub(crate) enum ReceiveError {
     Staging(#[source] crate::local_disk::Error),
     #[error("receive body failed")]
     Body(#[from] axum::Error),
+    #[error("receive body stopped arriving")]
+    Stalled,
     #[error("receive temporary I/O failed")]
     Io(#[from] std::io::Error),
     #[error("receive worker failed")]
@@ -613,15 +618,16 @@ impl IntoResponse for ReceiveError {
             | Self::BranchChanged
             | Self::NativeRepeat(_)
             | Self::Direct => (StatusCode::CONFLICT, "Repository changed; retry"),
-            Self::PackWrite(crab_git::pack_writer::Error::Limit) => {
-                (StatusCode::PAYLOAD_TOO_LARGE, "Receive body exceeds 2 GiB")
-            }
             Self::PackWrite(crab_git::pack_writer::Error::Cancelled) => (
                 StatusCode::REQUEST_TIMEOUT,
                 "Receive cancelled or timed out",
             ),
-            Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "Receive body exceeds 8 GiB"),
-            Self::Cancelled | Self::Staging(crate::local_disk::Error::Cancelled) => (
+            Self::TooLarge | Self::PackWrite(crab_git::pack_writer::Error::Limit) => {
+                (StatusCode::PAYLOAD_TOO_LARGE, "Receive body exceeds 8 GiB")
+            }
+            Self::Cancelled
+            | Self::Stalled
+            | Self::Staging(crate::local_disk::Error::Cancelled) => (
                 StatusCode::REQUEST_TIMEOUT,
                 "Receive cancelled or timed out",
             ),
@@ -674,7 +680,7 @@ pub(crate) async fn advertise(
     if entry.mirror.is_some() {
         return Err(ReceiveError::RefRule(READ_ONLY_MIRROR));
     }
-    let _permit = super::acquire_discovery(server).await?;
+    let _permit = super::acquire_slot(server, &server.git_discovery).await?;
     if let Some(grant) = principal.import_grant()
         && !grant.active(server).await
     {
@@ -761,7 +767,7 @@ pub(crate) async fn receive(
                 Some(size) if size > MAX_BODY => return Err(ReceiveError::TooLarge),
                 Some(size) => size,
                 None if internal_import => IMPORT_RECEIVE_INITIAL_RESERVATION,
-                None => INITIAL_RECEIVE_RESERVATION,
+                None => crate::local_disk::RESERVATION_GROWTH,
             };
             let directory = worker_server
                 .stage_upload(&entry, reserved, &worker_cancel)
@@ -772,15 +778,7 @@ pub(crate) async fn receive(
             let mut body_hasher = blake3::Hasher::new_derive_key("crab http receive body v1");
             let started = Instant::now();
             let mut size = 0_u64;
-            loop {
-                let chunk = tokio::select! {
-                    () = worker_cancel.cancelled() => return Err(ReceiveError::Cancelled),
-                    chunk = stream.next() => chunk,
-                };
-                let Some(chunk) = chunk else {
-                    break;
-                };
-                let chunk = chunk?;
+            while let Some(chunk) = next_chunk(&mut stream, &worker_cancel).await? {
                 size = size
                     .checked_add(chunk.len() as u64)
                     .filter(|size| *size <= MAX_BODY)
@@ -851,6 +849,19 @@ pub(crate) async fn receive(
     };
     let waiting = async { received.await.is_ok() };
     Ok(super::keepalive::reply(work, waiting, super::keepalive::DATA, headers).await)
+}
+
+async fn next_chunk(
+    body: &mut BodyDataStream,
+    cancel: &CancellationToken,
+) -> Result<Option<Bytes>> {
+    tokio::select! {
+        () = cancel.cancelled() => Err(ReceiveError::Cancelled),
+        chunk = tokio::time::timeout(BODY_IDLE_TIMEOUT, body.next()) => {
+            let chunk = chunk.map_err(|_| ReceiveError::Stalled)?;
+            Ok(chunk.transpose()?)
+        }
+    }
 }
 
 fn check_cancelled(cancel: &CancellationToken) -> Result<()> {

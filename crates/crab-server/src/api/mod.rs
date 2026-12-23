@@ -507,6 +507,7 @@ async fn read_once(
         };
         let timer = Instant::now();
         let payload = if let Some(source) = upstream {
+            server.catch_up(&source).await?;
             let opened_source = source.revalidate(server, &cancellation).await?;
             let comparison = if matches!(action, Action::Commits) {
                 query::fork_commits(repository, &opened_source.git, params, &page, &cancellation).await

@@ -51,6 +51,20 @@ fn scratch_failures_keep_their_http_classification_through_io_wrappers() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_push_ends_when_its_client_stops_sending() {
+    use futures_util::StreamExt as _;
+    let part = axum::body::Bytes::from_static(b"part");
+    let sent = futures_util::stream::iter([Ok::<_, std::io::Error>(part.clone())]);
+    let body = axum::body::Body::from_stream(sent.chain(futures_util::stream::pending()));
+    let mut body = body.into_data_stream();
+    let cancel = CancellationToken::new();
+    let received = super::next_chunk(&mut body, &cancel).await.unwrap();
+    assert_eq!(received, Some(part));
+    let stalled = super::next_chunk(&mut body, &cancel).await;
+    assert!(matches!(stalled, Err(super::ReceiveError::Stalled)));
+}
+
 #[tokio::test]
 async fn disconnected_receive_drains_intake_and_returns_transfer_capacity() {
     use axum::body::Body;
@@ -75,7 +89,7 @@ async fn disconnected_receive_drains_intake_and_returns_transfer_capacity() {
     .await
     .unwrap();
     assert_eq!(server.receive_admission.available_permits(), 3);
-    assert_eq!(server.local_staging.available_mebibytes(), 6 * 1024);
+    assert_eq!(server.local_staging.available_mebibytes(), 8 * 1024 - 256);
     client.abort();
     let _ = client.await;
     server.receives.close();

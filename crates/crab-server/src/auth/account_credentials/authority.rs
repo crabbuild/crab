@@ -74,6 +74,10 @@ impl Authentication {
                 continue;
             }
             if primary.phase != CredentialRequestState::Active {
+                if primary.phase == CredentialRequestState::Revoked {
+                    // Another replica may have revoked it a moment ago.
+                    primary.family.revocation_settled().await;
+                }
                 return Ok(AccountCredentialRequestStatus {
                     request_id: input.request_id,
                     credential_id: id,

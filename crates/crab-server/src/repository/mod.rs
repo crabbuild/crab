@@ -12,6 +12,7 @@ use crate::{
     RepositoryConfig, Result, cells::repository::projection::SourceIdentity,
     git::receive::push_log::PushLog, server::Server,
 };
+use crab_read::capsule_protocol::CapsuleRepositoryView;
 use crab_remote_git::{RemoteGitRepository, RepositoryIdentity, RepositoryOptions};
 use crab_storage::{Store, StoreLayout};
 use std::{
@@ -63,7 +64,7 @@ impl<T> PendingCapture<T> {
     async fn capture(
         &self,
         wait: Duration,
-        read: impl Future<Output = Result<T>>,
+        read: impl Future<Output = Result<Arc<T>>>,
     ) -> Result<Arc<T>> {
         let group = self.0.lock().await.get_or_insert_with(Arc::default).clone();
         group
@@ -84,7 +85,7 @@ impl<T> PendingCapture<T> {
                         *pending = None;
                     }
                 }
-                read.await.map(Arc::new)
+                read.await
             })
             .await
             .cloned()
@@ -112,7 +113,7 @@ pub(crate) struct Repository {
     edge_reads: Option<EdgeReads>,
     pub(crate) identity: RepositoryIdentity,
     pending_advertisement: PendingCapture<crab_remote_git::RepositoryRefs>,
-    pending_push: PendingCapture<crab_read::capsule_protocol::CapsuleRepositoryView>,
+    pending_push: PendingCapture<CapsuleRepositoryView>,
     pub(crate) git_publication: Mutex<()>,
     pub(crate) retired_git_pin: tokio::sync::watch::Sender<Option<Uuid>>,
     pub(crate) git_activations: crab_metadata::capsule_protocol::CommittedActivations,
@@ -166,7 +167,7 @@ struct PinnedRepository {
     // Captured view retained until its state has path state, the last derived
     // index. Earlier index publications at the same state reuse it instead of
     // repeating capture and visibility validation for every reopen.
-    view: Option<crab_read::capsule_protocol::CapsuleRepositoryView>,
+    view: Option<CapsuleRepositoryView>,
     opened: BrowseRepository,
 }
 
@@ -439,14 +440,13 @@ impl Repository {
         // A poll can reap a finished job between pushes. It must respect the
         // same deadline as the next push or it can restart the whole build.
         let delayed = state.next_move.filter(|at| *at > now && !checkpoint);
-        let (permit, wake, wait) = if delayed.is_some() {
+        let (wake, wait) = if delayed.is_some() {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            (None, Some(tx), Some(rx))
+            (Some(tx), Some(rx))
+        } else if server.maintenance_admission.available_permits() == 0 {
+            return Ok(MaintenanceSchedule::Deferred);
         } else {
-            let Ok(permit) = server.maintenance_admission.clone().try_acquire_owned() else {
-                return Ok(MaintenanceSchedule::Deferred);
-            };
-            (Some(permit), None, None)
+            (None, None)
         };
         let cancel = server.cancellation.clone();
         let probes = self.browse_probes.clone();
@@ -454,7 +454,6 @@ impl Repository {
         let maintenance = maintenance::run(
             self.layout.clone(),
             Arc::clone(&server.maintenance_admission),
-            permit,
             cancel.clone(),
             maintenance::Pass::BackgroundMaintenance,
             crate::billing::root_transitions::observer(server, self)?,
@@ -482,7 +481,8 @@ impl Repository {
                     }
                 }
                 // This pass reads the origin, so the push that scheduled it must
-                // be there first.
+                // be there first. One stuck repository would block the others if
+                // it held a permit meanwhile.
                 tokio::select! {
                     () = cancel.cancelled() => return Err(maintenance::Error::Cancelled),
                     () = push_log.flushed() => {},
@@ -506,7 +506,6 @@ impl Repository {
         crate::repository::maintenance::run(
             self.layout.clone(),
             Arc::clone(&server.maintenance_admission),
-            None,
             cancellation.clone(),
             crate::repository::maintenance::Pass::ForegroundCheckpoint,
             crate::billing::root_transitions::observer(server, self)?,
@@ -537,9 +536,7 @@ impl Repository {
     }
 
     #[cfg(test)]
-    pub(crate) async fn open_view(
-        &self,
-    ) -> Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
+    pub(crate) async fn open_view(&self) -> Result<CapsuleRepositoryView> {
         crab_read::capsule_protocol::open_view(
             &self.layout,
             crab_read::capsule_protocol::CapsuleReadLimits {
@@ -591,22 +588,21 @@ impl Repository {
         self.pending_advertisement
             .capture(Duration::ZERO, async {
                 let view = self.open_ref_view().await?;
-                Ok(crab_remote_git::RepositoryRefs::from_maps(
+                let refs = crab_remote_git::RepositoryRefs::from_maps(
                     view.head(),
                     view.refs(),
                     view.peeled_refs(),
-                )?)
+                )?;
+                Ok(Arc::new(refs))
             })
             .await
     }
 
-    pub(crate) async fn push_view(
-        &self,
-    ) -> Result<Arc<crab_read::capsule_protocol::CapsuleRepositoryView>> {
+    pub(crate) async fn push_view(&self) -> Result<Arc<CapsuleRepositoryView>> {
         // Every caller already holds its own ref lease and GC admission.
         // Only wait for siblings while multiple native pushes are preparing.
         if !self.git_batches.has_peers() {
-            return self.open_git_view().await.map(Arc::new);
+            return self.open_git_view().await;
         }
         self.pending_push
             .capture(Duration::from_millis(3), self.open_git_view())
@@ -655,18 +651,12 @@ impl Repository {
         Ok(root.record().root().head().to_owned())
     }
 
-    pub(crate) async fn open_git_view(
-        &self,
-    ) -> Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
-        self.open_git_view_in(&self.layout).await
-    }
-
-    async fn open_git_view_in(
-        &self,
-        layout: &StoreLayout<Store>,
-    ) -> Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
-        let capture = self.capture(layout).await?;
-        Ok(capture.git_view(GIT_VIEW_LIMITS).await?)
+    pub(crate) async fn open_git_view(&self) -> Result<Arc<CapsuleRepositoryView>> {
+        if let Some(view) = self.push_log.git_view().await? {
+            return Ok(view);
+        }
+        let capture = self.capture(&self.layout).await?;
+        Ok(Arc::new(capture.git_view(GIT_VIEW_LIMITS).await?))
     }
 
     pub(crate) async fn open_capsule_repository(
@@ -674,12 +664,13 @@ impl Repository {
         server: &Server,
         options: RepositoryOptions,
         cancellation: &CancellationToken,
-    ) -> Result<(
-        crab_read::capsule_protocol::CapsuleRepositoryView,
-        RemoteGitRepository,
-    )> {
-        self.open_capsule(&self.layout, &self.identity, server, options, cancellation)
-            .await
+    ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
+        let view = self.open_git_view().await?;
+        let (layout, identity) = (&self.layout, &self.identity);
+        let repository =
+            Self::repository_for_view(&view, layout, identity, server, options, cancellation)
+                .await?;
+        Ok((view, repository))
     }
 
     pub(crate) async fn open_capsule_read_repository(
@@ -687,32 +678,15 @@ impl Repository {
         server: &Server,
         options: RepositoryOptions,
         cancellation: &CancellationToken,
-    ) -> Result<(
-        crab_read::capsule_protocol::CapsuleRepositoryView,
-        RemoteGitRepository,
-    )> {
-        let (layout, identity) = self
-            .edge_reads
-            .as_ref()
-            .map_or((&self.layout, &self.identity), |reader| {
-                (&reader.layout, &reader.identity)
-            });
-        self.open_capsule(layout, identity, server, options, cancellation)
-            .await
-    }
-
-    async fn open_capsule(
-        &self,
-        layout: &StoreLayout<Store>,
-        identity: &RepositoryIdentity,
-        server: &Server,
-        options: RepositoryOptions,
-        cancellation: &CancellationToken,
-    ) -> Result<(
-        crab_read::capsule_protocol::CapsuleRepositoryView,
-        RemoteGitRepository,
-    )> {
-        let view = self.open_git_view_in(layout).await?;
+    ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
+        let Some(reader) = &self.edge_reads else {
+            return self
+                .open_capsule_repository(server, options, cancellation)
+                .await;
+        };
+        let (layout, identity) = (&reader.layout, &reader.identity);
+        let capture = self.capture(layout).await?;
+        let view = Arc::new(capture.git_view(GIT_VIEW_LIMITS).await?);
         let repository =
             Self::repository_for_view(&view, layout, identity, server, options, cancellation)
                 .await?;
@@ -720,7 +694,7 @@ impl Repository {
     }
 
     pub(crate) async fn repository_for_view(
-        view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+        view: &CapsuleRepositoryView,
         layout: &StoreLayout<Store>,
         identity: &RepositoryIdentity,
         server: &Server,
@@ -922,7 +896,7 @@ impl Repository {
     }
 
     async fn open_browse(
-        view: crab_read::capsule_protocol::CapsuleRepositoryView,
+        view: CapsuleRepositoryView,
         layout: &StoreLayout<Store>,
         identity: &RepositoryIdentity,
         server: &Server,

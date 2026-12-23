@@ -157,7 +157,7 @@ async fn stage_branch_pack(
 ) -> Result<(
     crate::local_disk::StagingDirectory,
     BufReader<std::fs::File>,
-    crab_read::capsule_protocol::CapsuleRepositoryView,
+    Arc<crab_read::capsule_protocol::CapsuleRepositoryView>,
 )> {
     let (view, git) = source
         .open_capsule_repository(server, upload_pack_repository_options()?, cancel)

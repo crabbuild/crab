@@ -9,6 +9,8 @@ const FILE_DESCRIPTOR_RESERVE_MINIMUM: usize = 128;
 // A projection may hold hydration buffers, verified chunks, selected
 // Parquet data and decoded values until its reader and decoder finish.
 const DATASET_PROJECTION_MEMORY_BYTES: u64 = 512 * MIB;
+// Room to receive one large push and prepare its pack.
+const MIN_LOCAL_DISK_BYTES: u64 = 2 * GIB;
 // A transfer may hold an object plan, pack indexes and decoded objects.
 const TRANSFER_MEMORY_BYTES: u64 = 256 * MIB;
 
@@ -38,7 +40,7 @@ impl CellRuntimeBudget {
         // transfers on small volumes. Per-transfer reservations enforce capacity.
         let disk_reserve_bytes = (resources.free_disk_bytes / 5).max(GIB);
         let local_disk_bytes = resources.free_disk_bytes.saturating_sub(disk_reserve_bytes);
-        if local_disk_bytes < crate::git::receive::INITIAL_RECEIVE_RESERVATION {
+        if local_disk_bytes < MIN_LOCAL_DISK_BYTES {
             return Err(crate::Error::Config(
                 "local staging requires capacity for one Git receive",
             ));
@@ -72,7 +74,7 @@ impl CellRuntimeBudget {
             return 0;
         }
         // Preserve admission for one Git receive on small volumes.
-        let spare = self.local_disk_bytes - crate::git::receive::INITIAL_RECEIVE_RESERVATION;
+        let spare = self.local_disk_bytes - MIN_LOCAL_DISK_BYTES;
         (spare / 16).min(512 * MIB)
     }
 

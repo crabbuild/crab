@@ -9,7 +9,7 @@
 mod collaboration;
 mod discovery;
 mod graphql;
-mod ids;
+pub(crate) mod ids;
 mod native;
 mod objects;
 mod planning;
@@ -279,26 +279,30 @@ struct GraphqlBody {
 /// The repository that a GraphQL request reads or changes.
 ///
 /// GitHub names it in the request body, so the shared boundary cannot route by it.
-fn target(server: &Server, schema: &graphql::Schema, request: &graphql::Request) -> Option<Uuid> {
-    let node = |id: &Value| NodeId::decode(id.as_str()?)?.repository();
-    let find = |(name, arguments): (String, Map<String, Value>)| match name.as_str() {
+fn target(server: &Server, request: &graphql::Request) -> Option<Uuid> {
+    // Looking for the owner of an ID creates its Cell, so pass on known ones only.
+    let node = |id: graphql::Argument<'_>| {
+        let id = NodeId::decode(id.text()?)?.repository()?;
+        Some(server.repositories.by_id(id)?.id)
+    };
+    graphql::find_root(request, |field| match field.name {
         "repository" => {
-            let text = |key: &str| Some(arguments.get(key)?.as_str()?.to_owned());
+            let text = |name| Some(field.argument(name)?.text()?.to_owned());
             let repository = server.repositories.get(&(text("owner")?, text("name")?))?;
             Some(repository.id)
         }
-        "node" => node(arguments.get("id")?),
-        "nodes" => arguments.get("ids")?.as_array()?.iter().find_map(node),
+        "node" => node(field.argument("id")?),
+        "nodes" => {
+            let ids = field.argument("ids")?.items(objects::MAX_PAGE);
+            ids.into_iter().find_map(node)
+        }
         _ => {
-            let input = arguments.get("input")?;
+            let input = field.argument("input")?;
             MUTATION_TARGETS
                 .iter()
-                .find_map(|key| node(input.get(key)?))
+                .find_map(|key| node(input.field(key)?))
         }
-    };
-    graphql::root_fields(schema, request)
-        .into_iter()
-        .find_map(find)
+    })
 }
 
 async fn graphql(
@@ -335,7 +339,7 @@ async fn graphql(
         variables: input.variables.unwrap_or_default(),
     };
     // Only the owner shows a push at once, and only the owner may publish.
-    let target = target(&server, schema, &request);
+    let target = target(&server, &request);
     let http = Request::from_parts(parts, body.into());
     if target.is_none() && owner::is_forwarded(&http) {
         // This replica has not loaded the repository yet.

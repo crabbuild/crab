@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader},
     sync::{Arc, Mutex},
@@ -77,12 +78,21 @@ fn is_branch_update(updates: &[crab_git::receive_plan::RefUpdate]) -> bool {
         && update.old.is_some() && update.new.is_some())
 }
 
+/// Longest ref name whose head every storage provider can hold. That object is
+/// named after the ref in hexadecimal, and some providers stop at 255 bytes.
+const MAX_LOGGED_NAME: usize = (255 - ".json".len()) / 2;
+
 /// Whether one owner's push log can commit these updates together.
+///
+/// The origin must be able to take whatever the log accepts. The direct path tells
+/// the client if it cannot.
 fn fits_push_log(updates: &[crab_git::receive_plan::RefUpdate]) -> bool {
     (1..=crate::cells::repository::git_log::MAX_REFS).contains(&updates.len())
-        && updates
-            .iter()
-            .all(|update| webhooks::is_public_ref(&update.name) && update.old != update.new)
+        && updates.iter().all(|update| {
+            webhooks::is_public_ref(&update.name)
+                && update.name.len() <= MAX_LOGGED_NAME
+                && update.old != update.new
+        })
 }
 
 fn native_plan_id(
@@ -166,7 +176,7 @@ impl Publication {
 pub(super) struct PackPublication {
     pub source_view: Option<(
         uuid::Uuid,
-        crab_read::capsule_protocol::CapsuleRepositoryView,
+        Arc<crab_read::capsule_protocol::CapsuleRepositoryView>,
     )>,
     pub visibility_base: Option<(String, gix_hash::ObjectId)>,
     pub kind: Publication,
@@ -177,7 +187,7 @@ pub(super) struct PackPublication {
 struct ReceiveInput {
     source_view: Option<(
         uuid::Uuid,
-        crab_read::capsule_protocol::CapsuleRepositoryView,
+        Arc<crab_read::capsule_protocol::CapsuleRepositoryView>,
     )>,
     pack: Option<BufReader<std::fs::File>>,
     plan_id: Option<String>,
@@ -652,7 +662,7 @@ async fn run_request(
             if consider_repeat {
                 require_fresh_native_attempt(&entry, &request).await?;
             }
-            let trigger = direct_maintenance(&entry, &request.updates);
+            let trigger = maintenance_after(&entry, &request.updates);
             return report_committed(server, &entry, &request, Some(trigger)).await;
         }
         match crate::api::stacked_pulls::native::plan(server, &entry, &request.updates, plan).await
@@ -715,7 +725,7 @@ async fn run_request(
         return match published.await {
             Ok(bytes) => Ok(bytes),
             // The log's rules can be older than a change that allows this push.
-            Err(ReceiveError::Protected | ReceiveError::RefRule(_))
+            Err(ReceiveError::Protected | ReceiveError::RefRule(_) | ReceiveError::Graph(_))
                 if settings::load_ref_policy(server, &entry).await?.version() != version =>
             {
                 Err(ReceiveError::Direct)
@@ -953,32 +963,48 @@ async fn run_request(
     }
 }
 
+/// Tell Git why its push was refused. Errors that prove no refusal pass through.
 fn report_rejection(
     request: &receive_wire::ReceiveRequest,
     error: ReceiveError,
 ) -> Result<Vec<u8>> {
-    let reason = match &error {
-        ReceiveError::Protected => Some("protected branch requires a pull request"),
-        ReceiveError::RefRule(message) => Some(*message),
-        ReceiveError::Settings(error) => match error.as_ref() {
-            crate::app::Error::StackedDeletionBlocked(message) => Some(*message),
+    use crab_git::receive_plan::ReceivePlanError;
+
+    if !request.report_status || error.staging_status().is_some() {
+        return Err(error);
+    }
+    let mut unpack = None;
+    let reason: Cow<'_, str> = match &error {
+        ReceiveError::Protected => "protected branch requires a pull request".into(),
+        ReceiveError::RefRule(message) => (*message).into(),
+        ReceiveError::Pack(_) => {
+            unpack = Some("incoming pack rejected");
+            "incoming refs or graph rejected".into()
+        }
+        ReceiveError::Graph(ReceivePlanError::Subtree { source }) => source.to_string().into(),
+        ReceiveError::Graph(ReceivePlanError::Ref { reason, .. }) => (*reason).into(),
+        ReceiveError::Graph(ReceivePlanError::NonFastForward { .. }) => {
+            "non-fast-forward update rejected by ref policy".into()
+        }
+        ReceiveError::Graph(_) | ReceiveError::Request(_) => {
+            "incoming refs or graph rejected".into()
+        }
+        ReceiveError::Settings(cause) => match cause.as_ref() {
+            crate::app::Error::StackedDeletionBlocked(message) => (*message).into(),
             crate::app::Error::PullBranchInUse => {
-                Some("an open pull request still uses the branch")
+                "an open pull request still uses the branch".into()
             }
             crate::app::Error::PullBranchChanged => {
-                Some("the stacked pull requests changed; retry the push")
+                "the stacked pull requests changed; retry the push".into()
             }
-            _ => None,
+            _ => return Err(error),
         },
-        _ => None,
+        _ => return Err(error),
     };
-    if let Some(reason) = reason.filter(|_| request.report_status) {
-        let mut bytes = Vec::new();
-        receive_wire::report(&mut bytes, &request.updates, None, Some(reason))?;
-        Ok(bytes)
-    } else {
-        Err(error)
-    }
+    tracing::warn!(?error, "Git push refused");
+    let mut bytes = Vec::new();
+    receive_wire::report(&mut bytes, &request.updates, unpack, Some(&reason))?;
+    Ok(bytes)
 }
 
 fn sends_publication_webhook(
@@ -1170,7 +1196,7 @@ async fn publish_attempt(
     entry: &Repository,
     request: &receive_wire::ReceiveRequest,
     input: ReceiveInput,
-    attempt: PublishAttempt<'_>,
+    mut attempt: PublishAttempt<'_>,
     writers: &GcWriters,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
@@ -1186,12 +1212,12 @@ async fn publish_attempt(
         return Ok(vec![]);
     }
     let defer_readiness = input.defer_readiness;
-    let mut view = if let Some(turn) = &attempt.log {
-        Arc::new(turn.git_view().await?)
+    let mut view = if let Some(turn) = &mut attempt.log {
+        turn.git_view().await?
     } else if attempt.batch.is_some() {
         entry.push_view().await?
     } else {
-        Arc::new(entry.open_git_view().await?)
+        entry.open_git_view().await?
     };
     view.root().root().require_current_format()?;
     let logged = attempt.log.is_some();
@@ -1205,7 +1231,7 @@ async fn publish_attempt(
         })
         && committed_request(server, entry, &request.updates, plan).await?
     {
-        let trigger = direct_maintenance(entry, &request.updates);
+        let trigger = maintenance_after(entry, &request.updates);
         return report_committed(server, entry, request, Some(trigger)).await;
     }
     // Maintenance checkpoints a logged branch long before one checkpoint can no
@@ -1227,7 +1253,7 @@ async fn publish_attempt(
             break;
         }
         entry.checkpoint_now(server, cancel).await?;
-        view = Arc::new(entry.open_git_view().await?);
+        view = entry.open_git_view().await?;
     }
     if is_full(&view) {
         return Err(crab_write::WriteError::Internal(
@@ -1542,33 +1568,9 @@ async fn publish_attempt(
     .map_err(validate::map_error)
     {
         Ok(prepared) => prepared,
-        Err(
-            error @ (ReceiveError::Pack(_) | ReceiveError::Graph(_) | ReceiveError::Request(_)),
-        ) if request.report_status && error.staging_status().is_none() => {
-            tracing::warn!(error = ?error, "Git receive validation rejected");
-            let mut bytes = Vec::new();
-            let unpack = matches!(error, ReceiveError::Pack(_)).then_some("incoming pack rejected");
-            let reason = match &error {
-                ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::Subtree {
-                    source,
-                }) => {
-                    let message = source.to_string();
-                    receive_wire::report(&mut bytes, &request.updates, unpack, Some(&message))?;
-                    return Ok(bytes);
-                }
-                ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::Ref {
-                    reason,
-                    ..
-                }) => *reason,
-                ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::NonFastForward {
-                    ..
-                }) => "non-fast-forward update rejected by ref policy",
-                _ => "incoming refs or graph rejected",
-            };
-            receive_wire::report(&mut bytes, &request.updates, unpack, Some(reason))?;
-            return Ok(bytes);
-        }
-        Err(error) => return Err(error),
+        // The caller first checks that the log's rules are current.
+        Err(error) if logged => return Err(error),
+        Err(error) => return report_rejection(request, error),
     };
     let prepared = match &input.publication {
         Publication::FileCommand(file) => prepared
@@ -1722,19 +1724,17 @@ async fn publish_attempt(
         // transport loss, but an absent receipt is not proof of rejection.
         return Err(ReceiveError::Write(*source));
     }
+    let urgent = logged
+        && request
+            .updates
+            .iter()
+            .any(|update| view.ref_capsule_count(&update.name) + 1 >= LOGGED_CHECKPOINT);
     let trigger = if defer_readiness {
         None
-    } else if logged {
-        let mut updates = request.updates.iter();
-        let urgent =
-            updates.any(|update| view.ref_capsule_count(&update.name) + 1 >= LOGGED_CHECKPOINT);
-        Some(if urgent {
-            MaintenanceTrigger::Checkpoint
-        } else {
-            MaintenanceTrigger::BranchMove
-        })
+    } else if urgent {
+        Some(MaintenanceTrigger::Checkpoint)
     } else {
-        Some(direct_maintenance(entry, &request.updates))
+        Some(maintenance_after(entry, &request.updates))
     };
     let bytes = report_committed(server, entry, request, trigger).await?;
     // Imports, cross-repository copies and initial HEAD retargets can
@@ -1767,12 +1767,12 @@ async fn recover_native_plan(
         require_fresh_native_attempt(entry, request).await?;
     }
     let trigger = (!matches!(recovery, Recovery::DeferReadiness))
-        .then(|| direct_maintenance(entry, &request.updates));
+        .then(|| maintenance_after(entry, &request.updates));
     report_committed(server, entry, request, trigger).await
 }
 
-/// Maintenance that a publication at the origin needs.
-fn direct_maintenance<'a>(
+/// Maintenance that a publication of these refs needs.
+fn maintenance_after<'a>(
     entry: &Repository,
     updates: &[crab_git::receive_plan::RefUpdate],
 ) -> MaintenanceTrigger<'a> {
