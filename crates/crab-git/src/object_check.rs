@@ -121,8 +121,9 @@ impl Node {
         self.entries.iter()
     }
 
-    pub(crate) fn entry_count(&self) -> usize {
-        self.entries.entries.len()
+    /// Number of [`Self::links`] and gitlinks, which bounds the work on this object.
+    pub(crate) fn link_count(&self) -> usize {
+        self.links.len() + self.entries.entries.len()
     }
 
     /// Approximate memory that retaining this object takes.

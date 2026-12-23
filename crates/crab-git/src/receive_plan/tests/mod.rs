@@ -533,6 +533,26 @@ fn validation_budgets_and_cancellation_fail_before_publication() {
 }
 
 #[test]
+fn a_commit_that_repeats_its_parent_pays_for_every_link() {
+    let (mut source, old, root) = base();
+    source.trusted = true;
+    let body = commit(root, &vec![old; graph_limits().max_graph_steps], "next");
+    let new = object_id(Kind::Commit, &body);
+    assert!(matches!(
+        validate(
+            &incoming(&[(Kind::Commit, body)]),
+            &BTreeMap::new(),
+            &[update("refs/heads/main", None, Some(new))],
+            policy,
+            &mut source,
+            graph_limits(),
+            || false
+        ),
+        Err(ReceivePlanError::Limit("graph steps"))
+    ));
+}
+
+#[test]
 fn changed_paths_include_intermediate_commits_even_when_the_tip_reverts() {
     let original = b"original".to_vec();
     let changed = b"changed".to_vec();

@@ -414,11 +414,22 @@ fn received_frontier_stops_at_committed_commits() {
         (old, BTreeSet::from([old])),
     ] {
         assert_eq!(
-            ReceivedGraph::new(&incoming).frontier(tip).unwrap(),
+            ReceivedGraph::new(&incoming)
+                .frontier(tip, 100, || false)
+                .unwrap(),
             expected,
             "{tip}"
         );
     }
+    let graph = ReceivedGraph::new(&incoming);
+    assert!(matches!(
+        graph.frontier(tagged, 5, || false),
+        Err(ReceivePlanError::Limit("graph steps"))
+    ));
+    assert!(matches!(
+        graph.frontier(tagged, 100, || true),
+        Err(ReceivePlanError::Cancelled)
+    ));
 }
 
 #[test]

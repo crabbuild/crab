@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{BufRead, BufReader},
     path::PathBuf,
@@ -966,30 +966,54 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 /// Objects per visibility question. Each one keeps its pages in memory.
 const QUESTION: usize = 64 * 1024;
 
+/// Checkpoint closures that one question reads by page. A repository can have
+/// thousands of refs, so a longer question reads the whole checkpoint instead.
+const PAGED_CLOSURES: usize = 64;
+
 struct Source<'a> {
     operation: &'a OperationContext,
     literals: BTreeMap<String, u64>,
     /// Closures of exactly the refs in `base`, or `None` without any.
     proof: Option<VisibilityReconciliation>,
     base: &'a BTreeMap<String, ObjectId>,
+    /// One ref for each tip.
+    tips: HashMap<ObjectId, &'a str>,
+    /// Refs that most likely reach what this push builds on.
+    likely: Vec<&'a str>,
     /// Whether a ref reaches each object that was asked about.
     visible: HashMap<ObjectId, bool>,
-    /// Tips of current branches, whose kind needs no lookup.
-    commits: HashSet<ObjectId>,
     prior: Option<(String, ObjectId)>,
     inspect_visible_tip: Option<ObjectId>,
     subtree: Option<receive_plan::SubtreeObserver>,
     handle: tokio::runtime::Handle,
+    cancel: &'a CancellationToken,
 }
 
 type SourceResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 impl Source<'_> {
+    /// Finish one visibility read unless the push is cancelled.
+    fn wait<T>(&self, read: impl Future<Output = crab_metadata::error::Result<T>>) -> Result<T> {
+        self.handle.block_on(async {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => Err(Error::Cancelled),
+                result = read => Ok(result?),
+            }
+        })
+    }
+
+    /// Answer the remaining questions about closures from memory.
+    fn load_checkpoint(&mut self) -> Result<()> {
+        if let Some(mut proof) = self.proof.take() {
+            self.wait(proof.load_checkpoint())?;
+            self.proof = Some(proof);
+        }
+        Ok(())
+    }
+
     /// Tell which objects any current ref reaches. Presence in a pack is no answer.
     fn visible(&mut self, oids: &[ObjectId]) -> Result<Vec<bool>> {
-        let Some(proof) = &self.proof else {
-            return Ok(vec![false; oids.len()]);
-        };
         let mut unknown = oids
             .iter()
             .filter(|oid| !self.visible.contains_key(*oid))
@@ -998,10 +1022,30 @@ impl Source<'_> {
         unknown.sort_unstable();
         unknown.dedup();
         for unknown in unknown.chunks(QUESTION) {
-            let found = self.handle.block_on(proof.contains_any(&raw(unknown)?))?;
+            let found = self.find(unknown)?;
             self.visible.extend(unknown.iter().copied().zip(found));
         }
         Ok(oids.iter().map(|oid| self.visible[oid]).collect())
+    }
+
+    fn find(&mut self, oids: &[ObjectId]) -> Result<Vec<bool>> {
+        let raw = raw(oids)?;
+        // New commits continue a tip that they name themselves.
+        let tips = oids.iter().filter_map(|oid| self.tips.get(oid));
+        let likely = self.likely.iter().chain(tips.take(PAGED_CLOSURES));
+        let likely = likely.copied().collect::<Vec<_>>();
+        let mut closures = PAGED_CLOSURES;
+        loop {
+            let Some(proof) = &self.proof else {
+                return Ok(vec![false; oids.len()]);
+            };
+            let found = self.wait(proof.find(&raw, &likely, closures))?;
+            if let Some(found) = found.into_iter().collect() {
+                return Ok(found);
+            }
+            self.load_checkpoint()?;
+            closures = usize::MAX;
+        }
     }
 
     /// Tell which objects the ref `name` reaches.
@@ -1011,15 +1055,14 @@ impl Source<'_> {
         };
         let mut found = Vec::with_capacity(oids.len());
         for oids in oids.chunks(QUESTION) {
-            found.extend(
-                self.handle
-                    .block_on(proof.contains_in_ref(name, &raw(oids)?))?,
-            );
+            found.extend(self.wait(proof.contains_in_ref(name, &raw(oids)?))?);
         }
         Ok(found)
     }
 
-    fn prior_objects(&self, maximum: usize) -> Result<Vec<String>> {
+    fn prior_objects(&mut self, maximum: usize) -> Result<Vec<String>> {
+        // Listing a closure reads the whole checkpoint, so later refs reuse it.
+        self.load_checkpoint()?;
         let Some((name, _)) = &self.prior else {
             return Err(Error::Request("Additive visibility has no captured base"));
         };
@@ -1028,8 +1071,7 @@ impl Source<'_> {
             .as_ref()
             .ok_or(Error::Request("Visibility base has no captured proof"))?;
         let objects = self
-            .handle
-            .block_on(proof.objects_in_ref(name))?
+            .wait(proof.objects_in_ref(name))?
             .ok_or(Error::Request(
                 "Visibility base is absent from its captured proof",
             ))?;
@@ -1065,31 +1107,27 @@ impl GraphSource for Source<'_> {
     }
 
     fn trusted_kinds(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<Option<Kind>>> {
-        let mut kinds = vec![None; oids.len()];
-        let mut visible = Vec::new();
-        for ((kind, oid), found) in kinds.iter_mut().zip(oids).zip(self.visible(oids)?) {
-            if !found {
-                continue;
-            }
-            if self.commits.contains(oid) {
-                *kind = Some(Kind::Commit);
-            } else {
-                visible.push((kind, *oid));
-            }
-        }
-        let proven = visible.iter().map(|(_, oid)| *oid).collect::<Vec<_>>();
+        let visible = self.visible(oids)?;
+        let proven = oids.iter().zip(&visible);
+        let proven = proven.filter_map(|(oid, visible)| visible.then_some(*oid));
+        let proven = proven.collect::<Vec<_>>();
         let found = self
             .handle
             .block_on(self.operation.pinned_object_kinds(&proven))?;
-        for ((kind, oid), found) in visible.into_iter().zip(found) {
+        let mut kinds = Vec::with_capacity(proven.len());
+        for (oid, found) in proven.into_iter().zip(found) {
             // Indexed kinds are optional. Only a proven visible body's verified
             // read may establish its kind without expanding the allowed closure.
-            *kind = Some(match found {
+            kinds.push(match found {
                 Some(kind) => kind,
                 None => self.handle.block_on(self.operation.read_object(oid))?.kind,
             });
         }
-        Ok(kinds)
+        let mut kinds = kinds.into_iter();
+        let answers = visible.into_iter();
+        Ok(answers
+            .map(|visible| if visible { kinds.next() } else { None })
+            .collect())
     }
 
     fn read(&mut self, oid: &ObjectId) -> SourceResult<Option<BaseObject>> {
@@ -1109,13 +1147,21 @@ impl GraphSource for Source<'_> {
     }
 
     fn reaches(&mut self, from: &ObjectId, to: &ObjectId) -> SourceResult<Option<bool>> {
+        // What no ref reaches, no committed object reaches either.
+        match self.visible(&[*from, *to])?[..] {
+            [true, true] => {}
+            [true, false] => return Ok(Some(false)),
+            _ => return Ok(None),
+        }
         // A closure holds all that its tip reaches. So one that holds `from`
         // without `to` rules `to` out, and so does one that starts at `to`.
-        let (ends, others): (Vec<_>, Vec<_>) = self
-            .base
-            .iter()
-            .partition(|(_, tip)| *tip == from || *tip == to);
-        for (name, tip) in ends.into_iter().chain(others) {
+        let (first, others): (Vec<_>, Vec<_>) = self.base.iter().partition(|(name, tip)| {
+            *tip == from || *tip == to || self.likely.contains(&name.as_str())
+        });
+        for (count, (name, tip)) in first.into_iter().chain(others).enumerate() {
+            if count == PAGED_CLOSURES {
+                self.load_checkpoint()?;
+            }
             let found = self.in_ref(name, &[*from, *to])?;
             if found[0] && (!found[1] || tip == from || tip == to) {
                 return Ok(Some(found[1] && tip == from));
@@ -1186,9 +1232,12 @@ pub async fn prepare_capsule_with_commit_observer(
 ) -> Result<Prepared> {
     let prepared_repository = repository.clone();
     let inspect_visible_tip = options.inspect_visible_tip;
+    let bases = visibility_bases.values().map(|(name, _)| name);
+    let names = updates.iter().map(|update| &update.name).chain(bases);
     with_source(
         &repository,
         visibility.into(),
+        names.cloned().collect(),
         inspect_visible_tip,
         cancel,
         move |source, base, flag, cancel| {
@@ -1233,7 +1282,11 @@ pub async fn prepare_capsule_with_commit_observer(
                     ));
                 }
             }
-            let roots = plan.refs().values().copied().collect::<Vec<_>>();
+            // Every other ref was checked when it was pushed.
+            let roots = updates
+                .iter()
+                .filter_map(|update| update.new)
+                .collect::<Vec<_>>();
             let mut candidates = plan
                 .pointers()
                 .iter()
@@ -1314,6 +1367,7 @@ pub async fn plan_verified(
     with_source(
         &repository,
         visibility.into(),
+        updates.iter().map(|update| update.name.clone()).collect(),
         options.inspect_visible_tip,
         cancel,
         move |source, base, _, cancel| {
@@ -1336,11 +1390,13 @@ pub async fn plan_verified(
 
 /// Run `work` on a blocking worker with a proof-bound source for `repository`.
 ///
-/// The reader operation closes before this returns, after `work` and on every
-/// error, so callers may release scratch space, leases, and fences afterwards.
+/// `likely` names the refs that `work` builds on. The reader operation closes
+/// before this returns, after `work` and on every error, so callers may release
+/// scratch space, leases, and fences afterwards.
 async fn with_source<T: Send + 'static>(
     repository: &RemoteGitRepository,
     visibility: VisibilityReconciliation,
+    mut likely: Vec<String>,
     inspect_visible_tip: Option<ObjectId>,
     cancel: &CancellationToken,
     work: impl FnOnce(
@@ -1358,6 +1414,8 @@ async fn with_source<T: Send + 'static>(
         .iter()
         .map(|reference| (reference.name.clone(), reference.target))
         .collect();
+    // A new ref usually starts from the default branch.
+    likely.extend(repository.refs().head.iter().map(|head| head.name.clone()));
     let proof = (!base.is_empty()).then_some(visibility);
     // Closures of other refs would authorize objects that this repository hides.
     if proof.as_ref().is_some_and(|proof| !proof.covers(&base)) {
@@ -1391,16 +1449,17 @@ async fn with_source<T: Send + 'static>(
             literals,
             proof,
             base: &base,
-            visible: HashMap::new(),
-            commits: base
+            tips: base
                 .iter()
-                .filter(|(name, _)| name.starts_with("refs/heads/"))
-                .map(|(_, tip)| *tip)
+                .map(|(name, tip)| (*tip, name.as_str()))
                 .collect(),
+            likely: likely.iter().map(String::as_str).collect(),
+            visible: HashMap::new(),
             prior: None,
             inspect_visible_tip,
             subtree: None,
             handle: handle.clone(),
+            cancel: &cancel,
         };
         let result = if cancel.is_cancelled() {
             Err(Error::Cancelled)
@@ -1485,7 +1544,8 @@ fn plan_refs<R: receive_plan::Received>(
                 // history. Otherwise keep the old tip, which a forward-moved
                 // tag still reaches. Planning reuses either only once reached.
                 old => {
-                    let frontier = received.frontier(new)?;
+                    let frontier =
+                        received.frontier(new, limits.max_graph_steps, || cancel.is_cancelled())?;
                     base.iter()
                         .find(|(_, tip)| frontier.contains(*tip))
                         .map(|(name, tip)| (name.clone(), *tip))

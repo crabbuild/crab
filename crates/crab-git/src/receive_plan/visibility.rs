@@ -252,7 +252,7 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
                     for (oid, kind) in node.links() {
                         reached.add(Link { oid, kind, proven }, &mut next)?;
                     }
-                    node.entry_count()
+                    node.link_count()
                 }
             };
             self.steps(count)?;

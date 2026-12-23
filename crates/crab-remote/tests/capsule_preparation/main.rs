@@ -1081,11 +1081,11 @@ async fn a_logged_commit_leaves_its_refs_to_the_log_owner() {
         .put_if_absent(&leaf, accepted.leaf)
         .await
         .unwrap();
-    crab_write::capsule_protocol::install_logged_head(
+    crab_write::capsule_protocol::install_logged(
         &layout,
         capture().await.root_snapshot().record().root(),
-        &accepted.heads,
-        None,
+        &[&accepted.heads],
+        &mut Default::default(),
     )
     .await
     .unwrap();

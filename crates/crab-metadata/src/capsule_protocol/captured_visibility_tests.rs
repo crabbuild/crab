@@ -385,10 +385,10 @@ async fn removed_invisible_objects_do_not_supply_new_ref_bases() {
     .await;
     lazy.apply(&remove).await.unwrap();
     assert_eq!(
-        lazy.contains_any(&[object(1), object(2), object(3)])
+        lazy.find(&[object(1), object(2), object(3)], &[], usize::MAX)
             .await
             .unwrap(),
-        [true, true, false]
+        [true, true, false].map(Some)
     );
     let branch = control(
         &layout,
@@ -1173,8 +1173,59 @@ async fn paged_and_complete_evidence_agree_over_random_histories() {
             // Extending a copy must leave the earlier capture as it was.
             assert_closures(&before.0, &before.1, before.2).await;
         }
-        assert_closures(&paged.for_bulk().await.unwrap(), &closures, next).await;
+        paged.load_checkpoint().await.unwrap();
+        assert_closures(&paged, &closures, next).await;
     }
+}
+
+#[tokio::test]
+async fn questions_ask_likely_refs_first_and_stop_before_they_ask_them_all() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const REFS: u32 = 200;
+    let requests = Arc::new(AtomicU64::new(0));
+    let observed = requests.clone();
+    let store =
+        Store::new(Arc::new(InMemory::new())).with_read_request_observer(Arc::new(move |_| {
+            observed.fetch_add(1, Relaxed);
+        }));
+    let layout = StoreLayout::new(store.clone(), "repositories/many-refs".into());
+    let name = |reference: u32| format!("refs/heads/r{reference:03}");
+    let index = GitVisibilityIndex::new(
+        0,
+        "0".repeat(64),
+        "0".repeat(64),
+        (0..REFS)
+            .map(|reference| (name(reference), numbers([reference])))
+            .collect(),
+    )
+    .unwrap();
+    let reader = checkpoint(&layout, &index).await;
+    let open = || async {
+        let captured =
+            CapturedVisibility::from_checkpoint(store.clone(), reader.clone(), (0..REFS).map(name));
+        let captured = captured.await.unwrap();
+        requests.store(0, Relaxed);
+        VisibilityReconciliation::Paged(Arc::new(captured))
+    };
+    let oid = |object: u32| decode_oid(&number(object)).unwrap();
+
+    // The dictionary alone rules a new object out of every checkpoint closure.
+    let mut proof = open().await;
+    let new = proof.find(&[oid(REFS)], &[], 0).await.unwrap();
+    assert_eq!(new, [Some(false)]);
+    let far = name(REFS - 1);
+    let likely = proof.find(&[oid(REFS - 1)], &[&far], 1).await.unwrap();
+    assert_eq!(likely, [Some(true)]);
+
+    let asked = [oid(REFS), oid(REFS - 1), oid(7)];
+    let found = proof.find(&asked, &[&far], 8).await.unwrap();
+    assert_eq!(found, [None, Some(true), None]);
+    proof.load_checkpoint().await.unwrap();
+    requests.store(0, Relaxed);
+    let found = proof.find(&asked, &[], usize::MAX).await.unwrap();
+    assert_eq!(found, [Some(false), Some(true), Some(true)]);
+    assert_eq!(requests.load(Relaxed), 0);
 }
 
 #[tokio::test]

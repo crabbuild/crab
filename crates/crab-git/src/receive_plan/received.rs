@@ -125,7 +125,7 @@ struct Verified {
 }
 
 impl VerifiedObjects {
-    /// Retain at most `max_steps` objects and tree entries.
+    /// Retain at most `max_steps` objects and links.
     #[must_use]
     pub fn new(max_steps: usize) -> Self {
         Self {
@@ -144,7 +144,7 @@ impl VerifiedObjects {
             .map_err(|violation| ReceivePlanError::violation(oid, violation))?;
         self.steps = self
             .steps
-            .checked_add(1 + node.entry_count())
+            .checked_add(1 + node.link_count())
             .filter(|steps| *steps <= self.max_steps)
             .ok_or(ReceivePlanError::Limit("graph steps"))?;
         self.objects.insert(

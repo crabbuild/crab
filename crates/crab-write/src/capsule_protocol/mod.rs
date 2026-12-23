@@ -29,7 +29,7 @@ mod format_upgrade;
 mod group;
 mod logged;
 pub use group::{group_activation_id, publish_authorized_group, repair_authorized_group};
-pub use logged::{InstalledHead, LoggedPublication, install_logged_head, prepare_logged};
+pub use logged::{InstalledHeads, LoggedPublication, install_logged, prepare_logged};
 mod ref_commit;
 pub use format_upgrade::{publish_format_upgrade_checkpoint, upgrade_unborn};
 
@@ -2142,7 +2142,10 @@ async fn commit_record(
     plans: &[CapsuleTransaction],
     check: Option<&VisibilityCheck<'_>>,
     observer: Option<(&RootRecord, &ActivationObserver<'_>)>,
-) -> Result<crab_metadata::capsule_protocol::CapsuleTransactionRecord> {
+) -> Result<(
+    crab_metadata::capsule_protocol::CapsuleTransactionRecord,
+    Vec<ref_commit::WrittenHead>,
+)> {
     let activation_id = preparing.activation_id();
     let transaction_id = preparing.transaction_id();
     let conflict_ref = prepared
@@ -2267,7 +2270,7 @@ async fn commit_record(
 
     // Prepared heads remain in two-version form. Readers resolve this atomic
     // record once while double-collecting head versions, preserving all-old/all-new.
-    Ok(committed)
+    Ok((committed, written))
 }
 
 fn activation_id(transaction_id: &str) -> String {

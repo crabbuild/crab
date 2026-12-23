@@ -1,30 +1,60 @@
 #![expect(clippy::unwrap_used, reason = "test assertions")]
-use std::sync::{Arc, Mutex};
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use crab_metadata::capsule_protocol::{
-    CapsuleRefEdit, RefHeadSnapshot as OriginHeads, capture_ref_head_snapshot,
+    CapsuleRefEdit, CapsuleRefState, RefHeadSnapshot as OriginHeads, capture_ref_head_snapshot,
     load_capsule_run_control,
 };
 use crab_storage::{PendingObjects, StorageObservation, StorageObserver, StorageOperation};
+use futures_util::FutureExt;
 use object_store::memory::InMemory;
 
 use super::*;
 use crate::capsule_protocol::{initialize, open_root, publish, tests::capsule};
 
-#[derive(Default)]
-struct Requests(Mutex<Vec<StorageOperation>>);
+struct Requests {
+    finished: Mutex<Vec<StorageOperation>>,
+    /// Writes that still succeed before the process ends.
+    writes_left: AtomicUsize,
+}
+
+impl Default for Requests {
+    fn default() -> Self {
+        Self {
+            finished: Mutex::default(),
+            writes_left: AtomicUsize::new(usize::MAX),
+        }
+    }
+}
 
 impl StorageObserver for Requests {
-    fn started(&self, _operation: StorageOperation) {}
+    fn started(&self, operation: StorageOperation) {
+        if operation == StorageOperation::Put {
+            let left = self.writes_left.fetch_sub(1, Ordering::Relaxed);
+            assert_ne!(left, 0, "the process ends before this write");
+        }
+    }
 
     fn finished(&self, observation: StorageObservation) {
-        self.0.lock().unwrap().push(observation.operation);
+        self.finished.lock().unwrap().push(observation.operation);
     }
 }
 
 impl Requests {
     fn take(&self) -> Vec<StorageOperation> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+        std::mem::take(&mut *self.finished.lock().unwrap())
+    }
+
+    fn puts(&self) -> usize {
+        let puts = self.take().into_iter();
+        puts.filter(|operation| *operation == StorageOperation::Put)
+            .count()
     }
 }
 
@@ -35,8 +65,9 @@ struct Owner {
     pending: PendingObjects,
     root: RootSnapshot,
     base: OriginHeads,
-    accepted: Vec<AcceptedRefHead>,
+    accepted: Vec<Vec<AcceptedRefHead>>,
     leaves: Vec<(String, Bytes)>,
+    installed: InstalledHeads,
     requests: Arc<Requests>,
 }
 
@@ -63,6 +94,7 @@ impl Owner {
             base,
             accepted: Vec::new(),
             leaves: Vec::new(),
+            installed: InstalledHeads::default(),
             requests,
         }
     }
@@ -70,31 +102,26 @@ impl Owner {
     async fn shown(&self) -> OriginHeads {
         let root = self.root.record().root();
         self.base
-            .with_accepted(root, &self.accepted)
+            .with_accepted(root, self.accepted.iter().flatten())
             .unwrap()
             .resolve_history(&self.layout, root)
             .await
             .unwrap()
     }
 
-    fn move_ref(&self, shown: &OriginHeads, name: &str, new: &str) -> CapsuleTransaction {
-        let old = shown
-            .heads()
-            .iter()
-            .find(|head| head.ref_name() == name)
-            .and_then(|head| head.visible(shown.active()).oid())
-            .map(str::to_owned);
-        CapsuleTransaction::new(
-            self.root.record().digest(),
-            vec![CapsuleRefEdit::new(name, old, Some(new.to_owned()), None)],
-        )
-        .unwrap()
+    fn moves(&self, shown: &OriginHeads, refs: &[(&str, u64)]) -> CapsuleTransaction {
+        let shown = states(shown);
+        let edits = refs.iter().map(|(name, new)| {
+            let old = shown.get(*name).and_then(CapsuleRefState::oid);
+            CapsuleRefEdit::new(*name, old.map(str::to_owned), Some(oid(*new)), None)
+        });
+        CapsuleTransaction::new(self.root.record().digest(), edits.collect()).unwrap()
     }
 
     /// Accept one push exactly as the server does: prepare, log, then answer reads.
-    async fn accept(&mut self, name: &str, new: &str) {
+    async fn accept(&mut self, refs: &[(&str, u64)]) {
         let shown = self.shown().await;
-        let transaction = self.move_ref(&shown, name, new);
+        let transaction = self.moves(&shown, refs);
         let current = shown
             .heads()
             .iter()
@@ -115,7 +142,7 @@ impl Owner {
             .insert(&path, logged.leaf.clone())
             .await
             .unwrap();
-        self.accepted.extend(logged.heads);
+        self.accepted.push(logged.heads);
         self.leaves.push((hash, logged.leaf));
     }
 
@@ -128,17 +155,16 @@ impl Owner {
         }
     }
 
-    fn chain(&self, name: &str) -> Vec<AcceptedRefHead> {
-        self.accepted
-            .iter()
-            .filter(|entry| entry.head.ref_name() == name)
-            .cloned()
-            .collect()
+    async fn install(&mut self) -> Result<()> {
+        let root = self.root.record().root();
+        let entries = self.accepted.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        install_logged(&self.origin, root, &entries, &mut self.installed).await
     }
 
-    async fn install(&self, name: &str) -> Result<InstalledHead> {
-        let root = self.root.record().root();
-        install_logged_head(&self.origin, root, &self.chain(name), None).await
+    /// Install the whole log as an owner that knows nothing about the origin.
+    async fn recover(&mut self) -> Result<()> {
+        self.installed = InstalledHeads::default();
+        self.install().await
     }
 
     async fn origin_heads(&self) -> OriginHeads {
@@ -152,8 +178,31 @@ fn oid(sequence: u64) -> String {
     format!("{sequence:040x}")
 }
 
+/// What a reader sees for each ref, however its head is stored.
+fn states(heads: &OriginHeads) -> BTreeMap<String, CapsuleRefState> {
+    let visible = heads.heads().iter().map(|head| {
+        let state = head.visible(heads.active()).clone();
+        (head.ref_name().to_owned(), state)
+    });
+    visible.collect()
+}
+
+fn tips(heads: &OriginHeads) -> BTreeMap<String, String> {
+    let states = states(heads).into_iter();
+    states
+        .filter_map(|(name, state)| Some((name, state.oid()?.to_owned())))
+        .collect()
+}
+
+fn refs(refs: &[(&str, u64)]) -> BTreeMap<String, String> {
+    let refs = refs.iter();
+    refs.map(|(name, tip)| ((*name).to_owned(), oid(*tip)))
+        .collect()
+}
+
 const MAIN: &str = "refs/heads/main";
 const OTHER: &str = "refs/heads/other";
+const TAG: &str = "refs/tags/one";
 
 #[tokio::test]
 async fn accepting_a_push_makes_no_origin_request() {
@@ -161,7 +210,7 @@ async fn accepting_a_push_makes_no_origin_request() {
     owner.requests.take();
     // Cross two history pages so later pushes depend on unsaved leaves.
     for sequence in 1..=8 {
-        owner.accept(MAIN, &oid(sequence)).await;
+        owner.accept(&[(MAIN, sequence)]).await;
     }
     assert_eq!(owner.requests.take(), Vec::<StorageOperation>::new());
 }
@@ -170,18 +219,21 @@ async fn accepting_a_push_makes_no_origin_request() {
 async fn accepted_heads_equal_the_origin_after_installation() {
     let mut owner = Owner::new().await;
     for sequence in 1..=8 {
-        owner.accept(MAIN, &oid(sequence)).await;
+        owner.accept(&[(MAIN, sequence)]).await;
         if sequence % 2 == 0 {
-            owner.accept(OTHER, &oid(100 + sequence)).await;
+            owner.accept(&[(OTHER, 100 + sequence)]).await;
+        }
+        if sequence % 3 == 0 {
+            let both = [(MAIN, 200 + sequence), (TAG, 300 + sequence)];
+            owner.accept(&both).await;
         }
     }
     let shown = owner.shown().await;
     owner.store_leaves().await;
-    owner.install(MAIN).await.unwrap();
-    owner.install(OTHER).await.unwrap();
+    owner.install().await.unwrap();
 
     let origin = owner.origin_heads().await;
-    assert_eq!(shown.heads(), origin.heads());
+    assert_eq!(states(&shown), states(&origin));
     for head in origin.heads() {
         for leaf in head.visible(origin.active()).frontier() {
             load_capsule_run_control(&owner.origin, leaf).await.unwrap();
@@ -193,11 +245,11 @@ async fn accepted_heads_equal_the_origin_after_installation() {
 async fn one_conditional_write_installs_a_whole_chain() {
     let mut owner = Owner::new().await;
     for sequence in 1..=8 {
-        owner.accept(MAIN, &oid(sequence)).await;
+        owner.accept(&[(MAIN, sequence)]).await;
     }
     owner.store_leaves().await;
     owner.requests.take();
-    let installed = owner.install(MAIN).await.unwrap();
+    owner.install().await.unwrap();
     assert_eq!(
         owner.requests.take(),
         vec![StorageOperation::Get, StorageOperation::Put]
@@ -205,43 +257,97 @@ async fn one_conditional_write_installs_a_whole_chain() {
 
     owner.accepted.clear();
     owner.base = owner.origin_heads().await;
-    owner.accept(MAIN, &oid(9)).await;
+    owner.accept(&[(MAIN, 9)]).await;
     owner.store_leaves().await;
     owner.requests.take();
-    let root = owner.root.record().root();
-    install_logged_head(&owner.origin, root, &owner.chain(MAIN), Some(installed))
-        .await
-        .unwrap();
+    owner.install().await.unwrap();
     assert_eq!(owner.requests.take(), vec![StorageOperation::Put]);
+}
+
+#[tokio::test]
+async fn only_a_push_of_several_refs_takes_a_group_commit() {
+    let mut owner = Owner::new().await;
+    owner.accept(&[(MAIN, 1), (OTHER, 1)]).await;
+    owner.store_leaves().await;
+    owner.requests.take();
+    owner.recover().await.unwrap();
+    let group = owner.requests.puts();
+
+    let mut owner = Owner::new().await;
+    owner.accept(&[(MAIN, 1)]).await;
+    owner.accept(&[(MAIN, 2), (OTHER, 2)]).await;
+    for sequence in 3..=6 {
+        owner.accept(&[(MAIN, sequence)]).await;
+        owner.accept(&[(OTHER, sequence)]).await;
+    }
+    owner.store_leaves().await;
+    owner.requests.take();
+    owner.recover().await.unwrap();
+    // The first push needs no write. Those after the group take one for each ref.
+    assert_eq!(owner.requests.puts(), group + 2);
+    let origin = owner.origin_heads().await;
+    assert_eq!(tips(&origin), refs(&[(MAIN, 6), (OTHER, 6)]));
+}
+
+#[tokio::test]
+async fn a_push_of_several_refs_is_never_half_visible() {
+    let mut finished = false;
+    let mut writes = 0;
+    while !finished {
+        let mut owner = Owner::new().await;
+        owner.accept(&[(MAIN, 1), (OTHER, 1)]).await;
+        owner.accept(&[(MAIN, 2)]).await;
+        owner.accept(&[(MAIN, 3), (TAG, 3)]).await;
+        owner.store_leaves().await;
+
+        let requests = Arc::clone(&owner.requests);
+        requests.writes_left.store(writes, Ordering::Relaxed);
+        let install = AssertUnwindSafe(owner.install()).catch_unwind().await;
+        finished = install.is_ok_and(|installed| installed.is_ok());
+        requests.writes_left.store(usize::MAX, Ordering::Relaxed);
+
+        let origin = tips(&owner.origin_heads().await);
+        let first = refs(&[(MAIN, 1), (OTHER, 1)]);
+        let last = refs(&[(MAIN, 3), (OTHER, 1), (TAG, 3)]);
+        let moved = refs(&[(MAIN, 2), (OTHER, 1)]);
+        assert!(
+            origin.is_empty() || [&first, &moved, &last].contains(&&origin),
+            "after {writes} writes the origin shows {origin:?}"
+        );
+        owner.recover().await.unwrap();
+        assert_eq!(tips(&owner.origin_heads().await), last);
+        writes += 1;
+    }
+    // Two group commits take several writes each, so the loop saw their middles.
+    assert!(writes > 8, "only {writes} writes");
 }
 
 #[tokio::test]
 async fn replaying_a_partly_installed_chain_reaches_the_last_entry() {
     let mut owner = Owner::new().await;
-    owner.accept(MAIN, &oid(1)).await;
-    owner.accept(MAIN, &oid(2)).await;
+    owner.accept(&[(MAIN, 1)]).await;
+    owner.accept(&[(MAIN, 2)]).await;
     owner.store_leaves().await;
-    owner.install(MAIN).await.unwrap();
+    owner.install().await.unwrap();
 
-    owner.accept(MAIN, &oid(3)).await;
+    owner.accept(&[(MAIN, 3)]).await;
     owner.store_leaves().await;
     // A new owner replays from the first unconfirmed entry, twice.
-    owner.install(MAIN).await.unwrap();
-    owner.install(MAIN).await.unwrap();
+    owner.recover().await.unwrap();
+    owner.recover().await.unwrap();
 
     let origin = owner.origin_heads().await;
-    let head = &origin.heads()[0];
-    assert_eq!(head.visible(origin.active()).oid(), Some(&*oid(3)));
-    assert_eq!(owner.shown().await.heads(), origin.heads());
+    assert_eq!(tips(&origin), refs(&[(MAIN, 3)]));
+    assert_eq!(states(&owner.shown().await), states(&origin));
 }
 
 #[tokio::test]
 async fn a_displaced_owner_cannot_roll_back_a_later_publication() {
     let mut owner = Owner::new().await;
-    owner.accept(MAIN, &oid(1)).await;
+    owner.accept(&[(MAIN, 1)]).await;
     owner.store_leaves().await;
-    owner.install(MAIN).await.unwrap();
-    let transaction = owner.move_ref(&owner.origin_heads().await, MAIN, &oid(2));
+    owner.install().await.unwrap();
+    let transaction = owner.moves(&owner.origin_heads().await, &[(MAIN, 2)]);
     publish(
         &owner.origin,
         owner.root.clone(),
@@ -252,19 +358,18 @@ async fn a_displaced_owner_cannot_roll_back_a_later_publication() {
     .unwrap();
 
     assert!(matches!(
-        owner.install(MAIN).await,
+        owner.recover().await,
         Err(WriteError::RefChanged { .. })
     ));
     let origin = owner.origin_heads().await;
-    let head = &origin.heads()[0];
-    assert_eq!(head.visible(origin.active()).oid(), Some(&*oid(2)));
+    assert_eq!(tips(&origin), refs(&[(MAIN, 2)]));
 }
 
 #[tokio::test]
 async fn a_foreign_origin_head_is_not_hidden_by_accepted_heads() {
     let mut owner = Owner::new().await;
-    let transaction = owner.move_ref(&owner.base, MAIN, &oid(7));
-    owner.accept(MAIN, &oid(1)).await;
+    let transaction = owner.moves(&owner.base, &[(MAIN, 7)]);
+    owner.accept(&[(MAIN, 1)]).await;
     publish(
         &owner.origin,
         owner.root.clone(),
@@ -275,15 +380,16 @@ async fn a_foreign_origin_head_is_not_hidden_by_accepted_heads() {
     .unwrap();
 
     let origin = owner.origin_heads().await;
-    let layered = origin.with_accepted(owner.root.record().root(), &owner.accepted);
+    let accepted = owner.accepted.iter().flatten();
+    let layered = origin.with_accepted(owner.root.record().root(), accepted);
     assert!(layered.is_err());
 }
 
 #[tokio::test]
 async fn a_stale_expected_old_value_is_rejected_before_logging() {
     let mut owner = Owner::new().await;
-    let transaction = owner.move_ref(&owner.base, MAIN, &oid(5));
-    owner.accept(MAIN, &oid(1)).await;
+    let transaction = owner.moves(&owner.base, &[(MAIN, 5)]);
+    owner.accept(&[(MAIN, 1)]).await;
     let shown = owner.shown().await;
     let current = BTreeMap::from([(MAIN.to_owned(), shown.heads()[0].clone())]);
 

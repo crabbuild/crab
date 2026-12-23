@@ -32,9 +32,10 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
 - commit_edits requires a snapshot captured under every edited ref lease; callers retain authorization, dependency checks, uploads, and lease renewal.
   Source: `crates/crab-write/src/journal.rs`.
 - Only a direct Git fast-forward captured under `PinnedGitRoot` can skip the final ref epoch read. Drain the CAS before releasing the pin. Preserve it on uncertain completion.
-- `install_logged_head` also skips that read. Its caller logged the push first
+- `install_logged` also skips that read. Its caller logged the pushes first
   and holds one publication pin until the log is settled. It replaces only the
-  exact predecessor or a head from the same chain.
+  exact predecessor or a head from the same chain, and shows all refs of one
+  push together. Successive heads of a ref take one write.
   Source: `crates/crab-write/src/capsule_protocol/logged.rs`.
 - Cancellation-sensitive capsule callers use `prepare_publication`, check their
   lease token, then await `publish_prepared` through commit resolution. Do not

@@ -26,9 +26,10 @@ use scratch::{ScratchDirectory, ScratchFile};
 
 type Result<T> = std::result::Result<T, IncomingPackError>;
 
-/// Memory for the parsed trees of one incoming pack. Validation reads the
-/// trees beyond it again, so this bounds large pushes without limiting them.
-const MAX_PARSED_TREES: usize = 64 * 1024 * 1024;
+/// Memory for the parsed trees of one incoming pack, and again for its history.
+/// Validation reads the objects beyond it again, so this bounds the memory of
+/// large pushes without limiting them.
+const MAX_PARSED: usize = 64 * 1024 * 1024;
 
 /// Resource bounds enforced before accepting incoming objects.
 #[derive(Clone, Copy, Debug)]
@@ -192,22 +193,26 @@ pub struct IncomingObject {
 pub(crate) enum Parsed {
     /// It breaks an object rule. Validation parses it again to report which.
     Invalid,
-    /// A valid tree that did not fit in [`MAX_PARSED_TREES`].
+    /// A valid object other than a blob that did not fit in [`MAX_PARSED`].
     Dropped,
     Retained(Arc<Node>),
 }
 
-/// Parses received objects within one memory allowance.
+/// Parses received objects within a memory allowance.
 struct Parser {
     plain_blob: Option<Arc<Node>>,
-    room: usize,
+    trees: usize,
+    /// Room for commits and tags. A small pack can expand to commits that
+    /// repeat a parent millions of times.
+    history: usize,
 }
 
 impl Parser {
     fn new() -> Self {
         Self {
             plain_blob: None,
-            room: MAX_PARSED_TREES,
+            trees: MAX_PARSED,
+            history: MAX_PARSED,
         }
     }
 
@@ -219,12 +224,15 @@ impl Parser {
             let shared = self.plain_blob.get_or_insert_with(|| Arc::new(node));
             return Parsed::Retained(Arc::clone(shared));
         }
-        if kind == Kind::Tree {
-            let Some(room) = self.room.checked_sub(node.retained_bytes()) else {
-                return Parsed::Dropped;
-            };
-            self.room = room;
-        }
+        let room = match kind {
+            Kind::Blob => return Parsed::Retained(Arc::new(node)),
+            Kind::Tree => &mut self.trees,
+            Kind::Commit | Kind::Tag => &mut self.history,
+        };
+        let Some(left) = room.checked_sub(node.retained_bytes()) else {
+            return Parsed::Dropped;
+        };
+        *room = left;
         Parsed::Retained(Arc::new(node))
     }
 }

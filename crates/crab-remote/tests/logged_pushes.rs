@@ -24,6 +24,7 @@ use crab_remote_git::{
 use crab_storage::{
     StorageObservation, StorageObserver, StorageOperation, Store, StoreLayout, VerifiedReadCache,
 };
+use crab_write::capsule_protocol::{InstalledHeads, install_logged};
 use gix_hash::ObjectId;
 use tokio_util::sync::CancellationToken;
 
@@ -165,6 +166,7 @@ struct Session {
     capture: CapsuleRepositoryCapture,
     /// The last opened view. Each push continues it, as the server does.
     view: Option<CapsuleRepositoryView>,
+    installed: InstalledHeads,
     times: Times,
 }
 
@@ -179,6 +181,7 @@ impl Session {
             runtime: Arc::new(RemoteGitRuntime::default()),
             layout,
             view: None,
+            installed: InstalledHeads::default(),
             times: Times::default(),
         }
     }
@@ -315,16 +318,14 @@ impl Session {
         self.view = Some(view);
         self.times.add("8 keep view", started);
         // The log's owner installs heads later, outside any push.
-        for head in &accepted.heads {
-            crab_write::capsule_protocol::install_logged_head(
-                &self.layout,
-                self.capture.root_snapshot().record().root(),
-                std::slice::from_ref(head),
-                None,
-            )
-            .await
-            .unwrap();
-        }
+        install_logged(
+            &self.layout,
+            self.capture.root_snapshot().record().root(),
+            &[&accepted.heads],
+            &mut self.installed,
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -595,7 +596,7 @@ impl StorageObserver for Reads {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_continued_view_reads_only_the_newest_push() {
+async fn a_push_reads_only_the_one_before_it() {
     let directory = tempfile::tempdir().unwrap();
     let (base, commits) = history(directory.path(), 2_000, 1, 12);
     let reads = Arc::new(Reads::default());
@@ -610,7 +611,7 @@ async fn a_continued_view_reads_only_the_newest_push() {
     session.push(directory.path(), vec![create]).await;
     session.checkpoint().await;
     let mut old = base;
-    for new in commits {
+    for (push, new) in commits.into_iter().enumerate() {
         let name = MAIN.to_owned();
         let update = RefUpdate {
             name,
@@ -620,7 +621,14 @@ async fn a_continued_view_reads_only_the_newest_push() {
         reads.0.lock().unwrap().clear();
         session.push(directory.path(), vec![update]).await;
         old = new;
-        reads.0.lock().unwrap().clear();
+        let mut read = std::mem::take(&mut *reads.0.lock().unwrap());
+        read.retain(|(operation, _)| *operation != StorageOperation::Put);
+        let bytes = read.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        // The first push after a checkpoint opens it. Others read the last leaf.
+        assert!(
+            push == 0 || (read.len() <= 3 && bytes < 8 * 1024),
+            "push {push}: {read:?}"
+        );
         let view = session.open().await;
         view.git_visibility().await.unwrap();
         // The new leaf's trailer, control pages and closure. Older leaves add nothing.

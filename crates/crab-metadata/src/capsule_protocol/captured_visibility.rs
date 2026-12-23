@@ -43,13 +43,29 @@ impl VisibilityReconciliation {
     /// Retained dictionary entries alone do not grant membership. Query output
     /// and each paged lookup retain the metadata byte bounds; missing proof errors.
     pub async fn contains_any(&self, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+        let found = self.find(oids, &[], usize::MAX).await?;
+        Ok(found.into_iter().map(|found| found == Some(true)).collect())
+    }
+
+    /// Answer [`Self::contains_any`] from the `likely` refs first and then from
+    /// the refs that changed last.
+    ///
+    /// Each checkpoint closure can cost page reads. Stop after `closures` of them
+    /// and leave the other objects undecided as `None`. Before asking for those,
+    /// read the whole checkpoint once with [`Self::load_checkpoint`].
+    pub async fn find(
+        &self,
+        oids: &[[u8; 20]],
+        likely: &[&str],
+        closures: usize,
+    ) -> Result<Vec<Option<bool>>> {
         admit_query(oids)?;
         match self {
             Self::Complete(index) => Ok(oids
                 .iter()
-                .map(|oid| index.contains_hex_in_any_ref(&encode_oid(oid)))
+                .map(|oid| Some(index.contains_hex_in_any_ref(&encode_oid(oid))))
                 .collect()),
-            Self::Paged(index) => index.contains_any(oids).await,
+            Self::Paged(index) => index.find(oids, likely, closures).await,
         }
     }
 
@@ -102,13 +118,16 @@ impl VisibilityReconciliation {
 
     /// Hold the checkpoint's closures in memory for an operation with many questions.
     ///
-    /// Each object can cost several page reads. One read of the whole section is
-    /// cheaper for a large batch. Drop the result with the operation.
-    pub async fn for_bulk(&self) -> Result<Self> {
-        match self {
-            Self::Complete(_) => Ok(self.clone()),
-            Self::Paged(index) => index.for_bulk().await.map(Arc::new).map(Self::Paged),
+    /// One read of the whole section is cheaper than the pages of many closures.
+    /// Other copies stay paged, so drop this one with its operation.
+    pub async fn load_checkpoint(&mut self) -> Result<()> {
+        if let Self::Paged(index) = self
+            && let Initial::Paged(reader) = &index.initial
+        {
+            let complete = reader.index(&index.store).await?;
+            Arc::make_mut(index).initial = Initial::Complete(Arc::new(complete));
         }
+        Ok(())
     }
 
     /// Check expected ref values and captured prior-closure availability.
@@ -332,14 +351,6 @@ impl CapturedVisibility {
         }
     }
 
-    async fn for_bulk(&self) -> Result<Self> {
-        let mut bulk = self.clone();
-        if let Initial::Paged(reader) = &self.initial {
-            bulk.initial = Initial::Complete(Arc::new(reader.index(&self.store).await?));
-        }
-        Ok(bulk)
-    }
-
     fn layer(&self, index: usize) -> Result<&Layer> {
         self.layers
             .get(index)
@@ -370,6 +381,9 @@ impl CapturedVisibility {
             match &layer.evidence {
                 Evidence::Initial(name) => {
                     pending.retain(|position| initial.is_none_or(|initial| initial[*position]));
+                    if pending.is_empty() {
+                        break;
+                    }
                     let present = self
                         .initial
                         .contains(&self.store, name, &select(oids, &pending))
@@ -403,30 +417,70 @@ impl CapturedVisibility {
         Ok(result)
     }
 
-    async fn contains_any(&self, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
-        let mut result = vec![false; oids.len()];
-        let mut pending = (0..oids.len()).collect::<Vec<_>>();
+    async fn find(
+        &self,
+        oids: &[[u8; 20]],
+        likely: &[&str],
+        closures: usize,
+    ) -> Result<Vec<Option<bool>>> {
         // Most asked objects are new. One dictionary read spares every ref that
         // did not change since the checkpoint its own closure lookup.
-        let initial = self.initial.may_contain(&self.store, oids).await?;
-        for layer in self.refs.values() {
-            if pending.is_empty() {
-                break;
+        let retained = self.initial.may_contain(&self.store, oids).await?;
+        let mut search = Search {
+            result: vec![Some(false); oids.len()],
+            pending: (0..oids.len()).collect(),
+            retained,
+            closures,
+        };
+        let mut first = Vec::with_capacity(likely.len());
+        for layer in likely.iter().filter_map(|name| self.refs.get(*name)) {
+            if !first.contains(layer) {
+                first.push(*layer);
             }
-            let initial = pending
-                .iter()
-                .map(|position| initial[*position])
-                .collect::<Vec<_>>();
-            let mut present = self
-                .resolve(Some(*layer), &select(oids, &pending), Some(&initial))
+        }
+        self.search(oids, &first, &mut search).await?;
+        if !search.pending.is_empty() {
+            // Every change adds a layer behind the checkpoint's own.
+            let mut others = self.refs.values().copied().collect::<Vec<_>>();
+            others.sort_unstable_by_key(|layer| std::cmp::Reverse(*layer));
+            others.retain(|layer| !first.contains(layer));
+            self.search(oids, &others, &mut search).await?;
+        }
+        Ok(search.result)
+    }
+
+    /// Ask one closure after another about the objects that none held so far.
+    async fn search(&self, oids: &[[u8; 20]], layers: &[usize], search: &mut Search) -> Result<()> {
+        let mut known = search.known();
+        for layer in layers {
+            // A checkpoint closure holds nothing that its dictionary lacks.
+            if known.contains(&true) {
+                let Some(closures) = search.closures.checked_sub(1) else {
+                    for position in search.pending.drain(..) {
+                        search.result[position] = None;
+                    }
+                    break;
+                };
+                search.closures = closures;
+            } else if matches!(self.layer(*layer)?.evidence, Evidence::Initial(_)) {
+                continue;
+            }
+            let mut found = self
+                .resolve(Some(*layer), &select(oids, &search.pending), Some(&known))
                 .await?
                 .into_iter();
-            pending.retain(|position| {
-                result[*position] = present.next().unwrap_or_default();
-                !result[*position]
+            let result = &mut search.result;
+            search.pending.retain(|position| {
+                let found = found.next().unwrap_or_default();
+                result[*position] = Some(found);
+                !found
             });
+            if search.pending.is_empty() {
+                break;
+            }
+            known = search.known();
         }
-        Ok(result)
+        Ok(())
     }
 
     async fn objects_in_ref(&self, name: &str) -> Result<Option<Vec<[u8; 20]>>> {
@@ -657,6 +711,25 @@ impl CapturedVisibility {
             self.layers.push(Arc::new(Layer { parent, evidence }));
         }
         Ok(())
+    }
+}
+
+/// Progress of one question over several closures.
+struct Search {
+    result: Vec<Option<bool>>,
+    /// Positions of the objects that no asked closure holds.
+    pending: Vec<usize>,
+    /// Whether the checkpoint's dictionary has each object.
+    retained: Vec<bool>,
+    /// Checkpoint closures that may still be asked.
+    closures: usize,
+}
+
+impl Search {
+    /// Whether the checkpoint's dictionary has each pending object.
+    fn known(&self) -> Vec<bool> {
+        let known = self.pending.iter().map(|position| self.retained[*position]);
+        known.collect()
     }
 }
 

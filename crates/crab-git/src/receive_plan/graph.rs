@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Objects that one question about a received pack may name.
+const MAX_QUESTION: usize = 1 << 20;
+
 /// What checking one received pack learns, for the planners that follow.
 ///
 /// Pass one value to [`validate`] first and then to the visibility planners. Its
@@ -50,16 +53,28 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
     ///
     /// A proven ref whose tip is in this set is a candidate prior closure for
     /// [`plan_visibility`], which reuses it only after finding that tip in the
-    /// new graph. Follows received commits and tags only.
-    pub fn frontier(&self, new: ObjectId) -> Result<BTreeSet<ObjectId>> {
+    /// new graph. Follows received commits and tags only, in at most `max_steps`.
+    pub fn frontier(
+        &self,
+        new: ObjectId,
+        max_steps: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<BTreeSet<ObjectId>> {
+        let mut left = max_steps;
         let mut frontier = BTreeSet::new();
         let mut seen = HashSet::from([new]);
         let mut pending = vec![new];
         while let Some(oid) = pending.pop() {
+            if cancelled() {
+                return Err(ReceivePlanError::Cancelled);
+            }
             let Some(object) = self.incoming.load(&oid)? else {
                 frontier.insert(oid);
                 continue;
             };
+            left = left
+                .checked_sub(object.0.link_count())
+                .ok_or(ReceivePlanError::Limit("graph steps"))?;
             pending.extend(
                 object
                     .0
@@ -105,15 +120,16 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
     }
 
     pub(super) fn steps(&mut self, count: usize) -> Result<()> {
-        // A cancellation check costs more than most steps.
-        if self.steps.is_multiple_of(64) || count >= 64 {
-            self.check_cancelled()?;
-        }
-        self.steps = self
+        let steps = self
             .steps
             .checked_add(count)
             .filter(|steps| *steps <= self.limits.max_graph_steps)
             .ok_or(ReceivePlanError::Limit("graph steps"))?;
+        // A cancellation check costs more than most steps, so 64 share one.
+        if steps.div_ceil(64) != self.steps.div_ceil(64) {
+            self.check_cancelled()?;
+        }
+        self.steps = steps;
         Ok(())
     }
 
@@ -215,7 +231,7 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
             .ok_or(ReceivePlanError::Missing { oid })?;
         self.charge(object.data.len())?;
         let node = Arc::new(received::parse(oid, &object)?);
-        self.steps(node.entry_count())?;
+        self.steps(node.link_count())?;
         self.note_pointer(oid, &node.pointer, object.data.len());
         self.graph.nodes.insert(oid, Arc::clone(&node));
         Ok((node, object))
@@ -252,11 +268,30 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
             // Committed parents and trees join the same question.
             if is_history(object.kind) {
                 let node = self.load(oid)?;
+                self.steps(node.link_count())?;
                 let links = node.links().map(|(oid, _)| oid);
                 unknown.extend(links.filter(|oid| incoming.get(oid).is_none()));
             }
+            if unknown.len() >= MAX_QUESTION {
+                self.ask_part(std::mem::take(&mut unknown))?;
+            }
         }
         self.ask(unknown)
+    }
+
+    /// Ask about some of the received objects and their links, and stop if one is missing.
+    ///
+    /// A small pack can link to very many objects that do not exist. Finding the
+    /// first one early bounds the answers that validation keeps.
+    fn ask_part(&mut self, oids: Vec<ObjectId>) -> Result<()> {
+        self.ask(oids.iter().copied())?;
+        let unproven = oids
+            .into_iter()
+            .find(|oid| self.graph.incoming.get(oid).is_none() && self.proven_kind(oid).is_none());
+        if let Some(oid) = unproven {
+            self.load(oid)?;
+        }
+        Ok(())
     }
 
     /// Require that every link of a received object, and every root, leads to a
@@ -278,7 +313,7 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
                 for link in node.links() {
                     self.check_link(link, &mut open)?;
                 }
-                node.entry_count()
+                node.link_count()
             };
             self.steps(1 + count)?;
         }
@@ -336,12 +371,19 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
         }
         let mut pending = vec![new];
         let mut seen = HashSet::from([new]);
+        let mut committed = 0_usize;
         while let Some(oid) = pending.pop() {
             self.step()?;
-            match self.reaches(oid, old)? {
-                Some(true) => return Ok(true),
-                Some(false) => continue,
-                None => {}
+            if self.graph.incoming.get(&oid).is_none() {
+                committed += 1;
+                // An answer can end the walk, but can cost more than many steps.
+                if committed.is_power_of_two() {
+                    match self.reaches(oid, old)? {
+                        Some(true) => return Ok(true),
+                        Some(false) => continue,
+                        None => {}
+                    }
+                }
             }
             for (oid, kind) in self.load(oid)?.links() {
                 if oid == old {
