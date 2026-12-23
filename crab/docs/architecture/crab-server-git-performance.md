@@ -34,7 +34,9 @@ UI, hosted CLI, Git → ingress and grants → repository owner
   │    ├─ Matching attribution → Repository Cell
   │    └─ Verified reader → cache miss or fresh refs → storage
   └─ Write → receive and validate
-       └─ Stage in storage → decide in Cell → materialize refs
+       ├─ Branch or tag push → append to the Cell log → reply
+       │                          └─ later: worker → storage
+       └─ Other publication → stage in storage → decide in Cell → materialize refs
                               under owner epoch
 
 Storage → background indexer → promote verified epoch in Cell
@@ -89,7 +91,8 @@ Direct Crab remote → separate storage prefix
   The POST handler parses under a local permit. Probes return without
   Git storage access. `ls-refs` and receive advertisements read a fresh
   reference view. Import fetches use their pinned capture. Fetch takes
-  a deployment transfer ticket before opening the full reader.
+  a transfer slot of its process before opening the full reader. It returns
+  the slot once the pack is complete on local disk.
 - **Clone and incremental fetch.** The server checks wants against visible
   refs, negotiates haves and shallow boundaries and applies filters. The
   [planner](../../../crates/crab-read/src/upload_pack.rs) selects the object
@@ -99,7 +102,10 @@ Direct Crab remote → separate storage prefix
   HTTP sends sideband data, flush and EOF. Time to first pack byte can include
   source download and repacking even though delivery streams.
 - **Push.** [Receive](../../../crates/crab-server/src/git/receive/mod.rs)
-  stages bounded input on disk. [Publication](../../../crates/crab-server/src/git/receive/publish.rs)
+  stages bounded input on disk. Pushes of up to eight branches and tags commit
+  in the [Cell log](../../../crates/crab-server/DESIGN.md#log-branch-and-tag-pushes-in-the-cell)
+  and reach storage after the reply. The rest of this item describes every
+  other publication. [Publication](../../../crates/crab-server/src/git/receive/publish.rs)
   acquires ref leases, namespace protection where needed and GC fences. It
   reopens the authoritative view, validates updates and incoming objects,
   proves pointer dependencies, stages immutable data and rechecks policy.
@@ -118,10 +124,10 @@ Direct Crab remote → separate storage prefix
 
 | Location | Existing responsibility | Proposed scope |
 | --- | --- | --- |
-| Repository Cell | Durable publication decisions, recovery and collaboration. Each [browse epoch](../../../crates/crab-server/docs/browse-projection.md) has its own refs and shares immutable layers of commit summaries and attribution state | Keep derived data small and rebuildable. Consider a bounded default-branch directory projection only if measured restart or takeover cost justifies new Cell writes |
+| Repository Cell | Durable publication decisions, recovery and collaboration. Accepted pushes, with leaves up to 1 MiB, until storage has them. Each [browse epoch](../../../crates/crab-server/docs/browse-projection.md) has its own refs and shares immutable layers of commit summaries and attribution state | Keep derived data small and rebuildable. Consider a bounded default-branch directory projection only if measured restart or takeover cost justifies new Cell writes |
 | Owner process | Shared [Git runtime](../../../crates/crab-remote-git/src/runtime/mod.rs) caches verified objects, parsed commits, tags, trees and blob metadata, pack indexes, 4 KiB windows, blame and exact misses. [Storage root](../../../crates/crab-server/src/storage_root.rs) separately retains up to 64 MiB of verified read units | Measure reuse across directory pages. Share concurrent fills. Bound retained bytes globally with fair per-repository admission |
 | Owner disk | Staging and optional LFS cache | Admit repeatedly used verified pack ranges or source packs only after measuring memory misses. Reserve receive space first. Eviction and owner loss must be harmless |
-| Object store and optional CDN | Origin holds Git data and visibility records. The CDN can serve eligible immutable bytes | Reuse existing generated-pack storage for eligible repeated clones. Keep pack and blob bytes outside replicated Cell transactions |
+| Object store and optional CDN | Origin holds Git data and visibility records. The CDN can serve eligible immutable bytes | Reuse existing generated-pack storage for eligible repeated clones. Keep larger packs and all file content outside replicated Cell transactions |
 
 The [server budget](../../../crates/crab-server/src/server/capacity.rs) limits
 the Git runtime's cache maps to at most one eighth of effective process memory,
@@ -133,7 +139,10 @@ for every catalog entry.
 ### Cache correctness and lifetime
 
 - Check current identity, access, owner and revision visibility before reuse.
-  Never cache credentials, grants or owner proofs across requests. Keep
+  Never cache grants or owner proofs across requests. A credential check may
+  serve the same replica for two seconds, and
+  [revocation waits for that](../../../crates/crab-server/DESIGN.md#keep-identity-state-outside-the-pod)
+  before it reports success. Keep
   source-bound results and misses scoped to the captured state. A locator hit
   alone grants no access.
 - Start with existing snapshot-scoped keys. If pushes evict too much useful
@@ -152,9 +161,19 @@ for every catalog entry.
   paths within spare capacity. Cancel superseded warming, stop under pressure
   and let idle entries expire. Avoid a per-hit Cell write or polling loop.
 
-### When could the Cell answer refs without listing storage?
+### When does the owner answer refs without listing storage?
 
-Today's [projection](../../../crates/crab-server/src/repository/projection.rs)
+While pushes arrive, the owner keeps one session of the
+[push log](../../../crates/crab-server/DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
+Its live view answers discovery, fetch and push from memory. It relies on the
+documented contract that only server workloads write a managed prefix. The
+worker still checks every head it replaces, so a foreign write stops the
+installation instead of being overwritten.
+
+An idle session ends after ten seconds. Reads then go to storage again. A
+longer session would save those reads but holds a GC pin.
+
+Outside a session, today's [projection](../../../crates/crab-server/src/repository/projection.rs)
 can lag a successful push. A direct bucket writer can also change refs outside
 the [managed decision protocol](../../../crates/crab-server/docs/cellar-architecture.md).
 Serving `git_projection_refs` as live discovery would miss such changes.
@@ -165,8 +184,8 @@ reading storage. A later reader opens another group even if the first probe
 is still running. Admission, scoped visibility and wire encoding stay per
 request. Import fetches retain their pinned view.
 
-Eliminating full inventory probes would require an explicit managed-only
-writer contract enforced at storage. A future exact ref index could advance
+Eliminating the remaining inventory probes would require that contract to be
+enforced at storage. A future exact ref index could advance
 as part of materialization acknowledgement, tracking the ref epoch, HEAD,
 peeled targets, deletions and atomic transaction identity.
 
@@ -210,11 +229,11 @@ separate protocol and authorization design.
    same 64 KiB block when the read budget permits.
    Cached representation facts share the parsed LRU. The selected mode
    and current literal catalog determine the final classification.
-3. **Admission.** Four local slots bound probes, command parsing and receive
-   advertisements. Pack transfers still use the four [deployment tickets](../../../crates/crab-server/src/transfer_admission.rs).
-   Browser [interactive capacity](../../../crates/crab-server/src/api/read_admission.rs)
-   remains independent. Test small fetch and push fairness under concurrent
-   clones before changing the transfer limit.
+3. **Admission.** Local slots bound probes, command parsing and receive
+   advertisements. Pack transfers and pushes use two separate sets of
+   [process slots](../../../crates/crab-server/src/transfer_admission.rs), sized
+   by memory. Browser [interactive capacity](../../../crates/crab-server/src/api/read_admission.rs)
+   remains independent.
 4. **Hosted tree and blob reads.** [Hosted browse](../../../crates/crab-server/src/github/discovery.rs)
    uses the exact repository grant from ingress. It pins the UUID for
    native dispatch and rechecks the name, UUID and current membership
@@ -279,8 +298,10 @@ Both isolate storage work below HTTP. Neither measures fleet throughput.
 | Can a warm ref view miss an activation? | [Ref capture tests](../../../crates/crab-metadata/src/capsule_protocol/store_ref_capture_checkpoint_cache_tests.rs) cover fresh activations, changes of physical target, restore and weak provider identities. [Read tests](../../../crates/crab-read/src/capsule_protocol/tests.rs) distinguish selected and full captures |
 | Does a hot blob still incur pack reads? | [Remote Git fixtures](../../../crates/crab-remote-git/tests/remote_repository.rs) count pack GETs for 16 concurrent readers and a repeat read. They also check cache corruption, exact pack reuse, cancellation and caller budgets |
 | What if a push or an index publication races a cached read? | [Repository tests](../../../crates/crab-server/src/repository/tests/mod.rs) change refs with a stable root ETag. [Projection probes](../../../crates/crab-server/src/repository/projection_probes_tests.rs) change indexes at the same Git state |
-| Can another replica use all transfer slots? | [Admission tests](../../../crates/crab-server/src/transfer_admission_tests.rs) check independent instances against the same slot inventory and release |
+| Can clones reject pushes? | [Receive fault tests](../../../crates/crab-server/src/git/receive/tests/faults.rs) push while every transfer slot is taken |
+| Can another replica use all projection slots? | [Admission tests](../../../crates/crab-server/src/transfer_admission_tests.rs) check independent instances against the same slot inventory and release |
 | Can a retry publish twice? | [Receive fault tests](../../../crates/crab-server/src/git/receive/tests/faults.rs) replay wire requests and recover confirmed publication from a receipt |
+| Can an acknowledged push get lost, or appear before it commits? | [Push log tests](../../../crates/crab-server/src/server/peer_e2e_tests/push_log.rs) stop the owner before storage has the push and read it from the next owner |
 
 ### Concurrent Git measurements
 
