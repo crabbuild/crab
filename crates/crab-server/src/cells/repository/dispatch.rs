@@ -54,6 +54,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == actions::queue::Request::ID
         || id == actions::pull::Resolve::ID
         || id == actions::refresh::Advance::ID
+        || id == actions::refresh::Approved::ID
         || id == actions::Finish::ID
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
@@ -400,8 +401,15 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::refresh::Exercise::ID => {
             invoke_mutation::<actions::refresh::Exercise>(context, input)
         }
+        #[cfg(test)]
+        actions::refresh::ForgetApproval::ID => {
+            invoke_mutation::<actions::refresh::ForgetApproval>(context, input)
+        }
         actions::refresh::Advance::ID => {
             invoke_mutation::<actions::refresh::Advance>(context, input)
+        }
+        actions::refresh::Approved::ID => {
+            invoke_mutation::<actions::refresh::Approved>(context, input)
         }
         actions::queue::Request::ID => invoke_mutation::<actions::queue::Request>(context, input),
         actions::pull::Resolve::ID => invoke_mutation::<actions::pull::Resolve>(context, input),

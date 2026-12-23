@@ -1167,6 +1167,7 @@ jobs:
         let plan = fixture(yaml).unwrap();
         assert_eq!(plan.jobs.len(), 3);
         assert_eq!(plan.jobs[0].matrix["extra"], true);
+        assert_eq!(plan.jobs[1].matrix["extra"], Value::Null);
         assert_eq!(plan.pins.len(), 2);
         assert!(fixture(&yaml.replace("exclude: [{os: windows-latest}]", "exclude: []")).is_err());
         assert!(fixture(&yaml.replace("checkout@v4", "checkout@v9")).is_err());

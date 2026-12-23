@@ -251,7 +251,6 @@ impl Enrollment {
             || catalog.image != approval.image
             || catalog.fence_image != approval.fence_image
             || approval.expires_ms > expiry
-            || approval.expires_ms <= unix_now_ms()?
         {
             return Err(Error::Invalid("Invalid Actions release catalog"));
         }
@@ -272,6 +271,12 @@ impl Enrollment {
             || !approval.valid_source()
         {
             return Err(Error::Invalid("Invalid Actions executor approval"));
+        }
+        // An approval can expire while the server runs, so every use of it
+        // checks the time. Refusing it here would also stop Git after a restart
+        // and leave the sandboxes of the last process without cleanup.
+        if approval.expires_ms <= unix_now_ms()? {
+            tracing::warn!(repository = %approval.repository, "the Actions approval has expired; no workflow can run until an operator renews it");
         }
         Ok(Self {
             server: Default::default(),

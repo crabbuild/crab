@@ -1054,6 +1054,30 @@ fn approved(ctx: &mut Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+// Every server reports its approval when it starts. Only a new one invalidates
+// the results of open pull requests.
+fn renewed(ctx: &mut Transaction<'_>) -> Result<()> {
+    let pull = open(ctx)?;
+    let opened = latest(ctx, &pull)?;
+    let approval = ctx.executor.unwrap().automatic_policy().unwrap().enrollment;
+    let report = |ctx: &mut Transaction<'_>, approval: String| {
+        let answer = refresh::Approved::execute(ctx, approval)?;
+        let MutationResult::Success(same) = answer else {
+            panic!("the report was rejected");
+        };
+        Ok::<_, Error>((same, refresh::active(ctx)?.is_some()))
+    };
+    // This server does not use the reported approval yet.
+    assert_eq!(report(ctx, "f".repeat(64))?, (false, false));
+    assert_eq!(report(ctx, approval.clone())?, (true, true));
+    let page = page(ctx)?;
+    advance(ctx, page, 'e')?;
+    assert_ne!(latest(ctx, &pull)?, opened);
+    assert_eq!(waiting(ctx, &pull)?, (oid('a'), oid('e')));
+    assert_eq!(report(ctx, approval)?, (true, false));
+    Ok(())
+}
+
 // A full queue refuses a push. A merge only loses its run.
 fn overflow(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     fill(ctx, MAX_QUEUED)?;
@@ -1498,6 +1522,7 @@ pub(in crate::cells::repository) enum Case {
     Deleted,
     Unregistered,
     Approved,
+    Renewed,
     Overflow,
     Unapproved,
     Rewritten,
@@ -1559,6 +1584,7 @@ impl Mutation for Exercise {
             Case::Deleted => deleted(ctx, repository)?,
             Case::Unregistered => unregistered(ctx, repository)?,
             Case::Approved => approved(ctx)?,
+            Case::Renewed => renewed(ctx)?,
             Case::Overflow => overflow(ctx, repository)?,
             Case::Unapproved => unapproved(ctx, repository)?,
             Case::Rewritten => rewritten(ctx, repository)?,
@@ -1752,6 +1778,11 @@ async fn a_deletion_ends_a_refresh_that_no_registry_can_pause() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approved_event_resumes_a_cell_that_missed_its_restore() {
     exercise(Case::Approved).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_pull_requests_are_tested_once_under_a_new_approval() {
+    exercise(Case::Renewed).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

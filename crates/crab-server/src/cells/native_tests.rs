@@ -1413,6 +1413,11 @@ jobs:
         serde_json::json!({"reference":row.run.reference,"path":row.run.path});
     assert!(load(&policy).await.is_err());
     policy.as_object_mut().unwrap().remove("commit");
+    // An expired approval must not keep the server from starting.
+    policy["expires_ms"] = 1.into();
+    let expired = load(&policy).await.unwrap();
+    assert!(expired.approve(&later, unix_now_ms().unwrap()).is_none());
+    policy["expires_ms"] = expires.into();
     let branch = load(&policy).await.unwrap();
     let now = unix_now_ms().unwrap();
     assert!(!branch.authorizes(&row.run, now));

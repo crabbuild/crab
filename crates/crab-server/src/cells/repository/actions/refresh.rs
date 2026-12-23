@@ -9,6 +9,8 @@ use crate::cells::repository::{
 const INDEXES: &str = "actions/v1/pull-indexes";
 const CAPTURE: &str = "actions/v1/pull-changes";
 const SWEEP: &str = "actions/v1/pull-refresh";
+// The approval of the last refresh that covered every open pull request.
+const APPROVAL: &str = "actions/v1/pull-approval";
 
 pub(super) fn install(ctx: &Transaction<'_>) -> Result<()> {
     ctx.install_schema("CREATE INDEX IF NOT EXISTS actions_pull_head ON repository_pulls(base_ref,head_ref,number) WHERE state=0;
@@ -161,6 +163,33 @@ pub(in crate::cells::repository) fn published(
 pub(in crate::cells::repository) fn requirements_changed(ctx: &Transaction<'_>) -> Result<()> {
     let id = Uuid::now_v7();
     ctx.put_document(gate::REVISION, &id)?;
+    sweep(ctx, id)
+}
+
+/// Tests the open pull requests again under the approval of a started server.
+///
+/// A result counts only under the approval of its run, and no other event asks
+/// for a new one. Answers whether the server that owns this Cell uses the same
+/// approval. Until then, it could not start these runs.
+pub(crate) struct Approved;
+
+impl Mutation for Approved {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6129;
+    type Input = String;
+    type Output = bool;
+
+    fn execute(ctx: &mut Transaction<'_>, enrollment: String) -> Result<MutationResult<bool>> {
+        let host = ctx.executor.and_then(|h| h.automatic_policy());
+        let same = host.is_some_and(|p| p.enrollment == enrollment);
+        if same && ctx.document::<String>(APPROVAL)?.as_ref() != Some(&enrollment) {
+            sweep(ctx, Uuid::now_v7())?;
+        }
+        Ok(MutationResult::Success(same))
+    }
+}
+
+fn sweep(ctx: &Transaction<'_>, id: Uuid) -> Result<()> {
     let Some(branch) = pull::policy(ctx)?.filter(|p| p.include_updates) else {
         return Ok(());
     };
@@ -190,6 +219,7 @@ fn start(
     transaction: Option<String>,
     through: u64,
 ) -> Result<()> {
+    ctx.put_document(APPROVAL, &branch.enrollment)?;
     if through == 0 {
         ctx.delete_document(SWEEP)?;
         return Ok(());
@@ -435,3 +465,5 @@ mod tests;
 
 #[cfg(test)]
 pub(in crate::cells::repository) use tests::Exercise;
+#[cfg(test)]
+pub(crate) use tests::ForgetApproval;

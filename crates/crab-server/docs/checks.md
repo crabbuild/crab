@@ -529,7 +529,8 @@ Runtime outputs remain unknown until their producer settles.
   group. A root job has an empty result list. A fully skipped matrix or
   local workflow contributes one `skipped` result. Results that depend on
   running a job stay unknown. Matrix values become available after the
-  job condition. The planner checks step references against earlier step IDs.
+  job condition. A property that only other matrix legs declare is empty.
+  The planner checks step references against earlier step IDs.
 - A skipped prerequisite skips its dependents by default, even with
   `if: true`. An explicit status call overrides the implicit `success()`.
   For example, `always() && needs.build.result == 'skipped'` queues a
@@ -662,6 +663,9 @@ The workflow's existing branch, activity and path filters still apply.
   or when that branch advances. This extension tests the new merge even
   if the proposal itself is unchanged. Target-only edits do not count
   toward the workflow's path filter.
+- A server that starts with a new approval tests every open pull request
+  again, also with `synchronize`. Results of the former approval no longer
+  count for a required workflow.
 
 Crab records both tips for each comparison. A worker
 builds a private two-parent merge and checks the current PR and branch
@@ -836,6 +840,10 @@ the text can change.
 | `missing` | The pushed commit has no workflow at the approved path | Restore the file |
 | `queue_full` | The repository queue was full | Cancel or wait for queued runs, then update the branch or pull request |
 | `archived` | The repository is archived | Unarchive it, then push or reopen the pull request |
+
+Once the administrator installs a new approval, Crab tests the open pull
+requests again if it [includes updates](#pull-request-openings). It does not
+repeat a skipped push. The next push to the branch starts a run.
 
 Crab keeps the last 50 pushes and the latest reason for up to 50 pull
 requests. The list leaves out events that a newer one replaced, forks, and
@@ -2329,8 +2337,8 @@ For a merge queue, also [enroll the queue plan](#test-a-merge-queue-candidate-wi
    Repository branch rulesets provide the same control. Limit the pattern
    to the approved branch.
 3. Wait for a fresh result. In the pull request's merge panel, follow
-   **Tested merge** to see the exact run. A policy change can trigger
-   one test merge per open PR on the enrolled branch.
+   **Tested merge** to see the exact run. A policy change or a new
+   approval can trigger one test merge per open PR on the enrolled branch.
 
 Administrators can read `pull_request_workflow` on
 `GET /api/repos/{owner}/{name}/actions/workflows`. Its `id`, `path` and

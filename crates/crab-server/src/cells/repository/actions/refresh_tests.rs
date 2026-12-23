@@ -92,6 +92,20 @@ impl Mutation for Exercise {
     }
 }
 
+/// As if every refresh had used an earlier approval.
+pub(crate) struct ForgetApproval;
+
+impl Mutation for ForgetApproval {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 65_510;
+    type Input = ();
+    type Output = bool;
+
+    fn execute(ctx: &mut Transaction<'_>, (): ()) -> Result<MutationResult<bool>> {
+        Ok(MutationResult::Success(ctx.delete_document(APPROVAL)?))
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn index_preparation_preserves_queue_and_refresh_pages_skip_forks_and_newer_events() {
     let server = fixtures::fixture().await;

@@ -6,7 +6,8 @@ use crate::{
         captures::Unconfirmed,
         lines::{Removed, Unused},
         publication::{Deleted, Owned},
-        push::{Pending, Resolve, Work},
+        push::{Pending, Policy, Resolve, Work},
+        refresh::Approved,
         retention::{Expire, Source},
         skips::{self, Planning, Reason},
     },
@@ -19,7 +20,7 @@ use axum::{
     http::StatusCode,
 };
 use futures_util::{StreamExt, stream};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 pub(super) async fn expire(
@@ -37,10 +38,22 @@ pub(crate) async fn run(
     server: Arc<Server>,
     mut work: tokio::sync::mpsc::Receiver<Work>,
 ) -> crate::Result<()> {
+    let mut approval = server.actions_policy.as_ref().filter(|p| p.include_updates);
+    let mut retry = tokio::time::interval(Duration::from_secs(30));
     loop {
         let item = tokio::select! {
             biased;
             _ = server.cancellation.cancelled() => return Ok(()),
+            _ = retry.tick(), if approval.is_some() => {
+                if let Some(policy) = approval {
+                    match approve(&server, policy).await {
+                        Ok(true) => approval = None,
+                        Ok(false) => tracing::warn!(repository=%policy.repository, "another server still uses a different Actions approval"),
+                        Err(error) => tracing::warn!(repository=%policy.repository, ?error, "Actions approval report pending"),
+                    }
+                }
+                continue;
+            }
             item = work.recv() => match item {
                 Some(key) => key,
                 None => return Ok(()),
@@ -127,6 +140,19 @@ pub(crate) async fn run(
             tracing::warn!(run=%key.run, ?error, "Actions source expiration pending");
         }
     }
+}
+
+// Whether the Repository Cell knows this approval. A restored repository has a
+// new owner epoch, so the approval of a deleted one has nothing to report.
+async fn approve(server: &Server, policy: &Policy) -> Result<bool> {
+    let Some(repo) = server.repositories.by_id(policy.repository) else {
+        return Ok(true);
+    };
+    let cell = app::repository_cell(server, &repo)?;
+    let identity = app::mutation_identity()?;
+    let approval = policy.enrollment.clone();
+    let reported = cell.client.command::<Approved>(repo.id, identity, approval);
+    app::command_output(reported.await)
 }
 
 // A deleted repository refuses every publication. Without this, its Cell would

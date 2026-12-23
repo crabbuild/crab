@@ -1,4 +1,7 @@
-use crate::cells::repository::actions::tests::{Rely, SetQueue, Settle};
+use crate::cells::repository::actions::{
+    refresh::ForgetApproval,
+    tests::{Rely, SetQueue, Settle},
+};
 use crate::tests::{git, http::Harness};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
@@ -3360,6 +3363,48 @@ async fn automatic_run_reruns_the_commit_and_plan_of_its_event() {
     close_with_worker(h, worker).await;
 }
 
+// A result counts only under the approval of its run. The next update of the
+// pull request can be far away, so the start of the server asks for a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_starts_with_a_new_approval_tests_open_pull_requests() {
+    let keys = tempfile::tempdir().unwrap();
+    let store =
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let mut h = skipping_host(store, keys.path()).await;
+    let alice = h.login().await;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    checkout.commit(CI, SKIPPED).await;
+    checkout.push("main").await;
+    checkout.git(&["switch", "-c", "topic"]).await;
+    checkout.commit("topic", "first").await;
+    checkout.push("topic").await;
+    propose(&h, &alice, "topic").await;
+    let cells = h.server.cells().unwrap();
+    let repo = h.server.repositories.values()[0].id;
+    let request = crate::app::mutation_identity().unwrap();
+    let forgotten = cells.command::<ForgetApproval>(repo, request, ()).await;
+    assert!(forgotten.unwrap().output);
+
+    let worker = start_output_worker(&mut h);
+    let refreshed = async {
+        loop {
+            let runs = h.json(RUNS, &alice).await["runs"].take();
+            for run in runs.as_array().unwrap() {
+                let detail = format!("{RUNS}/{}", run["id"].as_str().unwrap());
+                let view = h.json(&detail, &alice).await;
+                if view["run"]["pull"]["activity"] == "base_refresh" {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), refreshed)
+        .await
+        .unwrap();
+    close_with_worker(h, worker).await;
+}
+
 // The check limit ends a run before its plan reaches an attempt.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_over_the_check_limit_cannot_be_rerun() {
@@ -4067,7 +4112,7 @@ async fn push_events_need_a_private_ref_only_when_their_branch_loses_commits() {
     repo.git(&["reset", "--hard", &first]).await;
     let third = repo.commit("notes", "notes").await;
     repo.push("+main").await;
-    assert_eq!(kept(&h).await, [second.clone()]);
+    assert_eq!(kept(&h).await, std::slice::from_ref(&second));
     repo.git(&["branch", "trunk", &first]).await;
     repo.push("trunk").await;
     let path = "/api/repos/team/private/settings/default-branch";

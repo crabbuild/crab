@@ -87,15 +87,27 @@ pub(super) fn expand(strategy: Option<&Value>) -> Check<Vec<Fields>> {
         }
     }
     rows.extend(extra);
-    // Separate include entries can still merge into a single ambiguous row.
-    for row in &rows {
-        let mut keys = std::collections::BTreeSet::new();
-        if row.keys().any(|key| !keys.insert(key.to_ascii_lowercase())) {
-            return Err("duplicate matrix property");
-        }
-    }
     if rows.is_empty() || rows.len() > 32 {
         return Err("empty or oversized matrix");
+    }
+    // A property that only some legs declare is empty in the others. One that
+    // no leg declares stays unknown, so that a typo cannot pass.
+    let mut declared = std::collections::BTreeMap::new();
+    for row in &rows {
+        declared.extend(
+            row.keys()
+                .map(|key| (key.to_ascii_lowercase(), key.clone())),
+        );
+    }
+    for row in &mut rows {
+        let mut absent = declared.clone();
+        for key in row.keys() {
+            // Separate include entries can still merge into one ambiguous row.
+            if absent.remove(&key.to_ascii_lowercase()).is_none() {
+                return Err("duplicate matrix property");
+            }
+        }
+        row.extend(absent.into_values().map(|key| (key, Value::Null)));
     }
     Ok(rows)
 }

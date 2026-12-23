@@ -5149,6 +5149,10 @@ A native requirement edit rotates a Repository revision and starts the
 bounded PR refresh for the signed branch. The previous result loses
 eligibility in that transaction. Reopen and route changes invalidate the
 last event even when no new event can be admitted.
+Each server reports the digest of its approval once, when it starts. The
+Repository starts the same refresh unless its last one used that digest.
+While the owner of the Cell still has the former approval, the server logs
+a warning and repeats the report every 30 seconds.
 
 The [selection owner](../../../crates/crab-server/src/cells/repository/actions/gate.rs)
 resolves the latest reservation, immutable submission and matching run,
@@ -5264,8 +5268,9 @@ output readers on this profile still need qualification.
 - Remove the head objects of deleted refs. Each stays in storage, and every
   ref capture lists it. The checkpoint caches at most 16,384 heads and 8 MiB.
   This changes a released storage protocol.
-- Add settings mutation, policy/definition re-evaluation and
-  expiration/collection.
+- Add settings mutation and expiration/collection.
+- Run the default branch commit that a push skipped as `unapproved` once an
+  approval covers it. Until then, only its next push starts a run.
 - Show why a run ended when its approval was replaced or its repository was
   transferred. It reads `cancelled` like a request by a writer.
 

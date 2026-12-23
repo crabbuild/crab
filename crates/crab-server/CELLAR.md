@@ -273,7 +273,9 @@ the pinned setup-node distribution and Node 22.24.0 cache as in
 Use identical policies, credentials, architecture
 and image IDs on every participating peer. Drain claims before rotating
 or removing the profile. A new approval cancels the unfinished runs of
-the previous one. Never give a job the Docker socket or host keys.
+the previous one. If it includes pull request updates, the server tests
+the open pull requests again. Never give a job the Docker socket or host
+keys.
 
 1. [Preview the manual workflow](docs/checks.md#preview-a-push-or-pull-request)
    on the default branch. Review the exact YAML, local calls, commit,
@@ -349,8 +351,9 @@ the previous one. Never give a job the Docker socket or host keys.
    new document. This requires `on_pull_request`. It covers reopening,
    head changes and fresh comparisons against a changed default branch.
    Confirm the workflow's `types` filter allows the desired activities.
-   Each default branch push can request a new sandbox for every open,
-   matching same-repository PR. Budget capacity before opting in.
+   Each default branch push and each new approval can request a new sandbox
+   for every open, matching same-repository PR. Budget capacity before
+   opting in.
 
    For a required workflow that also declares `merge_group`, use the
    **Merge queue preview** or submit `{"event":"merge_group","base":"main"}`
@@ -374,7 +377,8 @@ the previous one. Never give a job the Docker socket or host keys.
    before opening storage. Local executors also check Docker image IDs,
    OS and architecture. If the revisions differ, drain the deployment
    and install the matching binary, catalog and policy together.
-   Expired approvals cannot admit new work.
+   A server with an expired approval starts and logs a warning. No
+   workflow can run until you renew the approval.
 4. Push a new commit to the approved branch or, for manual execution,
    submit with a new submission ID. Check `run.enrollment` for the SHA-256
    of the signed document and `executor_jobs` for active claims. Approval
