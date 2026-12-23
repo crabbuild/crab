@@ -33,6 +33,15 @@ async fn minimum_profile_bounds_read_retention_and_cpu_from_process_resources() 
 }
 
 #[test]
+fn transfer_slots_follow_local_memory() {
+    for (memory, expected) in [(1, 4), (4, 8), (16, 32), (256, 64)] {
+        let resources = local_resources(memory * GIB, 32 * GIB, 1024);
+        let report = CellCapacityReport::from_resources(resources).unwrap();
+        assert_eq!(report.transfer_slots(), expected);
+    }
+}
+
+#[test]
 fn dataset_projection_slots_follow_local_memory_and_cpu() {
     for (memory, jobs, expected) in [(1, 16, 1), (4, 16, 4), (4, 2, 2), (32, 16, 8)] {
         let mut resources = local_resources(memory * GIB, 32 * GIB, 1024);

@@ -565,15 +565,16 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn receive_waits_for_fetch_capacity_before_staging_and_publishes_once_admitted() {
+async fn receive_waits_for_another_push_but_not_for_fetches_before_staging() {
     let (body, oid) = body().await;
     let server = fixtures::fixture().await;
+    let mut pushes = Vec::new();
     let mut fetches = Vec::new();
-    for _ in 0..server.transfer_admission.local_capacity() {
+    for _ in 0..server.receive_admission.local_capacity() {
+        pushes.push(server.acquire_receive(&server.cancellation).await.unwrap());
         fetches.push(
             server
-                .transfer_admission
-                .wait_for_capacity(&server.cancellation)
+                .acquire_git_transfer(&server.cancellation)
                 .await
                 .unwrap(),
         );
@@ -589,7 +590,7 @@ async fn receive_waits_for_fetch_capacity_before_staging_and_publishes_once_admi
     tokio::pin!(receive);
     assert!(futures_util::poll!(&mut receive).is_pending());
     assert!(server.receives.is_empty());
-    drop(fetches.pop().unwrap());
+    drop(pushes.pop().unwrap());
     let response = receive.await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let repo = server

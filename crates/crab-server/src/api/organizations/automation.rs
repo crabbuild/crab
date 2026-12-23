@@ -264,7 +264,10 @@ async fn change(
             .await,
     )?;
     match result {
-        stored::Outcome::Saved => Ok(Json(ChangeResult { identity, token })),
+        stored::Outcome::Saved => {
+            crate::repository::settings::Authority::settled().await;
+            Ok(Json(ChangeResult { identity, token }))
+        }
         stored::Outcome::Stale => Err(Error::PageChanged),
         stored::Outcome::Missing => Err(Error::NotFound),
         stored::Outcome::Enabled => Err(Error::Invalid(

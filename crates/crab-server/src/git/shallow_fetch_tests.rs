@@ -2,7 +2,9 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
+use futures_util::StreamExt as _;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt as _;
 
 use crate::server::http::router;
 use crate::tests::git::{git, success};
@@ -91,6 +93,48 @@ async fn discovery_stays_bounded_and_available_while_transfers_are_full() {
     success(client.path(), &["clone", &url, "."]).await;
     stop.cancel();
     http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_download_frees_its_slot_and_is_charged_to_local_disk() {
+    let server = fixtures::fixture().await;
+    let tip = large_history(&server).await;
+    let slots = server.transfer_admission.local_capacity();
+    let disk = server.local_staging.available_bytes();
+    let mut unread = Vec::new();
+    for _ in 0..=slots {
+        unread.push(fetch(&server, &tip).await);
+    }
+    eventually(|| server.transfer_admission.available_permits() == slots).await;
+    assert!(server.local_staging.available_bytes() < disk - (slots * LARGE) as u64);
+    for body in unread {
+        let pack = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert!(pack.len() > LARGE && pack.ends_with(b"0000"));
+    }
+    eventually(|| server.local_staging.available_bytes() == disk).await;
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_download_keeps_its_slot_when_local_disk_is_full() {
+    let server = fixtures::fixture().await;
+    let tip = large_history(&server).await;
+    let slots = server.transfer_admission.local_capacity();
+    let _full = server
+        .local_staging
+        .charge(server.local_staging.available_bytes())
+        .unwrap();
+    let mut body = fetch(&server, &tip).await.into_data_stream();
+    let mut received = Vec::new();
+    while !received.windows(4).any(|bytes| bytes == b"PACK") {
+        received.extend(body.next().await.unwrap().unwrap());
+    }
+    assert_eq!(server.transfer_admission.available_permits(), slots - 1);
+    drop(body);
+    eventually(|| server.transfer_admission.available_permits() == slots).await;
     server.cancellation.cancel();
     server.shutdown_runtimes().await.unwrap();
 }
@@ -211,6 +255,55 @@ async fn native_depth_and_filter_clones_match_git() {
     http.await.unwrap();
     server.cancellation.cancel();
     server.shutdown_runtimes().await.unwrap();
+}
+
+/// More than the server buffers for a client that has stopped reading.
+const LARGE: usize = 1 << 20;
+
+async fn large_history(server: &Arc<crate::server::Server>) -> String {
+    let (url, stop, http) = serve(server).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    linear_history(path).await;
+    let mut incompressible = vec![0; LARGE];
+    blake3::Hasher::new()
+        .finalize_xof()
+        .fill(&mut incompressible);
+    std::fs::write(path.join("large.bin"), incompressible).unwrap();
+    success(path, &["add", "large.bin"]).await;
+    success(path, &["commit", "-m", "large"]).await;
+    success(path, &["push", &url, "main"]).await;
+    eventually(|| server.receives.is_empty()).await;
+    stop.cancel();
+    http.await.unwrap();
+    success(path, &["rev-parse", "HEAD"]).await
+}
+
+/// Start a full clone of `tip` without reading its body.
+async fn fetch(server: &Arc<crate::server::Server>, tip: &str) -> axum::body::Body {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/git/team/repo.git/git-upload-pack")
+        .header("host", "localhost:8788")
+        .header("content-type", "application/x-git-upload-pack-request")
+        .header("git-protocol", "version=2")
+        .body(axum::body::Body::from(format!(
+            "0012command=fetch\n00010032want {tip}\n0009done\n0000"
+        )))
+        .unwrap();
+    let response = router(Arc::clone(server)).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    response.into_body()
+}
+
+async fn eventually(condition: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn serve(

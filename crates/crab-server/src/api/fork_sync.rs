@@ -68,7 +68,9 @@ async fn preview(
     app::require_related_read(&server, &principal, &fork, &source).await?;
     let _permit =
         super::read_admission::acquire_bulk(&server).map_err(|_| app::Error::MergeBusy)?;
-    let (fork_refs, upstream_refs) = tokio::try_join!(capture(&fork), capture(&source))?;
+    server.catch_up(&source).await?;
+    let (fork_refs, upstream_refs) =
+        tokio::try_join!(fork.open_git_view(), source.open_git_view())?;
     let fork_oid = fork_refs.refs().get(&input.branch);
     let upstream_oid = upstream_refs.refs().get(&input.branch);
     let state = match (fork_oid, upstream_oid) {
@@ -102,27 +104,6 @@ async fn preview(
     Ok(Json(
         json!({"state":state,"branch":input.branch,"fork_oid":fork_oid,"upstream_oid":upstream_oid,"upstream_repository_id":source.id}),
     ))
-}
-
-async fn capture(
-    repo: &crate::repository::Repository,
-) -> app::Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
-    use crab_read::capsule_protocol::{CapsuleReadLimits, open_git_view_from_root};
-    let root = crab_metadata::capsule_protocol::load_root(&repo.layout)
-        .await
-        .map_err(|source| crate::Error::Settings {
-            source: Box::new(source),
-        })?;
-    Ok(open_git_view_from_root(
-        &repo.layout,
-        root,
-        CapsuleReadLimits {
-            max_capsule_bytes: 2 * 1024 * 1024 * 1024,
-            max_frontier_bytes: 2 * 1024 * 1024 * 1024,
-        },
-    )
-    .await
-    .map_err(crate::Error::from)?)
 }
 
 async fn update(

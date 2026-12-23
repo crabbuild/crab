@@ -38,6 +38,14 @@ pub(crate) enum Family {
 }
 
 impl Family {
+    /// Wait until no server can still accept a credential that was just revoked.
+    async fn revocation_settled(self) {
+        // Every use of an S3 key reads its current state.
+        if self == Self::PersonalToken {
+            super::state::revocation_settled().await;
+        }
+    }
+
     fn records(self) -> &'static str {
         match self {
             Self::PersonalToken => "personal-tokens",

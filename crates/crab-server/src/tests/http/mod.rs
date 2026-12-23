@@ -755,11 +755,7 @@ impl Harness {
             .unwrap();
         // Match the deployed catalog boundary before exposing the ready repository.
         catalog.mark_cell_ready(repository.id).await.unwrap();
-        let billing_owner_node = if billing.is_some() {
-            Some(client.repository_owner(repository.id).await.unwrap().node)
-        } else {
-            None
-        };
+        let owner = client.repository_owner(repository.id).await.unwrap().node;
         if let Some(auth) = &auth {
             use crate::cells::{Address, directory::security_audit};
             if !unprepared_directory {
@@ -788,11 +784,8 @@ impl Harness {
         let server = Arc::new({
             let mut server = Server::for_test(
                 BTreeMap::from([(("team".into(), "private".into()), repository)]).into(),
-                crate::transfer_admission::TransferAdmission::new(
-                    admission_store,
-                    "test/.crab/http-server/v1/admission".into(),
-                    4,
-                ),
+                admission_store,
+                4,
             );
             server.download_url = download_url;
             server.cells = Some(client.clone());
@@ -806,11 +799,9 @@ impl Harness {
             server.auth = auth;
             server.s3 = s3;
             server.billing = billing;
-            if let Some(node) = billing_owner_node {
-                // The billing fixture must take the same owner admission and
-                // publication fence as a managed write in a deployed server.
-                server.route_test_repository_owners(node);
-            }
+            // Take the same owner admission and publication fence as a managed
+            // write in a deployed server.
+            server.route_test_repository_owners(owner);
             if let Some(configure) = pipelines {
                 server.pipelines = configure(record.id).await;
             }

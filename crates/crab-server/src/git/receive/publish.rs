@@ -18,12 +18,15 @@ use super::{
     CandidatePublication, MERGE_CANDIDATE_PREFIX, PullPublication, ReceiveError, Result,
     check_cancelled,
     fence::{self, Fence},
-    merge_candidate_ref, validate,
+    merge_candidate_ref,
+    push_log::{self, Commit, Push, Turn},
+    validate,
 };
 use crate::{
     auth::Principal,
     cells::repository::{
         collaboration::links::{commits, keywords},
+        git_log::Authority,
         git_publication::Head,
     },
     repository::{MaintenanceTrigger, Repository, commit_closures, settings},
@@ -37,6 +40,9 @@ const MAX_IMPORT_REF_UPDATES: usize = 100_000;
 const MAX_IMPORT_COMMAND_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECEIVE_LOGICAL_OBJECTS: u64 = 5_000_000;
 const MAX_RECEIVE_STORAGE_REQUESTS: u64 = 6_000_000;
+/// Pushes of one logged branch that make its next checkpoint urgent. This leaves
+/// maintenance time to finish before the log has to stop taking them.
+const LOGGED_CHECKPOINT: u32 = 128;
 
 pub(crate) fn repository_options(server: &Server) -> crate::Result<RepositoryOptions> {
     let mut operation = server.options.operation_limits();
@@ -56,6 +62,27 @@ struct NativePlanBinding<'a> {
     actor_issuer: &'a str,
     actor_subject: &'a str,
     body_digest: [u8; 32],
+}
+
+/// Plan of one publication whose request cannot name it. Refs can be deleted and
+/// recreated with identical old and new OIDs, so the request alone may repeat.
+fn fresh_plan() -> String {
+    blake3::hash(uuid::Uuid::now_v7().as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+fn is_branch_update(updates: &[crab_git::receive_plan::RefUpdate]) -> bool {
+    matches!(updates, [update] if update.name.starts_with("refs/heads/")
+        && update.old.is_some() && update.new.is_some())
+}
+
+/// Whether one owner's push log can commit these updates together.
+fn fits_push_log(updates: &[crab_git::receive_plan::RefUpdate]) -> bool {
+    (1..=crate::cells::repository::git_log::MAX_REFS).contains(&updates.len())
+        && updates
+            .iter()
+            .all(|update| webhooks::is_public_ref(&update.name) && update.old != update.new)
 }
 
 fn native_plan_id(
@@ -159,6 +186,8 @@ struct ReceiveInput {
     defer_readiness: bool,
     wire: bool,
     native_repeat: Option<Box<NativeRepeat>>,
+    /// The push log could not decide this request.
+    direct: bool,
     content: Option<crab_remote::prepare::PreparedContent>,
 }
 
@@ -199,6 +228,7 @@ enum Recovery {
 struct PublishAttempt<'a> {
     batch: Option<super::batch::Candidate<'a>>,
     fence: Option<Fence>,
+    log: Option<Turn>,
     directory: Arc<crate::local_disk::StagingDirectory>,
     plan_id: Option<String>,
     stack: Option<crate::api::stacked_pulls::Stack>,
@@ -222,6 +252,7 @@ pub(super) async fn run(
     directory: crate::local_disk::StagingDirectory,
     body_digest: [u8; 32],
     defer_readiness: bool,
+    waiting: tokio::sync::oneshot::Sender<()>,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
     let directory = Arc::new(directory);
@@ -231,8 +262,14 @@ pub(super) async fn run(
     if request.updates.is_empty() {
         return Ok(vec![]);
     }
+    let sideband = request.sideband;
+    if sideband {
+        // The client may already have disconnected.
+        let _ = waiting.send(());
+    }
     let original = native_plan_id(key, principal, body_digest)?;
     let mut native_repeat: Option<Box<NativeRepeat>> = None;
+    let mut direct = false;
     loop {
         let (request, input) = parsed;
         let first = native_repeat.is_none();
@@ -256,18 +293,24 @@ pub(super) async fn run(
                 defer_readiness,
                 wire: true,
                 native_repeat: native_repeat.take(),
+                direct,
                 content: None,
             },
             cancel,
         )
         .await
         {
-            Err(ReceiveError::NativeRepeat(repeat)) if first => {
-                parsed = read_native_request(path.clone(), defer_readiness).await?;
-                native_repeat = Some(repeat);
+            Err(ReceiveError::NativeRepeat(repeat)) if first => native_repeat = Some(repeat),
+            Err(ReceiveError::Direct) if !direct => {}
+            Ok(report) if sideband => {
+                let mut reply = Vec::with_capacity(report.len() + 16);
+                receive_wire::sideband(&mut reply, &report)?;
+                return Ok(reply);
             }
             result => return result,
         }
+        direct = true;
+        parsed = read_native_request(path.clone(), defer_readiness).await?;
     }
 }
 
@@ -315,6 +358,7 @@ pub(crate) async fn publish_existing_objects(
     let request = receive_wire::ReceiveRequest {
         updates: vec![update],
         report_status: false,
+        sideband: false,
     };
     run_request(
         server,
@@ -331,6 +375,7 @@ pub(crate) async fn publish_existing_objects(
             defer_readiness: false,
             wire: false,
             native_repeat: None,
+            direct: false,
             content: None,
         },
         cancel,
@@ -447,6 +492,7 @@ pub(super) async fn publish_pack(
     let request = receive_wire::ReceiveRequest {
         updates: vec![update],
         report_status: false,
+        sideband: false,
     };
     run_request(
         server,
@@ -463,6 +509,7 @@ pub(super) async fn publish_pack(
             defer_readiness: false,
             wire: false,
             native_repeat: None,
+            direct: false,
             content: publication.content,
         },
         cancel,
@@ -528,19 +575,37 @@ async fn run_request(
     if !current.principal.can_write(entry.id) {
         return Err(ReceiveError::Forbidden);
     }
-    let fence = if input.defer_readiness {
+    let loggable = input.wire
+        && matches!(input.publication, Publication::NativePush)
+        && principal.import_grant().is_none()
+        && entry.forked_from.is_none();
+    // Inherited organization policy and import grants have separate
+    // authorities and cannot be captured by a single Repository Cell read.
+    let native = loggable && entry.organization.is_none();
+    let log = if loggable
+        // The direct path reserves billed storage before it publishes.
+        && (entry.organization.is_none() || server.billing.is_none())
+        && !input.direct
+        && !input.defer_readiness
+        && entry.mirror.is_none()
+        && fits_push_log(&request.updates)
+        && let Some(wire) = &input.plan_id
+        && let Some(owner) = principal.repository_owner()
+        && let Some(epoch) = owner.epoch_for(entry.id)
+    {
+        let refs = request.updates.iter().map(|update| update.name.clone());
+        let log = &entry.push_log;
+        log.enter(server, &entry, epoch, refs.collect(), wire.clone(), cancel)
+            .await?
+    } else {
+        None
+    };
+    let fence = if input.defer_readiness || log.is_some() {
         // The import grant writes an unpublished destination under its job
         // lease. Its Repository Cell is prepared after Git snapshot verification.
+        // The log's owner session holds the Cell epoch and GC admission instead.
         None
     } else {
-        // Inherited organization policy and import grants have separate
-        // authorities and cannot be captured by a single Repository Cell read.
-        let native = input.wire
-            && matches!(input.publication, Publication::NativePush)
-            && principal.import_grant().is_none()
-            && entry.organization.is_none()
-            && entry.forked_from.is_none()
-            && entry.owning_organization().is_none();
         // Native validation can overlap the previous group. Only recovery
         // needs the publication turn when admission finds pending work.
         let _turn = if native {
@@ -579,37 +644,37 @@ async fn run_request(
             .any(|update| update.new.is_none() && update.name.starts_with("refs/heads/"))
     {
         let plan = input.plan_id.as_deref().filter(|_| input.wire);
+        // A turn of the log looks for an earlier commit once it has the live refs.
         if let Some(plan) = plan
+            && log.is_none()
             && committed_plan(&entry, &request.updates, plan).await?
         {
             if consider_repeat {
                 require_fresh_native_attempt(&entry, &request).await?;
             }
-            return report_committed(server, &entry, &request, false).await;
+            let trigger = direct_maintenance(&entry, &request.updates);
+            return report_committed(server, &entry, &request, Some(trigger)).await;
         }
         match crate::api::stacked_pulls::native::plan(server, &entry, &request.updates, plan).await
         {
+            // Moving pull requests to another base needs the leases of its ref.
+            Ok(deletions) if log.is_some() && deletions.stacks().next().is_some() => {
+                return Err(ReceiveError::Direct);
+            }
             Ok(deletions) => Some(deletions),
             Err(error) => return report_rejection(&request, error.into()),
         }
     } else {
         None
     };
-    let plan_id = input.plan_id.clone().or_else(|| {
-        if sends_publication_webhook(server, principal, &entry, &request.updates)
+    // The log keeps its receipts by request, so its publications need no fixed plan.
+    let request_plan = input.plan_id.clone().filter(|_| log.is_none());
+    let plan_id = request_plan.or_else(|| {
+        (log.is_some()
+            || sends_publication_webhook(server, principal, &entry, &request.updates)
             || tracks_issue_closures(server, principal, &request.updates)
-            || super::push_attribution::tracks(server, principal, &request.updates)
-        {
-            // A ref can be deleted and recreated with identical old and new
-            // OIDs. Give an unplanned write its own receipt for this operation.
-            Some(
-                blake3::hash(uuid::Uuid::now_v7().as_bytes())
-                    .to_hex()
-                    .to_string(),
-            )
-        } else {
-            None
-        }
+            || super::push_attribution::tracks(server, principal, &request.updates))
+        .then(fresh_plan)
     });
     let upload_pin = fence.as_ref().filter(|f| f.preflight.is_some()).map(|f| {
         crab_coordination::PublicationPin {
@@ -626,17 +691,38 @@ async fn run_request(
         && fence.is_some()
         && principal.import_grant().is_none()
         && entry.owning_organization().is_none()
-        && matches!(request.updates.as_slice(), [update] if update.name.starts_with("refs/heads/")
-            && update.old.is_some() && update.new.is_some()))
+        && is_branch_update(&request.updates))
     .then(|| entry.git_batches.prepare());
+    let logged = log
+        .as_ref()
+        .map(|turn| (turn.writers(), turn.rules().version()));
     let attempt = PublishAttempt {
         batch,
         fence,
+        log,
         directory,
         plan_id: plan_id.clone(),
         stack,
         native_deletions,
     };
+    if let Some((writers, version)) = logged {
+        // The turn already excludes other pushes of these refs, and the log
+        // resolves an append without a reply itself.
+        let cancel = cancel.child_token();
+        let published = Box::pin(publish_attempt(
+            server, principal, &entry, &request, input, attempt, &writers, &cancel,
+        ));
+        return match published.await {
+            Ok(bytes) => Ok(bytes),
+            // The log's rules can be older than a change that allows this push.
+            Err(ReceiveError::Protected | ReceiveError::RefRule(_))
+                if settings::load_ref_policy(server, &entry).await?.version() != version =>
+            {
+                Err(ReceiveError::Direct)
+            }
+            Err(error) => report_rejection(&request, error),
+        };
+    }
     let names: Vec<_> = request
         .updates
         .iter()
@@ -907,6 +993,7 @@ fn sends_publication_webhook(
 
 struct RefMutation<'a> {
     fence: Option<Fence>,
+    log: Option<Turn>,
     writers: &'a GcWriters,
     updates: &'a [crab_git::receive_plan::RefUpdate],
     previous: &'a crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -1048,6 +1135,35 @@ impl RefMutation<'_> {
     }
 }
 
+/// Whether a validated push may commit under the rules of a log session.
+pub(super) struct Authorization<'a> {
+    server: &'a Server,
+    principal: &'a Principal,
+    entry: &'a Repository,
+    mutation: &'a RefMutation<'a>,
+    default_ref: String,
+}
+
+impl Authorization<'_> {
+    /// Read access and organization policy again and apply them with `rules`.
+    pub(super) async fn check(&self, rules: Arc<settings::RefPolicy>) -> Result<Authority> {
+        let granted = Authority::begin();
+        let (server, entry) = (self.server, self.entry);
+        let current = crate::app::membership(server, self.principal, entry).await?;
+        if !current.principal.can_write(entry.id) {
+            return Err(ReceiveError::Forbidden);
+        }
+        let policy = settings::with_inherited(server, entry, rules).await?;
+        let teams = policy.organization_teams(server, &current).await?;
+        let actor = current
+            .bypass_context(entry.id)
+            .organization_teams(teams.as_deref());
+        self.mutation
+            .check_policy(&policy, &self.default_ref, actor)?;
+        Ok(granted)
+    }
+}
+
 async fn publish_attempt(
     server: &Server,
     principal: &Principal,
@@ -1070,26 +1186,50 @@ async fn publish_attempt(
         return Ok(vec![]);
     }
     let defer_readiness = input.defer_readiness;
-    let mut view = if attempt.batch.is_some() {
+    let mut view = if let Some(turn) = &attempt.log {
+        Arc::new(turn.git_view().await?)
+    } else if attempt.batch.is_some() {
         entry.push_view().await?
     } else {
         Arc::new(entry.open_git_view().await?)
     };
     view.root().root().require_current_format()?;
+    let logged = attempt.log.is_some();
+    // A client that lost the reply repeats a request that moved these refs. The
+    // direct path must recognize one that the log committed, too.
+    if input.wire
+        && !defer_readiness
+        && let Some(plan) = &input.plan_id
+        && request.updates.iter().any(|update| {
+            view.refs().get(&update.name).cloned() != update.old.map(|oid| oid.to_string())
+        })
+        && committed_request(server, entry, &request.updates, plan).await?
+    {
+        let trigger = direct_maintenance(entry, &request.updates);
+        return report_committed(server, entry, request, Some(trigger)).await;
+    }
+    // Maintenance checkpoints a logged branch long before one checkpoint can no
+    // longer hold its pushes. Otherwise the direct path has to do so first.
+    let limit = if logged {
+        crab_metadata::capsule_protocol::MAX_CAPSULES_PER_RUN as u32
+    } else {
+        crate::repository::maintenance::FOREGROUND_CAPSULE_THRESHOLD
+    };
+    let is_full = |view: &crab_read::capsule_protocol::CapsuleRepositoryView| {
+        let mut updates = request.updates.iter();
+        updates.any(|update| view.ref_capsule_count(&update.name) >= limit)
+    };
+    if logged && is_full(&view) {
+        return Err(ReceiveError::Direct);
+    }
     for _ in 0..2 {
-        if request.updates.iter().all(|update| {
-            view.ref_capsule_count(&update.name)
-                < crate::repository::maintenance::FOREGROUND_CAPSULE_THRESHOLD
-        }) {
+        if !is_full(&view) {
             break;
         }
         entry.checkpoint_now(server, cancel).await?;
         view = Arc::new(entry.open_git_view().await?);
     }
-    if request.updates.iter().any(|update| {
-        view.ref_capsule_count(&update.name)
-            >= crate::repository::maintenance::FOREGROUND_CAPSULE_THRESHOLD
-    }) {
+    if is_full(&view) {
         return Err(crab_write::WriteError::Internal(
             "repository checkpoint could not bound the selected ref frontier".to_owned(),
         )
@@ -1205,7 +1345,6 @@ async fn publish_attempt(
         cancel,
     )
     .await?;
-    let visibility = view.git_visibility_index().await?;
     let restored_pack = if let (Publication::PullBranch(edit), [update]) =
         (&input.publication, request.updates.as_slice())
         && let Some(commit) = update.new
@@ -1215,6 +1354,7 @@ async fn publish_attempt(
         if refs.contains_key(&update.name) {
             return Err(ReceiveError::BranchChanged);
         }
+        let visibility = view.git_visibility_index().await?;
         super::fork_merge::restore_pack(&repository, &visibility, commit, cancel).await?
     } else {
         None
@@ -1227,6 +1367,10 @@ async fn publish_attempt(
         None => input.pack,
     };
     let has_branch = refs.keys().any(|name| name.starts_with("refs/heads/"));
+    if logged && !has_branch {
+        // The first branch can also become the default one, which moves the root.
+        return Err(ReceiveError::Direct);
+    }
     principal.identity().ok_or(ReceiveError::Forbidden)?;
     let initial_head = (!defer_readiness && !has_branch)
         .then(|| {
@@ -1249,6 +1393,7 @@ async fn publish_attempt(
         .flatten();
     let mut mutation = RefMutation {
         fence: attempt.fence,
+        log: attempt.log,
         writers,
         updates: &request.updates,
         previous: &view,
@@ -1264,14 +1409,16 @@ async fn publish_attempt(
         rewritten_refs: Default::default(),
     };
     let policy = if defer_readiness {
-        settings::import_ref_policy(server, entry).await?
+        Arc::new(settings::import_ref_policy(server, entry).await?)
+    } else if let Some(turn) = &mutation.log {
+        settings::with_inherited(server, entry, turn.rules()).await?
     } else if let Some(fence) = &mut mutation.fence
         && let Some(policy) = fence.preflight.take()
     {
         fence.policy = Some(policy.version());
-        *policy
+        Arc::new(*policy)
     } else {
-        settings::load_ref_policy(server, entry).await?
+        Arc::new(settings::load_ref_policy(server, entry).await?)
     };
     let organization_teams = policy.organization_teams(server, &current).await?;
     let actor = current
@@ -1353,21 +1500,24 @@ async fn publish_attempt(
                         .lock()
                         .map_err(|_| crab_git::receive_plan::ReceivePlanError::Cancelled)?;
                     let (issues, qualified) = &mut *issues;
+                    // The history of a project that moves here can name thousands of
+                    // issues, and nobody can rewrite it. Never refuse it for that.
+                    let mut room =
+                        commits::MAX_CLOSURES.saturating_sub(issues.len() + qualified.len());
+                    if room == 0 {
+                        return Ok(());
+                    }
                     let message = String::from_utf8_lossy(message);
                     for number in keywords::numbers(&message) {
-                        issues.entry(number).or_insert_with(|| oid.to_string());
-                    }
-                    if observe_qualified && message.contains('/') {
-                        for target in
-                            keywords::qualified_with_limit(&message, commits::MAX_CLOSURES + 1)
-                        {
-                            qualified.entry(target).or_insert_with(|| oid.to_string());
+                        if room > 0 && !issues.contains_key(&number) {
+                            issues.insert(number, oid.to_string());
+                            room -= 1;
                         }
                     }
-                    if issues.len() + qualified.len() > commits::MAX_CLOSURES {
-                        return Err(crab_git::receive_plan::ReceivePlanError::Limit(
-                            "closing issue references",
-                        ));
+                    if room > 0 && observe_qualified && message.contains('/') {
+                        for target in keywords::qualified_with_limit(&message, room) {
+                            qualified.entry(target).or_insert_with(|| oid.to_string());
+                        }
                     }
                 }
                 Ok(())
@@ -1379,7 +1529,7 @@ async fn publish_attempt(
         .scratch(Arc::clone(&attempt.directory))?;
     let prepared = match crab_remote::prepare::prepare_capsule_with_commit_observer(
         repository.clone(),
-        visibility,
+        view.git_visibility().await?,
         scratch,
         pack,
         request.updates.clone(),
@@ -1410,9 +1560,6 @@ async fn publish_attempt(
                     reason,
                     ..
                 }) => *reason,
-                ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::Limit(
-                    "closing issue references",
-                )) => "too many closing issue references",
                 ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::NonFastForward {
                     ..
                 }) => "non-fast-forward update rejected by ref policy",
@@ -1484,7 +1631,21 @@ async fn publish_attempt(
     }
     .map_err(validate::map_error)?;
     let plan = attempt.plan_id.as_deref();
-    let outcome = if let Some(candidate) = attempt
+    let outcome = if logged {
+        Box::pin(async move {
+            // A lock change waits for this push, or this push sees it.
+            let locks = if changed_path_hashes.is_empty() {
+                None
+            } else {
+                Some(entry.push_log.lfs_locks(entry, cancel).await?)
+            };
+            if let Some((_, locks)) = locks.as_deref().and_then(Option::as_ref) {
+                check_locks(principal, &changed_path_hashes, locks)?;
+            }
+            commit_authorized(server, principal, entry, artifacts, mutation, plan, cancel).await
+        })
+        .await
+    } else if let Some(candidate) = attempt
         .batch
         .filter(|_| mutation.initial_head.is_none() && !changed_path_hashes.is_empty())
     {
@@ -1561,10 +1722,26 @@ async fn publish_attempt(
         // transport loss, but an absent receipt is not proof of rejection.
         return Err(ReceiveError::Write(*source));
     }
-    let bytes = report_committed(server, entry, request, defer_readiness).await?;
+    let trigger = if defer_readiness {
+        None
+    } else if logged {
+        let mut updates = request.updates.iter();
+        let urgent =
+            updates.any(|update| view.ref_capsule_count(&update.name) + 1 >= LOGGED_CHECKPOINT);
+        Some(if urgent {
+            MaintenanceTrigger::Checkpoint
+        } else {
+            MaintenanceTrigger::BranchMove
+        })
+    } else {
+        Some(direct_maintenance(entry, &request.updates))
+    };
+    let bytes = report_committed(server, entry, request, trigger).await?;
     // Imports, cross-repository copies and initial HEAD retargets can
-    // involve writes outside this capsule's visibility proof.
-    if input.wire && !defer_readiness && principal.import_grant().is_none() && has_branch {
+    // involve writes outside this capsule's visibility proof. Pushes in the
+    // log share a pin that outlives them.
+    if input.wire && !logged && !defer_readiness && principal.import_grant().is_none() && has_branch
+    {
         writers.mark_committed();
     }
     Ok(bytes)
@@ -1589,32 +1766,36 @@ async fn recover_native_plan(
     if matches!(recovery, Recovery::ConsiderRepeat) {
         require_fresh_native_attempt(entry, request).await?;
     }
-    let defer_readiness = matches!(recovery, Recovery::DeferReadiness);
-    report_committed(server, entry, request, defer_readiness).await
+    let trigger = (!matches!(recovery, Recovery::DeferReadiness))
+        .then(|| direct_maintenance(entry, &request.updates));
+    report_committed(server, entry, request, trigger).await
+}
+
+/// Maintenance that a publication at the origin needs.
+fn direct_maintenance<'a>(
+    entry: &Repository,
+    updates: &[crab_git::receive_plan::RefUpdate],
+) -> MaintenanceTrigger<'a> {
+    if entry.owning_organization().is_none() && is_branch_update(updates) {
+        MaintenanceTrigger::BranchMove
+    } else {
+        MaintenanceTrigger::Repair
+    }
 }
 
 async fn report_committed(
     server: &Server,
     entry: &Repository,
     request: &receive_wire::ReceiveRequest,
-    defer_readiness: bool,
+    maintenance: Option<MaintenanceTrigger<'_>>,
 ) -> Result<Vec<u8>> {
     // Every caller has durable visibility proof. Invalidate before replying.
     // Fresh Git reads verify their own snapshot and the maintenance worker
     // opens its own view, so reopening here only prolongs the writer leases.
     entry.invalidate().await;
-    let trigger = match request.updates.as_slice() {
-        [update]
-            if entry.owning_organization().is_none()
-                && update.name.starts_with("refs/heads/")
-                && update.old.is_some()
-                && update.new.is_some() =>
-        {
-            MaintenanceTrigger::BranchMove
-        }
-        _ => MaintenanceTrigger::Repair,
-    };
-    if !defer_readiness && let Err(error) = entry.schedule_maintenance(server, trigger).await {
+    if let Some(trigger) = maintenance
+        && let Err(error) = entry.schedule_maintenance(server, trigger).await
+    {
         tracing::warn!(repository = %entry.id, ?error, "committed Git maintenance pending");
     }
     let mut bytes = Vec::new();
@@ -1759,8 +1940,27 @@ pub(super) async fn committed_plan(
     else {
         return Ok(false);
     };
-    let receipt_updates = receipt
-        .transaction()
+    matches_transaction(updates, receipt.transaction())
+}
+
+/// Whether an earlier attempt at this wire request committed, in the log or directly.
+async fn committed_request(
+    server: &Server,
+    entry: &Repository,
+    updates: &[crab_git::receive_plan::RefUpdate],
+    original: &str,
+) -> Result<bool> {
+    match push_log::find_request(server, entry, original).await? {
+        Some(transaction) => matches_transaction(updates, &transaction),
+        None => committed_plan(entry, updates, original).await,
+    }
+}
+
+fn matches_transaction(
+    updates: &[crab_git::receive_plan::RefUpdate],
+    transaction: &crab_metadata::capsule_protocol::CapsuleTransaction,
+) -> Result<bool> {
+    let receipt_updates = transaction
         .edits()
         .iter()
         .map(|edit| (edit.ref_name(), (edit.expected_old(), edit.new_oid())))
@@ -1897,11 +2097,12 @@ async fn commit_authorized(
     principal: &Principal,
     entry: &Repository,
     mut artifacts: crab_remote::prepare::CapsuleArtifacts,
-    mutation: RefMutation<'_>,
+    mut mutation: RefMutation<'_>,
     plan_id: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<crab_remote::prepare::CapsuleCommitOutcome> {
     check_cancelled(cancel)?;
+    let mut log = mutation.log.take();
     if let Publication::FileCommand(file) = mutation.publication {
         authorize_file_command(server, principal, entry, &file.binding).await?;
         if mutation.updates.len() != 1 || !matches_file_update(&mutation.updates[0], &file.intended)
@@ -1914,6 +2115,8 @@ async fn commit_authorized(
 
     // Pack preparation can outlive a grant. Revalidate while the ref lease is
     // held so a permission downgrade cannot use an earlier request snapshot.
+    // A logged push holds no lease. It has to commit before `granted` expires.
+    let granted = Authority::begin();
     let current = crate::app::membership(server, principal, entry).await?;
     if !current.principal.can_write(entry.id) {
         return Err(ReceiveError::Forbidden);
@@ -1927,7 +2130,9 @@ async fn commit_authorized(
         crate::app::require_related_read(server, &current.principal, entry, upstream).await?;
     }
     let identity = principal.identity().ok_or(ReceiveError::Forbidden)?;
-    if principal.import_grant().is_none()
+    // The append of a logged push checks the repository's lifecycle itself.
+    if log.is_none()
+        && principal.import_grant().is_none()
         && crate::repository::settings::load_lifecycle(server, entry)
             .await
             .map_err(|error| ReceiveError::Settings(Box::new(error)))?
@@ -1959,9 +2164,11 @@ async fn commit_authorized(
     };
     let bypassed = if !matches!(mutation.publication, Publication::PullRequest(_)) {
         let policy = if principal.import_grant().is_some() {
-            settings::import_ref_policy(server, entry).await?
+            Arc::new(settings::import_ref_policy(server, entry).await?)
+        } else if let Some(turn) = &log {
+            settings::with_inherited(server, entry, turn.rules()).await?
         } else {
-            settings::load_ref_policy(server, entry).await?
+            Arc::new(settings::load_ref_policy(server, entry).await?)
         };
         let default_ref = match &closure_default {
             Some(reference) => reference.clone(),
@@ -2046,6 +2253,7 @@ async fn commit_authorized(
         Box::pin(deletions.apply(server, entry, &current.principal, cancel)).await?;
     }
     if let Some(plan) = plan_id
+        && log.is_none()
         && sends_publication_webhook(server, principal, entry, mutation.updates)
     {
         // Reserve before publication so a process loss after the ref CAS
@@ -2059,6 +2267,7 @@ async fn commit_authorized(
         .await?;
     }
     let mut closing_publication = None;
+    let mut closure = None;
     if let Some(update) = closing_ref {
         let pull = match mutation.publication {
             Publication::PullRequest(pull) if pull.candidate.is_none() => Some(pull.number),
@@ -2069,9 +2278,13 @@ async fn commit_authorized(
             entry,
             &current.principal,
             pull,
-            mutation.qualified_closing_issues,
+            std::mem::take(&mut mutation.qualified_closing_issues),
         )
         .await?;
+        if log.is_some() && cross.is_some() {
+            // Closing issues in other repositories needs the organization's lease.
+            return Err(ReceiveError::Direct);
+        }
         if !mutation.closing_issues.is_empty() || cross.is_some() {
             let plan = plan_id.ok_or(ReceiveError::Request(
                 "Missing issue closure publication plan",
@@ -2082,18 +2295,15 @@ async fn commit_authorized(
                 before: update.old.map(|old| old.to_string()),
                 after: update.new.ok_or(ReceiveError::BranchChanged)?.to_string(),
             };
-            if commit_closures::reserve(
-                server,
-                entry,
-                commits::Reservation {
-                    publication: publication.clone(),
-                    actor: (&identity).into(),
-                    issues: mutation.closing_issues,
-                    cross,
-                },
-            )
-            .await?
-            {
+            let reservation = commits::Reservation {
+                publication: publication.clone(),
+                actor: (&identity).into(),
+                issues: std::mem::take(&mut mutation.closing_issues),
+                cross,
+            };
+            if log.is_some() {
+                closure = Some(reservation);
+            } else if commit_closures::reserve(server, entry, reservation).await? {
                 closing_publication = Some(publication);
             }
         }
@@ -2138,10 +2348,11 @@ async fn commit_authorized(
     }
     // Other publication paths have no group command. Persist their hints
     // before visibility so a lost response cannot erase a successful push.
-    if mutation
-        .fence
-        .as_ref()
-        .is_none_or(|fence| fence.ticket.is_none())
+    if log.is_none()
+        && mutation
+            .fence
+            .as_ref()
+            .is_none_or(|fence| fence.ticket.is_none())
     {
         if let Some(recent) = hints.recent.take() {
             super::recent_pushes::record(server, entry, recent).await;
@@ -2153,7 +2364,52 @@ async fn commit_authorized(
         }
     }
     let lease_ttl = mutation.publication.lease_ttl();
-    let outcome = if let Some(fence) = &mutation.fence
+    let outcome = if let Some(turn) = &mut log {
+        let plan = plan_id.ok_or(ReceiveError::Request("Logged push requires a plan"))?;
+        let authorization = Authorization {
+            server,
+            principal,
+            entry,
+            mutation: &mutation,
+            default_ref: entry.default_ref().await?,
+        };
+        let authorization = &authorization;
+        let webhooks = webhooks::audience(server, entry);
+        let heads = turn.current()?;
+        let mut appended = None;
+        let slot = &mut appended;
+        let outcome = Box::pin(artifacts.commit_logged(
+            plan,
+            &heads,
+            cancel,
+            |transaction, logged| async move {
+                let push = Push {
+                    transaction,
+                    logged,
+                    hints,
+                    closure,
+                    webhooks,
+                };
+                let commit = turn
+                    .append(server, entry, push, cancel, authorization, granted)
+                    .await;
+                let accepted = matches!(commit, Ok(Commit::Accepted));
+                *slot = Some(commit);
+                if accepted {
+                    Ok(())
+                } else {
+                    Err(crab_write::WriteError::Cancelled)
+                }
+            },
+        ))
+        .await;
+        match appended {
+            Some(Ok(Commit::Direct)) => return Err(ReceiveError::Direct),
+            Some(Err(error)) => return Err(error),
+            Some(Ok(Commit::Accepted)) | None => {}
+        }
+        outcome
+    } else if let Some(fence) = &mutation.fence
         && fence.ticket.is_some()
     {
         let plan = plan_id.ok_or(ReceiveError::Request("Grouped push requires a plan"))?;

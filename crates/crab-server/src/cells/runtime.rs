@@ -1,6 +1,9 @@
 #[cfg(test)]
 use std::{future::Future, pin::Pin};
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
+};
 
 use cellar::{
     bucket::Bucket,
@@ -20,6 +23,9 @@ use super::{
     package_registry_catalog, repository, tenant, xet_index,
 };
 use crate::{CellDurabilityMode, Config};
+
+/// Published Cellar release this server embeds, as reported to operators.
+pub const CELLAR_VERSION: &str = "0.3.0";
 
 pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -136,6 +142,22 @@ pub(crate) fn bucket(config: &Config, app: &str) -> Result<Bucket> {
             .map_err(Error::sdk)
         }
     }
+}
+
+/// Runs Cellar's core on its own thread. The process keeps it, so it outlives every node.
+///
+/// The core renews this node's lease. Git and file work can occupy every worker of the
+/// server, and a node that misses its renewals has to fence itself.
+fn core_executor() -> Result<tokio::runtime::Handle> {
+    static CORE: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("cellar-core")
+            .enable_all()
+            .build()
+    });
+    let core = CORE.as_ref().map_err(Error::sdk)?;
+    Ok(core.handle().clone())
 }
 
 fn fleet_buckets(config: &Config) -> Result<(Bucket, Bucket)> {
@@ -272,7 +294,7 @@ pub(crate) async fn start_with_buckets(
         wall_clock: None,
         http_client: None,
         host_executor: tokio::runtime::Handle::current(),
-        core_executor: tokio::runtime::Handle::current(),
+        core_executor: core_executor()?,
         public_address,
         ingress_capacity: 128,
         internal_listener,
@@ -301,9 +323,10 @@ pub(crate) async fn start_with_buckets(
         containers: None,
         metrics: None,
     };
+    let local = application::LocalOwner::new(owner.clone());
     let application = match application {
         Some(application) => application,
-        None => application::compiled(Some(owner.clone()))?,
+        None => application::compiled(Some(local.clone()))?,
     };
     let applications = CompiledApplications::default()
         .register(application::SCRIPT, application::VERSION, move || {
@@ -316,7 +339,7 @@ pub(crate) async fn start_with_buckets(
     Ok(RunningCells {
         fleet,
         node,
-        client: Arc::new(CellClient::new(ingress)),
+        client: Arc::new(CellClient::new(ingress, local)),
         owner,
     })
 }
@@ -640,8 +663,70 @@ impl TestShutdown for TestRuntime {
 }
 
 #[cfg(test)]
+mod lease_tests {
+    use std::time::Duration;
+
+    use cellar::{fleet::management::FleetClient, sdk::ExecutionDomain};
+
+    use super::*;
+
+    #[test]
+    fn occupied_workers_do_not_stop_lease_renewal() {
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (server, observer) = (runtime(), runtime());
+        let directory = tempfile::tempdir().unwrap();
+        let address = "127.0.0.1:1".parse().unwrap();
+        let node = server.block_on(test_node(directory.path(), address)).node;
+
+        let bucket = Bucket::open_dev(&directory.path().join("objects.sqlite")).unwrap();
+        let fleet = FleetClient::new(bucket, false);
+        let domain = ExecutionDomain::new(observer.handle().clone());
+        let expiry = async || {
+            let node = domain.run(fleet.node("crab-test")).await;
+            node.unwrap().unwrap().lease_expires_at
+        };
+
+        let (release, occupied) = std::sync::mpsc::channel::<()>();
+        let work = server.spawn(async move { occupied.recv() });
+        let renewed = observer.block_on(async {
+            // A renewal that began before the worker was occupied has landed by now.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let before = expiry().await;
+            let renewal = async {
+                while expiry().await == before {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            tokio::time::timeout(SERVING_LEASE * 2 / 3, renewal).await
+        });
+
+        drop(release);
+        server.block_on(async {
+            let _ = work.await.unwrap();
+            let _ = node.shutdown(cellar::sdk::ShutdownMode::Preserve).await;
+        });
+        observer.block_on(domain.shutdown());
+        assert!(renewed.is_ok(), "a blocked worker stopped lease renewal");
+    }
+}
+
+#[cfg(test)]
 mod transport_tests {
     use super::*;
+
+    #[test]
+    fn the_reported_runtime_version_is_the_workspace_pin() {
+        let manifest = include_str!("../../../../Cargo.toml");
+        assert!(manifest.contains(&format!(
+            r#"cellar = {{ package = "cellar-main", version = "={CELLAR_VERSION}" }}"#
+        )));
+    }
 
     #[tokio::test]
     async fn heartbeat_transport_is_independent_for_the_same_storage_root() {

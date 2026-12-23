@@ -687,7 +687,7 @@ async fn sweep(
 
 pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
     let mut cursors = BTreeMap::new();
-    let mut offset = 0;
+    let mut cursor = None;
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -695,19 +695,10 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
             () = server.cancellation.cancelled() => return Ok(()),
             _ = interval.tick() => {}
         }
-        let mut repos = server.repositories.values();
-        if repos.is_empty() {
-            continue;
-        }
-        repos.sort_unstable_by_key(|repo| repo.id);
-        cursors.retain(|id, _| repos.binary_search_by_key(id, |repo| repo.id).is_ok());
+        cursors.retain(|id, _| server.repositories.by_id(*id).is_some());
         // Rotate through the catalog so a freshly configured repository is
-        // discovered on every replica with bounded work per reconciliation.
-        let start = offset % repos.len();
-        let count = repos.len().min(16);
-        offset = (start + count) % repos.len();
-        for index in 0..count {
-            let repo = &repos[(start + index) % repos.len()];
+        // discovered on its owner with bounded work per reconciliation.
+        for repo in &server.owned_repositories(&mut cursor, 16).await {
             let id = repo.id;
             let before = cursors.remove(&id);
             let result = tokio::select! {

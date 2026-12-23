@@ -3,6 +3,9 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+/// Logged pushes take no policy lease. A change that can refuse one has to wait for
+/// [`Authority::settled`] instead.
+pub(crate) use crate::cells::repository::git_log::Authority;
 use crate::{
     BranchProtection,
     app::{Error, Result},
@@ -489,6 +492,23 @@ pub(crate) fn assemble_ref_policy(
         inherited,
         organization: repo.organization,
     })
+}
+
+/// Combine a repository's own rules with the current ones of its organization.
+pub(crate) async fn with_inherited(
+    server: &Server,
+    repo: &Repository,
+    local: Arc<RefPolicy>,
+) -> Result<Arc<RefPolicy>> {
+    if repo.organization.is_none() {
+        return Ok(local);
+    }
+    Ok(Arc::new(RefPolicy {
+        protections: local.protections.clone(),
+        rulesets: local.rulesets.clone(),
+        inherited: inherited_rulesets(server, repo).await?,
+        organization: repo.organization,
+    }))
 }
 
 pub(crate) async fn import_ref_policy(server: &Server, repo: &Repository) -> Result<RefPolicy> {

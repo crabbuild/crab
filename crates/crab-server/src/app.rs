@@ -955,7 +955,9 @@ impl IntoResponse for Error {
                 "provisioning_unavailable",
                 "Provisioning is temporarily unavailable; retry the saved target after checking its status",
             ),
-            Self::CellUnavailable | Self::Cell(crate::cells::Error::Unavailable) => (
+            Self::CellUnavailable
+            | Self::Cell(crate::cells::Error::Unavailable)
+            | Self::Repository(crate::Error::RepositoryOwner(_)) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "cell_unavailable",
                 "Repository collaboration is temporarily unavailable; retry the same submission shortly",

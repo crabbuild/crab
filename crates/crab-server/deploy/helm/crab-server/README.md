@@ -1,6 +1,6 @@
 # Deploy Crab for a team on Kubernetes
 
-> Native Cellar 0.2.6 profiles are under qualification. Protected provider/fault
+> Native Cellar 0.3.0 profiles are under qualification. Protected provider/fault
 > evidence and published image/chart releases remain pending. See
 > [the migration guide](../../../CELLAR.md).
 
@@ -602,12 +602,12 @@ autoscaling:
   targetCPUUtilizationPercentage: 70
 ```
 
-CPU scaling protects general request capacity. It does not raise long-running
-transfer capacity: every replica shares four renewable object-store CAS slots
-for Git, LFS, archive, and release-asset transfers. Application, interactive
-read, and maintenance admission remain process-local. Scale only after the
-shared-admission rejection counter and storage latency show that more general
-request capacity will help.
+Every replica adds request and transfer capacity, because admission is local to
+each process. Pushes have their own slots. Git fetch, LFS, archive and
+release-asset transfers share a second set. Each set has 4 to 64 slots: half of
+the memory limit divided by 256 MiB. One owner serves all Git requests of a
+repository, so more replicas do not speed up a single busy repository. Give
+that replica more memory and CPU instead.
 
 ## Scrape Prometheus metrics
 
@@ -677,7 +677,7 @@ networkPolicy:
 The `PodMonitor` labels must match the Prometheus `podMonitorSelector`; the rule
 labels must independently match its `ruleSelector`. The rules alert on missing
 metrics, sustained catalog failure, repeated catalog refresh failures,
-sustained local Git admission exhaustion, repeated deployment-wide transfer
+replicas without a free push or transfer slot, repeated transfer
 rejections, and a five-percent 5xx rate after a minimum traffic floor.
 
 They are

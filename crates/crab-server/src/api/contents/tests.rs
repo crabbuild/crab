@@ -437,7 +437,7 @@ async fn ordinary_pointer_text_is_literal_but_managed_attribute_intent_is_refuse
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn attempted_file_plan_without_commit_stays_uncertain_after_storage_recovers() {
+async fn attempted_file_plan_without_commit_completes_after_storage_recovers() {
     use crate::tests::http::Harness;
     use reqwest::Method;
     use serde_json::json;
@@ -466,14 +466,21 @@ async fn attempted_file_plan_without_commit_stays_uncertain_after_storage_recove
             .difference(&before)
             .any(|path| path.as_ref().ends_with("/terminal.json"))
     );
+    // The Repository Cell decided to commit the first attempt. The retry installs that
+    // decision and must not plan a second commit.
     let retry = h.write(Method::POST, path, &cookie, body).await;
-    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!retry.headers().contains_key("x-crab-write-outcome"));
-    assert_eq!(
-        repo.ref_oid(EDIT_REF).await.unwrap().as_deref(),
-        Some(head.as_str())
-    );
-    assert_eq!(plan_locations(repo).await, plans);
+    assert_eq!(retry.status(), StatusCode::CREATED);
+    let published: serde_json::Value = retry.json().await.unwrap();
+    let tip = repo.ref_oid(EDIT_REF).await.unwrap();
+    assert_ne!(tip.as_deref(), Some(head.as_str()));
+    assert_eq!(tip.as_deref(), published["commit"].as_str());
+    let intents = |plans: &std::collections::BTreeSet<object_store::path::Path>| {
+        let plans = plans.iter();
+        plans
+            .filter(|path| path.as_ref().ends_with("/intent.json"))
+            .count()
+    };
+    assert_eq!(intents(&plan_locations(repo).await), intents(&plans));
     h.close().await;
 }
 

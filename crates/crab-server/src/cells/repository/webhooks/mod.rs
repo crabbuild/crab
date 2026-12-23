@@ -149,6 +149,15 @@ pub(crate) struct HeadChange {
     pub after: String,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RefChange {
+    #[serde(rename = "ref")]
+    pub name: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Status {
@@ -284,6 +293,9 @@ pub(crate) struct Publication {
     pub plan: String,
     pub created: Vec<String>,
     pub deleted: Vec<String>,
+    /// Ref changes that commit in this transaction, if any do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updates: Vec<RefChange>,
 }
 
 pub(crate) struct QueuePublication;
@@ -312,14 +324,20 @@ impl Mutation for QueuePublication {
         }
         // Freeze selected events before publication; delivery verifies refs against
         // this plan's receipt so later branch changes cannot change the payload.
-        let mut events = vec![Event::Push { plan: plan.clone() }];
+        let committed = !input.updates.is_empty();
+        let mut events = vec![Event::Push {
+            plan: plan.clone(),
+            updates: input.updates,
+        }];
         events.extend(input.created.into_iter().map(|ref_name| Event::Create {
             plan: plan.clone(),
             ref_name,
+            committed,
         }));
         events.extend(input.deleted.into_iter().map(|ref_name| Event::Delete {
             plan: plan.clone(),
             ref_name,
+            committed,
         }));
         let mut subscriptions = subscriptions(context)?
             .into_iter()
@@ -336,6 +354,67 @@ impl Mutation for QueuePublication {
         context.put_document(&recorded, &true)?;
         Ok(MutationResult::Success(()))
     }
+}
+
+/// Ref changes that a transaction makes, for events that commit with it.
+pub(in crate::cells::repository) fn changes(
+    transaction: &crab_metadata::capsule_protocol::CapsuleTransaction,
+) -> Vec<RefChange> {
+    let edits = transaction.edits().iter();
+    edits
+        .map(|edit| RefChange {
+            name: edit.ref_name().to_owned(),
+            before: edit.expected_old().map(str::to_owned),
+            after: edit.new_oid().map(str::to_owned),
+        })
+        .collect()
+}
+
+/// Queue the deliveries of ref changes that commit in this transaction.
+pub(in crate::cells::repository) fn push_committed(
+    context: &mut Transaction<'_>,
+    plan: &str,
+    updates: Vec<RefChange>,
+    destinations: Vec<String>,
+) -> crate::cells::Result<()> {
+    let named = |matches: fn(&RefChange) -> bool| {
+        let updates = updates.iter().filter(|update| matches(update));
+        updates.map(|update| update.name.clone()).collect()
+    };
+    let created = named(|update| update.before.is_none());
+    let deleted = named(|update| update.after.is_none());
+    let heads: BTreeMap<_, _> = updates
+        .iter()
+        .filter(|update| update.name.starts_with("refs/heads/"))
+        .filter_map(|update| {
+            let head = HeadChange {
+                before: update.before.clone(),
+                after: update.after.clone()?,
+            };
+            Some((update.name.clone(), head))
+        })
+        .collect();
+    QueuePublication::execute(
+        context,
+        Publication {
+            plan: plan.to_owned(),
+            created,
+            deleted,
+            updates,
+        },
+    )?;
+    if !heads.is_empty() {
+        sync::Reserve::execute(
+            context,
+            sync::Reservation {
+                plan: plan.to_owned(),
+                source: None,
+                destinations,
+                heads,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]

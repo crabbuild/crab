@@ -39,6 +39,7 @@ pub use cells::repository::collaboration::lifecycle::LifecycleStatus;
 pub use cells::repository::search::index::{
     RebuildSearchInput, SearchIndexPhase, SearchIndexProgress, SearchIndexStatus,
 };
+pub use cells::runtime::CELLAR_VERSION;
 pub use config::{
     AuthProvider, BranchProtection, BuildkiteBinding, BuildkiteJob, CellDurabilityMode,
     CellsConfig, Config, DownloadConfig, ExternalBinding, ExternalJob, GitHubActionsBinding,
@@ -95,6 +96,8 @@ pub enum Error {
     Cell(#[from] cells::Error),
     #[error("embedded Cell runtime stopped unexpectedly: {0:?}")]
     CellStopped(cellar::sdk::NodeOutcome),
+    #[error("the node that owns this repository is unavailable")]
+    RepositoryOwner(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(
         "repository Cell verification failed for {repository}; inspect private Cell status and Cellar recovery/output-gate timing"
     )]

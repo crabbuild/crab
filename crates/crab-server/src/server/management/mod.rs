@@ -1,7 +1,7 @@
 //! Private management routes, health checks, and runtime metrics.
 
 use super::{
-    APP_ADMISSION_CAPACITY, BULK_READ_CAPACITY, DATASET_READ_CAPACITY, GIT_ADMISSION_CAPACITY,
+    APP_ADMISSION_CAPACITY, BULK_READ_CAPACITY, DATASET_READ_CAPACITY,
     MAINTENANCE_ADMISSION_CAPACITY, READ_ADMISSION_CAPACITY, Server,
 };
 use crate::Result;
@@ -499,7 +499,7 @@ async fn cell_status(
         let state = cell.client.query::<crate::cells::repository::GetRepositoryLifecycle>(&repository.id, None, ()).await?;
         let projects = cell.client.query::<crate::cells::repository::projects::preparation::GetState>(&repository.id, None, ()).await?;
         let projection = cell.client.query::<crate::cells::repository::projection::preparation::GetState>(&repository.id, None, ()).await?;
-        Ok(json!({"runtime": "cellar", "version": "0.2.4", "repository": repository.id, "revision": state.receipt.revision, "lifecycle": state.output, "projects":projects.output, "projection":projection.output, "elapsed_ms":started.elapsed().as_millis()}))
+        Ok(json!({"runtime": "cellar", "version": crate::CELLAR_VERSION, "repository": repository.id, "revision": state.receipt.revision, "lifecycle": state.output, "projects":projects.output, "projection":projection.output, "elapsed_ms":started.elapsed().as_millis()}))
     }.await;
     match result {
         Ok(value) => Json(value).into_response(),
@@ -569,16 +569,18 @@ async fn render_metrics(State(server): State<Arc<Server>>) -> Response {
             server.dataset_reads.available_permits(),
             server.dataset_projections.available_permits(),
             server.git_discovery.available_permits(),
+            server.receive_admission.available_permits(),
         ],
         admission_capacity: [
             READ_ADMISSION_CAPACITY,
-            GIT_ADMISSION_CAPACITY,
+            server.transfer_admission.local_capacity(),
             APP_ADMISSION_CAPACITY,
             MAINTENANCE_ADMISSION_CAPACITY,
             BULK_READ_CAPACITY,
             DATASET_READ_CAPACITY,
             server.dataset_projections.local_capacity(),
-            GIT_ADMISSION_CAPACITY,
+            server.transfer_admission.local_capacity(),
+            server.receive_admission.local_capacity(),
         ],
     });
     if server.huggingface.is_some() {

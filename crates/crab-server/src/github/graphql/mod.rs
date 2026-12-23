@@ -182,6 +182,62 @@ pub(crate) struct Request {
     pub(crate) variables: Map<String, Value>,
 }
 
+/// Root fields that a request resolves, with their arguments.
+///
+/// A request that [`execute`] rejects has none.
+pub(crate) fn root_fields(schema: &Schema, request: &Request) -> Vec<(String, Map<String, Value>)> {
+    if request.query.len() > MAX_DOCUMENT_BYTES {
+        return Vec::new();
+    }
+    let Ok(document) = syntax::parse_document(&request.query) else {
+        return Vec::new();
+    };
+    let Some(operation) = operation(&document, request.operation_name.as_deref()) else {
+        return Vec::new();
+    };
+    let variables = coerce_variables(schema, operation, &request.variables).unwrap_or_default();
+    let mut fields = Vec::new();
+    let mut pending = vec![&operation.selections];
+    let mut visited = HashSet::new();
+    while let Some(selections) = pending.pop() {
+        for selection in selections {
+            match selection {
+                Selection::Field(field) => {
+                    let argument = |(name, value): &(String, Literal)| {
+                        Some((name.clone(), convert(value, &variables)?))
+                    };
+                    let arguments = field.arguments.iter().filter_map(argument).collect();
+                    fields.push((field.name.clone(), arguments));
+                }
+                Selection::InlineFragment { selections, .. } => pending.push(selections),
+                Selection::FragmentSpread { name, .. } => {
+                    let fragment = document.fragments.iter().find(|item| item.name == *name);
+                    if let Some(fragment) = fragment
+                        && visited.insert(name)
+                    {
+                        pending.push(&fragment.selections);
+                    }
+                }
+            }
+        }
+    }
+    fields
+}
+
+/// The requested operation. Its name is optional when the document has only one.
+fn operation<'a>(document: &'a syntax::Document, name: Option<&str>) -> Option<&'a Operation> {
+    match name {
+        Some(_) => document
+            .operations
+            .iter()
+            .find(|operation| operation.name.as_deref() == name),
+        None => document
+            .operations
+            .first()
+            .filter(|_| document.operations.len() == 1),
+    }
+}
+
 /// Executes `request` and returns the complete GraphQL response document.
 pub(crate) async fn execute<C: Sync>(
     schema: &'static Schema,
@@ -202,18 +258,14 @@ pub(crate) async fn execute<C: Sync>(
             }]});
         }
     };
-    let operation = match request.operation_name.as_deref() {
-        Some(name) => document
-            .operations
-            .iter()
-            .find(|operation| operation.name.as_deref() == Some(name)),
-        None if document.operations.len() == 1 => document.operations.first(),
-        None => {
-            return json!({"errors":[{"message":"An operation name is required"}]});
-        }
-    };
-    let Some(operation) = operation else {
-        return json!({"errors":[{"message":"No operation named the requested operation"}]});
+    let name = request.operation_name.as_deref();
+    let Some(operation) = operation(&document, name) else {
+        let message = if name.is_some() {
+            "No operation named the requested operation"
+        } else {
+            "An operation name is required"
+        };
+        return json!({"errors":[{"message": message}]});
     };
     let (root, root_type) = match operation.kind {
         OperationKind::Query => (query, "Query"),

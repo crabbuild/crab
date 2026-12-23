@@ -1,104 +1,13 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crab_storage::Store;
-use futures_util::{StreamExt, stream::BoxStream};
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
-};
 
 use super::{Bucket, Host, ShutdownMode};
-use crate::{storage_root::StorageRoot, tests::git::success};
-
-/// In-memory provider that records every request by operation and key.
-#[derive(Debug, Default)]
-struct Requests {
-    inner: InMemory,
-    paths: Arc<Mutex<Vec<(&'static str, String)>>>,
-}
-
-impl Requests {
-    fn record(&self, verb: &'static str, location: &Path) {
-        self.paths
-            .lock()
-            .unwrap()
-            .push((verb, location.to_string()));
-    }
-
-    fn take(&self) -> Vec<(&'static str, String)> {
-        std::mem::take(&mut *self.paths.lock().unwrap())
-    }
-}
-
-impl std::fmt::Display for Requests {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("request-recording provider")
-    }
-}
-
-#[async_trait::async_trait]
-impl ObjectStore for Requests {
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.record("PUT", location);
-        self.inner.put_opts(location, payload, options).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.record("MULTIPART", location);
-        self.inner.put_multipart_opts(location, options).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        self.record("GET", location);
-        self.inner.get_opts(location, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
-        let paths = Arc::clone(&self.paths);
-        let locations = locations.inspect(move |location| {
-            if let Ok(location) = location {
-                paths.lock().unwrap().push(("DELETE", location.to_string()));
-            }
-        });
-        self.inner.delete_stream(locations.boxed())
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.record("LIST", prefix.unwrap_or(&Path::default()));
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.record("LIST", prefix.unwrap_or(&Path::default()));
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.record("COPY", to);
-        self.inner.copy_opts(from, to, options).await
-    }
-}
+use crate::{
+    git::receive::fence,
+    storage_root::StorageRoot,
+    tests::{git::success, requests::Requests},
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn push_decision_pins_through_the_receive_gc_admission() {
@@ -160,6 +69,8 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
     success(path, &["push", &url, "main"]).await;
     std::fs::write(path.join("README.md"), "second\n").unwrap();
     success(path, &["commit", "-am", "second"]).await;
+    // The owner would log this push. Another direct publication sends it here.
+    let _direct = fence::hold_refs(server, &repo).await.unwrap();
     requests.take();
 
     success(path, &["push", &url, "main"]).await;

@@ -307,6 +307,7 @@ pub(super) async fn import_repository(
                 Some(fork) => {
                     account.check(server).await?;
                     let (source, _) = fork.current(server).await?;
+                    server.catch_up(&source).await.map_err(ImportError::Setup)?;
                     let capture = source
                         .open_capsule_repository(
                             server,

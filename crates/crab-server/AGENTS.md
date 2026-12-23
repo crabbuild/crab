@@ -52,6 +52,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `deploy/entrypoint.sh` | Supervises the single-container server/proxy lifecycle. |
 | `src/server/http/mod.rs` | Route composition. `server/http/mod.rs` applies the common security boundary after merging the `api/`, `git/`, and `auth/` routers. |
 | `server/http/boundary.rs` | Binds browser mutation headers to the stable repository UUID. The public catalog exposes that UUID. |
+| `server/http/owner.rs` | Proves which node owns a repository and forwards its requests there. Has the owner install accepted pushes when another node must read them. |
 | `src/repository/mod.rs` | Pinned reads and maintenance. |
 | `src/app.rs` | HTTP authorization and Cell error mapping. Composes current native team and catalog grants for every request. |
 | `peer/` | Private peer transport. TLS lives in `peer/tls/`. |
@@ -85,7 +86,10 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | Owner path | Owns |
 | --- | --- |
 | `git/` | Native Git, object, receive, and LFS endpoints and their route assembly. Also answers at GitHub's `/{owner}/{name}.git/` layout (`git::transport_tail`), which gh builds clone URLs from. |
+| `git/keepalive.rs` | Starts a slow push or fetch reply early and keeps its connection from going idle. |
 | `git/go_import.rs` | Answers Go module discovery (`?go-get=1`) for repository paths from the router fallback, using the path alone. |
+| `git/receive/push_log/` | Accepted pushes that object storage lacks. `mod.rs` owns the owner's session, live view and local ref locks. Pushes and frequent fetches keep a session open. `worker.rs` installs accepted pushes at the origin and recovers them. |
+| `git/receive/fence.rs` | Moves a repository between logged pushes and publications that write object storage directly. |
 | `git/receive/push_attribution.rs` | Records the exact planned Git transaction and committed predecessor for PR auto-merge. |
 | `git/receive/recent_pushes.rs` | Records recent-push candidates before Git publication. |
 | `api/fork_sync.rs`, `git/receive/fork_sync.rs` | Copy a missing upstream branch or fast-forward an existing one. |
@@ -105,6 +109,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
+| `cells/repository/git_log.rs` | Durable push log: entries, leaves, sessions, request receipts and the time limit on a push's authority. |
 | `cells/repository/deploy_tokens/` | Deploy-token ledger and atomic issue/revoke security outbox. |
 | `cells/repository/file_commands/` | Compact UUID-bound file reservations and frozen author, time, and ref metadata. `api/contents/` hashes bytes and builds Git. `git/receive/` owns publication proof. |
 
@@ -452,6 +457,7 @@ These are the cross-path rules. Read them before changing any owner above.
 
 ### Credentials
 
+- A successful check of a Git or personal access token may serve the same process for `auth::state::CHECK_REUSE`. Check expiry, local revocation and a personal token's secret on every use. Every durable revocation awaits `revocation_settled` before it reports success. Never reuse a failed check, a browser session or an S3 key.
 - Personal access tokens are issued, listed, and revoked from a browser session only. Verification uses the account revision pinned at issuance.
 - Personal access tokens carry no OIDC group evidence. Without `repo` scope they hold no member grant.
 - The boundary accepts personal access tokens only in the `Authorization` header of GitHub API requests and as the Basic password on Git transport. The Hugging Face listener accepts them as Bearer credentials on its own port.
@@ -468,29 +474,36 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Git receive and publication
 
 - Git receive validation, publication outcome, and protocol acknowledgement are distinct steps. Trace validate/publish and fault tests before changing error mapping. Source: `crates/crab-server/src/git/receive/mod.rs`.
-- Public Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
-- Branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
+- A push of one to eight branches or tags commits in the push log. Its receipt, webhooks, pull request updates, issue closures and push hints commit in that same `Append`. Every other ref write is a direct publication. See [the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
+- A direct publication, and every other writer that holds ref leases, starts with `fence::hold_refs` or `Fence::start_for`. Both settle the log first. Writing the origin beside an open session forks the ref chain.
+- Read refs, roots and leaves of a managed repository through `push_log.capture()` or its layout. The origin alone lacks accepted pushes until the worker installs them.
+- Only the owner shows an accepted push before the origin has it. Background work that acts on refs runs on the owner, through `Server::owned_repositories` or `local_repository_owner`. A handler that decides something from another repository's refs calls `Server::catch_up` on it first. Forks need neither: their pushes are direct and they open no session.
+- The push log worker never overwrites a head that it did not expect and never drops an accepted push. It keeps the entry and retries.
+- Direct Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
+- Their branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
 - Browser uploads stage large files through `git::lfs::upload_object` before `api/contents/` builds the pointers and tracking rules. Browser file reservations contain metadata only. Resolve uncertain publication from the original Git plan and committed transaction proof retained through GC. See [browser file command persistence](CELLAR.md#browser-file-command-persistence).
 - Recent-push intent recording is advisory for Git receive. `api/pulls/recent_pushes.rs` checks committed receipts and live ref transactions before offering comparison links.
 - Fork sync runs under the upstream ref lease. Copy receipts bind the requested tip and expected absence to a submission UUID.
 - Review suggestion commits: the actor and exact batch bind the Capsule plan. Retry reads its durable branch receipt before checking live tips.
 - Head branch deletion: the merge transaction promotes cleanup to pending work after Git publication. The worker rechecks the source setting generation and visible ref transaction under Git publication leases.
 - Stock Git and the branch list resolve a stacked base only from same-repository merges of the branch and exact commit being deleted. The branch list uses the existing pull request deletion action with its confirmed impact.
-- Git pushes lease the combined ref set and commit all dependent comparisons together.
+- Direct Git pushes lease the combined ref set and commit all dependent comparisons together. Logged pushes hold local locks on the same refs.
 - On one owner, queue receive recovery and final publication separately. Release the local turn before taking ref leases or preparing packs. The Repository Cell epoch and storage leases still fence publication across owners.
 - Share GC admission only within the same physical repository and owner epoch. Pin uploads before checking both gates. Keep separate decision pins until durable materialization. Recheck policy versions in the Cell decision. See [managed push admission](DESIGN.md#admit-managed-git-pushes).
-- Only share Git advertisements between callers admitted before the origin read starts. A new head can be visible under an unchanged root.
+- Only share Git advertisements between callers admitted before the origin read starts. A new head can be visible under an unchanged root. An open push log session answers them from its live view.
 - Renames and name-changing transfers check the current name's active rules under the source policy lease before catalog publication.
 - `server/repository_route.rs` rechecks current authority before serving a historical address.
 
 ### Lease ordering
 
 - Classic branch protection and active branch rulesets can require merge queues.
-- Classic protection transitions share the branch ref lease with publication.
-- Ruleset settings and final branch publication share a repository or organization policy lease, taken after any ref leases.
+- A logged push holds none of these leases. The Cell checks the repository's own policy version in the append. Access and organization policy bind it by time instead: it must execute within `git_log::AUTHORITY_TTL` of starting to read them.
+- So every change that can refuse a push awaits `settings::Authority::settled()` once it is durable, after it releases its lease and before it reports success. Add that wait to any new command that removes access or tightens policy.
+- Classic protection transitions share the branch ref lease with direct publication.
+- Ruleset settings and final direct branch publication share a repository or organization policy lease, taken after any ref leases.
 - Default-branch changes hold the same policy lease, because they affect ruleset matching.
-- Git publication and organization policy writes share the existing organization ruleset lease.
-- These share the organization policy lease: membership changes, invitation decisions, ref publication, outside-collaborator removal, team commands, and provider projection.
+- Direct Git publication and organization policy writes share the existing organization ruleset lease.
+- These share the organization policy lease: membership changes, invitation decisions, direct ref publication, outside-collaborator removal, team commands, and provider projection.
 - Team commands and provider projection share the lease so member conversion captures current team roles.
 - Foreign organization fork publication holds both organizations' policy leases in UUID order. This serializes upstream deletion and detachment with fork writes.
 - `api/discussion_bulk/` holds the organization policy lease when applying issue types.
@@ -523,7 +536,7 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Issue closures and links
 
 - `cells/repository/collaboration/links/closure.rs` captures opt-in closures under the Git publication policy lease.
-- `links/commits.rs` reserves closures and applies them once the publication receipt proves the ref edit.
+- `links/commits.rs` reserves closures and applies them once the publication receipt proves the ref edit. A logged push closes issues of its own repository in its append.
 - The discussion index projects pending closing references by base ref. It projects completed references from the publication snapshot used for receipt recovery.
 - A link writes a single activity event, indexed into both timelines.
 - `dependencies.rs` shares one dependency event between both issues. It computes blocked status for issue and Project reads in the source snapshot.
@@ -747,8 +760,9 @@ These are the cross-path rules. Read them before changing any owner above.
 - A Hub commit never trusts uploaded shards: it rebuilds each file from staged xorbs, checks its SHA-256, and prepares Crab artifacts with `prepare_native_content`.
 - A Xet reconstruction retains what its chunk URLs name until they expire. Chunk URLs serve only xorbs a signed reconstruction named.
 - `github/native.rs` keeps repository admission, grants, archive checks, and Cell transactions with their native owners. Never add repository policy in `github/`.
+- `/api/graphql` names its repository in the body, so its handler dispatches to the owner itself. Add a new mutation's target input to `MUTATION_TARGETS` in `github/mod.rs`.
 - A field missing from `schema.graphql` fails with GitHub's own validation message. gh uses that message for feature detection.
-- The `provider-cdn` composition feature is operator-owned and bound to an exact native catalog placement. Attach it to verified browse and upload-pack readers. Catalog records, Cellar, receive, and maintenance use origin layouts. Source: `crates/crab-server/src/app.rs`.
+- The `provider-cdn` composition feature is operator-owned and bound to an exact native catalog placement. Attach it to verified browse and upload-pack readers. Catalog records, Cellar, receive, and maintenance use origin layouts. The push log's overlay adds accepted leaves to reads and leaves every write on the origin. Source: `crates/crab-server/src/app.rs`.
 
 ## Module layout
 
@@ -763,7 +777,7 @@ These are the cross-path rules. Read them before changing any owner above.
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `crates/crab-write/src/journal.rs` |
+| HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `src/git/receive/push_log/mod.rs`, `src/cells/repository/git_log.rs`, `crates/crab-write/src/capsule_protocol/logged.rs` |
 | Content reads | `crates/crab-server/src/api/contents/mod.rs` | `crates/crab-remote-git/src/snapshot/mod.rs` |
 | Auth or routing | `crates/crab-server/src/server/http/mod.rs` | `crates/crab-server/src/server/http/boundary.rs`, `src/auth/mod.rs` |
 | Read readiness | `crates/crab-server/src/repository/mod.rs` | `src/server/background.rs`, `src/repository/maintenance.rs`, `crates/crab-write/src/generation/mod.rs` |
@@ -800,11 +814,12 @@ for a leaf, `src/git/lfs/tests.rs` for a component and `src/catalog/tests/mod.rs
 for a component with several suites. Run `cargo check-layout` and
 `cargo format --check` from the workspace root.
 
-- `server/peer_e2e_tests.rs` exercises process composition and native peer handoff.
+- `server/peer_e2e_tests.rs` exercises process composition and native peer handoff. `server/peer_e2e_tests/push_log.rs` pushes with stock Git while object storage is held, and hands accepted pushes to the next owner.
 - Shared setup lives in test-only `src/tests/`. Feature suites never import fixtures from another suite.
 - `src/tests/http/`: HTTP fixtures and their deterministic identity provider.
 - `src/tests/git.rs`: Git commands/history.
 - `src/tests/server.rs`: server/Cell lifecycle fixtures.
+- `src/tests/requests.rs`: counts, holds and releases a test server's object-storage requests.
 - `src/tests/tls.rs`: peer identities.
 - `src/tests/s3.rs`: S3 access keys, the S3 listener, and SigV4 signing for the S3 and catalog suites.
 - `src/tests/archive.rs`: archive-race recovery checks.

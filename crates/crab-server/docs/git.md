@@ -163,7 +163,8 @@ Token rules:
 - Sign-out, replacement sign-in, and explicit revocation invalidate tokens
 - Explicit revocation clears the session's token index before token object
   cleanup. Authentication rejects any token missing from the current index.
-- Revocation is enforced on the next request; an already admitted request drains
+- Revocation is enforced on the first request after it is reported, which takes
+  about two seconds. An already admitted request drains
 
 If the repository or organization credential store is unavailable, Git and LFS
 requests with a deploy or automation token receive HTTP 503. Retry after the
@@ -250,6 +251,19 @@ common object IDs or `NAK`, without sending a pack. Acknowledgment here
 does not publish a ref. Receive still checks the incoming pack, dependencies,
 leases and current policy before making the ref visible in storage.
 
+#### Slow replies behind a proxy
+
+Load balancers close a connection that stays silent for their idle timeout,
+often 60 seconds. While a push or fetch is still working, the server sends an
+empty packet every five seconds, as stock Git does.
+
+After five quiet seconds the server starts its reply with HTTP 200. A failure
+after that point reaches the client as a fatal Git message instead of an HTTP
+status.
+
+This needs the `side-band-64k` capability for a push and `sideband-all` for a
+fetch. Stock Git sends both. Other clients get the reply only once it is ready.
+
 #### Admission and transfer limits
 
 Concurrent `ls-refs` and push advertisements on the same repository owner
@@ -261,17 +275,16 @@ do not wake the webhook sender.
 Upload command parsing and receive advertisements share a per-process
 limit. Requests can wait up to two seconds for a slot before the server
 buffers the upload body or advertises refs. Fetch releases that slot after
-parsing and must acquire a deployment transfer ticket before planning or
-streaming. Fetch and push share a separate two-second capacity wait. Push
-waits before reading or staging the pack. Exhausting either wait returns HTTP 429.
+parsing and must take a transfer slot before planning. Push has its own slots
+and takes one before reading or staging the pack. Clones cannot use up the
+capacity for pushes. Each request waits up to two seconds for a slot, then
+returns HTTP 429.
 
-For successive fetch requests on the same replica, a released ticket can
-remain available locally for 150 ms, within two seconds of acquisition.
-After a receive worker returns its report, the replica can offer one final
-handoff for up to 500 ms. This window ends by the original ticket's first
-renewal deadline. The next holder releases it to the deployment.
-Parked tickets count against deployment capacity. Each request checks
-access independently. Discovery uses no transfer tickets.
+Slots belong to one server process, and taking one makes no storage request.
+Each process has 4 to 64 of each kind: half of its memory divided by 256 MiB.
+A fetch gives its slot back once its pack is complete on local disk. The pack
+then counts against the local disk budget until the client has it. If that
+budget is full, the fetch keeps its slot instead.
 
 When validating a push, Crab checks that existing objects are visible
 before looking up their Git types. For a pack with an authenticated kind
@@ -283,8 +296,9 @@ Fetch request rules:
 
 | Resource | Limit |
 | --- | ---: |
-| Upload parsing, probes and ref advertisements | 4 per process |
-| Concurrent Git and LFS transfers | 4 per deployment, at most 4 per process |
+| Upload parsing, probes and ref advertisements | 4 to 64 per process, by memory |
+| Concurrent fetches, LFS transfers and archives | 4 to 64 per process, by memory |
+| Concurrent pushes | 4 to 64 per process, by memory |
 | Request body deadline | 30s |
 | Transmitted or decoded body | 4.25 MiB |
 | Parsed command payload | 4 MiB |
@@ -470,7 +484,7 @@ lifecycle rule longer than the 30-minute session lifetime.
 | One LFS object | Storage-provider multipart object limit |
 | Aggregate dependency content | No separate logical-byte cap; bounded receive work |
 | Verification or byte transfer | 30 minutes |
-| Shared Git and LFS transfers | 4 per deployment, at most 4 per process |
+| Shared fetch, LFS and archive transfers | 4 to 64 per process, by memory |
 
 Repository capacity and individual transfers are separate. Crab does not impose a
 10 GiB file limit or a TB/PB repository byte limit. LFS objects follow the selected
@@ -615,7 +629,7 @@ repository state.
 | Branch creation and deletion | Supported, except protected or default-branch deletion |
 | Lightweight and annotated tags | Supported |
 | Atomic multi-ref batch | Supported |
-| Forced or non-fast-forward update | Rejected atomically |
+| Forced or non-fast-forward update | Rejected atomically unless a branch ruleset allows it |
 | Protected-branch direct update | Rejected after repository initialization |
 | Shallow-client push | Supported when omitted parents resolve from committed visibility |
 
@@ -679,12 +693,17 @@ The server rejects the whole atomic batch for stale tips, namespace collisions, 
 
 The current symbolic HEAD cannot be deleted. Git reports `deletion is prohibited`. Protected names report `protected branch requires a pull request`.
 
-A disconnect or deadline signals cancellation. Owned workers retain transfer admission and renew GC fences until cleanup finishes. Cancellation before the active marker leaves refs unchanged.
+A disconnect or deadline signals cancellation. Owned workers retain their push slot and GC protection until cleanup finishes. Cancellation before the commit leaves refs unchanged.
+
+Most pushes commit in the Repository Cell and reach object storage shortly
+after the reply. See [which pushes use the log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
+Later requests see the push at once. The rest of this section describes
+publications that write object storage directly.
 
 After a marker attempt, the transaction can be committed even when the client loses the response.
 The server binds the exact receive wire body, repository, and authenticated subject to a deterministic publication plan.
 
-Retrying that identical wire request can resolve its durable plan receipt after a lost response or pod restart and return the normal Git success report without publishing a second transaction.
+Retrying that identical wire request can resolve its durable plan receipt after a lost response or pod restart and return the normal Git success report without publishing a second transaction. A logged push keeps such a receipt for one hour.
 
 An inconclusive outcome with no committed receipt still returns HTTP 503 without inventing a per-ref rejection; do not change the request and blindly replay it, because matching current refs alone do not prove which historical transaction committed.
 

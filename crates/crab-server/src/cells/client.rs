@@ -14,12 +14,14 @@ use super::{
     timing::{self, CommandTiming},
 };
 pub(super) const REQUEST_BUDGET: Duration = Duration::from_secs(30);
+const OWNER_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct CellClient {
     // Keep the SDK's recursive runtime graph inside this transport boundary;
     // HTTP handlers only need its bounded admission and cancellation contract.
     ingress: Arc<dyn Ingress>,
+    owner: Arc<application::LocalOwner>,
     #[cfg(test)]
     commands: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -75,9 +77,10 @@ pub(crate) struct RepositoryCell {
 }
 
 impl CellClient {
-    pub(crate) fn new(ingress: IngressHandle) -> Self {
+    pub(crate) fn new(ingress: IngressHandle, owner: Arc<application::LocalOwner>) -> Self {
         Self {
             ingress: Arc::new(ingress),
+            owner,
             #[cfg(test)]
             commands: Arc::default(),
         }
@@ -93,23 +96,38 @@ impl CellClient {
         })
     }
 
-    pub(crate) async fn verify_repositories(&self, repositories: Vec<Uuid>) -> crate::Result<()> {
+    /// Prove that this node can reach the Cell of every repository.
+    ///
+    /// A stopped node keeps its repositories until its lease expires. `patience`
+    /// bounds the wait for a repository whose owner cannot be reached.
+    pub(crate) async fn verify_repositories(
+        &self,
+        repositories: Vec<Uuid>,
+        patience: Duration,
+    ) -> crate::Result<()> {
         let total = repositories.len();
         for (index, repository) in repositories.into_iter().enumerate() {
             let started = std::time::Instant::now();
             tracing::info!(event = "cell_verification", %repository, completed = index, total, phase = "checking", "verifying repository Cell");
-            // Cellar restore is a sequence of bounded store requests whose total
-            // scales with the replica. Startup must allow its native recovery
-            // budget rather than cancel a healthy cold restore as a UI request.
-            match self
-                .query_with_budget::<super::repository::GetRepositoryLifecycle>(
-                    Address::Repository(repository),
-                    None,
-                    (),
-                    cellar::sdk::RuntimePolicy::default().handler_budget,
-                )
-                .await
-            {
+            let state = loop {
+                // Cellar restore is a sequence of bounded store requests whose total
+                // scales with the replica. Startup must allow its native recovery
+                // budget rather than cancel a healthy cold restore as a UI request.
+                let state = self
+                    .query_with_budget::<super::repository::GetRepositoryLifecycle>(
+                        Address::Repository(repository),
+                        None,
+                        (),
+                        cellar::sdk::RuntimePolicy::default().handler_budget,
+                    )
+                    .await;
+                if !matches!(state, Err(Error::Unavailable)) || started.elapsed() >= patience {
+                    break state;
+                }
+                tracing::info!(event = "cell_verification", %repository, completed = index, total, phase = "waiting", "repository Cell has no reachable owner yet");
+                tokio::time::sleep(OWNER_POLL).await;
+            };
+            match state {
                 Ok(state) => {
                     tracing::info!(event = "cell_verification", %repository, completed = index + 1, total, elapsed_ms = started.elapsed().as_millis(), revision = state.receipt.revision, phase = "verified", "repository Cell verified")
                 }
@@ -143,18 +161,25 @@ impl CellClient {
         Ok(())
     }
 
+    /// Prove which node owns a repository now.
+    ///
+    /// An owner in this process answers at once. The answer of another node
+    /// also waits until the newest commit of the repository's Cell is durable.
     pub(crate) async fn repository_owner(&self, id: Uuid) -> Result<application::OwnerProof> {
-        let (reply, _) = self
-            .call(
-                Address::Repository(id),
-                application::REPOSITORY_OWNER,
-                None,
-                (),
-                None,
-                REQUEST_BUDGET,
-            )
-            .await?;
-        Ok(serde_json::from_value(reply.output)?)
+        let mut lookup = self.owner.lookup();
+        let reply = self.call(
+            Address::Repository(id),
+            application::REPOSITORY_OWNER,
+            None,
+            lookup.id,
+            None,
+            REQUEST_BUDGET,
+        );
+        tokio::select! {
+            biased;
+            Ok(proof) = &mut lookup.proof => Ok(proof),
+            reply = reply => Ok(serde_json::from_value(reply?.0.output)?),
+        }
     }
 
     #[cfg(test)]

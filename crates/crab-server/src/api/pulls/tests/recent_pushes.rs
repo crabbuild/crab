@@ -51,6 +51,7 @@ async fn recent_pushes_are_private_and_require_the_live_committed_publication() 
                         name: "refs/heads/feature".into(),
                         oid: head.clone(),
                     }],
+                    transaction: None,
                 },
             },
         )

@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
-use super::{FieldError, FieldRequest, Object, Request, Resolved, Schema, execute};
+use super::{FieldError, FieldRequest, Object, Request, Resolved, Schema, execute, root_fields};
 
 static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
     Schema::parse(
@@ -202,6 +202,36 @@ async fn run_named(query: &str, operation: Option<&str>, variables: Map<String, 
         },
     )
     .await
+}
+
+#[test]
+fn root_fields_carry_the_arguments_of_the_requested_operation() {
+    let query = r#"
+        query Other { viewer { login } }
+        query Requested($owner: String!, $name: String = "tools") {
+          viewer { login }
+          ...root
+          ... on Query { node(id: "x") { id } }
+        }
+        fragment root on Query { repository(owner: $owner, name: $name) { name } ...root }
+    "#;
+    let request = |operation: Option<&str>| Request {
+        query: query.into(),
+        operation_name: operation.map(str::to_owned),
+        variables: Map::from_iter([("owner".into(), "alice".into())]),
+    };
+    let mut fields = root_fields(&SCHEMA, &request(Some("Requested")));
+    fields.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        json!(fields),
+        json!([
+            ["node", {"id": "x"}],
+            ["repository", {"owner": "alice", "name": "tools"}],
+            ["viewer", {}],
+        ])
+    );
+    // The document has two operations, so a request has to name one.
+    assert!(root_fields(&SCHEMA, &request(None)).is_empty());
 }
 
 #[tokio::test]

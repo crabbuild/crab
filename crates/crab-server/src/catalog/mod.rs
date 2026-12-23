@@ -1720,7 +1720,7 @@ impl CatalogStore {
         let snapshot = self.membership(owner, name).await?;
         // set-members edits people only. Keep groups under the same revision
         // so this command cannot erase an independently updated SSO access list.
-        self.replace_access(
+        let update = self.replace_access(
             owner,
             name,
             AccessUpdate {
@@ -1733,8 +1733,11 @@ impl CatalogStore {
                 subject: "operator".into(),
             },
             require_administrator,
-        )
-        .await
+        );
+        let record = update.await?;
+        // Running servers can still commit pushes that read the previous access.
+        crate::repository::settings::Authority::settled().await;
+        Ok(record)
     }
 
     pub async fn replace_access(

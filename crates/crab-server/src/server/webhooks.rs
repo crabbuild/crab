@@ -483,6 +483,7 @@ pub(crate) async fn reserve_refs(
         plan: plan.to_owned(),
         created,
         deleted,
+        updates: Vec::new(),
     };
     let cell = app::repository_cell(server, repo)?;
     app::command_output(
@@ -490,6 +491,25 @@ pub(crate) async fn reserve_refs(
             .command::<stored::QueuePublication>(cell.target, app::mutation_identity()?, input)
             .await,
     )
+}
+
+/// Configured destinations for a push that queues its own deliveries, or nothing
+/// if this server sends none for the repository.
+pub(crate) fn audience(server: &Server, repo: &Repository) -> Option<Vec<String>> {
+    let sender = server.webhook_sender.as_ref()?;
+    let configured = sender.destinations(repo.id);
+    (sender.can_manage() || configured.is_some()).then(|| {
+        configured
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    })
+}
+
+/// Send the deliveries that a committed push queued.
+pub(crate) fn wake(server: &Server, repo: &Repository) {
+    if let Some(sender) = &server.webhook_sender {
+        sender.notify_repo(repo.id);
+    }
 }
 
 fn head_changed(update: &RefUpdate) -> bool {
@@ -582,6 +602,7 @@ async fn reserve_sync(
                     plan: plan.to_owned(),
                     source,
                     destinations,
+                    heads: BTreeMap::new(),
                 },
             )
             .await,
@@ -606,6 +627,9 @@ async fn resolve_sync(
 ) -> sync::Resolution {
     if !pending.managed && sender.target(repo.id, &pending.destination).is_none() {
         return sync::Resolution::Discard;
+    }
+    if !pending.committed.is_empty() {
+        return sync::Resolution::Committed(pending.committed.clone());
     }
     let fork = if let Some(id) = pending.source {
         let Some(fork) = server.repositories.by_id(id) else {
@@ -690,24 +714,37 @@ async fn deliver(
         return Ok(Outcome::Cancelled);
     };
     let (name, event) = match &delivery.event {
-        event @ (Event::Create { plan, ref_name } | Event::Delete { plan, ref_name }) => {
-            let Some(receipt) = committed_plan(repo, plan).await else {
-                server.metrics.record_webhook_attempt(
-                    WebhookAttemptStatus::WaitingForPublication,
-                    WebhookHttpClass::None,
-                    None,
-                );
-                return Ok(Outcome::WaitingForPublication);
+        event @ (Event::Create {
+            plan,
+            ref_name,
+            committed,
+        }
+        | Event::Delete {
+            plan,
+            ref_name,
+            committed,
+        }) => {
+            let committed = if *committed {
+                true
+            } else {
+                let Some(receipt) = committed_plan(repo, plan).await else {
+                    server.metrics.record_webhook_attempt(
+                        WebhookAttemptStatus::WaitingForPublication,
+                        WebhookHttpClass::None,
+                        None,
+                    );
+                    return Ok(Outcome::WaitingForPublication);
+                };
+                let created = matches!(event, Event::Create { .. });
+                receipt.transaction().edits().iter().any(|edit| {
+                    edit.ref_name() == ref_name
+                        && if created {
+                            edit.expected_old().is_none() && edit.new_oid().is_some()
+                        } else {
+                            edit.expected_old().is_some() && edit.new_oid().is_none()
+                        }
+                })
             };
-            let created = matches!(event, Event::Create { .. });
-            let committed = receipt.transaction().edits().iter().any(|edit| {
-                edit.ref_name() == ref_name
-                    && if created {
-                        edit.expected_old().is_none() && edit.new_oid().is_some()
-                    } else {
-                        edit.expected_old().is_some() && edit.new_oid().is_none()
-                    }
-            });
             let reference = ref_name
                 .strip_prefix("refs/heads/")
                 .map(|name| (name, "branch"))
@@ -726,7 +763,8 @@ async fn deliver(
             };
             (event.name(), json!({"ref": name, "ref_type": kind}))
         }
-        Event::Push { plan } => {
+        Event::Push { updates, .. } if !updates.is_empty() => ("push", json!({"updates":updates})),
+        Event::Push { plan, .. } => {
             let Some(receipt) = committed_plan(repo, plan).await else {
                 server.metrics.record_webhook_attempt(
                     WebhookAttemptStatus::WaitingForPublication,

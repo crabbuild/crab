@@ -1,31 +1,41 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::{Duration, Instant},
 };
 use tokio::sync::OnceCell;
 
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::any,
+    routing::{any, get, post},
 };
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::{
-    cells::application::{OwnerNode, OwnerProof},
+    cells::{
+        CellClient,
+        application::{OwnerNode, OwnerProof},
+    },
     peer::tls::PeerTlsIdentity,
+    repository::Repository,
     server::Server,
 };
 
 const PATH: &str = "/internal/repository-owner";
 const ROUTE: &str = "x-crab-peer-repository";
 const TARGET: &str = "x-crab-peer-target";
+/// How long a peer may take to confirm that it still owns a repository.
+const ASK_BUDGET: Duration = Duration::from_secs(1);
+/// How long a peer may take to install the pushes that it accepted.
+const FLUSH_BUDGET: Duration = Duration::from_secs(30);
+/// Owners to remember before starting over.
+const KNOWN_PEERS: usize = 16 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +135,8 @@ pub(crate) struct Routing {
     queries: QueryOwners,
     node: OwnerNode,
     client: reqwest::Client,
+    /// Peers that owned a repository when it was last requested here.
+    peers: Mutex<HashMap<Uuid, OwnerNode>>,
 }
 
 impl Routing {
@@ -133,12 +145,94 @@ impl Routing {
             node,
             client,
             queries: QueryOwners::default(),
+            peers: Mutex::default(),
         }
     }
 
     pub(crate) fn is_local(&self, proof: &OwnerProof) -> bool {
         proof.node == self.node
     }
+
+    /// Prove which node owns a repository now.
+    ///
+    /// Cellar holds a peer's answer until the newest commit of the repository's
+    /// Cell is durable, so ask the last known owner directly. It proves its
+    /// ownership again, and a wrong guess falls back to Cellar's own routing.
+    async fn owner(
+        &self,
+        client: &CellClient,
+        repository: Uuid,
+    ) -> crate::cells::Result<OwnerProof> {
+        let known = self.peers().get(&repository).cloned();
+        let confirmed = match known {
+            Some(peer) => self.ask(&peer, repository).await,
+            None => None,
+        };
+        let proof = match confirmed {
+            Some(proof) => proof,
+            None => {
+                self.peers().remove(&repository);
+                client.repository_owner(repository).await?
+            }
+        };
+        let mut peers = self.peers();
+        if self.is_local(&proof) {
+            peers.remove(&repository);
+        } else {
+            if peers.len() >= KNOWN_PEERS {
+                peers.clear();
+            }
+            peers.insert(repository, proof.node.clone());
+        }
+        Ok(proof)
+    }
+
+    /// Prove which node owns a repository, and drop any outdated live view of it here.
+    pub(crate) async fn locate(
+        &self,
+        server: &Server,
+        repo: &Repository,
+    ) -> crate::Result<OwnerProof> {
+        let client = server.cells().ok_or(crate::cells::Error::Unavailable)?;
+        let proof = self.owner(&client, repo.id).await.map_err(unreachable)?;
+        let log = &repo.push_log;
+        if self.is_local(&proof) {
+            // A previous owner may have accepted pushes that the origin lacks.
+            log.observe(server, repo, proof.epoch).await
+        } else {
+            log.leave(proof.epoch).await
+        }
+        .map_err(unreachable)?;
+        Ok(proof)
+    }
+
+    /// Have a repository's owner install every push that it accepted before this call.
+    pub(crate) async fn flush(&self, peer: &OwnerNode, repository: Uuid) -> crate::Result<()> {
+        let url = format!("http://{}{PATH}/{repository}/flush", peer.advertise);
+        let answer = self.client.post(url).timeout(FLUSH_BUDGET).send().await;
+        answer
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| unreachable(error.without_url()))?;
+        Ok(())
+    }
+
+    async fn ask(&self, peer: &OwnerNode, repository: Uuid) -> Option<OwnerProof> {
+        let url = format!("http://{}{PATH}/{repository}", peer.advertise);
+        let answer = async {
+            let response = self.client.get(url).send().await?;
+            response.error_for_status()?.bytes().await
+        };
+        let answer = tokio::time::timeout(ASK_BUDGET, answer).await.ok()?;
+        serde_json::from_slice(&answer.ok()?).ok()
+    }
+
+    fn peers(&self) -> MutexGuard<'_, HashMap<Uuid, OwnerNode>> {
+        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn unreachable(source: impl std::error::Error + Send + Sync + 'static) -> crate::Error {
+    crate::Error::RepositoryOwner(Box::new(source))
 }
 
 pub(crate) enum Dispatch {
@@ -175,14 +269,15 @@ pub(crate) async fn dispatch(
     let Some(client) = server.cells() else {
         return Dispatch::Response(unavailable());
     };
-    let lookup = client.repository_owner(repo);
-    let proof = if forwarded.is_none()
-        && surface == Surface::Public
-        && crate::iceberg::browser::is_query(&request)
-    {
+    let started = Instant::now();
+    let proof = if forwarded.is_some() {
+        // Only this node's own Cell can prove that it is still the owner.
+        client.repository_owner(repo).await.map_err(Arc::new)
+    } else if surface == Surface::Public && crate::iceberg::browser::is_query(&request) {
+        let lookup = routing.owner(&client, repo);
         routing.queries.confirm(repo, lookup).await
     } else {
-        lookup.await.map_err(Arc::new)
+        routing.owner(&client, repo).await.map_err(Arc::new)
     };
     let proof = match proof {
         Ok(proof) => proof,
@@ -192,6 +287,12 @@ pub(crate) async fn dispatch(
         }
     };
     let local = routing.is_local(&proof);
+    tracing::debug!(
+        repository = %repo,
+        local,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "Repository owner confirmed"
+    );
     if let Some(forwarded) = forwarded {
         // Every forwarded request re-enters the public boundary. Binding the
         // proof to this process and epoch prevents forwarding loops and stale
@@ -208,6 +309,14 @@ pub(crate) async fn dispatch(
         );
     }
     if local {
+        // A previous owner may have accepted pushes that the origin lacks. No
+        // handler may read refs before they are installed.
+        if let Some(entry) = server.repositories.by_id(repo)
+            && let Err(error) = entry.push_log.observe(server, &entry, proof.epoch).await
+        {
+            tracing::warn!(repository = %repo, %error, "Accepted Git pushes are not installed yet");
+            return Dispatch::Response(unavailable());
+        }
         request
             .extensions_mut()
             .insert(Arc::new(Admission::new(repo, proof)));
@@ -303,19 +412,74 @@ fn end_to_end(headers: &mut HeaderMap) {
 
 #[derive(Clone)]
 struct Surfaces {
+    server: Arc<Server>,
     public: Router,
     s3: Option<Router>,
     huggingface: Option<Router>,
 }
 
-pub(crate) fn router(public: Router, s3: Option<Router>, huggingface: Option<Router>) -> Router {
+pub(crate) fn router(
+    server: Arc<Server>,
+    public: Router,
+    s3: Option<Router>,
+    huggingface: Option<Router>,
+) -> Router {
     Router::new()
         .route(PATH, any(receive))
+        .route(&format!("{PATH}/{{id}}"), get(prove))
+        .route(&format!("{PATH}/{{id}}/flush"), post(flush))
         .with_state(Surfaces {
+            server,
             public,
             s3,
             huggingface,
         })
+}
+
+/// Tell a peer which node owns a repository, without waiting for its commits.
+async fn prove(
+    State(surfaces): State<Surfaces>,
+    ConnectInfo(_peer): ConnectInfo<PeerTlsIdentity>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let Some(client) = surfaces.server.cells() else {
+        return unavailable();
+    };
+    match client.repository_owner(id).await {
+        Ok(proof) => Json(proof).into_response(),
+        Err(error) => {
+            tracing::debug!(repository = %id, %error, "Repository owner is unknown");
+            unavailable()
+        }
+    }
+}
+
+/// Install every push accepted before this request, so that a peer can read it at the origin.
+async fn flush(
+    State(surfaces): State<Surfaces>,
+    ConnectInfo(_peer): ConnectInfo<PeerTlsIdentity>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let server = &surfaces.server;
+    let Some(repo) = server.repositories.by_id(id) else {
+        return unavailable();
+    };
+    let flushed = async {
+        if !server.local_repository_owner(&repo).await? {
+            return Ok(false);
+        }
+        repo.push_log.flushed().await;
+        // A log can also close because its node lost the repository.
+        server.local_repository_owner(&repo).await
+    };
+    match flushed.await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => unavailable(),
+        Err(error) => {
+            tracing::warn!(repository = %id, ?error, "Accepted Git pushes are not installed yet");
+            unavailable()
+        }
+    }
 }
 
 async fn receive(

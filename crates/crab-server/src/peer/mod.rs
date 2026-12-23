@@ -19,6 +19,14 @@ use tokio_util::{
 
 use crate::{Error, Result};
 
+/// Send small writes at once. Otherwise the end of a message waits for the reader's
+/// delayed acknowledgement, which takes 40 ms on Linux.
+pub(crate) fn send_promptly(stream: &mut tokio::net::TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "TCP_NODELAY was not set");
+    }
+}
+
 pub(crate) struct PeerTransport {
     pub http: reqwest::Client,
     pub stream_http: reqwest::Client,
@@ -122,6 +130,7 @@ async fn bridge(
     mut stream: tokio::net::TcpStream,
     identity: crate::peer::tls::PeerTlsClient,
 ) -> io::Result<()> {
+    send_promptly(&mut stream);
     let connect = async {
         let version = stream.read_u8().await?;
         let count = stream.read_u8().await?;

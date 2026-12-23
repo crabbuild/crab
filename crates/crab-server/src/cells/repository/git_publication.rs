@@ -145,11 +145,50 @@ pub(crate) struct Member {
     pub(crate) decision: Decision,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Hints {
     pub(crate) recent: Option<super::recent_pushes::RecordInput>,
     pub(crate) attribution: Option<super::push_attribution::Attribution>,
+}
+
+impl Hints {
+    /// Whether every hint names branches that the planned `transaction` moves.
+    pub(super) fn describe(
+        &self,
+        transaction: &crab_metadata::capsule_protocol::CapsuleTransaction,
+    ) -> bool {
+        let (Some(plan), Ok(id)) = (transaction.plan_id(), transaction.id()) else {
+            return false;
+        };
+        let tip = |name: &str| {
+            let mut edits = transaction.edits().iter();
+            edits.find(|edit| edit.ref_name() == name)?.new_oid()
+        };
+        self.attribution.as_ref().is_none_or(|hint| {
+            let mut branches = hint.predecessors.keys();
+            hint.publication.transaction == id && branches.all(|name| tip(name).is_some())
+        }) && self.recent.as_ref().is_none_or(|hint| {
+            let mut branches = hint.intent.branches.iter();
+            hint.intent.plan == plan
+                && branches.all(|branch| tip(&branch.name) == Some(branch.oid.as_str()))
+        })
+    }
+
+    /// Apply the advisory indexes in the durable command that first accepts the
+    /// publication. Readers still require the visible transaction or receipt.
+    pub(super) fn record(self, context: &mut Transaction<'_>) {
+        if let Some(recent) = self.recent
+            && let Err(error) = super::recent_pushes::Record::execute(context, recent)
+        {
+            tracing::debug!(?error, "Recent push hint was not recorded");
+        }
+        if let Some(attribution) = self.attribution
+            && let Err(error) = super::push_attribution::Record::execute(context, attribution)
+        {
+            tracing::warn!(?error, "Git push attribution was not recorded");
+        }
+    }
 }
 
 pub(crate) struct DecideBatch;
@@ -197,15 +236,7 @@ impl Mutation for DecideBatch {
                 || decision.placement != batch[0].decision.placement
                 || decision.billing_owner.is_some()
                 || !attempts.insert(decision.attempt)
-                || hints.attribution.as_ref().is_some_and(|hint| {
-                    hint.publication.transaction != capsule.transaction_id
-                        || hint.predecessors.len() != 1
-                        || !hint.predecessors.contains_key(reference)
-                })
-                || hints.recent.as_ref().is_some_and(|hint| {
-                    hint.intent.plan != plan
-                        || !matches!(hint.intent.branches.as_slice(), [branch] if branch.name == reference && Some(branch.oid.as_str()) == edit.new_oid())
-                })
+                || !hints.describe(transaction)
             {
                 return Err(Error::Invalid("incompatible Git publication batch"));
             }
@@ -239,6 +270,22 @@ fn save(context: &Transaction<'_>, members: &[Decision]) -> Result<()> {
         [one] => context.put_document(PENDING, one),
         _ => context.put_document(PENDING, &members),
     }
+}
+
+/// Whether a publication that writes the origin directly still holds the repository.
+pub(super) fn undecided(context: &Transaction<'_>) -> Result<bool> {
+    Ok(!pending(context)?.is_empty()
+        || context.document::<RootReservation>(PENDING_ROOT)?.is_some())
+}
+
+/// Policy that a queued owner must have evaluated. Archived repositories have none.
+pub(super) fn current_policy(context: &mut Transaction<'_>) -> Result<Option<PolicyVersion>> {
+    let (protections, rulesets) = super::rulesets::GetRefPolicy::execute(context, ())?;
+    let current = PolicyVersion {
+        protections: protections.map_or(0, |p| p.version),
+        rulesets: rulesets.version,
+    };
+    Ok((!super::settings::archived(context)?).then_some(current))
 }
 
 fn decide(
@@ -277,32 +324,21 @@ fn decide(
     // A queued owner may only commit the exact policy it evaluated. Receipt
     // replay above must still finish if the repository has since been archived.
     if members.iter().any(|m| m.policy.is_some()) {
-        let (protections, rulesets) = super::rulesets::GetRefPolicy::execute(context, ())?;
-        let current = PolicyVersion {
-            protections: protections.map_or(0, |p| p.version),
-            rulesets: rulesets.version,
-        };
-        if super::settings::archived(context)? || members.iter().any(|m| m.policy != Some(current))
-        {
+        let current = current_policy(context)?;
+        if current.is_none() || members.iter().any(|m| m.policy != current) {
             return Ok(MutationResult::Rejected(false));
         }
+    }
+    // The origin must show every accepted entry before a direct write builds
+    // on it. This also makes a late append from the owner's session fail.
+    if !super::git_log::settle(context)? {
+        return Ok(MutationResult::Rejected(false));
     }
     // One native output gate covers every prepared capsule. Provider writes
     // that make refs visible are forbidden until the command succeeds.
     save(context, &members)?;
-    // Apply the advisory indexes only on first acceptance, within this same
-    // durable command. Readers still require the visible transaction or receipt.
     for hint in hints {
-        if let Some(recent) = hint.recent
-            && let Err(error) = super::recent_pushes::Record::execute(context, recent)
-        {
-            tracing::debug!(?error, "Recent push hint was not recorded");
-        }
-        if let Some(attribution) = hint.attribution
-            && let Err(error) = super::push_attribution::Record::execute(context, attribution)
-        {
-            tracing::warn!(?error, "Git push attribution was not recorded");
-        }
+        hint.record(context);
     }
     Ok(MutationResult::Success(true))
 }

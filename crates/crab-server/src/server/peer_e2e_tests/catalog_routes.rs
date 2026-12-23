@@ -28,28 +28,13 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
     let first_server = first.server.as_ref().unwrap();
     let catalog = first_server.catalog().unwrap();
     assert!(catalog.load().await.unwrap().0.repositories.is_empty());
-    let new = catalog
-        .create_repository(
-            "team".into(),
-            "project".into(),
-            "team/project".into(),
-            "main".into(),
-            String::new(),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    catalog.initialize_repository(new.id).await.unwrap();
     first
         .cells
         .client
         .initialize(Address::Directory)
         .await
         .unwrap();
-    first_server
-        .install_catalog(catalog.load().await.unwrap().0)
-        .await
-        .unwrap();
+    let new = first.create_repository("project").await;
     let retired_catalog = root.path(".crab/http-server/v1/catalog.json");
     assert!(matches!(
         root.store.head(&retired_catalog).await,
@@ -256,4 +241,35 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
     assert_eq!(follow.status(), StatusCode::OK);
     assert!(follow.url().path().starts_with("/api/repos/team/renamed/"));
     second.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_change_finds_a_repository_created_on_another_replica() {
+    let local = tempfile::tempdir().unwrap();
+    let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
+    let files = crate::tests::tls::IdentityFiles::generate();
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let root = crate::storage_root::StorageRoot::memory(store, "late-repository");
+    let start = |name| {
+        let buckets = (bucket.clone(), bucket.clone());
+        let durability = crate::CellDurabilityMode::Object;
+        let root = Some(root.clone());
+        Host::start_with_catalog(local.path(), name, &files, buckets, durability, root)
+    };
+    let creator = start("creator").await;
+    let replica = start("replica").await;
+    let new = creator.create_repository("late").await;
+    let stale = replica.server.as_ref().unwrap();
+    assert!(stale.repositories.by_id(new.id).is_none());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let changed = http
+        .put(format!("{}/api/repos/team/late/rulesets", replica.origin))
+        .header("x-crab-repository-id", new.id.to_string())
+        .json(&serde_json::json!({"expected_version": 0, "rulesets": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), axum::http::StatusCode::OK);
+    replica.stop(ShutdownMode::Preserve).await;
+    creator.stop(ShutdownMode::Preserve).await;
 }

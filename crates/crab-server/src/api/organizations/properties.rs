@@ -14,7 +14,7 @@ use crate::{
     },
     repository::{
         Repository,
-        settings::{RulesetScope, with_ruleset_lease},
+        settings::{Authority, RulesetScope, with_ruleset_lease},
     },
 };
 
@@ -107,12 +107,12 @@ async fn update_schema(
         expected_version: input.expected_version,
         definitions: input.definitions,
     };
-    saved(
-        policy_write(server, id, |server, address, _| async move {
-            submit::<SetSchema>(&server, address, app::mutation_identity()?, command).await
-        })
-        .await?,
-    )
+    let result = policy_write(server, id, |server, address, _| async move {
+        submit::<SetSchema>(&server, address, app::mutation_identity()?, command).await
+    })
+    .await?;
+    Authority::settled().await;
+    saved(result)
 }
 
 fn binding(repo: &Repository) -> Result<(Uuid, Binding)> {
@@ -212,32 +212,32 @@ async fn update_values(
     let repo = app::repository(&server, &principal, &path)?;
     let (organization, repository) = binding(&repo)?;
     let actor = actor(&server, &principal).await?;
-    saved(
-        policy_write(
-            server,
-            organization,
-            move |server, address, cancel| async move {
-                // A current catalog binding protects both Admin and ownership epoch
-                // under the same lease as transfers and inherited policy publication.
-                let current = app::membership(&server, &principal, &repo).await?;
-                if cancel.is_cancelled() {
-                    return Err(Error::MergeBusy);
-                }
-                let command = SetValuesInput {
-                    editor: Editor {
-                        actor,
-                        repository_admin: current.principal.can_admin(repo.id),
-                    },
-                    repository,
-                    expected_version: input.expected_version,
-                    schema_version: input.schema_version,
-                    overrides: input.overrides,
-                };
-                submit::<SetValues>(&server, address, app::mutation_identity()?, command).await
-            },
-        )
-        .await?,
+    let result = policy_write(
+        server,
+        organization,
+        move |server, address, cancel| async move {
+            // A current catalog binding protects both Admin and ownership epoch
+            // under the same lease as transfers and inherited policy publication.
+            let current = app::membership(&server, &principal, &repo).await?;
+            if cancel.is_cancelled() {
+                return Err(Error::MergeBusy);
+            }
+            let command = SetValuesInput {
+                editor: Editor {
+                    actor,
+                    repository_admin: current.principal.can_admin(repo.id),
+                },
+                repository,
+                expected_version: input.expected_version,
+                schema_version: input.schema_version,
+                overrides: input.overrides,
+            };
+            submit::<SetValues>(&server, address, app::mutation_identity()?, command).await
+        },
     )
+    .await?;
+    Authority::settled().await;
+    saved(result)
 }
 
 #[derive(Deserialize)]
@@ -386,6 +386,7 @@ async fn update_selection(
         },
     )
     .await?;
+    Authority::settled().await;
     saved(result)
 }
 

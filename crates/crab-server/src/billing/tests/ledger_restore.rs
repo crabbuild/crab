@@ -207,11 +207,8 @@ async fn exercise_ledger_restore(partial: bool) {
     // still use the original test identity provider and native Cells.
     let mut server = crate::server::Server::for_test(
         std::collections::BTreeMap::<_, crate::repository::Repository>::new().into(),
-        crate::transfer_admission::TransferAdmission::new(
-            root.store.clone(),
-            "restored-fixture".into(),
-            4,
-        ),
+        root.store.clone(),
+        4,
     );
     server.cells = original.server.cells();
     let billing = Arc::new(super::super::Billing::open(&config).await.unwrap());

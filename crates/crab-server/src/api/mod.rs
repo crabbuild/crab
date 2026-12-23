@@ -173,6 +173,9 @@ impl IntoResponse for ApiError {
         if let Self::Service(crate::Error::Worker(error)) = &self {
             tracing::error!(error = %error, "repository maintenance task failed");
         }
+        if let Self::Service(crate::Error::RepositoryOwner(error)) = &self {
+            tracing::warn!(?error, "repository owner could not be reached");
+        }
         let (status, code, message) = match &self {
             Self::Input(message) => (StatusCode::BAD_REQUEST, "invalid_request", *message),
             Self::Remote(error) | Self::Service(crate::Error::Remote(error)) => {

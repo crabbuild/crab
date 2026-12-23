@@ -196,7 +196,7 @@ pub(crate) async fn reconcile(
     // Only the current Cell owner should pay for a cold build. A handoff
     // can race this hint, so revalidate the tree and CAS the publication
     // regardless. Other replicas retry until they see a complete index.
-    if !server.local_repository_owner(repo.id).await? {
+    if !server.local_repository_owner(repo).await? {
         return Ok(None);
     }
     let index = build(server, &git, &snapshot, old.as_ref(), cancel).await?;

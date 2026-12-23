@@ -10,7 +10,7 @@ const REPOSITORIES_PER_PASS: usize = 8;
 const WORKERS: usize = 4;
 
 pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
-    let mut offset = 0;
+    let mut cursor = None;
     let mut pages = BTreeMap::new();
     let mut cleanup_pages = BTreeMap::new();
     loop {
@@ -18,19 +18,14 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
             () = server.cancellation.cancelled() => return Ok(()),
             () = tokio::time::sleep(INTERVAL) => {}
         }
-        let mut repos = server.repositories.values();
-        if repos.is_empty() {
-            continue;
-        }
-        repos.sort_unstable_by_key(|repo| repo.id);
-        pages.retain(|id, _| repos.binary_search_by_key(id, |repo| repo.id).is_ok());
-        cleanup_pages.retain(|id, _| repos.binary_search_by_key(id, |repo| repo.id).is_ok());
-        let start = offset % repos.len();
-        let count = repos.len().min(REPOSITORIES_PER_PASS);
+        pages.retain(|id, _| server.repositories.by_id(*id).is_some());
+        cleanup_pages.retain(|id, _| server.repositories.by_id(*id).is_some());
+        let repos = server
+            .owned_repositories(&mut cursor, REPOSITORIES_PER_PASS)
+            .await;
         let mut jobs = Vec::new();
         let mut cleanups = Vec::new();
-        for index in 0..count {
-            let repo = &repos[(start + index) % repos.len()];
+        for repo in &repos {
             let (result, cleanup_result) = tokio::join!(
                 pending(&server, repo, pages.get(&repo.id).copied()),
                 cleanup::pending(&server, repo, cleanup_pages.get(&repo.id).copied()),
@@ -70,7 +65,6 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
                 }
             }
         }
-        offset = (start + count) % repos.len();
         stream::iter(jobs).for_each_concurrent(WORKERS, |(repo, job)| {
             let server = &server;
             async move {
@@ -117,6 +111,10 @@ async fn reconcile(
     else {
         return Ok(());
     };
+    // Refs that are older than this state would look like a changed head.
+    if !server.local_repository_owner(repo).await? {
+        return Ok(());
+    }
     let job = &state.job;
     let pull = storage::pull(server, repo, number)
         .await?
@@ -357,6 +355,7 @@ async fn enqueue_when_ready(
         .map(|id| fork_repository(server, repo, id))
         .transpose()?;
     with_comparison_leases(
+        server,
         repo,
         fork.as_deref(),
         pull.base_ref.clone(),

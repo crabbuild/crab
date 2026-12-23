@@ -11,6 +11,7 @@ use crate::{
 };
 
 pub(super) async fn with_comparison_leases<T, F>(
+    server: &Server,
     upstream: &Repository,
     fork: Option<&Repository>,
     base_ref: String,
@@ -26,6 +27,9 @@ where
         refs.push(head_ref.clone());
     }
     let ttl = Duration::from_secs(300);
+    let _direct = crate::git::receive::fence::hold_refs(server, upstream)
+        .await
+        .map_err(super::merge::map_receive)?;
     // Fork merges and branch updates take upstream refs before fork refs.
     crab_remote::publication::with_leases(
         &upstream.store,

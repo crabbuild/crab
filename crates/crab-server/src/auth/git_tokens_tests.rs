@@ -658,6 +658,8 @@ async fn tokens_without_current_repository_identity_are_rejected_and_remain_revo
     let valid: Value = serde_json::from_slice(&bytes).unwrap();
     let session_key = serde_json::from_value(valid["session_key"].clone()).unwrap();
     assert!(principal(&h, &token).await.authenticated());
+    // Requests may rely on that check until its reuse ends.
+    auth::state::revocation_settled().await;
     for invalid in ["missing-id", "nil-id", "old-format"] {
         let mut record = valid.clone();
         match invalid {

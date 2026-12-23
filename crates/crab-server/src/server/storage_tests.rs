@@ -9,7 +9,7 @@ async fn storage_preflight_leaves_no_live_probe_object() {
         store.clone(),
         "repositories",
     ));
-    let admission = transfer_admission(&catalog);
+    let admission = dataset_projections(&catalog, 1);
 
     probe_storage_contract(&catalog, &admission).await.unwrap();
     probe_storage_contract(&catalog, &admission).await.unwrap();

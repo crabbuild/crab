@@ -800,34 +800,24 @@ async fn read_snapshot(
 pub(crate) async fn open_view(
     layout: &StoreLayout<Store>,
 ) -> crate::Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
-    let (capture, indexes) = capture(layout, None).await?;
+    let refs = async {
+        let root = crab_metadata::capsule_protocol::load_root(layout)
+            .await
+            .map_err(metadata_error)?;
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(layout.clone(), root, None)
+            .await
+            .map_err(crate::Error::from)
+    };
+    // The index record names its own state digest, so its GET can overlap
+    // ref capture.
+    let (capture, indexes) = tokio::try_join!(refs, load_browse_indexes(layout))?;
     Ok(capture
         .git_view(super::GIT_VIEW_LIMITS)
         .await?
         .with_browse_indexes(indexes))
 }
 
-pub(super) async fn capture(
-    layout: &StoreLayout<Store>,
-    recent: Option<&crab_metadata::capsule_protocol::CommittedActivations>,
-) -> crate::Result<(
-    crab_read::capsule_protocol::CapsuleRepositoryCapture,
-    Option<crab_metadata::capsule_protocol::BrowseIndexes>,
-)> {
-    let refs = async {
-        let root = crab_metadata::capsule_protocol::load_root(layout)
-            .await
-            .map_err(metadata_error)?;
-        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(layout.clone(), root, recent)
-            .await
-            .map_err(crate::Error::from)
-    };
-    // The index record names its own state digest, so its GET can overlap
-    // ref capture. Both reader reuse and construction check that digest.
-    tokio::try_join!(refs, load_browse_indexes(layout))
-}
-
-async fn load_browse_indexes(
+pub(super) async fn load_browse_indexes(
     layout: &StoreLayout<Store>,
 ) -> crate::Result<Option<crab_metadata::capsule_protocol::BrowseIndexes>> {
     crab_metadata::capsule_protocol::load_browse_indexes(layout)

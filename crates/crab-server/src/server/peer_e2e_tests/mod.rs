@@ -1,8 +1,11 @@
 #![cfg(unix)]
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -21,6 +24,7 @@ mod iceberg;
 mod pending_credentials;
 mod process;
 mod protected_pull;
+mod push_log;
 mod release_recovery;
 mod repository_grants;
 mod scim;
@@ -67,6 +71,27 @@ impl Host {
     ) -> Self {
         let catalog = root.map(|root| (root, None));
         Self::configured(directory, name, files, buckets, durability, catalog).await
+    }
+
+    /// Create `team/{name}`. Other hosts learn of it when they refresh.
+    async fn create_repository(&self, name: &str) -> crate::catalog::CatalogRecord {
+        let server = self.server.as_ref().unwrap();
+        let catalog = server.catalog().unwrap();
+        let record = catalog
+            .create_repository(
+                "team".into(),
+                name.into(),
+                format!("team/{name}"),
+                "main".into(),
+                String::new(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        catalog.initialize_repository(record.id).await.unwrap();
+        let (document, _) = catalog.load().await.unwrap();
+        server.install_catalog(document).await.unwrap();
+        record
     }
 
     async fn configured(
@@ -150,10 +175,8 @@ impl Host {
             let repositories = crate::repository::catalog::materialize(&catalog, document)
                 .await
                 .unwrap();
-            let mut server = super::Server::for_test(
-                repositories.into(),
-                super::storage::transfer_admission(&catalog),
-            );
+            let mut server =
+                super::Server::for_test(repositories.into(), catalog.root().store.clone(), 4);
             if let Some((h, memory_bytes)) = fixture {
                 server.query_memory(memory_bytes);
                 server.auth = Some(h.replica_auth());
@@ -197,15 +220,19 @@ impl Host {
             }
             let app = super::http::router(server.clone());
             let received = owner_requests.clone();
-            let dispatch = super::http::owner::router(app.clone(), None, None).route_layer(
-                axum::middleware::from_fn(move |request, next: axum::middleware::Next| {
+            let owners = super::http::owner::router(server.clone(), app.clone(), None, None);
+            let dispatch = owners.route_layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
                     let received = received.clone();
                     async move {
-                        received.fetch_add(1, Ordering::Relaxed);
+                        // Peers also ask for a proof of ownership without forwarding.
+                        if request.headers().contains_key("x-crab-peer-repository") {
+                            received.fetch_add(1, Ordering::Relaxed);
+                        }
                         next.run(request).await
                     }
-                }),
-            );
+                },
+            ));
             peers = peers.merge(dispatch);
             let stopped = stop.clone();
             let public = tokio::spawn(async move {
@@ -309,6 +336,40 @@ async fn cellar_default_fleet_durability_supports_peer_routing_and_handoff() {
         crate::CellDurabilityMode::Fleet,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starting_node_waits_for_the_lease_of_a_stopped_owner() {
+    let local = tempfile::TempDir::new().unwrap();
+    let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
+    let files = crate::tests::tls::IdentityFiles::generate();
+    let start = async |name| {
+        let buckets = (bucket.clone(), bucket.clone());
+        let durability = crate::CellDurabilityMode::Object;
+        Host::start(local.path(), name, &files, buckets, durability).await
+    };
+    let owner = start("stopped-owner").await;
+    let node = start("starting-node").await;
+    let repository = Uuid::now_v7();
+    owner.cells.client.initialize(repository).await.unwrap();
+    owner.stop(ShutdownMode::Preserve).await;
+
+    let verify = |patience| {
+        let client = node.cells.client.clone();
+        async move { client.verify_repositories(vec![repository], patience).await }
+    };
+    let early = verify(Duration::ZERO).await;
+    assert!(matches!(
+        early,
+        Err(crate::Error::CellVerification {
+            source: crate::cells::Error::Unavailable,
+            ..
+        })
+    ));
+    verify(crate::cells::runtime::SERVING_LEASE * 3)
+        .await
+        .unwrap();
+    node.stop(ShutdownMode::Preserve).await;
 }
 
 async fn qualify_handoff(

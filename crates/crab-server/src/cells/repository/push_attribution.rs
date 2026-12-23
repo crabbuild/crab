@@ -43,7 +43,7 @@ pub(crate) struct Authority {
     pub ownership_epoch: u32,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Attribution {
     pub publication: RefVersion,
     pub authority: Option<Authority>,

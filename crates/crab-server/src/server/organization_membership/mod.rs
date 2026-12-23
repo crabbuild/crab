@@ -20,7 +20,7 @@ use crate::{
             teams::repository_access::InspectMemberRepositoryRoles,
         },
     },
-    repository::settings::{RulesetScope, with_ruleset_lease},
+    repository::settings::{Authority, RulesetScope, with_ruleset_lease},
     server::Server,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -159,7 +159,7 @@ pub(crate) async fn depart(
         require_owner(&cells, address, owner).await?;
     }
     let worker = Arc::clone(server);
-    with_policy(server, organization, move |cancel| async move {
+    let members = with_policy(server, organization, move |cancel| async move {
         applied(
             cells
                 .query::<CheckDeparture>(address, None, decision.clone())
@@ -197,7 +197,9 @@ pub(crate) async fn depart(
         }
         finish_departure(&worker, organization, &decision).await
     })
-    .await
+    .await?;
+    Authority::settled().await;
+    Ok(members)
 }
 
 async fn departure_grants(

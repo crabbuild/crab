@@ -112,6 +112,13 @@ pub(crate) async fn run(
     let has_projection = projection.is_some();
     let cancel = parent.child_token();
     let mut completed = None;
+    // The pass reads several sections and Git objects of every new leaf. Read
+    // a small leaf once instead of paying for a range request each time.
+    let layout = StoreLayout::with_global_prefix(
+        layout.store().clone().with_capsule_read_ahead(),
+        layout.repo_prefix().to_owned(),
+        layout.global_prefix().to_owned(),
+    );
     let operation = async {
         let _permit = match initial_permit {
             Some(permit) => permit,

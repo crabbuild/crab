@@ -1,7 +1,7 @@
 # Native Cellar runtime
 
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
-published [`cellar-main = 0.2.6`](https://crates.io/crates/cellar-main/0.2.6)
+published [`cellar-main = 0.3.0`](https://crates.io/crates/cellar-main/0.3.0)
 SDK, imported as `cellar`.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
@@ -37,14 +37,17 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   qualification gates remain.
 - The upgrade uses published crates. It has no dependency patches or vendored
   changes.
-- Cellar 0.2.6 serializes reload capture with checkpoint work. Reload therefore
+- Cellar 0.3.0 serializes reload capture with checkpoint work. Reload therefore
   keeps only the database position already uploaded to object storage.
 - A detached effect uses one cancellation-aware join. Node renewal
   timeouts distinguish preparation from a submitted conditional write.
   A submitted write may commit after timeout. Cellar must reconcile it
   before relying on the new lease.
 - Update and drain all peers together. Mixed Cellar runtime versions are not
-  qualified. Rollback against state written by 0.2.6 is not qualified.
+  qualified. Rollback against state written by 0.3.0 is not qualified.
+- Cellar 0.3.0 signs its internal `/do/`, `/cell/` and `/evict/` routes with the
+  fleet key and hides handler errors from clients. Crab calls none of those
+  routes and keeps `expose_errors` off.
 
 The [peer forwarder](src/peer/mod.rs) retires idle connections to the
 loopback Cellar HTTP server after a 10-second pool timeout. Even allowing
@@ -100,7 +103,16 @@ Organization membership.
   can share a lookup only if all joined before the Cellar call started.
   Never cache a proof across calls. Forwarded requests and explicit
   revalidation each perform their own lookup.
-  Ingress validates the public Host. Private mTLS forwarding carries
+- An ownership proof names a node and an epoch, so it does not wait for the
+  output gate. A gated answer waits for the newest commit of its Cell, and
+  requests for a busy repository would then wait for each other's pushes. A
+  Cell in the asking process hands its proof over directly. For a repository
+  that a peer owned last, the ingress asks that peer over private mTLS. If the
+  peer does not answer within a second, Cellar routes the lookup.
+- A proof stays sound without the gate. Cellar admits each lookup only under a
+  live node lease, and the handler checks its activation before it answers.
+  Every later commit is still fenced by the epoch.
+- Ingress validates the public Host. Private mTLS forwarding carries
   the checked request, expected UUID, and owner epoch. The receiving router
   repeats authorization, checks browser Origin against the ingress authority,
   and streams the public request and response bodies.
@@ -155,10 +167,10 @@ configuration.
 - Crab's Azure URL shape is `az://ACCOUNT/CONTAINER/PREFIX`. The adapter passes
   the account to Cellar separately.
 - S3 endpoint precedence follows `crab-storage`.
-- Cellar 0.2.6 requires path-style S3 for explicit endpoints and
+- Cellar 0.3.0 requires path-style S3 for explicit endpoints and
   virtual-hosted S3 otherwise. Contradictory addressing settings fail
   configuration.
-- Azure authentication is limited to Cellar 0.2.6's supported credential
+- Azure authentication is limited to Cellar 0.3.0's supported credential
   families and public-cloud restrictions.
 
 Production startup opens separate native storage transports for ordinary work
@@ -280,7 +292,9 @@ Current repository grants still belong to the catalog.
 - Authority never comes from the routing snapshot.
 - Git publication and LFS upload refresh catalog grants at their late
   authorization checkpoints while reusing the admitted credential.
-- Fresh requests check the active Git child and identity marker. Acknowledged
+- Fresh requests check the active Git child and identity marker. A successful
+  check of a Git or personal access token serves the same replica for two
+  seconds. A durable revocation reports success only after that time. Acknowledged
   local Git revocation invalidates retained principals. This boundary leaves
   already-admitted work, atomic cross-replica fencing, and uncertain or cancelled
   revocations outside the local acknowledgement guarantee.
@@ -2334,6 +2348,8 @@ Cellar owns routing, leases, activation, replication, recovery and eviction.
   succeeds. This keeps Cellar's distinction between safe connect retries and
   ambiguous execution failures.
 - Raw native peer listeners bind only to loopback.
+- Every server and peer socket sends small writes at once
+  (`peer::send_promptly`). Without it, Linux delays the end of a message by 40 ms.
 - A logical node's identity follows its advertised peer address. Hosts can
   therefore share a fleet TLS certificate without sharing a node identity.
 - `failure_zone` maps to the native Cellar region.
@@ -2405,8 +2421,11 @@ one.
   dependency feature enables background purging.
 - Embedders own the same process-level allocator choice. Configuring pressure
   limits alone does not install it.
-- CPU-bound capsule and leaf-run encoding use blocking workers. Large Git
-  publications then leave the async executor free for lease renewal.
+- CPU-bound capsule and leaf-run encoding use blocking workers, so large Git
+  publications leave the server's async workers free.
+- The SDK core, which owns the node lease timer, runs on its own `cellar-core`
+  thread. Lease requests already had their own thread. Occupied server workers
+  can therefore delay requests but cannot make a healthy node miss its lease.
 
 ## Operator changes
 
@@ -2440,7 +2459,7 @@ in [Preparation commands](#preparation-commands).
 ### Disk limits
 
 - `local_disk_limit_bytes` bounds the Crab staging envelope.
-- Cellar 0.2.6 has no injected shared disk budget. Put its cache on a filesystem
+- Cellar 0.3.0 has no injected shared disk budget. Put its cache on a filesystem
   with an appropriate quota.
 - Physical free-space checks still guard staging admission.
 - Staging reserves 20% of available disk, at least 1 GiB, for filesystem and

@@ -126,14 +126,23 @@ actions! { StatusAction {
 pub(crate) enum Event {
     Push {
         plan: String,
+        /// Ref changes that committed with this event. Without them, delivery
+        /// has to prove the plan from its receipt.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        updates: Vec<RefChange>,
     },
     Create {
         plan: String,
         ref_name: String,
+        /// Whether the change committed with this event.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        committed: bool,
     },
     Delete {
         plan: String,
         ref_name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        committed: bool,
     },
     Release {
         action: ReleaseAction,

@@ -2148,11 +2148,8 @@ async fn replica_fixture(query_worker: bool) {
     let repo = h.server.repositories.get(&name).unwrap();
     let mut replica = crate::server::Server::for_test(
         std::collections::BTreeMap::from([(name, repo.clone())]).into(),
-        crate::transfer_admission::TransferAdmission::new(
-            store,
-            "test/.crab/http-server/v1/admission".into(),
-            4,
-        ),
+        store,
+        4,
     );
     replica.cells = h.server.cells();
     let lfs = crab_lfs::LfsObjectStore::new(repo.store.clone(), &repo.config.prefix);

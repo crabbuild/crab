@@ -68,6 +68,7 @@ async fn change(
         .map(|id| git::fork_repository(&server, &repo, id))
         .transpose()?;
     git::with_comparison_leases(
+        &server,
         &repo,
         fork.as_deref(),
         change.base_ref.clone(),

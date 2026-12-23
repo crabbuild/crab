@@ -27,7 +27,7 @@ pub(crate) struct Publication {
     pub after: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Reservation {
     pub publication: Publication,
     pub actor: RepositoryAuthor,
@@ -36,7 +36,7 @@ pub(crate) struct Reservation {
     pub cross: Option<CrossClosure>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct CrossClosure {
     pub organization: Uuid,
     pub issues: Vec<CapturedIssue>,
@@ -44,13 +44,13 @@ pub(crate) struct CrossClosure {
     pub description: Option<PublishedDescription>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct PublishedDescription {
     pub pull: u64,
     pub issues: Vec<Destination>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct CapturedIssue {
     pub origin: Destination,
     pub state_version: u64,
@@ -182,6 +182,18 @@ impl Mutation for Reserve {
         )?;
         Ok(MutationResult::Success(true))
     }
+}
+
+/// Close the issues that a branch update names in the transaction that commits it.
+pub(in crate::cells::repository) fn close_committed(
+    context: &mut Transaction<'_>,
+    reservation: Reservation,
+) -> Result<()> {
+    let plan = reservation.publication.plan.clone();
+    Reserve::execute(context, reservation)?;
+    // Without an open issue there is no job, and this changes nothing.
+    Resolve::execute(context, Resolution::Committed(plan))?;
+    Ok(())
 }
 
 pub(crate) struct Cross;

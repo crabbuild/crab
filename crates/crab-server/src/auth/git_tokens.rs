@@ -1,6 +1,9 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-use super::{AuthError, Authentication, GitToken, Key, Principal, StoredGitToken, key, now_epoch};
+use super::{
+    AuthError, Authentication, GitToken, Key, Principal, StoredGitToken, key, now_epoch,
+    state::Checked,
+};
 use crate::{RepositoryAccess, server::Server};
 use axum::{
     Extension, Json,
@@ -10,9 +13,12 @@ use axum::{
 use openidconnect::CsrfToken;
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
 #[derive(Deserialize)]
@@ -134,7 +140,17 @@ impl Authentication {
     pub(super) async fn load_git_token(&self, token_key: Key) -> Option<Arc<GitToken>> {
         // Snapshot enrollment before provider I/O. A local fence invalidates a
         // loader even if its old authority reply arrives after cache revocation.
-        let capture = Arc::clone(&self.git_tokens.lock().await.capture);
+        let capture = {
+            let tokens = self.git_tokens.lock().await;
+            if let Some(token) = tokens.entries.get(&token_key)
+                && token.is_current()
+                && token.value.active()
+            {
+                return Some(Arc::clone(&token.value));
+            }
+            Arc::clone(&tokens.capture)
+        };
+        let started = Instant::now();
         let state = &self.state;
         let body = state
             .store
@@ -180,10 +196,12 @@ impl Authentication {
         }
         // Only the cache owns these Arcs, with no Weak consumers. Reclaiming
         // unused entries never strands a retained grant outside revocation.
+        let used = |entry: &Checked<Arc<GitToken>>| Arc::strong_count(&entry.value) > 1;
         tokens
             .entries
-            .retain(|_, token| token.active() && Arc::strong_count(token) > 1);
-        if let Some(cached) = tokens.entries.get(&token_key) {
+            .retain(|_, entry| entry.value.active() && (entry.is_current() || used(entry)));
+        if let Some(entry) = tokens.entries.get_mut(&token_key) {
+            let cached = &entry.value;
             if Arc::ptr_eq(&cached.session, &token.session)
                 && cached.repository_id == token.repository_id
                 && cached.owner == token.owner
@@ -191,14 +209,22 @@ impl Authentication {
                 && cached.access == token.access
                 && cached.close_related_issues == token.close_related_issues
             {
-                return Some(Arc::clone(cached));
+                entry.started = entry.started.max(started);
+                return Some(Arc::clone(&entry.value));
             }
             cached.revoked.store(true, Ordering::Release);
         }
         if tokens.entries.len() >= 4096 {
+            tokens.entries.retain(|_, entry| used(entry));
+        }
+        if tokens.entries.len() >= 4096 {
             return None;
         }
-        tokens.entries.insert(token_key, Arc::clone(&token));
+        let entry = Checked {
+            value: Arc::clone(&token),
+            started,
+        };
+        tokens.entries.insert(token_key, entry);
         Some(token)
     }
 
@@ -210,6 +236,7 @@ impl Authentication {
         cache
             .entries
             .values()
+            .map(|entry| &entry.value)
             .filter(|token| {
                 token.session.session_key == session.session_key
                     && token.session.sign_in_id == session.sign_in_id
@@ -229,7 +256,8 @@ impl Authentication {
         for token in captured {
             token.revoked.store(true, Ordering::Release);
         }
-        cache.entries.retain(|key, token| {
+        cache.entries.retain(|key, entry| {
+            let token = &entry.value;
             let selected = captured.iter().any(|old| Arc::ptr_eq(old, token))
                 || (token.session.session_key == session.session_key
                     && token.session.sign_in_id == session.sign_in_id

@@ -294,6 +294,7 @@ async fn delete(
         .install_catalog(updated)
         .await
         .map_err(|error| Error::RepositorySetup(Box::new(error)))?;
+    settings::Authority::settled().await;
     Ok(Json(Deleted { organization }))
 }
 

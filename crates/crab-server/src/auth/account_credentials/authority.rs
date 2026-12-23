@@ -349,6 +349,9 @@ impl Authentication {
                 .ok_or(AuthError::CredentialIntegrity)?
                 .0
                 .phase;
+            if phase == CredentialRequestState::Revoked {
+                family.revocation_settled().await;
+            }
             return Ok(AccountCredentialRequestStatus {
                 request_id: input.request_id,
                 credential_id: id,
@@ -381,7 +384,9 @@ impl Authentication {
                 },
                 audit::CredentialRevocation::Explicit,
             )
-            .await
+            .await?;
+        family.revocation_settled().await;
+        Ok(())
     }
 
     pub(in crate::auth) async fn credential_inventory(

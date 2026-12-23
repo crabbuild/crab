@@ -1,6 +1,6 @@
 # Deployment profiles
 
-The server embeds Cellar 0.2.6. Provider, fault, restore, scale, and upgrade
+The server embeds Cellar 0.3.0. Provider, fault, restore, scale, and upgrade
 qualification remain required before release. See [the runtime contract](../CELLAR.md)
 for version-specific verification.
 
@@ -109,6 +109,10 @@ schemas; existing deployments still require their documented explicit preparatio
 | Disposable native cache | `/var/lib/crab/cells` |
 | Staging admission limit | 32 GiB, further bounded by filesystem capacity |
 | Native mutation durability | Object-storage proof before acknowledgement |
+
+Each push therefore waits for one object-storage write. For faster pushes, run
+two or more nodes with [`fleet` durability](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell),
+the default. A push then waits for a disk sync on the other nodes instead.
 
 Keep `crab-server-data` across container replacement. It preserves the peer
 identity and bucket binding; a different bucket requires a separate volume.

@@ -62,7 +62,7 @@ pub(crate) async fn synchronize_fork(
     }
 
     let cancel = server.cancellation.child_token();
-    let permit = server.acquire_transfer(&cancel).await?;
+    let permit = server.acquire_receive(&cancel).await?;
     let worker = Arc::clone(&server);
     let (send, result) = tokio::sync::oneshot::channel();
     server.receives.spawn(async move {
@@ -116,6 +116,7 @@ async fn sync_locked(
     if fork.ref_oid(&update.name).await? != update.old.map(|old| old.to_string()) {
         return Err(ReceiveError::BranchChanged);
     }
+    server.catch_up(source).await?;
     if update.old == Some(new) {
         return if source.ref_oid(&update.name).await?.as_deref() == Some(new.to_string().as_str()) {
             Ok(())
@@ -201,7 +202,7 @@ pub(crate) async fn merge_fork_head(
         .map(Arc::clone)
         .ok_or(ReceiveError::NotFound)?;
     let cancel = pull.cancel.clone();
-    let permit = server.acquire_transfer(&cancel).await?;
+    let permit = server.acquire_receive(&cancel).await?;
     let result = async {
         let old = update.old.ok_or(ReceiveError::BranchChanged)?;
         let (directory, reader, source_view) = stage_branch_pack(

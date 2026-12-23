@@ -8,6 +8,33 @@ use futures_util::{FutureExt, StreamExt, future::Shared};
 use object_store::path::Path as ObjectPath;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// How long Git requests may rely on one check of their credential.
+///
+/// Every replica must use the same limit, because a revocation waits for it.
+const CHECK_REUSE: Duration = Duration::from_secs(2);
+
+/// Wait until no replica can still rely on a check that preceded a revocation.
+///
+/// Call this after the revocation is durable and before reporting it as done.
+pub(super) async fn revocation_settled() {
+    // The margin covers clocks that run at slightly different rates.
+    tokio::time::sleep(CHECK_REUSE + CHECK_REUSE / 10).await;
+}
+
+/// A credential that passed its durable checks.
+pub(super) struct Checked<T> {
+    pub(super) value: T,
+    /// Time before the first of these checks read storage.
+    pub(super) started: Instant,
+}
+
+impl<T> Checked<T> {
+    pub(super) fn is_current(&self) -> bool {
+        self.started.elapsed() < CHECK_REUSE
+    }
+}
 
 pub(crate) struct GroupEvidence(Arc<VerifiedSession>);
 

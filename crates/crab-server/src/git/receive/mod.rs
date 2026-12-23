@@ -6,7 +6,7 @@ use std::{
 use axum::{
     Extension,
     extract::{Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use crab_git::receive_wire;
@@ -16,8 +16,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::{
-    auth::Principal, cells::repository::suggestions::SuggestionVersion, repository::Repository,
-    server::Server,
+    auth::Principal,
+    cells::repository::suggestions::SuggestionVersion,
+    repository::Repository,
+    server::{Server, webhooks},
 };
 
 pub(crate) mod batch;
@@ -27,6 +29,7 @@ mod fork_merge;
 mod fork_sync;
 mod publish;
 mod push_attribution;
+pub(crate) mod push_log;
 mod recent_pushes;
 pub(crate) use fork_sync::{merge_fork_head, synchronize_fork};
 pub(crate) use publish::file_command_committed;
@@ -43,7 +46,6 @@ pub(crate) const MAX_POINTER_DEPENDENCIES: usize = 1024;
 pub(crate) const READ_ONLY_MIRROR: &str =
     "This repository is a read-only mirror; its branches and tags follow the upstream";
 const REF_UPDATE_BUDGET: Duration = Duration::from_secs(30);
-const CONTENT_TYPE: &str = "application/x-git-receive-pack-result";
 
 type Result<T> = std::result::Result<T, ReceiveError>;
 
@@ -99,6 +101,8 @@ pub(crate) enum ReceiveError {
     BranchChanged,
     #[error("native push has a new predecessor for a previously committed request")]
     NativeRepeat(Box<publish::NativeRepeat>),
+    #[error("only a direct publication can decide this push")]
+    Direct,
     #[error("receive metadata failed")]
     Metadata(#[from] crab_metadata::error::MetadataError),
     #[error("receive storage failed")]
@@ -381,7 +385,7 @@ async fn publish_generated_objects(
     content: Option<crab_remote::prepare::PreparedContent>,
 ) -> Result<()> {
     let cancel = publication.cancellation(&server.cancellation).child_token();
-    let permit = server.acquire_transfer(&cancel).await?;
+    let permit = server.acquire_receive(&cancel).await?;
     let worker_cancel = cancel.clone();
     let worker_server = Arc::clone(&server);
     let (send, result) = tokio::sync::oneshot::channel();
@@ -605,9 +609,10 @@ impl IntoResponse for ReceiveError {
                 "Git transfers are busy; retry shortly",
             ),
             Self::Request(message) => (StatusCode::BAD_REQUEST, message),
-            Self::DefaultBranchChanged | Self::BranchChanged | Self::NativeRepeat(_) => {
-                (StatusCode::CONFLICT, "Repository changed; retry")
-            }
+            Self::DefaultBranchChanged
+            | Self::BranchChanged
+            | Self::NativeRepeat(_)
+            | Self::Direct => (StatusCode::CONFLICT, "Repository changed; retry"),
             Self::PackWrite(crab_git::pack_writer::Error::Limit) => {
                 (StatusCode::PAYLOAD_TOO_LARGE, "Receive body exceeds 2 GiB")
             }
@@ -734,11 +739,12 @@ pub(crate) async fn receive(
     check_cancelled(&server.cancellation)?;
     let internal_import = principal.import_grant().is_some();
     let cancel = server.cancellation.child_token();
-    let permit = server.acquire_git_transfer(&cancel).await?;
-    let _guard = cancel.clone().drop_guard();
+    let permit = server.acquire_receive(&cancel).await?;
+    let guard = cancel.clone().drop_guard();
     let worker_cancel = cancel.clone();
     let worker_server = Arc::clone(&server);
     let (send, result) = tokio::sync::oneshot::channel();
+    let (waiting, received) = tokio::sync::oneshot::channel();
     let span = tracing::info_span!(
         "git_receive",
         receive_id = %uuid::Uuid::now_v7(),
@@ -749,10 +755,13 @@ pub(crate) async fn receive(
     let worker = async move {
         let permit = permit;
         let work = async {
-            let mut reserved = if internal_import {
-                IMPORT_RECEIVE_INITIAL_RESERVATION
-            } else {
-                INITIAL_RECEIVE_RESERVATION
+            // Git declares the length of a small push. A streamed one can be any size.
+            let declared = http_body::Body::size_hint(request.body()).exact();
+            let mut reserved = match declared {
+                Some(size) if size > MAX_BODY => return Err(ReceiveError::TooLarge),
+                Some(size) => size,
+                None if internal_import => IMPORT_RECEIVE_INITIAL_RESERVATION,
+                None => INITIAL_RECEIVE_RESERVATION,
             };
             let directory = worker_server
                 .stage_upload(&entry, reserved, &worker_cancel)
@@ -801,6 +810,7 @@ pub(crate) async fn receive(
                 directory,
                 *body_hasher.finalize().as_bytes(),
                 internal_import,
+                waiting,
                 &worker_cancel,
             )
             .await
@@ -813,22 +823,34 @@ pub(crate) async fn receive(
                 work.await
             }
         };
-        let reusable = completed.is_ok() && !worker_cancel.is_cancelled();
-        let sent = send.send(completed);
-        if reusable && sent.is_ok() {
-            permit.finish_receive();
-        } else {
-            if let Err(Err(error)) = sent {
-                tracing::error!(error = ?error, "disconnected Git receive failed");
-            }
-            permit.release().await;
+        // Free the slot before the client can send its next push.
+        drop(permit);
+        // The reply may have started before this push committed, or its client
+        // may be gone, so no response can wake the webhook sender for it.
+        if completed.is_ok() {
+            webhooks::wake(&worker_server, &entry);
+        }
+        if let Err(Err(error)) = send.send(completed) {
+            tracing::error!(error = ?error, "disconnected Git receive failed");
         }
     };
     server.receives.spawn(worker.instrument(span));
-    let bytes = result
-        .await
-        .map_err(|_| ReceiveError::Request("Receive worker stopped"))??;
-    Ok(([("content-type", CONTENT_TYPE)], bytes).into_response())
+    let headers = HeaderMap::from_iter([(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-git-receive-pack-result"),
+    )]);
+    let completed = headers.clone();
+    let work = async move {
+        // Dropping an unfinished reply cancels its push.
+        let _guard = guard;
+        match result.await {
+            Ok(Ok(report)) => (completed, report).into_response(),
+            Ok(Err(error)) => error.into_response(),
+            Err(_) => ReceiveError::Request("Receive worker stopped").into_response(),
+        }
+    };
+    let waiting = async { received.await.is_ok() };
+    Ok(super::keepalive::reply(work, waiting, super::keepalive::DATA, headers).await)
 }
 
 fn check_cancelled(cancel: &CancellationToken) -> Result<()> {
@@ -1117,7 +1139,7 @@ async fn publish_ref(
         RefPublication::DefaultBranch { .. } => &server.cancellation,
     }
     .child_token();
-    let permit = server.acquire_transfer(&cancel).await?;
+    let permit = server.acquire_receive(&cancel).await?;
     let worker_cancel = cancel.clone();
     let worker_server = Arc::clone(&server);
     let (send, result) = tokio::sync::oneshot::channel();

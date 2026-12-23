@@ -328,7 +328,7 @@ struct StoredGitToken {
 
 #[derive(Default)]
 struct GitTokenCache {
-    entries: HashMap<Key, Arc<GitToken>>,
+    entries: HashMap<Key, state::Checked<Arc<GitToken>>>,
     capture: Arc<()>,
 }
 
@@ -339,7 +339,7 @@ pub(crate) struct Authentication {
     oidc: OnceCell<DiscoveredOidc>,
     sessions: Mutex<HashMap<Key, Arc<Session>>>,
     git_tokens: Mutex<GitTokenCache>,
-    pending_personal: Mutex<personal_tokens::PendingChecks>,
+    personal_checks: Mutex<personal_tokens::Checks>,
     state: AuthState,
     cursor_key: [u8; 32],
     webhook_key: Option<[u8; 32]>,
@@ -446,7 +446,7 @@ impl Authentication {
             oidc: OnceCell::new(),
             sessions: Mutex::new(HashMap::new()),
             git_tokens: Mutex::default(),
-            pending_personal: Mutex::default(),
+            personal_checks: Mutex::default(),
             state,
             cursor_key,
             webhook_key,

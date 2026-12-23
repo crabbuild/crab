@@ -547,9 +547,13 @@ async fn full_git_cache_never_returns_an_untracked_grant_and_reclaims_unused_ent
     {
         let mut cache = auth.git_tokens.lock().await;
         for (index, token) in retained.iter().enumerate() {
+            let checked = crate::auth::state::Checked {
+                value: token.clone(),
+                started: std::time::Instant::now(),
+            };
             cache
                 .entries
-                .insert(key(&format!("pinned-cache-{index}")), token.clone());
+                .insert(key(&format!("pinned-cache-{index}")), checked);
         }
     }
     assert!(auth.load_git_token(token_key).await.is_none());
@@ -564,12 +568,14 @@ async fn full_git_cache_never_returns_an_untracked_grant_and_reclaims_unused_ent
     drop(retained);
     let tracked = auth.load_git_token(token_key).await.unwrap();
     assert!(Arc::ptr_eq(
-        auth.git_tokens
+        &auth
+            .git_tokens
             .lock()
             .await
             .entries
             .get(&token_key)
-            .unwrap(),
+            .unwrap()
+            .value,
         &tracked
     ));
     auth.remove_git_tokens(&session).await.unwrap();

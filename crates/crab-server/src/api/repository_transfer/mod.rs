@@ -600,6 +600,7 @@ async fn decide(
             .install_catalog(published)
             .await
             .map_err(|error| Error::RepositorySetup(Box::new(error)))?;
+        settings::Authority::settled().await;
     }
     Ok(Json(result))
 }

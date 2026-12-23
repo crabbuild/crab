@@ -198,7 +198,20 @@ struct AccountGrant {
 async fn replace(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
-    Path((owner, name)): Path<(String, String)>,
+    Path(route): Path<(String, String)>,
+    input: Result<Json<Replacement>, JsonRejection>,
+) -> Response {
+    let response = replace_access(server, principal, route, input).await;
+    if response.status().is_success() {
+        crate::repository::settings::Authority::settled().await;
+    }
+    response
+}
+
+async fn replace_access(
+    server: Arc<Server>,
+    principal: Principal,
+    (owner, name): (String, String),
     input: Result<Json<Replacement>, JsonRejection>,
 ) -> Response {
     let (catalog, document) = match authorized(&server, &principal, &owner, &name).await {

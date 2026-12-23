@@ -120,6 +120,7 @@ async fn replace(
         )
         .await
         .map_err(app::repository_access_error)?;
+    crate::repository::settings::Authority::settled().await;
     let organization = record.organization.ok_or(Error::NotFound)?;
     let revision = snapshot.revision + u64::from(organization != before);
     Ok(Json(TeamAccessState {

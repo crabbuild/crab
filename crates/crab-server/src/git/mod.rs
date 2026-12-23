@@ -1,3 +1,4 @@
+mod keepalive;
 pub(crate) mod objects;
 pub(crate) mod templates;
 
@@ -11,20 +12,26 @@ use axum::{
     Extension,
     body::{Body, Bytes},
     extract::{FromRequest, Path, Query, Request, State, rejection::BytesRejection},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use crab_read::{
-    PackPlan, UploadPackRequest, native_fetch, plan_upload_pack, upload_pack_repository_options,
-    upload_pack_wire as wire,
+    PackPlan, UploadPackRequest, capsule_protocol::CapsuleRepositoryView, native_fetch,
+    plan_upload_pack, upload_pack_repository_options, upload_pack_wire as wire,
 };
-use crab_remote_git::RepositoryRefs;
+use crab_remote_git::{RemoteGitRepository, RepositoryRefs};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::io::AsyncWrite;
-use tokio_util::{io::ReaderStream, sync::CancellationToken};
+use tokio_util::{
+    io::ReaderStream,
+    sync::{CancellationToken, DropGuard},
+};
 
-use crate::{auth::Principal, server::Server};
+use crate::{
+    auth::Principal,
+    server::{Server, http::owner::Admission},
+};
 
 // HTTP response EOF delimits commands: Git's remote-curl rejects an on-wire 0002.
 // The stdio helper separately emits response-end packets for stateless-connect.
@@ -209,7 +216,7 @@ pub(crate) async fn advertise_read(
         "version 2\n",
         "agent=crab-http\n",
         "ls-refs=unborn\n",
-        "fetch=shallow filter wait-for-done\n",
+        "fetch=shallow filter wait-for-done sideband-all\n",
     ] {
         wire::write_packet(&mut bytes, line.as_bytes(), None, &cancel).await?;
     }
@@ -276,8 +283,12 @@ pub(crate) async fn upload_pack_read(
     }
     let cancel = server.cancellation.child_token();
     let guard = cancel.clone().drop_guard();
+    let epoch = request
+        .extensions()
+        .get::<Arc<Admission>>()
+        .and_then(|owner| owner.epoch_for(entry.id));
     // Bound body buffering and decompression even before the command is known.
-    // Only fetch needs a deployment-wide transfer lease.
+    // Only fetch needs a transfer slot.
     let discovery = acquire_discovery(&server).await?;
     let pinned_import = server
         .git_import
@@ -305,7 +316,7 @@ pub(crate) async fn upload_pack_read(
     }
     require_v2(&headers)?;
     let mut input = body.as_ref();
-    let request = wire::read_command_request(&mut input, &cancel)
+    let mut request = wire::read_command_request(&mut input, &cancel)
         .await?
         .ok_or(GitError::Request("Expected one Git command"))?;
     if !input.is_empty() {
@@ -314,20 +325,11 @@ pub(crate) async fn upload_pack_read(
         ));
     }
     drop(body);
-    let scoped = |refs: &RepositoryRefs| -> Result<Option<RepositoryRefs>, GitError> {
-        let Some((name, target)) = &scope else {
-            return Ok(None);
-        };
-        let reference = refs
-            .find(name)
-            .filter(|reference| reference.target == *target)
-            .ok_or(GitError::NotFound)?;
-        Ok(Some(RepositoryRefs {
-            entries: vec![reference.clone()],
-            ..RepositoryRefs::default()
-        }))
-    };
-    let mut response = Vec::new();
+    if pinned_import.is_none()
+        && let Some(epoch) = epoch
+    {
+        entry.push_log.read(&server, &entry, epoch);
+    }
     match request.command.as_str() {
         "ls-refs" => {
             let request = wire::parse_ls_refs(&request.args)?;
@@ -340,7 +342,8 @@ pub(crate) async fn upload_pack_read(
                     &current
                 }
             };
-            let scoped_refs = scoped(refs)?;
+            let scoped_refs = scoped(scope.as_ref(), refs)?;
+            let mut response = Vec::new();
             write_refs(
                 &mut response,
                 scoped_refs.as_ref().unwrap_or(refs),
@@ -355,208 +358,253 @@ pub(crate) async fn upload_pack_read(
                 .into_response())
         }
         "fetch" => {
+            // The shared parser also serves transports that do not offer this feature.
+            let arguments = request.args.len();
+            request.args.retain(|argument| argument != "sideband-all");
+            let band = (request.args.len() < arguments).then_some(1);
             let request = wire::parse_fetch(&request.args)?;
             drop(discovery);
-            let permit = server.acquire_git_transfer(&cancel).await?;
-            let (view, repository) = match pinned_import {
-                Some(capture) => capture,
-                None => {
-                    entry
-                        .open_capsule_read_repository(
-                            &server,
-                            upload_pack_repository_options()?,
-                            &cancel,
-                        )
-                        .await?
-                }
-            };
-            let classify_billing_payload = server.billing.is_some() && scope.is_none();
-            let scoped_refs = scoped(repository.refs())?;
-            let advertised = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
-            if let Some(scoped_refs) = &scoped_refs
-                && request
-                    .deepen_not
-                    .iter()
-                    .any(|name| scoped_refs.find(name).is_none())
-            {
-                return Err(crab_read::ReadError::UnauthorizedObject.into());
-            }
-            let visibility = view.git_visibility_index().await?;
-            let refs = advertised
-                .entries
-                .iter()
-                .map(|reference| reference.name.clone())
-                .collect::<Vec<_>>();
-            // A negotiation-only push has no wants to plan. Use the same
-            // scoped snapshot as fetch, never physical pack membership.
-            if request.wants.is_empty() {
-                let common = request.visible_haves(&visibility, &refs);
-                wire::write_acknowledgments(&mut response, &common, &cancel).await?;
-                return Ok((
-                    [("content-type", "application/x-git-upload-pack-result")],
-                    response,
-                )
-                    .into_response());
-            }
-            let semantic = UploadPackRequest {
-                wants: request.wants.clone(),
-                haves: request.haves.clone(),
-                shallow: request.shallow.clone(),
-                deepen: request.deepen,
-                deepen_since: request.deepen_since,
-                deepen_not: request.deepen_not.clone(),
-                deepen_relative: request.deepen_relative,
-                include_tags: request.include_tags,
-                filter: request.filter.clone(),
-            };
-            let source = match native_fetch(&repository, &visibility, &refs, &semantic, &cancel)
-                .await?
-            {
-                Some(selection) => FetchSource::Native(selection),
-                None => FetchSource::Planned(
-                    plan_upload_pack(&repository, &visibility, &refs, &semantic, &cancel).await?,
-                ),
-            };
-            if !request.done {
-                if request.wait_for_done || source.common_haves().is_empty() {
-                    wire::write_acknowledgments(&mut response, source.common_haves(), &cancel)
-                        .await?;
-                    return Ok((
-                        [("content-type", "application/x-git-upload-pack-result")],
-                        response,
-                    )
-                        .into_response());
-                }
-                wire::write_packet(&mut response, b"acknowledgments\n", None, &cancel).await?;
-                for oid in source.common_haves() {
-                    wire::write_packet(
-                        &mut response,
-                        format!("ACK {oid}\n").as_bytes(),
-                        None,
-                        &cancel,
-                    )
-                    .await?;
-                }
-                wire::write_packet(&mut response, b"ready\n", None, &cancel).await?;
-                wire::write_delimiter(&mut response, &cancel).await?;
-            }
-            if let FetchSource::Planned(plan) = &source
-                && (!plan.shallow.is_empty() || !plan.unshallow.is_empty())
-            {
-                wire::write_packet(&mut response, b"shallow-info\n", None, &cancel).await?;
-                for (name, oids) in [("shallow", &plan.shallow), ("unshallow", &plan.unshallow)] {
-                    for oid in oids {
-                        wire::write_packet(
-                            &mut response,
-                            format!("{name} {oid}\n").as_bytes(),
-                            None,
-                            &cancel,
-                        )
-                        .await?;
-                    }
-                }
-                wire::write_delimiter(&mut response, &cancel).await?;
-            }
-            // Git derives a native response's boundary while generating it, so
-            // its shallow-info and packfile lines follow generation.
-            let planned = matches!(source, FetchSource::Planned(_));
-            if planned {
-                wire::write_packet(&mut response, b"packfile\n", None, &cancel).await?;
-            }
-            let (mut writer, reader) = tokio::io::duplex(128 * 1024);
-            let transfer_cancel = cancel.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let mut packfile_started = planned;
-                let result = async {
-                    wire::write_all_cancellable(&mut writer, &response, &transfer_cancel).await?;
-                    let pack = match &source {
-                        FetchSource::Planned(plan) => {
-                            let bases = if request.thin_pack {
-                                plan.common_haves.as_slice()
-                            } else {
-                                &[]
-                            };
-                            repository
-                                .generate_pack_with_bases(&plan.object_ids, bases, &transfer_cancel)
-                                .await?
-                        }
-                        FetchSource::Native(selection) => {
-                            let pack = repository
-                                .generate_native_fetch_pack(selection, &transfer_cancel)
-                                .await?;
-                            let mut lines = Vec::new();
-                            if !pack.shallow_boundary().is_empty() {
-                                wire::write_packet(
-                                    &mut lines,
-                                    b"shallow-info\n",
-                                    None,
-                                    &transfer_cancel,
-                                )
-                                .await?;
-                                for oid in pack.shallow_boundary() {
-                                    wire::write_packet(
-                                        &mut lines,
-                                        format!("shallow {oid}\n").as_bytes(),
-                                        None,
-                                        &transfer_cancel,
-                                    )
-                                    .await?;
-                                }
-                                wire::write_delimiter(&mut lines, &transfer_cancel).await?;
-                            }
-                            wire::write_packet(&mut lines, b"packfile\n", None, &transfer_cancel)
-                                .await?;
-                            wire::write_all_cancellable(&mut writer, &lines, &transfer_cancel)
-                                .await?;
-                            packfile_started = true;
-                            pack
-                        }
-                    };
-                    pack.write_sideband(&mut writer, &transfer_cancel).await?;
-                    wire::write_flush(&mut writer, &transfer_cancel).await?;
-                    Ok::<(), GitError>(())
-                }
-                .await;
-                if result.is_err() && !transfer_cancel.is_cancelled() {
-                    // The failure sideband belongs to the packfile section.
-                    if !packfile_started {
-                        let _ =
-                            wire::write_packet(&mut writer, b"packfile\n", None, &transfer_cancel)
-                                .await;
-                    }
-                    let _ = wire::write_packet(
-                        &mut writer,
-                        b"Repository transfer failed; retry or check storage/index health\n",
-                        Some(3),
-                        &transfer_cancel,
-                    )
-                    .await;
-                    let _ = wire::write_flush(&mut writer, &transfer_cancel).await;
-                }
-            });
-            // Dropping the HTTP body cancels pack production, including while it is awaiting storage.
-            let stream = futures_util::stream::unfold(
-                (ReaderStream::new(reader), guard),
-                |(mut stream, guard)| async move {
-                    stream.next().await.map(|chunk| (chunk, (stream, guard)))
-                },
-            );
-            let mut response = (
-                [("content-type", "application/x-git-upload-pack-result")],
-                Body::from_stream(stream),
-            )
-                .into_response();
-            if classify_billing_payload {
-                response.headers_mut().insert(
-                    crate::billing::delivery::GIT_PACK_RESPONSE,
-                    axum::http::HeaderValue::from_static("1"),
-                );
-            }
-            Ok(response)
+            let headers = pack_headers(&server, scope.is_some());
+            let work = fetch(server, entry, request, band, pinned_import, scope, guard);
+            let work = async { work.await.unwrap_or_else(IntoResponse::into_response) };
+            let waiting = std::future::ready(band.is_some());
+            Ok(keepalive::reply(work, waiting, keepalive::PROGRESS, headers).await)
         }
         _ => Err(GitError::Request("Unsupported Git protocol-v2 command")),
     }
+}
+
+/// Plan one fetch and stream its pack. A `band` multiplexes the whole reply.
+async fn fetch(
+    server: Arc<Server>,
+    entry: Arc<crate::repository::Repository>,
+    request: wire::FetchRequest,
+    band: Option<u8>,
+    pinned_import: Option<(CapsuleRepositoryView, RemoteGitRepository)>,
+    scope: Option<(String, gix_hash::ObjectId)>,
+    guard: DropGuard,
+) -> Result<Response, GitError> {
+    let cancel = guard.disarm();
+    let guard = cancel.clone().drop_guard();
+    let mut response = Vec::new();
+    let permit = server.acquire_git_transfer(&cancel).await?;
+    let (view, repository) = match pinned_import {
+        Some(capture) => capture,
+        None => {
+            entry
+                .open_capsule_read_repository(&server, upload_pack_repository_options()?, &cancel)
+                .await?
+        }
+    };
+    let headers = pack_headers(&server, scope.is_some());
+    let scoped_refs = scoped(scope.as_ref(), repository.refs())?;
+    let advertised = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
+    if let Some(scoped_refs) = &scoped_refs
+        && request
+            .deepen_not
+            .iter()
+            .any(|name| scoped_refs.find(name).is_none())
+    {
+        return Err(crab_read::ReadError::UnauthorizedObject.into());
+    }
+    let visibility = view.git_visibility_index().await?;
+    let refs = advertised
+        .entries
+        .iter()
+        .map(|reference| reference.name.clone())
+        .collect::<Vec<_>>();
+    // A negotiation-only push has no wants to plan. Use the same
+    // scoped snapshot as fetch, never physical pack membership.
+    if request.wants.is_empty() {
+        let common = request.visible_haves(&visibility, &refs);
+        wire::write_acknowledgments(&mut response, &common, band, &cancel).await?;
+        return Ok((
+            [("content-type", "application/x-git-upload-pack-result")],
+            response,
+        )
+            .into_response());
+    }
+    let semantic = UploadPackRequest {
+        wants: request.wants.clone(),
+        haves: request.haves.clone(),
+        shallow: request.shallow.clone(),
+        deepen: request.deepen,
+        deepen_since: request.deepen_since,
+        deepen_not: request.deepen_not.clone(),
+        deepen_relative: request.deepen_relative,
+        include_tags: request.include_tags,
+        filter: request.filter.clone(),
+    };
+    let source = match native_fetch(&repository, &visibility, &refs, &semantic, &cancel).await? {
+        Some(selection) => FetchSource::Native(selection),
+        None => FetchSource::Planned(
+            plan_upload_pack(&repository, &visibility, &refs, &semantic, &cancel).await?,
+        ),
+    };
+    if !request.done {
+        if request.wait_for_done || source.common_haves().is_empty() {
+            wire::write_acknowledgments(&mut response, source.common_haves(), band, &cancel)
+                .await?;
+            return Ok((
+                [("content-type", "application/x-git-upload-pack-result")],
+                response,
+            )
+                .into_response());
+        }
+        wire::write_packet(&mut response, b"acknowledgments\n", band, &cancel).await?;
+        for oid in source.common_haves() {
+            wire::write_packet(
+                &mut response,
+                format!("ACK {oid}\n").as_bytes(),
+                band,
+                &cancel,
+            )
+            .await?;
+        }
+        wire::write_packet(&mut response, b"ready\n", band, &cancel).await?;
+        wire::write_delimiter(&mut response, &cancel).await?;
+    }
+    if let FetchSource::Planned(plan) = &source
+        && (!plan.shallow.is_empty() || !plan.unshallow.is_empty())
+    {
+        wire::write_packet(&mut response, b"shallow-info\n", band, &cancel).await?;
+        for (name, oids) in [("shallow", &plan.shallow), ("unshallow", &plan.unshallow)] {
+            for oid in oids {
+                wire::write_packet(
+                    &mut response,
+                    format!("{name} {oid}\n").as_bytes(),
+                    band,
+                    &cancel,
+                )
+                .await?;
+            }
+        }
+        wire::write_delimiter(&mut response, &cancel).await?;
+    }
+    // Git derives a native response's boundary while generating it, so
+    // its shallow-info and packfile lines follow generation.
+    let planned = matches!(source, FetchSource::Planned(_));
+    if planned {
+        wire::write_packet(&mut response, b"packfile\n", band, &cancel).await?;
+    }
+    let (mut writer, reader) = tokio::io::duplex(128 * 1024);
+    let transfer_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let mut packfile_started = planned;
+        let result = async {
+            wire::write_all_cancellable(&mut writer, &response, &transfer_cancel).await?;
+            // A planned reply has opened its packfile section. Other replies can
+            // carry an empty packet only when they are multiplexed throughout.
+            let quiet = if planned {
+                Some(keepalive::DATA)
+            } else {
+                band.map(|_| keepalive::PROGRESS)
+            };
+            let generated = async {
+                match &source {
+                    FetchSource::Planned(plan) => {
+                        let bases = if request.thin_pack {
+                            plan.common_haves.as_slice()
+                        } else {
+                            &[]
+                        };
+                        repository
+                            .generate_pack_with_bases(&plan.object_ids, bases, &transfer_cancel)
+                            .await
+                    }
+                    FetchSource::Native(selection) => {
+                        repository
+                            .generate_native_fetch_pack(selection, &transfer_cancel)
+                            .await
+                    }
+                }
+            };
+            let pack = keepalive::during(&mut writer, quiet, &transfer_cancel, generated).await??;
+            if !packfile_started {
+                let mut lines = Vec::new();
+                if !pack.shallow_boundary().is_empty() {
+                    wire::write_packet(&mut lines, b"shallow-info\n", band, &transfer_cancel)
+                        .await?;
+                    for oid in pack.shallow_boundary() {
+                        wire::write_packet(
+                            &mut lines,
+                            format!("shallow {oid}\n").as_bytes(),
+                            band,
+                            &transfer_cancel,
+                        )
+                        .await?;
+                    }
+                    wire::write_delimiter(&mut lines, &transfer_cancel).await?;
+                }
+                wire::write_packet(&mut lines, b"packfile\n", band, &transfer_cancel).await?;
+                wire::write_all_cancellable(&mut writer, &lines, &transfer_cancel).await?;
+                packfile_started = true;
+            }
+            drop((source, repository));
+            // A finished pack uses only disk. Let the next transfer start
+            // while a slow client downloads this one.
+            let stored = server.local_staging.charge(pack.size());
+            let _permit = stored.is_err().then_some(permit);
+            pack.write_sideband(&mut writer, &transfer_cancel).await?;
+            wire::write_flush(&mut writer, &transfer_cancel).await?;
+            Ok::<(), GitError>(())
+        }
+        .await;
+        if result.is_err() && !transfer_cancel.is_cancelled() {
+            // Unless the whole reply is multiplexed, a failure sideband
+            // belongs to the packfile section.
+            if !packfile_started && band.is_none() {
+                let _ =
+                    wire::write_packet(&mut writer, b"packfile\n", None, &transfer_cancel).await;
+            }
+            let _ = wire::write_packet(
+                &mut writer,
+                b"Repository transfer failed; retry or check storage/index health\n",
+                Some(3),
+                &transfer_cancel,
+            )
+            .await;
+            let _ = wire::write_flush(&mut writer, &transfer_cancel).await;
+        }
+    });
+    // Dropping the HTTP body cancels pack production, including while it is awaiting storage.
+    let stream = futures_util::stream::unfold(
+        (ReaderStream::new(reader), guard),
+        |(mut stream, guard)| async move { stream.next().await.map(|chunk| (chunk, (stream, guard))) },
+    );
+    Ok((headers, Body::from_stream(stream)).into_response())
+}
+
+fn scoped(
+    scope: Option<&(String, gix_hash::ObjectId)>,
+    refs: &RepositoryRefs,
+) -> Result<Option<RepositoryRefs>, GitError> {
+    let Some((name, target)) = scope else {
+        return Ok(None);
+    };
+    let reference = refs
+        .find(name)
+        .filter(|reference| reference.target == *target)
+        .ok_or(GitError::NotFound)?;
+    Ok(Some(RepositoryRefs {
+        entries: vec![reference.clone()],
+        ..RepositoryRefs::default()
+    }))
+}
+
+/// Headers of a reply that carries a pack, the only fetch reply that billing counts.
+fn pack_headers(server: &Server, scoped: bool) -> HeaderMap {
+    let mut headers = HeaderMap::from_iter([(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-git-upload-pack-result"),
+    )]);
+    if server.billing.is_some() && !scoped {
+        headers.insert(
+            crate::billing::delivery::GIT_PACK_RESPONSE,
+            HeaderValue::from_static("1"),
+        );
+    }
+    headers
 }
 
 /// How a fetch response's pack is produced.

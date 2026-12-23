@@ -241,6 +241,11 @@ impl LocalStaging {
         })
     }
 
+    /// Count a file that is already on this disk until the reservation drops.
+    pub(crate) fn charge(&self, bytes: u64) -> Result<DiskReservation, Error> {
+        self.budget.try_reserve(bytes)
+    }
+
     pub(crate) fn resize(&self, directory: &StagingDirectory, bytes: u64) -> Result<(), Error> {
         if bytes > self.budget.capacity() {
             return Err(Error::TooLarge);

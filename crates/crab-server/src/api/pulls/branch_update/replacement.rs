@@ -100,6 +100,9 @@ impl Intent {
             persist(current).await
         };
         let ttl = Duration::from_secs(300);
+        let _direct = crate::git::receive::fence::hold_refs(server, upstream)
+            .await
+            .map_err(super::super::merge::map_receive)?;
         // Fork merges, branch updates and this switch all lock upstream first.
         let mut upstream_refs = vec![pull.base_ref.clone()];
         if destination.upstream.is_none() {

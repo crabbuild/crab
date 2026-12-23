@@ -44,7 +44,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == git_publication::DecideBatch::ID
         || id == git_publication::Finish::ID
         || id == git_publication::ReserveRoot::ID
-        || id == git_publication::ReleaseRoot::ID;
+        || id == git_publication::ReleaseRoot::ID
+        || matches!(id, git_log::Append::ID | git_log::Settle::ID);
     // Check reports, pipeline runs and Git push attribution have independent
     // storage. They can commit while the discussion index is being prepared.
     let maintenance = maintenance
@@ -96,6 +97,8 @@ pub(in crate::cells) fn dispatch_mutation(
         git_publication::ReleaseRoot::ID => {
             invoke_mutation::<git_publication::ReleaseRoot>(context, input)
         }
+        git_log::Append::ID => invoke_mutation::<git_log::Append>(context, input),
+        git_log::Settle::ID => invoke_mutation::<git_log::Settle>(context, input),
         stars::Set::ID => invoke_mutation::<stars::Set>(context, input),
         <issues::transfer::Stage as Mutation>::ID => {
             invoke_mutation::<issues::transfer::Stage>(context, input)
@@ -482,6 +485,9 @@ pub(in crate::cells) fn dispatch_read(
         git_publication::ReservedRoot::ID => {
             invoke_read::<git_publication::ReservedRoot>(context, input)
         }
+        git_log::Load::ID => invoke_read::<git_log::Load>(context, input),
+        git_log::Leaf::ID => invoke_read::<git_log::Leaf>(context, input),
+        git_log::FindRequest::ID => invoke_read::<git_log::FindRequest>(context, input),
         stars::Get::ID => invoke_read::<stars::Get>(context, input),
         recent_pushes::List::ID => invoke_read::<recent_pushes::List>(context, input),
         push_attribution::Verify::ID => invoke_read::<push_attribution::Verify>(context, input),

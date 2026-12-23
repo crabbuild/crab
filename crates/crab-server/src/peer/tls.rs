@@ -146,7 +146,8 @@ impl PeerTlsClient {
         host: &str,
         port: u16,
     ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-        let stream = tokio::net::TcpStream::connect((host, port)).await?;
+        let mut stream = tokio::net::TcpStream::connect((host, port)).await?;
+        super::send_promptly(&mut stream);
         tokio_rustls::TlsConnector::from(Arc::clone(&self.config))
             .connect(self.server_name.clone(), stream)
             .await
@@ -254,7 +255,7 @@ impl axum::serve::Listener for PeerTlsListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let (stream, address) = match self.listener.accept().await {
+            let (mut stream, address) = match self.listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(error) => {
                     tracing::warn!(error = %error, "private listener accept failed");
@@ -262,6 +263,7 @@ impl axum::serve::Listener for PeerTlsListener {
                     continue;
                 }
             };
+            super::send_promptly(&mut stream);
             let stream =
                 match tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await {
                     Ok(Ok(stream)) => stream,

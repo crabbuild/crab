@@ -40,11 +40,8 @@ async fn replica(h: &Harness, host: &Host) -> (Arc<Server>, String, tokio::task:
     let repo = h.server.repositories.values()[0].clone();
     let mut server = Server::for_test(
         BTreeMap::from([((repo.config.owner.clone(), repo.config.name.clone()), repo)]).into(),
-        crate::transfer_admission::TransferAdmission::new(
-            root.store.clone(),
-            "test/grants/admission".into(),
-            4,
-        ),
+        root.store.clone(),
+        4,
     );
     server.auth = Some(auth);
     server.catalog = Some(CatalogStore::new(root));

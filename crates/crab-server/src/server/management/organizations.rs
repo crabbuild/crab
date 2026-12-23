@@ -130,6 +130,7 @@ async fn set_repository_organization(
         .install_catalog(document)
         .await
         .map_err(|source| Error::RepositorySetup(Box::new(source)))?;
+    settings::Authority::settled().await;
     Ok(Json(record))
 }
 

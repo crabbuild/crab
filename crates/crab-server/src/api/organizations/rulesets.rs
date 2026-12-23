@@ -2,7 +2,7 @@ use super::*;
 use crate::cells::organization::rulesets::{
     Entry, Get, Replace, ReplaceInput, ReplaceOutcome, Repositories, Settings,
 };
-use crate::repository::settings::{RulesetScope, with_ruleset_lease};
+use crate::repository::settings::{Authority, RulesetScope, with_ruleset_lease};
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
@@ -128,7 +128,10 @@ async fn replace(
         let _ = send.send(outcome);
     });
     match reply.await.map_err(|_| Error::MergeBusy)?? {
-        ReplaceOutcome::Saved(settings) => Ok(Json(settings)),
+        ReplaceOutcome::Saved(settings) => {
+            Authority::settled().await;
+            Ok(Json(settings))
+        }
         ReplaceOutcome::Conflict => Err(Error::Conflict),
         ReplaceOutcome::UnavailableTeam => Err(Error::Invalid("Choose an active, non-secret team")),
         ReplaceOutcome::UnavailableMember => Err(Error::Invalid(

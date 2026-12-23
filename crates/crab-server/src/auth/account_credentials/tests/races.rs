@@ -364,11 +364,8 @@ async fn s3_recovery_and_revocation_remain_available_without_the_listener() {
     let mut server = Server::for_test(
         crate::repository::catalog::RepositoryIndex::new(0, std::collections::BTreeMap::new())
             .into(),
-        crate::transfer_admission::TransferAdmission::new(
-            original.state.store.clone(),
-            format!("{}/listener-recovery-admission", original.state.prefix),
-            4,
-        ),
+        original.state.store.clone(),
+        4,
     );
     server.auth =
         Some(Authentication::new(config, h.server.catalog.as_ref().unwrap().root()).unwrap());

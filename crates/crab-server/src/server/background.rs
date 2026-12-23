@@ -59,7 +59,9 @@ pub(super) async fn sweep_git_publications(server: Arc<Server>) -> Result<()> {
                 };
                 // An active local leader still holds the plan leases. Leave its
                 // pins to that turn or the next sweep after an interrupted commit.
+                // An open push log has already recovered both and holds a pin.
                 if let Some(repo) = server.repositories.by_id(id)
+                    && repo.push_log.capture().is_none()
                     && repo.git_publication.try_lock().is_ok()
                     && let Err(error) = crate::git::receive::fence::recover_on_owner(
                         &server,
@@ -302,7 +304,7 @@ async fn poll_projection(
     // A confirmed peer can skip the durable queues as well as origin. Keep
     // recovery independent of a failed lookup, and let each operation retain
     // its own authority checks if the owner changes during this pass.
-    let local = server.local_repository_owner(repository.id).await;
+    let local = server.local_repository_owner(repository).await;
     if matches!(local, Ok(false)) {
         states.remove(&repository.id);
         return;
