@@ -170,7 +170,7 @@ struct Part<'a> {
 
 fn parts<'a>(entries: &[&'a [AcceptedRefHead]]) -> Vec<Part<'a>> {
     let mut parts = Vec::<Part<'a>>::new();
-    for heads in entries.iter().copied() {
+    for heads in entries {
         let names = heads.iter().map(|entry| entry.head.ref_name());
         let names = names.collect::<BTreeSet<_>>();
         let (shared, mut others): (Vec<_>, Vec<_>) = parts
