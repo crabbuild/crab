@@ -974,12 +974,12 @@ async fn graphql_requests_for_unknown_repositories_create_no_cell() {
     let host = fleet.start("owner", &requests).await;
     let unknown = Uuid::now_v7();
     let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    // No repository exists, so any Repository Cell belongs to the unknown ID.
+    // A listing matches whole path components, so the class is checked here.
     let stored = async || {
-        let objects = domain.run(fleet.cells.list("")).await.unwrap().unwrap();
-        let id = unknown.to_string();
-        objects
-            .iter()
-            .any(|object| object.location.as_ref().contains(&id))
+        let cells = domain.run(fleet.cells.list("cells")).await.unwrap();
+        let mut cells = cells.unwrap().into_iter();
+        cells.any(|cell| cell.location.as_ref().starts_with("cells/Repository:"))
     };
     let id = crate::github::ids::NodeId::Repository(unknown).encode();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1003,6 +1003,8 @@ async fn a_fork_replaces_its_pull_request_branch_away_from_the_upstream_owner() 
     let fleet = Fleet::new();
     let requests = Arc::new(Requests::default());
     let upstream = fleet.start("upstream", &requests).await;
+    let directory = upstream.cells.client.initialize(Address::Directory);
+    directory.await.unwrap();
     let (repo, path) = fleet.repository(&upstream).await;
     let host = fleet.start("fork", &requests.peer()).await;
     let fork = host.create_repository("fork").await.id;
