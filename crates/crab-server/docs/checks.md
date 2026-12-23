@@ -610,12 +610,13 @@ An existing repository needs its
 [Actions state prepared](#queue-a-manual-run-for-planning) first. Until then,
 updates complete without a run and the server logs a warning.
 
-Crab commits a private ref to the new commit alongside the branch. After a
-force push, a second one retains the previous tip. After
-publication, Crab plans from that exact commit even if another push has
-moved the branch.
+Crab plans from the pushed commit even if another push has moved the
+branch. If a force push or a deletion removes commits that a run still
+needs, Crab keeps them under a private ref until the last of these runs
+expires.
+
 If the definition has changed, the plan cannot be approved or the event
-does not match, Crab releases those refs without starting a job. Look
+does not match, Crab starts no job. Look
 for admitted runs under **Actions**. For other pushes,
 [read the recorded reason](#find-out-why-no-run-started). Use the push
 preview above to compare a changed digest.
@@ -921,9 +922,11 @@ a POST to the private management route
 It requires a terminal receipt and no outstanding reservations or executor
 claims. A premature request returns 409. Run detail shows `source` as
 `"retained"`, then `"deleting"` while the server verifies and removes the
-event's refs in one transaction. Retry the same route after an uncertain reply.
+event's ref. Retry the same route after an uncertain reply.
 Success and replay return 204. The run retains
-`{"expired":{"transaction":"…"}}` and its original submission receipt.
+`{"expired":{"transaction":"…"}}` and its original submission receipt. A push
+run has no ref of its own, so its `source` changes to
+`{"expired":{"transaction":null}}` at once.
 Cleanup never scans idle repositories. Git GC still applies its normal grace period.
 
 **Execution is off by default.** The queue deadline is one hour or the

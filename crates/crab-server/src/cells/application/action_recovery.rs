@@ -18,6 +18,7 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
                     queue::pull::due,
                     queue::refresh::due,
                     queue::captures::due,
+                    queue::lines::due,
                 ] {
                     if let Some(work) = due(&mut ctx)? {
                         return Ok(Some(work));

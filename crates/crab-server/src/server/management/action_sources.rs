@@ -4,12 +4,13 @@ use crate::{
         Lookup,
         cache::Collect,
         captures::Unconfirmed,
+        lines::{Removed, Unused},
         publication::{Deleted, Owned},
-        push::{Outcome, Pending, Resolve, Work},
+        push::{Pending, Resolve, Work},
         retention::{Expire, Source},
         skips::{self, Planning, Reason},
     },
-    git::receive::{ActionSource, ReceiveError, fence::Fence},
+    git::receive::{ActionSource, ReceiveError, confirm_push, fence::Fence},
     repository::Repository,
     server::Server,
 };
@@ -70,6 +71,13 @@ pub(crate) async fn run(
                 continue;
             }
             Work::Expire(key) => key,
+            Work::RemoveRoot(unused) => {
+                let line = unused.line;
+                if let Err(error) = remove_root(&server, *unused).await {
+                    tracing::warn!(%line,?error,"Actions branch root removal pending");
+                }
+                continue;
+            }
             Work::Refresh(page) => {
                 let event = page.sweep.id;
                 if let Err(error) = super::action_pulls::refresh(&server, *page).await {
@@ -219,6 +227,10 @@ async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result
                 Ok(())
             };
             change(None).await?;
+            // Other events can share what keeps the commit of a push run.
+            if run.push.is_some() {
+                return Ok(StatusCode::NO_CONTENT);
+            }
             let removal = ActionSource::removal(&repo, &run)
                 .await
                 .map_err(|error| Error::ActionSource(Box::new(error)))?;
@@ -265,6 +277,44 @@ pub(super) async fn remove(
         .await
 }
 
+// The events of a rewritten or deleted branch have all ended. An unacknowledged
+// deletion replays its own Git receipt.
+async fn remove_root(server: &Arc<Server>, unused: Unused) -> Result<()> {
+    let _permit = server
+        .maintenance_admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::CellUnavailable)?;
+    let Unused {
+        line,
+        tip,
+        transaction,
+    } = unused;
+    let repo = server
+        .repositories
+        .by_id(tip.repository)
+        .ok_or(Error::NotFound)?;
+    let failed = |error| Error::ActionSource(Box::new(error));
+    let removal = ActionSource::tip_removal(&repo, &tip, &transaction).map_err(failed)?;
+    // Drain the ref leases with ordinary receives if shutdown interrupts
+    // this worker.
+    let target = repo.clone();
+    let host = server.clone();
+    server
+        .receives
+        .spawn(async move { remove(&host, &target, removal).await })
+        .await
+        .map_err(|_| Error::CellUnavailable)?
+        .map_err(failed)?;
+    let cell = app::repository_cell(server, &repo)?;
+    let identity = app::mutation_identity()?;
+    app::command_output(
+        cell.client
+            .command::<Removed>(repo.id, identity, line)
+            .await,
+    )
+}
+
 async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
     let _permit = server
         .maintenance_admission
@@ -276,26 +326,11 @@ async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
         .repositories
         .by_id(binding.repository)
         .ok_or(Error::NotFound)?;
-    let roots = ActionSource::push_roots(&repo, &pending)
+    confirm_push(&repo, &pending.push, &pending.transaction)
         .await
         .map_err(|e| Error::ActionSource(Box::new(e)))?;
-    let cell = app::repository_cell(server, &repo)?;
-    let resolve = async |outcome| {
-        let request = Resolve {
-            event: binding.submission,
-            transaction: pending.transaction.clone(),
-            outcome,
-        };
-        app::command_output(
-            cell.client
-                .command::<Resolve>(repo.id, app::mutation_identity()?, request)
-                .await,
-        )
-    };
-    // Always confirm the durable deletion state, including after a lost reply.
-    // A stale channel item cannot race another worker's admission into cleanup.
     // An event of a former owner never starts a run for the current one.
-    let plan = if pending.deleting || repo.ownership_epoch != binding.owner_epoch {
+    let plan = if repo.ownership_epoch != binding.owner_epoch {
         Err(None)
     } else if pending.workflow.is_none() {
         Err(Some(Reason::Missing))
@@ -307,21 +342,18 @@ async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
     } else {
         plan_push(server, &repo, &pending.push).await?
     };
-    if resolve(Outcome::Planned(plan)).await? {
-        let removal = roots.deletion(&pending.transaction);
-        // Drain the ref leases with ordinary receives if shutdown interrupts
-        // this worker. An unacknowledged deletion replays its own Git receipt.
-        let target = repo.clone();
-        let host = server.clone();
-        let tx = server
-            .receives
-            .spawn(async move { remove(&host, &target, removal).await })
-            .await
-            .map_err(|_| Error::CellUnavailable)?
-            .map_err(|e| Error::ActionSource(Box::new(e)))?;
-        resolve(Outcome::Removed(tx)).await?;
-    }
-    Ok(())
+    let cell = app::repository_cell(server, &repo)?;
+    let resolve = Resolve {
+        event: binding.submission,
+        transaction: pending.transaction,
+        plan,
+    };
+    let identity = app::mutation_identity()?;
+    app::command_output(
+        cell.client
+            .command::<Resolve>(repo.id, identity, resolve)
+            .await,
+    )
 }
 
 async fn plan_push(

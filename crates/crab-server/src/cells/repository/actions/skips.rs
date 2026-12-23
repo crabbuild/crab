@@ -1,5 +1,5 @@
-//! Say why an approved event started no run. Refusal removes its pending
-//! record and private refs, so nothing else can explain a missing check.
+//! Say why an approved event started no run. A refused event leaves no other
+//! record that could explain a missing check.
 use super::*;
 use crate::actions::{
     Planned, RevisionInfo,

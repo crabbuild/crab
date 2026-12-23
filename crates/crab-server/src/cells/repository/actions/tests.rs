@@ -217,7 +217,7 @@ fn announce(ctx: &mut Transaction<'_>, repository: Uuid, commit: String) -> Resu
     let push = updated(ctx, repository, commit);
     let event = push.binding.submission;
     assert!(push::reserve(ctx, &push)?);
-    push::published(ctx, push, transaction())?;
+    push::published(ctx, push, transaction(), &BTreeMap::new())?;
     Ok(event)
 }
 
@@ -226,10 +226,14 @@ fn start(ctx: &mut Transaction<'_>, event: Uuid, plan: Plan) -> Result<()> {
         plan,
         revision: None,
     };
+    resolve(ctx, event, Ok(Box::new(planned)))
+}
+
+fn resolve(ctx: &mut Transaction<'_>, event: Uuid, plan: skips::Planning) -> Result<()> {
     let resolve = push::Resolve {
         event,
         transaction: transaction(),
-        outcome: push::Outcome::Planned(Ok(Box::new(planned))),
+        plan,
     };
     push::Resolve::execute(ctx, resolve)?;
     Ok(())
@@ -889,8 +893,8 @@ fn transferred(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     Ok(())
 }
 
-// A push and an ended run hold Git roots that a deleted repository cannot
-// remove. They wake its Cell again once somebody owns the repository.
+// A deleted repository can neither plan an event nor give up the source of an
+// ended run. Both wake its Cell again once somebody owns the repository.
 fn deleted(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     let ended = publish(ctx, repository, oid('a'), push_plan())?;
     finish(ctx, ended, "failure")?;
@@ -919,7 +923,7 @@ fn deleted(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
         assert_eq!(paused(ctx)?, !restored);
         assert_eq!(deadline(ctx)?, restored.then_some(now));
     }
-    let attempt = decide(ctx)?;
+    let attempt = decide(ctx, None, Vec::new())?;
     let published = publication::Published {
         attempt,
         epoch: 3,
@@ -958,8 +962,7 @@ fn approved(ctx: &mut Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-// A full queue refuses a push. A merge only loses its run, and holds one more
-// slot until its private refs are gone.
+// A full queue refuses a push. A merge only loses its run.
 fn overflow(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     fill(ctx, MAX_QUEUED)?;
     let push = updated(ctx, repository, oid('a'));
@@ -970,20 +973,14 @@ fn overflow(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     };
     let event = merge.binding.submission;
     assert!(push::reserve(ctx, &merge)?);
-    push::published(ctx, merge, transaction())?;
-    start(ctx, event, push_plan())?;
-    assert!(ctx.document::<Saved>(&automatic_receipt(event))?.is_none());
     assert_eq!(state(ctx)?.unwrap().queued, MAX_QUEUED + 1);
+    push::published(ctx, merge, transaction(), &BTreeMap::new())?;
+    assert_eq!(state(ctx)?.unwrap().queued, MAX_QUEUED);
+    assert_eq!(push::next(ctx)?, None);
+    assert!(lines::held(ctx)?.is_empty());
     let skips = skips::List::execute(ctx, 1)?;
     assert!(matches!(&skips[..], [skip] if skip.event == event
         && matches!(skip.reason, skips::Reason::QueueFull)));
-    let removed = push::Resolve {
-        event,
-        transaction: transaction(),
-        outcome: push::Outcome::Removed(transaction()),
-    };
-    push::Resolve::execute(ctx, removed)?;
-    assert_eq!(state(ctx)?.unwrap().queued, MAX_QUEUED);
     Ok(())
 }
 
@@ -995,12 +992,157 @@ fn unapproved(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     merge.refusable = false;
     let event = merge.binding.submission;
     assert!(push::reserve(ctx, &merge)?);
-    push::published(ctx, merge, transaction())?;
+    push::published(ctx, merge, transaction(), &BTreeMap::new())?;
     start(ctx, event, push_plan())?;
     assert!(ctx.document::<Saved>(&automatic_receipt(event))?.is_none());
     let skips = skips::List::execute(ctx, 1)?;
     assert!(matches!(&skips[..], [skip] if skip.event == event
         && matches!(skip.reason, skips::Reason::Unapproved)));
+    Ok(())
+}
+
+fn tip(repository: Uuid, reference: &str, commit: char) -> lines::Tip {
+    lines::Tip {
+        repository,
+        reference: reference.into(),
+        commit: oid(commit),
+        event: Uuid::now_v7(),
+    }
+}
+
+// Complete a publication the way its publisher or a later owner does.
+fn move_branch(
+    ctx: &mut Transaction<'_>,
+    push: Option<push::Push>,
+    kept: Vec<lines::Tip>,
+) -> Result<()> {
+    use git_publication::{Completion, Finish};
+
+    let attempt = decide(ctx, push, kept)?;
+    for completion in [
+        Completion::Materialized(attempt),
+        Completion::PinsRetired(attempt),
+        // A lost reply repeats the command.
+        Completion::PinsRetired(attempt),
+    ] {
+        Finish::execute(ctx, completion)?;
+    }
+    Ok(())
+}
+
+fn expire(ctx: &mut Transaction<'_>, run: &Run) -> Result<()> {
+    // Time stands still within one command.
+    let mut row = entry(ctx, run)?;
+    row.run.source_expires_ms = ctx.now_ms();
+    ctx.put_document(&index(run.key.run), &row)?;
+    for _ in 0..2 {
+        let request = retention::Expire {
+            run: row.run.clone(),
+            transaction: None,
+        };
+        let expired = retention::Expire::execute(ctx, request)?;
+        assert!(matches!(expired, MutationResult::Success(true)));
+    }
+    let source = &entry(ctx, run)?.source;
+    let expired = matches!(source, retention::Source::Expired { transaction: None });
+    assert!(expired);
+    Ok(())
+}
+
+// Confirm the removal of the only root that no event needs any more.
+fn remove_root(ctx: &mut Transaction<'_>, expected: &lines::Tip) -> Result<()> {
+    let now = ctx.now_ms();
+    let Some(push::Work::RemoveRoot(unused)) = lines::due(ctx)? else {
+        panic!("expected an unused root");
+    };
+    assert_eq!(
+        (&unused.tip, &unused.transaction),
+        (expected, &transaction())
+    );
+    // The Cell asks again until Git has confirmed the removal.
+    assert_eq!(lines::next(ctx)?, Some((now + 30_000, unused.line)));
+    for _ in 0..2 {
+        lines::Removed::execute(ctx, unused.line)?;
+    }
+    assert_eq!(lines::next(ctx)?, None);
+    Ok(())
+}
+
+// Two events move the branch forward and a third one rewrites it. The first
+// two share the root of the replaced tip, which the third compares with.
+fn rewritten(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let forward = |ctx: &mut Transaction<'_>, commit| {
+        let push = updated(ctx, repository, oid(commit));
+        let event = push.binding.submission;
+        move_branch(ctx, Some(push), Vec::new())?;
+        assert_eq!(lines::held(ctx)?, [BRANCH]);
+        Ok::<_, Error>(event)
+    };
+    let planned = forward(ctx, 'a')?;
+    start(ctx, planned, push_plan())?;
+    let first = finish(ctx, planned, "failure")?;
+    let skipped = forward(ctx, 'b')?;
+
+    let mut push = updated(ctx, repository, oid('c'));
+    push.origin.comparison = Some(push::Comparison::Previous);
+    let rewrite = push.binding.submission;
+    let kept = tip(repository, BRANCH, 'b');
+    move_branch(ctx, Some(push), vec![kept.clone()])?;
+    assert_eq!(lines::held(ctx)?, [BRANCH]);
+    start(ctx, rewrite, push_plan())?;
+    let third = finish(ctx, rewrite, "success")?;
+
+    // Only the last of its three events gives up the root. A new attempt takes
+    // over what the previous one held.
+    resolve(ctx, skipped, Err(None))?;
+    let second = rerun(ctx, &first, push_plan())?.unwrap();
+    finish(ctx, planned, "success")?;
+    expire(ctx, &third)?;
+    assert!(lines::held(ctx)?.is_empty());
+    assert_eq!(lines::next(ctx)?, None);
+    expire(ctx, &second)?;
+    remove_root(ctx, &kept)
+}
+
+// The approval names one branch at a time, but events of an earlier one stay.
+// The last event of a line can also end while its root is being published.
+fn abandoned(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let mut push = updated(ctx, repository, oid('a'));
+    push.reference = TOPIC.into();
+    push.refusable = false;
+    let event = push.binding.submission;
+    move_branch(ctx, Some(push), Vec::new())?;
+    let main = announce(ctx, repository, oid('b'))?;
+    let mut held = lines::held(ctx)?;
+    held.sort();
+    assert_eq!(held, [BRANCH, TOPIC]);
+
+    let topic = tip(repository, TOPIC, 'a');
+    move_branch(ctx, None, vec![topic.clone()])?;
+    assert_eq!(lines::held(ctx)?, [BRANCH]);
+    assert_eq!(lines::next(ctx)?, None);
+    resolve(ctx, event, Err(None))?;
+    remove_root(ctx, &topic)?;
+
+    resolve(ctx, main, Err(None))?;
+    assert!(lines::held(ctx)?.is_empty());
+    let unused = tip(repository, BRANCH, 'b');
+    move_branch(ctx, None, vec![unused.clone()])?;
+    remove_root(ctx, &unused)?;
+    assert!(lines::held(ctx)?.is_empty());
+    assert_eq!(state(ctx)?.unwrap().queued, 0);
+    Ok(())
+}
+
+// A publisher reads the held branches before it completes the publication of
+// a former owner, so that event has to count already.
+fn undecided(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let push = updated(ctx, repository, oid('a'));
+    decide(ctx, Some(push), Vec::new())?;
+    assert!(lines::held(ctx)?.is_empty());
+    let recovery = git_publication::GetPending::execute(ctx, ())?;
+    let admission = git_publication::Admit::execute(ctx, ())?;
+    assert_eq!([recovery.held, admission.held], [[BRANCH], [BRANCH]]);
     Ok(())
 }
 
@@ -1175,28 +1317,37 @@ fn recovered(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     Ok(())
 }
 
-fn decide(ctx: &mut Transaction<'_>) -> Result<Uuid> {
-    use git_publication::{Decide, Decision, Head, Update};
+fn decide(
+    ctx: &mut Transaction<'_>,
+    push: Option<push::Push>,
+    kept: Vec<lines::Tip>,
+) -> Result<Uuid> {
+    use crab_coordination::write_coordinator::CoordinatedCapsulePublication;
+    use git_publication::{Decide, Decision, Update};
 
     let attempt = Uuid::now_v7();
     let decision = Decision {
         attempt,
         epoch: ctx.owner_epoch()?,
         placement: 1,
-        update: Update::Head(Head {
-            expected: "0".repeat(64),
-            branch: BRANCH.into(),
-            oid: oid('a'),
+        update: Update::Capsule(CoordinatedCapsulePublication {
+            base_root_digest: "0".repeat(64),
+            transaction_id: transaction(),
+            activation_id: "1".repeat(64),
+            run_hash: "2".repeat(64),
+            run_size: 1,
         }),
         materialized: false,
         policy: None,
-        push: None,
+        push: push.map(Box::new),
+        kept,
         billing_owner: None,
         billing_acknowledged_at_ms: None,
         billing_sequence: None,
         billing_activation: None,
     };
-    Decide::execute(ctx, (decision, None))?;
+    let decided = Decide::execute(ctx, (decision, None))?;
+    assert!(matches!(decided, MutationResult::Success(true)));
     Ok(attempt)
 }
 
@@ -1215,7 +1366,7 @@ fn released(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
         check_due(ctx)?;
         assert_eq!(captures::next(ctx)?, Some((now + wait, id)));
     }
-    let attempt = decide(ctx)?;
+    let attempt = decide(ctx, None, Vec::new())?;
     assert!(!settle(ctx, &binding, false)?);
     assert_eq!(state(ctx)?.unwrap().queued, 1);
     for completion in [
@@ -1254,6 +1405,9 @@ pub(in crate::cells::repository) enum Case {
     Approved,
     Overflow,
     Unapproved,
+    Rewritten,
+    Abandoned,
+    Undecided,
 }
 
 impl Case {
@@ -1310,6 +1464,9 @@ impl Mutation for Exercise {
             Case::Approved => approved(ctx)?,
             Case::Overflow => overflow(ctx, repository)?,
             Case::Unapproved => unapproved(ctx, repository)?,
+            Case::Rewritten => rewritten(ctx, repository)?,
+            Case::Abandoned => abandoned(ctx, repository)?,
+            Case::Undecided => undecided(ctx, repository)?,
         }
         // Discard the runs before their alarm can deliver them.
         Ok(MutationResult::Rejected(()))
@@ -1332,6 +1489,34 @@ impl Mutation for SetQueue {
             None => assert!(ctx.delete_document(STATE)?),
         }
         Ok(MutationResult::Success(()))
+    }
+}
+
+/// Stands for an event of a branch that an earlier approval trusted.
+pub(crate) struct Rely;
+
+impl Mutation for Rely {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 65_515;
+    type Input = String;
+    type Output = Uuid;
+
+    fn execute(ctx: &mut Transaction<'_>, branch: String) -> Result<MutationResult<Uuid>> {
+        Ok(MutationResult::Success(lines::enter(ctx, &branch)?))
+    }
+}
+
+/// Ends the event that `Rely` stands for.
+pub(crate) struct Settle;
+
+impl Mutation for Settle {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 65_511;
+    type Input = Uuid;
+    type Output = ();
+
+    fn execute(ctx: &mut Transaction<'_>, line: Uuid) -> Result<MutationResult<()>> {
+        Ok(MutationResult::Success(lines::leave(ctx, line)?))
     }
 }
 
@@ -1470,6 +1655,21 @@ async fn a_merge_loses_only_its_run_when_the_queue_is_full() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merge_loses_only_its_run_without_an_approval() {
     exercise(Case::Unapproved).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_of_a_rewritten_branch_share_one_root_until_the_last_one_ends() {
+    exercise(Case::Rewritten).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_goes_once_no_event_of_its_branch_is_left() {
+    exercise(Case::Abandoned).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undecided_push_event_already_holds_its_branch() {
+    exercise(Case::Undecided).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

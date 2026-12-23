@@ -235,16 +235,23 @@ async fn prepare_update(
     Arc<crab_remote_git::RemoteGitRuntime>,
     crab_remote::publication::PublicationLeases,
 ) {
-    prepare_updates(layout, directory, content, &[ref_name], new).await
+    prepare_updates(
+        layout,
+        directory,
+        content,
+        &[(ref_name, new)],
+        Default::default(),
+    )
+    .await
 }
 
-/// Prepares one publication that moves every ref to the same commit.
+/// Prepares one publication of several refs.
 async fn prepare_updates(
     layout: &crab_storage::StoreLayout<crab_storage::Store>,
     directory: &std::path::Path,
     content: Option<PreparedContent>,
-    ref_names: &[&str],
-    new: Option<gix_hash::ObjectId>,
+    updates: &[(&str, Option<gix_hash::ObjectId>)],
+    retained_tips: std::collections::BTreeMap<String, String>,
 ) -> (
     crab_remote::prepare::Prepared,
     crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -255,7 +262,7 @@ async fn prepare_updates(
     let leases = crab_remote::publication::acquire_leases(
         layout.store(),
         layout,
-        ref_names.iter().map(|name| (*name).to_owned()),
+        updates.iter().map(|(name, _)| (*name).to_owned()),
         crab_remote::publication::LeaseOptions::renewing(std::time::Duration::from_secs(60)),
         &cancel,
     )
@@ -287,24 +294,28 @@ async fn prepare_updates(
         )
         .await
         .unwrap();
-    let incoming = if let Some(oid) = new {
-        let mut revisions = format!("{oid}\n");
+    // Like Git, send an empty body to delete refs.
+    let mut pack = Vec::new();
+    let mut requested = updates
+        .iter()
+        .filter(|(name, _)| !retained_tips.contains_key(*name));
+    if requested.any(|(_, new)| new.is_some()) {
+        let mut revisions = String::new();
+        for new in updates.iter().filter_map(|(_, new)| *new) {
+            revisions.push_str(&format!("{new}\n"));
+        }
         for old in view.refs().values() {
             revisions.push_str(&format!("^{old}\n"));
         }
-        let pack = git_input(
+        pack = git_input(
             directory,
             &["pack-objects", "--stdout", "--revs"],
             revisions.as_bytes(),
         );
-        let incoming = directory.join("incoming.pack");
-        std::fs::write(&incoming, pack).unwrap();
-        Some(std::io::BufReader::new(
-            std::fs::File::open(incoming).unwrap(),
-        ))
-    } else {
-        None
-    };
+    }
+    let incoming = directory.join("incoming.pack");
+    std::fs::write(&incoming, pack).unwrap();
+    let incoming = std::io::BufReader::new(std::fs::File::open(incoming).unwrap());
     let limits = crab_git::incoming_pack::ReceiveLimits {
         max_pack_bytes: LIMIT,
         max_objects: 1024,
@@ -316,16 +327,16 @@ async fn prepare_updates(
         repository,
         view.git_visibility_index().await.unwrap(),
         crab_git::incoming_pack::ScratchSpace::new(directory, limits),
-        incoming,
-        ref_names
+        Some(incoming),
+        updates
             .iter()
-            .map(|name| crab_git::receive_plan::RefUpdate {
+            .map(|(name, new)| crab_git::receive_plan::RefUpdate {
                 name: (*name).to_owned(),
                 old: view
                     .refs()
                     .get(*name)
                     .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).unwrap()),
-                new,
+                new: *new,
             })
             .collect(),
         std::collections::BTreeMap::new(),
@@ -333,6 +344,7 @@ async fn prepare_updates(
         crab_remote::prepare::Options {
             inspect_visible_tip: None,
             subtree: None,
+            retained_tips,
             layout: layout.clone(),
             graph: crab_git::receive_plan::GraphLimits {
                 max_ref_updates: 16,

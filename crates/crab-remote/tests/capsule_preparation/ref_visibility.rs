@@ -325,29 +325,48 @@ async fn moved_tag_extends_its_own_closure_instead_of_walking_history() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_a_created_ref_can_be_left_out_of_a_prepared_publication() {
+async fn a_retained_tip_is_created_only_after_its_ref_stops_reaching_it() {
     let (layout, _) = layout().await;
     let directory = tempfile::tempdir().unwrap();
+    let commit_file = |message| {
+        git(
+            directory.path(),
+            &["commit", "--allow-empty", "-m", message],
+        );
+        let tip = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"])).unwrap();
+        gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap()
+    };
     git(directory.path(), &["init", "-b", "main"]);
-    git(
+    let first = commit_file("first");
+    for name in ["refs/heads/main", "refs/heads/deleted", "refs/tags/moved"] {
+        publish(&layout, directory.path(), name).await;
+    }
+    let second = commit_file("second");
+    let conditions = [
+        ("refs/kept/main", "refs/heads/main"),
+        ("refs/kept/deleted", "refs/heads/deleted"),
+        ("refs/kept/moved", "refs/tags/moved"),
+        // A condition can only leave out a created ref.
+        ("refs/heads/main", "refs/heads/main"),
+    ];
+    let (prepared, view, runtime, leases) = prepare_updates(
+        &layout,
         directory.path(),
-        &["commit", "--allow-empty", "-m", "first"],
-    );
-    publish(&layout, directory.path(), "refs/heads/main").await;
-    git(
-        directory.path(),
-        &["commit", "--allow-empty", "-m", "second"],
-    );
-    let tip = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"])).unwrap();
-    let old = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD^"])).unwrap();
-    let names = ["refs/heads/main", "refs/heads/kept", "refs/heads/omitted"];
-    let new = gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap();
-    let (prepared, view, runtime, leases) =
-        prepare_updates(&layout, directory.path(), None, &names, Some(new)).await;
-    let prepared = prepared
-        .without_created_ref("refs/heads/omitted")
-        .without_created_ref("refs/heads/main");
-    let planned = prepared.plan().refs().keys().cloned().collect::<Vec<_>>();
+        None,
+        &[
+            ("refs/heads/main", Some(second)),
+            ("refs/heads/deleted", None),
+            ("refs/tags/moved", Some(second)),
+            ("refs/kept/main", Some(first)),
+            ("refs/kept/deleted", Some(first)),
+            ("refs/kept/moved", Some(first)),
+        ],
+        conditions
+            .map(|(name, reference)| (name.to_owned(), reference.to_owned()))
+            .into(),
+    )
+    .await;
+    let planned = prepared.plan().refs().clone();
     commit(prepared, view, runtime, leases).await;
 
     let root = crab_write::capsule_protocol::open_root(&layout)
@@ -360,28 +379,55 @@ async fn only_a_created_ref_can_be_left_out_of_a_prepared_publication() {
     let view = crab_read::capsule_protocol::open_git_view_from_root(&layout, root, limits)
         .await
         .unwrap();
-    let expected = ["refs/heads/kept", "refs/heads/main"];
-    let published = view.refs().iter().map(|(name, oid)| (name.as_str(), oid));
-    let tip = tip.trim().to_owned();
-    assert_eq!(planned, expected);
+    let expected = [
+        ("refs/heads/main", second),
+        ("refs/kept/deleted", first),
+        ("refs/kept/moved", first),
+        ("refs/tags/moved", second),
+    ];
+    let published = view
+        .refs()
+        .iter()
+        .map(|(name, oid)| (name.as_str(), oid.clone()));
     assert_eq!(
-        published.collect::<Vec<_>>(),
-        expected.map(|name| (name, &tip))
+        planned,
+        expected.map(|(name, oid)| (name.into(), oid)).into()
     );
     assert_eq!(
-        (
-            committed_evidence(&layout, "refs/heads/main").await,
-            committed_evidence(&layout, "refs/heads/kept").await,
-        ),
-        (
-            (
-                false,
-                Some(old.trim().to_owned()),
-                objects(directory.path(), &["HEAD", "^HEAD^"]),
-            ),
-            (true, None, objects(directory.path(), &["HEAD"])),
-        ),
-        "the other refs keep the evidence they had",
+        published.collect::<Vec<_>>(),
+        expected.map(|(name, oid)| (name, oid.to_string()))
+    );
+    assert_eq!(
+        committed_evidence(&layout, "refs/kept/moved").await,
+        (true, None, objects(directory.path(), &["HEAD^"])),
+        "a retained tip stores its own complete list",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_without_a_pack_retains_the_tip_of_its_ref() {
+    let (layout, _) = layout().await;
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "-b", "main"]);
+    let [deleted, kept] = ["refs/heads/deleted", "refs/kept/deleted"];
+    for name in ["refs/heads/main", deleted] {
+        git(directory.path(), &["commit", "--allow-empty", "-m", name]);
+        publish(&layout, directory.path(), name).await;
+    }
+    let tip = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"])).unwrap();
+    let tip = gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap();
+    let (prepared, view, runtime, leases) = prepare_updates(
+        &layout,
+        directory.path(),
+        None,
+        &[(deleted, None), (kept, Some(tip))],
+        [(kept.to_owned(), deleted.to_owned())].into(),
+    )
+    .await;
+    commit(prepared, view, runtime, leases).await;
+    assert_eq!(
+        committed_evidence(&layout, kept).await,
+        (true, None, objects(directory.path(), &["HEAD"])),
     );
 }
 

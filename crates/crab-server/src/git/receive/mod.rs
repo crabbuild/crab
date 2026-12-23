@@ -29,7 +29,7 @@ mod fork_sync;
 mod publish;
 mod push_attribution;
 mod recent_pushes;
-pub(crate) use action_push::requested_edits;
+pub(crate) use action_push::{confirm_push, requested_edits};
 pub(crate) use fork_sync::{merge_fork_head, synchronize_fork};
 pub(crate) use publish::file_command_committed;
 pub(crate) use publish::{ActionSource, repository_options};

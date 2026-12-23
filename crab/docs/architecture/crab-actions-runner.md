@@ -561,13 +561,18 @@ hold references to that capture; a rerun reuses it while retained. Validate the
 namespace against receive, advertisement, GC and native read consumers.
 The server's shared ref mutation policy rejects writes to the event tree
 and its ancestors, including deletions. Sibling names such as
-`refs/crab/actions/events-other` remain available. The server publishes
-one `source` root for manual dispatch, opted-in branch pushes and private
-test merges for approved PR openings and updates. Crab reads the workflow
-definition from that commit as well, so it needs no second root.
-A force push to an opted-in branch also retains the previous tip under
-`before`, so garbage collection cannot remove the comparison. After a
-fast-forward the new commit still reaches the previous tip.
+`refs/crab/actions/events-other` remain available. The server creates as few
+of these roots as it can:
+
+| Event | What keeps its commit |
+| --- | --- |
+| Manual run | A `source` root |
+| Approved PR opening or update | A `source` root at the private test merge |
+| Push to an opted-in branch | The branch. If it is rewritten or deleted, one `before` root at its previous tip keeps the commits of all its events |
+
+Crab reads the workflow definition from the same commit. A root is expensive:
+it stores the object list of its whole history, and each later ref capture
+lists its head object even after its deletion.
 Merge queue events still need capture.
 Hosted Git filters the event tree from both upload
 and receive advertisements. Fetch uses the same filtered roots for native
@@ -577,10 +582,11 @@ Projected ref rows omit the same namespace. Direct storage, SDK access,
 other read surfaces and the complete GC lifecycle still need verification.
 Internal root publication must not recursively trigger another workflow.
 
-For a server-mediated push, reserve capture intent before publication and include
-its source and any previous-tip roots in the same receipt-bound Capsule ref
-transaction as the user ref update. Shared write/ref/GC fences protect the
-transition; preserve acknowledgement of the user's original ref commands.
+For a server-mediated push, reserve the event before publication. A publication
+that rewrites or deletes a branch with events creates the previous-tip root in
+the same receipt-bound Capsule ref transaction as the user ref update. Shared
+write/ref/GC fences protect the transition; preserve acknowledgement of the
+user's original ref commands.
 
 For PR/manual/queue events, hold the existing source read-retention and ref/policy
 leases until capture-root publication is proven, then commit/admit the event.
@@ -4569,7 +4575,7 @@ for 30 days after admission. A bounded worker and the private
 freeze a finished manual run with no outstanding charges, verify its
 original publication, and remove the ref in one fenced transaction.
 Retries recover the deletion receipt. The submission identity stays
-permanent. Only the latest attempt owns cleanup of the shared Git roots.
+permanent. Only the latest attempt owns cleanup of the shared source.
 A rerun disarms the old alarm in the admission transaction. When that
 attempt finishes, it schedules cleanup at the original deadline. The
 worker records a retry before handing off deletion, so a dropped delivery
@@ -4836,7 +4842,7 @@ The [Repository mutation](../../../crates/crab-server/src/cells/repository/actio
 checks retirement, retained source, authority and the expected attempt
 before archiving the terminal row and queuing the original plan together.
 The new attempt uses its own ActionRun, executor receipts, logs and artifacts.
-Expiry stays with the latest attempt and covers the shared Git roots.
+Expiry stays with the latest attempt and covers the shared source.
 The browser saves the rerun UUID per account, repository, run and attempt
 in tab session storage. It clears the ID only after matching the returned
 repository, run and next attempt. A reload never sends a request on its own.
@@ -4909,15 +4915,27 @@ opt in through an expiring signed approval. Every publication that moves
 the branch is captured, including a merge by hand, auto-merge or the
 queue. Only imports and mirror syncs are not. The publication decision
 reserves one queue slot. The immutable Git plan and full ref determine
-the event ID. All private roots accompany the public update in a single
-Capsule transaction. After workflow identity tracking, retiring the
+the event ID. After workflow identity tracking, retiring the
 publication pins records the planning task under the same Repository
 transaction. A lost wake retries after 30 seconds. Each planning attempt
-checks the receipt, reads the retained snapshot and discovers workflows
+checks the receipt, reads the pushed commit and discovers workflows
 within the normal Git read budgets. Idle repositories incur no additional
-object-store polling. A rejected plan enters durable cleanup before a
-second Git transaction removes all event roots. Only a confirmed removal
-releases the reservation. Admitted runs use ordinary source expiry.
+object-store polling. A rejected plan releases the reservation at once.
+Admitted runs use ordinary source expiry.
+
+A push event needs no private root while its branch reaches its commit.
+The Repository Cell counts the pending events and retained runs of each
+branch as one [line](../../../crates/crab-server/src/cells/repository/actions/lines.rs).
+A publication that rewrites or deletes a branch with a line creates one
+root at the previous tip in its own Capsule transaction. That closes the
+line, and the next event starts another. A worker removes the root after the
+last event of its line has ended and the retention of its runs is over.
+
+A publisher reads the list of these branches before it takes its leases. Only
+the server that owns the Repository Cell can publish. Until it does, no event
+can join another branch than the approved one, so that branch always counts as
+listed. The planner creates the root only if the new commits do not reach the
+previous tip. A root that no event needs is removed again.
 
 A full queue refuses a Git push or file edit before Crab stores its pack,
 and its author sees the reason. The decision checks the queue and the
@@ -4925,8 +4943,8 @@ approval again. A refusal there releases the garbage collection pins of the
 publication. Its author only learns that the push could not finish and sees
 the reason on a retry. Other commands store their result before they publish,
 so a refusal would leave a merge that nobody can finish. Neither check stops
-them. If the queue is full, the event records `queue_full` and holds one
-extra slot until its private refs are gone.
+them. If the queue is full, the event records `queue_full` and gives its slot
+back.
 
 A repository from before native Actions needs its state prepared by an
 operator. Until then, updates of the approved branch complete without an
@@ -4941,25 +4959,24 @@ had one skipped job. Four idle seconds made no requests.
 
 | Merged into | GET (range subset) | HEAD | PUT | LIST | DELETE | Bytes read | Bytes written |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Another branch | 335 (148) | 19 | 58 | 20 | 2 | 402,140 | 37,277 |
-| The approved branch | 560 (279) | 25 | 67 | 25 | 2 | 712,127 | 43,365 |
+| Another branch | 316 (145) | 19 | 58 | 20 | 2 | 374,701 | 37,299 |
+| The approved branch | 514 (271) | 25 | 58 | 24 | 2 | 656,468 | 39,696 |
 
 Each merge into the approved branch may use at most 2,048 combined GETs and
 HEADs, 160 PUTs, 64 LISTs and 16 DELETEs until its run has ended.
 
-Each event also stores the complete object list of its commit, as every new
-branch does. That takes about 24 bytes per object. One commit pushed onto a
-local history of 9,005 objects wrote a capsule of 229,296 bytes, or 410,058
-with separate definition and previous-tip roots. At ten million objects
-every event would write about 240 MB. Repositories of that size need a
-different design first.
+Creating a ref stores the complete object list of its commit, about 24 bytes
+per object. A push event creates none. One commit pushed to the approved
+branch, onto a local history of 9,005 objects, wrote a capsule of 8,960
+bytes. With a private root per event it took 229,296 bytes. Pull request
+events, queue candidates and manual runs still create a root each. At ten
+million objects every one of them would write about 240 MB. Repositories of
+that size need a different design for them first.
 
-Each replacement leases one more private name, because only the received
-commits show whether it is a rewrite. A rewrite publishes that ref and can
-retain the old history for the life of the capture. New branch creation
-reuses the verified graph to record the first previously visible parent or
-an empty tree for a root. No additional object reads are needed to identify
-the boundary.
+A rewrite can retain the old history until the last run of the old line
+expires. New branch creation reuses the verified graph to record the first
+previously visible parent or an empty tree for a root. No additional object
+reads are needed to identify the boundary.
 
 Only matching branches with `paths` or `paths-ignore` spend a comparison
 budget. Per planning attempt the limits are 512 storage requests, 64 MiB
@@ -5218,9 +5235,13 @@ output readers on this profile still need qualification.
   revocation.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
-- Stop storing a complete object list per event. An event shares almost its
-  whole history with a branch, but it must survive a rewrite or deletion of
-  that branch.
+- Stop storing a complete object list per PR event, queue candidate and
+  manual run. Push events rely on their branch instead. A created ref cannot
+  store a delta to its branch, because readers use the first ref by name whose
+  list contains the tip as its base.
+- Remove the head objects of deleted refs. Each stays in storage, and every
+  ref capture lists it. The checkpoint caches at most 16,384 heads and 8 MiB.
+  This changes a released storage protocol.
 - Add settings mutation, policy/definition re-evaluation and
   expiration/collection. A transfer or deletion fences the former owner's
   runs, but queued ones hold their slots until the queue deadline.

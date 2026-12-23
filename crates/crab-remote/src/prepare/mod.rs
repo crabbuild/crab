@@ -93,6 +93,13 @@ pub struct Options<P> {
     /// Inspect this tip's changed paths even if it already has a visibility proof.
     pub inspect_visible_tip: Option<ObjectId>,
     pub subtree: Option<receive_plan::SubtreeObserver>,
+    /// Created refs that are only needed if this publication rewrites or
+    /// deletes another ref, as the created name and the other name.
+    ///
+    /// Every created ref stores the complete object list of its history. The
+    /// plan drops these before building a list if the other ref still reaches
+    /// what it reached before.
+    pub retained_tips: BTreeMap<String, String>,
 }
 
 /// Validated ref edits and immutable pack/visibility preparation.
@@ -635,22 +642,6 @@ impl Prepared {
         &self.plan
     }
 
-    /// Leave out a ref that this publication would create.
-    ///
-    /// Every created ref stores the complete object list of its history. The
-    /// caller must know that another ref of this publication reaches the same
-    /// objects.
-    #[must_use]
-    pub fn without_created_ref(mut self, name: &str) -> Self {
-        let created = |update: &RefUpdate| update.name == name && update.old.is_none();
-        if let Some(index) = self.updates.iter().position(created) {
-            self.updates.remove(index);
-            self.visibility.remove(name);
-            self.plan.omit_created_ref(name);
-        }
-        self
-    }
-
     /// Return the normalized pack identity, when this mutation introduces objects.
     #[must_use]
     pub fn pack_binding(&self) -> Option<PackBinding> {
@@ -1124,7 +1115,7 @@ pub async fn prepare_capsule_with_commit_observer(
     visibility: GitVisibilityIndex,
     space: ScratchSpace,
     input: Option<BufReader<File>>,
-    updates: Vec<RefUpdate>,
+    mut updates: Vec<RefUpdate>,
     visibility_bases: BTreeMap<String, (String, ObjectId)>,
     cancel: &CancellationToken,
     options: Options<impl Fn(&str) -> RefPolicy + Send + 'static>,
@@ -1142,8 +1133,12 @@ pub async fn prepare_capsule_with_commit_observer(
             let incoming = match input {
                 None => IncomingPack::empty(&space)?,
                 Some(mut input) => {
+                    // A client that only deletes refs sends no pack. It does
+                    // not know of the tips that this publication retains.
                     if input.fill_buf()?.is_empty()
-                        && updates.iter().all(|update| update.new.is_none())
+                        && updates.iter().all(|update| {
+                            update.new.is_none() || options.retained_tips.contains_key(&update.name)
+                        })
                     {
                         IncomingPack::empty(&space)?
                     } else {
@@ -1160,11 +1155,12 @@ pub async fn prepare_capsule_with_commit_observer(
             let (plan, visibility) = plan_refs(
                 &incoming,
                 base,
-                &updates,
+                &mut updates,
                 &visibility_bases,
                 source,
                 &options.policy,
                 options.graph,
+                &options.retained_tips,
                 &mut commit_observer,
                 cancel,
             )?;
@@ -1253,7 +1249,7 @@ pub async fn plan_verified(
     repository: RemoteGitRepository,
     visibility: GitVisibilityIndex,
     received: receive_plan::VerifiedObjects,
-    updates: Vec<RefUpdate>,
+    mut updates: Vec<RefUpdate>,
     cancel: &CancellationToken,
     options: Options<impl Fn(&str) -> RefPolicy + Send + 'static>,
 ) -> Result<(ValidatedRefUpdates, BTreeMap<String, GitVisibilityEdit>)> {
@@ -1267,11 +1263,12 @@ pub async fn plan_verified(
             plan_refs(
                 &received,
                 base,
-                &updates,
+                &mut updates,
                 &BTreeMap::new(),
                 source,
                 &options.policy,
                 options.graph,
+                &options.retained_tips,
                 &mut None,
                 cancel,
             )
@@ -1367,18 +1364,29 @@ async fn with_source<T: Send + 'static>(
 fn plan_refs<R: receive_plan::Received>(
     incoming: &R,
     base: &BTreeMap<String, ObjectId>,
-    updates: &[RefUpdate],
+    updates: &mut Vec<RefUpdate>,
     visibility_bases: &BTreeMap<String, (String, ObjectId)>,
     source: &mut Source<'_>,
     policy: &impl Fn(&str) -> RefPolicy,
     graph: GraphLimits,
+    retained_tips: &BTreeMap<String, String>,
     commit_observer: &mut Option<(String, Box<receive_plan::CommitObserver<'static>>)>,
     cancel: &CancellationToken,
 ) -> Result<(ValidatedRefUpdates, BTreeMap<String, GitVisibilityEdit>)> {
     let started = Instant::now();
-    let plan = receive_plan::validate(incoming, base, updates, policy, source, graph, || {
+    let mut plan = receive_plan::validate(incoming, base, updates, policy, source, graph, || {
         cancel.is_cancelled()
     })?;
+    updates.retain(|update| {
+        let unneeded = update.old.is_none()
+            && retained_tips.get(&update.name).is_some_and(|other| {
+                plan.refs().contains_key(other) && !plan.rewritten_refs().contains(other)
+            });
+        if unneeded {
+            plan.omit_created_ref(&update.name);
+        }
+        !unneeded
+    });
     tracing::info!(
         phase = "graph",
         objects = incoming.objects().count(),
@@ -1389,7 +1397,7 @@ fn plan_refs<R: receive_plan::Received>(
     let started = Instant::now();
     let mut visibility = BTreeMap::new();
     let mut count = 0usize;
-    for update in updates {
+    for update in updates.iter() {
         let Some(new) = update.new else {
             continue;
         };

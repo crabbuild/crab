@@ -50,6 +50,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == actions::reports::Report::ID
         || id == actions::retention::Expire::ID
         || id == actions::push::Resolve::ID
+        || id == actions::lines::Removed::ID
         || id == actions::queue::Request::ID
         || id == actions::pull::Resolve::ID
         || id == actions::refresh::Advance::ID
@@ -405,12 +406,17 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::queue::Request::ID => invoke_mutation::<actions::queue::Request>(context, input),
         actions::pull::Resolve::ID => invoke_mutation::<actions::pull::Resolve>(context, input),
         actions::push::Resolve::ID => invoke_mutation::<actions::push::Resolve>(context, input),
+        actions::lines::Removed::ID => invoke_mutation::<actions::lines::Removed>(context, input),
         actions::Prepare::ID => invoke_mutation::<actions::Prepare>(context, input),
         actions::Reserve::ID => invoke_mutation::<actions::Reserve>(context, input),
         #[cfg(test)]
         actions::tests::Exercise::ID => invoke_mutation::<actions::tests::Exercise>(context, input),
         #[cfg(test)]
         actions::tests::SetQueue::ID => invoke_mutation::<actions::tests::SetQueue>(context, input),
+        #[cfg(test)]
+        actions::tests::Rely::ID => invoke_mutation::<actions::tests::Rely>(context, input),
+        #[cfg(test)]
+        actions::tests::Settle::ID => invoke_mutation::<actions::tests::Settle>(context, input),
         #[cfg(test)]
         actions::skips::Exercise::ID => invoke_mutation::<actions::skips::Exercise>(context, input),
         actions::rerun::Rerun::ID => invoke_mutation::<actions::rerun::Rerun>(context, input),

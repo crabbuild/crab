@@ -1,4 +1,4 @@
-use crate::cells::repository::actions::tests::SetQueue;
+use crate::cells::repository::actions::tests::{Rely, SetQueue, Settle};
 use crate::tests::{git, http::Harness};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
@@ -903,10 +903,10 @@ jobs:
         retained.receipt(&repo).await.unwrap().unwrap(),
         accepted["run"]["source_transaction"]
     );
+    let source = |event: &str| format!("{}/{event}/source", crate::git::ACTIONS_EVENTS);
+    let root = source(&event.to_string());
     let view = repo.open_view().await.unwrap();
-    for name in retained.names() {
-        assert_eq!(view.refs().get(&name), Some(&commit));
-    }
+    assert_eq!(view.refs().get(&root), Some(&commit));
     assert_eq!(
         dispatch(body.clone()).await.json::<Value>().await.unwrap(),
         accepted
@@ -942,9 +942,7 @@ jobs:
     eprintln!("replayed expiration {replay:?}");
     assert_eq!(replay.puts + replay.deletes, 0);
     let view = repo.open_view().await.unwrap();
-    for name in retained.names() {
-        assert!(!view.refs().contains_key(&name));
-    }
+    assert!(!view.refs().contains_key(&root));
     let expired = h.json(&detail, &alice).await;
     assert!(expired["source"]["expired"]["transaction"].is_string());
     let rerun_path = format!("{detail}/rerun");
@@ -991,15 +989,8 @@ jobs:
     .await
     .unwrap();
     let view = repo.open_view().await.unwrap();
-    let roots = crate::git::receive::ActionSource::capture(
-        &repo,
-        serde_json::from_value(skipped["run"]["event"].clone()).unwrap(),
-        skipped["run"]["commit"].as_str().unwrap(),
-    )
-    .unwrap();
-    for name in roots.names() {
-        assert!(!view.refs().contains_key(&name));
-    }
+    let root = source(skipped["run"]["event"].as_str().unwrap());
+    assert!(!view.refs().contains_key(&root));
     let mut members = h.server.repositories.values()[0].config.members.clone();
     members[0].access = crate::RepositoryAccess::Read;
     members[1].access = crate::RepositoryAccess::Admin;
@@ -1894,15 +1885,7 @@ jobs:
         .unwrap();
         assert!(remaining.is_none(), "reservation left for {branch}");
         assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]), "{branch}");
-        assert!(
-            !repo
-                .open_view()
-                .await
-                .unwrap()
-                .refs()
-                .keys()
-                .any(|name| crate::git::actions_event_ref(name))
-        );
+        assert!(kept_commits(&repo).await.is_empty());
     }
     git::success(path, &["switch", "-c", "feature", &root]).await;
     std::fs::write(path.join("proposal"), "head").unwrap();
@@ -1919,21 +1902,12 @@ jobs:
     assert_eq!(first.origin.base_oid, base);
     // Lose the worker after Git commit but before admission. Only the
     // scheduled alarm knows the prepared SHA. A late original hint must
-    // neither start another run nor delete the admitted private roots.
+    // neither start another run nor delete the admitted private root.
     let mut interrupted = first.clone();
     interrupted.interrupt_after_capture = true;
     deliver(Work::Pull(interrupted)).await;
-    let captured = repo
-        .open_view()
-        .await
-        .unwrap()
-        .refs()
-        .iter()
-        .filter(|(name, _)| crate::git::actions_event_ref(name))
-        .map(|(_, oid)| oid.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(captured.len(), 2);
-    assert_eq!(captured[0], captured[1]);
+    let captured = kept_commits(&repo).await;
+    assert_eq!(captured.len(), 1);
     assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]));
     let worker = tokio::spawn(crate::server::management::action_sources::run(
         h.server.clone(),
@@ -1991,13 +1965,8 @@ jobs:
     let refs = repo.open_view().await.unwrap();
     assert_eq!(refs.refs()["refs/heads/main"], base);
     assert_eq!(refs.refs()["refs/heads/feature"], head);
-    assert!(
-        !refs
-            .refs()
-            .keys()
-            .any(|name| crate::git::actions_event_ref(name))
-    );
     drop(refs);
+    assert!(kept_commits(&repo).await.is_empty());
     let costs = std::mem::take(&mut *origin.requests.lock().unwrap());
     eprintln!("Actions pull trial {costs:?}");
     assert!(
@@ -2298,17 +2267,8 @@ jobs:
         assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
         let checks = format!("/api/repos/team/private/commits/{commit}/check-runs");
         let response: Value = if automatic {
-            let view = repo.open_view().await.unwrap();
-            let tx = &view.visible_ref_transactions()["refs/heads/main"];
-            let roots = view
-                .visible_ref_transactions()
-                .iter()
-                .filter(|(name, id)| crate::git::actions_event_ref(name) && *id == tx)
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            // The new commit of a fast-forward also keeps the previous tip.
-            assert_eq!(roots.len(), 1);
-            assert_eq!(view.refs()[&roots[0]], commit);
+            // The branch itself keeps the commit of a fast-forward.
+            assert!(kept_commits(&repo).await.is_empty());
             if worker.is_none() {
                 // Drop the first wake to prove that progress does not require
                 // an HTTP dispatch or another push after a lost worker hint.
@@ -2333,12 +2293,9 @@ jobs:
                 ));
             }
             if matches!(message, "changed" | "ignored") {
+                let skipped = "/api/repos/team/private/actions/skipped";
                 tokio::time::timeout(Duration::from_secs(60), async {
-                    loop {
-                        let view = repo.open_view().await.unwrap();
-                        if roots.iter().all(|r| !view.refs().contains_key(r)) {
-                            break;
-                        }
+                    while h.json(skipped, &alice).await["events"][0]["commit"] != commit {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
                 })
@@ -3175,12 +3132,18 @@ async fn remote_host(
     store: crab_storage::Store,
     keys: &std::path::Path,
     push: String,
-    pull: String,
+    pull: impl Into<Option<String>>,
 ) -> Harness {
     use crate::tests::actions::signed;
     use ed25519_dalek::SigningKey;
 
     let dir = keys.to_owned();
+    // An approval of pushes alone has no second plan.
+    let (plan, push) = match pull.into() {
+        Some(pull) => (pull, Some(push)),
+        None => (push, None),
+    };
+    let pulls = push.is_some();
     Harness::with_executor(store, move |repo, epoch| crate::ActionsExecutorConfig {
         placement: crate::ActionsPlacement::Remote,
         ..signed(
@@ -3188,10 +3151,10 @@ async fn remote_host(
             &SigningKey::from_bytes(&rand::random()),
             &SigningKey::from_bytes(&rand::random()),
             json!({
-                "repository":repo,"owner_epoch":epoch,"plan_digest":pull,
+                "repository":repo,"owner_epoch":epoch,"plan_digest":plan,
                 "trusted_branch":{"reference":"refs/heads/main","path":CI,
                     "on_push":true,"push_plan_digest":push,
-                    "on_pull_request":true,"include_updates":true},
+                    "on_pull_request":pulls,"include_updates":pulls},
                 "image":format!("sha256:{}","5".repeat(64)),
                 "fence_image":format!("sha256:{}","6".repeat(64)),
                 "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
@@ -3229,7 +3192,9 @@ impl Checkout {
     }
 
     async fn push(&self, branch: &str) {
-        assert!(self.try_push(branch).await.status.success());
+        let push = self.try_push(branch).await;
+        let answer = String::from_utf8_lossy(&push.stderr);
+        assert!(push.status.success(), "{branch}: {answer}");
     }
 
     async fn try_push(&self, branch: &str) -> std::process::Output {
@@ -3280,7 +3245,7 @@ impl Checkout {
     }
 }
 
-// Crab refuses to rewrite the default branch without such a rule.
+// Crab refuses to rewrite a branch without such a rule.
 async fn allow_rewrites(h: &Harness, alice: &str) {
     h.write(
         Method::PUT,
@@ -3288,7 +3253,7 @@ async fn allow_rewrites(h: &Harness, alice: &str) {
         alice,
         json!({"expected_version":0,"rulesets":[{
             "id":uuid::Uuid::now_v7(), "name":"Allow the test rewind",
-            "target":"branch", "enforcement":"active", "include":["main"], "exclude":[],
+            "target":"branch", "enforcement":"active", "include":["~ALL"], "exclude":[],
             "restrict_creations":false, "restrict_deletions":false, "require_pull_request":false,
             "required_approvals":0, "required_code_owner_reviews":false, "required_checks":[],
             "required_integrations":[], "force_pushes":"allow"
@@ -3365,9 +3330,11 @@ async fn automatic_run_reruns_the_commit_and_plan_of_its_event() {
     let first = ended(&h, &alice, 1).await["run"].take();
     assert_eq!(first["commit"], commit);
 
-    // A later push must not change what the retained event runs again.
-    checkout.commit("later", "later").await;
-    checkout.push("main").await;
+    // A later push must not change what the retained event runs again. This
+    // one also takes the commit off its branch.
+    allow_rewrites(&h, &alice).await;
+    checkout.git(&["commit", "--amend", "-m", "later"]).await;
+    checkout.push("+main").await;
     ended(&h, &alice, 2).await;
     let detail = format!("{RUNS}/{}", first["key"]["run"].as_str().unwrap());
     let request = json!({"submission_id":uuid::Uuid::now_v7(),"expected_attempt":1});
@@ -3388,6 +3355,8 @@ async fn automatic_run_reruns_the_commit_and_plan_of_its_event() {
     }
     let earlier = h.json(&format!("{detail}?attempt=1"), &alice).await;
     assert_eq!(earlier["run"], first);
+    let kept = kept_commits(&h.server.repositories.values()[0]).await;
+    assert_eq!(kept, [commit]);
     close_with_worker(h, worker).await;
 }
 
@@ -3440,17 +3409,19 @@ async fn a_run_over_the_check_limit_cannot_be_rerun() {
     close_with_worker(h, worker).await;
 }
 
-// The private refs that events and runs hold, with their targets.
-async fn event_refs(repo: &crate::repository::Repository) -> Vec<(String, String)> {
+// The commits that the private refs of events and runs keep, in order.
+async fn kept_commits(repo: &crate::repository::Repository) -> Vec<String> {
     let view = repo.open_ref_view().await.unwrap();
     let refs = view.refs().iter();
-    refs.filter(|(name, _)| name.starts_with(crate::git::ACTIONS_EVENTS))
-        .map(|(name, oid)| (name.clone(), oid.clone()))
-        .collect()
+    let refs = refs.filter(|(name, _)| name.starts_with(crate::git::ACTIONS_EVENTS));
+    let mut commits = refs.map(|(_, oid)| oid.clone()).collect::<Vec<_>>();
+    commits.sort();
+    commits
 }
 
-// The former owner leaves two unplanned events and an ended run. None of them
-// can start, but each holds private refs that only the new owner can remove.
+// The former owner leaves three unplanned events and an ended run. None of them
+// can start, but only the new owner can remove their private refs: the previous
+// tip of the branch and the source of the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
     use std::{sync::Arc, time::Duration};
@@ -3462,8 +3433,12 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
     let alice = h.login().await;
     let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
     let workflow = "on: [push, pull_request, workflow_dispatch]\npermissions: {}\njobs:\n  ci:\n    if: false\n    runs-on: ubuntu-latest\n    steps: [{run: exit}]\n";
-    let commit = checkout.commit(CI, workflow).await;
+    checkout.commit(CI, workflow).await;
     checkout.push("main").await;
+    allow_rewrites(&h, &alice).await;
+    checkout.git(&["commit", "--amend", "-m", "again"]).await;
+    let commit = checkout.git(&["rev-parse", "HEAD"]).await;
+    checkout.push("+main").await;
     checkout.git(&["switch", "-c", "topic"]).await;
     checkout.commit("topic", "first").await;
     checkout.push("topic").await;
@@ -3481,9 +3456,9 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
 
     let held = async |h: &Harness| {
         let repo = h.server.repositories.by_id(id).unwrap();
-        !event_refs(&repo).await.is_empty()
+        kept_commits(&repo).await.len()
     };
-    assert!(held(&h).await);
+    assert_eq!(held(&h).await, 2);
     let epoch = h.server.repositories.by_id(id).unwrap().ownership_epoch;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -3512,7 +3487,7 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
     assert!(!host.installed(&run));
     let worker = start_output_worker(&mut h);
     tokio::time::timeout(Duration::from_secs(90), async {
-        while held(&h).await {
+        while held(&h).await > 0 {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
@@ -3564,7 +3539,7 @@ async fn a_deleted_repository_removes_its_private_refs_once_it_is_restored() {
     assert_eq!(sent.status(), StatusCode::ACCEPTED);
     let wait = Duration::from_secs(90);
     let first = timeout(wait, requests.recv()).await.unwrap().unwrap();
-    assert!(!event_refs(&repo).await.is_empty());
+    assert!(!kept_commits(&repo).await.is_empty());
 
     let deletion = organizations::delete(&h, &alice, &repo).await;
     let (forward, items) = tokio::sync::mpsc::channel(1);
@@ -3577,7 +3552,7 @@ async fn a_deleted_repository_removes_its_private_refs_once_it_is_restored() {
         }
     };
     timeout(wait, quiet).await.unwrap();
-    assert!(!event_refs(&repo).await.is_empty());
+    assert!(!kept_commits(&repo).await.is_empty());
 
     let path = format!(
         "/api/organizations/{organization}/deleted-repositories/{}",
@@ -3587,7 +3562,7 @@ async fn a_deleted_repository_removes_its_private_refs_once_it_is_restored() {
     let restored = h.write(Method::PUT, &path, &alice, restore).await;
     restored.error_for_status().unwrap();
     timeout(wait, async {
-        while !event_refs(&repo).await.is_empty() {
+        while !kept_commits(&repo).await.is_empty() {
             if let Ok(item) = timeout(Duration::from_millis(200), requests.recv()).await {
                 forward.send(item.unwrap()).await.unwrap();
             }
@@ -4025,8 +4000,7 @@ async fn a_merged_fork_runs_the_push_workflow_of_its_upstream() {
 }
 
 // Storage fails once the merge is decided. A retry or the next push publishes
-// it with its private refs. The pull request then has to recognize a receipt
-// that names more refs than its own.
+// it, and its event has to follow exactly once.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_merge_completes_and_runs_its_push_workflow_once() {
     let (store, fail) = crate::git::receive::fault_plan_intent();
@@ -4055,48 +4029,45 @@ async fn an_interrupted_merge_completes_and_runs_its_push_workflow_once() {
     site.close().await;
 }
 
-// Every root stores the object list of its whole history. Only a rewrite drops
-// a commit that the comparison still needs. This one removes `app/file`, which
-// the new history does not show.
+// Every private ref stores the object list of its whole history and slows down
+// later requests. The branch keeps the commits of its events until a rewrite or
+// a deletion takes some away. This rewrite removes `app/file`, which the new
+// history does not show.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_a_rewritten_branch_keeps_a_root_for_its_previous_tip() {
+async fn push_events_need_a_private_ref_only_when_their_branch_loses_commits() {
     let keys = tempfile::tempdir().unwrap();
     // No plan has these digests, so this policy observes events and runs none.
     let mut h = remote_host(memory(), keys.path(), "b".repeat(64), "a".repeat(64)).await;
     let alice = h.login().await;
     let repo = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
     let workflow = "on: {push: {paths: [app/**]}}\npermissions: {}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps: [{run: exit}]\n";
+    let id = h.server.repositories.values()[0].id;
+    let kept = async |h: &Harness| kept_commits(&h.server.repositories.by_id(id).unwrap()).await;
     let first = repo.commit(CI, workflow).await;
     repo.push("main").await;
     std::fs::create_dir(repo.dir.path().join("app")).unwrap();
     let second = repo.commit("app/file", "app").await;
     repo.push("main").await;
+    assert!(kept(&h).await.is_empty());
     allow_rewrites(&h, &alice).await;
     repo.git(&["reset", "--hard", &first]).await;
     let third = repo.commit("notes", "notes").await;
     repo.push("+main").await;
-
-    let id = h.server.repositories.values()[0].id;
-    let roots = async |h: &Harness| {
-        let refs = event_refs(&h.server.repositories.by_id(id).unwrap()).await;
-        let kinds = refs.into_iter().map(|(name, oid)| {
-            let (_, kind) = name.rsplit_once('/').unwrap();
-            (kind.to_owned(), oid)
-        });
-        kinds.collect::<std::collections::BTreeSet<_>>()
-    };
-    let expected = [
-        ("source", &first),
-        ("source", &second),
-        ("source", &third),
-        ("before", &second),
-    ];
-    let expected = expected.map(|(kind, oid)| (kind.to_owned(), oid.clone()));
-    assert_eq!(roots(&h).await, expected.into());
+    assert_eq!(kept(&h).await, [second.clone()]);
+    repo.git(&["branch", "trunk", &first]).await;
+    repo.push("trunk").await;
+    let path = "/api/repos/team/private/settings/default-branch";
+    let trunk = json!({"name":"trunk","expected_head":"refs/heads/main","expected_oid":first});
+    let changed = h.write(Method::PATCH, path, &alice, trunk).await;
+    changed.error_for_status().unwrap();
+    repo.push(":main").await;
+    let mut lost = [second.clone(), third.clone()];
+    lost.sort();
+    assert_eq!(kept(&h).await, lost);
 
     let worker = start_output_worker(&mut h);
     let settled = async {
-        while !roots(&h).await.is_empty() {
+        while !kept(&h).await.is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     };
@@ -4115,27 +4086,116 @@ async fn only_a_rewritten_branch_keeps_a_root_for_its_previous_tip() {
     close_with_worker(h, worker).await;
 }
 
+// Events of a branch can outlast the approval that named it. A push can also
+// rewrite such branches together with others, which need no private ref.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_push_keeps_the_previous_tip_of_every_branch_that_has_events() {
+    let site = Merging::new(memory()).await;
+    allow_rewrites(&site.h, &site.alice).await;
+    let checkout = &site.checkout;
+    let mut lost = vec![site.first.clone()];
+    let mut lines = Vec::new();
+    let branches = ["main", "other", "release", "staging"];
+    for branch in branches {
+        if branch != "main" {
+            checkout.git(&["switch", "-c", branch, &site.first]).await;
+            let commit = checkout.commit(branch, branch).await;
+            checkout.push(branch).await;
+            if branch != "other" {
+                let reference = format!("refs/heads/{branch}");
+                lines.push(site.command::<Rely>(reference).await);
+                lost.push(commit);
+            }
+        }
+        checkout.git(&["commit", "--amend", "-m", "again"]).await;
+    }
+    lost.sort();
+    let push = ["push", "--force", &checkout.remote].into_iter();
+    let push = push.chain(branches).collect::<Vec<_>>();
+    assert!(git::with_http_token(checkout.dir.path(), &checkout.token, &push).await);
+    let repo = site.h.server.repositories.values()[0].clone();
+    assert_eq!(kept_commits(&repo).await, lost);
+
+    // The ended runs of the trusted branch still retain its previous tip.
+    ended(&site.h, &site.alice, 2).await;
+    for line in lines {
+        site.command::<Settle>(line).await;
+    }
+    let settled = async {
+        while kept_commits(&repo).await != [site.first.clone()] {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), settled)
+        .await
+        .unwrap();
+    site.close().await;
+}
+
+// Without pull request events, pushes of other branches share a publication
+// decision. It could not hand over a private ref, so this one has to stay out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewrite_that_could_share_its_decision_keeps_the_previous_tip() {
+    let keys = tempfile::tempdir().unwrap();
+    let h = remote_host(memory(), keys.path(), "b".repeat(64), None).await;
+    let alice = h.login().await;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    allow_rewrites(&h, &alice).await;
+    checkout.commit("main", "main").await;
+    checkout.push("main").await;
+    checkout.git(&["switch", "-c", "release"]).await;
+    let first = checkout.commit("release", "release").await;
+    checkout.push("release").await;
+    let repo = h.server.repositories.values()[0].clone();
+    let cell = h.server.cells().unwrap().repository(repo.id).unwrap();
+    let request = crate::app::mutation_identity().unwrap();
+    let release = "refs/heads/release".to_owned();
+    let relied = cell.client.command::<Rely>(&cell.target, request, release);
+    relied.await.unwrap();
+    checkout.git(&["commit", "--amend", "-m", "again"]).await;
+    checkout.push("+release").await;
+    assert_eq!(kept_commits(&repo).await, [first]);
+    h.close().await;
+}
+
 // A pull request can offer the trusted branch to a release. Updating its head
-// changes the trusted branch, and a replay has to find the same commit.
+// changes the trusted branch. A rebase also creates a private ref for the
+// previous tip, so its receipt names more refs than the request. A retry after
+// a failure and a replay have to find the same commit nevertheless.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_branch_update_runs_the_push_workflow_and_replays_its_commit() {
-    let site = Merging::new(memory()).await;
+    let (store, fail) = crate::git::receive::fault_plan_intent();
+    let site = Merging::new(store).await;
+    allow_rewrites(&site.h, &site.alice).await;
     let checkout = &site.checkout;
-    checkout.git(&["switch", "-c", "release"]).await;
-    checkout.commit("release", "release").await;
+    checkout.git(&["branch", "release"]).await;
     checkout.push("release").await;
-    checkout.git(&["switch", "main"]).await;
-    checkout.commit("next", "next").await;
+    let next = checkout.commit("next", "next").await;
     checkout.push("main").await;
     ended(&site.h, &site.alice, 2).await;
+    checkout.git(&["switch", "release"]).await;
     let input = json!({"request_id":uuid::Uuid::now_v7(),"title":"Release","body":"",
         "base_ref":"refs/heads/release","head_ref":"refs/heads/main"});
     let pull = site.write(Method::POST, PULLS, &input).await["number"].take();
     let path = format!("{PULLS}/{pull}/update-branch");
-    let input = site.h.json(&path, &site.alice).await["update"].take();
-    let updated = site.write(Method::POST, &path, &input).await;
-    site.pushed(3, &updated["commit"]).await;
-    assert_eq!(site.write(Method::POST, &path, &input).await, updated);
+    for (runs, method) in [(3, "rebase"), (4, "merge_commit")] {
+        checkout.commit(method, method).await;
+        checkout.push("release").await;
+        let mut input = site.h.json(&path, &site.alice).await["update"].take();
+        input["method"] = json!(method);
+        fail(true);
+        let sent = site
+            .h
+            .write(Method::POST, &path, &site.alice, input.clone());
+        let failed = sent.await.status();
+        fail(false);
+        assert!(failed.is_server_error());
+        let updated = site.write(Method::POST, &path, &input).await;
+        site.pushed(runs, &updated["commit"]).await;
+        assert_eq!(site.write(Method::POST, &path, &input).await, updated);
+    }
+    let kept = kept_commits(&site.h.server.repositories.values()[0]).await;
+    assert_eq!(kept, [next]);
     site.close().await;
 }
 
@@ -4212,14 +4272,13 @@ async fn a_push_refused_at_its_decision_does_not_block_garbage_collection() {
     site.close().await;
 }
 
-// Nobody could finish a merge that its own run refuses. It takes one slot more
-// than the limit until its private refs are gone.
+// Nobody could finish a merge that its own run refuses, so the merge completes
+// and only loses that run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_queue_only_skips_the_run_of_a_merge() {
     let site = Merging::new(memory()).await;
     let pull = site.propose("topic", &site.first).await;
     ended(&site.h, &site.alice, 2).await;
-    let repo = site.h.server.repositories.values()[0].clone();
     site.command::<SetQueue>(Some(100)).await;
     let request = site.request(&pull, "merge_commit").await;
     let commit = site.merge(&pull, &request).await;
@@ -4227,8 +4286,7 @@ async fn a_full_queue_only_skips_the_run_of_a_merge() {
         loop {
             let path = "/api/repos/team/private/actions/skipped";
             let event = site.h.json(path, &site.alice).await["events"][0].take();
-            let refs = event_refs(&repo).await;
-            if event.is_object() && refs.iter().all(|(_, oid)| commit != *oid) {
+            if event.is_object() {
                 return event;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

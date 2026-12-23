@@ -1348,6 +1348,7 @@ async fn exercise_group(recover: bool) {
             update: cell::Update::Capsule(prepared.coordinated_publication().unwrap()),
             materialized: false,
             push: None,
+            kept: Vec::new(),
             billing_owner: None,
             billing_acknowledged_at_ms: None,
             billing_sequence: None,
@@ -1655,6 +1656,12 @@ async fn exercise_group(recover: bool) {
             Some(format!("{i:040x}"))
         );
     }
+    let refused = async |second| {
+        let request = crate::app::mutation_identity().unwrap();
+        let members = vec![member(0), second];
+        let decided = client.command::<cell::DecideBatch>(repo.id, request, members);
+        decided.await.is_err()
+    };
     // Isolate each violation from the others, including when there are no hints.
     for (plan, edit, mismatched_id) in [(1, 0, false), (0, 1, false), (2, 1, true)] {
         let mut second = member(1);
@@ -1668,17 +1675,18 @@ async fn exercise_group(recover: bool) {
         if !mismatched_id && let cell::Update::Capsule(capsule) = &mut second.decision.update {
             capsule.transaction_id = second.transaction.id().unwrap();
         }
-        assert!(
-            client
-                .command::<cell::DecideBatch>(
-                    repo.id,
-                    crate::app::mutation_identity().unwrap(),
-                    vec![member(0), second],
-                )
-                .await
-                .is_err()
-        );
+        assert!(refused(second).await);
     }
+    // The events that rely on a kept tip have to learn about its root.
+    let mut keeping = member(1);
+    keeping.hints = Default::default();
+    keeping.decision.kept = vec![crate::cells::repository::actions::lines::Tip {
+        repository: repo.id,
+        reference: "refs/heads/topic-2".into(),
+        commit: format!("{:040x}", 12),
+        event: Uuid::now_v7(),
+    }];
+    assert!(refused(keeping).await);
     assert!(pending().await.is_empty());
     fixtures::close(&server).await;
 }

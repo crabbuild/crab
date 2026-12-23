@@ -145,6 +145,7 @@ pub(super) async fn verify_checkpoint_receipt(
         materialized: false,
         policy: None,
         push: None,
+        kept: Vec::new(),
         billing_owner: None,
         billing_acknowledged_at_ms: None,
         billing_sequence: None,

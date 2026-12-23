@@ -31,6 +31,7 @@ pub(crate) struct Admission {
     pub(crate) protections: Option<super::BranchProtectionSettings>,
     pub(crate) rulesets: super::rulesets::Rulesets,
     pub(crate) recent: Vec<String>,
+    pub(crate) held: Vec<String>,
 }
 
 pub(crate) struct Admit;
@@ -43,9 +44,11 @@ impl Read for Admit {
 
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
         let (protections, rulesets) = super::rulesets::GetRefPolicy::execute(context, ())?;
+        let decisions = pending(context)?;
         Ok(Admission {
             epoch: context.owner_epoch()?,
-            pending: !pending(context)?.is_empty(),
+            pending: !decisions.is_empty(),
+            held: held(context, &decisions)?,
             cleanup: context.document(CLEANUP)?,
             protections,
             rulesets,
@@ -80,6 +83,9 @@ pub(crate) struct Decision {
     pub(crate) policy: Option<PolicyVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) push: Option<Box<super::actions::push::Push>>,
+    /// Previous tips that this publication keeps under a private root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) kept: Vec<super::actions::lines::Tip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) billing_owner: Option<BillingOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +94,14 @@ pub(crate) struct Decision {
     pub(crate) billing_sequence: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) billing_activation: Option<String>,
+}
+
+impl Decision {
+    // Only pin retirement hands these over. Every faster completion must
+    // refuse them, or the event or the private root would be lost.
+    fn concerns_actions(&self) -> bool {
+        self.push.is_some() || !self.kept.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -200,7 +214,7 @@ impl Mutation for DecideBatch {
                 || !refs.insert(reference)
                 || decision.epoch != batch[0].decision.epoch
                 || decision.placement != batch[0].decision.placement
-                || decision.push.is_some()
+                || decision.concerns_actions()
                 || decision.billing_owner.is_some()
                 || !attempts.insert(decision.attempt)
                 || hints.attribution.as_ref().is_some_and(|hint| {
@@ -237,6 +251,15 @@ fn pending(context: &Transaction<'_>) -> Result<Vec<Decision>> {
         Some(Pending::Batch(batch)) if (2..=MAX_BATCH).contains(&batch.len()) => Ok(batch),
         Some(Pending::Batch(_)) => Err(Error::Invalid("invalid pending Git batch")),
     }
+}
+
+// The branches whose previous tip a rewrite or a deletion must keep. Recovery
+// completes a pending push event only after its caller has read these.
+fn held(context: &Transaction<'_>, pending: &[Decision]) -> Result<Vec<String>> {
+    let mut held = super::actions::lines::held(context)?;
+    let events = pending.iter().filter_map(|decision| decision.push.as_ref());
+    held.extend(events.map(|push| push.reference.clone()));
+    Ok(held)
 }
 
 fn save(context: &Transaction<'_>, members: &[Decision]) -> Result<()> {
@@ -298,13 +321,13 @@ fn decide(
     // that make refs visible are forbidden until the command succeeds.
     if let [decision] = members.as_slice() {
         let capsule = matches!(decision.update, Update::Capsule(_));
-        if let Some(push) = &decision.push {
-            if !capsule {
-                return Err(Error::RequestConflict);
-            }
-            if !super::actions::push::reserve(context, push)? {
-                return Ok(MutationResult::Rejected(false));
-            }
+        if decision.concerns_actions() && !capsule {
+            return Err(Error::RequestConflict);
+        }
+        if let Some(push) = &decision.push
+            && !super::actions::push::reserve(context, push)?
+        {
+            return Ok(MutationResult::Rejected(false));
         }
         if let Some(changes) = changes.filter(|_| capsule) {
             super::actions::refresh::capture(context, decision.attempt, changes)?;
@@ -383,8 +406,7 @@ impl Mutation for Finish {
                 };
                 if !members.iter().map(|m| m.attempt).eq(attempts)
                     || members.iter().any(|m| {
-                        // Only pin retirement hands a push event to Actions.
-                        m.push.is_some() || m.billing_owner.is_some() || m.materialized
+                        m.concerns_actions() || m.billing_owner.is_some() || m.materialized
                     })
                 {
                     return Err(Error::Invalid("mismatched Git publication completion"));
@@ -436,21 +458,21 @@ impl Mutation for Finish {
                     .iter()
                     .position(|p| p.attempt == attempt && p.materialized)
                 {
+                    use super::actions::{lines, push, refresh};
                     // The same decision also fences recovery after the public
-                    // ref commit. Hand off its roots once, after identity tracking.
+                    // ref commit. Hand off its event once, after identity tracking.
                     let retired = members.remove(index);
                     if let Update::Capsule(capsule) = retired.update {
-                        super::actions::refresh::published(
-                            context,
-                            attempt,
-                            &capsule.transaction_id,
-                        )?;
-                        if let Some(push) = retired.push {
-                            super::actions::push::published(
-                                context,
-                                *push,
-                                capsule.transaction_id,
-                            )?;
+                        let transaction = capsule.transaction_id;
+                        refresh::published(context, attempt, &transaction)?;
+                        // Earlier events rely on the replaced tip. The new one
+                        // starts another line and only compares with that tip.
+                        let closed = lines::close(context, &transaction, retired.kept)?;
+                        if let Some(event) = retired.push {
+                            push::published(context, *event, transaction, &closed)?;
+                        }
+                        for line in closed.into_values() {
+                            lines::leave(context, line)?;
                         }
                     }
                     save(context, &members)?;
@@ -542,6 +564,7 @@ impl Read for Get {
 pub(crate) struct Recovery {
     pub(crate) pending: Vec<Decision>,
     pub(crate) cleanup: Option<Cleanup>,
+    pub(crate) held: Vec<String>,
 }
 
 pub(crate) struct GetPending;
@@ -553,8 +576,10 @@ impl Read for GetPending {
     type Output = Recovery;
 
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
+        let pending = pending(context)?;
         Ok(Recovery {
-            pending: pending(context)?,
+            held: held(context, &pending)?,
+            pending,
             cleanup: context.document(CLEANUP)?,
         })
     }

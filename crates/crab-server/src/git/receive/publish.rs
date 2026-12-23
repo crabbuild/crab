@@ -23,6 +23,7 @@ use super::{
 use crate::{
     auth::Principal,
     cells::repository::{
+        actions::lines::Tip,
         collaboration::links::{commits, keywords},
         git_publication::Head,
     },
@@ -198,7 +199,7 @@ enum Recovery {
 
 struct PublishAttempt<'a> {
     batch: Option<super::batch::Candidate<'a>>,
-    capture: Option<ActionSource>,
+    tips: Vec<(Tip, crab_git::receive_plan::RefUpdate)>,
     fence: Option<Fence>,
     directory: Arc<crate::local_disk::StagingDirectory>,
     plan_id: Option<String>,
@@ -591,8 +592,12 @@ async fn run_request(
     } else {
         None
     };
+    let relied_on = fence.as_ref().map_or_else(Vec::new, |fence| {
+        super::action_push::relied_on(server, &entry, &fence.held, &request.updates)
+    });
     let plan_id = input.plan_id.clone().or_else(|| {
-        if sends_publication_webhook(server, principal, &entry, &request.updates)
+        if !relied_on.is_empty()
+            || sends_publication_webhook(server, principal, &entry, &request.updates)
             || tracks_issue_closures(server, principal, &request.updates)
             || super::push_attribution::tracks(server, principal, &request.updates)
         {
@@ -607,9 +612,10 @@ async fn run_request(
             None
         }
     });
-    let mut capture = None;
-    if let (Some(fence), Some(plan)) = (&mut fence, plan_id.as_deref())
-        && let Some(push) = super::action_push::capture(
+    let mut tips = Vec::new();
+    if let (Some(fence), Some(plan)) = (&mut fence, plan_id.as_deref()) {
+        tips = super::action_push::previous_tips(&entry, plan, &relied_on);
+        fence.push = super::action_push::capture(
             server,
             &entry,
             principal,
@@ -617,15 +623,7 @@ async fn run_request(
             &request.updates,
             plan,
         )
-        .await?
-    {
-        capture = Some(ActionSource::for_event(
-            &entry,
-            push.binding.submission,
-            &push.commit,
-            Some(&push.origin),
-        )?);
-        fence.push = Some(push);
+        .await?;
     }
     let upload_pin = fence.as_ref().filter(|f| f.preflight.is_some()).map(|f| {
         crab_coordination::PublicationPin {
@@ -636,14 +634,13 @@ async fn run_request(
     });
     // Plan and ref claims can outlast the leader's shared lease acquisition.
     // Register interest now. Only a validated ref holder can enter the queue.
-    // Each member has one branch edit and no event. Captured roots and pull
+    // Each member has one branch edit and no event. Push events and pull
     // request refreshes therefore need a decision of their own.
     let batch = (input.wire
-        && capture.is_none()
+        && fence.as_ref().is_some_and(|fence| fence.push.is_none())
         && super::action_push::refresh_policy(server, &entry).is_none()
         && plan_id.is_some()
         && matches!(input.publication, Publication::NativePush)
-        && fence.is_some()
         && principal.import_grant().is_none()
         && entry.owning_organization().is_none()
         && matches!(request.updates.as_slice(), [update] if update.name.starts_with("refs/heads/")
@@ -651,7 +648,7 @@ async fn run_request(
     .then(|| entry.git_batches.prepare());
     let attempt = PublishAttempt {
         batch,
-        capture,
+        tips,
         fence,
         directory,
         plan_id: plan_id.clone(),
@@ -662,7 +659,6 @@ async fn run_request(
         .updates
         .iter()
         .map(|update| update.name.clone())
-        .chain(attempt.capture.iter().flat_map(ActionSource::names))
         .chain(
             attempt
                 .stacks()
@@ -1338,11 +1334,7 @@ async fn publish_attempt(
     } else {
         // Private roots accompany the public commands. They must not
         // displace an otherwise valid command from a full atomic push.
-        crab_git::receive_wire::MAX_COMMANDS
-            + attempt
-                .capture
-                .as_ref()
-                .map_or(0, |source| source.updates.len())
+        crab_git::receive_wire::MAX_COMMANDS + attempt.tips.len()
     };
     // The pack validator classifies each update independently. Publication
     // rechecks the rules only for refs proved to be non-fast-forward.
@@ -1377,6 +1369,10 @@ async fn publish_attempt(
         linear_refs,
     );
     options.subtree = Some(crate::iceberg::publication_observer(server, entry));
+    let tips = attempt.tips.iter();
+    options.retained_tips = tips
+        .map(|(tip, root)| (root.name.clone(), tip.reference.clone()))
+        .collect();
     let closing_issues = Arc::new(Mutex::new((BTreeMap::new(), BTreeMap::new())));
     let observe_qualified = entry.organization.is_some()
         && current
@@ -1419,9 +1415,7 @@ async fn publish_attempt(
     // Internal refs share the public transaction and its ref/GC leases.
     // Keep auth, webhook and protocol acknowledgements on the original commands.
     let mut edits = request.updates.clone();
-    if let Some(capture) = &attempt.capture {
-        edits.extend_from_slice(&capture.updates);
-    }
+    edits.extend(attempt.tips.iter().map(|(_, root)| root.clone()));
     let prepared = match crab_remote::prepare::prepare_capsule_with_commit_observer(
         repository.clone(),
         visibility,
@@ -1484,10 +1478,17 @@ async fn publish_attempt(
     };
     (mutation.closing_issues, mutation.qualified_closing_issues) =
         std::mem::take(&mut *closing_issues.lock().map_err(|_| ReceiveError::Cancelled)?);
-    let prepared = match mutation.fence.as_mut().and_then(|f| f.push.as_deref_mut()) {
-        Some(push) => super::action_push::record_base(push, prepared),
-        None => prepared,
-    };
+    if let Some(fence) = &mut mutation.fence {
+        if let Some(push) = &mut fence.push {
+            super::action_push::record_base(push, prepared.plan());
+        }
+        let created = prepared.plan().refs();
+        let tips = attempt.tips.into_iter();
+        fence.kept = tips
+            .filter(|(_, root)| created.contains_key(&root.name))
+            .map(|(tip, _)| tip)
+            .collect();
+    }
     let changed_path_hashes = prepared.plan().changed_path_hashes().clone();
     mutation.linear_history = Some(prepared.plan().linear_history().clone());
     mutation.rewritten_refs = prepared.plan().rewritten_refs().clone();
@@ -1543,10 +1544,10 @@ async fn publish_attempt(
     }
     .map_err(validate::map_error)?;
     let plan = attempt.plan_id.as_deref();
-    let outcome = if let Some(candidate) = attempt
-        .batch
-        .filter(|_| mutation.initial_head.is_none() && !changed_path_hashes.is_empty())
-    {
+    let keeps_tips = mutation.fence.as_ref().is_some_and(|f| !f.kept.is_empty());
+    let outcome = if let Some(candidate) = attempt.batch.filter(|_| {
+        mutation.initial_head.is_none() && !changed_path_hashes.is_empty() && !keeps_tips
+    }) {
         Box::pin(
             candidate.run(server, entry, cancel, move |ticket, locks, scoped| {
                 Box::pin(async move {
@@ -2319,129 +2320,51 @@ fn dependency_limits() -> DependencyProofLimits {
 // policy bypasses or a plan ID from the HTTP request.
 pub(crate) struct ActionSource {
     plan: String,
-    updates: Vec<crab_git::receive_plan::RefUpdate>,
+    root: crab_git::receive_plan::RefUpdate,
 }
 
 impl ActionSource {
     pub(crate) fn capture(repo: &Repository, event: uuid::Uuid, commit: &str) -> Result<Self> {
-        Self::for_event(repo, event, commit, None)
+        Self::new(repo, event, super::action_push::SOURCE, commit)
     }
 
-    fn for_event(
-        repo: &Repository,
-        event: uuid::Uuid,
-        commit: &str,
-        origin: Option<&crate::cells::repository::actions::push::Origin>,
-    ) -> Result<Self> {
-        use crate::cells::repository::actions::push::Comparison;
-        let parse = |oid: &str| {
-            gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(|_| ReceiveError::BranchChanged)
-        };
-        let target = parse(commit)?;
-        // On a force push the previous tree may immediately lose its last
-        // public ref. Retain it in the same transaction until source expiry.
-        let previous = match origin {
-            Some(origin) if matches!(origin.comparison, Some(Comparison::Previous)) => Some(parse(
-                origin
-                    .previous
-                    .as_deref()
-                    .ok_or(ReceiveError::BranchChanged)?,
-            )?),
-            _ => None,
-        };
+    fn new(repo: &Repository, event: uuid::Uuid, kind: &str, commit: &str) -> Result<Self> {
+        let commit = gix_hash::ObjectId::from_hex(commit.as_bytes())
+            .map_err(|_| ReceiveError::BranchChanged)?;
         let prefix = format!("{}/{event}", crate::git::ACTIONS_EVENTS);
-        let plan = blake3::hash(format!("{}:{prefix}:{target}", repo.id).as_bytes()).to_string();
-        let updates = super::action_push::roots(event, target, previous);
-        Ok(Self { plan, updates })
+        let plan = blake3::hash(format!("{}:{prefix}:{commit}", repo.id).as_bytes()).to_string();
+        let root = super::action_push::root(event, kind, commit);
+        Ok(Self { plan, root })
     }
 
     pub(crate) async fn removal(
         repo: &Repository,
         run: &crate::cells::actions::Run,
     ) -> Result<Self> {
-        let source = Self::for_event(repo, run.event, &run.commit, run.push.as_ref())?;
-        if let Some(origin) = &run.push {
-            source
-                .verify_push(repo, &run.reference, origin, &run.source_transaction)
-                .await?;
-        } else if source.receipt(repo).await?.as_deref() != Some(&run.source_transaction) {
+        let source = Self::capture(repo, run.event, &run.commit)?;
+        if source.receipt(repo).await?.as_deref() != Some(&run.source_transaction) {
             return Err(ReceiveError::BranchChanged);
         }
         Ok(source.deletion(&run.source_transaction))
     }
 
-    pub(crate) async fn push_roots(
-        repo: &Repository,
-        pending: &crate::cells::repository::actions::push::Pending,
-    ) -> Result<Self> {
-        let push = &pending.push;
-        let source = Self::for_event(
-            repo,
-            push.binding.submission,
-            &push.commit,
-            Some(&push.origin),
-        )?;
-        source
-            .verify_push(repo, &push.reference, &push.origin, &pending.transaction)
-            .await?;
-        Ok(source)
-    }
-
-    async fn verify_push(
-        &self,
-        repo: &Repository,
-        reference: &str,
-        origin: &crate::cells::repository::actions::push::Origin,
-        transaction: &str,
-    ) -> Result<()> {
-        let receipt = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
-            &repo.store,
-            &repo.layout,
-            &origin.plan,
-        )
-        .await?
-        .ok_or(ReceiveError::BranchChanged)?;
-        let edits = receipt.transaction().edits();
-        let commit = self.updates[0]
-            .new
-            .ok_or(ReceiveError::BranchChanged)?
-            .to_string();
-        if receipt.transaction().id()? != transaction
-            || !edits.iter().any(|e| {
-                e.ref_name() == reference
-                    && e.expected_old() == origin.previous.as_deref()
-                    && e.new_oid() == Some(commit.as_str())
-            })
-            || !self.updates.iter().all(|u| {
-                edits.iter().any(|e| {
-                    e.ref_name() == u.name
-                        && e.expected_old().is_none()
-                        && e.new_oid() == u.new.map(|oid| oid.to_string()).as_deref()
-                })
-            })
-        {
-            return Err(ReceiveError::BranchChanged);
-        }
-        Ok(())
+    /// Removes the root that `transaction` created for a previous tip.
+    pub(crate) fn tip_removal(repo: &Repository, tip: &Tip, transaction: &str) -> Result<Self> {
+        let source = Self::new(repo, tip.event, super::action_push::PREVIOUS, &tip.commit)?;
+        Ok(source.deletion(transaction))
     }
 
     pub(crate) fn deletion(mut self, transaction: &str) -> Self {
-        // The original publication binds all names and old OIDs. Cleanup
-        // has its own stable plan so an unknown marker is never resubmitted.
+        // The original publication binds the name and old OID. Cleanup has
+        // its own stable plan so an unknown marker is never resubmitted.
         self.plan =
             blake3::hash(format!("expire:{}:{transaction}", self.plan).as_bytes()).to_string();
-        for update in &mut self.updates {
-            update.old = update.new.take();
-        }
+        self.root.old = self.root.new.take();
         self
     }
 
-    pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
-        self.updates.iter().map(|edit| edit.name.clone())
-    }
-
     pub(crate) async fn receipt(&self, repo: &Repository) -> Result<Option<String>> {
-        committed_transaction(repo, &self.updates, &self.plan).await
+        committed_transaction(repo, std::slice::from_ref(&self.root), &self.plan).await
     }
 
     // Capture and expiry must serialize against the same writers in the
@@ -2480,7 +2403,7 @@ impl ActionSource {
     where
         Fut: Future<Output = Result<T>>,
     {
-        names.extend(self.names());
+        names.insert(self.root.name.clone());
         crab_remote::publication::with_leases(
             &repo.store,
             &repo.layout,
@@ -2531,7 +2454,7 @@ impl ActionSource {
         let options = validate::options(
             repo.layout.clone(),
             None,
-            self.updates.len(),
+            1,
             BTreeSet::new(),
             None,
             BTreeSet::new(),
@@ -2541,7 +2464,7 @@ impl ActionSource {
             visibility,
             scratch,
             pack,
-            self.updates.clone(),
+            vec![self.root.clone()],
             BTreeMap::new(),
             cancel,
             options,

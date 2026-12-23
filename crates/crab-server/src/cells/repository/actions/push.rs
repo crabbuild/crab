@@ -94,8 +94,8 @@ impl Read for QueueFull {
     }
 }
 
-// Decide persists the event and charges capacity before exposing either the
-// user's ref or the internal roots. A retry of Decide skips this step.
+// Decide persists the event and charges capacity before exposing the user's
+// ref. A retry of Decide skips this step.
 // Report a refusal as `false`. The publisher keeps its GC pins after an error,
 // which would block collection until the Cell gets another owner.
 pub(in crate::cells::repository) fn reserve(
@@ -132,22 +132,33 @@ pub(crate) struct Pending {
     pub push: Push,
     pub transaction: String,
     pub workflow: Option<Uuid>,
-    pub deleting: bool,
+    // What keeps the commits that planning reads. A run takes them over.
+    lines: Vec<Uuid>,
     pub(super) published_ms: i64,
     at: i64,
 }
 
+/// Hands a published event to planning. `closed` holds the lines that this
+/// publication closed, by branch.
 pub(in crate::cells::repository) fn published(
     ctx: &mut Transaction<'_>,
     push: Push,
     transaction: String,
+    closed: &BTreeMap<String, Uuid>,
 ) -> Result<()> {
-    let ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+    let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
     // Publications complete one at a time, so a count over the limit includes
-    // this event. It keeps its slot until its private refs are gone.
-    let full = ledger.queued > MAX_QUEUED;
-    if full {
+    // this event. It ends here and gives its slot back.
+    if ledger.queued > MAX_QUEUED {
         push.skip(ctx, skips::Reason::QueueFull)?;
+        ledger.queued -= 1;
+        return ctx.put_document(STATE, &ledger);
+    }
+    let mut lines = vec![lines::enter(ctx, &push.reference)?];
+    // After a rewrite only the closed line still has the previous tip.
+    if let Some(&previous) = closed.get(&push.reference) {
+        lines::hold(ctx, previous)?;
+        lines.push(previous);
     }
     let workflow = ledger
         .registry
@@ -161,7 +172,7 @@ pub(in crate::cells::repository) fn published(
             push,
             transaction,
             workflow,
-            deleting: full,
+            lines,
             published_ms: at,
             at,
         },
@@ -182,6 +193,7 @@ pub(crate) enum Work {
     DeleteOutput(crate::cells::action_output::Delete),
     DeleteCache(cache::Collect),
     Expire(Key),
+    RemoveRoot(Box<lines::Unused>),
     Capture(Box<captures::Unconfirmed>),
     Plan(Box<Pending>),
     Pull(Box<pull::Pending>),
@@ -195,6 +207,7 @@ impl Work {
         match self {
             Self::DeleteOutput(_) | Self::DeleteCache(_) => None,
             Self::Expire(key) => Some(key.repository),
+            Self::RemoveRoot(unused) => Some(unused.tip.repository),
             Self::Capture(pending) => Some(pending.binding.repository),
             Self::Plan(pending) => Some(pending.push.binding.repository),
             Self::Pull(pending) => Some(pending.binding.repository),
@@ -223,87 +236,71 @@ pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<Work>> {
 pub(crate) struct Resolve {
     pub event: Uuid,
     pub transaction: String,
-    pub outcome: Outcome,
-}
-
-#[derive(Deserialize, Serialize)]
-pub(crate) enum Outcome {
-    Planned(skips::Planning),
-    Removed(String),
+    pub plan: skips::Planning,
 }
 
 impl Mutation for Resolve {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6112;
     type Input = Self;
-    type Output = bool;
+    type Output = ();
 
-    fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<MutationResult<bool>> {
+    fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<MutationResult<()>> {
         let id = input.event;
-        let Some(mut pending) = ctx.document::<Pending>(&key(id))? else {
-            // A late worker must never remove the roots of an admitted run.
-            return Ok(MutationResult::Success(false));
+        let Some(pending) = ctx.document::<Pending>(&key(id))? else {
+            // Another worker was faster, or an earlier reply was lost.
+            return Ok(MutationResult::Success(()));
         };
         if pending.transaction != input.transaction {
             return Err(Error::RequestConflict);
         }
-        match input.outcome {
-            Outcome::Planned(plan) => {
-                if pending.deleting {
-                    return Ok(MutationResult::Success(true));
-                }
-                let push = &pending.push;
-                // Only the signed approval can still refuse a complete plan.
-                let (plan, reason) = match plan {
-                    Ok(plan) => (Some(plan), Some(skips::Reason::Unapproved)),
-                    Err(reason) => (None, reason),
-                };
-                let mut accepted = false;
-                if let (Some(workflow), Some(plan), Some(host)) =
-                    (pending.workflow, plan, ctx.executor)
-                    && host
-                        .automatic_policy()
-                        .is_some_and(|p| p.matches(push, ctx.now_ms()))
-                    && !plan.plan.jobs.is_empty()
-                {
-                    let proof = Admit {
-                        binding: push.binding.clone(),
-                        commit: push.commit.clone(),
-                        transaction: input.transaction,
-                    };
-                    let decision = proof.enqueue(
-                        ctx,
-                        workflow,
-                        push.reference.clone(),
-                        push.path.clone(),
-                        *plan,
-                        Trigger::Push(push.origin.clone(), pending.published_ms),
-                    )?;
-                    accepted = matches!(decision, MutationResult::Success(Decision::Accepted(_)));
-                }
-                if !accepted {
-                    if let Some(reason) = reason {
-                        push.skip(ctx, reason)?;
-                    }
-                    // Persist the irrevocable no-run decision before the worker
-                    // takes any Git leases to remove this event's private refs.
-                    pending.deleting = true;
-                    ctx.put_document(&key(id), &pending)?;
-                    return Ok(MutationResult::Success(true));
-                }
+        let push = &pending.push;
+        // Only the signed approval can still refuse a complete plan.
+        let (plan, reason) = match input.plan {
+            Ok(plan) => (Some(plan), Some(skips::Reason::Unapproved)),
+            Err(reason) => (None, reason),
+        };
+        let mut accepted = false;
+        if let (Some(workflow), Some(plan), Some(host)) = (pending.workflow, plan, ctx.executor)
+            && host
+                .automatic_policy()
+                .is_some_and(|p| p.matches(push, ctx.now_ms()))
+            && !plan.plan.jobs.is_empty()
+        {
+            let proof = Admit {
+                binding: push.binding.clone(),
+                commit: push.commit.clone(),
+                transaction: input.transaction,
+            };
+            let trigger = Trigger::Push(
+                push.origin.clone(),
+                pending.published_ms,
+                pending.lines.clone(),
+            );
+            let decision = proof.enqueue(
+                ctx,
+                workflow,
+                push.reference.clone(),
+                push.path.clone(),
+                *plan,
+                trigger,
+            )?;
+            accepted = matches!(decision, MutationResult::Success(Decision::Accepted(_)));
+        }
+        if !accepted {
+            if let Some(reason) = reason {
+                push.skip(ctx, reason)?;
             }
-            Outcome::Removed(transaction) => {
-                if !pending.deleting || blake3::Hash::from_hex(&transaction).is_err() {
-                    return Err(Error::RequestConflict);
-                }
-                let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
-                ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
-                ctx.put_document(STATE, &ledger)?;
+            let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+            ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
+            ctx.put_document(STATE, &ledger)?;
+            for line in pending.lines {
+                lines::leave(ctx, line)?;
             }
         }
         ctx.delete_document(&wake(pending.at, id))?;
         ctx.delete_document(&key(id))?;
         schedule(ctx)?;
-        Ok(MutationResult::Success(false))
+        Ok(MutationResult::Success(()))
     }
 }

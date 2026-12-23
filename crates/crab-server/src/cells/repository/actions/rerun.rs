@@ -1,4 +1,4 @@
-//! A rerun advances one logical run and reuses its original source roots.
+//! A rerun advances one logical run and reuses its original source.
 use super::*;
 
 fn archive(key: Key) -> String {
@@ -38,7 +38,7 @@ impl Read for Attempt {
                 row.run.key == key && row.run.event == current.run.event && row.finished()
             })
             .ok_or(Error::RequestConflict)?;
-        // Only the current row owns expiry of the common Git roots.
+        // Only the current row owns expiry of the common source.
         prior.source = current.source;
         Ok(Some(prior))
     }
@@ -141,10 +141,11 @@ impl Mutation for Rerun {
         // Expire and this transition compete for the same terminal row.
         // The new attempt re-arms the original deadline only after retirement.
         prior.schedule_source(ctx, None)?;
+        let lines = std::mem::take(&mut prior.lines);
         ctx.put_document(&archive(previous), &prior)?;
         ledger.queued += 1;
         ctx.put_document(STATE, &ledger)?;
-        let decision = Admit::queue(ctx, binding, run, plan, prior.revision, replay)?;
+        let decision = Admit::queue(ctx, binding, run, plan, prior.revision, replay, lines)?;
         if let MutationResult::Success(Decision::Accepted(run)) = &decision
             && run.automatic()
         {

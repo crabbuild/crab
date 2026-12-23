@@ -33,6 +33,10 @@ pub(crate) struct Fence {
     pub(super) policy: Option<git_publication::PolicyVersion>,
     pub(super) pulls: Option<crate::cells::repository::actions::refresh::Changes>,
     pub(super) push: Option<Box<crate::cells::repository::actions::push::Push>>,
+    /// Branches that keep the commits of push events.
+    pub(super) held: Vec<String>,
+    /// Previous tips that this publication keeps under a private root.
+    pub(super) kept: Vec<crate::cells::repository::actions::lines::Tip>,
     attempt: Uuid,
     pub(super) ticket: Option<super::batch::Ticket>,
 }
@@ -75,7 +79,7 @@ impl Fence {
                 proof.epoch
             }
         };
-        let preflight = if native {
+        let (preflight, held) = if native {
             let admission = client
                 .query::<git_publication::Admit>(repo.id, None, ())
                 .await
@@ -89,25 +93,26 @@ impl Fence {
             }
             // The owner sweep reaps displaced pins independently of traffic.
             // Pending decisions still block new publication until recovered.
+            let mut held = admission.held;
             if admission.pending {
                 // A local leader may still be publishing. Recovery rereads
                 // the decision after that leader has released its turn.
                 let _turn = super::publish::publication_turn(repo, cancel).await?;
-                recover(server, repo, cancel).await?;
+                held = recover(server, repo, cancel).await?;
             }
             repo.git_activations.select(&repo.layout, admission.recent);
-            Some(Box::new(crate::repository::settings::assemble_ref_policy(
+            let policy = crate::repository::settings::assemble_ref_policy(
                 repo,
                 admission.protections,
                 admission.rulesets,
                 Default::default(),
-            )?))
+            )?;
+            (Some(Box::new(policy)), held)
         } else {
             // Both Git and Actions run recovery before acquiring their plan
             // and ref leases. Wait for any local publisher to finish first.
             let _turn = super::publish::publication_turn(repo, cancel).await?;
-            recover_and_reap(server, repo, epoch, cancel).await?;
-            None
+            (None, recover_and_reap(server, repo, epoch, cancel).await?)
         };
         Ok(Some(Self {
             epoch,
@@ -115,6 +120,8 @@ impl Fence {
             policy: None,
             pulls: None,
             push: None,
+            held,
+            kept: Vec::new(),
             attempt: Uuid::now_v7(),
             ticket: None,
         }))
@@ -214,6 +221,7 @@ impl Fence {
             materialized: false,
             policy: self.policy,
             push: self.push.clone(),
+            kept: self.kept.clone(),
             billing_owner,
             billing_acknowledged_at_ms: None,
             billing_sequence: None,
@@ -285,8 +293,8 @@ async fn recover_and_reap(
     repo: &Repository,
     epoch: u64,
     cancel: &CancellationToken,
-) -> Result<()> {
-    recover(server, repo, cancel).await?;
+) -> Result<Vec<String>> {
+    let held = recover(server, repo, cancel).await?;
     match PublicationPin::displaced(
         repo.store.inner(),
         repo.layout.global_prefix(),
@@ -304,7 +312,7 @@ async fn recover_and_reap(
             tracing::warn!(repository = %repo.id, %error, "Could not list displaced Git publication pins")
         }
     }
-    Ok(())
+    Ok(held)
 }
 
 pub(crate) async fn retarget(
@@ -321,6 +329,8 @@ pub(crate) async fn retarget(
         policy: None,
         pulls: None,
         push: None,
+        held: Vec::new(),
+        kept: Vec::new(),
         attempt: Uuid::now_v7(),
         ticket: None,
     });
@@ -341,11 +351,13 @@ pub(crate) async fn retarget(
     Ok(())
 }
 
+/// Finishes the pending publication and returns the branches that keep the
+/// commits of push events, including the event that it finished.
 pub(crate) async fn recover(
     server: &Server,
     repo: &Repository,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let client = server.cells().ok_or_else(unavailable)?;
     if let Some(billing) = &server.billing
         && repo.owning_organization().is_some()
@@ -366,10 +378,11 @@ pub(crate) async fn recover(
         retire_completed(repo, cleanup).await?;
     }
     match recovery.pending.as_slice() {
-        [] => Ok(()),
-        [one] => recover_one(server, repo, one.clone(), cancel).await,
-        group => Box::pin(recover_group(server, repo, group, cancel)).await,
+        [] => {}
+        [one] => recover_one(server, repo, one.clone(), cancel).await?,
+        group => Box::pin(recover_group(server, repo, group, cancel)).await?,
     }
+    Ok(recovery.held)
 }
 
 async fn recover_group(

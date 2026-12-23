@@ -1,4 +1,4 @@
-//! Freeze source use before removing the exact Git roots of a terminal run.
+//! Freeze source use before giving up the commits of a terminal run.
 use super::*;
 
 const PREFIX: &str = "actions/v1/expiry/";
@@ -50,7 +50,10 @@ pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<Key>> {
 pub(crate) enum Source {
     Retained,
     Deleting,
-    Expired { transaction: String },
+    /// The transaction removed the private ref of the run. A push run has none.
+    Expired {
+        transaction: Option<String>,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -80,8 +83,18 @@ impl Mutation for Expire {
             return Ok(MutationResult::Rejected(false));
         }
         // Rerun admission moves expiry to the latest attempt in this same
-        // transaction domain. A stale cleanup cannot claim its shared roots.
+        // transaction domain. A stale cleanup cannot claim its shared source.
         match (&row.source, request.transaction) {
+            // Its branch reaches the commit of a push run, or a root that it
+            // shares with other events does. Only that root needs removal.
+            (Source::Retained, None) if run.push.is_some() => {
+                row.source = Source::Expired { transaction: None };
+                row.schedule_source(ctx, None)?;
+                for line in std::mem::take(&mut row.lines) {
+                    lines::leave(ctx, line)?;
+                }
+                schedule(ctx)?;
+            }
             (Source::Retained, None) => row.source = Source::Deleting,
             (Source::Deleting, None) | (Source::Expired { .. }, None) => {
                 return Ok(MutationResult::Success(true));
@@ -89,11 +102,13 @@ impl Mutation for Expire {
             (Source::Deleting, Some(transaction))
                 if blake3::Hash::from_hex(&transaction).is_ok() =>
             {
-                row.source = Source::Expired { transaction };
+                row.source = Source::Expired {
+                    transaction: Some(transaction),
+                };
                 row.schedule_source(ctx, None)?;
                 schedule(ctx)?;
             }
-            (Source::Expired { transaction }, Some(id)) if transaction == &id => {
+            (Source::Expired { transaction }, Some(id)) if transaction.as_ref() == Some(&id) => {
                 return Ok(MutationResult::Success(true));
             }
             _ => return Err(Error::RequestConflict),

@@ -4,6 +4,7 @@ pub(crate) mod caches;
 pub(crate) mod captures;
 pub(crate) mod gate;
 mod groups;
+pub(crate) mod lines;
 pub(crate) mod permits;
 pub(crate) mod publication;
 pub(crate) mod pull;
@@ -233,6 +234,8 @@ pub(crate) struct Entry {
     status: String,
     pub source: retention::Source,
     source_wake: Option<i64>,
+    // What keeps the commits of a push run. Other runs own a private ref.
+    lines: Vec<Uuid>,
     groups: Vec<groups::Claim>,
     unclaimed: BTreeMap<usize, Concurrency>,
     waiting: BTreeSet<usize>,
@@ -633,7 +636,7 @@ impl Mutation for Admit {
 
 enum Trigger {
     // Planning can finish long after Crab received the event.
-    Push(push::Origin, i64),
+    Push(push::Origin, i64, Vec<Uuid>),
     Pull(pull::Origin, i64),
     Manual {
         queued_ms: i64,
@@ -673,6 +676,7 @@ impl Admit {
             Trigger::Push(..) | Trigger::Pull(..) if !plan.all_skipped() => 1000,
             _ => retention_ms,
         };
+        let mut lines = Vec::new();
         let (push, pull, queued_ms, queue_deadline_ms) = match trigger {
             // Only the restart test waits for queue expiry. Shortening other
             // runs can retire them during slow Git operations in HTTP tests.
@@ -683,7 +687,10 @@ impl Admit {
                 ..
             } => (None, None, queued_ms, queued_ms + 45_000),
             Trigger::Manual { queued_ms, .. } => (None, None, queued_ms, queued_ms + QUEUE_MS),
-            Trigger::Push(push, received_ms) => (Some(push), None, received_ms, now + QUEUE_MS),
+            Trigger::Push(push, received_ms, held) => {
+                lines = held;
+                (Some(push), None, received_ms, now + QUEUE_MS)
+            }
             Trigger::Pull(pull, received_ms) => (None, Some(pull), received_ms, now + QUEUE_MS),
         };
         let mut run = Run {
@@ -718,7 +725,7 @@ impl Admit {
         if run.automatic() && run.enrollment.is_none() {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         }
-        Self::queue(ctx, binding, run, plan, revision, Replay::default())
+        Self::queue(ctx, binding, run, plan, revision, Replay::default(), lines)
     }
 
     fn queue(
@@ -728,6 +735,7 @@ impl Admit {
         plan: crate::actions::plan::Plan,
         revision: Option<crate::actions::RevisionInfo>,
         replay: Replay,
+        lines: Vec<Uuid>,
     ) -> Result<MutationResult<Decision>> {
         let states = replay.states(&plan)?;
         let id = run.key.run;
@@ -750,6 +758,7 @@ impl Admit {
             status: "queued".into(),
             source: retention::Source::Retained,
             source_wake: None,
+            lines,
             groups: Vec::new(),
             unclaimed: BTreeMap::new(),
             waiting: BTreeSet::new(),
@@ -853,6 +862,7 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
             push::next(ctx)?,
             pull::next(ctx)?,
             refresh::next(ctx)?,
+            lines::next(ctx)?,
         ]);
     }
     Ok(wakes.into_iter().flatten().map(|(at, _)| at).min())
