@@ -498,8 +498,8 @@ Runtime outputs remain unknown until their producer settles.
   to `env` entries, runner properties, `job.status` and `hashFiles`.
   Only the isolated Linux profile supplies `runner.temp`. Runtime values
   cannot select a runner. The internal results path evaluates job outputs using signed
-  observations. It accepts up to 32 `hashFiles` patterns against a complete
-  workspace digest inventory. The public API accepts no result submissions.
+  observations. It accepts up to 32 `hashFiles` patterns and reads only the
+  files that they can match. The public API accepts no result submissions.
 - Private step preparation uses the captured workflow, matrix leg, settled
   dependency outputs and observations for preceding named steps. It
   resolves environment entries in workflow, job, prior environment file
@@ -576,9 +576,10 @@ The checkout must come first. Only checkout creates its destination.
 Shell steps require an existing directory. Use a relative path or
 prefix it with `${{ github.workspace }}` in a job default or step.
 The relative part allows up to 16 components of at most 255 bytes
-each, with 512 bytes total. Avoid symlinks and the reserved components
-listed above. A step can use an earlier step output for its directory.
-Crab validates the expanded value before launching the command.
+each, with 512 bytes total. A link must lead to a directory inside the
+workspace. Avoid the reserved components listed above. A step can use an
+earlier step output for its directory. Crab validates the expanded value
+before launching the command. An unusable directory fails the step.
 
 The default shell runs Bash with `-e`. Explicit `shell: bash` also
 enables `pipefail` and skips startup profiles. Explicit `shell: sh` uses
@@ -892,9 +893,10 @@ concludes as `invalid_workflow` and releases its queue slot through the
 terminal receipt. It cannot displace an existing concurrency group owner.
 
 The run detail lists expanded job IDs in `reserved_jobs` when job rows
-are available. Up to two queued jobs share the repository's capacity.
-Enrolled jobs run one at a time by default. Two can overlap with
-[two signed executor slots](../CELLAR.md#concurrent-jobs).
+are available. Enrolled jobs run one at a time by default. Two can overlap
+with [two signed executor slots](../CELLAR.md#concurrent-jobs). With an
+enrolled executor, planning-only jobs get no reservation. Without one, up
+to two of them hold one.
 When a slot returns, waiting attempts take turns, one job at a time.
 Reservations survive a restart. `permits_pending` is true while a queued
 run has reservations that its ActionRun has yet to record. A confirmed
@@ -929,24 +931,26 @@ run has no ref of its own, so its `source` changes to
 `{"expired":{"transaction":null}}` at once.
 Cleanup never scans idle repositories. Git GC still applies its normal grace period.
 
-**Execution is off by default.** The queue deadline is one hour or the
-signed approval expiry, whichever comes first. No merge check is issued.
+**Execution is off by default.** A run ends as `timed_out` if no job
+starts within an hour, or six hours after admission once one has started.
+The signed approval's expiry ends it earlier. No merge check is issued.
 [Executor enrollment](../CELLAR.md#actions-executor-enrollment) lets an
 operator authorize a specific commit and expanded plan for up to eight
 steps per job. An authorized submission returns `execution_enabled: true`.
 Each job starts with an empty workspace. A first `actions/checkout@v4`
 step can populate it with a shallow checkout from Crab with at most
 8,192 entries (including up to 1,024 directories), 16 directory levels,
-48 MiB of blobs and a 24 MiB pack. The collector still limits each
-observation to 160 candidate hashes. See the
-[workspace limits](../CELLAR.md#actions-executor-enrollment).
+48 MiB of blobs and a 24 MiB pack. Symbolic links stay links. Submodules
+are left out. See the [evidence limits](../CELLAR.md#step-execution) for
+`hashFiles`.
 `actions/setup-node@v4` can select Node 22 from the enrolled image.
 Steps share files, environment updates and outputs. Jobs receive no Git
 credentials or Internet access. The enrolled executor can renew a running
 job beyond its initial minute within the approved deadlines. On loss of
-renewal the collector stops the active command group. At lease expiry
+renewal the collector stops every process of the job. At lease expiry
 the live worker independently signals the bound container through Docker. A manual submission
-outside the signed approval stays in the planning queue. A branch approval
+outside the signed approval stays in the planning queue. Replacing the
+approval cancels the unfinished runs of the previous one. A branch approval
 can cover later commits under the same signed plan and ownership epoch. Discovery and
 preview always return `execution_enabled: false`.
 
@@ -958,6 +962,22 @@ quota. Replaying the same submission keeps its original pins. Execution also req
 an independent release signature binding that inventory to the server
 source, platform, runner and fence images, plus a deployment approval.
 
+#### Step results and time limits
+
+A failed step fails its job unless it sets `continue-on-error: true`.
+Later steps run only if their condition allows it, for example
+`if: always()`.
+
+| In a step | Result |
+| --- | --- |
+| The command returns a nonzero status or a signal ends it | The step fails with that status |
+| `timeout-minutes` passes (1 to 60, default 60) | Its processes stop and the step fails |
+| An expression, command file or working directory is unusable | The step fails and its log gives the reason |
+| The command leaves a server in the background | Later steps can use the server, which ends with the job |
+
+A job runs for up to 30 minutes unless its own `timeout-minutes` sets 1 to
+60. At that limit it ends as `cancelled` and no further step runs.
+
 #### Step command files
 
 A shell step can update later steps in its job. Append one absolute
@@ -968,9 +988,10 @@ are ignored. Relative paths, colons and control characters are rejected.
 Write `NAME=value` to `GITHUB_ENV` for a later environment variable
 or to `GITHUB_OUTPUT` for a named step output. For multiline values,
 choose a delimiter that does not occur on a line by itself in the data.
-Use only non-secret values. Each file is limited to 2 KiB of UTF-8.
-The [observation budget](../CELLAR.md#step-execution) also
-limits the combined environment, step results, outputs and runner data.
+Use only non-secret values. Each file is limited to 16 KiB of UTF-8.
+All steps of a job share another 16 KiB for environment values, outputs
+and results. Its [job outputs](../CELLAR.md#step-execution) can take 2 KiB.
+A malformed entry or an exceeded limit fails the step.
 
 Steps can also write to `GITHUB_STEP_SUMMARY` and `GITHUB_STATE`. Crab
 discards both files. The run page never shows summary text, because it
@@ -1072,7 +1093,7 @@ longer listed and cannot start another job.
 | Work of the former owner | Result |
 | --- | --- |
 | Running job | Loses its lease and stops within about a minute |
-| Queued run | Ends at its queue deadline. It keeps its queue slot, and a job slot if a job was already granted, until then. |
+| Queued run | Ends as `cancelled` once the running jobs have stopped. A planning-only run ends at its queue deadline. |
 | Push or pull request without a run | Starts no run |
 | Source, cache, log or artifact | Is removed on its usual schedule. A cache counts toward the repository limits until then. |
 
@@ -1087,7 +1108,7 @@ stops its Actions work.
 | Work of the deleted repository | Result |
 | --- | --- |
 | Running job | Loses its lease and stops within about a minute |
-| Queued run | Starts no job and ends at its queue deadline |
+| Queued run | Starts no job and ends at its queue deadline or earlier |
 | Push, pull request or manual request without a run | Waits for a restore, then starts no run |
 | Private source refs | Stay until a restore, then are removed on their usual schedule |
 | Cache, log or artifact | Is removed on its usual schedule |
@@ -1192,7 +1213,9 @@ Crab publishes both kinds of save only after the executor signs a successful
 job result. An explicit save followed by a failed or cancelled job cannot
 populate a future cache. Saves accept only `key` and `path`.
 Plan for a cold cache on every run. Concurrent saves keep the first
-published entry. Empty selections and exhausted quotas skip the save.
+published entry. An exhausted quota skips the save. So does a selection
+that is empty or holds links, special files, more than 1,024 files or more
+than 16 MiB. The step then succeeds with a warning in its log.
 
 Crab isolates entries by repository, ownership epoch, workflow, event,
 ref, signed executor approval, runner architecture, path input and archive
@@ -1282,7 +1305,16 @@ includes the exit code, or null for a skipped step. Byte counts are per
 page and stream. Only exact lines approved by the issuer can appear as
 text. Other lines read `[redacted]`. Each stream accepts 4 MiB per step.
 The two streams share 16 MiB across the job, including redacted bytes.
-Exceeding either limit stops collection and leaves earlier pages unsealed.
+Exceeding either limit fails the step.
+
+A step has at most eight pages. The last page of a longer stream keeps the
+approved lines first, then the newest others. Crab adds two kinds of lines
+of its own to the last page.
+
+| Line | Meaning |
+| --- | --- |
+| `[N lines not recorded]` first in a stream | The stream had more lines than the pages hold |
+| `Error: …` or `Warning: …` last in `stderr` | Why Crab failed the step or skipped a cache or artifact |
 
 Each page becomes visible after Crab verifies its redacted contents in
 repository storage. If a page is missing or fails verification, the
@@ -1344,7 +1376,8 @@ always gives way.
 A waiting run is `pending` and names the holder in `waiting_for`. For job
 groups, `waiting_jobs` maps each waiting job to the run that holds its
 group. A run that waits for its workflow group claims no job group yet.
-Waiting does not extend the [queue deadline](#queue-a-manual-run-for-planning), so use
+Waiting does not extend the [queue deadline](#queue-a-manual-run-for-planning).
+A run that has waited for an hour ends as `timed_out`, so use
 `cancel-in-progress: true` for runs that take most of an hour.
 
 Poll a replaced run for `superseded_by` and `cancelling`, then `cancelled`

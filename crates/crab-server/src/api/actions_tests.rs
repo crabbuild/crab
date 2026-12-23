@@ -3452,6 +3452,19 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
     let run: crate::cells::actions::Run = serde_json::from_value(run).unwrap();
     let host = h.executor.clone().unwrap();
     assert!(host.installed(&run));
+    let policy = host.automatic_policy().unwrap();
+    let approved = crate::cells::actions::Run {
+        push: Some(crate::cells::repository::actions::push::Origin {
+            plan: "e".repeat(64),
+            previous: None,
+            comparison: None,
+        }),
+        plan_digest: "b".repeat(64),
+        enrollment: Some(policy.enrollment),
+        ..run.clone()
+    };
+    let now = crate::cells::unix_now_ms().unwrap();
+    assert!(!host.revoked(&approved, now));
     h.server.finish_maintenance().await.unwrap();
 
     let held = async |h: &Harness| {
@@ -3485,6 +3498,7 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
     );
     // No host drives a job of the former owner, whatever the Cell knows yet.
     assert!(!host.installed(&run));
+    assert!(host.revoked(&approved, now));
     let worker = start_output_worker(&mut h);
     tokio::time::timeout(Duration::from_secs(90), async {
         while held(&h).await > 0 {

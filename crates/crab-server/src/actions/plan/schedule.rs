@@ -1,19 +1,29 @@
 //! Evaluate dependency groups in topological order, children before callers.
-use super::{
-    Check, Fields, Observation, Plan, Value,
-    condition::{self, Context},
-};
+use super::{Check, Fields, Plan, Value, condition::Context};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
 
+/// What a finished job leaves for the jobs that need it.
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Outcome {
+    pub failed: bool,
+    pub outputs: Fields,
+}
+
+impl Outcome {
+    // A run keeps up to 32 outcomes in one document.
+    pub(crate) const BYTES: usize = 2048;
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Change {
     Replaced(uuid::Uuid),
     Expired,
-    Completed(Observation),
+    Completed(Outcome),
     Reused {
         attempt: u32,
         outputs: Fields,
@@ -111,7 +121,7 @@ impl Plan {
     pub(super) fn walk(
         &self,
         changes: &BTreeMap<usize, Change>,
-        mut visit: impl FnMut(usize, &str, &Context<'_>) -> Check<()>,
+        mut visit: impl FnMut(usize, &Group, &Context<'_>) -> Check<()>,
         mut record: impl FnMut(usize, &Fields),
     ) -> Check<Vec<&'static str>> {
         let mut states = vec!["queued"; self.jobs.len()];
@@ -120,10 +130,14 @@ impl Plan {
         for (&i, change) in changes {
             let state = states.get_mut(i).ok_or("invalid job observation")?;
             *state = match change {
-                Change::Completed(result) if !result.failed || self.jobs[i].continue_on_error => {
-                    "success"
+                Change::Completed(outcome) => {
+                    outputs[i] = outcome.outputs.clone();
+                    if outcome.failed && !self.jobs[i].continue_on_error {
+                        "failure"
+                    } else {
+                        "success"
+                    }
                 }
-                Change::Completed(_) => "failure",
                 Change::Reused {
                     outputs: prior,
                     failed,
@@ -196,29 +210,7 @@ impl Plan {
                         strategy: Some(&strategy),
                         ..scope
                     };
-                    visit(range.start, &group.name, &context)?;
-                    if !group.outputs.is_empty()
-                        && let Some(Change::Completed(runtime)) = changes.get(&range.start)
-                    {
-                        let ids = BTreeSet::new();
-                        let context = Context {
-                            runtime: Some(runtime),
-                            step: Some(&ids),
-                            ..context
-                        };
-                        let mut size = 0;
-                        for (name, template) in &group.outputs {
-                            let value =
-                                context.template(template)?.ok_or("unresolved job output")?;
-                            let text = condition::text(&value)?;
-                            size += name.len() + text.len();
-                            if size > 4096 {
-                                return Err("job outputs exceed 4 KiB");
-                            }
-                            outputs[range.start]
-                                .insert(name.to_ascii_lowercase(), Value::from(text));
-                        }
-                    }
+                    visit(range.start, group, &context)?;
                     record(range.start, &outputs[range.start]);
                 }
                 // Keep raw job outputs visible to siblings until all jobs in

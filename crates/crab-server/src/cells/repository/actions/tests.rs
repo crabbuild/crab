@@ -2,7 +2,7 @@
 use super::*;
 use crate::actions::{
     Planned,
-    plan::{Event, Observation, Plan, fixture, fixture_event},
+    plan::{Event, Outcome, Plan, fixture, fixture_event},
 };
 use crate::cells::{
     application,
@@ -864,7 +864,7 @@ fn legs(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     report(ctx, &run, &[0])?;
     launch(ctx, &run, 0)?;
     let mut row = entry(ctx, &run)?;
-    row.observe(ctx, 0, Change::Completed(Observation::default()))?;
+    row.observe(ctx, 0, Change::Completed(Outcome::default()))?;
     ctx.put_document(&index(run.key.run), &row)?;
     report(ctx, &run, &[1])?;
     let row = entry(ctx, &run)?;
@@ -872,6 +872,91 @@ fn legs(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     assert!(row.update.is_none() && row.permitted.is_empty());
     retire(ctx, &run, 0)?;
     launch(ctx, &run, 1)
+}
+
+// Change a run as an earlier admission would have stored it.
+fn amend(
+    ctx: &mut Transaction<'_>,
+    run: &Run,
+    change: impl FnOnce(&Transaction<'_>, &mut Entry) -> Result<()>,
+) -> Result<Run> {
+    let mut row = entry(ctx, run)?;
+    change(ctx, &mut row)?;
+    ctx.put_document(&index(run.key.run), &row)?;
+    Ok(row.run)
+}
+
+// A leg that starts at the last moment keeps its full time, and the next one
+// can still start after the queue deadline.
+fn overdue(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let queued = |ctx: &mut Transaction<'_>, digit, deadline| {
+        let event = publish(ctx, repository, oid(digit), on_push(SERIAL))?;
+        let run = receipt(ctx, event)?.run;
+        amend(ctx, &run, |_, row| {
+            row.run.queue_deadline_ms = deadline;
+            Ok(())
+        })
+    };
+    let now = ctx.now_ms();
+    let late = queued(ctx, 'a', now)?;
+    report(ctx, &late, &[0])?;
+    assert!(entry(ctx, &late)?.permitted.is_empty());
+    Finish::execute(ctx, (late, "timed_out".into()))?;
+
+    let run = queued(ctx, 'b', now + 1)?;
+    report(ctx, &run, &[0])?;
+    launch(ctx, &run, 0)?;
+    assert_eq!(entry(ctx, &run)?.leases[&0].deadline, run.deadline_ms);
+    ctx.wait(1);
+    amend(ctx, &run, |ctx, row| {
+        row.observe(ctx, 0, Change::Completed(Outcome::default()))
+    })?;
+    report(ctx, &run, &[1])?;
+    retire(ctx, &run, 0)?;
+    launch(ctx, &run, 1)
+}
+
+// Two planning-only runs come first. The approval of a third run is replaced
+// while it waits, and that of a fourth while its job runs.
+fn capacity(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    for _ in 0..JOB_LIMIT {
+        let planning = manual(ctx, repository)?;
+        report(ctx, &planning, &[0])?;
+    }
+    let push = |ctx: &mut Transaction<'_>, digit| {
+        let event = publish(ctx, repository, oid(digit), push_plan())?;
+        let run = receipt(ctx, event)?.run;
+        report(ctx, &run, &[0])?;
+        Ok::<_, Error>(run)
+    };
+    let running = [push(ctx, 'a')?, push(ctx, 'b')?];
+    for run in &running {
+        launch(ctx, run, 0)?;
+    }
+    let replace = |ctx: &mut Transaction<'_>, run: &Run| {
+        amend(ctx, run, |_, row| {
+            row.run.enrollment = Some("f".repeat(64));
+            Ok(())
+        })
+    };
+    let waiting = push(ctx, 'c')?;
+    let waiting = replace(ctx, &waiting)?;
+    let next = push(ctx, 'd')?;
+    assert!(entry(ctx, &next)?.permitted.is_empty());
+    let [ended, revoked] = running;
+    retire(ctx, &ended, 0)?;
+    Finish::execute(ctx, (ended, "cancelled".into()))?;
+    assert!(entry(ctx, &waiting)?.cancelling());
+    assert_eq!(entry(ctx, &next)?.permitted, [0].into());
+
+    let revoked = replace(ctx, &revoked)?;
+    amend(ctx, &revoked, |ctx, row| {
+        row.renew(ctx, 0, 1, ctx.now_ms()).map(drop)
+    })?;
+    reports::expire(ctx)?;
+    let row = entry(ctx, &revoked)?;
+    assert!(row.cancelling() && row.leases.is_empty());
+    Ok(())
 }
 
 // The new owner has not published yet. The old run must not start, and the
@@ -886,7 +971,7 @@ fn transferred(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
         assert!(registry.workflows.is_empty());
     }
     report(ctx, &run, &[0])?;
-    assert!(entry(ctx, &run)?.permitted.is_empty());
+    assert!(entry(ctx, &run)?.cancelling());
     let pull = open(ctx)?;
     let reserved = ctx.document::<(Uuid, Option<Uuid>)>(&pull::latest(pull.number))?;
     assert!(reserved.is_none());
@@ -900,18 +985,20 @@ fn deleted(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     finish(ctx, ended, "failure")?;
     let event = publish(ctx, repository, oid('b'), push_plan())?;
     let queued = receipt(ctx, event)?.run;
-    report(ctx, &queued, &[])?;
     announce(ctx, repository, oid('c'))?;
+    move_branch(ctx, None, vec![tip(repository, TOPIC, 'd')])?;
     let now = ctx.now_ms();
     assert_eq!(deadline(ctx)?, Some(now));
     for epoch in [2, 1] {
         publication::Deleted::execute(ctx, epoch)?;
         assert_eq!(state(ctx)?.unwrap().epoch(), 2);
         assert!(paused(ctx)?);
-        assert_eq!(deadline(ctx)?, None);
     }
+    // Only the start of the queued run needs no publication.
     report(ctx, &queued, &[0])?;
-    assert!(entry(ctx, &queued)?.permitted.is_empty());
+    assert!(entry(ctx, &queued)?.cancelling());
+    report(ctx, &queued, &[])?;
+    assert_eq!(deadline(ctx)?, None);
 
     // The report of a deletion can arrive after the restore that kept its
     // epoch. Only another deletion pauses the repository again.
@@ -931,7 +1018,6 @@ fn deleted(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     };
     publication::Published::execute(ctx, published)?;
     assert_eq!(deadline(ctx)?, Some(now));
-    assert!(entry(ctx, &queued)?.permitted.is_empty());
     Ok(())
 }
 
@@ -1402,6 +1488,8 @@ pub(in crate::cells::repository) enum Case {
     Refusals,
     Groups,
     Legs,
+    Overdue,
+    Capacity,
     Outranked,
     Promoted,
     Recovered,
@@ -1421,7 +1509,7 @@ impl Case {
     fn source(&self) -> &'static str {
         match self {
             Self::Groups | Self::Outranked => GROUPED,
-            Self::Legs | Self::Promoted => SERIAL,
+            Self::Legs | Self::Overdue | Self::Promoted => SERIAL,
             _ => PLAIN,
         }
     }
@@ -1461,6 +1549,8 @@ impl Mutation for Exercise {
             Case::Refusals => refusals(ctx, workflow)?,
             Case::Groups => groups(ctx, repository)?,
             Case::Legs => legs(ctx, repository)?,
+            Case::Overdue => overdue(ctx, repository)?,
+            Case::Capacity => capacity(ctx, repository)?,
             Case::Outranked => outranked(ctx, repository)?,
             Case::Promoted => promoted(ctx, repository)?,
             Case::Recovered => recovered(ctx, repository)?,
@@ -1612,6 +1702,16 @@ async fn a_refused_event_explains_the_merge_gate_until_a_newer_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_newer_run_waits_for_its_group_unless_it_may_cancel() {
     exercise(Case::Groups).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_has_started_outlives_its_queue_deadline() {
+    exercise(Case::Overdue).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_slots_go_only_to_work_that_the_approval_can_start() {
+    exercise(Case::Capacity).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

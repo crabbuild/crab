@@ -5,7 +5,7 @@ use super::{
         Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
     },
 };
-use crate::actions::plan::{Change, Job, Plan};
+use crate::actions::plan::{Change, Instruction, Job, Outcome, Plan};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +21,7 @@ const OBSERVED: &str = "actions/v1/observed";
 const DISPATCH_CURSOR: &str = "actions/v1/dispatch_cursor";
 const RETIRING: &str = "actions/v1/retiring";
 const PERMITS: &str = "actions/v1/permits";
+const OPEN: &str = "actions/v1/open/";
 pub(super) const MAX_JOBS: usize = 32;
 pub(crate) const JOB_LIMIT: usize = 2;
 
@@ -90,6 +91,22 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    /// When this run ends, whatever is left of it. The queue deadline counts
+    /// only until the first job starts.
+    pub(super) fn expires_ms(&self, started: bool) -> i64 {
+        if started {
+            self.deadline_ms
+        } else {
+            self.queue_deadline_ms
+        }
+    }
+
+    /// No work outlives the approval that admitted it.
+    pub(super) fn limit(&mut self, expires_ms: i64) {
+        self.queue_deadline_ms = self.queue_deadline_ms.min(expires_ms);
+        self.deadline_ms = self.deadline_ms.min(expires_ms);
+    }
+
     pub(crate) fn automatic(&self) -> bool {
         self.push.is_some() || self.pull.is_some()
     }
@@ -267,7 +284,12 @@ pub(super) fn permits(ctx: &Transaction<'_>) -> Result<BTreeSet<usize>> {
 }
 
 pub(super) fn opening_key(job: usize) -> String {
-    format!("actions/v1/open/{job:02}")
+    format!("{OPEN}{job:02}")
+}
+
+fn expires_ms(ctx: &Transaction<'_>, run: &Run) -> Result<i64> {
+    let started = !ctx.documents_after::<String>(OPEN, None, 1)?.is_empty();
+    Ok(run.expires_ms(started))
 }
 
 // An alarm may lose the grant while awaiting the Repository. Persist
@@ -309,7 +331,7 @@ impl Mutation for Grant {
         // The repository may have reassigned a cancelled slot before an old
         // grant arrives. Only cancellation can shrink the accepted set.
         let held = permits(ctx)?;
-        if !held.is_subset(&jobs) || ctx.now_ms() >= run.queue_deadline_ms {
+        if !held.is_subset(&jobs) || ctx.now_ms() >= expires_ms(ctx, &run)? {
             return Err(Error::RequestConflict);
         }
         for job in &jobs {
@@ -624,22 +646,36 @@ fn runtime_plan(ctx: &Transaction<'_>, run: &Run) -> Result<Plan> {
 }
 
 impl PrepareStep {
-    pub(super) fn instruction(
-        self,
-        ctx: &mut Transaction<'_>,
-    ) -> Result<crate::actions::plan::Instruction> {
-        let input = self;
-        if ctx.document::<Run>(STATE)?.as_ref() != Some(&input.run)
-            || ctx.now_ms() >= input.run.queue_deadline_ms
-            || !permits(ctx)?.contains(&input.job)
-            || serde_json::to_vec(&input.observation)?.len() > super::executor::OBSERVATION_BYTES
+    fn load(&self, ctx: &Transaction<'_>) -> Result<(Plan, BTreeMap<usize, Change>)> {
+        if ctx.document::<Run>(STATE)?.as_ref() != Some(&self.run)
+            || ctx.now_ms() >= expires_ms(ctx, &self.run)?
+            || !permits(ctx)?.contains(&self.job)
+            || serde_json::to_vec(&self.observation)?.len() > super::executor::OBSERVATION_BYTES
         {
             return Err(Error::RequestConflict);
         }
         let changes = ctx.document(OBSERVED)?.unwrap_or_default();
-        runtime_plan(ctx, &input.run)?
-            .prepare_step(&changes, input.job, input.step, &input.observation)
+        Ok((runtime_plan(ctx, &self.run)?, changes))
+    }
+
+    pub(super) fn instruction(self, ctx: &Transaction<'_>) -> Result<Instruction> {
+        let (plan, changes) = self.load(ctx)?;
+        plan.prepare_step(&changes, self.job, self.step, &self.observation)
             .map_err(Error::Invalid)
+    }
+
+    // The inner error is the workflow's own and fails the job.
+    pub(super) fn outcome(
+        self,
+        ctx: &Transaction<'_>,
+    ) -> Result<std::result::Result<Outcome, &'static str>> {
+        let (plan, changes) = self.load(ctx)?;
+        Ok(plan
+            .job_outputs(&changes, self.job, &self.observation)
+            .map(|outputs| Outcome {
+                failed: self.observation.failed,
+                outputs,
+            }))
     }
 }
 
@@ -666,6 +702,7 @@ pub(super) enum Work {
 // All outcomes retain their retry until the Repository releases the slot.
 pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
     let run = ctx.document::<Run>(STATE)?.ok_or(Error::NotInitialized)?;
+    let expires = expires_ms(ctx, &run)?;
     let status = match ctx.document::<Terminal>(RESULT)? {
         Some(result) if result.delivered => {
             let (wake, logs) = super::action_logs::cleanup(ctx, &run)?;
@@ -676,7 +713,7 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
             return Ok((!targets.is_empty()).then_some(Work::Purge(run.key, targets)));
         }
         Some(result) => result.status,
-        None if ctx.now_ms() < run.queue_deadline_ms => {
+        None if ctx.now_ms() < expires => {
             let retiring: Option<BTreeSet<usize>> = ctx.document(RETIRING)?;
             let held = if run.enrollment.is_some() {
                 permits(ctx)?
@@ -696,15 +733,15 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
                 !held.is_empty()
             };
             if dispatch {
-                ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + 3000)))?;
+                ctx.set_alarm(Some(expires.min(ctx.now_ms() + 3000)))?;
                 return Ok(Some(Work::Dispatch(run, held)));
             }
             if let Some(jobs) = retiring {
                 let retry = if held.is_empty() { 30_000 } else { 3000 };
-                ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + retry)))?;
+                ctx.set_alarm(Some(expires.min(ctx.now_ms() + retry)))?;
                 return Ok(Some(Work::Retire(run, jobs)));
             }
-            ctx.set_alarm(Some(run.queue_deadline_ms))?;
+            ctx.set_alarm(Some(expires))?;
             return Ok(None);
         }
         None => {
@@ -714,6 +751,15 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
     };
     ctx.set_alarm(Some(ctx.now_ms() + 30_000))?;
     Ok(Some(Work::Finish(run, status)))
+}
+
+/// End a run that no host can start or finish any more.
+pub(super) fn revoke(ctx: &Transaction<'_>) -> Result<()> {
+    if ctx.document::<Terminal>(RESULT)?.is_none() {
+        finish(ctx, "cancelled")?;
+        ctx.set_alarm(Some(ctx.now_ms()))?;
+    }
+    Ok(())
 }
 
 pub(super) fn retired(ctx: &Transaction<'_>, jobs: &BTreeSet<usize>, run: &Run) -> Result<()> {

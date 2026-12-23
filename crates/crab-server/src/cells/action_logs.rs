@@ -26,6 +26,9 @@ const RETENTION_MS: i64 = 12_000;
 #[serde(deny_unknown_fields)]
 struct Stream {
     bytes: u32,
+    // Lines the last page of a step had no room for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    omitted: Option<u32>,
     lines: Lines,
 }
 
@@ -37,8 +40,28 @@ enum Lines {
     Timed { epoch: u64, data: String },
 }
 
+#[derive(Serialize)]
+struct Rendered {
+    bytes: u32,
+    lines: Vec<String>,
+    times_ms: Option<Vec<u64>>,
+}
+
+impl Rendered {
+    // Place a line the server wrote itself among the captured ones.
+    fn insert(&mut self, at: usize, text: String, time: u64) {
+        if self.lines.is_empty() {
+            self.times_ms = Some(Vec::new());
+        }
+        self.lines.insert(at, text);
+        if let Some(times) = &mut self.times_ms {
+            times.insert(at, time);
+        }
+    }
+}
+
 impl Stream {
-    fn render(&self, approved: &[String]) -> Result<Value> {
+    fn render(&self, approved: &[String]) -> Result<Rendered> {
         let invalid = Error::Invalid("Invalid Actions log timestamps");
         let (indices, times) = match &self.lines {
             Lines::Plain(lines) => (lines.clone(), None),
@@ -73,14 +96,69 @@ impl Stream {
         let lines = indices
             .iter()
             .map(|line| match line {
-                None => Ok("[redacted]"),
+                None => Ok("[redacted]".to_owned()),
                 Some(i) => approved
                     .get(*i as usize)
-                    .map(String::as_str)
+                    .cloned()
                     .ok_or(Error::Invalid("Unknown Actions log line")),
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"bytes":self.bytes,"lines":lines,"times_ms":times}))
+        let first = times.as_ref().and_then(|times| times.first().copied());
+        let mut rendered = Rendered {
+            bytes: self.bytes,
+            lines,
+            times_ms: times,
+        };
+        if let (Some(count), Some(time)) = (self.omitted, first) {
+            rendered.insert(0, format!("[{count} lines not recorded]"), time);
+        }
+        Ok(rendered)
+    }
+}
+
+/// Why a step failed or warned, beyond its own output. The guest reports only
+/// the code, so it cannot place text in a log.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Notice {
+    Timeout,
+    Output,
+    Commands,
+    State,
+    Directory,
+    Checkout,
+    Restore,
+    Invalid,
+    Missing,
+    Duplicate,
+    Empty,
+    CacheMiss,
+}
+
+impl Notice {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Timeout => "The step reached its time limit.",
+            Self::Output => {
+                "The step stopped because its output exceeds 4 MiB per stream or 16 MiB per job."
+            }
+            Self::Commands => {
+                "GITHUB_OUTPUT, GITHUB_ENV or GITHUB_PATH has an entry that Crab cannot use or exceeds 16 KiB."
+            }
+            Self::State => "Step outputs and environment values exceed 16 KiB for this job.",
+            Self::Directory => "The working directory does not exist in the workspace.",
+            Self::Checkout => "Git could not check out the commit.",
+            Self::Restore => {
+                "The files could not be restored. A destination may be a link or a folder."
+            }
+            Self::Invalid => {
+                "The files cannot be stored. Check for links and special files, more than 1,024 files or more than 16 MiB."
+            }
+            Self::Missing => "This run has no artifact with that name.",
+            Self::Duplicate => "This run already has an artifact with that name.",
+            Self::Empty => "No files were found at the given path.",
+            Self::CacheMiss => "No cache entry matches the key.",
+        }
     }
 }
 
@@ -89,15 +167,19 @@ impl Stream {
 struct Step {
     part: usize,
     exit: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<Notice>,
     stdout: Stream,
     stderr: Stream,
 }
 
 impl Step {
-    fn render(&self, approved: &[String]) -> Result<Value> {
-        let stdout = self.stdout.render(approved)?;
-        let stderr = self.stderr.render(approved)?;
-        Ok(json!({"part":self.part,"exit":self.exit,"stdout":stdout,"stderr":stderr}))
+    // Why the step failed, or a warning if it succeeded.
+    fn message(&self, error: Option<&str>) -> Option<String> {
+        let text = error.or_else(|| self.notice.map(Notice::text))?;
+        let failed = error.is_some() || self.exit.is_some_and(|code| code != 0);
+        let level = if failed { "Error" } else { "Warning" };
+        Some(format!("{level}: {text}"))
     }
 }
 
@@ -111,6 +193,9 @@ struct Chunk {
     label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed_exit: Option<u8>,
+    // The server writes this text. A page body never supplies it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
     bytes: u64,
     index: usize,
     part: usize,
@@ -169,6 +254,15 @@ impl Log {
         Ok(())
     }
 
+    // The step and part that follow the last page.
+    fn next(&self) -> (usize, usize) {
+        match self.pages.last() {
+            None => (0, 0),
+            Some(page) if page.partial => (page.index, page.part + 1),
+            Some(page) => (page.index + 1, 0),
+        }
+    }
+
     fn digest(&self, run: &Run, job: usize) -> Result<String> {
         let data = serde_json::to_vec(&(
             run.key,
@@ -192,6 +286,18 @@ impl Log {
     }
 }
 
+/// The step and part where a failure belongs. None once the log is complete.
+pub(super) fn position(
+    ctx: &Transaction<'_>,
+    run: &Run,
+    job: usize,
+) -> Result<Option<(usize, usize)>> {
+    Ok(match Log::load(ctx, run, job)? {
+        None => Some((0, 0)),
+        Some(log) => (!log.sealed).then(|| log.next()),
+    })
+}
+
 pub(super) struct Record<'a> {
     pub run: &'a Run,
     pub job: usize,
@@ -200,12 +306,18 @@ pub(super) struct Record<'a> {
     pub approved: &'a [String],
     pub partial: bool,
     pub seal: bool,
+    // Why the server itself ended the step.
+    pub error: Option<&'a str>,
 }
 
 impl Record<'_> {
     pub(super) fn reserve(&self, ctx: &Transaction<'_>, value: Value) -> Result<Publication> {
-        let step: Step = serde_json::from_value(value)?;
-        let rendered = step.render(self.approved)?;
+        let step: Step =
+            serde_json::from_value(value).map_err(|_| Error::Invalid("Invalid Actions log"))?;
+        let streams = [
+            step.stdout.render(self.approved)?,
+            step.stderr.render(self.approved)?,
+        ];
         let mut log = Log::load(ctx, self.run, self.job)?.unwrap_or_else(|| Log {
             approved: self.approved.to_vec(),
             pages: vec![],
@@ -222,13 +334,14 @@ impl Record<'_> {
         {
             return Err(Error::RequestConflict);
         }
-        let count = |stream: &str| rendered[stream]["lines"].as_array().map_or(0, Vec::len);
-        let sizes = (count("stdout"), count("stderr"));
         if self.partial
             && (step.exit.is_some()
                 || self.seal
                 || step.part == 7
-                || !matches!(sizes, (256, 0) | (0, 256)))
+                || !matches!(
+                    streams.each_ref().map(|s| s.lines.len()),
+                    [256, 0] | [0, 256]
+                ))
         {
             return Err(Error::Invalid("Invalid Actions log chunk"));
         }
@@ -251,12 +364,7 @@ impl Record<'_> {
                 body: None,
             });
         }
-        let expected = match last {
-            None => (0, 0),
-            Some(p) if p.partial => (p.index, p.part + 1),
-            Some(p) => (p.index + 1, 0),
-        };
-        if log.sealed || expected != (self.index, step.part) {
+        if log.sealed || log.next() != (self.index, step.part) {
             return Err(Error::RequestConflict);
         }
         let mut stdout = step.stdout.bytes;
@@ -273,18 +381,14 @@ impl Record<'_> {
             .iter()
             .enumerate()
             .filter_map(|(i, line)| {
-                (line.starts_with("::error ")
-                    && ["stdout", "stderr"].iter().any(|stream| {
-                        rendered[*stream]["lines"].as_array().is_some_and(|lines| {
-                            lines.iter().any(|v| v.as_str() == Some(line.as_str()))
-                        })
-                    }))
-                .then_some(i as u8)
+                (line.starts_with("::error ") && streams.iter().any(|s| s.lines.contains(line)))
+                    .then_some(i as u8)
             })
             .collect();
         let mut chunk = Chunk {
             annotations,
             failed_exit: step.exit.filter(|code| *code != 0),
+            message: step.message(self.error),
             recorded_ms: Some(ctx.now_ms()),
             label: self.label.filter(|_| step.part == 0).map(str::to_owned),
             bytes,
@@ -300,6 +404,7 @@ impl Record<'_> {
             // The digest comparison below still verifies the full step body.
             chunk.recorded_ms = prior.recorded_ms;
             chunk.label.clone_from(&prior.label);
+            chunk.message.clone_from(&prior.message);
             chunk.failed_exit = prior.failed_exit;
             if *prior != chunk {
                 return Err(Error::RequestConflict);
@@ -420,11 +525,23 @@ impl Receipt {
             return Err(Error::Invalid("Actions log chunk integrity failure"));
         }
         let step: Step = serde_json::from_slice(&body)?;
-        let mut value = step.render(&approved)?;
-        value["index"] = json!(chunk.index);
-        value["partial"] = json!(chunk.partial);
-        value["recorded_ms"] = json!(chunk.recorded_ms);
-        self.value["step"] = value;
+        let stdout = step.stdout.render(&approved)?;
+        let mut stderr = step.stderr.render(&approved)?;
+        if let Some(message) = chunk.message {
+            // This line explains the output before it. The sandbox clock may
+            // run ahead, so never let a reader sort it any earlier.
+            let time = [&stdout, &stderr]
+                .into_iter()
+                .filter_map(|stream| stream.times_ms.as_ref()?.last().copied())
+                .chain(chunk.recorded_ms.and_then(|at| at.try_into().ok()))
+                .max()
+                .unwrap_or_default();
+            stderr.insert(stderr.lines.len(), message, time);
+        }
+        self.value["step"] = json!({
+            "index":chunk.index,"part":step.part,"partial":chunk.partial,"exit":step.exit,
+            "stdout":stdout,"stderr":stderr,"recorded_ms":chunk.recorded_ms,
+        });
         Ok(self.value)
     }
 }
@@ -593,6 +710,7 @@ mod tests {
     fn output_budget_counts_completed_steps_and_each_partial_byte_once() {
         let page = |index, part, partial| Chunk {
             label: None,
+            message: None,
             failed_exit: None,
             annotations: Vec::new(),
             recorded_ms: None,
@@ -623,6 +741,7 @@ mod tests {
     fn capture_times_preserve_redaction_and_reject_malformed_records() {
         let stream = |data: &[u8]| Stream {
             bytes: 12,
+            omitted: None,
             lines: Lines::Timed {
                 epoch: 1000,
                 data: STANDARD.encode(data),
@@ -630,19 +749,64 @@ mod tests {
         };
         let render = |data: &[u8]| stream(data).render(&["ok".into()]);
         let output = render(&[0, 1, 0, 0, 0, 255, 0, 1, 0, 0]).unwrap();
-        assert_eq!(output["times_ms"], json!([1001, 1256]));
-        assert_eq!(output["lines"], json!(["ok", "[redacted]"]));
+        assert_eq!(output.times_ms, Some(vec![1001, 1256]));
+        assert_eq!(output.lines, ["ok", "[redacted]"]);
+        let long = Stream {
+            omitted: Some(7),
+            ..stream(&[0, 1, 0, 0, 0])
+        };
+        let output = long.render(&["ok".into()]).unwrap();
+        assert_eq!(output.times_ms, Some(vec![1001, 1001]));
+        assert_eq!(output.lines, ["[7 lines not recorded]", "ok"]);
         assert!(render(&[0; 4]).is_err());
         assert!(render(&[1, 0, 0, 0, 0]).is_err());
         assert!(render(&[0, 2, 0, 0, 0, 0, 1, 0, 0, 0]).is_err());
-        let full = [0; 255 * 5];
+        let full = || Stream {
+            bytes: STREAM_BYTES,
+            omitted: Some(STREAM_BYTES),
+            ..stream(&[0; 255 * 5])
+        };
         let page = Step {
             part: 7,
             exit: Some(255),
-            stdout: stream(&full),
-            stderr: stream(&full),
+            notice: Some(Notice::CacheMiss),
+            stdout: full(),
+            stderr: full(),
         };
         assert!(serde_json::to_vec(&page).unwrap().len() <= PAGE_BYTES as usize);
+    }
+
+    #[test]
+    fn a_step_explains_itself_only_through_text_of_the_server() {
+        let page = |exit, notice| {
+            let stream = json!({"bytes":0,"lines":[]});
+            json!({"part":0,"exit":exit,"notice":notice,"stdout":stream,"stderr":stream})
+        };
+        assert!(serde_json::from_value::<Step>(page(json!(1), json!("any text"))).is_err());
+        for (exit, notice, error, expected) in [
+            (json!(0), json!(null), None, None),
+            (
+                json!(1),
+                json!("timeout"),
+                None,
+                Some("Error: The step reached its time limit."),
+            ),
+            (
+                json!(0),
+                json!("cache_miss"),
+                None,
+                Some("Warning: No cache entry matches the key."),
+            ),
+            (
+                json!(null),
+                json!("timeout"),
+                Some("The runner stopped."),
+                Some("Error: The runner stopped."),
+            ),
+        ] {
+            let step: Step = serde_json::from_value(page(exit, notice)).unwrap();
+            assert_eq!(step.message(error).as_deref(), expected);
+        }
     }
 
     #[test]
@@ -650,28 +814,18 @@ mod tests {
         let approved = vec!["build ready".to_owned()];
         assert!(serde_json::from_value::<Stream>(json!({"bytes":3,"lines":["raw"]})).is_err());
         for invalid in [
-            Stream {
-                bytes: 1,
-                lines: Lines::Plain(vec![Some(1)]),
-            },
-            Stream {
-                bytes: 1,
-                lines: Lines::Plain(vec![]),
-            },
-            Stream {
-                bytes: 0,
-                lines: Lines::Plain(vec![None]),
-            },
-            Stream {
-                bytes: STREAM_BYTES + 1,
-                lines: Lines::Plain(vec![None]),
-            },
-            Stream {
-                bytes: 257,
-                lines: Lines::Plain(vec![None; 257]),
-            },
+            (1, vec![Some(1)]),
+            (1, vec![]),
+            (0, vec![None]),
+            (STREAM_BYTES + 1, vec![None]),
+            (257, vec![None; 257]),
         ] {
-            assert!(invalid.render(&approved).is_err());
+            let stream = Stream {
+                bytes: invalid.0,
+                omitted: None,
+                lines: Lines::Plain(invalid.1),
+            };
+            assert!(stream.render(&approved).is_err());
         }
     }
 }

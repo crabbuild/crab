@@ -348,15 +348,11 @@ impl Cell for Parent {
                             runner,
                             i64::try_from(now.as_millis())? + 10_000,
                         );
-                        assert!(executor::advance(
-                            &ctx,
-                            child,
-                            &manifest,
-                            executor::Launch::Prepare,
-                            cmd
-                        )
-                        .await?
-                        .is_none());
+                        let launch = executor::Launch::Prepare;
+                        let turn =
+                            executor::advance(&ctx, child, &manifest, launch, cmd, Value::Null)
+                                .await?;
+                        assert!(matches!(turn, executor::Turn::Wait));
                         json!(true)
                     }
                     "observe" if name == "partition" => {
@@ -375,16 +371,26 @@ impl Cell for Parent {
                         let until = storage.get_json("until")?.unwrap().as_i64().unwrap();
                         let cmd = executor::command(step, runner, until);
                         let launch = executor::launch(&ctx, &child)?;
-                        match executor::advance(&ctx, child.clone(), &manifest, launch, cmd).await?
-                        {
-                            Some(progress) if progress.index == 0 => {
+                        let turn = executor::advance(
+                            &ctx,
+                            child.clone(),
+                            &manifest,
+                            launch,
+                            cmd,
+                            Value::Null,
+                        )
+                        .await?;
+                        match turn {
+                            executor::Turn::Page(progress) if progress.index == 0 => {
                                 assert_eq!(launch, executor::Launch::Observe);
                                 assert!(progress.remainder.is_none());
                                 assert_eq!(progress.observation["env"]["VALUE"], "ok");
                                 executor::resume(&ctx, child, 0, json!({"count":2,"step":{"run":"test -s Cargo.lock && touch next"}})).await?;
                                 Value::Null
                             }
-                            Some(progress) if progress.terminated => progress.observation,
+                            executor::Turn::Page(progress) if progress.exit == Some(0) => {
+                                progress.observation
+                            }
                             _ => Value::Null,
                         }
                     }

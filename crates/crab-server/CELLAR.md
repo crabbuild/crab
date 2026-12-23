@@ -108,11 +108,12 @@ skipped and cancelled legs contributes one result. A partial group waits.
 Re-evaluation reads the saved plan and job rows without reopening Git.
 The reply identifies the attempt and the queued job indexes. Only the
 current delivery can reconcile those indexes with Repository reservations.
-The ledger allows two planning permits and rotates waiting attempts after
-each grant. Enrolled jobs also respect the signed `compute-2` slot
-limit. When all slots are occupied, the next job waits until retirement
-releases capacity. Building ahead in the merge queue does not add sandbox
-slots. A reservation arms the same
+The ledger rotates waiting attempts after each grant. With an enrolled
+executor, permits go only to runs that its approval covers, up to the
+signed `compute-2` slot limit. Without one, up to two planning permits
+show which jobs would run next. When all slots are occupied, the next job
+waits until retirement releases capacity. Building ahead in the merge
+queue does not add sandbox slots. A reservation arms the same
 Repository alarm for delivery of the attempt's complete permit set.
 ActionRun checks the immutable run, queued job indexes and deadline before
 saving the set. Repeating a grant leaves the revision unchanged. A stale
@@ -163,13 +164,22 @@ release an unbound claim when the matching name is absent. This relies
 on Cellar fencing retired activations and persisting the reservation
 before any provider request. Sibling jobs retain catalog access.
 
+A run ends as `cancelled` as soon as no host can continue it. That
+happens when the signed approval changes, or when the repository has a
+newer owner. The ActionRun alarm ends a run that holds a permit. The
+Repository ends the others when their lease expires or when they would
+get the next free slot.
+
 When the whole run has ended and the matching name is absent, ActionRun
 closes its catalog permanently. It waits for Cellar to confirm that
 every child has retired, then checks the name again. A failed checkpoint
 or concurrent reservation keeps the claim pending.
 
+A run that opens no claim within an hour ends as `timed_out`. After its
+first claim only the run deadline counts, six hours after admission.
+Neither outlives the signed approval.
 Opening a claim starts a 60-second lease capped by the job timeout and
-the run and queue deadlines. The trusted assignment contains a hex Ed25519
+the run deadline. The trusted assignment contains a hex Ed25519
 public key. Each heartbeat or completion signs the domain, bound permit
 including the exact ready allocation, sequence, absolute expiry in Unix
 milliseconds and optional result. A renewal cannot outlive the signed
@@ -183,7 +193,7 @@ Only a trusted executor may supply non-secret output data and workspace
 digests. They stay in private Cell storage. Run detail exposes job states only.
 
 The private ActionRun step read requires the exact attempt and a held
-grant before the queue deadline. It evaluates a zero-based step against
+grant of a run that has not expired. It evaluates a zero-based step against
 the frozen plan, prior job results and up to 32 KiB of caller observations.
 A skipped step returns null. This read changes no state and grants no
 execution authority. The executor must check the Repository lease before
@@ -262,7 +272,8 @@ the pinned setup-node distribution and Node 22.24.0 cache as in
 [`install_inputs.sh`](tests/actions/install_inputs.sh) under `/probe`.
 Use identical policies, credentials, architecture
 and image IDs on every participating peer. Drain claims before rotating
-or removing the profile. Never give a job the Docker socket or host keys.
+or removing the profile. A new approval cancels the unfinished runs of
+the previous one. Never give a job the Docker socket or host keys.
 
 1. [Preview the manual workflow](docs/checks.md#preview-a-push-or-pull-request)
    on the default branch. Review the exact YAML, local calls, commit,
@@ -437,6 +448,8 @@ This profile still needs disk and PID qualification.
 The parent evaluates each step with the latest
 observations and rechecks the grant before releasing the next instruction.
 The shell receives a clean environment plus evaluated workflow values.
+If an expression in `env`, `if`, `run` or `with` fails, only that step
+fails, with the reason in its log.
 A skipped named step records a skipped outcome. A later successful cleanup
 cannot reverse an earlier failure. The collector and commands share
 the sandbox filesystem and user. Treat every step as trusted, including
@@ -451,8 +464,8 @@ against an adversarial workflow.
   directory levels, 48 MiB of blob content and a 24 MiB pack. Repeated
   files count at every path. The sandbox releases each staged chunk
   as it assembles the pack, verifies SHA-256 and indexes it in place.
-  Only regular files and directories qualify. Checkout leaves LFS and
-  Xet pointers intact.
+  Symbolic links stay links and submodules are left out. Checkout leaves
+  LFS and Xet pointers intact.
 - `actions/setup-node@v4` with `node-version: 22` runs the installed
   JavaScript action offline. The next shell uses its selected Node binary.
 - The two [native artifact actions](docs/checks.md#workflow-artifacts)
@@ -501,14 +514,21 @@ parent to observe a running, uncancelled execution. It signs the next
 sequence, waits for the Repository to commit the expiry, then delivers
 that signed expiry to the matching sandbox. A retry reads the committed
 sequence and resends any unconfirmed expiry. Renewal cannot extend the
-original job, queue, run or approval deadlines. A missing submit reply
+original job, run or approval deadlines. A missing submit reply
 alone cannot authorize renewal.
 
 The collector checks its local deadline every 200 ms during a command.
 It uses the later of wall time and startup wall time plus monotonic elapsed
 time. A valid renewal must arrive before the five-second collection margin.
-Expiry or invalid evidence stops the current process group and prevents a
-success report. A step timeout also bounds the command independently.
+Expiry or invalid evidence stops every process of the job and prevents a
+success report.
+
+Each command leads its own session, so the collector can also find a
+background process that changed its group. A step that reaches its own time
+limit loses its session and fails. Processes that a finished step leaves
+behind serve the next steps and end with the job. Once the main process of
+a step has exited, the collector waits up to five seconds for its output.
+
 Before submission, the worker host independently verifies the signed
 deadline, child scope, Cellar labels, running container and runner image.
 It binds a monotonic timer to that full container ID. Without renewal
@@ -546,12 +566,14 @@ approval. Automatic takeover remains unqualified.
 
 [Job logs](docs/checks.md#execution-logs) stream one page when either
 pipe reaches 256 complete lines. The final page includes both remaining
-streams. Each step allows seven intermediate pages and a final page,
-with at most 4 MiB of input on each pipe. The job shares 16 MiB across
-all steps and both pipes. Managed evidence has a separate 512 KiB and
-256 frame ceiling per job, counted before acknowledgement. These
-limits do not bound Cellar's host-wide spool. Crossing a limit fails
-collection. Earlier pages stay available as incomplete evidence.
+streams. Each step allows seven intermediate pages and a final page. In a
+longer stream the final page keeps approved lines first, then the newest
+others, and says how many it left out. Each pipe accepts 4 MiB per step.
+The job shares 16 MiB across all steps and both pipes. Crossing either
+limit fails the step. Managed evidence has a separate 512 KiB and
+256 frame ceiling per job, counted before acknowledgement. Crossing it
+fails collection. Earlier pages stay available as incomplete evidence.
+These limits do not bound Cellar's host-wide spool.
 The collector sends only byte counts and indexes into the approved lines.
 Other lines become `[redacted]`. Keep secrets out of the job, including
 approved literals. The observed line order and counts remain visible.
@@ -566,29 +588,31 @@ which also releases storage charges. See the
 for storage operations and limits.
 
 Use [step command files](docs/checks.md#step-command-files) only for
-non-secret data. Each file accepts at most 2 KiB of UTF-8. The collector
-rejects malformed entries, symbolic links and attempts to update
-`GITHUB_*`, `RUNNER_*` or `NODE_OPTIONS` through `GITHUB_ENV`. Search
-paths stay in the sandbox and expire with the job.
+non-secret data. Each file accepts at most 16 KiB of UTF-8. A malformed
+entry, a symbolic link or an attempt to update `GITHUB_*`, `RUNNER_*` or
+`NODE_OPTIONS` through `GITHUB_ENV` fails the step and discards what it
+tried to pass on. Search paths stay in the sandbox and expire with the job.
 
 The [native artifact pin](src/actions/plan/catalog.rs) includes the
 collector source. Before changing it, drain affected jobs and retain
 the original deployment for reruns that still need that pin. A new
 deployment rejects reruns if the saved implementation digest differs.
 
-The collector counts all workspace entries and regular file bytes,
-including generated files. After checkout the limits are 8,448 entries and 52 MiB. Without
-checkout the limits are 2,304 entries and 20 MiB. Both allow 16 directory
-levels. Each observation hashes up to 160 files and sends at most
-32 KiB. Static `hashFiles` patterns narrow hashing to possible filename
-suffixes. Dynamic patterns
-and globs without a literal suffix need the full inventory. A step with
-no downstream file query still checks paths and sizes. Step outcomes,
-environment, runner and outputs together must fit 2 KiB. Job outputs
-using `hashFiles` require the final inventory to fit that same durable
-result budget. Other jobs drop file digests at completion. The inventory
-excludes the checkout's Git metadata. It rejects symlinks and incomplete
-inventories. The server checkpoints each managed frame before acknowledgement
+The collector reads workspace files only if the next step or the job
+outputs use `hashFiles`. Each literal pattern gives it a start directory and
+a path ending. A computed pattern needs every file. A linked file counts as
+its target's content. The walk skips Git metadata and linked directories.
+
+| Evidence | Limit |
+| --- | --- |
+| One inventory | 32,768 visited entries, 160 matching files, 52 MiB of content |
+| One observation | 32 KiB |
+| Step outcomes, outputs, environment and runner data of a job | 16 KiB |
+| Job outputs | 2 KiB |
+
+Without complete evidence only the `hashFiles` call fails. Job outputs are
+evaluated when the job ends, and its file digests are then discarded.
+The server checkpoints each managed frame before acknowledgement
 and signs the result only after observing termination and a drained cursor.
 Invalid or missing evidence cannot report success. Lease loss triggers cleanup.
 

@@ -3,7 +3,7 @@
 use super::{
     Change, Check, Fields, Plan, Value,
     condition::{self, Context},
-    event, source,
+    event, schedule, source,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,8 +32,27 @@ pub(crate) struct Observation {
     // No files means no evidence. A scope restricts which absent files
     // the evaluator can prove missing from this observation.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_suffixes: Option<BTreeSet<String>>,
+    pub file_scope: Option<BTreeSet<condition::Scope>>,
     pub files: Option<BTreeMap<String, [u8; 32]>>,
+}
+
+// Every pattern starts at the workspace root, with or without a slash.
+// The flag is false for an exclusion, which only ever removes files.
+pub(super) fn hash_pattern(raw: &str) -> Check<(&str, event::Pattern<'_>, bool)> {
+    let (pattern, include) = raw.strip_prefix('!').map_or((raw, true), |p| (p, false));
+    let pattern = match relative_to(pattern, WORKSPACE)
+        .or_else(|| pattern.strip_prefix("./"))
+        .or_else(|| pattern.strip_prefix('/'))
+        .unwrap_or(pattern)
+    {
+        "." => "**",
+        pattern => pattern,
+    };
+    if !super::checkout_path(pattern) {
+        return Err("unsupported hashFiles pattern");
+    }
+    let glob = event::compile(pattern).map_err(|_| "unsupported hashFiles pattern")?;
+    Ok((pattern, glob, include))
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -80,7 +99,10 @@ impl Observation {
     }
 
     pub(super) fn hash_files(&self, patterns: &[Option<Value>]) -> Check<Value> {
-        let files = self.files.as_ref().ok_or("missing workspace inventory")?;
+        let files = self
+            .files
+            .as_ref()
+            .ok_or("hashFiles could not read every file it needs")?;
         if patterns.len() > 32 {
             return Err("too many hashFiles patterns");
         }
@@ -90,26 +112,23 @@ impl Observation {
                 .as_ref()
                 .and_then(Value::as_str)
                 .ok_or("expected hashFiles pattern")?;
-            let (pattern, include) = raw.strip_prefix('!').map_or((raw, true), |p| (p, false));
-            let pattern = relative_to(pattern, WORKSPACE)
-                .or_else(|| pattern.strip_prefix("./"))
-                .or_else(|| pattern.strip_prefix('/'))
-                .unwrap_or(pattern);
-            if !super::checkout_path(pattern) {
-                return Err("invalid hashFiles pattern");
-            }
+            let (pattern, glob, include) = hash_pattern(raw)?;
             if include
-                && let Some(scope) = &self.file_suffixes
-                && !condition::hash_suffix(pattern).is_some_and(|s| scope.contains(s))
+                && let Some(scope) = &self.file_scope
+                && !scope.contains(&condition::hash_scope(pattern))
             {
                 return Err("incomplete workspace inventory");
             }
-            let glob = event::compile(pattern)?;
             for (flag, path) in selected.iter_mut().zip(files.keys()) {
                 if !super::checkout_path(path) {
                     return Err("invalid workspace path");
                 }
-                if glob.is_match(path) {
+                // A directory that matches includes everything below it.
+                if std::iter::successors(Some(path.as_str()), |path| {
+                    path.rsplit_once('/').map(|(parent, _)| parent)
+                })
+                .any(|path| glob.is_match(path))
+                {
                     *flag = include;
                 }
             }
@@ -127,16 +146,19 @@ impl Observation {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub(crate) struct Instruction {
     pub step: Option<Fields>,
     #[serde(skip_serializing_if = "Option::is_none")]
     github_env: Option<Fields>,
     id: Option<String>,
     pub count: usize,
-    file_suffixes: Option<BTreeSet<String>>,
-    #[serde(skip)]
-    pub output_files: bool,
+    file_scope: Option<BTreeSet<condition::Scope>>,
+    // Bytes that the outcomes of later named steps add to the job state.
+    reserve: usize,
+    // Why the step cannot run. It fails like any other step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     // Static labels stay on the host and never enter the command manifest.
     #[serde(skip)]
     pub labels: Vec<String>,
@@ -204,16 +226,17 @@ impl Plan {
         let mut prepared = None;
         let states = self.walk(
             changes,
-            |i, name, scope| {
+            |i, group, scope| {
                 if i == job {
                     let source = self
                         .sources
                         .get(&self.jobs[i].workflow)
                         .ok_or("missing workflow")?;
                     let (doc, _) = source::parse(source, &mut None)?;
-                    let job = &doc["jobs"][name];
-                    let step = prepare(&doc, job, index, scope, runtime)?;
-                    if step
+                    let definition = &doc["jobs"][&group.name];
+                    let mut instruction = instruction(&doc, definition, index, scope, runtime)?;
+                    if instruction
+                        .step
                         .as_ref()
                         .and_then(|s| s.get("uses"))
                         .and_then(Value::as_str)
@@ -222,39 +245,11 @@ impl Plan {
                     {
                         return Err("checkout requires contents read permission");
                     }
-                    let steps = job["steps"].as_array().ok_or("missing steps")?;
-                    let consumer = steps.get(index + 1).unwrap_or(&job["outputs"]);
-                    prepared = Some(Instruction {
+                    if index == 0 {
                         // Bind defaults even when the first step is skipped.
-                        github_env: (index == 0).then(|| self.job_environment(name)),
-                        file_suffixes: condition::hash_suffixes(consumer),
-                        step,
-                        id: job["steps"][index]["id"].as_str().map(str::to_owned),
-                        output_files: job["outputs"].as_object().is_some_and(|outputs| {
-                            outputs
-                                .values()
-                                .filter_map(Value::as_str)
-                                .any(|s| s.to_ascii_lowercase().contains("hashfiles"))
-                        }),
-                        labels: steps
-                            .iter()
-                            .map(|step| {
-                                ["name", "uses", "id"]
-                                    .iter()
-                                    .find_map(|&key| {
-                                        step[key].as_str().map(str::trim).filter(|value| {
-                                            !value.is_empty() && !value.contains("${{")
-                                        })
-                                    })
-                                    .unwrap_or("Run shell command")
-                                    .chars()
-                                    .filter(|c| !c.is_control())
-                                    .take(100)
-                                    .collect()
-                            })
-                            .collect(),
-                        count: steps.len(),
-                    });
+                        instruction.github_env = Some(self.job_environment(&group.name));
+                    }
+                    prepared = Some(instruction);
                 }
                 Ok(())
             },
@@ -264,6 +259,45 @@ impl Plan {
             return Err("job is not runnable");
         }
         prepared.ok_or("missing step scope")
+    }
+
+    // Evaluate outputs while the whole inventory of the last step is at
+    // hand. Only their values enter the durable result of the job.
+    pub(crate) fn job_outputs(
+        &self,
+        changes: &BTreeMap<usize, Change>,
+        job: usize,
+        runtime: &Observation,
+    ) -> Check<Fields> {
+        let mut outcome = schedule::Outcome::default();
+        self.walk(
+            changes,
+            |i, group, scope| {
+                if i != job {
+                    return Ok(());
+                }
+                let ids = BTreeSet::new();
+                let context = Context {
+                    runtime: Some(runtime),
+                    step: Some(&ids),
+                    ..*scope
+                };
+                for (name, template) in &group.outputs {
+                    let value = context.template(template)?.ok_or("unresolved job output")?;
+                    let text = condition::text(&value)?;
+                    outcome
+                        .outputs
+                        .insert(name.to_ascii_lowercase(), Value::from(text));
+                }
+                Ok(())
+            },
+            |_, _| {},
+        )?;
+        let size = serde_json::to_vec(&outcome).map_err(|_| "invalid job output")?;
+        if size.len() > schedule::Outcome::BYTES {
+            return Err("job outputs exceed 2 KiB");
+        }
+        Ok(outcome.outputs)
     }
 }
 
@@ -291,13 +325,13 @@ fn supported_job(job: &Value, read: bool) -> bool {
         })
 }
 
-fn prepare(
+fn instruction(
     doc: &Value,
     job: &Value,
     index: usize,
     scope: &Context<'_>,
     runtime: &Observation,
-) -> Check<Option<Fields>> {
+) -> Check<Instruction> {
     let steps = job["steps"].as_array().ok_or("missing steps")?;
     let step = steps
         .get(index)
@@ -306,7 +340,7 @@ fn prepare(
     let ids = steps[..index]
         .iter()
         .filter_map(|v| v["id"].as_str().map(str::to_ascii_lowercase))
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     if runtime.steps.len() != ids.len()
         || !ids
             .iter()
@@ -314,6 +348,71 @@ fn prepare(
     {
         return Err("expected observations for preceding named steps");
     }
+    let mut prepared = Instruction {
+        id: step.get("id").and_then(Value::as_str).map(str::to_owned),
+        count: steps.len(),
+        file_scope: condition::hash_scopes(steps.get(index + 1).unwrap_or(&job["outputs"])),
+        reserve: steps[index + 1..]
+            .iter()
+            .filter_map(|step| step["id"].as_str())
+            .map(|id| id.len() + 64)
+            .sum(),
+        labels: steps.iter().map(label).collect(),
+        ..Default::default()
+    };
+    // The definition was valid, but values of earlier steps can still break
+    // an expression. That fails this step, and always() steps still run.
+    let failure = match enter(doc, job, step, &ids, scope, runtime) {
+        Ok(None) => return Ok(prepared),
+        Ok(Some(observed)) => {
+            let context = Context {
+                step: Some(&ids),
+                runtime: Some(&observed),
+                ..*scope
+            };
+            let mut step = step.clone();
+            let result = expand(&mut step, doc, job, &context, &observed.env);
+            if result.is_err() {
+                // GitHub lets a job continue only after the condition passed.
+                step.retain(|key, value| key == "continue-on-error" && value.is_boolean());
+            }
+            prepared.step = Some(step);
+            result.err()
+        }
+        Err(reason) => {
+            prepared.step = Some(Fields::new());
+            Some(reason)
+        }
+    };
+    prepared.error = failure.map(|reason| format!("This step could not start: {reason}."));
+    Ok(prepared)
+}
+
+fn label(step: &Value) -> String {
+    ["name", "uses", "id"]
+        .iter()
+        .find_map(|&key| {
+            step[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && !value.contains("${{"))
+        })
+        .unwrap_or("Run shell command")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect()
+}
+
+// Resolve the environment, then the condition. None skips the step.
+fn enter(
+    doc: &Value,
+    job: &Value,
+    step: &Fields,
+    ids: &BTreeSet<String>,
+    scope: &Context<'_>,
+    runtime: &Observation,
+) -> Check<Option<Observation>> {
     let mut observed = runtime.clone();
     observed.env.clear();
     for layer in [doc, job] {
@@ -322,74 +421,82 @@ fn prepare(
     // GITHUB_ENV from earlier steps overrides job defaults. Siblings in
     // the current env map must all evaluate against the same prior values.
     observed.env.extend(runtime.env.clone());
-    let context = Context {
-        step: Some(&ids),
-        runtime: Some(&observed),
-        ..*scope
-    };
-    let local = resolve_env(&steps[index]["env"], &context)?;
-    observed.env.extend(local);
-    let context = Context {
-        step: Some(&ids),
-        runtime: Some(&observed),
-        ..*scope
-    };
-    if !context
-        .condition(step.get("if"))?
-        .ok_or("unresolved step condition")?
-    {
-        return Ok(None);
+    if let Some(env) = step.get("env") {
+        let context = Context {
+            step: Some(ids),
+            runtime: Some(&observed),
+            ..*scope
+        };
+        let local = resolve_env(env, &context)?;
+        observed.env.extend(local);
     }
-    let mut result = step.clone();
-    result.remove("if");
-    result.insert(
+    let context = Context {
+        step: Some(ids),
+        runtime: Some(&observed),
+        ..*scope
+    };
+    let enabled = context
+        .condition(step.get("if"))?
+        .ok_or("unresolved step condition")?;
+    Ok(enabled.then_some(observed))
+}
+
+fn expand(
+    step: &mut Fields,
+    doc: &Value,
+    job: &Value,
+    context: &Context<'_>,
+    env: &BTreeMap<String, String>,
+) -> Check<()> {
+    step.remove("if");
+    step.insert(
         "env".into(),
-        serde_json::to_value(&observed.env).map_err(|_| "invalid environment")?,
+        serde_json::to_value(env).map_err(|_| "invalid environment")?,
     );
-    if result.contains_key("run") {
+    if step.contains_key("run") {
         for key in ["shell", "working-directory"] {
             if let Some(v) = job["defaults"]["run"]
                 .get(key)
                 .or_else(|| doc["defaults"]["run"].get(key))
             {
-                result.entry(key).or_insert_with(|| v.clone());
+                step.entry(key).or_insert_with(|| v.clone());
             }
         }
     }
+    // A failure in a later value must still find this one resolved.
     for key in [
+        "continue-on-error",
         "name",
         "run",
         "shell",
         "working-directory",
         "timeout-minutes",
-        "continue-on-error",
     ] {
-        if let Some(v) = result.get_mut(key) {
+        if let Some(v) = step.get_mut(key) {
             *v = context.template(v)?.ok_or("unresolved step value")?;
         }
     }
-    if let Some(args) = result.get_mut("with").and_then(Value::as_object_mut) {
+    if let Some(args) = step.get_mut("with").and_then(Value::as_object_mut) {
         for value in args.values_mut() {
             *value = context.resolve(value)?;
         }
     }
     // A previous step can supply the directory only after admission.
-    if let Some(path) = result.get_mut("working-directory") {
+    if let Some(path) = step.get_mut("working-directory") {
         let relative = path
             .as_str()
             .and_then(super::run_directory)
             .ok_or("invalid working directory")?;
         *path = Value::from(relative);
     }
-    if let Some(cmd) = result.get_mut("run") {
+    if let Some(cmd) = step.get_mut("run") {
         let script = condition::text(cmd)?;
         if script.trim().is_empty() || script.contains('\0') || script.len() > 16 * 1024 {
             return Err("invalid expanded step command");
         }
         *cmd = Value::String(script);
     }
-    if observed
-        .env
+    if env
         .iter()
         .map(|(k, v)| k.len() + v.len() + 2)
         .sum::<usize>()
@@ -397,7 +504,12 @@ fn prepare(
     {
         return Err("environment exceeds 32 KiB");
     }
-    Ok(Some(result))
+    // One 64 KiB delivery also carries the files of an artifact step.
+    let size = serde_json::to_vec(step).map_err(|_| "invalid step value")?;
+    if size.len() > 48 * 1024 {
+        return Err("encoded step exceeds 48 KiB");
+    }
+    Ok(())
 }
 
 fn resolve_env(env: &Value, scope: &Context<'_>) -> Check<BTreeMap<String, String>> {

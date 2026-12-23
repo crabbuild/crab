@@ -326,6 +326,14 @@ impl Enrollment {
         repo.is_some_and(|repo| repo.ownership_epoch == run.owner_epoch)
     }
 
+    /// Whether this run can never start another job: its approval was replaced
+    /// or its repository has a newer owner. A deleted one has no owner yet.
+    pub fn revoked(&self, run: &Run, now: i64) -> bool {
+        let server = self.server.get().and_then(std::sync::Weak::upgrade);
+        let repo = server.and_then(|server| server.repositories.by_id(run.key.repository));
+        !self.authorizes(run, now) || repo.is_some_and(|r| r.ownership_epoch > run.owner_epoch)
+    }
+
     pub fn slots(&self) -> u8 {
         self.approval.slots
     }

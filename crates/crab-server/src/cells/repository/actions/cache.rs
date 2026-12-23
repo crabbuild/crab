@@ -67,13 +67,15 @@ pub(in crate::cells) struct Entry {
     epoch: u32,
 }
 
-fn authorize(ctx: &mut Transaction<'_>, assignment: Assignment) -> Result<()> {
-    if !matches!(Authority::execute(ctx, assignment)?, Some((Evidence::Catalog(child), _))
-        if child.state == cellar::sdk::containers::SandboxAllocationState::Ready)
-    {
-        return Err(Error::AccessDenied);
+fn authorize(ctx: &mut Transaction<'_>, assignment: Assignment) -> Result<reports::Lease> {
+    match Authority::execute(ctx, assignment)? {
+        Some((Evidence::Catalog(child), lease))
+            if child.state == cellar::sdk::containers::SandboxAllocationState::Ready =>
+        {
+            Ok(lease)
+        }
+        _ => Err(Error::AccessDenied),
     }
-    Ok(())
 }
 
 pub(super) fn installed(ctx: &Transaction<'_>) -> Result<bool> {
@@ -117,8 +119,7 @@ impl Mutation for Find {
         (assignment, query): Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let scope = query.scope(&assignment.run)?;
-        let until = assignment.run.queue_deadline_ms;
-        authorize(ctx, assignment)?;
+        let until = authorize(ctx, assignment)?.deadline;
         Ok(MutationResult::Success(find(ctx, &scope, &query, until)?))
     }
 }
@@ -148,8 +149,8 @@ fn find(ctx: &Transaction<'_>, scope: &str, query: &Query, until: i64) -> Result
         if let Some(row) = found.rows.first() {
             let mut entry = decode(row)?;
             entry.archive.sealed = true;
-            // A resumed step reopens the frozen object. Hold it through the
-            // latest time this run can dispatch, even if the producer retires.
+            // A resumed step reopens the frozen object. Hold it for as long
+            // as this job can run, even if the producer retires.
             ctx.query(
                 "UPDATE actions_cache SET held=max(held,?),accessed=? WHERE id=?",
                 &[

@@ -8,6 +8,7 @@ use crate::{
     actions::plan::{artifact, artifact_path, cache as inputs},
     cells::{
         action_artifacts::{self, Artifact, MAX_CONTENT},
+        action_logs::Notice,
         enrollment::Enrollment,
         executor::{self, PACK_CHUNK_BYTES},
         repository::actions::{
@@ -330,8 +331,8 @@ impl Transfer<'_> {
             .map_err(Error::sdk)??;
         // Large offset tables would crowd out step inputs in the 64 KiB
         // resume frame. Bind the separately staged table to this instruction.
-        let files = if files.as_array().is_some_and(|entries| entries.len() > 128) {
-            let index = serde_json::to_vec(&files)?;
+        let index = serde_json::to_vec(&files)?;
+        let files = if index.len() > 8 * 1024 {
             if index.len() > READ_BYTES {
                 return Err(INVALID);
             }
@@ -391,7 +392,7 @@ impl Transfer<'_> {
         if download {
             let (root, destination) = artifact::destination(path).map_err(|_| INVALID)?;
             let Some(found) = prior.filter(|a| a.sealed && a.expires_ms > now) else {
-                return Ok(json!({"error":"artifact unavailable"}));
+                return Ok(json!({"error":Notice::Missing}));
             };
             return self.download(repo, key, &found, root, destination).await;
         }
@@ -405,7 +406,7 @@ impl Transfer<'_> {
         if let Some(ref entry) = prior
             && (entry.job, entry.step) != (job, self.index)
         {
-            return Ok(json!({"error":"duplicate artifact name"}));
+            return Ok(json!({"error":Notice::Duplicate}));
         }
         let saved = if let Some(entry) = prior.filter(|a| a.sealed) {
             entry
@@ -414,9 +415,9 @@ impl Transfer<'_> {
                 args["include-hidden-files"] == true || args["include-hidden-files"] == "true";
             let Some(body) = self.capture(upload, hidden, false).await? else {
                 return Ok(match args["if-no-files-found"].as_str() {
-                    Some("error") => json!({"error":"no files found"}),
+                    Some("error") => json!({"error":Notice::Empty}),
                     Some("ignore") => json!({}),
-                    _ => json!({"warning":"no files found"}),
+                    _ => json!({"warning":Notice::Empty}),
                 });
             };
             let index = self.index;
@@ -491,7 +492,11 @@ pub(super) async fn stage(
         };
         transfer.check(false).await?;
         match value {
-            Err(Error::Invalid(_)) => Ok(json!({"error":"invalid artifact"})),
+            // Saving a cache is optional and must never fail the job.
+            Err(Error::Invalid(_)) if cache == Some(inputs::Action::Save) => {
+                Ok(json!({"warning":Notice::Invalid}))
+            }
+            Err(Error::Invalid(_)) => Ok(json!({"error":Notice::Invalid})),
             result => result,
         }
     }
@@ -541,8 +546,11 @@ impl Transfer<'_> {
         if action == inputs::Action::Save {
             // Capture at the explicit save step, before any later changes.
             // No guest files exist before launch. PR jobs never publish.
-            if self.index != 0 && assignment.run.pull.is_none() {
-                self.save_cache(server, repo, path, query).await?;
+            if self.index != 0
+                && assignment.run.pull.is_none()
+                && !self.save_cache(server, repo, path, query).await?
+            {
+                return Ok(json!({"warning":Notice::Empty}));
             }
             return Ok(json!({}));
         }
@@ -591,7 +599,7 @@ impl Transfer<'_> {
                 value["matched"] = json!(found.key);
             }
         } else if enabled("fail-on-cache-miss") {
-            value["error"] = json!("cache miss");
+            value["error"] = json!(Notice::CacheMiss);
         }
         if action == inputs::Action::Restore {
             value["primary"] = json!(key);
@@ -599,13 +607,14 @@ impl Transfer<'_> {
         Ok(value)
     }
 
+    // Returns false if no file matches the path.
     async fn save_cache(
         &mut self,
         server: &Server,
         repo: &Repository,
         path: &str,
         query: cache::Query,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let assignment = &self.permit.assignment;
         let job = assignment.job;
         let step = self.index;
@@ -622,13 +631,13 @@ impl Transfer<'_> {
             .iter()
             .any(|a| a.cache && a.job == job && a.step == step && a.sealed)
         {
-            return Ok(());
+            return Ok(true);
         }
         self.check(false).await?;
         let upload = artifact::Upload::cache(path).map_err(|_| INVALID)?;
         let Some(body) = self.capture(upload, true, true).await? else {
             tracing::warn!(job, step, "Actions cache selection was empty");
-            return Ok(());
+            return Ok(false);
         };
         let data = body.clone();
         let request =
@@ -636,13 +645,14 @@ impl Transfer<'_> {
                 .await
                 .map_err(Error::sdk)??;
         match self.store(server, repo, request, body, Some(query)).await {
-            Ok(_) => Ok(()),
+            Ok(_) => {}
+            // Another job saved this key first, or the quota is full.
             Err(Error::Invalid(_)) => {
                 tracing::warn!(job, step, "Actions cache was not saved");
-                Ok(())
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
         }
+        Ok(true)
     }
 
     // The attempt ledger must survive a lost PUT reply. Cache publication
@@ -739,7 +749,7 @@ pub(super) async fn save_caches(
             .await;
         admission.release().await;
         match saved {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(Error::Invalid(_)) => tracing::warn!(
                 job = assignment.job,
                 step = index,

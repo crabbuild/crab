@@ -2299,10 +2299,14 @@ For an otherwise ready matrix, the next eligible leg
 fills the vacated `max-parallel` slot. Start and cancellation replies carry
 the current set of queued job indexes. The Repository applies that demand
 only for the matching delivery, claims newly eligible groups once and
-reserves up to two jobs across all attempts. Waiters rotate by attempt
+reserves up to two jobs across all attempts. With an enrolled executor it
+reserves only for runs that the current approval covers, up to the signed
+slot count. Waiters rotate by attempt
 after each grant. Each reservation also arms durable delivery to ActionRun.
 Only the matching attempt can record the grant for still-queued jobs before
-the queue deadline. Replay cannot shrink the accepted set. Cancellation
+the run expires. A run expires at its queue deadline until its first job
+opens a claim, then at its run deadline. Replay cannot shrink the accepted
+set. Cancellation
 preempts delivery and removes the affected receipts in the same transaction
 as the job changes. The Repository delivers any surviving set again.
 Run detail reports `reserved_jobs`, `permits_pending` and `executor_jobs`.
@@ -2389,12 +2393,15 @@ reads those observations to resolve job outputs, including step outputs,
 runner fields and `hashFiles`. An inventory contains only relative names
 and SHA-256 values from the executor. The server hashes the selected
 digests in lexical path order. No matches yield an empty string. Missing
-inventory fails evaluation. A static file query requests up to 32 literal
-suffixes from the following step or job outputs. The collector checks
-all file types and sizes, then sends only candidate hashes. The server
-rejects a query outside the reported scope and applies all glob and
-exclusion rules to the candidates. Dynamic or unbounded queries require
-all hashes. The supported patterns are the same bounded
+inventory fails evaluation. The collector takes an inventory only when the
+following step or the job outputs use `hashFiles`. Each literal pattern
+requests a start directory and a path ending. The collector walks from
+those directories without entering linked ones and sends only candidate
+hashes. A linked file counts as its target's content. The server
+rejects a pattern whose scope was not reported and applies all glob and
+exclusion rules to the candidates. Dynamic patterns require
+all hashes. An inventory over its limits fails only the `hashFiles` call
+that needed it. The supported patterns are the same bounded
 subset as path filters. Matrix outputs merge in frozen leg order. Local
 calls expose only their declared links.
 
@@ -2434,9 +2441,11 @@ changing the frame acknowledgement digest. Each renewal normally adds one
 managed status check, one Repository mutation, one sandbox write and one
 local receipt. It does no Git transfer. Idle runs have no heartbeat.
 
-The collector monitors the process group locally. It accepts a valid
+The collector accepts a valid
 extension only before the previous deadline's five-second margin.
-A missed renewal prevents a success report and stops the process group.
+A missed renewal prevents a success report and stops every process of the
+job. The collector finds them by session, because gVisor can lose track of
+a process group whose leader has exited.
 The worker verifies the same signed expiry before submission and on
 renewal. Each delivery adds one filtered local engine lookup. Startup
 inspects both immutable image IDs. A monotonic worker timer kills that
@@ -2459,8 +2468,11 @@ The collector encodes only approved line indexes and redaction markers.
 [Writers can page through logs](../../../crates/crab-server/docs/checks.md#execution-logs)
 as commands run. ActionRun keeps a checksummed manifest per job.
 Repository storage holds up to 64 immutable pages per job. Each step allows 4 MiB per stream, seven
-256-line pages and one final page. Raw output shares a 16 MiB limit
-across both streams and all steps. The collector charges incoming bytes
+256-line pages and one final page. A longer stream keeps its approved lines
+and its newest others on the final page, with a count of the lines left out.
+Raw output shares a 16 MiB limit
+across both streams and all steps. A step over either byte limit fails.
+The collector charges incoming bytes
 and ActionRun checks cumulative receipts, counting each completed step
 once. The frame checkpoint charges up to 512 KiB for all observations
 and log pages in a job, with no additional charge on ack replay. This
@@ -2470,6 +2482,11 @@ pages or part of a page. Checkpoint it before provider acknowledgement.
 Consume one complete page and advance the saved byte position atomically.
 Only the final observation can release a new instruction. Stream drain
 still gates a successful seal.
+
+A step that fails without output of its own needs a reason in its log. The
+collector reports only a code, such as `timeout` or `directory`. The server
+adds the matching sentence after the approved lines. The guest cannot place
+text in a log this way.
 
 The [log ledger](../../../crates/crab-server/src/cells/action_logs.rs)
 reserves the next page's size and digest before any upload. The parent
@@ -4583,6 +4600,8 @@ can retry after one hour. Accounting for shared roots remains open.
 
 A transfer moves the workflow registry to the new ownership epoch. Work of the
 former owner can no longer start a job, renew its lease or report a result.
+Its enrolled runs end as `cancelled` once the jobs in their way have stopped.
+A replaced approval ends the runs of the previous one in the same way.
 Events without a run give back their refs and queue slots. The worker removes
 expired sources, caches and outputs with the current owner's authority,
 because the transfer moved their storage claims as well.
@@ -4931,11 +4950,14 @@ root at the previous tip in its own Capsule transaction. That closes the
 line, and the next event starts another. A worker removes the root after the
 last event of its line has ended and the retention of its runs is over.
 
-A publisher reads the list of these branches before it takes its leases. Only
-the server that owns the Repository Cell can publish. Until it does, no event
-can join another branch than the approved one, so that branch always counts as
-listed. The planner creates the root only if the new commits do not reach the
-previous tip. A root that no event needs is removed again.
+A publisher reads the list of these branches before it takes its leases. Of all
+servers, only the owner of the Repository Cell can publish. Until it does, no
+event can join another branch than the approved one, so that branch always
+counts as listed. The planner creates the root only if the new commits do not
+reach the previous tip, and does not validate that published tip again. A root
+that no event needs is removed again. If that fails, the Cell retries hourly,
+as for the source of a run. A [direct writer](#trigger-transport-boundary)
+bypasses all of this and creates no root.
 
 A full queue refuses a Git push or file edit before Crab stores its pack,
 and its author sees the reason. The decision checks the queue and the
@@ -5243,8 +5265,9 @@ output readers on this profile still need qualification.
   ref capture lists it. The checkpoint caches at most 16,384 heads and 8 MiB.
   This changes a released storage protocol.
 - Add settings mutation, policy/definition re-evaluation and
-  expiration/collection. A transfer or deletion fences the former owner's
-  runs, but queued ones hold their slots until the queue deadline.
+  expiration/collection.
+- Show why a run ended when its approval was replaced or its repository was
+  transferred. It reads `cancelled` like a request by a writer.
 
 **First release gate:** pass every first-release case in section 10 on a fresh
 installation. Push the unchanged workflow, open a PR, watch logs and merge

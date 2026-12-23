@@ -124,6 +124,105 @@ async fn artifact_alarm_retries_the_same_key_and_preserves_log_expiry() {
     .await;
 }
 
+// Store a run whose only job holds its permit.
+fn granted(s: &Storage, now: i64) -> crate::cells::Result<Run> {
+    let source = "on: workflow_dispatch\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps: [{run: exit}]\n";
+    let plan = crate::actions::plan::fixture(source).unwrap();
+    let run = Run {
+        key: Key {
+            repository: Uuid::now_v7(),
+            run: Uuid::now_v7(),
+            attempt: 1,
+        },
+        workflow: Uuid::now_v7(),
+        event: Uuid::now_v7(),
+        source_transaction: "source".into(),
+        push: None,
+        pull: None,
+        path: ".github/workflows/ci.yml".into(),
+        reference: "refs/heads/main".into(),
+        commit: "a".repeat(40),
+        owner_epoch: 1,
+        plan_digest: plan.digest()?,
+        enrollment: Some("issuer".into()),
+        queued_ms: now,
+        source_expires_ms: now + 100_000,
+        queue_deadline_ms: now + 10_000,
+        deadline_ms: now + 100_000,
+    };
+    let ctx = &mut Transaction::alarm(s, now);
+    actions::initialize(ctx, run.key, true)?;
+    let capture = actions::Capture {
+        run: run.clone(),
+        plan,
+        replay: Default::default(),
+    };
+    actions::Start::execute(ctx, capture)?;
+    let jobs = [0].into();
+    actions::Grant::execute(
+        ctx,
+        actions::Grant {
+            run: run.clone(),
+            jobs,
+        },
+    )?;
+    Ok(run)
+}
+
+fn ended(s: &Storage, now: i64) -> crate::cells::Result<String> {
+    match actions::due(&Transaction::alarm(s, now))? {
+        Some(actions::Work::Finish(_, status)) => Ok(status),
+        _ => panic!("the run must end"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_run_that_never_started_ends_at_its_queue_deadline() {
+    with_storage(Arc::new(|storage| {
+        Box::pin(async move {
+            for started in [false, true] {
+                storage.transaction_sync(|s| {
+                    let run = granted(s, unix_now_ms()?)?;
+                    if started {
+                        let ctx = Transaction::alarm(s, run.queued_ms);
+                        actions::begin_open(&ctx, 0, "sandbox")?;
+                    }
+                    let work = actions::due(&Transaction::alarm(s, run.queue_deadline_ms))?;
+                    let dispatched = matches!(work, Some(actions::Work::Dispatch(..)));
+                    assert_eq!(dispatched, started);
+                    assert_eq!(ended(s, run.deadline_ms)?, "timed_out");
+                    s.rollback()?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_run_ends_as_cancelled_unless_it_already_has_a_result() {
+    with_storage(Arc::new(|storage| {
+        Box::pin(async move {
+            for (late, expected) in [(false, "cancelled"), (true, "timed_out")] {
+                storage.transaction_sync(|s| {
+                    let run = granted(s, unix_now_ms()?)?;
+                    if late {
+                        ended(s, run.queue_deadline_ms)?;
+                    }
+                    actions::revoke(&Transaction::alarm(s, run.queued_ms))?;
+                    assert_eq!(ended(s, run.queued_ms)?, expected);
+                    s.rollback()?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    }))
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn attempt_alarms_never_delete_repository_owned_cache_objects() {
     with_storage(Arc::new(|storage| {
@@ -225,7 +324,14 @@ fn check_logs(
             approved: &approved,
             partial,
             seal: false,
+            error: None,
         };
+        let next = || {
+            storage.transaction_sync(|s| {
+                Ok(action_logs::position(&Transaction::alarm(s, now), &run, 0)?)
+            })
+        };
+        assert_eq!(next()?, Some((0, 0)));
         let page = |cursor, at| {
             storage.transaction_sync(|s| {
                 Ok(Page::execute(
@@ -248,11 +354,15 @@ fn check_logs(
             } else {
                 vec![Some(0), None, Some(1)]
             };
-            let value = json!({
+            let mut value = json!({
                 "part":cursor%8, "exit":if cursor == 7 { Some(2) } else { None },
                 "stdout":{"bytes":512, "lines":lines},
                 "stderr":{"bytes":0, "lines":[]}
             });
+            if cursor == 7 {
+                assert_eq!(next()?, Some((0, 7)));
+                value["notice"] = json!("timeout");
+            }
             let reserve = |value| {
                 storage
                     .transaction_sync(|s| Ok(receipt.reserve(&Transaction::alarm(s, now), value)?))
@@ -288,6 +398,7 @@ fn check_logs(
             storage
                 .transaction_sync(|s| Ok(receipt.commit(&Transaction::alarm(s, now), retry)?))?;
         }
+        assert_eq!(next()?, Some((1, 0)));
         calls();
         let response = page(7, now)?.unwrap().read(&repo, key).await?;
         assert_eq!(response["annotations"], json!({(diagnostic):7}));
@@ -298,6 +409,13 @@ fn check_logs(
         assert_eq!(
             response["step"]["stdout"]["lines"],
             json!(["build ready", "[redacted]", diagnostic])
+        );
+        assert_eq!(
+            response["step"]["stderr"],
+            json!({
+                "bytes":0, "times_ms":[now],
+                "lines":["Error: The step reached its time limit."]
+            })
         );
         assert!(page(8, now)?.unwrap().read(&repo, key).await?["step"].is_null());
         let read = calls();

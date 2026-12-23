@@ -7,9 +7,13 @@ const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const test = require("node:test");
 
-const collector = fs.readFileSync(join(__dirname, "../../src/cells/shell.cjs"), "utf8");
+// node -e wraps a script that names crypto in a block, which turns its strict
+// mode off. Restore it here, so that an undeclared variable fails a test.
+const strict = name => "(() => {" + fs.readFileSync(join(__dirname, "../../src/cells", name), "utf8") + "\n})()";
+const collector = strict("shell.cjs");
 
-function collect(step, ttl = 60000, following = [], source, file_suffixes) {
+// With a speed, the runner's clock passes that much faster than real time.
+function collect(step, ttl = 60000, following = [], source, file_scope, speed) {
     const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
     try {
         for (const [i, instruction] of following.entries()) {
@@ -24,12 +28,14 @@ function collect(step, ttl = 60000, following = [], source, file_suffixes) {
             source = { commit, chunks: Math.ceil(pack.length / chunk),
                 sha256: source.sha256 ?? createHash("sha256").update(pack).digest("hex") };
         }
-        const first = { step, file_suffixes, id: step?.id, count: following.length + 1,
+        const first = { step, file_scope, id: step?.id, count: following.length + 1,
             github_env: { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
                 GITHUB_REF: "refs/heads/topic", GITHUB_EVENT_NAME: "push", GITHUB_JOB: "build" },
             source, log_lines: ["approved"] };
         const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" } });
-        return spawnSync(process.execPath, ["-e", collector, input], {
+        const clock = speed ? "const real = performance.now.bind(performance);" +
+            "performance.now = () => real() * " + speed + ";" : "";
+        return spawnSync(process.execPath, ["-e", clock + collector, input], {
             env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir },
             encoding: "utf8", timeout: 10000,
         });
@@ -37,6 +43,8 @@ function collect(step, ttl = 60000, following = [], source, file_suffixes) {
         fs.rmSync(dir, { recursive: true, force: true });
     }
 }
+
+const last = result => decode(result.stdout.trim().split("\n").at(-1));
 
 function decode(text) {
     const page = JSON.parse(text);
@@ -110,28 +118,36 @@ test("full pages precede the terminal observation and keep split streams separat
     assert.ok(!result.stdout.includes("secret"));
 });
 
-test("overflow stops collection without publishing a terminal result", () => {
-    const result = collect({run: 'for i in {1..2048}; do echo private; done'});
-    assert.equal(result.status, 1);
+test("the last page of a long log keeps approved lines, then the newest others", () => {
+    const result = collect({run: 'for i in {1..1792}; do echo private; done; echo approved; for i in {1..1000}; do echo private; done'});
+    assert.equal(result.status, 0, result.stderr);
     const pages = result.stdout.trim().split("\n").map(decode);
-    assert.equal(pages.length, 7);
-    assert.ok(pages.every(page => page.chunk && !page.log));
+    assert.equal(pages.length, 8);
+    assert.ok(pages.slice(0, 7).every(page => page.chunk && !page.log));
+    const { log, failed } = pages[7];
+    assert.equal(failed, false);
+    assert.equal(log.exit, 0);
+    assert.deepEqual(log.stdout, { bytes: 8009, omitted: 746, lines: [0, ...Array(254).fill(null)] });
     assert.ok(!result.stdout.includes("private"));
 });
 
 test("the job output budget spans streams and step boundaries", () => {
     const step = {run: "head -c 4194304 /dev/zero; head -c 4194304 /dev/zero >&2"};
-    const result = collect(step, 60000, [{step}, {step:{run:"printf x >&2"}}]);
-    assert.equal(result.status, 1);
+    const result = collect(step, 60000, [{step}, {id: "over", step: {run: "printf x >&2; sleep 5"}}, {id: "after", step: {run: "true"}}]);
+    assert.equal(result.status, 0, result.stderr);
     const pages = result.stdout.trim().split("\n").map(decode);
-    assert.equal(pages.length, 2);
-    for (const page of pages) {
+    assert.equal(pages.length, 4);
+    for (const page of pages.slice(0, 2)) {
         assert.equal(page.log.stdout.bytes, 4194304);
         assert.equal(page.log.stderr.bytes, 4194304);
     }
+    assert.deepEqual(pages[2].log, { part: 0, exit: 1, notice: "output",
+        stdout: { bytes: 0, lines: [] }, stderr: { bytes: 0, lines: [] } });
+    assert.equal(pages[3].steps.over.outcome, "failure");
+    assert.equal(pages[3].steps.after.outcome, "success");
 });
 
-const artifactReader = fs.readFileSync(join(__dirname, "../../src/cells/application/artifact.cjs"), "utf8");
+const artifactReader = strict("application/artifact.cjs");
 
 test("artifact reads verify file boundaries, omit hidden files and refuse links", () => {
     const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
@@ -164,24 +180,26 @@ test("artifact receipt exposes the verified digest and a duplicate upload fails 
     const step = { uses: "actions/upload-artifact@v4", with: { path: "file" } };
     const result = collect({ run: "echo data > file" }, 60000, [
         { id: "sent", step, artifact: { id: "abc", url: "/download", sha256: "a".repeat(64) } },
-        { id: "duplicate", step, artifact: { error: "duplicate artifact name" } },
+        { id: "duplicate", step, artifact: { error: "duplicate" } },
     ]);
     assert.equal(result.status, 0, result.stderr);
-    const final = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    const final = last(result);
+    assert.equal(final.log.notice, "duplicate");
     assert.equal(final.steps.sent.outputs["artifact-digest"], "a".repeat(64));
     assert.equal(final.steps.duplicate.outcome, "failure");
     assert.equal(final.failed, true);
 });
 
-test("an upload without files succeeds and records one redacted warning line", () => {
+test("an upload without files succeeds and reports why it stored nothing", () => {
     const step = { uses: "actions/upload-artifact@v4", with: { path: "missing" } };
     const result = collect({ run: "true" }, 60000, [
-        { id: "empty", step, artifact: { warning: "no files found" } },
+        { id: "empty", step, artifact: { warning: "empty" } },
     ]);
     assert.equal(result.status, 0, result.stderr);
-    const final = decode(result.stdout.trim().split("\n").at(-1));
+    const final = last(result);
     assert.equal(final.steps.empty.outcome, "success");
-    assert.deepEqual(final.log.stderr, { bytes: 14, lines: [null] });
+    assert.equal(final.log.notice, "empty");
+    assert.deepEqual(final.log.stderr, { bytes: 0, lines: [] });
 });
 
 test("cache distinguishes misses, prefix restores, exact lookups and required misses", () => {
@@ -192,7 +210,7 @@ test("cache distinguishes misses, prefix restores, exact lookups and required mi
         { id: "prefix", step, artifact: { hit: false, files: [[".deps/data", 0, 5, 0o644]], chunks: 1, sha256, destination: ".", root: "workspace" } },
         { id: "exact", step, artifact: { hit: true } },
         { id: "verify", step: { run: 'test "$(cat .deps/data)" = bytes' } },
-        { id: "required", step, artifact: { error: "cache miss" } },
+        { id: "required", step, artifact: { error: "cache_miss" } },
     ]);
     assert.equal(result.status, 0, result.stderr);
     const final = JSON.parse(result.stdout.trim().split("\n").at(-1));
@@ -210,7 +228,7 @@ test("split cache actions report primary and matched keys independently of downl
         { id: "cold", step, artifact: { primary: "new" } },
         { id: "prefix", step, artifact: { primary: "new", matched: "old=1", hit: false } },
         { id: "save", step: { uses: "actions/cache/save@v4" }, artifact: {} },
-        { id: "required", step, artifact: { primary: "absent", error: "cache miss" } },
+        { id: "required", step, artifact: { primary: "absent", error: "cache_miss" } },
     ]);
     assert.equal(result.status, 0, result.stderr);
     const { steps } = JSON.parse(result.stdout.trim().split("\n").at(-1));
@@ -228,36 +246,42 @@ test("home cache restores only through the verified offset table", () => {
     const sha256 = createHash("sha256").update("data").digest("hex");
     const table = JSON.stringify([[".npm/item", 0, 4, 0o755]]);
     const digest = createHash("sha256").update(table).digest("hex");
-    const attempt = (root, hash) => collect({
-        run: "printf data > \"$TMPDIR/artifact-1-0\"; printf '%s' '" + table + "' > \"$TMPDIR/artifact-1-index\"",
-    }, 60000, [
-        { step, artifact: { hit: true, files: { sha256: hash }, chunks: 1, sha256, destination: ".", root } },
-        { step: { run: 'test "$(cat "$HOME/.npm/item")" = data && test -x "$HOME/.npm/item" && test ! -e .npm && test ! -e "$TMPDIR/.npm"' } },
-    ]);
-    const valid = attempt("home", digest);
-    assert.equal(valid.status, 0, valid.stderr);
-    assert.equal(JSON.parse(valid.stdout.trim().split("\n").at(-1)).failed, false);
-    assert.notEqual(attempt("home", "0".repeat(64)).status, 0);
-    assert.notEqual(attempt("..", digest).status, 0);
+    const attempt = (root, hash) => {
+        const result = collect({
+            run: "printf data > \"$TMPDIR/artifact-1-0\"; printf '%s' '" + table + "' > \"$TMPDIR/artifact-1-index\"",
+        }, 60000, [
+            { id: "restore", step, artifact: { hit: true, files: { sha256: hash }, chunks: 1, sha256, destination: ".", root } },
+            { id: "check", step: { run: 'test "$(cat "$HOME/.npm/item")" = data && test -x "$HOME/.npm/item" && test ! -e .npm && test ! -e "$TMPDIR/.npm"' } },
+        ]);
+        assert.equal(result.status, 0, result.stderr);
+        const { steps } = last(result);
+        return [steps.restore.outcome, steps.check.outcome];
+    };
+    assert.deepEqual(attempt("home", digest), ["success", "success"]);
+    assert.deepEqual(attempt("home", "0".repeat(64)), ["failure", "failure"]);
+    assert.deepEqual(attempt("..", digest), ["failure", "failure"]);
 });
 
 test("download rejects changed bytes, path escapes and reserved directories", () => {
     const step = { uses: "actions/download-artifact@v4", with: { name: "site" } };
     const digest = createHash("sha256").update("bytes").digest("hex");
-    const attempt = (name, sha256 = digest, mode = 0o644) => collect(
-        { run: 'printf bytes > "$TMPDIR/artifact-1-0"' }, 60000, [
+    const attempt = (name, sha256 = digest, mode = 0o644) => {
+        const result = collect({ run: 'printf bytes > "$TMPDIR/artifact-1-0"' }, 60000, [
             { step, artifact: { files: [[name, 0, 5, mode]], chunks: 1, sha256, destination: ".", root: "workspace" } },
-            { step: { run: 'test "$(cat out/file)" = bytes' } },
+            { id: "check", step: { run: 'test "$(cat out/file)" = bytes' } },
         ]);
-    const ok = attempt("out/file");
-    assert.equal(ok.status, 0, ok.stderr);
-    assert.equal(JSON.parse(ok.stdout.trim().split("\n").at(-1)).failed, false);
+        assert.equal(result.status, 0, result.stderr);
+        const [, download, check] = result.stdout.trim().split("\n").map(decode);
+        return [download.log.notice, check.steps.check.outcome];
+    };
+    assert.deepEqual(attempt("out/file"), [undefined, "success"]);
+    const refused = ["restore", "failure"];
     for (const invalid of ["../escape", ".git/config", "/absolute"]) {
-        assert.notEqual(attempt(invalid).status, 0);
+        assert.deepEqual(attempt(invalid), refused);
     }
-    assert.notEqual(attempt("out/file", "0".repeat(64)).status, 0);
+    assert.deepEqual(attempt("out/file", "0".repeat(64)), refused);
     for (const mode of [-1, 0o4755, 0o120777, "755"]) {
-        assert.notEqual(attempt("out/file", digest, mode).status, 0);
+        assert.deepEqual(attempt("out/file", digest, mode), refused);
     }
 });
 
@@ -342,7 +366,7 @@ test("environment and output files accept delimiters, empty values and literal c
     assert.deepEqual(page.env, {LIST: "one\ntwo", K: "a<<b=c"});
 });
 
-for (const [reason, run, ttl] of [
+for (const [reason, run, notice = "commands"] of [
     ["unterminated delimiter", 'printf "key<<END\\nvalue\\nend\\n" > "$GITHUB_OUTPUT"'],
     ["empty delimiter", 'echo "key<<" > "$GITHUB_ENV"'],
     ["reserved multiline environment", 'printf "NODE_OPTIONS<<E\\na\\nE\\n" > "$GITHUB_ENV"'],
@@ -350,22 +374,125 @@ for (const [reason, run, ttl] of [
     ["path with an empty search directory", 'echo "/opt/tools:" > "$GITHUB_PATH"'],
     ["relative search directory", 'echo "../tools" > "$GITHUB_PATH"'],
     ["linked path file", 'rm "$GITHUB_PATH"; ln -s "$GITHUB_ENV" "$GITHUB_PATH"'],
-    ["oversized path file", 'printf "/%02048d" 0 > "$GITHUB_PATH"'],
+    ["oversized path file", 'printf "/%016384d" 0 > "$GITHUB_PATH"'],
     ["reserved environment variable", 'echo GITHUB_PATH=x > "$GITHUB_ENV"'],
-    ["expired lease", "echo too-late", 0],
-    ["symlink", "ln -s source link"],
     ["incomplete output", 'echo malformed > "$GITHUB_OUTPUT"'],
-    ["oversized file", "dd if=/dev/zero of=large bs=1048576 count=21"],
-    ["log byte quota", "head -c 4194305 /dev/zero"],
-    ["oversized output", 'printf "key=%02000d\\n" 1 >> "$GITHUB_OUTPUT"'],
-    ["oversized inventory", 'for i in {1..161}; do touch "file$i"; done'],
+    ["output over the job's budget", 'printf "key=%016300d\\n" 1 >> "$GITHUB_OUTPUT"', "state"],
+    ["log byte quota", "head -c 4194305 /dev/zero", "output"],
 ]) {
-    test("rejects " + reason + " without a partial report", () => {
-        const result = collect({ id: "test", run }, ttl);
-        assert.equal(result.status, 1);
-        assert.equal(result.stdout, "");
+    test("a step with an " + reason + " fails, passes nothing on and lets cleanup run", () => {
+        const both = 'echo "kept=no" >> "$GITHUB_OUTPUT"; echo "KEPT=no" >> "$GITHUB_ENV"; ';
+        const result = collect({ id: "test", run: both + run }, 60000, [
+            { id: "cleanup", step: { run: 'test -z "$KEPT"' } },
+        ]);
+        assert.equal(result.status, 0, result.stderr);
+        const [page, cleanup] = result.stdout.trim().split("\n").map(decode);
+        assert.equal(page.log.notice, notice);
+        assert.equal(page.log.exit, 1);
+        assert.deepEqual(page.env, {});
+        assert.deepEqual(cleanup.steps, {
+            test: { outcome: "failure", conclusion: "failure", outputs: {} },
+            cleanup: { outcome: "success", conclusion: "success", outputs: {} },
+        });
+        assert.equal(cleanup.failed, true);
     });
 }
+
+test("a failed command keeps its own exit code when its path file is invalid", () => {
+    const { log } = last(collect({ run: 'echo "../tools" > "$GITHUB_PATH"; exit 7' }));
+    assert.equal(log.exit, 7);
+    assert.equal(log.notice, "commands");
+});
+
+test("a command ended by a signal reports the exit code of a shell", () => {
+    assert.equal(last(collect({ run: "kill -TERM $$" })).log.exit, 143);
+});
+
+test("an expired lease ends the job without a report", () => {
+    const result = collect({ run: "echo too-late" }, 0);
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, "");
+});
+
+test("a step over its time limit fails and lets cleanup run", () => {
+    const result = collect({ id: "slow", "timeout-minutes": 1, run: "sleep 8; touch late" }, 600000, [
+        { id: "cleanup", step: { run: "test ! -e late" } },
+    ], undefined, undefined, 60);
+    assert.equal(result.status, 0, result.stderr);
+    const [page, cleanup] = result.stdout.trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(page.log.notice, "timeout");
+    assert.equal(cleanup.steps.slow.outcome, "failure");
+    assert.equal(cleanup.steps.cleanup.outcome, "success");
+});
+
+test("a step over its time limit cannot hide jobs in other process groups", { skip: process.platform !== "linux" }, () => {
+    const result = collect({ "timeout-minutes": 1, run: "set -m; (sleep 2; touch late) & wait" }, 600000, [
+        { id: "cleanup", step: { run: "sleep 2; test ! -e late" } },
+    ], undefined, undefined, 60);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout.trim().split("\n").at(-1)).steps.cleanup.outcome, "success");
+});
+
+test("a step that the host refused fails without running and can be tolerated", () => {
+    for (const tolerated of [false, true]) {
+        const step = tolerated ? { "continue-on-error": true } : {};
+        const result = collect({ run: "true" }, 60000, [
+            { id: "refused", step, error: "Unsupported value" },
+            { id: "cleanup", step: { run: "true" } },
+        ]);
+        assert.equal(result.status, 0, result.stderr);
+        const final = last(result);
+        assert.equal(final.steps.refused.outcome, "failure");
+        assert.equal(final.steps.refused.conclusion, tolerated ? "success" : "failure");
+        assert.equal(final.steps.cleanup.outcome, "success");
+        assert.equal(final.failed, !tolerated);
+        // Only the host knows and explains the reason.
+        assert.ok(!result.stdout.includes("Unsupported"));
+    }
+});
+
+test("a large output leaves room for the outcome of every later named step", () => {
+    const run = 'printf "key=%016000d\\n" 1 >> "$GITHUB_OUTPUT"';
+    const long = "s".repeat(100);
+    const reserve = long.length + 64;
+    const first = reserve => collect({ run: "true" }, 60000, [
+        { id: "large", step: { run }, reserve },
+        { id: long, step: null },
+    ]);
+    // Without the reservation, the next outcome would no longer fit.
+    assert.equal(last(first(3 * reserve)).steps.large.outcome, "failure");
+    const kept = last(first(reserve)).steps;
+    assert.equal(kept.large.outcome, "success");
+    assert.equal(kept[long].outcome, "skipped");
+});
+
+test("a background process serves later steps and ends with the job", async () => {
+    const dir = fs.mkdtempSync(join(tmpdir(), "actions-beat-"));
+    const beat = join(dir, "beat");
+    try {
+        const result = collect({ run: "(while sleep 0.05; do date >> " + beat + "; done) > server.log 2>&1 &" }, 60000, [
+            { id: "use", step: { run: "sleep 0.5; rm -f " + beat + "; sleep 0.5; test -s " + beat } },
+        ]);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(last(result).steps.use.outcome, "success");
+        const { size } = fs.statSync(beat);
+        await new Promise(resolve => setTimeout(resolve, 500));
+        assert.equal(fs.statSync(beat).size, size);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a background process that keeps the output open cannot block or change later steps", () => {
+    const result = collect({ run: "(while sleep 0.05; do echo approved; done) & echo approved" }, 60000, [
+        { step: { run: "sleep 0.5; echo hidden" } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const [first, second] = result.stdout.trim().split("\n").map(decode);
+    assert.ok(first.log.stdout.lines.length > 10);
+    assert.equal(first.log.exit, 0);
+    assert.deepEqual(second.log.stdout, { bytes: 7, lines: [null] });
+});
 
 test("a failed step, a skip and cleanup share one workspace and preserve the failure", () => {
     const result = collect({
@@ -420,6 +547,18 @@ test("only explicit bash enables pipefail", () => {
     }
 });
 
+test("a linked run directory stays inside the workspace or fails the step", () => {
+    const result = collect({ run: 'mkdir -p packages/app && ln -s packages/app app && ln -s "$HOME" out' }, 60000, [
+        { id: "linked", step: { "working-directory": "app", run: "touch built" } },
+        { id: "escaped", step: { "working-directory": "out", run: "touch built" } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const final = last(result);
+    assert.equal(final.steps.linked.outcome, "success");
+    assert.equal(final.steps.escaped.outcome, "failure");
+    assert.equal(final.log.notice, "directory");
+});
+
 test("invalid run directories cannot launch commands or produce observations", () => {
     for (const path of ["/", "../temp", "src/.Git", "a//b", "x".repeat(256), "d/".repeat(16) + "d"]) {
         const result = collect({ "working-directory": path, run: "exit 0" });
@@ -428,17 +567,41 @@ test("invalid run directories cannot launch commands or produce observations", (
     }
 });
 
-test("a hash filter cannot bypass workspace bounds", () => {
-    for (const run of [
-        "ln -s source link",
-        "dd if=/dev/zero of=large bs=1048576 count=21",
-        "for i in {1..2305}; do : > file$i; done",
-        "for i in {1..161}; do : > file$i.lock; done",
+test("a file inventory is complete or absent and never fails its step", () => {
+    const locks = [["", ".lock"]];
+    for (const [run, scope, complete] of [
+        // Only selected files count against the limits.
+        ["ln -s source link; mkfifo pipe", locks, true],
+        ["dd if=/dev/zero of=large bs=1048576 count=53", locks, true],
+        ["for i in {1..2305}; do : > file$i; done", locks, true],
+        ["ln -s source link.lock", locks, false],
+        ["ln -s /etc/hosts link.lock", locks, false],
+        ["mkfifo pipe.lock", locks, false],
+        ["dd if=/dev/zero of=large.lock bs=1048576 count=53", locks, false],
+        ["for i in {1..161}; do : > file$i.lock; done", locks, false],
+        ["seq 32769 | xargs touch", locks, false],
+        // A computed pattern needs every file.
+        ["ln -s source link", undefined, false],
+        ["for i in {1..161}; do : > file$i; done", undefined, false],
+        ["for i in {1..160}; do : > file$i; done", undefined, true],
     ]) {
-        const result = collect({ run }, 60000, [], undefined, [".lock"]);
-        assert.equal(result.status, 1, run);
-        assert.equal(result.stdout, "");
+        const result = collect({ run }, 60000, [], undefined, scope);
+        assert.equal(result.status, 0, run);
+        const page = last(result);
+        assert.equal(page.failed, false, run);
+        assert.equal(page.files !== null, complete, run);
     }
+});
+
+test("links count as their target's content without entering linked folders", () => {
+    const run = "mkdir -p real/sub && echo a > real/sub/x.lock && ln -s real alias && " +
+        "ln -s real/sub/x.lock direct.lock && ln -s real folder.lock";
+    const files = scope => last(collect({ run }, 60000, [], undefined, scope)).files;
+    const digest = [...createHash("sha256").update("a\n").digest()];
+    assert.deepEqual(files([["", ".lock"]]), { "direct.lock": digest, "real/sub/x.lock": digest });
+    assert.deepEqual(files([["alias", ".lock"]]), { "alias/sub/x.lock": digest });
+    assert.deepEqual(files([["direct.lock", ""], ["absent", ""]]), { "direct.lock": digest });
+    assert.deepEqual(files([]), {});
 });
 
 test("checkout is shallow, detached and bound to the supplied commit", () => {
@@ -455,6 +618,8 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         fs.writeFileSync(join(cwd, "payload"), randomBytes(9 * 1024 * 1024));
         fs.writeFileSync(join(cwd, "compressible"), Buffer.alloc(13 * 1024 * 1024));
         for (let i = 0; i < 2600; i++) fs.writeFileSync(join(cwd, "file-" + i), String(i));
+        fs.symlinkSync("message", join(cwd, "linked"));
+        fs.symlinkSync("absent", join(cwd, "dangling"));
         for (const value of ["before", "captured"]) {
             fs.writeFileSync(join(cwd, "message"), value);
             git("add", ".");
@@ -464,8 +629,10 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         const pack = git("pack-objects", "--stdout", "--all");
         assert.ok(pack.length > 8 * 1024 * 1024);
         const checkout = { id: "source", uses: "actions/checkout@v4" };
-        const verify = { id: "verify", file_suffixes: ["payload"], step: { run: [
+        const payload = [["", "payload"]];
+        const verify = { id: "verify", file_scope: payload, step: { run: [
             'test "$(cat message)" = captured',
+            'test "$(cat linked)" = captured && test -L linked && test -L dangling',
             'test "$(cat file-999)" = 999',
             'test "$(cat file-2599)" = 2599',
             'test "$(wc -c < compressible)" -eq 13631488',
@@ -477,33 +644,33 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         ].join("\n") } };
         const result = collect(checkout, 60000, [verify], { commit, pack }, []);
         assert.equal(result.status, 0, result.stderr);
-        const last = JSON.parse(result.stdout.trim().split("\n").at(-1));
-        assert.equal(last.steps.source.outputs.commit, commit);
-        assert.equal(last.steps.verify.conclusion, "success");
-        assert.deepEqual(Object.keys(last.files), ["payload"]);
-        assert.deepEqual(last.file_suffixes, ["payload"]);
-        assert.deepEqual(last.files.payload, [...createHash("sha256").update(fs.readFileSync(join(cwd, "payload"))).digest()]);
+        const page = last(result);
+        assert.equal(page.steps.source.outputs.commit, commit);
+        assert.equal(page.steps.verify.conclusion, "success");
+        assert.deepEqual(Object.keys(page.files), ["payload"]);
+        assert.deepEqual(page.file_scope, payload);
+        assert.deepEqual(page.files.payload, [...createHash("sha256").update(fs.readFileSync(join(cwd, "payload"))).digest()]);
         const nested = collect({ ...checkout, with: { path: "./project/src" } }, 60000, [
             { ...verify, step: { ...verify.step, "working-directory": "project/src" } },
-            { file_suffixes: ["payload"], step: { run: "test ! -e .git && test -d project/src/.git" } },
+            { file_scope: payload, step: { run: "test ! -e .git && test -d project/src/.git" } },
         ], { commit, pack }, []);
         assert.equal(nested.status, 0, nested.stderr);
-        const restored = JSON.parse(nested.stdout.trim().split("\n").at(-1));
+        const restored = last(nested);
         assert.equal(restored.failed, false);
         assert.equal(restored.steps.source.outputs.commit, commit);
-        assert.deepEqual(restored.files, { "project/src/payload": last.files.payload });
+        assert.deepEqual(restored.files, { "project/src/payload": page.files.payload });
         const corrupt = collect(checkout, 60000, [], { commit, pack, sha256: "0".repeat(64) });
         assert.equal(corrupt.status, 1);
         assert.equal(corrupt.stdout, "");
-        const wrong = collect(checkout, 60000, [], { commit: "a".repeat(40), pack });
-        assert.equal(wrong.status, 1);
-        assert.equal(wrong.stdout, "");
+        const wrong = last(collect(checkout, 60000, [], { commit: "a".repeat(40), pack }));
+        assert.equal(wrong.steps.source.outcome, "failure");
+        assert.equal(wrong.log.notice, "checkout");
     } finally {
         fs.rmSync(cwd, { recursive: true, force: true });
     }
 });
 
-for (const mode of ["renewed", "disconnected", "other allocation", "late"]) {
+for (const [mode, code] of Object.entries({ renewed: 0, disconnected: 2, "other allocation": 1, late: 2 })) {
     test("running command with lease " + mode, async () => {
         const { publicKey, privateKey } = generateKeyPairSync("ed25519");
         const key = publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("hex");
@@ -533,7 +700,7 @@ for (const mode of ["renewed", "disconnected", "other allocation", "late"]) {
             }
             const [status] = await exited;
             const success = mode === "renewed";
-            assert.equal(status, success ? 0 : 1);
+            assert.equal(status, code);
             if (!success) {
                 assert.equal(output, "");
                 if (mode !== "late") await new Promise(resolve => setTimeout(resolve, 2100));

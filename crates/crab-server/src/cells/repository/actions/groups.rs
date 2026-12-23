@@ -31,7 +31,7 @@ impl Entry {
             .is_some_and(|host| host.authorizes(&self.run, ctx.now_ms()))
     }
 
-    // Such a run must not hold a group until its queue deadline.
+    // Such a run must not hold a group until its deadline.
     fn stalled(&self, ctx: &Transaction<'_>) -> bool {
         self.executing.is_empty() && !self.startable(ctx)
     }

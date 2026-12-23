@@ -71,6 +71,11 @@ impl<'a> Transaction<'a> {
         self.now_ms
     }
 
+    #[cfg(test)]
+    pub(super) fn wait(&mut self, ms: i64) {
+        self.now_ms += ms;
+    }
+
     pub(crate) fn owner_epoch(&self) -> Result<u64> {
         self.owner_epoch.ok_or(Error::Unavailable)
     }

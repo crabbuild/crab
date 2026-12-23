@@ -25,7 +25,11 @@ fn run_identity_is_bound_after_admission_for_steps_and_dependent_outputs() {
     assert!(frozen.supports_executor());
     let saved = serde_json::to_vec(&frozen).unwrap();
     let empty = Observation::default();
-    assert!(frozen.prepare_step(&BTreeMap::new(), 0, 0, &empty).is_err());
+    let unbound = frozen.prepare_step(&BTreeMap::new(), 0, 0, &empty).unwrap();
+    assert_eq!(
+        unbound.error.as_deref(),
+        Some("This step could not start: unresolved environment.")
+    );
     let run = uuid::Uuid::now_v7();
     let repository = uuid::Uuid::now_v7();
     let id = run.as_u128().to_string();
@@ -47,7 +51,11 @@ fn run_identity_is_bound_after_admission_for_steps_and_dependent_outputs() {
         assert_eq!(first["env"]["BUILD_ID"], id);
         assert_eq!(first["env"]["ATTEMPT"], attempt.to_string());
         assert!(first["run"].as_str().unwrap().contains("/tmp/job/temp"));
-        let changes = [(0, Change::Completed(empty.clone()))].into();
+        let result = Outcome {
+            failed: false,
+            outputs: plan.job_outputs(&BTreeMap::new(), 0, &empty).unwrap(),
+        };
+        let changes = [(0, Change::Completed(result))].into();
         let download = plan
             .prepare_step(&changes, 1, 0, &empty)
             .unwrap()
@@ -494,8 +502,18 @@ jobs:
             outputs: [("target".into(), "bin".into())].into(),
         },
     );
-    let schedule = |result: Observation| plan.schedule(&[(0, Change::Completed(result))].into());
-    assert!(schedule(result.clone()).is_err());
+    let schedule = |observed: Observation| {
+        let outputs = plan.job_outputs(&BTreeMap::new(), 0, &observed)?;
+        let result = Outcome {
+            failed: observed.failed,
+            outputs,
+        };
+        plan.schedule(&[(0, Change::Completed(result))].into())
+    };
+    assert_eq!(
+        schedule(result.clone()),
+        Err("hashFiles could not read every file it needs")
+    );
     result.files = Some(BTreeMap::new());
     assert_eq!(schedule(result.clone()).unwrap(), ["success", "skipped"]);
     result.files = Some(
@@ -506,8 +524,39 @@ jobs:
         .into(),
     );
     assert_eq!(schedule(result.clone()).unwrap(), ["success", "queued"]);
+    // GitHub evaluates the outputs of a failed job too.
+    result.failed = true;
+    assert_eq!(schedule(result.clone()).unwrap(), ["failure", "skipped"]);
     result.files = Some([("../escape.lock".into(), [1; 32])].into());
-    assert!(schedule(result).is_err());
+    assert_eq!(schedule(result), Err("invalid workspace path"));
+}
+
+#[test]
+fn job_outputs_stay_within_the_durable_result() {
+    let plan = fixture(
+        r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs: {Text: "${{ steps.make.outputs.text }}"}
+    steps: [{id: make, run: echo build}]
+"#,
+    )
+    .unwrap();
+    let evaluate = |size| {
+        let step = runtime::Step {
+            outcome: "success".into(),
+            conclusion: "success".into(),
+            outputs: [("text".into(), "x".repeat(size))].into(),
+        };
+        let observed = Observation {
+            steps: [("make".into(), step)].into(),
+            ..Default::default()
+        };
+        plan.job_outputs(&BTreeMap::new(), 0, &observed)
+    };
+    assert_eq!(evaluate(2000).unwrap()["text"], "x".repeat(2000));
+    assert_eq!(evaluate(2048), Err("job outputs exceed 2 KiB"));
 }
 
 #[test]
@@ -518,7 +567,7 @@ fn failure_only_stops_the_remaining_matrix_when_required() {
         (true, true, ["success", "queued"]),
     ] {
         let plan=fixture(&format!("on: workflow_dispatch\njobs:\n  build:\n    runs-on: ubuntu-latest\n    continue-on-error: {tolerate}\n    strategy: {{fail-fast: {fast}, max-parallel: 1, matrix: {{x: [1, 2]}}}}\n    steps: [{{run: echo hi}}]")).unwrap();
-        let result = Observation {
+        let result = Outcome {
             failed: true,
             ..Default::default()
         };
@@ -537,11 +586,11 @@ fn only_complete_hash_queries_can_use_a_filtered_observation() {
         .prepare_step(&BTreeMap::new(), 1, 0, &Observation::default())
         .unwrap();
     assert_eq!(
-        serde_json::to_value(first).unwrap()["file_suffixes"],
-        json!(["Cargo.lock"])
+        serde_json::to_value(first).unwrap()["file_scope"],
+        json!([["", "Cargo.lock"]])
     );
     let mut obs = Observation {
-        file_suffixes: Some(["Cargo.lock".to_owned()].into()),
+        file_scope: Some([(String::new(), "Cargo.lock".to_owned())].into()),
         files: Some(BTreeMap::new()),
         ..Default::default()
     };
@@ -553,31 +602,62 @@ fn only_complete_hash_queries_can_use_a_filtered_observation() {
     let digest = obs.hash_files(&[Some(json!("**/Cargo.lock"))]).unwrap();
     assert_ne!(digest, "");
     assert_eq!(
-        obs.hash_files(&[Some(json!("/tmp/job/workspace/src/Cargo.lock"))])
+        obs.hash_files(&[Some(json!("/tmp/job/workspace/**/Cargo.lock"))])
             .unwrap(),
         digest
     );
+    // An exclusion can only remove files, so it needs no inventory.
+    let filtered = [Some(json!("**/Cargo.lock")), Some(json!("!src/**"))];
+    assert_eq!(obs.hash_files(&filtered).unwrap(), "");
     assert!(obs.hash_files(&[Some(json!("**/*.lock"))]).is_err());
     assert!(obs.hash_files(&[Some(json!("**"))]).is_err());
+}
+
+#[test]
+fn a_matching_directory_includes_everything_below_it() {
+    let obs = Observation {
+        files: Some(
+            ["src/a/one", "src/a/two", "src/b/one", "other/a"]
+                .map(|path| (path.to_owned(), [1; 32]))
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let hash = |patterns: &[&str]| {
+        let patterns = patterns.iter().map(|p| Some(json!(p))).collect::<Vec<_>>();
+        obs.hash_files(&patterns).unwrap()
+    };
+    assert_eq!(hash(&["src/a"]), hash(&["src/a/**"]));
+    assert_eq!(hash(&["src/*"]), hash(&["src/**"]));
+    assert_eq!(hash(&["src", "!src/b"]), hash(&["src/a"]));
+    assert_ne!(hash(&["src"]), hash(&["src/a"]));
+    assert_eq!(hash(&["src/c"]), "");
 }
 
 #[test]
 fn inventory_covers_nested_expressions_and_falls_back_for_dynamic_patterns() {
     let request = json!({
         "env": {"KEY":"${{ format('{0}', hashFiles('**/*.lock', '!vendor/**')) }}"},
-        "run": "echo ${{ hashFiles('a/b.txt') }} ${{ hashFiles('Cargo.lock') }}"
+        "run": "echo ${{ hashFiles('a/b.txt') }} ${{ hashFiles('./Cargo.lock') }}",
+        "with": {"key": "${{ hashFiles('src/**', 'web/*/package-lock.json') }}"}
     });
+    let scope = |start: &str, end: &str| (start.to_owned(), end.to_owned());
     assert_eq!(
-        condition::hash_suffixes(&request).unwrap(),
-        [".lock".into(), "b.txt".into(), "Cargo.lock".into()].into()
+        condition::hash_scopes(&request).unwrap(),
+        [
+            scope("", ".lock"),
+            scope("a/b.txt", ""),
+            scope("Cargo.lock", ""),
+            scope("src", ""),
+            scope("web", "package-lock.json"),
+        ]
+        .into()
     );
-    for value in [
-        "hashFiles(env.PATH)",
-        "hashFiles('**/*')",
-        "hashFiles('src/**')",
-    ] {
-        assert!(condition::hash_suffixes(&json!({"if":value})).is_none());
-    }
+    assert!(condition::hash_scopes(&json!({"if":"hashFiles(env.PATH)"})).is_none());
+    assert_eq!(
+        condition::hash_scopes(&json!({"run":"echo"})),
+        Some([].into())
+    );
 }
 
 #[test]
@@ -589,7 +669,13 @@ fn step_preparation_uses_workspace_and_frozen_dependency_outputs() {
         plan.prepare_step(&BTreeMap::new(), 1, 1, runtime)
             .map(|i| i.step)
     };
-    assert!(prepare(&observation).is_err());
+    let unread = plan
+        .prepare_step(&BTreeMap::new(), 1, 1, &observation)
+        .unwrap();
+    assert_eq!(
+        unread.error.as_deref(),
+        Some("This step could not start: hashFiles could not read every file it needs.")
+    );
     observation.files = Some(BTreeMap::new());
     assert!(prepare(&observation).unwrap().is_none());
     observation.files = Some([("src/Cargo.lock".into(), [1; 32])].into());
@@ -608,9 +694,14 @@ fn step_preparation_uses_workspace_and_frozen_dependency_outputs() {
         },
     );
     assert!(prepare(&observation).is_err());
+    let outputs = plan.job_outputs(&BTreeMap::new(), 1, &observation).unwrap();
+    let result = Outcome {
+        failed: false,
+        outputs,
+    };
     let changes = [
-        (0, Change::Completed(observation.clone())),
-        (1, Change::Completed(observation)),
+        (0, Change::Completed(result.clone())),
+        (1, Change::Completed(result)),
     ]
     .into();
     let report = plan
@@ -656,6 +747,93 @@ jobs:
         prepare(2, &obs).unwrap()["run"],
         "echo previous-step-failure"
     );
+}
+
+#[test]
+fn a_step_that_cannot_start_fails_with_its_reason() {
+    let plan = fixture(
+        r#"on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - id: make
+        run: echo make
+      - run: ${{ steps.make.outputs.script }}
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+      - run: echo env
+        continue-on-error: true
+        env: {KEY: "${{ hashFiles('a.lock') }}"}
+      - run: echo if
+        continue-on-error: true
+        if: hashFiles('a.lock') != ''
+      - if: always()
+        run: echo cleanup
+"#,
+    )
+    .unwrap();
+    let step = runtime::Step {
+        outcome: "success".into(),
+        conclusion: "success".into(),
+        outputs: [("script".into(), " ".into())].into(),
+    };
+    let mut observed = Observation {
+        steps: [("make".into(), step)].into(),
+        ..Default::default()
+    };
+    let prepare = |index, observed: &Observation| {
+        plan.prepare_step(&BTreeMap::new(), 0, index, observed)
+            .unwrap()
+    };
+    let unread = "hashFiles could not read every file it needs";
+    // GitHub evaluates env, then if. Only a later error can be tolerated.
+    for (index, reason, step) in [
+        (
+            1,
+            "invalid expanded step command",
+            json!({"continue-on-error": true}),
+        ),
+        (2, unread, json!({})),
+        (3, unread, json!({})),
+    ] {
+        let refused = prepare(index, &observed);
+        let error = format!("This step could not start: {reason}.");
+        assert_eq!(refused.error, Some(error));
+        assert_eq!(json!(refused.step), step);
+    }
+    observed.failed = true;
+    let cleanup = prepare(4, &observed);
+    assert!(cleanup.error.is_none());
+    assert_eq!(cleanup.step.unwrap()["run"], "echo cleanup");
+}
+
+#[test]
+fn a_step_leaves_room_for_the_outcomes_of_later_named_steps() {
+    let plan = fixture(
+        r#"on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps: [{run: echo a}, {id: four, run: echo b}, {run: echo c}, {id: sixsix, run: echo d}]
+"#,
+    )
+    .unwrap();
+    let reserve = |index, steps: &[&str]| {
+        let step = runtime::Step {
+            outcome: "success".into(),
+            conclusion: "success".into(),
+            outputs: BTreeMap::new(),
+        };
+        let observed = Observation {
+            steps: steps.iter().map(|&id| (id.into(), step.clone())).collect(),
+            ..Default::default()
+        };
+        let prepared = plan.prepare_step(&BTreeMap::new(), 0, index, &observed);
+        serde_json::to_value(prepared.unwrap()).unwrap()["reserve"].clone()
+    };
+    assert_eq!(reserve(0, &[]), 4 + 6 + 2 * 64);
+    assert_eq!(reserve(1, &[]), 6 + 64);
+    assert_eq!(reserve(3, &["four"]), 0);
 }
 
 #[test]
@@ -714,22 +892,18 @@ jobs:
     let plan = fixture(yaml).unwrap();
     assert!(plan.supports_executor());
     let prepare = |job, index, observed: &Observation| {
-        plan.prepare_step(&BTreeMap::new(), job, index, observed)
-            .map(|i| i.step.unwrap())
+        let prepared = plan
+            .prepare_step(&BTreeMap::new(), job, index, observed)
+            .unwrap();
+        (prepared.step.unwrap(), prepared.error)
     };
     let mut observed = Observation::default();
     for (job, dir) in ["packages/client", "packages/server"].iter().enumerate() {
-        let checkout = prepare(job, 0, &observed).unwrap();
+        let checkout = prepare(job, 0, &observed).0;
         assert_eq!(checkout["with"]["path"], *dir);
         assert!(checkout.get("working-directory").is_none());
-        assert_eq!(
-            prepare(job, 1, &observed).unwrap()["working-directory"],
-            *dir
-        );
-        assert_eq!(
-            prepare(job, 2, &observed).unwrap()["working-directory"],
-            "."
-        );
+        assert_eq!(prepare(job, 1, &observed).0["working-directory"], *dir);
+        assert_eq!(prepare(job, 2, &observed).0["working-directory"], ".");
     }
     for path in [
         "build",
@@ -751,12 +925,13 @@ jobs:
                 outputs: [("dir".into(), path.into())].into(),
             },
         );
-        match prepare(0, 4, &observed) {
-            Ok(step) => assert_eq!(step["working-directory"], "build"),
-            Err(error) => {
-                assert_ne!(path, "build");
-                assert_eq!(error, "invalid working directory");
-            }
+        let (step, error) = prepare(0, 4, &observed);
+        if path == "build" {
+            assert_eq!(step["working-directory"], path);
+        } else {
+            let reason = "This step could not start: invalid working directory.";
+            assert_eq!(error.as_deref(), Some(reason), "{path}");
+            assert!(!step.contains_key("run"));
         }
     }
 }
@@ -782,8 +957,8 @@ jobs:
 "#,
     )
     .unwrap();
-    let success = Change::Completed(Observation::default());
-    let failure = Change::Completed(Observation {
+    let success = Change::Completed(Outcome::default());
+    let failure = Change::Completed(Outcome {
         failed: true,
         ..Default::default()
     });

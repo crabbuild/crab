@@ -279,6 +279,24 @@ impl Entry {
         self.stop.is_some() && !self.finished()
     }
 
+    fn expires_ms(&self) -> i64 {
+        self.run.expires_ms(!self.timings.is_empty())
+    }
+
+    // Its approval was replaced or its owner is gone, so no host can start or
+    // finish the rest of this run. It would otherwise wait for its deadline.
+    fn revoked(&self, ctx: &Transaction<'_>, epoch: u32) -> bool {
+        let now = ctx.now_ms();
+        self.run.enrollment.is_some()
+            && self.stop.is_none()
+            && !self.finished()
+            && self.expires_ms() > now
+            && (self.run.owner_epoch < epoch
+                || ctx
+                    .executor
+                    .is_some_and(|host| !host.authorizes(&self.run, now)))
+    }
+
     pub(crate) fn superseded_by(&self) -> Option<Uuid> {
         match self.stop {
             Some(Stop::Replacement(id)) => Some(id),
@@ -721,7 +739,7 @@ impl Admit {
             && plan.supports_executor()
         {
             run.enrollment = Some(enrollment.to_owned());
-            run.queue_deadline_ms = run.queue_deadline_ms.min(host.expires_ms());
+            run.limit(host.expires_ms());
         }
         if run.automatic() && run.enrollment.is_none() {
             return Ok(MutationResult::Rejected(Decision::Conflict));
@@ -953,7 +971,7 @@ impl State {
             && row.stop.is_none()
             && row.update.is_none()
             && row.behind(None).is_none()
-            && row.run.queue_deadline_ms > now
+            && row.expires_ms() > now
             && self.epoch() == row.run.owner_epoch
     }
 
@@ -1014,6 +1032,9 @@ impl State {
     }
 
     fn advance(&mut self, ctx: &Transaction<'_>, mut row: Entry) -> Result<()> {
+        if row.revoked(ctx, self.epoch()) {
+            row.stop(ctx, Stop::Writer)?;
+        }
         if self.eligible(&row, ctx.now_ms()) {
             for i in row.waiting.clone() {
                 if let Some(policy) = row.unclaimed.remove(&i) {
@@ -1033,34 +1054,34 @@ impl State {
     fn refill(&mut self, ctx: &mut Transaction<'_>) -> Result<()> {
         // Rotate after one grant. A matrix cannot jump ahead of runs that
         // were already waiting when another slot became available.
-        while self.occupied < JOB_LIMIT {
-            let Some(next) = self.waiters.pop_front() else {
-                break;
-            };
+        while let Some(next) = self.waiters.pop_front() {
             let mut candidate = Lookup::execute(ctx, next.run)?
                 .filter(|entry| entry.run.key == next)
                 .ok_or(Error::Invalid("Missing Actions waiter"))?;
+            if candidate.revoked(ctx, self.epoch()) {
+                self.advance(ctx, candidate)?;
+                continue;
+            }
             let Some(job) = candidate
                 .grantable()
                 .filter(|_| self.eligible(&candidate, ctx.now_ms()))
             else {
                 continue;
             };
-            // Planning-only grants consume queue capacity but never open a
-            // sandbox. Charge enrolled grants until both owners release them.
-            if candidate.run.enrollment.is_some() {
-                // Extra capacity belongs only to the currently signed plan.
-                // A stale enrollment cannot expand the queue during rotation.
-                let slots = ctx
-                    .executor
-                    .filter(|executor| executor.authorizes(&candidate.run, ctx.now_ms()))
-                    .map_or(1, |executor| usize::from(executor.slots()));
-                if self.enrolled >= slots {
-                    self.waiters.push_front(next);
-                    break;
-                }
-                self.enrolled += 1;
+            // A planning-only grant never opens a sandbox. It must not keep
+            // the enrolled executor from work that it can start.
+            let enrolled = candidate.run.enrollment.is_some();
+            let full = match ctx.executor {
+                Some(_) if !enrolled => continue,
+                Some(host) => self.enrolled >= usize::from(host.slots()),
+                None => self.occupied >= JOB_LIMIT || (enrolled && self.enrolled > 0),
+            };
+            if full {
+                self.waiters.push_front(next);
+                break;
             }
+            // Charge enrolled grants until both owners release them.
+            self.enrolled += usize::from(enrolled);
             candidate.waiting.remove(&job);
             if !candidate.permitted.insert(job) {
                 return Err(Error::Invalid("Duplicate Actions permit"));

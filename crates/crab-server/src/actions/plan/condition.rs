@@ -302,20 +302,24 @@ fn parse(source: &str) -> Check<SpannedExpr<'_>> {
     Expr::parse(source).map_err(|_| "invalid Actions expression or function arguments")
 }
 
-// Only positive patterns add files. A literal suffix is a superset filter,
-// never a substitute for ordered glob evaluation on the server. Dynamic
-// patterns and unrestricted wildcards require a full inventory.
-pub(super) fn hash_suffixes(value: &Value) -> Option<BTreeSet<String>> {
-    fn visit(node: &SpannedExpr<'_>, out: &mut BTreeSet<String>) -> Option<()> {
+/// The literal path where a `hashFiles` pattern starts and the ending of
+/// every path it selects.
+pub(super) type Scope = (String, String);
+
+// Only positive patterns add files. A scope selects a superset, never a
+// substitute for ordered glob evaluation on the server. A computed pattern
+// requires a full inventory.
+pub(super) fn hash_scopes(value: &Value) -> Option<BTreeSet<Scope>> {
+    fn visit(node: &SpannedExpr<'_>, out: &mut BTreeSet<Scope>) -> Option<()> {
         match &node.inner {
             Expr::Call(call) if matches!(call.func, Function::HashFiles) => {
                 for arg in &call.args {
                     let Expr::Literal(Literal::String(raw)) = &arg.inner else {
                         return None;
                     };
-                    if !raw.starts_with('!') {
-                        let suffix = hash_suffix(raw)?;
-                        out.insert(suffix.to_owned());
+                    // Evaluation reports an unsupported pattern by itself.
+                    if let Ok((pattern, _, true)) = super::runtime::hash_pattern(raw) {
+                        out.insert(hash_scope(pattern));
                         if out.len() > 32 {
                             return None;
                         }
@@ -337,7 +341,7 @@ pub(super) fn hash_suffixes(value: &Value) -> Option<BTreeSet<String>> {
         }
         Some(())
     }
-    fn collect(value: &Value, out: &mut BTreeSet<String>) -> Option<()> {
+    fn collect(value: &Value, out: &mut BTreeSet<Scope>) -> Option<()> {
         match value {
             Value::Object(map) => {
                 for v in map.values() {
@@ -364,12 +368,14 @@ pub(super) fn hash_suffixes(value: &Value) -> Option<BTreeSet<String>> {
     Some(out)
 }
 
-pub(super) fn hash_suffix(pattern: &str) -> Option<&str> {
+pub(super) fn hash_scope(pattern: &str) -> Scope {
+    let Some((literal, _)) = pattern.split_once('*') else {
+        return (pattern.into(), String::new());
+    };
     // A leading **/ also matches the workspace root.
-    pattern
-        .rsplit(['*', '/'])
-        .next()
-        .filter(|s| !s.is_empty() && s.len() <= 256)
+    let start = literal.rsplit_once('/').map_or("", |(start, _)| start);
+    let suffix = pattern.rsplit(['*', '/']).next().unwrap_or_default();
+    (start.into(), suffix.into())
 }
 
 struct Evaluation<'a> {
@@ -525,8 +531,10 @@ impl<'a> Evaluation<'a> {
                     }
                     (Format, [pattern, values @ ..]) => format_values(pattern.as_ref(), values),
                     (HashFiles, [_, ..]) if self.context.step.is_some() && count <= 32 => {
-                        if args.iter().flatten().any(|a| !a.is_string()) {
-                            return Err("expected hashFiles patterns");
+                        // Planning has no files, but it can already refuse a pattern.
+                        for pattern in args.iter().flatten() {
+                            let raw = pattern.as_str().ok_or("expected hashFiles patterns")?;
+                            super::runtime::hash_pattern(raw)?;
                         }
                         self.context
                             .runtime

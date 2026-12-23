@@ -1,7 +1,8 @@
 //! Drive a single already-granted job from the owning ActionRun alarm.
 use super::*;
-use crate::actions::plan::Observation;
+use crate::actions::plan::{Observation, Outcome};
 use crate::cells::{
+    action_logs::{self, Record},
     enrollment::Enrollment,
     executor,
     repository::actions::{
@@ -36,7 +37,7 @@ pub(super) async fn report(
     host: &Enrollment,
     permit: &ExecutorPermit,
     lease: Lease,
-    result: Option<Observation>,
+    result: Option<Outcome>,
     caches: Vec<Uuid>,
 ) -> Result<Option<i64>> {
     let mut report = Report {
@@ -124,17 +125,12 @@ async fn stage_checkout(
     host: &Enrollment,
     permit: &ExecutorPermit,
     mut lease: Lease,
+    pack: crab_remote_git::GeneratedPack,
 ) -> Result<(Value, Lease)> {
     let Evidence::Catalog(child) = &permit.evidence else {
         return Err(Error::RequestConflict);
     };
     let assignment = &permit.assignment;
-    let server = host
-        .server
-        .get()
-        .and_then(std::sync::Weak::upgrade)
-        .ok_or(Error::Unavailable)?;
-    let pack = checkout::pack(&server, &assignment.run).await?;
     let mut file = tokio::fs::File::open(pack.path())
         .await
         .map_err(Error::sdk)?;
@@ -183,6 +179,95 @@ async fn stage_checkout(
     Ok((source, lease))
 }
 
+// The durable frame checkpoint survives a lost PUT reply. Sync the exact
+// page intent before writing, then commit its manifest and the remaining
+// frame together before releasing another step or result.
+async fn publish_page(
+    context: &Context,
+    host: &Enrollment,
+    record: &Record<'_>,
+    log: Value,
+    remainder: Option<(String, Value)>,
+) -> Result<()> {
+    let storage = context.storage().map_err(Error::sdk)?;
+    let page = storage
+        .transaction_sync(|s| Ok(record.reserve(&Transaction::alarm(s, unix_now_ms()?), log)?))
+        .map_err(Error::sdk)?;
+    storage.sync().await.map_err(Error::sdk)?;
+    let server = host
+        .server
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or(Error::Unavailable)?;
+    let page = page.store(&server, record.run, record.job).await?;
+    storage
+        .transaction_sync(|s| {
+            let now = unix_now_ms()?;
+            record.commit(&Transaction::alarm(s, now), page)?;
+            if let Some((key, saved)) = remainder {
+                s.put_json(&key, &saved)?;
+                s.set_alarm(now)?;
+            }
+            Ok(())
+        })
+        .map_err(Error::sdk)?;
+    storage.sync().await.map_err(Error::sdk)
+}
+
+// The runner process ended without completing the job. Say so in the log.
+// A failed job can be rerun by itself, unlike one whose lease ran out.
+async fn stopped(
+    context: &Context,
+    host: &Enrollment,
+    permit: &ExecutorPermit,
+    lease: Lease,
+    labels: &[String],
+    exit: i64,
+) -> Result<()> {
+    let (run, job) = (&permit.assignment.run, permit.assignment.job);
+    let storage = context.storage().map_err(Error::sdk)?;
+    let position = storage
+        .transaction_sync(|s| {
+            let ctx = Transaction::alarm(s, unix_now_ms()?);
+            Ok(action_logs::position(&ctx, run, job)?)
+        })
+        .map_err(Error::sdk)?;
+    let expired = exit == executor::EXPIRED;
+    // No page is missing if the process failed after its final record.
+    if let Some((index, part)) = position
+        && let Some(label) = labels.get(index)
+    {
+        let stream = serde_json::json!({"bytes":0,"lines":[]});
+        let log = serde_json::json!({"part":part,"exit":1,"stdout":stream,"stderr":stream});
+        let record = Record {
+            run,
+            job,
+            index,
+            label: Some(label),
+            approved: host.log_lines(),
+            partial: false,
+            seal: true,
+            error: Some(if !expired {
+                "The runner stopped before this step finished."
+            } else if lease.until < lease.deadline {
+                "The runner lost its connection to Crab."
+            } else {
+                "The job reached its time limit."
+            }),
+        };
+        publish_page(context, host, &record, log, None).await?;
+    }
+    // The lease ends within seconds and cancels the job.
+    if !expired {
+        let outcome = Outcome {
+            failed: true,
+            ..Default::default()
+        };
+        report(context, host, permit, lease, Some(outcome), Vec::new()).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn drive(
     context: &Context,
     opening: &[tokio::sync::Mutex<()>],
@@ -210,7 +295,7 @@ pub(super) async fn drive(
         };
         let now = unix_now_ms()?;
         storage
-            .transaction_sync(|s| Ok(request.instruction(&mut Transaction::alarm(s, now))?))
+            .transaction_sync(|s| Ok(request.instruction(&Transaction::alarm(s, now))?))
             .map_err(Error::sdk)
     };
     let first = prepare(
@@ -222,7 +307,6 @@ pub(super) async fn drive(
         },
     )?;
     let count = first.count;
-    let output_files = first.output_files;
     let mut step = serde_json::to_value(&first)?;
     step["log_lines"] = serde_json::to_value(host.log_lines())?;
     // The lease is assigned after reservation. Bind all static command
@@ -354,9 +438,22 @@ pub(super) async fn drive(
         .is_some_and(|s| s.starts_with("actions/checkout@"))
         && launch == executor::Launch::Prepare
     {
-        let (source, renewed) = Box::pin(stage_checkout(context, host, &permit, lease)).await?;
-        step["source"] = source;
-        lease = renewed;
+        let server = host
+            .server
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(Error::Unavailable)?;
+        match checkout::pack(&server, run).await {
+            Ok(pack) => {
+                let staged = stage_checkout(context, host, &permit, lease, pack);
+                let (source, renewed) = Box::pin(staged).await?;
+                step["source"] = source;
+                lease = renewed;
+            }
+            // No retry can make this commit fit. Fail the step instead.
+            Err(Error::Invalid(reason)) => step["error"] = reason.into(),
+            Err(error) => return Err(error),
+        }
         // A transfer may outlive the grant or ownership epoch. The signed
         // attempt binds the Git commit, not a particular pack encoding.
         if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
@@ -383,20 +480,31 @@ pub(super) async fn drive(
     {
         return Ok(());
     }
+    let error = step["error"].clone();
     let cmd = executor::command(step, runner.clone(), lease.until);
-    let Some(mut progress) =
-        executor::advance(context, child.clone(), &assignment.manifest, launch, cmd)
-            .await
-            .map_err(Error::sdk)?
-    else {
-        return Ok(());
+    let turn = executor::advance(
+        context,
+        child.clone(),
+        &assignment.manifest,
+        launch,
+        cmd,
+        error,
+    )
+    .await
+    .map_err(Error::sdk)?;
+    let mut progress = match turn {
+        executor::Turn::Wait => return Ok(()),
+        executor::Turn::Stopped(exit) => {
+            return stopped(context, host, &permit, lease, &first.labels, exit).await;
+        }
+        executor::Turn::Page(progress) => progress,
     };
     let partial = progress.remainder.is_some();
     if (!partial && progress.observation["runner"] != runner) || progress.index >= count {
         return Err(Error::Invalid("Invalid Actions step observation"));
     }
     let field = if partial { "chunk" } else { "log" };
-    let log = progress
+    let mut log = progress
         .observation
         .as_object_mut()
         .and_then(|o| o.remove(field))
@@ -405,48 +513,52 @@ pub(super) async fn drive(
         .then(|| serde_json::from_value::<Observation>(progress.observation))
         .transpose()?;
     let next = progress.index + 1;
-    let receipt = crate::cells::action_logs::Record {
+    let mut outcome = None;
+    if let Some(observation) = observation.as_ref().filter(|_| next == count) {
+        let request = actions::PrepareStep {
+            run: run.clone(),
+            job,
+            step: progress.index,
+            observation: observation.clone(),
+        };
+        let evaluated = storage
+            .transaction_sync(|s| Ok(request.outcome(&Transaction::alarm(s, unix_now_ms()?))?))
+            .map_err(Error::sdk)?;
+        outcome = Some(evaluated.unwrap_or_else(|reason| {
+            // As on GitHub, a broken output fails the job. The last page is
+            // still open here and can name the reason.
+            if !observation.failed {
+                progress.error = Some(format!("A job output could not be evaluated: {reason}."));
+                log["exit"] = 1.into();
+            }
+            Outcome {
+                failed: true,
+                ..Default::default()
+            }
+        }));
+    }
+    let record = Record {
         run,
         job,
         index: progress.index,
         label: first.labels.get(progress.index).map(String::as_str),
         approved: host.log_lines(),
         partial,
-        seal: !partial && next == count && progress.terminated,
+        seal: next == count && progress.exit == Some(0) && !partial,
+        error: progress.error.as_deref(),
     };
-    // The durable frame checkpoint survives a lost PUT reply. Sync the
-    // exact page intent before writing, then commit its manifest and the
-    // remaining frame together before releasing another step or result.
-    let page = storage
-        .transaction_sync(|s| Ok(receipt.reserve(&Transaction::alarm(s, unix_now_ms()?), log)?))
-        .map_err(Error::sdk)?;
-    storage.sync().await.map_err(Error::sdk)?;
-    let server = host
-        .server
-        .get()
-        .and_then(std::sync::Weak::upgrade)
-        .ok_or(Error::Unavailable)?;
-    let page = page.store(&server, run, job).await?;
-    storage
-        .transaction_sync(|s| {
-            let now = unix_now_ms()?;
-            receipt.commit(&Transaction::alarm(s, now), page)?;
-            if let Some((key, saved)) = progress.remainder {
-                s.put_json(&key, &saved)?;
-                s.set_alarm(now)?;
-            }
-            Ok(())
-        })
-        .map_err(Error::sdk)?;
-    storage.sync().await.map_err(Error::sdk)?;
-    let Some(mut result) = observation else {
+    publish_page(context, host, &record, log, progress.remainder).await?;
+    let Some(observation) = observation else {
         return Ok(());
     };
-    if next < count {
-        let instruction = prepare(next, result)?;
-        if progress.terminated
-            || authority(context, &assignment).await?
-                != Some((Evidence::Catalog(child.clone()), lease))
+    if let Some(exit) = progress.exit
+        && (next < count || exit != 0)
+    {
+        return stopped(context, host, &permit, lease, &first.labels, exit).await;
+    }
+    let Some(outcome) = outcome else {
+        let instruction = prepare(next, observation)?;
+        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
             || lease.until <= unix_now_ms()?
         {
             return Ok(());
@@ -460,17 +572,11 @@ pub(super) async fn drive(
             .await
             .map_err(Error::sdk)?;
         return Ok(());
-    }
-    if !progress.terminated {
+    };
+    if progress.exit.is_none() {
         return Ok(());
     }
-    // Keep step inventories out of the bounded job result when no
-    // job output needs them for hashFiles.
-    if !output_files {
-        result.files = None;
-        result.file_suffixes = None;
-    }
-    let caches = if result.failed || run.pull.is_some() {
+    let caches = if outcome.failed || run.pull.is_some() {
         Vec::new()
     } else {
         Box::pin(super::artifact_transfer::save_caches(
@@ -478,6 +584,6 @@ pub(super) async fn drive(
         ))
         .await?
     };
-    report(context, host, &permit, lease, Some(result), caches).await?;
+    report(context, host, &permit, lease, Some(outcome), caches).await?;
     Ok(())
 }

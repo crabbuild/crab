@@ -1,6 +1,6 @@
 //! A lease fences result delivery. It never proves that a child has stopped.
 use super::*;
-use crate::actions::plan::Observation;
+use crate::actions::plan::Outcome;
 use ed25519_dalek::{Signature, VerifyingKey};
 use permits::{Assignment, Evidence, ExecutorPermit};
 
@@ -41,11 +41,7 @@ impl Entry {
     ) -> Result<i64> {
         let minutes = *self.timeouts.get(job).ok_or(Error::RequestConflict)?;
         let deadline = self.leases.get(&job).map_or_else(
-            || {
-                (ctx.now_ms() + minutes as i64 * 60_000)
-                    .min(self.run.deadline_ms)
-                    .min(self.run.queue_deadline_ms)
-            },
+            || (ctx.now_ms() + minutes as i64 * 60_000).min(self.run.deadline_ms),
             |lease| lease.deadline,
         );
         self.clear_lease(ctx, job)?;
@@ -109,6 +105,10 @@ pub(super) fn expire(ctx: &Transaction<'_>) -> Result<()> {
         if row.leases.get(&job).is_none_or(|l| l.until != at) {
             return Err(Error::Invalid("Invalid Actions lease wake"));
         }
+        let ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+        if row.revoked(ctx, ledger.epoch()) {
+            row.stop(ctx, Stop::Writer)?;
+        }
         row.observe(ctx, job, Change::Expired)?;
         ctx.put_document(&index(id), &row)?;
         super::super::advance_revision(ctx)?;
@@ -123,13 +123,13 @@ pub(crate) struct Report {
     pub assignment: Assignment,
     pub sequence: u64,
     pub valid_until_ms: i64,
-    pub result: Option<Observation>,
+    pub result: Option<Outcome>,
     pub caches: Vec<Uuid>,
     pub signature: Vec<u8>,
 }
 
 impl Report {
-    // Include the entire parent observation, not just the reusable child
+    // Include the evidence for the whole child, not just its reusable
     // name. The verifier always takes its public key from the original grant.
     pub(in crate::cells) fn message(&self, permit: &ExecutorPermit) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(
@@ -184,7 +184,7 @@ impl Mutation for Report {
             || !lease.live(ctx.now_ms())
             || lease.sequence.checked_add(1) != Some(input.sequence)
             || state(ctx)?.is_none_or(|s| s.epoch() != row.run.owner_epoch)
-            || serde_json::to_vec(&input.result)?.len() > 2048
+            || serde_json::to_vec(&input.result)?.len() > Outcome::BYTES
         {
             return Err(Error::RequestConflict);
         }

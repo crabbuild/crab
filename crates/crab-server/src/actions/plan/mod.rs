@@ -13,7 +13,7 @@ mod matrix;
 mod runtime;
 mod schedule;
 pub(crate) use runtime::{Instruction, Observation};
-pub(crate) use schedule::Change;
+pub(crate) use schedule::{Change, Outcome};
 mod source;
 pub(crate) use event::{Event, MAX_CHANGED_PATHS};
 
@@ -637,6 +637,9 @@ fn build(
                 }
                 "unsupported event glob" => {
                     "Use nonempty literal names, * or ** in patterns of up to 256 bytes."
+                }
+                "unsupported hashFiles pattern" => {
+                    "Use workspace paths of up to 256 bytes with *, ** and ! exclusions. Avoid ?, + and [] and empty, .. or .git components."
                 }
                 "unsupported runner label" => {
                     "Select ubuntu-latest or ubuntu-24.04 for every matrix leg."

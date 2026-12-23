@@ -66,7 +66,11 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
         }
     }
     let work = storage
-        .transaction_sync(|s| Ok(queue::due(&Transaction::alarm(s, now))?))
+        .transaction_sync(|s| {
+            let mut ctx = Transaction::alarm(s, now);
+            ctx.executor = host.and_then(|h| h.executor.as_deref());
+            Ok(queue::due(&ctx)?)
+        })
         .map_err(Error::sdk)?;
     let Some((delivery, retry)) = work else {
         return Ok(());
@@ -171,6 +175,13 @@ pub(super) async fn run(
         actions::Work::Dispatch(run, jobs) => {
             storage.sync().await.map_err(Error::sdk)?;
             if let Some(executor) = host.and_then(|h| h.executor.as_deref()) {
+                if executor.revoked(run, now) {
+                    // Its granted jobs would keep their slots until the run
+                    // deadline. The next alarm retires what is running.
+                    return storage
+                        .transaction_sync(|s| Ok(actions::revoke(&Transaction::alarm(s, now))?))
+                        .map_err(Error::sdk);
+                }
                 // Both leases run during provider I/O. Join the bounded grant
                 // here so an error never drops a sibling's pending operation.
                 let mut pending = Vec::with_capacity(jobs.len());

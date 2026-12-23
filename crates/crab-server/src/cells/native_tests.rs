@@ -1108,7 +1108,7 @@ jobs:
             Err(Error::RequestConflict)
         ));
     } else {
-        let failure = crate::actions::plan::Observation {
+        let failure = crate::actions::plan::Outcome {
             failed: true,
             ..Default::default()
         };
@@ -1377,8 +1377,8 @@ jobs:
     client.initialize(repository).await.unwrap();
     let other = submit(client, repository, &source.replace("build-", "different-")).await;
     assert!(other.run.enrollment.is_none());
-    // Planning must not consume the only physical execution slot.
-    assert_eq!(other.permitted, [0].into());
+    // The approval can never start this run, so it must not take a slot.
+    assert!(other.permitted.is_empty());
     let row = submit(client, repository, source).await;
     assert_eq!(row.permitted, [0].into());
     assert!(executor.authorizes(&row.run, unix_now_ms().unwrap()));
@@ -1655,7 +1655,7 @@ jobs:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_job_retry_grants_only_failed_work_and_preserves_successful_outputs() {
-    use crate::actions::plan::{Change, Observation};
+    use crate::actions::plan::{Change, Observation, Outcome};
     use crate::cells::actions::{Apply, Inspect, PrepareStep, RetainedPlan, Scope, Update};
     use crate::cells::repository::actions::{Binding, Decision, rerun::Rerun};
     use std::time::Duration;
@@ -1707,13 +1707,13 @@ jobs:
         .permits
         .iter()
         .map(|&i| {
-            (
-                i,
-                Change::Completed(Observation {
-                    failed: first.jobs[i].id == "test[0]",
-                    ..Default::default()
-                }),
-            )
+            let mut result = Outcome::default();
+            if first.jobs[i].id == "test[0]" {
+                result.failed = true;
+            } else {
+                result.outputs.insert("version".into(), "1".into());
+            }
+            (i, Change::Completed(result))
         })
         .collect();
     let target = Address::ActionRun(entry.run.key);
@@ -1781,7 +1781,7 @@ jobs:
             identity(),
             Update {
                 run: (*next).clone(),
-                scope: Scope::Jobs([(test, Change::Completed(Observation::default()))].into()),
+                scope: Scope::Jobs([(test, Change::Completed(Outcome::default()))].into()),
             },
         )
         .await

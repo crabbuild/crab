@@ -136,7 +136,7 @@ impl Mutation for Rerun {
             if !plan.supports_executor() {
                 return conflict();
             }
-            run.queue_deadline_ms = run.queue_deadline_ms.min(host.expires_ms());
+            run.limit(host.expires_ms());
         }
         // Expire and this transition compete for the same terminal row.
         // The new attempt re-arms the original deadline only after retirement.

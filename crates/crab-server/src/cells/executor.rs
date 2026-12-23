@@ -12,6 +12,8 @@ use cellar::sdk::{
 };
 
 pub(super) const OBSERVATION_BYTES: usize = 32 * 1024;
+// shell.cjs exits with this code when the lease or the job's time limit ends.
+pub(super) const EXPIRED: i64 = 2;
 // Each request includes the writer and base64 data inside Cellar's 256 KiB envelope.
 pub(super) const PACK_CHUNK_BYTES: usize = 128 * 1024;
 
@@ -224,10 +226,21 @@ pub(super) fn launch(
     Ok(launch_state(context.storage()?.get_json(&key)?.as_ref()))
 }
 
+pub(super) enum Turn {
+    /// Nothing to record yet.
+    Wait,
+    Page(Progress),
+    /// The process ended and every complete line it wrote was consumed.
+    Stopped(i64),
+}
+
 pub(super) struct Progress {
     pub index: usize,
     pub observation: Value,
-    pub terminated: bool,
+    // Why the server failed this step without running it.
+    pub error: Option<String>,
+    // The exit code, once the process ended and no frame remains.
+    pub exit: Option<i64>,
     // Consume only in the transaction appending this page. The same
     // checkpoint can contain several records or a partial next record.
     pub remainder: Option<(String, Value)>,
@@ -306,6 +319,7 @@ pub(super) fn resume(
         let path = format!("/tmp/job/step-{next}");
         publish(&ctx, &child, &path, &bytes).await?;
         saved["index"] = json!(next);
+        saved["error"] = step["error"].clone();
         saved["data"] = json!("");
         storage.put_json(&key, &saved)?;
         storage.sync().await?;
@@ -321,7 +335,8 @@ pub(super) fn advance(
     manifest: &str,
     launch: Launch,
     cmd: Value,
-) -> HandlerFuture<Option<Progress>> {
+    error: Value,
+) -> HandlerFuture<Turn> {
     let ctx = context.clone();
     let input = execution(manifest);
     Box::pin(async move {
@@ -332,7 +347,7 @@ pub(super) fn advance(
         // Authority checks and staging can yield. Never turn an observation
         // into a launch or reuse another turn's consumed retry permission.
         if launch_state(checkpoint.as_ref()) != launch {
-            return Ok(None);
+            return Ok(Turn::Wait);
         }
         if checkpoint
             .as_ref()
@@ -345,11 +360,13 @@ pub(super) fn advance(
             pending => {
                 // Consume a proven refusal before crossing the launch gate. Losing
                 // the reply after sync must leave only an observation intent.
-                let argv = match pending {
-                    Some(mut saved) => saved["retry"].take(),
-                    None => cmd,
+                let (argv, error) = match pending {
+                    Some(mut saved) => (saved["retry"].take(), saved["error"].take()),
+                    None => (cmd, error),
                 };
-                let mut intent = json!({"input":input,"cursor":0,"data":"","index":0,"bytes":0});
+                let mut intent = json!({
+                    "input":input,"cursor":0,"data":"","index":0,"bytes":0,"error":error
+                });
                 storage.put_json(&key, &intent)?;
                 storage.sync().await?;
                 let mut request = input;
@@ -369,20 +386,19 @@ pub(super) fn advance(
                     storage.put_json(&key, &intent)?;
                     storage.sync().await?;
                 }
-                return Ok(None);
+                return Ok(Turn::Wait);
             }
         };
         let status = catalog
             .execute_child(&ctx, &child, "container.execution.observe", input.clone())
             .await?;
-        let terminated = status["state"] == "terminated";
-        if status["cancel_requested"] != false
-            || (terminated && status["exit_code"] != 0)
-            || (!terminated && status["state"] != "running")
-        {
-            return Ok(None);
-        }
         let invalid = || std::io::Error::other("Invalid Actions observation");
+        let exit = match status["state"].as_str() {
+            _ if status["cancel_requested"] != false => return Ok(Turn::Wait),
+            Some("running") => None,
+            Some("terminated") => Some(status["exit_code"].as_i64().ok_or_else(invalid)?),
+            _ => return Ok(Turn::Wait),
+        };
         let mut data = STANDARD.decode(saved["data"].as_str().ok_or_else(invalid)?)?;
         let position = status["position"]
             .as_u64()
@@ -402,6 +418,7 @@ pub(super) fn advance(
                 .filter(|v| *v < 8)
                 .ok_or_else(invalid)? as usize;
             let observation: Value = serde_json::from_slice(&data[..end])?;
+            let error = saved["error"].as_str().map(str::to_owned);
             let remainder = if observation.get("chunk").is_some() {
                 if end > 4096 || observation.as_object().is_none_or(|o| o.len() != 1) {
                     return Err(invalid().into());
@@ -414,15 +431,16 @@ pub(super) fn advance(
                 }
                 None
             };
-            return Ok(Some(Progress {
+            return Ok(Turn::Page(Progress {
                 index,
                 observation,
-                terminated: terminated && cursor == position,
+                error,
+                exit: exit.filter(|_| cursor == position),
                 remainder,
             }));
         }
         if cursor == position {
-            return Ok(None);
+            return Ok(exit.map_or(Turn::Wait, Turn::Stopped));
         }
         let sequence = cursor + 1;
         if saved["cursor"] == cursor {
@@ -471,6 +489,6 @@ pub(super) fn advance(
         if receipt["sequence"] != sequence {
             return Err(invalid().into());
         }
-        Ok(None)
+        Ok(Turn::Wait)
     })
 }
