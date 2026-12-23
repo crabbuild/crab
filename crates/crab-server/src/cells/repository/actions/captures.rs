@@ -85,6 +85,7 @@ impl Reservation {
             reference,
             path,
             plan,
+            full_name,
             ..
         } = self.intent;
         Admit {
@@ -97,7 +98,11 @@ impl Reservation {
             self.workflow,
             reference,
             path,
-            crate::actions::Planned { plan, revision },
+            crate::actions::Planned {
+                plan,
+                revision,
+                full_name,
+            },
             trigger,
         )
     }

@@ -229,6 +229,8 @@ pub(super) fn launch(
 pub(super) enum Turn {
     /// Nothing to record yet.
     Wait,
+    /// The command started, or one more frame is safe.
+    Moved,
     Page(Progress),
     /// The process ended and every complete line it wrote was consumed.
     Stopped(i64),
@@ -371,21 +373,22 @@ pub(super) fn advance(
                 storage.sync().await?;
                 let mut request = input;
                 request["cmd"] = argv.clone();
-                if let Err(error) = catalog
+                let Err(error) = catalog
                     .execute_child(&ctx, &child, "container.execution.submit", request)
                     .await
+                else {
+                    return Ok(Turn::Moved);
+                };
+                if error.downcast_ref::<SandboxFailure>().map(|f| f.kind)
+                    != Some(SandboxFailureKind::Capacity)
                 {
-                    if error.downcast_ref::<SandboxFailure>().map(|f| f.kind)
-                        != Some(SandboxFailureKind::Capacity)
-                    {
-                        return Err(error);
-                    }
-                    // Cellar refused before creating the execution. Preserve the
-                    // exact staged inputs and deadline without repeating transfers.
-                    intent["retry"] = argv;
-                    storage.put_json(&key, &intent)?;
-                    storage.sync().await?;
+                    return Err(error);
                 }
+                // Cellar refused before creating the execution. Preserve the
+                // exact staged inputs and deadline without repeating transfers.
+                intent["retry"] = argv;
+                storage.put_json(&key, &intent)?;
+                storage.sync().await?;
                 return Ok(Turn::Wait);
             }
         };
@@ -489,6 +492,6 @@ pub(super) fn advance(
         if receipt["sequence"] != sequence {
             return Err(invalid().into());
         }
-        Ok(Turn::Wait)
+        Ok(Turn::Moved)
     })
 }

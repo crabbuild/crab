@@ -463,5 +463,5 @@ async fn plan_push(
             Err(error) => return Err(crate::Error::from(error).into()),
         }
     }
-    Ok(skips::planned(result, revision))
+    Ok(skips::planned(result, revision, repo.full_name()))
 }

@@ -48,6 +48,7 @@ pub(crate) type Planning = std::result::Result<Box<Planned>, Option<Reason>>;
 pub(crate) fn planned(
     preview: std::result::Result<Plan, Diagnostic>,
     revision: RevisionInfo,
+    full_name: String,
 ) -> Planning {
     let plan = preview.map_err(|issue| Some(issue.into()))?;
     if plan.jobs.is_empty() {
@@ -59,6 +60,7 @@ pub(crate) fn planned(
     Ok(Box::new(Planned {
         revision: Some(revision.with_jobs(&plan)),
         plan,
+        full_name,
     }))
 }
 

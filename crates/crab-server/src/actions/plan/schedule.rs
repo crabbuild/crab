@@ -43,6 +43,7 @@ pub(super) struct Group {
     pub scope: String,
     pub needs: Vec<(String, Range<usize>)>,
     pub condition: Option<Value>,
+    pub concurrency: Option<Value>,
     pub outputs: Fields,
     pub exports: BTreeMap<String, String>,
 }

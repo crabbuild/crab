@@ -5,7 +5,7 @@ use super::{
         Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
     },
 };
-use crate::actions::plan::{Change, Instruction, Job, Outcome, Plan};
+use crate::actions::plan::{Admission, Change, Instruction, Job, Outcome, Plan, conclusion};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,6 +78,8 @@ pub(crate) struct Run {
     pub push: Option<super::repository::actions::push::Origin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull: Option<super::repository::actions::pull::Origin>,
+    /// `owner/name` when Crab planned the first attempt. The catalog owns it.
+    pub full_name: String,
     pub path: String,
     pub reference: String,
     pub commit: String,
@@ -138,19 +140,12 @@ pub(crate) struct Replay {
     artifacts: Vec<super::action_artifacts::Artifact>,
 }
 
-impl Replay {
-    // Repository concurrency and ActionRun delivery must see the same
-    // ready set without modifying the approved plan or its digest.
-    pub(super) fn states(&self, plan: &Plan) -> Result<Vec<String>> {
-        if self.changes.is_empty() {
-            return Ok(plan.jobs.iter().map(|j| j.state.clone()).collect());
-        }
-        Ok(plan
-            .schedule(&self.changes)
-            .map_err(Error::Invalid)?
-            .into_iter()
-            .map(str::to_owned)
-            .collect())
+impl Capture {
+    // Repository concurrency and ActionRun delivery must see the same ready
+    // set. This binds the plan to the run, so store the approved plan first.
+    pub(super) fn admit(&mut self) -> std::result::Result<Admission, &'static str> {
+        self.plan.bind(&self.run);
+        self.plan.admit(&self.replay.changes)
     }
 }
 
@@ -224,21 +219,22 @@ impl Mutation for Start {
     type Input = Capture;
     type Output = Demand;
 
-    fn execute(ctx: &mut Transaction<'_>, capture: Capture) -> Result<MutationResult<Demand>> {
-        let Capture { run, plan, replay } = capture;
+    fn execute(ctx: &mut Transaction<'_>, mut capture: Capture) -> Result<MutationResult<Demand>> {
+        let Capture { run, plan, .. } = &capture;
         if plan.digest()? != run.plan_digest || plan.jobs.is_empty() || plan.jobs.len() > MAX_JOBS {
             return Err(Error::Invalid("Invalid ActionRun plan"));
         }
         if let Some(prior) = ctx.document::<Run>(STATE)? {
-            if prior != run {
+            if prior != *run {
                 return Err(Error::RequestConflict);
             }
             return demand(ctx, prior.key);
         }
-        ctx.put_document(STATE, &run)?;
-        ctx.put_document(PLAN, &plan)?;
+        ctx.put_document(STATE, run)?;
+        ctx.put_document(PLAN, plan)?;
         ctx.put_document(PERMITS, &BTreeSet::<usize>::new())?;
-        let states = replay.states(&plan)?;
+        let admission = capture.admit();
+        let Capture { run, plan, replay } = capture;
         if !replay.changes.is_empty() {
             // Status polling only needs provenance, never the full job outputs.
             let mut origins = BTreeMap::new();
@@ -252,13 +248,22 @@ impl Mutation for Start {
             ctx.put_document(OBSERVED, &replay.changes)?;
             super::action_artifacts::inherit(ctx, &replay.artifacts)?;
         }
-        let skipped = plan.all_skipped();
-        for (i, (mut job, state)) in plan.jobs.into_iter().zip(states).enumerate() {
-            job.state = state;
+        // A run can start with nothing left to do, or with values that break
+        // one of its expressions. Neither would ever reach another job.
+        let states = admission.map(|a| a.states).unwrap_or_default();
+        let status = if states.is_empty() {
+            Some("invalid_workflow")
+        } else {
+            conclusion(&states)
+        };
+        for (i, mut job) in plan.jobs.into_iter().enumerate() {
+            if let Some(state) = states.get(i) {
+                job.state = (*state).into();
+            }
             ctx.put_document(&format!("actions/v1/jobs/{i:02}"), &job)?;
         }
-        if skipped {
-            finish(ctx, "invalid_workflow")?;
+        if let Some(status) = status {
+            finish(ctx, status)?;
             ctx.set_alarm(Some(ctx.now_ms()))?;
         } else {
             ctx.set_alarm(Some(run.queue_deadline_ms))?;
@@ -466,7 +471,6 @@ impl Mutation for Apply {
             if states.len() != jobs.len() {
                 return Err(Error::Invalid("Missing ActionRun jobs"));
             }
-            let mut remaining = false;
             for (i, ((key, job), state)) in jobs.iter_mut().zip(states).enumerate() {
                 if matches!(job.state.as_str(), "queued" | "blocked") && state != job.state {
                     if held.remove(&i) {
@@ -475,9 +479,9 @@ impl Mutation for Apply {
                     job.state = state.into();
                     ctx.put_document(key, job)?;
                 }
-                remaining |= matches!(job.state.as_str(), "queued" | "blocked");
             }
-            if remaining {
+            let states: Vec<_> = jobs.iter().map(|(_, job)| job.state.as_str()).collect();
+            let Some(status) = conclusion(&states) else {
                 if !retiring.is_empty() {
                     ctx.put_document(RETIRING, &retiring)?;
                     ctx.set_alarm(Some(ctx.now_ms()))?;
@@ -485,13 +489,6 @@ impl Mutation for Apply {
                 ctx.put_document(PERMITS, &held)?;
                 advance_revision(ctx)?;
                 return demand(ctx, run.key);
-            }
-            let status = if jobs.iter().any(|(_, job)| job.state == "failure") {
-                "failure"
-            } else if jobs.iter().any(|(_, job)| job.state == "cancelled") {
-                "cancelled"
-            } else {
-                "success"
             };
             finish(ctx, status)?;
         } else {
@@ -638,10 +635,7 @@ impl Read for PrepareStep {
 // attempt-specific values back into the approved definition or its digest.
 fn runtime_plan(ctx: &Transaction<'_>, run: &Run) -> Result<Plan> {
     let mut plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
-    plan.bind_identity(run.key, &run.commit);
-    if let Some(pull) = &run.pull {
-        plan.bind_pull(pull, &run.commit);
-    }
+    plan.bind(run);
     Ok(plan)
 }
 
@@ -692,6 +686,9 @@ pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -
     }
 }
 
+/// The time between two alarms that drive the jobs of a run.
+pub(super) const TURN_MS: i64 = 3000;
+
 pub(super) enum Work {
     Purge(Key, Vec<super::action_output::Target>),
     Dispatch(Run, BTreeSet<usize>),
@@ -733,11 +730,11 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
                 !held.is_empty()
             };
             if dispatch {
-                ctx.set_alarm(Some(expires.min(ctx.now_ms() + 3000)))?;
+                ctx.set_alarm(Some(expires.min(ctx.now_ms() + TURN_MS)))?;
                 return Ok(Some(Work::Dispatch(run, held)));
             }
             if let Some(jobs) = retiring {
-                let retry = if held.is_empty() { 30_000 } else { 3000 };
+                let retry = if held.is_empty() { 30_000 } else { TURN_MS };
                 ctx.set_alarm(Some(expires.min(ctx.now_ms() + retry)))?;
                 return Ok(Some(Work::Retire(run, jobs)));
             }

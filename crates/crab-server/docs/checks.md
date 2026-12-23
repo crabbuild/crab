@@ -472,14 +472,15 @@ matrix leg. Supported operations include `!`, `&&`, `||`, parentheses,
 `==` and `!=`. Numbers also support `<`, `<=`, `>` and `>=`. Use single quotes for
 strings. Equality ignores string case and applies Actions numeric
 coercion across primitive types, so `'22' == 22` is true. `contains`, `startsWith`
-and `endsWith` ignore ASCII case and accept strings, integers and booleans.
+and `endsWith` ignore case too. They accept strings, integers and booleans, and
+treat an empty property as an empty string.
 Expressions are limited to 16 KiB, 256 evaluation nodes per template and 24 levels of nesting.
 Unsupported functions and unknown names return 422.
 
 Use `fromJSON` to parse null, a boolean, number, string or an array of up to
 256 ASCII strings from at most 16 KiB. For example,
 `contains(fromJSON('["push","pull_request"]'), github.event_name)`
-checks membership by whole string, ignoring ASCII case. Arrays evaluate
+checks membership by whole string, ignoring case. Arrays evaluate
 as true, including empty arrays. `join(fromJSON('["a","b"]'), '-')` yields
 `a-b`. The separator defaults to a comma. A single string passes through
 unchanged. Use ASCII strings and separators, with a 16 KiB result limit.
@@ -506,24 +507,12 @@ Runtime outputs remain unknown until their producer settles.
   and step order. After failure, steps without an explicit status check
   are skipped. Preparing a step grants no launch authority.
 
-- After admission, environment values, steps and job outputs can use
-  `github.sha`, `github.workspace`, `github.run_id` and `github.run_attempt`.
-  Job conditions and concurrency groups cannot depend on these values.
-  The shell receives `GITHUB_SHA`, `GITHUB_WORKSPACE`, `GITHUB_RUN_ID` and
-  `GITHUB_RUN_ATTEMPT`. A rerun keeps the original commit, even if the
-  branch moved. Pull request and merge group jobs receive the tested
-  merge or candidate commit. Attempts start at `1`. Keep the decimal run
-  ID as text to preserve every digit. Use the UUID for HTTP routes.
-- The runner sets `GITHUB_EVENT_NAME`, `GITHUB_REF`, `GITHUB_REF_NAME`,
-  `GITHUB_WORKFLOW`, `GITHUB_JOB`, `RUNNER_OS`, `RUNNER_ARCH` and
-  `RUNNER_ENVIRONMENT` for each command. A step cannot replace these
-  defaults through its environment.
+- Conditions, concurrency groups, environment values, steps and job outputs
+  can use [the values of their run](#values-of-a-run), such as its commit or
+  pull request number. Planning checks their names and types. A matrix, a
+  runner or a step timeout needs a value that planning already knows.
 - `runner.temp` and `RUNNER_TEMP` point to a fresh directory shared by
   steps in one job. Checkout and `hashFiles` use the workspace.
-- All events expose the top-level `github.workflow` name or file path.
-  Manual and push events provide `github.event_name`, `github.ref` and
-  `github.ref_name`. Pull request previews supply `github.event_name` and
-  `github.base_ref`. They do not have an authenticated merge ref.
 - Job conditions can use typed inputs and direct dependencies.
   `!contains(needs.*.result, 'failure')` checks those dependencies as a
   group. A root job has an empty result list. A fully skipped matrix or
@@ -548,6 +537,36 @@ Runtime outputs remain unknown until their producer settles.
   path components, `.git`, backslashes, colons, control characters and
   surrounding whitespace. One invalid matrix value rejects the workflow.
   Source, ref and token overrides remain unsupported.
+
+#### Values of a run
+
+| Event | Properties of `github` |
+| --- | --- |
+| All | `event_name`, `ref`, `ref_name`, `ref_type`, `repository`, `repository_owner`, `run_attempt`, `run_id`, `sha`, `workflow`, `workspace` |
+| Pull request | `base_ref`, `head_ref`, `event.action`, `event.number`, and `number`, `base.ref`, `base.sha`, `head.ref` and `head.sha` of `event.pull_request` |
+| Merge group | `event.action`, and `base_ref`, `base_sha`, `head_ref` and `head_sha` of `event.merge_group` |
+
+A property of another event is empty, as on GitHub. Any other name returns
+422, for example `github.actor`, `github.token` or `github.run_number`.
+
+`github.sha` is the tested merge for a pull request and the candidate for a
+merge group. A rerun keeps the original commit and repository name, even if
+the branch moved or the repository was renamed. Attempts start at `1`. Keep
+the decimal run ID as text to preserve every digit. Use the UUID for HTTP
+routes.
+
+Every command also receives these environment variables. A step cannot
+replace one that starts with `GITHUB_` or `RUNNER_`.
+
+| Variables | Value |
+| --- | --- |
+| `CI` | `true`, unless the workflow sets another value |
+| `GITHUB_ACTIONS` | `true` |
+| `GITHUB_JOB` | The job ID in the workflow file |
+| `GITHUB_BASE_REF`, `GITHUB_HEAD_REF` | The branch names of a pull request. Empty for other events. |
+| `GITHUB_EVENT_NAME`, `GITHUB_REF`, `GITHUB_REF_NAME`, `GITHUB_REF_TYPE`, `GITHUB_REPOSITORY`, `GITHUB_REPOSITORY_OWNER`, `GITHUB_RUN_ATTEMPT`, `GITHUB_RUN_ID`, `GITHUB_SHA`, `GITHUB_WORKFLOW`, `GITHUB_WORKSPACE` | The `github` property of the same name |
+| `RUNNER_ARCH`, `RUNNER_ENVIRONMENT`, `RUNNER_OS`, `RUNNER_TEMP`, `RUNNER_TOOL_CACHE` | The runner |
+| `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY` | [Step command files](#step-command-files) |
 
 ### Run directories
 
@@ -682,11 +701,10 @@ tests the new tips. An approval for openings follows a moved base, but
 not commits pushed later. A pull request that misses an update during a
 pending merge is tested again if that merge is abandoned.
 
-The checkout and `github.sha` use the tested merge commit. Step expressions
-also support `github.ref` (`refs/pull/<number>/merge`), `github.ref_name`,
-`github.event.action`, `github.event.number`, `github.event.pull_request.base.sha`
-and `github.event.pull_request.head.sha`. The ref is a workflow context
-value. Git clients cannot fetch a public branch with that name.
+The checkout and `github.sha` use the tested merge commit. `github.ref` is
+`refs/pull/<number>/merge`. It is only a workflow context value. Git clients
+cannot fetch a public branch with that name. See
+[all values of a pull request run](#values-of-a-run).
 
 Open the PR’s **Checks** tab to follow the run on the proposed head.
 The check summary names the tested merge and both parents. The run links
@@ -896,9 +914,9 @@ HTTP 202 records the intent. Read `run.key.run` from the response and poll
 `GET /api/repos/{owner}/{name}/actions/runs/{run}`. During durable delivery
 the status is `pending`. A run that waits for its
 [concurrency group](#concurrency) is `pending` too. Once stored, the run
-shows queued, blocked and skipped jobs with their dependencies. If every job is skipped, the run
-concludes as `invalid_workflow` and releases its queue slot through the
-terminal receipt. It cannot displace an existing concurrency group owner.
+shows queued, blocked and skipped jobs with their dependencies. If conditions
+skip every job, the run ends as `skipped` at once. It joins no concurrency
+group and cannot satisfy a [required workflow](#require-a-crab-actions-workflow).
 
 The run detail lists expanded job IDs in `reserved_jobs` when job rows
 are available. Enrolled jobs run one at a time by default. Two can overlap
@@ -1348,13 +1366,18 @@ Workflow and ordinary job `concurrency` accept a string or a mapping such as
 
 ```yaml
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 ```
 
-A group must resolve at admission to 1–256 printable ASCII characters
-with at least one non-space character. Use literals, declared inputs,
-`github.workflow` or the branch and event fields supported by planning.
+Here a new commit cancels the older run of the same pull request, while
+pushes to a branch run one after another.
+
+A group can use inputs and [the values of its run](#values-of-a-run). It needs
+up to 1,024 bytes without control characters. An empty group returns 422, for
+example `${{ github.head_ref }}` on a push. Add a fallback, such as
+`${{ github.head_ref || github.run_id }}`.
+
 Group names are case-insensitive across workflows in the same repository
 and ownership epoch. Include the workflow name to keep distinct workflows
 in separate groups.
@@ -2357,8 +2380,9 @@ comparison is missing, or [why no run started](#find-out-why-no-run-started).
 Only a completed successful run with confirmed
 executor retirement can satisfy the rule. A changed target, head,
 approval or workflow requirement invalidates prior evidence. A disabled
-worker or a skipped workflow can leave a requirement waiting for a new
-eligible run.
+worker or a workflow that started no run can leave a requirement waiting
+for a new eligible run. A run whose conditions skipped every job tested
+nothing and blocks the merge. Give the workflow one job that always runs.
 
 ### Test a merge queue candidate with Crab Actions
 

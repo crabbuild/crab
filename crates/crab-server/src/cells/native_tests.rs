@@ -317,6 +317,7 @@ async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_a
         commit: "a".repeat(40),
         revision: None,
         plan: crate::actions::plan::fixture(source).unwrap(),
+        full_name: "team/private".into(),
     };
     let proof = || Admit {
         binding: binding.clone(),
@@ -489,6 +490,7 @@ async fn submit(
         commit: "a".repeat(40),
         revision: None,
         plan: crate::actions::plan::fixture(source).unwrap(),
+        full_name: "team/private".into(),
     };
     let proof = Admit {
         binding: intent.binding.clone(),

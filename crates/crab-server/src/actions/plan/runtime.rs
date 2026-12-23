@@ -198,20 +198,26 @@ impl Plan {
     fn job_environment(&self, name: &str) -> Fields {
         let mut env = Fields::from_iter([("GITHUB_JOB".into(), Value::from(name))]);
         for key in [
+            "base_ref",
             "event_name",
+            "head_ref",
             "ref",
             "ref_name",
+            "ref_type",
+            "repository",
+            "repository_owner",
             "run_id",
             "run_attempt",
             "sha",
             "workflow",
         ] {
-            if let Some(value) = self.github.get(key) {
-                env.insert(
-                    format!("GITHUB_{}", key.to_ascii_uppercase()),
-                    value.clone(),
-                );
-            }
+            // Only a pull request has a head and a base. Other events set both
+            // to an empty string, as on GitHub, so that `set -u` accepts them.
+            let value = self.github.get(key).cloned();
+            env.insert(
+                format!("GITHUB_{}", key.to_ascii_uppercase()),
+                value.unwrap_or_else(|| "".into()),
+            );
         }
         env
     }

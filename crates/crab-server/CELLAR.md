@@ -460,6 +460,13 @@ the sandbox filesystem and user. Treat every step as trusted, including
 code it loads from the checkout. Observations are unsuitable as proof
 against an adversarial workflow.
 
+An alarm drives the jobs of a run every three seconds. Each alarm costs
+requests to object storage, so its turn goes on while a job moves: it reads
+output, records pages and releases the next step without another alarm. After
+progress it looks again within 100 ms, then after twice that time and so on,
+until the next alarm takes over. A short step is therefore recorded soon after
+it ends, and a long one costs one look every three seconds.
+
 - A leading `actions/checkout@v4` with contents read permission installs
   the approved commit as a detached, shallow Git checkout. The server
   produces a pack from the retained commit and its tree. No remote,
@@ -635,8 +642,9 @@ verification, rechecks the current owner and runs the same publication
 as the private route. A full channel or lost delivery leaves the durable
 retry in place. Confirmation removes the current wake in the same
 transaction as the tombstone. There is no periodic repository scan.
-A fully skipped dispatch never takes a concurrency group and concludes as
-`invalid_workflow`. The first committed terminal state survives retries.
+A run without a job to start never takes a concurrency group. It ends as
+`skipped`, or as `invalid_workflow` if its own values break an expression.
+The first committed terminal state survives retries.
 The run retries its receipt until the Repository releases its queue charge.
 Only the current owner can clear the group. No execution class is registered.
 

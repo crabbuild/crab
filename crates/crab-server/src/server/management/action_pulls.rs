@@ -345,5 +345,5 @@ async fn plan_merge(
     {
         return Ok(Err(Some(Reason::Definition)));
     }
-    Ok(skips::planned(result, revision))
+    Ok(skips::planned(result, revision, repo.full_name()))
 }

@@ -24,6 +24,7 @@ use std::sync::Arc;
 const BRANCH: &str = "refs/heads/main";
 const TOPIC: &str = "refs/heads/topic";
 const PATH: &str = ".github/workflows/ci.yml";
+const NAME: &str = "team/private";
 
 const PLAIN: &str = r#"on: [push, pull_request, merge_group]
 jobs:
@@ -50,6 +51,26 @@ jobs:
     runs-on: ubuntu-latest
     strategy: {max-parallel: 1, matrix: {leg: [a, b]}}
     concurrency: production
+    steps: [{run: "echo ${{ github.event_name }}"}]
+"#;
+
+// Only a run knows its pull request.
+const SCOPED: &str = r#"on: [push, pull_request, merge_group]
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps: [{run: "echo ${{ github.event_name }}"}]
+"#;
+
+const CONDITIONAL: &str = r#"on: [push, pull_request, merge_group]
+concurrency: {group: deploy, cancel-in-progress: true}
+jobs:
+  ci:
+    if: github.head_ref != 'topic'
+    runs-on: ubuntu-latest
     steps: [{run: "echo ${{ github.event_name }}"}]
 "#;
 
@@ -225,6 +246,7 @@ fn start(ctx: &mut Transaction<'_>, event: Uuid, plan: Plan) -> Result<()> {
     let planned = Planned {
         plan,
         revision: None,
+        full_name: NAME.into(),
     };
     resolve(ctx, event, Ok(Box::new(planned)))
 }
@@ -348,6 +370,7 @@ fn admit(
         plan: Ok(Box::new(Planned {
             plan,
             revision: None,
+            full_name: NAME.into(),
         })),
     };
     for (step, waiting) in [(prepare, true), (publish, false)] {
@@ -856,6 +879,52 @@ fn groups(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     launch(ctx, &newest, 0)
 }
 
+// Start the push run and the first run of a pull request side by side.
+fn both(
+    ctx: &mut Transaction<'_>,
+    repository: Uuid,
+    source: &str,
+) -> Result<(Run, PullRecord, Run)> {
+    let event = publish(ctx, repository, oid('a'), on_push(source))?;
+    let push = receipt(ctx, event)?.run;
+    report(ctx, &push, &[0])?;
+    launch(ctx, &push, 0)?;
+    let pull = open(ctx)?;
+    let event = latest(ctx, &pull)?;
+    admit(ctx, event, oid('c'), Some(parents()?), on_pull(source))?;
+    let first = receipt(ctx, event)?.run;
+    assert_eq!(entry(ctx, &push)?.superseded_by(), None);
+    Ok((push, pull, first))
+}
+
+// A newer commit replaces only the run of its own pull request.
+fn scoped(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let (push, pull, first) = both(ctx, repository, SCOPED)?;
+    report(ctx, &first, &[0])?;
+    launch(ctx, &first, 0)?;
+    let moved = capture(ctx, 'a', Some('e'))?;
+    refresh::published(ctx, moved, &transaction())?;
+    let event = latest(ctx, &pull)?;
+    admit(ctx, event, oid('d'), None, on_pull(SCOPED))?;
+    let second = receipt(ctx, event)?.run;
+    let replaced = entry(ctx, &first)?.superseded_by();
+    assert_eq!(replaced, Some(second.key.run));
+    assert_eq!(entry(ctx, &push)?.superseded_by(), None);
+    Ok(())
+}
+
+// A run with nothing to do takes no group. It is no failure, but it tested
+// nothing, so it cannot satisfy a required workflow either.
+fn skipped(ctx: &mut Transaction<'_>, repository: Uuid, workflow: Uuid) -> Result<()> {
+    let (_, pull, run) = both(ctx, repository, CONDITIONAL)?;
+    assert_eq!(entry(ctx, &run)?.behind(None), None);
+    finish(ctx, run.event, "skipped")?;
+    let (selected, conclusion) = gate(ctx, &pull, workflow, &parents()?, None)?;
+    assert_eq!((selected, conclusion), (run.key.run, Some(4)));
+    assert_ne!(conclusion, Some(native::SUCCESS));
+    Ok(())
+}
+
 // The second leg becomes ready when the first one ends. It must not start,
 // or replace the first result, before that sandbox is gone.
 fn legs(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
@@ -1283,6 +1352,7 @@ fn request(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<Binding> {
         commit: oid('a'),
         plan: fixture(MANUAL).unwrap(),
         revision: None,
+        full_name: NAME.into(),
     };
     let reserved = Reserve::execute(ctx, intent)?;
     assert!(matches!(
@@ -1511,6 +1581,8 @@ pub(in crate::cells::repository) enum Case {
     Merges,
     Refusals,
     Groups,
+    Scoped,
+    Skipped,
     Legs,
     Overdue,
     Capacity,
@@ -1534,6 +1606,8 @@ impl Case {
     fn source(&self) -> &'static str {
         match self {
             Self::Groups | Self::Outranked => GROUPED,
+            Self::Scoped => SCOPED,
+            Self::Skipped => CONDITIONAL,
             Self::Legs | Self::Overdue | Self::Promoted => SERIAL,
             _ => PLAIN,
         }
@@ -1573,6 +1647,8 @@ impl Mutation for Exercise {
             Case::Merges => merges(ctx)?,
             Case::Refusals => refusals(ctx, workflow)?,
             Case::Groups => groups(ctx, repository)?,
+            Case::Scoped => scoped(ctx, repository)?,
+            Case::Skipped => skipped(ctx, repository, workflow)?,
             Case::Legs => legs(ctx, repository)?,
             Case::Overdue => overdue(ctx, repository)?,
             Case::Capacity => capacity(ctx, repository)?,
@@ -1728,6 +1804,16 @@ async fn a_refused_event_explains_the_merge_gate_until_a_newer_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_newer_run_waits_for_its_group_unless_it_may_cancel() {
     exercise(Case::Groups).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_commit_replaces_only_the_run_of_its_pull_request() {
+    exercise(Case::Scoped).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_without_work_takes_no_group_and_cannot_satisfy_a_merge_rule() {
+    exercise(Case::Skipped).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -235,6 +235,11 @@ impl Repository {
             && root.store.bucket_identity() == self.layout.store().bucket_identity()
     }
 
+    /// The address of this repository, `owner/name`.
+    pub(crate) fn full_name(&self) -> String {
+        format!("{}/{}", self.config.owner, self.config.name)
+    }
+
     pub(crate) fn is_personal(&self) -> bool {
         self.personal_namespace.is_some()
             || (self.organization.is_none()

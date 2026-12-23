@@ -29,14 +29,16 @@ use std::{
 type Fields = Map<String, Value>;
 type Check<T> = Result<T, &'static str>;
 
+const SHARED_GROUP: &str = "a job cannot share its own workflow group";
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Plan {
     sources: BTreeMap<String, String>,
     pins: BTreeMap<String, catalog::Pin>,
     catalog: String,
     pub jobs: Vec<Job>,
-    pub concurrency: Option<Concurrency>,
-    pub job_groups: BTreeMap<usize, Concurrency>,
+    // As written, because a group can name the pull request of the run.
+    concurrency: Option<Value>,
     contexts: BTreeMap<String, Fields>,
     github: Fields,
     groups: Vec<schedule::Group>,
@@ -48,8 +50,81 @@ pub(crate) struct Concurrency {
     pub cancel_in_progress: bool,
 }
 
+/// What an admitted run starts with.
+pub(crate) struct Admission {
+    pub states: Vec<&'static str>,
+    pub concurrency: Option<Concurrency>,
+    pub job_groups: BTreeMap<usize, Concurrency>,
+}
+
+/// The result of a run, or None while a job can still start.
+pub(crate) fn conclusion(states: &[&str]) -> Option<&'static str> {
+    if states.iter().any(|s| matches!(*s, "queued" | "blocked")) {
+        return None;
+    }
+    // Skipped jobs decide only when no other job has a result.
+    ["failure", "cancelled", "success", "skipped"]
+        .into_iter()
+        .find(|s| states.contains(s))
+}
+
 impl Plan {
-    pub(crate) fn bind_identity(&mut self, key: crate::cells::actions::Key, commit: &str) {
+    /// Adds the values that only an admitted run has. Never write them back,
+    /// because the operator approved the digest of the plan without them.
+    pub(crate) fn bind(&mut self, run: &crate::cells::actions::Run) {
+        let owner = run.full_name.split('/').next();
+        self.github.extend([
+            ("repository".into(), Value::from(run.full_name.as_str())),
+            ("repository_owner".into(), Value::from(owner)),
+        ]);
+        self.bind_identity(run.key, &run.commit);
+        if let Some(pull) = &run.pull {
+            self.bind_pull(pull, &run.commit);
+        }
+    }
+
+    /// Evaluates the conditions and concurrency groups of a bound plan. Both
+    /// Cells of a run call this, so they agree on what can start.
+    pub(crate) fn admit(&self, changes: &BTreeMap<usize, Change>) -> Check<Admission> {
+        let scope = condition::Context {
+            inputs: self.contexts.get("").ok_or("missing workflow inputs")?,
+            github: &self.github,
+            needs: &[],
+            settled: &[],
+            runtime: None,
+            matrix: None,
+            strategy: None,
+            step: None,
+        };
+        let group = |raw: &Value| scope.concurrency(raw);
+        let concurrency = self.concurrency.as_ref().map(group).transpose()?;
+        let mut job_groups = BTreeMap::new();
+        let states = self.walk(
+            changes,
+            |job, group, scope| {
+                let Some(raw) = &group.concurrency else {
+                    return Ok(());
+                };
+                let policy = scope.concurrency(raw)?;
+                if concurrency
+                    .as_ref()
+                    .is_some_and(|w| w.group == policy.group)
+                {
+                    return Err(SHARED_GROUP);
+                }
+                job_groups.insert(job, policy);
+                Ok(())
+            },
+            |_, _| {},
+        )?;
+        Ok(Admission {
+            states,
+            concurrency,
+            job_groups,
+        })
+    }
+
+    fn bind_identity(&mut self, key: crate::cells::actions::Key, commit: &str) {
         self.github.extend([
             ("sha".into(), Value::from(commit)),
             ("workspace".into(), Value::from(runtime::WORKSPACE)),
@@ -58,11 +133,7 @@ impl Plan {
         ]);
     }
 
-    pub(crate) fn bind_pull(
-        &mut self,
-        pull: &crate::cells::repository::actions::pull::Origin,
-        commit: &str,
-    ) {
+    fn bind_pull(&mut self, pull: &crate::cells::repository::actions::pull::Origin, commit: &str) {
         if let Some(group) = pull.group() {
             let reference = pull.reference();
             self.github.extend([
@@ -81,18 +152,23 @@ impl Plan {
             ]);
             return;
         }
+        let (head, base) = (branch(&pull.head_ref), branch(&pull.base_ref));
         self.github.extend([
             ("ref".into(), Value::from(pull.reference())),
             (
                 "ref_name".into(),
                 Value::from(format!("{}/merge", pull.number)),
             ),
+            ("head_ref".into(), Value::from(head)),
             ("event.action".into(), Value::from(pull.activity.name())),
             ("event.number".into(), Value::from(pull.number)),
+            ("event.pull_request.number".into(), Value::from(pull.number)),
+            ("event.pull_request.head.ref".into(), Value::from(head)),
             (
                 "event.pull_request.head.sha".into(),
                 Value::from(pull.head_oid.clone()),
             ),
+            ("event.pull_request.base.ref".into(), Value::from(base)),
             (
                 "event.pull_request.base.sha".into(),
                 Value::from(pull.base_oid.clone()),
@@ -107,10 +183,6 @@ impl Plan {
                     workflow.path == *path && workflow.source.as_ref() == Some(source)
                 })
             })
-    }
-
-    pub(crate) fn all_skipped(&self) -> bool {
-        !self.jobs.is_empty() && self.jobs.iter().all(|job| job.state == "skipped")
     }
 
     pub(crate) fn digest(&self) -> crate::cells::Result<String> {
@@ -530,6 +602,8 @@ struct Builder<'a> {
     discovery: &'a Discovery,
     preview: Option<&'a Event>,
     plan: Plan,
+    // The workflow group for the example values of a run.
+    group: Option<String>,
     stack: Vec<String>,
     edges: usize,
     calls: usize,
@@ -576,14 +650,15 @@ pub(crate) fn preview(
     build(discovery, path, Fields::new(), Some(&event), github)
 }
 
+fn branch(reference: &str) -> &str {
+    reference.strip_prefix("refs/heads/").unwrap_or(reference)
+}
+
 fn branch_context(event: &str, reference: &str) -> Fields {
     Fields::from_iter([
         ("event_name".into(), Value::from(event)),
         ("ref".into(), Value::from(reference)),
-        (
-            "ref_name".into(),
-            Value::from(reference.strip_prefix("refs/heads/").unwrap_or(reference)),
-        ),
+        ("ref_name".into(), Value::from(branch(reference))),
     ])
 }
 
@@ -592,15 +667,16 @@ fn build(
     path: &str,
     arguments: Fields,
     preview: Option<&Event>,
-    github: Fields,
+    mut github: Fields,
 ) -> Result<Plan, Diagnostic> {
+    // Crab starts no run for a tag.
+    github.insert("ref_type".into(), "branch".into());
     let plan = Plan {
         sources: BTreeMap::new(),
         pins: BTreeMap::new(),
         catalog: catalog::digest(),
         jobs: vec![],
         concurrency: None,
-        job_groups: BTreeMap::new(),
         contexts: BTreeMap::new(),
         github,
         groups: Vec::new(),
@@ -609,6 +685,7 @@ fn build(
         discovery,
         preview,
         plan,
+        group: None,
         stack: Vec::new(),
         edges: 0,
         calls: 0,
@@ -689,22 +766,18 @@ fn build(
                 | "unsupported setup-node input" => {
                     "Use node-version 22 for every matrix leg. The setup-node planner accepts no other inputs."
                 }
+                "empty concurrency group" => {
+                    "Add a fallback for events without this property, such as ${{ github.head_ref || github.run_id }}."
+                }
+                "unknown condition variable" => {
+                    "Check the spelling. Planning supports a documented subset of the github context."
+                }
                 "duplicate YAML key" => "Remove the repeated key in this mapping.",
                 _ => {
                     "Check the indicated workflow section against the supported Actions syntax and limits."
                 }
             }
             .into(),
-        });
-    }
-    if builder.plan.jobs.iter().any(|job| job.state == "blocked")
-        && !builder.plan.jobs.iter().any(|job| job.state == "queued")
-    {
-        return Err(Diagnostic {
-            path: path.into(),
-            line: Some(1),
-            reason: "workflow has no runnable jobs".into(),
-            remediation: "Check dependencies and conditions for the first job.".into(),
         });
     }
     if !matches!(serde_json::to_vec(&builder.plan),Ok(bytes) if bytes.len() <= 96*1024) {
@@ -778,6 +851,9 @@ impl Builder<'_> {
                 .insert("workflow".into(), Value::from(name));
         }
         let github = self.plan.github.clone();
+        let event = github.get("event_name").and_then(Value::as_str);
+        let mut sample = condition::samples(event.unwrap_or_default());
+        sample.extend(github.clone());
         let workflow_scope = condition::Context {
             inputs: &args,
             github: &github,
@@ -793,11 +869,19 @@ impl Builder<'_> {
             if !prefix.is_empty() {
                 return Err("called workflow concurrency is unsupported");
             }
-            self.plan.concurrency = Some(workflow_scope.concurrency(value)?);
+            let scope = condition::Context {
+                github: &sample,
+                ..workflow_scope
+            };
+            self.group = Some(scope.concurrency(value)?.group);
+            self.plan.concurrency = Some(value.clone());
         }
         if let Some(value) = doc.get("run-name") {
             self.line = Some(loc.at("run-name").line);
-            if !workflow_scope.resolve(value)?.is_string() {
+            if workflow_scope
+                .template(value)?
+                .is_some_and(|name| !name.is_string())
+            {
                 return Err("invalid run name");
             }
         }
@@ -894,7 +978,11 @@ impl Builder<'_> {
                     strategy: None,
                 };
                 self.line = Some(location.at("if").line);
-                context.condition(job.get("if"))?;
+                condition::Context {
+                    github: &sample,
+                    ..context
+                }
+                .condition(job.get("if"))?;
                 let strategy = job.get("strategy");
                 self.line = Some(location.at("strategy").line);
                 let legs = matrix::expand(strategy)?;
@@ -1002,16 +1090,13 @@ impl Builder<'_> {
                     ranges.push(start..start + 1);
                     if let Some(raw) = job.get("concurrency") {
                         self.line = Some(location.at("concurrency").line);
-                        let policy = scope.concurrency(raw)?;
-                        if self
-                            .plan
-                            .concurrency
-                            .as_ref()
-                            .is_some_and(|w| w.group == policy.group)
-                        {
-                            return Err("a job cannot share its own workflow group");
+                        let scope = condition::Context {
+                            github: &sample,
+                            ..scope
+                        };
+                        if self.group == Some(scope.concurrency(raw)?.group) {
+                            return Err(SHARED_GROUP);
                         }
-                        self.plan.job_groups.insert(self.plan.jobs.len(), policy);
                     }
                     self.plan.jobs.push(Job {
                         definition_line: location.line,
@@ -1043,6 +1128,7 @@ impl Builder<'_> {
                     limit: max_parallel as usize,
                     scope: prefix.into(),
                     condition: job.get("if").cloned(),
+                    concurrency: job.get("concurrency").cloned(),
                     needs: needs
                         .into_iter()
                         .filter_map(|name| {

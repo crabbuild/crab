@@ -709,7 +709,7 @@ jobs:
     let skipped = response.json::<Value>().await.unwrap();
     let id = &skipped["run"]["key"]["run"];
     let terminal = observe(id).await;
-    assert_eq!(terminal["status"], "invalid_workflow");
+    assert_eq!(terminal["status"], "skipped");
     let jobs = terminal["jobs"].as_array().unwrap();
     assert_eq!(jobs.len(), 3);
     assert!(jobs.iter().all(|job| job["state"] == "skipped"));
@@ -781,7 +781,7 @@ jobs:
         *portrait
     );
     assert_eq!(page["runs"][0]["id"], *id);
-    assert_eq!(page["runs"][0]["status"], "invalid_workflow");
+    assert_eq!(page["runs"][0]["status"], "skipped");
     assert_eq!(page["runs"][0]["commit"], skipped_commit);
     assert_eq!(page["runs"][0]["revision"]["title"], "capture");
     assert!(
@@ -794,7 +794,7 @@ jobs:
     let filtered = h
         .json(
             &format!(
-                "{RUNS}?event=workflow_dispatch&status=invalid_workflow&branch=main&q={}",
+                "{RUNS}?event=workflow_dispatch&status=skipped&branch=main&q={}",
                 &skipped_commit[..8]
             ),
             &alice,
@@ -3306,7 +3306,7 @@ async fn ended(h: &Harness, alice: &str, count: usize) -> Value {
             let runs = h.json(RUNS, alice).await["runs"].take();
             let runs = runs.as_array().unwrap();
             assert!(runs.len() <= count, "{runs:?}");
-            if runs.len() == count && runs.iter().all(|r| r["status"] == "invalid_workflow") {
+            if runs.len() == count && runs.iter().all(|r| r["status"] == "skipped") {
                 let id = runs[0]["id"].as_str().unwrap();
                 return h.json(&format!("{RUNS}/{id}"), alice).await;
             }

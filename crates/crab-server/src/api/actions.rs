@@ -407,6 +407,7 @@ pub(super) async fn dispatch(
         commit: request.expected_commit,
         revision: Some(actions::RevisionInfo::from_commit(&revision).with_jobs(&plan)),
         plan,
+        full_name: repo.full_name(),
     };
     let head = head.clone();
     // A dropped HTTP response cannot abandon ref leases or the claim while

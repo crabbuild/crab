@@ -19,6 +19,67 @@ pub(super) struct Context<'a> {
 
 type Operand = Option<Value>;
 
+/// Example values for the `github` properties that only an admitted run has.
+/// Planning cannot know them. It checks a definition against these instead, so
+/// that a wrong type is refused before anyone approves the workflow.
+pub(super) fn samples(event: &str) -> Fields {
+    let sha = "0".repeat(40);
+    let mut values = vec![
+        ("repository", "owner/name".into()),
+        ("repository_owner", "owner".into()),
+        ("sha", sha.as_str().into()),
+        ("workspace", super::runtime::WORKSPACE.into()),
+        ("run_id", "1".into()),
+        ("run_attempt", "1".into()),
+    ];
+    match event {
+        "pull_request" => values.extend([
+            ("ref", "refs/pull/1/merge".into()),
+            ("ref_name", "1/merge".into()),
+            ("head_ref", "feature".into()),
+            ("event.action", "opened".into()),
+            ("event.number", 1.into()),
+            ("event.pull_request.number", 1.into()),
+            ("event.pull_request.head.ref", "feature".into()),
+            ("event.pull_request.head.sha", sha.as_str().into()),
+            ("event.pull_request.base.ref", "main".into()),
+            ("event.pull_request.base.sha", sha.as_str().into()),
+        ]),
+        "merge_group" => values.extend([
+            ("ref", "refs/crab/merge-queue/1".into()),
+            ("ref_name", "crab/merge-queue/1".into()),
+            ("event.action", "checks_requested".into()),
+            (
+                "event.merge_group.head_ref",
+                "refs/crab/merge-queue/1".into(),
+            ),
+            ("event.merge_group.head_sha", sha.as_str().into()),
+            ("event.merge_group.base_sha", sha.as_str().into()),
+        ]),
+        _ => {}
+    }
+    let named = |(name, value): (&str, Value)| (name.to_owned(), value);
+    values.into_iter().map(named).collect()
+}
+
+// None waits for the run. GitHub leaves the properties of other events empty.
+fn github(values: &Fields, name: &str) -> Check<Operand> {
+    if let Some(value) = values.get(name) {
+        return Ok(Some(value.clone()));
+    }
+    let event = values.get("event_name").and_then(Value::as_str);
+    if samples(event.unwrap_or_default()).contains_key(name) {
+        return Ok(None);
+    }
+    let other = ["pull_request", "merge_group"]
+        .iter()
+        .any(|event| samples(event).contains_key(name));
+    if other || matches!(name, "base_ref" | "event.merge_group.base_ref") {
+        return Ok(Some(Value::Null));
+    }
+    Err("unknown condition variable")
+}
+
 impl Context<'_> {
     pub fn condition(&self, condition: Option<&Value>) -> Check<Option<bool>> {
         // Job conditions imply success() unless the expression contains a
@@ -106,15 +167,17 @@ impl Context<'_> {
         } else {
             (value, None)
         };
-        let resolved = self.resolve(group)?;
-        let name = resolved
-            .as_str()
-            .ok_or("expected a workflow concurrency group")?;
-        if name.trim().is_empty()
-            || name.len() > 256
-            || !name.bytes().all(|c| matches!(c, b' '..=b'~'))
-        {
-            return Err("expected 1 to 256 printable ASCII characters in concurrency group");
+        let name = self
+            .template(group)?
+            .ok_or("expected a known planning value")?;
+        let name = text(&name)?;
+        if name.trim().is_empty() {
+            return Err("empty concurrency group");
+        }
+        if name.len() > 1024 || name.chars().any(char::is_control) {
+            return Err(
+                "expected up to 1,024 bytes without control characters in concurrency group",
+            );
         }
         let cancel_in_progress = match cancel {
             None => false,
@@ -124,35 +187,14 @@ impl Context<'_> {
                 .ok_or("expected boolean cancel-in-progress")?,
         };
         Ok(super::Concurrency {
-            group: name.to_ascii_lowercase(),
+            group: name.to_lowercase(),
             cancel_in_progress,
         })
     }
 
     fn lookup(&self, token: &str) -> Check<Operand> {
-        // Only a verified comparison can supply these runtime fields.
-        // Do not let a preview stand in for a published candidate.
-        if self.step.is_some()
-            && let Some(name) = token.strip_prefix("github.")
-            && let Some(event) = self.github.get("event_name").and_then(Value::as_str)
-            && matches!(
-                (event, name),
-                (
-                    "pull_request" | "merge_group",
-                    "ref" | "ref_name" | "event.action"
-                ) | (
-                    "pull_request",
-                    "event.number" | "event.pull_request.head.sha" | "event.pull_request.base.sha"
-                ) | (
-                    "merge_group",
-                    "event.merge_group.head_sha"
-                        | "event.merge_group.base_sha"
-                        | "event.merge_group.base_ref"
-                        | "event.merge_group.head_ref"
-                )
-            )
-        {
-            return Ok(self.github.get(name).cloned());
+        if let Some(name) = token.strip_prefix("github.") {
+            return github(self.github, name);
         }
         if token == "needs.*.result" {
             return Ok((self.needs.len() == self.settled.len()).then(|| {
@@ -178,7 +220,6 @@ impl Context<'_> {
         }
         let map = match (scope, field) {
             (Some("inputs"), None) => self.inputs,
-            (Some("github"), None) => self.github,
             (Some("matrix"), None) => self
                 .matrix
                 .ok_or("matrix is unavailable before expansion")?,
@@ -439,15 +480,6 @@ impl<'a> Evaluation<'a> {
                     }
                 }
                 let token = path.join(".").to_ascii_lowercase();
-                // Only an admitted attempt supplies these fields. A preview
-                // must never leave a job predicate waiting for execution.
-                if matches!(
-                    token.as_str(),
-                    "github.run_id" | "github.run_attempt" | "github.sha" | "github.workspace"
-                ) && (!self.allow_status || self.context.step.is_some())
-                {
-                    return Ok(self.context.github.get(&token["github.".len()..]).cloned());
-                }
                 if self.context.step.is_some() && token == "runner.temp" {
                     return Ok(Some(Value::from(super::runtime::RUNNER_TEMP)));
                 }
@@ -608,20 +640,21 @@ fn predicate(name: Function, left: Operand, right: Operand) -> Check<Operand> {
             return Err("only contains accepts an array");
         }
         return match right {
-            Some(Value::String(item)) if item.is_ascii() => {
-                Ok(Some(Value::Bool(items.iter().any(|v| {
-                    v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&item))
-                }))))
+            Some(Value::String(item)) => {
+                let item = item.to_uppercase();
+                let mut items = items.iter().filter_map(Value::as_str);
+                Ok(Some(Value::Bool(items.any(|v| v.to_uppercase() == item))))
             }
             None => Ok(None),
-            _ => Err("expected an ASCII string for array membership"),
+            _ => Err("expected a string for array membership"),
         };
     }
     let text = |v: Value| match v {
-        Value::String(s) if s.is_ascii() => Ok(s.to_ascii_lowercase()),
-        Value::Bool(b) => Ok(b.to_string()),
+        Value::String(s) => Ok(s.to_uppercase()),
+        Value::Bool(b) => Ok(b.to_string().to_uppercase()),
         Value::Number(n) if n.is_i64() => Ok(n.to_string()),
-        _ => Err("expected an ASCII string, boolean or integer"),
+        Value::Null => Ok(String::new()),
+        _ => Err("expected a string, boolean or integer"),
     };
     let left = left.map(text).transpose()?;
     let right = right.map(text).transpose()?;
@@ -702,13 +735,15 @@ fn format_values(pattern: Option<&Value>, values: &[Operand]) -> Check<Operand> 
 
 #[cfg(test)]
 #[test]
-fn workflow_groups_must_resolve_before_admission() {
+fn workflow_groups_must_resolve_at_admission() {
     let plan = |group: &str| {
         super::fixture(&format!(
             "name: CI\non: workflow_dispatch\nconcurrency: {group}\njobs: {{test: {{runs-on: ubuntu-latest, steps: [{{run: echo hi}}]}}}}"
         ))
     };
-    let group = plan("{group: '${{ github.workflow }}-${{ github.ref }}', queue: single, cancel-in-progress: \"${{ github.ref_name == 'main' }}\"}").unwrap().concurrency.unwrap();
+    let source = "{group: '${{ github.workflow }}-${{ github.ref }}', queue: single, cancel-in-progress: \"${{ github.ref_name == 'main' }}\"}";
+    let admission = plan(source).unwrap().admit(&Default::default()).unwrap();
+    let group = admission.concurrency.unwrap();
     assert_eq!(group.group, "ci-refs/heads/main");
     assert!(group.cancel_in_progress);
     for invalid in [
@@ -720,6 +755,10 @@ fn workflow_groups_must_resolve_before_admission() {
         "'${{ inputs.missing }}'",
         "'${{ always() }}'",
         "'${{ github.ref'",
+        // Only a pull request has these. A fallback makes them usable.
+        "'${{ github.head_ref }}'",
+        "'${{ github.event.pull_request.number }}'",
+        "'${{ github.event.pull_request.title }}'",
     ] {
         assert!(plan(invalid).is_err(), "{invalid}");
     }

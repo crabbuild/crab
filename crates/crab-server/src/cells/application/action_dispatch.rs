@@ -14,7 +14,11 @@ use crate::cells::{
 use cellar::sdk::containers::{SandboxAllocationState, SandboxFailure, SandboxFailureKind};
 use ed25519_dalek::Signer;
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
+
+// The runner itself looks for its next step ten times per second.
+const FIRST_PAUSE: Duration = Duration::from_millis(100);
 
 pub(super) async fn authority(
     context: &Context,
@@ -202,11 +206,9 @@ async fn publish_page(
     let page = page.store(&server, record.run, record.job).await?;
     storage
         .transaction_sync(|s| {
-            let now = unix_now_ms()?;
-            record.commit(&Transaction::alarm(s, now), page)?;
+            record.commit(&Transaction::alarm(s, unix_now_ms()?), page)?;
             if let Some((key, saved)) = remainder {
                 s.put_json(&key, &saved)?;
-                s.set_alarm(now)?;
             }
             Ok(())
         })
@@ -268,6 +270,17 @@ async fn stopped(
     Ok(())
 }
 
+/// What one look at a job found.
+enum Look {
+    /// The job got further, and more can already be waiting.
+    Moved,
+    /// The runner works on something that can end at any moment.
+    Quiet,
+    /// Only another alarm can find news.
+    Done,
+}
+
+/// Drives a granted job for one alarm turn.
 pub(super) async fn drive(
     context: &Context,
     opening: &[tokio::sync::Mutex<()>],
@@ -275,6 +288,42 @@ pub(super) async fn drive(
     run: &actions::Run,
     job: usize,
 ) -> Result<()> {
+    follow(|| look(context, opening, host, run, job)).await
+}
+
+// Every alarm costs requests to object storage, so a turn goes on while its job
+// moves. A step often ends soon after it starts. Look again after the job was
+// quiet for as long as before, until the next alarm looks anyway.
+async fn follow<F>(mut look: impl FnMut() -> F) -> Result<()>
+where
+    F: Future<Output = Result<Look>>,
+{
+    let turn = Duration::from_millis(actions::TURN_MS as u64);
+    let started = tokio::time::Instant::now();
+    let mut pause = None;
+    while started.elapsed() < turn {
+        match look().await? {
+            Look::Moved => pause = Some(FIRST_PAUSE),
+            Look::Quiet => {
+                let Some(wait) = pause.filter(|wait| started.elapsed() + *wait < turn) else {
+                    break;
+                };
+                tokio::time::sleep(wait).await;
+                pause = Some(wait * 2);
+            }
+            Look::Done => break,
+        }
+    }
+    Ok(())
+}
+
+async fn look(
+    context: &Context,
+    opening: &[tokio::sync::Mutex<()>],
+    host: &Enrollment,
+    run: &actions::Run,
+    job: usize,
+) -> Result<Look> {
     let now = unix_now_ms()?;
     if !host.authorizes(run, now) || !host.installed(run) {
         return Err(Error::AccessDenied);
@@ -286,6 +335,16 @@ pub(super) async fn drive(
     };
     let runner = serde_json::json!({"os":"Linux", "arch":arch, "environment":"self-hosted"});
     let storage = context.storage().map_err(Error::sdk)?;
+    let granted = || {
+        let now = unix_now_ms()?;
+        storage
+            .transaction_sync(|s| Ok(actions::permits(&Transaction::alarm(s, now))?.contains(&job)))
+            .map_err(Error::sdk)
+    };
+    // A command can end the job between two looks.
+    if !granted()? {
+        return Ok(Look::Done);
+    }
     let prepare = |step, observation| {
         let request = actions::PrepareStep {
             run: run.clone(),
@@ -335,17 +394,17 @@ pub(super) async fn drive(
         None => {
             // Do not cross the create gate on a replayed or uncertain claim.
             if !matches!(record(Evidence::Open).await?, Receipt::Reserve(_)) {
-                return Ok(());
+                return Ok(Look::Done);
             }
             let Some((Evidence::Open, lease)) = authority(context, &assignment).await? else {
-                return Ok(());
+                return Ok(Look::Done);
             };
             (Evidence::Open, lease)
         }
         Some(claim) => claim,
     };
     if lease.until <= unix_now_ms()? {
-        return Ok(());
+        return Ok(Look::Done);
     }
     let child = match evidence {
         Evidence::Open => {
@@ -365,15 +424,8 @@ pub(super) async fn drive(
             // A cancellation can commit during sync. Keep the last permit
             // check and open together so retirement cannot certify absence
             // while this activation can still create the named child.
-            let now = unix_now_ms()?;
-            if lease.until <= now
-                || !storage
-                    .transaction_sync(|s| {
-                        Ok(actions::permits(&Transaction::alarm(s, now))?.contains(&job))
-                    })
-                    .map_err(Error::sdk)?
-            {
-                return Ok(());
+            if lease.until <= unix_now_ms()? || !granted()? {
+                return Ok(Look::Done);
             }
             let result = executor::open(context, &name, retry).await;
             drop(guard);
@@ -383,10 +435,10 @@ pub(super) async fn drive(
                     match error.downcast_ref::<SandboxFailure>().map(|f| f.kind) {
                         // The next alarm rechecks authority. Do not renew the
                         // lease or release a slot while waiting for placement.
-                        Some(SandboxFailureKind::Capacity) => return Ok(()),
+                        Some(SandboxFailureKind::Capacity) => return Ok(Look::Done),
                         Some(SandboxFailureKind::Refused) => {
                             record(Evidence::OpenRefused(SandboxFailureKind::Refused)).await?;
-                            return Ok(());
+                            return Ok(Look::Done);
                         }
                         _ => return Err(Error::sdk(error)),
                     }
@@ -394,8 +446,7 @@ pub(super) async fn drive(
             };
             record(Evidence::Catalog(child.clone())).await?;
             if child.state != SandboxAllocationState::Ready {
-                storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
-                return Ok(());
+                return Ok(Look::Moved);
             }
             // Continue in this alarm only after Repository acknowledges
             // the exact allocation and the original live lease.
@@ -403,22 +454,22 @@ pub(super) async fn drive(
                 != Some((Evidence::Catalog(child.clone()), lease))
                 || lease.until <= unix_now_ms()?
             {
-                return Ok(());
+                return Ok(Look::Done);
             }
             child
         }
         Evidence::Catalog(child) if child.state == SandboxAllocationState::Reserved => {
-            if let Some(ready) = executor::reconcile_open(context, child)
+            let Some(ready) = executor::reconcile_open(context, child)
                 .await
                 .map_err(Error::sdk)?
-            {
-                record(Evidence::Catalog(ready)).await?;
-                storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
-            }
-            return Ok(());
+            else {
+                return Ok(Look::Quiet);
+            };
+            record(Evidence::Catalog(ready)).await?;
+            return Ok(Look::Moved);
         }
         Evidence::Catalog(child) if child.state == SandboxAllocationState::Ready => child,
-        _ => return Ok(()),
+        _ => return Ok(Look::Done),
     };
     let permit = ExecutorPermit {
         assignment: assignment.clone(),
@@ -429,8 +480,7 @@ pub(super) async fn drive(
         && Box::pin(heartbeat(context, host, &permit, lease)).await?
     {
         // Never report completion using the sequence from before renewal.
-        storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
-        return Ok(());
+        return Ok(Look::Moved);
     }
     step["guard"] = serde_json::json!({"scope":child.execution_scope,"key":host.executor()});
     if step["step"]["uses"]
@@ -459,7 +509,7 @@ pub(super) async fn drive(
         if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
             || lease.until <= unix_now_ms()?
         {
-            return Ok(());
+            return Ok(Look::Done);
         }
     }
     if launch == executor::Launch::Prepare {
@@ -478,7 +528,7 @@ pub(super) async fn drive(
             != Some((Evidence::Catalog(child.clone()), lease))
             || lease.until <= unix_now_ms()?)
     {
-        return Ok(());
+        return Ok(Look::Done);
     }
     let error = step["error"].clone();
     let cmd = executor::command(step, runner.clone(), lease.until);
@@ -493,9 +543,11 @@ pub(super) async fn drive(
     .await
     .map_err(Error::sdk)?;
     let mut progress = match turn {
-        executor::Turn::Wait => return Ok(()),
+        executor::Turn::Wait => return Ok(Look::Quiet),
+        executor::Turn::Moved => return Ok(Look::Moved),
         executor::Turn::Stopped(exit) => {
-            return stopped(context, host, &permit, lease, &first.labels, exit).await;
+            stopped(context, host, &permit, lease, &first.labels, exit).await?;
+            return Ok(Look::Done);
         }
         executor::Turn::Page(progress) => progress,
     };
@@ -549,19 +601,20 @@ pub(super) async fn drive(
     };
     publish_page(context, host, &record, log, progress.remainder).await?;
     let Some(observation) = observation else {
-        return Ok(());
+        return Ok(Look::Moved);
     };
     if let Some(exit) = progress.exit
         && (next < count || exit != 0)
     {
-        return stopped(context, host, &permit, lease, &first.labels, exit).await;
+        stopped(context, host, &permit, lease, &first.labels, exit).await?;
+        return Ok(Look::Done);
     }
     let Some(outcome) = outcome else {
         let instruction = prepare(next, observation)?;
         if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
             || lease.until <= unix_now_ms()?
         {
-            return Ok(());
+            return Ok(Look::Done);
         }
         let mut value = serde_json::to_value(instruction)?;
         Box::pin(super::artifact_transfer::stage(
@@ -571,10 +624,10 @@ pub(super) async fn drive(
         executor::resume(context, child, progress.index, value)
             .await
             .map_err(Error::sdk)?;
-        return Ok(());
+        return Ok(Look::Moved);
     };
     if progress.exit.is_none() {
-        return Ok(());
+        return Ok(Look::Quiet);
     }
     let caches = if outcome.failed || run.pull.is_some() {
         Vec::new()
@@ -585,5 +638,34 @@ pub(super) async fn drive(
         .await?
     };
     report(context, host, &permit, lease, Some(outcome), caches).await?;
-    Ok(())
+    Ok(Look::Done)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_turn_follows_a_moving_job_and_leaves_a_quiet_one_to_the_next_alarm() {
+    // The times at which a turn looks, for a job that answers in this order.
+    let looks = async |found: &str| {
+        let started = tokio::time::Instant::now();
+        let mut times = Vec::new();
+        follow(|| {
+            let answer = found.chars().nth(times.len());
+            times.push(started.elapsed().as_millis());
+            async move {
+                Ok(match answer {
+                    Some('m') => Look::Moved,
+                    Some('d') => Look::Done,
+                    _ => Look::Quiet,
+                })
+            }
+        })
+        .await
+        .unwrap();
+        times
+    };
+    assert_eq!(looks("").await, [0]);
+    assert_eq!(looks("mmd").await, [0, 0, 0]);
+    assert_eq!(looks("m").await, [0, 0, 100, 300, 700, 1500]);
+    // Each sign of progress starts with short pauses again.
+    assert_eq!(looks("m  m d").await, [0, 0, 100, 300, 300, 400]);
 }

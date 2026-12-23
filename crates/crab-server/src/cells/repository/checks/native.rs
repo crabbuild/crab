@@ -167,6 +167,7 @@ pub(in crate::cells::repository) fn publish(
             let (conclusion, title) = match status {
                 "success" if check.status == 1 => (SUCCESS, "Workflow succeeded"),
                 "cancelled" => (1, "Workflow cancelled"),
+                "skipped" => (4, "Workflow skipped"),
                 "timed_out" => (6, "Workflow timed out"),
                 "invalid_workflow" => (2, "Invalid workflow"),
                 "ineligible" => (2, "Workflow approval or identity changed"),

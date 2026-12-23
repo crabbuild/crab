@@ -421,7 +421,7 @@ storage with verified identities before their Cell pointer is committed.
 ### State transitions
 
 Run execution states: `queued -> planning -> running -> completed`.
-Run conclusions: `success`, `failure`, `cancelled`, `timed_out`,
+Run conclusions: `success`, `failure`, `cancelled`, `skipped`, `timed_out`,
 `infrastructure_failure`, or `invalid_workflow`.
 
 Job execution states: `blocked -> queued -> starting -> running -> completed`;
@@ -430,7 +430,8 @@ dependency conditions after their inputs settle. Default success conditions
 skip dependent work on failure. Honor explicit failure and cleanup conditions
 such as `always()` within the remaining authority and deadline. Distinguish
 step outcome from conclusion after `continue-on-error`. Record skips and
-matrix cancellations individually. No runnable jobs yields `invalid_workflow`.
+matrix cancellations individually. A run whose jobs were all skipped yields
+`skipped`, as on GitHub.
 
 A run completes only after every job has a final disposition and cleanup is
 accounted for. Whole-run cancellation wins over late completion. Otherwise
@@ -2376,8 +2377,12 @@ dependency ordering, static matrix expansion, [bounded conditions](../../../crat
 and local reusable jobs. A fully skipped prerequisite propagates through
 implicit success conditions. Explicit status checks can queue work when
 all prerequisites have settled. A skipped matrix or local call contributes
-one result. A dispatch with only skipped jobs records `invalid_workflow`
-and sends a terminal receipt without claiming concurrency groups. Plans
+one result. A run with only skipped jobs records `skipped`
+and sends a terminal receipt without claiming concurrency groups. Values
+that only an admitted run has, such as its pull request number, stay
+unresolved in the approved plan. Admission binds them before it evaluates
+job conditions and concurrency groups, so one approval covers every pull
+request. Plans
 retain exact source text, the SHA-256 of the same inventory used by the
 offline bundle verifier, and the action revision and SHA-256 of each
 selected archive. A new reservation checks these against the compiled

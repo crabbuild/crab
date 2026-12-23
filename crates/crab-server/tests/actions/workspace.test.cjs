@@ -309,6 +309,13 @@ test("the first instruction binds job defaults even when its step is skipped", (
     assert.equal(JSON.parse(result.stdout.trim().split("\n").at(-1)).failed, false);
 });
 
+test("a workflow can replace CI but no other default variable", () => {
+    for (const [env, ci] of [[{}, "true"], [{ CI: "", GITHUB_ACTIONS: "false" }, ""]]) {
+        const result = collect({ env, run: 'test "$CI" = "' + ci + '" && test "$GITHUB_ACTIONS" = true' });
+        assert.equal(last(result).failed, false);
+    }
+});
+
 test("a skipped step observes an empty workspace", () => {
     const result = collect(null);
     assert.equal(result.status, 0);

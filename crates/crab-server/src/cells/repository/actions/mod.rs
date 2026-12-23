@@ -18,7 +18,7 @@ pub(crate) mod skips;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::actions::plan::{Change, Concurrency};
+use crate::actions::plan::{Change, Concurrency, conclusion};
 
 use super::checks::native;
 use super::collaboration::lifecycle::{
@@ -563,6 +563,7 @@ pub(crate) struct Intent {
     pub commit: String,
     pub plan: crate::actions::plan::Plan,
     pub revision: Option<crate::actions::RevisionInfo>,
+    pub full_name: String,
 }
 
 pub(crate) struct Reserve;
@@ -676,7 +677,11 @@ impl Admit {
         planned: crate::actions::Planned,
         trigger: Trigger,
     ) -> Result<MutationResult<Decision>> {
-        let crate::actions::Planned { plan, revision } = planned;
+        let crate::actions::Planned {
+            plan,
+            revision,
+            full_name,
+        } = planned;
         let Self {
             binding,
             commit,
@@ -692,7 +697,11 @@ impl Admit {
             Trigger::Manual {
                 short_source: true, ..
             } => 1000,
-            Trigger::Push(..) | Trigger::Pull(..) if !plan.all_skipped() => 1000,
+            Trigger::Push(..) | Trigger::Pull(..)
+                if plan.jobs.iter().any(|job| job.state != "skipped") =>
+            {
+                1000
+            }
             _ => retention_ms,
         };
         let mut lines = Vec::new();
@@ -724,6 +733,7 @@ impl Admit {
             source_transaction: transaction,
             push,
             pull,
+            full_name,
             reference,
             path,
             commit,
@@ -756,7 +766,6 @@ impl Admit {
         replay: Replay,
         lines: Vec<Uuid>,
     ) -> Result<MutationResult<Decision>> {
-        let states = replay.states(&plan)?;
         let id = run.key.run;
         let now = ctx.now_ms();
         let mut check = None;
@@ -817,37 +826,35 @@ impl Admit {
             schedule(ctx)?;
             return Ok(MutationResult::Success(Decision::Accepted(Box::new(run))));
         }
-        // Neither a terminal capture nor one recovered after its deadline has
-        // work that may replace a group owner.
+        let mut capture = Capture { run, plan, replay };
+        ctx.put_document(&outbox(id), &capture)?;
+        // Neither a capture that ends at once nor one recovered after its
+        // deadline has work that may replace a group owner. ActionRun reads
+        // the same admission and reports why the run ended.
+        let admission = capture.admit().ok();
+        let run = capture.run;
         let live = run.queue_deadline_ms > now;
-        if let Some(policy) = &plan.concurrency
-            && live
-            && !plan.all_skipped()
-        {
-            entry.claim(ctx, policy, None)?;
-        }
-        // Only ready legs can displace pending work. A skipped job or a leg
-        // still waiting for dependencies or max-parallel owns no queue slot.
-        // Nor does a run behind its own group. Two runs could otherwise each
-        // hold the group that the other needs.
-        for (&i, policy) in &plan.job_groups {
-            let state = states.get(i).ok_or(Error::Invalid("Invalid grouped job"))?;
-            let ready = live && entry.stop.is_none() && entry.behind(None).is_none();
-            if state == "queued" && ready {
-                entry.claim(ctx, policy, Some(i))?;
-            } else if matches!(state.as_str(), "queued" | "blocked") {
-                entry.unclaimed.insert(i, policy.clone());
+        if let Some(admission) = admission.filter(|a| conclusion(&a.states).is_none()) {
+            if let Some(policy) = &admission.concurrency
+                && live
+            {
+                entry.claim(ctx, policy, None)?;
+            }
+            // Only ready legs can displace pending work. A skipped job or a leg
+            // still waiting for dependencies or max-parallel owns no queue slot.
+            // Nor does a run behind its own group. Two runs could otherwise each
+            // hold the group that the other needs.
+            for (i, policy) in admission.job_groups {
+                let state = admission.states.get(i);
+                let ready = live && entry.stop.is_none() && entry.behind(None).is_none();
+                if state == Some(&"queued") && ready {
+                    entry.claim(ctx, &policy, Some(i))?;
+                } else if matches!(state, Some(&("queued" | "blocked"))) {
+                    entry.unclaimed.insert(i, policy);
+                }
             }
         }
         ctx.put_document(&index(id), &entry)?;
-        ctx.put_document(
-            &outbox(id),
-            &Capture {
-                run: run.clone(),
-                plan,
-                replay,
-            },
-        )?;
         ctx.put_document(&wake(id, now), &(now, id))?;
         super::advance_revision(ctx)?;
         schedule(ctx)?;
@@ -1207,7 +1214,7 @@ impl Mutation for Finish {
             || !entry.executing.is_empty()
             || !matches!(
                 status.as_str(),
-                "success" | "failure" | "cancelled" | "invalid_workflow" | "timed_out"
+                "success" | "failure" | "cancelled" | "skipped" | "invalid_workflow" | "timed_out"
             )
             || (entry.finished() && entry.status != status)
         {

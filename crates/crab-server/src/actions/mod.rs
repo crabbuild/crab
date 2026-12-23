@@ -48,6 +48,7 @@ impl RevisionInfo {
 pub(crate) struct Planned {
     pub plan: plan::Plan,
     pub revision: Option<RevisionInfo>,
+    pub full_name: String,
 }
 
 pub(crate) const MAX_FILES: usize = 32;

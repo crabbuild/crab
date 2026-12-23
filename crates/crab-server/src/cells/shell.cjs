@@ -482,7 +482,9 @@ async function execute(step, index, output, environment, artifact) {
         fs.writeFileSync(output, "commit=" + commit + "\n");
         return 0;
     }
-    const env = { ...process.env, ...step.env, ...first.github_env, GITHUB_WORKSPACE: workspace,
+    // As on GitHub, a workflow can replace CI but none of the other defaults.
+    const env = { ...process.env, CI: "true", ...step.env, ...first.github_env,
+        GITHUB_ACTIONS: "true", GITHUB_WORKSPACE: workspace,
         RUNNER_OS: runner.os, RUNNER_ARCH: runner.arch, RUNNER_ENVIRONMENT: runner.environment,
         RUNNER_TEMP: runnerTemp, RUNNER_TOOL_CACHE: "/probe/cache/tool_cache",
         GITHUB_OUTPUT: output, GITHUB_ENV: environment };

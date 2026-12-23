@@ -64,11 +64,146 @@ fn run_identity_is_bound_after_admission_for_steps_and_dependent_outputs() {
         assert_eq!(download["with"]["name"], format!("bundle-{id}-{attempt}"));
         assert_eq!(download["with"]["path"], "/tmp/job/temp/restored");
     }
-    for field in ["run_id", "run_attempt", "sha", "workspace"] {
-        let job = format!("  build:\n    if: github.{field} != ''\n");
-        assert!(fixture(&yaml.replace("  build:\n", &job)).is_err());
-        let group = format!("concurrency: ${{{{ github.{field} }}}}\n{yaml}");
-        assert!(fixture(&group).is_err());
+}
+
+const CHECKS: &str = r#"name: CI
+on: [push, pull_request, merge_group]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps: [{run: npm run build}]
+  preview:
+    if: github.event.action == 'opened' && !startsWith(github.head_ref, 'draft/')
+    concurrency: preview-${{ github.head_ref }}
+    runs-on: ubuntu-latest
+    steps: [{run: npm run preview}]
+"#;
+
+fn checks(source: &str, event: &str) -> Result<Plan, Diagnostic> {
+    let base = "main".to_owned();
+    let event = match event {
+        "push" => Event::Push {
+            branch: base,
+            changed_paths: None,
+        },
+        "pull_request" => Event::PullRequest {
+            base,
+            activity: "opened".into(),
+            changed_paths: None,
+        },
+        _ => Event::MergeGroup { base },
+    };
+    fixture_event(source, event)
+}
+
+// The stored form of a run for this event.
+fn admitted(event: &str, head: &str) -> crate::cells::actions::Run {
+    let id = uuid::Uuid::now_v7();
+    let oid = "c".repeat(40);
+    let activity = match event {
+        "merge_group" => json!({"merge_group": {
+            "publication": {"commit": oid, "transaction": "t", "prefix": oid},
+            "attempt": {"candidate": id, "request": id, "settings": 1},
+            "head_event": id,
+        }}),
+        _ => json!("opened"),
+    };
+    let pull = json!({
+        "activity": activity, "number": 5, "version": 1,
+        "base_ref": "refs/heads/main", "base_oid": oid,
+        "head_ref": format!("refs/heads/{head}"), "head_oid": oid,
+    });
+    serde_json::from_value(json!({
+        "key": {"repository": id, "run": id, "attempt": 1},
+        "workflow": id, "event": id, "source_transaction": "t",
+        "pull": (event != "push").then_some(pull), "full_name": "team/private",
+        "path": ".github/workflows/ci.yml", "reference": "refs/heads/main",
+        "commit": oid, "owner_epoch": 1, "plan_digest": "",
+        "queued_ms": 0, "source_expires_ms": 0, "queue_deadline_ms": 0, "deadline_ms": 0,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_run_supplies_exactly_the_values_that_planning_defers() {
+    for event in ["push", "pull_request", "merge_group"] {
+        let mut plan = checks(CHECKS, event).unwrap();
+        let known = plan.github.clone();
+        plan.bind(&admitted(event, "topic"));
+        plan.github.retain(|name, _| !known.contains_key(name));
+        let kinds = |values: &Fields| {
+            let kind = |v: &Value| (v.is_string(), v.is_i64());
+            values
+                .iter()
+                .map(|(name, value)| (name.clone(), kind(value)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(&plan.github),
+            kinds(&condition::samples(event)),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn groups_and_job_conditions_follow_the_event_of_each_run() {
+    let admit = |event, head| {
+        let mut plan = checks(CHECKS, event).unwrap();
+        plan.bind(&admitted(event, head));
+        let admission = plan.admit(&BTreeMap::new()).unwrap();
+        let workflow = admission.concurrency.unwrap();
+        let preview = admission.job_groups.get(&1).map(|g| g.group.clone());
+        let cancel = workflow.cancel_in_progress;
+        (admission.states, workflow.group, cancel, preview)
+    };
+    let (states, workflow, cancel, preview) = admit("pull_request", "Fix/Ünïcode");
+    assert_eq!(states, ["queued", "queued"]);
+    assert_eq!((workflow.as_str(), cancel), ("ci-5", true));
+    assert_eq!(preview.as_deref(), Some("preview-fix/ünïcode"));
+    // A skipped job holds no group.
+    let (states, .., preview) = admit("pull_request", "draft/x");
+    assert_eq!((states, preview), (vec!["queued", "skipped"], None));
+    // Other events have no head branch, so the condition sees an empty string.
+    let (states, workflow, cancel, _) = admit("push", "");
+    assert_eq!(states, ["queued", "skipped"]);
+    assert_eq!((workflow.as_str(), cancel), ("ci-refs/heads/main", false));
+    let (states, workflow, ..) = admit("merge_group", "topic");
+    assert_eq!(states, ["queued", "skipped"]);
+    assert_eq!(workflow, "ci-refs/crab/merge-queue/5");
+}
+
+#[test]
+fn planning_checks_the_type_of_values_that_only_a_run_has() {
+    for (from, to, reason) in [
+        (
+            "${{ github.event_name == 'pull_request' }}",
+            "${{ github.head_ref }}",
+            "expected boolean cancel-in-progress",
+        ),
+        (
+            "preview-${{ github.head_ref }}",
+            "${{ github.workflow }}-${{ github.event.number }}",
+            SHARED_GROUP,
+        ),
+        (
+            "!startsWith(github.head_ref, 'draft/')",
+            "github.head_ref < 3",
+            "ordered comparisons require numbers",
+        ),
+        (
+            "github.event.action ==",
+            "github.event.pull_request.title ==",
+            "unknown condition variable",
+        ),
+    ] {
+        let source = CHECKS.replace(from, to);
+        assert_ne!(source, CHECKS);
+        let problem = checks(&source, "pull_request").err().unwrap();
+        assert_eq!(problem.reason, reason);
     }
 }
 
@@ -121,7 +256,9 @@ jobs:
         assert_eq!(env["GITHUB_EVENT_NAME"], "push");
         assert_eq!(env["GITHUB_REF"], "refs/heads/feature/docs");
         assert_eq!(env["GITHUB_REF_NAME"], "feature/docs");
+        assert_eq!(env["GITHUB_REF_TYPE"], "branch");
         assert_eq!(env["GITHUB_WORKFLOW"], "CI");
+        assert_eq!(env["GITHUB_HEAD_REF"], "");
         let next = prepare(1);
         assert!(next.get("github_env").is_none());
         assert_eq!(next["step"]["run"], format!("echo {commit}"));
@@ -277,7 +414,8 @@ jobs:
     )
     .unwrap();
     let saved: Plan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
-    assert_eq!(saved.job_groups[&2].group, "report-1-second");
+    let groups = saved.admit(&BTreeMap::new()).unwrap().job_groups;
+    assert_eq!(groups[&2].group, "report-1-second");
     assert_eq!(
         saved.schedule(&[(0, Change::Expired)].into()).unwrap(),
         ["cancelled", "queued", "blocked", "blocked"]

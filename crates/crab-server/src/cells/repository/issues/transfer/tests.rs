@@ -770,6 +770,7 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
         commit: "a".repeat(40),
         revision: None,
         plan: crate::actions::plan::fixture(source).unwrap(),
+        full_name: "team/private".into(),
     };
     let proof = queue::Admit {
         binding: intent.binding.clone(),
