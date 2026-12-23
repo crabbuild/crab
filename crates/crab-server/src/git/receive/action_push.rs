@@ -196,13 +196,13 @@ pub(super) fn relied_on<'a>(
         .collect()
 }
 
-/// Returns a private root for the tip that each of these updates replaces. The
+/// Names a private root for the tip that each of these updates replaces. The
 /// planner creates it only if the branch no longer reaches that tip.
 pub(super) fn previous_tips(
     repo: &Repository,
     plan: &str,
     updates: &[&RefUpdate],
-) -> Vec<(Tip, RefUpdate)> {
+) -> Vec<(String, Tip)> {
     updates
         .iter()
         .filter_map(|update| {
@@ -214,7 +214,7 @@ pub(super) fn previous_tips(
                 commit: commit.to_string(),
                 event,
             };
-            Some((tip, root(event, PREVIOUS, commit)))
+            Some((root(event, PREVIOUS, commit).name, tip))
         })
         .collect()
 }

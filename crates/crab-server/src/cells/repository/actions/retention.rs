@@ -3,9 +3,9 @@ use super::*;
 
 const PREFIX: &str = "actions/v1/expiry/";
 #[cfg(not(test))]
-const RETRY_MS: i64 = 3_600_000;
+pub(super) const RETRY_MS: i64 = 3_600_000;
 #[cfg(test)]
-const RETRY_MS: i64 = 5_000;
+pub(super) const RETRY_MS: i64 = 5_000;
 
 impl Entry {
     pub(super) fn schedule_source(&mut self, ctx: &Transaction<'_>, at: Option<i64>) -> Result<()> {

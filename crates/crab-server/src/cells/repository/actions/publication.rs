@@ -102,9 +102,11 @@ impl Mutation for Deleted {
         // A restore keeps this epoch, so a late report cannot pause it again.
         if let Some(mut ledger) = state(ctx)?.filter(|ledger| ledger.epoch() < epoch) {
             ledger.deleted = epoch;
+            // Its epoch pauses and resumes the work. A branch can lose a tip
+            // before the first event creates one.
+            ledger.registry.get_or_insert_default();
             ctx.put_document(STATE, &ledger)?;
-            // No later owner continues this refresh. It can exist without the
-            // registry that pauses other work, so it would wake this Cell.
+            // No later owner continues this refresh.
             refresh::discard(ctx)?;
             schedule(ctx)?;
         }

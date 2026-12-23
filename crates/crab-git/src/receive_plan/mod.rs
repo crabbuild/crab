@@ -149,10 +149,17 @@ impl ValidatedRefUpdates {
         &self.rewritten_refs
     }
 
-    /// Leaves one created ref out of the candidate map.
-    pub fn omit_created_ref(&mut self, name: &str) {
-        self.refs.remove(name);
-        self.peeled.remove(name);
+    /// Creates a ref at a commit that the base refs already publish.
+    ///
+    /// The publication of that commit validated it, so this reads no object.
+    pub fn retain_tip(&mut self, name: &str, commit: ObjectId) -> Result<()> {
+        if self.refs.insert(name.to_owned(), commit).is_some() {
+            return Err(ReceivePlanError::Stale {
+                name: name.to_owned(),
+            });
+        }
+        crate::refname::validate_ref_namespace(self.refs.keys().map(String::as_str))?;
+        Ok(())
     }
 }
 

@@ -93,12 +93,11 @@ pub struct Options<P> {
     /// Inspect this tip's changed paths even if it already has a visibility proof.
     pub inspect_visible_tip: Option<ObjectId>,
     pub subtree: Option<receive_plan::SubtreeObserver>,
-    /// Created refs that are only needed if this publication rewrites or
-    /// deletes another ref, as the created name and the other name.
+    /// Refs to create at the previous commit of a branch if this publication
+    /// rewrites or deletes that branch, as the created name and the branch.
     ///
-    /// Every created ref stores the complete object list of its history. The
-    /// plan drops these before building a list if the other ref still reaches
-    /// what it reached before.
+    /// Every created ref stores the complete object list of its history, so
+    /// the plan adds none for a branch that still reaches its previous commit.
     pub retained_tips: BTreeMap<String, String>,
 }
 
@@ -1133,12 +1132,8 @@ pub async fn prepare_capsule_with_commit_observer(
             let incoming = match input {
                 None => IncomingPack::empty(&space)?,
                 Some(mut input) => {
-                    // A client that only deletes refs sends no pack. It does
-                    // not know of the tips that this publication retains.
                     if input.fill_buf()?.is_empty()
-                        && updates.iter().all(|update| {
-                            update.new.is_none() || options.retained_tips.contains_key(&update.name)
-                        })
+                        && updates.iter().all(|update| update.new.is_none())
                     {
                         IncomingPack::empty(&space)?
                     } else {
@@ -1377,16 +1372,20 @@ fn plan_refs<R: receive_plan::Received>(
     let mut plan = receive_plan::validate(incoming, base, updates, policy, source, graph, || {
         cancel.is_cancelled()
     })?;
-    updates.retain(|update| {
-        let unneeded = update.old.is_none()
-            && retained_tips.get(&update.name).is_some_and(|other| {
-                plan.refs().contains_key(other) && !plan.rewritten_refs().contains(other)
-            });
-        if unneeded {
-            plan.omit_created_ref(&update.name);
-        }
-        !unneeded
-    });
+    // Validate only what was asked for. A previous commit is already published,
+    // and damage in it must not refuse the update that repairs or removes it.
+    for (name, branch) in retained_tips {
+        let reached = plan.refs().contains_key(branch) && !plan.rewritten_refs().contains(branch);
+        let Some(&commit) = base.get(branch).filter(|_| !reached) else {
+            continue;
+        };
+        plan.retain_tip(name, commit)?;
+        updates.push(RefUpdate {
+            name: name.clone(),
+            old: None,
+            new: Some(commit),
+        });
+    }
     tracing::info!(
         phase = "graph",
         objects = incoming.objects().count(),

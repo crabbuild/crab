@@ -342,12 +342,11 @@ async fn a_retained_tip_is_created_only_after_its_ref_stops_reaching_it() {
         publish(&layout, directory.path(), name).await;
     }
     let second = commit_file("second");
-    let conditions = [
+    let retained = [
         ("refs/kept/main", "refs/heads/main"),
         ("refs/kept/deleted", "refs/heads/deleted"),
         ("refs/kept/moved", "refs/tags/moved"),
-        // A condition can only leave out a created ref.
-        ("refs/heads/main", "refs/heads/main"),
+        ("refs/kept/missing", "refs/heads/missing"),
     ];
     let (prepared, view, runtime, leases) = prepare_updates(
         &layout,
@@ -357,13 +356,11 @@ async fn a_retained_tip_is_created_only_after_its_ref_stops_reaching_it() {
             ("refs/heads/main", Some(second)),
             ("refs/heads/deleted", None),
             ("refs/tags/moved", Some(second)),
-            ("refs/kept/main", Some(first)),
-            ("refs/kept/deleted", Some(first)),
-            ("refs/kept/moved", Some(first)),
         ],
-        conditions
+        retained
             .map(|(name, reference)| (name.to_owned(), reference.to_owned()))
             .into(),
+        None,
     )
     .await;
     let planned = prepared.plan().refs().clone();
@@ -420,15 +417,73 @@ async fn a_deletion_without_a_pack_retains_the_tip_of_its_ref() {
         &layout,
         directory.path(),
         None,
-        &[(deleted, None), (kept, Some(tip))],
+        &[(deleted, None)],
         [(kept.to_owned(), deleted.to_owned())].into(),
+        None,
     )
     .await;
+    assert_eq!(prepared.plan().refs()[kept], tip);
     commit(prepared, view, runtime, leases).await;
     assert_eq!(
         committed_evidence(&layout, kept).await,
         (true, None, objects(directory.path(), &["HEAD"])),
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn damage_in_a_previous_commit_cannot_refuse_its_repair_or_removal() {
+    let (layout, _) = layout().await;
+    let directory = tempfile::tempdir().unwrap();
+    let table = directory.path().join(".tables/orders");
+    let commit_table = |content: &str| {
+        std::fs::create_dir_all(table.parent().unwrap()).unwrap();
+        std::fs::write(&table, content).unwrap();
+        git(directory.path(), &["add", ".tables"]);
+        git(directory.path(), &["commit", "-m", content]);
+        let tip = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"])).unwrap();
+        gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap()
+    };
+    git(directory.path(), &["init", "-b", "main"]);
+    let damaged = commit_table("damaged");
+    // These publish without the inspection, as a client that writes to storage
+    // itself does.
+    for name in ["refs/heads/main", "refs/heads/deleted"] {
+        publish(&layout, directory.path(), name).await;
+    }
+    let repaired = commit_table("repaired");
+    let inspection = crab_git::receive_plan::SubtreeObserver {
+        root: b".tables",
+        max_file_bytes: 1024,
+        visit_directory: |_| Ok(()),
+        visit: Box::new(|_, _, content| match content {
+            b"damaged" => Err("The table cannot be read".into()),
+            _ => Ok(()),
+        }),
+    };
+    let retained = [
+        ("refs/kept/main", "refs/heads/main"),
+        ("refs/kept/deleted", "refs/heads/deleted"),
+    ];
+    let (prepared, view, runtime, leases) = prepare_updates(
+        &layout,
+        directory.path(),
+        None,
+        &[
+            ("refs/heads/main", Some(repaired)),
+            ("refs/heads/deleted", None),
+        ],
+        retained
+            .map(|(name, reference)| (name.to_owned(), reference.to_owned()))
+            .into(),
+        Some(inspection),
+    )
+    .await;
+    let expected = [
+        ("refs/heads/main".to_owned(), repaired),
+        ("refs/kept/deleted".to_owned(), damaged),
+    ];
+    assert_eq!(prepared.plan().refs(), &expected.into());
+    commit(prepared, view, runtime, leases).await;
 }
 
 /// Commits one file in each of ten directories, then publishes `main`.

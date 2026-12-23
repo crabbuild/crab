@@ -55,7 +55,7 @@ struct State {
     deleted: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Registry {
     epoch: u32,
     generation: u64,
@@ -377,8 +377,9 @@ impl Read for Submission {
         if state(ctx)?.is_none() {
             return Ok(Some(Decision::Unprepared));
         }
-        // Manual IDs are caller supplied. The same ID would name the private
-        // refs of a push that has left Git publication but has no run yet.
+        // Manual IDs are caller supplied. An event that has left Git
+        // publication but has no run yet already owns its ID. It names that
+        // run and, for a pull request, a private ref.
         if ctx
             .document::<push::Pending>(&push::key(binding.submission))?
             .is_some()

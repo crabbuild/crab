@@ -1,14 +1,14 @@
 //! Keep the commits of push events while a run can still read them.
 //!
 //! An event needs no private ref as long as its branch reaches its commit. All
-//! events of a branch therefore share one line. A publication that rewrites or
-//! deletes the branch creates one root for the previous tip in its own
-//! transaction. That closes the line, and the root goes with its last event.
+//! events of a branch therefore share one line. A server publication that
+//! rewrites or deletes the branch creates one root for the previous tip in its
+//! own transaction. That closes the line, and the root goes with its last event.
+//! A direct storage writer bypasses this, so a run can then lose its commit.
 use super::*;
 
 const OPEN: &str = "actions/v1/open-lines/";
 const WAKE: &str = "actions/v1/line-wake/";
-const RETRY_MS: i64 = 30_000;
 
 /// The previous tip of a branch that a publication rewrites or deletes.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -164,7 +164,8 @@ pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<push::Wo
         .as_mut()
         .filter(|root| root.at == Some(at))
         .ok_or(Error::RequestConflict)?;
-    let retry = ctx.now_ms().saturating_add(RETRY_MS);
+    // An unused root does no harm, so a lasting failure must not cost more.
+    let retry = ctx.now_ms().saturating_add(retention::RETRY_MS);
     root.at = Some(retry);
     let unused = Unused {
         line: id,

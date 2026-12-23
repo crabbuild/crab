@@ -199,7 +199,8 @@ enum Recovery {
 
 struct PublishAttempt<'a> {
     batch: Option<super::batch::Candidate<'a>>,
-    tips: Vec<(Tip, crab_git::receive_plan::RefUpdate)>,
+    // Private roots by name. The plan creates those that turn out to be needed.
+    tips: Vec<(String, Tip)>,
     fence: Option<Fence>,
     directory: Arc<crate::local_disk::StagingDirectory>,
     plan_id: Option<String>,
@@ -1332,9 +1333,7 @@ async fn publish_attempt(
     let max_ref_updates = if defer_readiness {
         MAX_IMPORT_REF_UPDATES
     } else {
-        // Private roots accompany the public commands. They must not
-        // displace an otherwise valid command from a full atomic push.
-        crab_git::receive_wire::MAX_COMMANDS + attempt.tips.len()
+        crab_git::receive_wire::MAX_COMMANDS
     };
     // The pack validator classifies each update independently. Publication
     // rechecks the rules only for refs proved to be non-fast-forward.
@@ -1371,7 +1370,7 @@ async fn publish_attempt(
     options.subtree = Some(crate::iceberg::publication_observer(server, entry));
     let tips = attempt.tips.iter();
     options.retained_tips = tips
-        .map(|(tip, root)| (root.name.clone(), tip.reference.clone()))
+        .map(|(root, tip)| (root.clone(), tip.reference.clone()))
         .collect();
     let closing_issues = Arc::new(Mutex::new((BTreeMap::new(), BTreeMap::new())));
     let observe_qualified = entry.organization.is_some()
@@ -1412,16 +1411,12 @@ async fn publish_attempt(
     let scratch = server
         .local_staging
         .scratch(Arc::clone(&attempt.directory))?;
-    // Internal refs share the public transaction and its ref/GC leases.
-    // Keep auth, webhook and protocol acknowledgements on the original commands.
-    let mut edits = request.updates.clone();
-    edits.extend(attempt.tips.iter().map(|(_, root)| root.clone()));
     let prepared = match crab_remote::prepare::prepare_capsule_with_commit_observer(
         repository.clone(),
         visibility,
         scratch,
         pack,
-        edits,
+        request.updates.clone(),
         visibility_bases,
         cancel,
         options,
@@ -1485,8 +1480,8 @@ async fn publish_attempt(
         let created = prepared.plan().refs();
         let tips = attempt.tips.into_iter();
         fence.kept = tips
-            .filter(|(_, root)| created.contains_key(&root.name))
-            .map(|(tip, _)| tip)
+            .filter(|(root, _)| created.contains_key(root))
+            .map(|(_, tip)| tip)
             .collect();
     }
     let changed_path_hashes = prepared.plan().changed_path_hashes().clone();

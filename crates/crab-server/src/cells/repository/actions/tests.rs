@@ -935,8 +935,9 @@ fn deleted(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     Ok(())
 }
 
-// Nobody has started a run here, so no registry can pause the refresh.
-fn unregistered(ctx: &mut Transaction<'_>) -> Result<()> {
+// Nobody has started a run here, but a branch was deleted and pull requests
+// need a refresh. A deletion ends the refresh and only pauses the other work.
+fn unregistered(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     let pull = open(ctx)?;
     let push = capture(ctx, 'c', None)?;
     refresh::published(ctx, push, &transaction())?;
@@ -944,9 +945,14 @@ fn unregistered(ctx: &mut Transaction<'_>) -> Result<()> {
     let mut ledger = state(ctx)?.unwrap();
     ledger.registry = None;
     ctx.put_document(STATE, &ledger)?;
+    let unused = tip(repository, TOPIC, 'a');
+    move_branch(ctx, None, vec![unused.clone()])?;
     publication::Deleted::execute(ctx, 2)?;
     assert!(refresh::due(ctx)?.is_none());
-    Ok(())
+    assert_eq!(deadline(ctx)?, None);
+    publication::Owned::execute(ctx, 2)?;
+    assert_eq!(deadline(ctx)?, Some(ctx.now_ms()));
+    remove_root(ctx, &unused)
 }
 
 // The report of a restore got lost. The approval of its owner must resume the
@@ -1060,7 +1066,8 @@ fn remove_root(ctx: &mut Transaction<'_>, expected: &lines::Tip) -> Result<()> {
         (expected, &transaction())
     );
     // The Cell asks again until Git has confirmed the removal.
-    assert_eq!(lines::next(ctx)?, Some((now + 30_000, unused.line)));
+    let retry = now + retention::RETRY_MS;
+    assert_eq!(lines::next(ctx)?, Some((retry, unused.line)));
     for _ in 0..2 {
         lines::Removed::execute(ctx, unused.line)?;
     }
@@ -1460,7 +1467,7 @@ impl Mutation for Exercise {
             Case::Released => released(ctx, repository)?,
             Case::Transferred => transferred(ctx, repository)?,
             Case::Deleted => deleted(ctx, repository)?,
-            Case::Unregistered => unregistered(ctx)?,
+            Case::Unregistered => unregistered(ctx, repository)?,
             Case::Approved => approved(ctx)?,
             Case::Overflow => overflow(ctx, repository)?,
             Case::Unapproved => unapproved(ctx, repository)?,

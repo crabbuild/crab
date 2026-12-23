@@ -241,6 +241,7 @@ async fn prepare_update(
         content,
         &[(ref_name, new)],
         Default::default(),
+        None,
     )
     .await
 }
@@ -252,6 +253,7 @@ async fn prepare_updates(
     content: Option<PreparedContent>,
     updates: &[(&str, Option<gix_hash::ObjectId>)],
     retained_tips: std::collections::BTreeMap<String, String>,
+    subtree: Option<crab_git::receive_plan::SubtreeObserver>,
 ) -> (
     crab_remote::prepare::Prepared,
     crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -296,10 +298,7 @@ async fn prepare_updates(
         .unwrap();
     // Like Git, send an empty body to delete refs.
     let mut pack = Vec::new();
-    let mut requested = updates
-        .iter()
-        .filter(|(name, _)| !retained_tips.contains_key(*name));
-    if requested.any(|(_, new)| new.is_some()) {
+    if updates.iter().any(|(_, new)| new.is_some()) {
         let mut revisions = String::new();
         for new in updates.iter().filter_map(|(_, new)| *new) {
             revisions.push_str(&format!("{new}\n"));
@@ -343,7 +342,7 @@ async fn prepare_updates(
         &cancel,
         crab_remote::prepare::Options {
             inspect_visible_tip: None,
-            subtree: None,
+            subtree,
             retained_tips,
             layout: layout.clone(),
             graph: crab_git::receive_plan::GraphLimits {
