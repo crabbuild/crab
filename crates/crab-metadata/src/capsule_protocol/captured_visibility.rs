@@ -15,10 +15,26 @@ use std::sync::Arc;
 /// Tip evidence reads in flight while one many-ref control applies.
 const TIP_READS: usize = 16;
 
+/// Largest edit that a layer answers from memory instead of its pages.
+///
+/// An ordinary push changes a few objects, and one ref can own thousands of
+/// layers. Only a copied closure is larger. Its pages stay on demand.
+const LOADED_EDIT: u64 = 1024;
+
+/// Changed objects one capture keeps in memory. Later edits stay paged.
+const LOADED_OBJECTS: u64 = 1 << 20;
+
 /// Reconcile captured controls against complete or paged visibility evidence.
+#[derive(Clone)]
 pub enum VisibilityReconciliation {
     Complete(GitVisibilityIndex),
-    Paged(Box<CapturedVisibility>),
+    Paged(Arc<CapturedVisibility>),
+}
+
+impl From<GitVisibilityIndex> for VisibilityReconciliation {
+    fn from(index: GitVisibilityIndex) -> Self {
+        Self::Complete(index)
+    }
 }
 
 impl VisibilityReconciliation {
@@ -27,17 +43,71 @@ impl VisibilityReconciliation {
     /// Retained dictionary entries alone do not grant membership. Query output
     /// and each paged lookup retain the metadata byte bounds; missing proof errors.
     pub async fn contains_any(&self, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
-        let bytes = u64::try_from(oids.len())
-            .ok()
-            .and_then(|n| n.checked_mul(64))
-            .ok_or_else(|| corrupt_path("captured visibility", "query size overflows"))?;
-        PageWork::new(MAX_CATALOG_BYTES, 0).admit_materialized(bytes)?;
+        admit_query(oids)?;
         match self {
             Self::Complete(index) => Ok(oids
                 .iter()
                 .map(|oid| index.contains_hex_in_any_ref(&encode_oid(oid)))
                 .collect()),
             Self::Paged(index) => index.contains_any(oids).await,
+        }
+    }
+
+    /// Check batched object membership in one current closure, in requested order.
+    ///
+    /// An absent ref holds nothing. The bounds match [`Self::contains_any`].
+    pub async fn contains_in_ref(&self, name: &str, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+        admit_query(oids)?;
+        match self {
+            Self::Complete(index) => Ok(oids
+                .iter()
+                .map(|oid| index.contains_in_ref(name, oid))
+                .collect()),
+            Self::Paged(index) => match index.refs.get(name) {
+                Some(layer) => index.contains(Some(*layer), oids).await,
+                None => Ok(vec![false; oids.len()]),
+            },
+        }
+    }
+
+    /// Whether this capture holds a closure for `name`.
+    #[must_use]
+    pub fn contains_ref(&self, name: &str) -> bool {
+        match self {
+            Self::Complete(index) => index.contains_ref(name),
+            Self::Paged(index) => index.refs.contains_key(name),
+        }
+    }
+
+    /// Whether this capture holds a closure for every key of `refs` and no other.
+    #[must_use]
+    pub fn covers<T>(&self, refs: &BTreeMap<String, T>) -> bool {
+        match self {
+            Self::Complete(index) => {
+                index.ref_count() == refs.len() && refs.keys().all(|name| index.contains_ref(name))
+            }
+            Self::Paged(index) => index.refs.keys().eq(refs.keys()),
+        }
+    }
+
+    /// List one current closure in ascending order, or `None` for an absent ref.
+    ///
+    /// This reads whole sets. Ask for single objects with [`Self::contains_in_ref`].
+    pub async fn objects_in_ref(&self, name: &str) -> Result<Option<Vec<[u8; 20]>>> {
+        match self {
+            Self::Complete(index) => Ok(complete_closure(index, name)),
+            Self::Paged(index) => index.objects_in_ref(name).await,
+        }
+    }
+
+    /// Hold the checkpoint's closures in memory for an operation with many questions.
+    ///
+    /// Each object can cost several page reads. One read of the whole section is
+    /// cheaper for a large batch. Drop the result with the operation.
+    pub async fn for_bulk(&self) -> Result<Self> {
+        match self {
+            Self::Complete(_) => Ok(self.clone()),
+            Self::Paged(index) => index.for_bulk().await.map(Arc::new).map(Self::Paged),
         }
     }
 
@@ -78,23 +148,109 @@ impl VisibilityReconciliation {
                 }
                 Ok(())
             }
-            Self::Paged(index) => index.apply(control).await,
+            Self::Paged(index) => Arc::make_mut(index).apply(control).await,
         }
     }
 }
 
-struct Layer {
-    parent: Option<usize>,
-    initial_ref: Option<String>,
-    edit: Option<(Arc<CapsuleVisibilityReader>, String, VisibilityEditHeader)>,
+fn admit_query(oids: &[[u8; 20]]) -> Result<()> {
+    let bytes = u64::try_from(oids.len())
+        .ok()
+        .and_then(|n| n.checked_mul(64))
+        .ok_or_else(|| corrupt_path("captured visibility", "query size overflows"))?;
+    PageWork::new(MAX_CATALOG_BYTES, 0).admit_materialized(bytes)
 }
 
+fn complete_closure(index: &GitVisibilityIndex, name: &str) -> Option<Vec<[u8; 20]>> {
+    index.contains_ref(name).then(|| {
+        let mut objects = index.objects_for_refs([name]);
+        objects.sort_unstable();
+        objects
+    })
+}
+
+/// One ref closure, as its difference from the closure of `parent`.
+struct Layer {
+    parent: Option<usize>,
+    evidence: Evidence,
+}
+
+enum Evidence {
+    /// The named ref's closure in the captured checkpoint.
+    Initial(String),
+    Loaded {
+        changes: Changes,
+        replaces: bool,
+    },
+    Paged {
+        reader: Arc<CapsuleVisibilityReader>,
+        header: Arc<VisibilityEditHeader>,
+    },
+}
+
+/// Both complete change sets of one edit, in ascending order and disjoint.
+struct Changes {
+    added: Vec<[u8; 20]>,
+    removed: Vec<[u8; 20]>,
+}
+
+impl Changes {
+    async fn load(
+        reader: &CapsuleVisibilityReader,
+        store: &Store,
+        header: &VisibilityEditHeader,
+    ) -> Result<Self> {
+        let mut added = reader
+            .changed(store, header, VisibilityChange::Added)
+            .await?;
+        let mut removed = reader
+            .changed(store, header, VisibilityChange::Removed)
+            .await?;
+        added.sort_unstable();
+        removed.sort_unstable();
+        if removed.iter().any(|oid| added.binary_search(oid).is_ok()) {
+            return Err(corrupt_path(
+                "capsule Git visibility",
+                "visibility object has conflicting sets",
+            ));
+        }
+        Ok(Self { added, removed })
+    }
+
+    fn get(&self, oid: &[u8; 20]) -> Option<VisibilityChange> {
+        if self.added.binary_search(oid).is_ok() {
+            Some(VisibilityChange::Added)
+        } else if self.removed.binary_search(oid).is_ok() {
+            Some(VisibilityChange::Removed)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone)]
 enum Initial {
-    Complete(GitVisibilityIndex),
+    Complete(Arc<GitVisibilityIndex>),
     Paged(Arc<LayeredVisibilityReader>),
 }
 
 impl Initial {
+    /// Rule out objects that no checkpoint closure can hold.
+    async fn may_contain(&self, store: &Store, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+        match self {
+            Self::Complete(_) => Ok(vec![true; oids.len()]),
+            Self::Paged(reader) => reader.dictionary_contains(store, oids).await,
+        }
+    }
+
+    async fn objects(&self, store: &Store, name: &str) -> Result<Vec<[u8; 20]>> {
+        match self {
+            Self::Complete(index) => Ok(complete_closure(index, name)),
+            Self::Paged(reader) => reader.objects_in_ref(store, name).await,
+        }?
+        .ok_or_else(|| corrupt_path("checkpoint visibility", "captured initial ref is absent"))
+    }
+
     async fn contains(&self, store: &Store, name: &str, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
         match self {
             Self::Complete(index) => Ok(oids
@@ -114,11 +270,16 @@ impl Initial {
 }
 
 /// Retain immutable prior ref closures while applying authenticated visibility edits.
+///
+/// Copies share every applied layer, so a later capture can extend an earlier one.
+#[derive(Clone)]
 pub struct CapturedVisibility {
     store: Store,
     initial: Initial,
-    layers: Vec<Layer>,
+    layers: Vec<Arc<Layer>>,
     refs: BTreeMap<String, usize>,
+    /// Changed objects that the layers hold in memory.
+    loaded: u64,
 }
 
 impl CapturedVisibility {
@@ -132,7 +293,7 @@ impl CapturedVisibility {
         let names = names
             .filter(|name| initial.contains_ref(name))
             .collect::<Vec<_>>();
-        Self::seed(store, Initial::Complete(initial), names)
+        Self::seed(store, Initial::Complete(Arc::new(initial)), names)
     }
 
     /// Seed captured closures from the checkpoint's authenticated visibility pages.
@@ -157,63 +318,85 @@ impl CapturedVisibility {
         let mut refs = BTreeMap::new();
         for name in names {
             refs.insert(name.clone(), layers.len());
-            layers.push(Layer {
+            layers.push(Arc::new(Layer {
                 parent: None,
-                initial_ref: Some(name),
-                edit: None,
-            });
+                evidence: Evidence::Initial(name),
+            }));
         }
         Self {
             store,
             initial,
             layers,
             refs,
+            loaded: 0,
         }
     }
 
+    async fn for_bulk(&self) -> Result<Self> {
+        let mut bulk = self.clone();
+        if let Initial::Paged(reader) = &self.initial {
+            bulk.initial = Initial::Complete(Arc::new(reader.index(&self.store).await?));
+        }
+        Ok(bulk)
+    }
+
+    fn layer(&self, index: usize) -> Result<&Layer> {
+        self.layers
+            .get(index)
+            .map(AsRef::as_ref)
+            .ok_or_else(|| corrupt_path("capsule Git visibility", "closure parent is invalid"))
+    }
+
     async fn contains(&self, layer: Option<usize>, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+        self.resolve(layer, oids, None).await
+    }
+
+    /// Walk one closure's layers from its newest change to the checkpoint.
+    ///
+    /// `initial` can rule objects out of every checkpoint closure beforehand.
+    async fn resolve(
+        &self,
+        layer: Option<usize>,
+        oids: &[[u8; 20]],
+        initial: Option<&[bool]>,
+    ) -> Result<Vec<bool>> {
         let mut result = vec![false; oids.len()];
         let mut pending = (0..oids.len()).collect::<Vec<_>>();
         let mut next = layer;
-        while let Some(index) = next {
-            let layer = self.layers.get(index).ok_or_else(|| {
-                corrupt_path("capsule Git visibility", "closure parent is invalid")
-            })?;
-            if let Some(name) = &layer.initial_ref {
-                let keys = pending
-                    .iter()
-                    .map(|position| oids[*position])
-                    .collect::<Vec<_>>();
-                let present = self.initial.contains(&self.store, name, &keys).await?;
-                for (position, present) in pending.into_iter().zip(present) {
-                    result[position] = present;
-                }
-                break;
-            }
-            if let Some((reader, name, header)) = &layer.edit {
-                let keys = pending
-                    .iter()
-                    .map(|position| oids[*position])
-                    .collect::<Vec<_>>();
-                let changes = reader
-                    .lookup(&self.store, name, &keys)
-                    .await?
-                    .ok_or_else(|| {
-                        corrupt_path("capsule Git visibility", "required edit is absent")
-                    })?;
-                let mut unresolved = Vec::new();
-                for (position, change) in pending.into_iter().zip(changes) {
-                    match change {
-                        Some(VisibilityChange::Added) => result[position] = true,
-                        Some(VisibilityChange::Removed) => {}
-                        None if !header.replaces() => unresolved.push(position),
-                        None => {}
+        while let Some(index) = next
+            && !pending.is_empty()
+        {
+            let layer = self.layer(index)?;
+            match &layer.evidence {
+                Evidence::Initial(name) => {
+                    pending.retain(|position| initial.is_none_or(|initial| initial[*position]));
+                    let present = self
+                        .initial
+                        .contains(&self.store, name, &select(oids, &pending))
+                        .await?;
+                    for (position, present) in pending.drain(..).zip(present) {
+                        result[position] = present;
                     }
                 }
-                pending = unresolved;
-            }
-            if pending.is_empty() {
-                break;
+                Evidence::Loaded { changes, replaces } => pending.retain(|position| {
+                    let change = changes.get(&oids[*position]);
+                    result[*position] = change == Some(VisibilityChange::Added);
+                    change.is_none() && !replaces
+                }),
+                Evidence::Paged { reader, header } => {
+                    let mut changes = reader
+                        .lookup(&self.store, header.name(), &select(oids, &pending))
+                        .await?
+                        .ok_or_else(|| {
+                            corrupt_path("capsule Git visibility", "required edit is absent")
+                        })?
+                        .into_iter();
+                    pending.retain(|position| {
+                        let change = changes.next().flatten();
+                        result[*position] = change == Some(VisibilityChange::Added);
+                        change.is_none() && !header.replaces()
+                    });
+                }
             }
             next = layer.parent;
         }
@@ -223,25 +406,70 @@ impl CapturedVisibility {
     async fn contains_any(&self, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
         let mut result = vec![false; oids.len()];
         let mut pending = (0..oids.len()).collect::<Vec<_>>();
+        // Most asked objects are new. One dictionary read spares every ref that
+        // did not change since the checkpoint its own closure lookup.
+        let initial = self.initial.may_contain(&self.store, oids).await?;
         for layer in self.refs.values() {
             if pending.is_empty() {
                 break;
             }
-            let keys = pending
+            let initial = pending
                 .iter()
-                .map(|position| oids[*position])
+                .map(|position| initial[*position])
                 .collect::<Vec<_>>();
-            let present = self.contains(Some(*layer), &keys).await?;
-            let mut unresolved = Vec::new();
-            for (position, present) in pending.into_iter().zip(present) {
-                result[position] = present;
-                if !present {
-                    unresolved.push(position);
-                }
-            }
-            pending = unresolved;
+            let mut present = self
+                .resolve(Some(*layer), &select(oids, &pending), Some(&initial))
+                .await?
+                .into_iter();
+            pending.retain(|position| {
+                result[*position] = present.next().unwrap_or_default();
+                !result[*position]
+            });
         }
         Ok(result)
+    }
+
+    async fn objects_in_ref(&self, name: &str) -> Result<Option<Vec<[u8; 20]>>> {
+        let mut next = self.refs.get(name).copied();
+        if next.is_none() {
+            return Ok(None);
+        }
+        // The newest change of an object decides, so read the layers newest first.
+        let mut decided = BTreeMap::new();
+        let mut objects = Vec::new();
+        while let Some(index) = next {
+            let layer = self.layer(index)?;
+            let loaded;
+            let (changes, replaces) = match &layer.evidence {
+                Evidence::Initial(name) => {
+                    objects = self.initial.objects(&self.store, name).await?;
+                    break;
+                }
+                Evidence::Loaded { changes, replaces } => (changes, *replaces),
+                Evidence::Paged { reader, header } => {
+                    loaded = Changes::load(reader, &self.store, header).await?;
+                    (&loaded, header.replaces())
+                }
+            };
+            if replaces {
+                objects.clone_from(&changes.added);
+                break;
+            }
+            for (oids, present) in [(&changes.added, true), (&changes.removed, false)] {
+                for oid in oids {
+                    decided.entry(*oid).or_insert(present);
+                }
+            }
+            next = layer.parent;
+        }
+        objects.retain(|oid| !decided.contains_key(oid));
+        objects.extend(
+            decided
+                .into_iter()
+                .filter_map(|(oid, present)| present.then_some(oid)),
+        );
+        objects.sort_unstable();
+        Ok(Some(objects))
     }
 
     async fn first_ref(&self, object: [u8; 20]) -> Result<Option<usize>> {
@@ -302,30 +530,48 @@ impl CapturedVisibility {
         };
         let reader = retained.tip_scan();
         let edits = control.transaction().edits();
+        let headers = headers
+            .into_iter()
+            .map(|header| header.map(Arc::new))
+            .collect::<Vec<_>>();
         // A tip's own edit evidence does not depend on earlier closure layers.
         // Serial reads cost one storage round trip per page per ref, so read
         // later tips ahead. Consumption stays in edit order: closure checks and
         // their errors keep sequential precedence. The first read runs alone to
         // warm the pages every tip shares.
         let store = self.store.clone();
-        let mut reads = edits
+        let mut reads = headers
             .iter()
-            .zip(&headers)
-            .map(|(edit, header)| {
-                let tip = header.as_ref().map(|header| decode_oid(header.new_oid()));
-                (edit.ref_name().to_owned(), tip)
+            .map(|header| {
+                let load = header.as_ref().is_some_and(|header| {
+                    let count = u64::from(header.added_count()) + u64::from(header.removed_count());
+                    let load = count <= LOADED_EDIT && self.loaded + count <= LOADED_OBJECTS;
+                    self.loaded += if load { count } else { 0 };
+                    load
+                });
+                (header.clone(), load)
             })
             .collect::<Vec<_>>()
             .into_iter()
-            .map(|(name, tip)| {
+            .map(|(header, load)| {
                 // Owned inputs keep the stream Send for spawned callers.
                 let (reader, store) = (Arc::clone(&reader), store.clone());
                 async move {
-                    let Some(tip) = tip.transpose()? else {
+                    let Some(header) = header else {
                         return Ok(None);
                     };
-                    let change = reader.lookup(&store, &name, &[tip]).await?;
-                    Ok::<_, MetadataError>(Some((tip, change)))
+                    let tip = decode_oid(header.new_oid())?;
+                    if load {
+                        let changes = Changes::load(&reader, &store, &header).await?;
+                        return Ok(Some((tip, changes.get(&tip), Some(changes))));
+                    }
+                    let change = reader
+                        .lookup(&store, header.name(), &[tip])
+                        .await?
+                        .ok_or_else(|| {
+                            corrupt_path("capsule Git visibility", "required edit is absent")
+                        })?;
+                    Ok::<_, MetadataError>(Some((tip, change[0], None)))
                 }
             });
         let tips = futures_util::stream::iter(reads.next())
@@ -353,12 +599,10 @@ impl CapturedVisibility {
                     "visibility delta prior closure does not contain its old ref tip",
                 ));
             }
-            let (new, change) = tip.transpose()?.flatten().ok_or_else(|| {
+            let (new, change, changes) = tip.transpose()?.flatten().ok_or_else(|| {
                 MetadataError::Internal("captured tip read is missing".to_owned())
             })?;
-            let change = change
-                .ok_or_else(|| corrupt_path("capsule Git visibility", "required edit is absent"))?;
-            let visible = match change[0] {
+            let visible = match change {
                 Some(VisibilityChange::Added) => true,
                 Some(VisibilityChange::Removed) => false,
                 None if !header.replaces() => self.contains(parent, &[new]).await?[0],
@@ -370,18 +614,26 @@ impl CapturedVisibility {
                     "visibility edit result does not contain its new ref tip",
                 ));
             }
-            let removed = reader
-                .objects(&self.store, edit.ref_name(), VisibilityChange::Removed)
-                .await?;
-            if !removed.is_empty() {
-                reader
-                    .lookup(&self.store, edit.ref_name(), &removed)
-                    .await?
-                    .ok_or_else(|| {
-                        corrupt_path("capsule Git visibility", "required edit is absent")
-                    })?;
-            }
-            if self.contains(parent, &removed).await?.contains(&false) {
+            let paged;
+            let removed = match &changes {
+                Some(changes) => &changes.removed,
+                None => {
+                    paged = reader
+                        .changed(&self.store, &header, VisibilityChange::Removed)
+                        .await?;
+                    if !paged.is_empty() {
+                        // This lookup rejects an object that is in both sets.
+                        reader
+                            .lookup(&self.store, edit.ref_name(), &paged)
+                            .await?
+                            .ok_or_else(|| {
+                                corrupt_path("capsule Git visibility", "required edit is absent")
+                            })?;
+                    }
+                    &paged
+                }
+            };
+            if self.contains(parent, removed).await?.contains(&false) {
                 return Err(corrupt_path(
                     "capsule Git visibility",
                     "visibility edit removes an object outside the prior closure",
@@ -390,16 +642,26 @@ impl CapturedVisibility {
             // Captured layers own point membership, not a materialized global
             // dictionary. Complete GitVisibilityIndex construction enforces its
             // distinct-object limit; scanning additions here multiplies history I/O.
-            let index = self.layers.len();
-            self.layers.push(Layer {
-                parent,
-                initial_ref: None,
-                edit: Some((retained.clone(), edit.ref_name().to_owned(), header)),
-            });
-            self.refs.insert(edit.ref_name().to_owned(), index);
+            let evidence = match changes {
+                Some(changes) => Evidence::Loaded {
+                    changes,
+                    replaces: header.replaces(),
+                },
+                None => Evidence::Paged {
+                    reader: retained.clone(),
+                    header,
+                },
+            };
+            self.refs
+                .insert(edit.ref_name().to_owned(), self.layers.len());
+            self.layers.push(Arc::new(Layer { parent, evidence }));
         }
         Ok(())
     }
+}
+
+fn select(oids: &[[u8; 20]], positions: &[usize]) -> Vec<[u8; 20]> {
+    positions.iter().map(|position| oids[*position]).collect()
 }
 
 /// Validate publication evidence and check its prior ref dependencies.

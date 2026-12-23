@@ -729,6 +729,26 @@ struct Upload {
 }
 
 impl Upload {
+    async fn admit(layout: &StoreLayout<Store>, pin: PublicationPin) -> Result<Arc<Self>, Error> {
+        let upload = Arc::new(Self {
+            layout: layout.clone(),
+            pin,
+            closed: AtomicBool::new(false),
+        });
+        if let Err(error) = pin
+            .admit_upload(
+                layout.store().inner(),
+                layout.global_prefix(),
+                layout.repo_prefix(),
+            )
+            .await
+        {
+            upload.release().await;
+            return Err(error.into());
+        }
+        Ok(upload)
+    }
+
     fn matches(&self, layout: &StoreLayout<Store>) -> bool {
         self.layout.repo_prefix() == layout.repo_prefix()
             && self.layout.global_prefix() == layout.global_prefix()
@@ -755,6 +775,47 @@ impl Upload {
     }
 }
 
+/// GC protection for publications that a Cell owner accepted in its durable log.
+///
+/// One pin pair covers every entry the owner has not installed at the origin. It
+/// also lets a later owner epoch discover that log. Drain [`Self::acquire`] and
+/// [`Self::release`]: a dropped future can leave pins that only a new epoch reaps.
+pub struct LogPin(Arc<Upload>);
+
+impl LogPin {
+    /// Pin both GC domains, then prove that neither gate was closed.
+    /// Capture the root and refs that entries build on only after this returns.
+    pub async fn acquire(layout: &StoreLayout<Store>, pin: PublicationPin) -> Result<Self, Error> {
+        Upload::admit(layout, pin).await.map(Self)
+    }
+
+    /// Lend the admission to a publication whose decision is a log entry.
+    #[must_use]
+    pub fn writers(&self) -> GcWriters {
+        GcWriters {
+            leases: Vec::new(),
+            upload: Some(Arc::clone(&self.0)),
+            borrower: Weak::new(),
+            rooted: Arc::default(),
+        }
+    }
+
+    /// Report a sweep or handoff that waits for this pin.
+    pub async fn blocks_gate(&self) -> Result<bool, Error> {
+        let layout = &self.0.layout;
+        let store = layout.store().inner();
+        Ok(
+            PublicationPin::blocks_gate(store, layout.global_prefix(), layout.repo_prefix())
+                .await?,
+        )
+    }
+
+    /// Retire the pins after the last accepted entry is installed and recorded.
+    pub async fn release(&self) {
+        self.0.release().await;
+    }
+}
+
 impl OwnerAdmission {
     async fn join(
         &self,
@@ -778,22 +839,7 @@ impl OwnerAdmission {
         {
             return Ok((borrower, Arc::clone(&active.upload)));
         }
-        let upload = Arc::new(Upload {
-            layout: layout.clone(),
-            pin,
-            closed: AtomicBool::new(false),
-        });
-        if let Err(error) = pin
-            .admit_upload(
-                layout.store().inner(),
-                layout.global_prefix(),
-                layout.repo_prefix(),
-            )
-            .await
-        {
-            upload.release().await;
-            return Err(error.into());
-        }
+        let upload = Upload::admit(layout, pin).await?;
         let borrower = Arc::new(());
         *window = Some(Window {
             borrowers: Arc::downgrade(&borrower),

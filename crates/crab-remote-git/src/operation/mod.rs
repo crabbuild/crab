@@ -1406,19 +1406,23 @@ impl OperationContext {
             .await
     }
 
-    /// Resolve a visible object's type from the pinned locator or its authenticated pack sidecar.
-    pub async fn pinned_object_kind(
+    /// Resolve the types of visible objects, in request order, from their pinned
+    /// locators or authenticated pack sidecars.
+    pub async fn pinned_object_kinds(
         &self,
-        oid: gix_hash::ObjectId,
-    ) -> Result<Option<gix_object::Kind>> {
-        let locators = self.lookup_packed_entry_locators(&[oid]).await?;
-        let locator = locators.first().ok_or(Error::Corrupt {
-            stage: CorruptionStage::Locator,
-        })?;
+        oids: &[gix_hash::ObjectId],
+    ) -> Result<Vec<Option<gix_object::Kind>>> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let locators = self.lookup_packed_entry_locators(oids).await?;
         let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
-        reader
-            .object_kind(locator, oid, &self.budget, &self.cancellation)
-            .await
+        let mut kinds = Vec::with_capacity(oids.len());
+        for (locator, oid) in locators.iter().zip(oids) {
+            let kind = reader.object_kind(locator, *oid, &self.budget, &self.cancellation);
+            kinds.push(kind.await?);
+        }
+        Ok(kinds)
     }
 
     /// Return metadata authenticated by this snapshot's exact object locators.

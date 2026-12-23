@@ -136,6 +136,15 @@ struct CapsulePreparedRefState {
     state: CapsuleRefState,
 }
 
+/// One committed ref head that a durable log accepted ahead of the origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedRefHead {
+    /// Transaction the ref showed immediately before this head.
+    pub predecessor: Option<String>,
+    pub head: CapsuleRefHead,
+}
+
 impl CapsuleRefHead {
     /// Build an empty journal head over one value already compacted into the root.
     pub fn from_root(

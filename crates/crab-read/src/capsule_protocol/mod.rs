@@ -4,16 +4,16 @@ use bytes::Bytes;
 #[cfg(feature = "hydration")]
 use crab_metadata::capsule_protocol::visibility_object_set_digest;
 use crab_metadata::capsule_protocol::{
-    Capsule, CapsuleControl, CapsulePointer, CapsuleRun, CapsuleRunControl, CapturedVisibility,
-    CheckpointPointer, LayeredCheckpoint, PackMemberDescriptor, PackRange, PackSourceDescriptor,
-    PackSourceKind, PointerCatalog, PointerCatalogAssembly, RefHeadCache, RefHeadSnapshot,
-    RootRecord, VisibilityReconciliation, apply_transaction_visibility_index,
+    AcceptedRefHead, Capsule, CapsuleControl, CapsulePointer, CapsuleRun, CapsuleRunControl,
+    CapturedVisibility, CheckpointPointer, LayeredCheckpoint, PackMemberDescriptor, PackRange,
+    PackSourceDescriptor, PackSourceKind, PointerCatalog, PointerCatalogAssembly, RefHeadCache,
+    RefHeadSnapshot, RootRecord, VisibilityReconciliation, apply_transaction_visibility_index,
     capture_ref_head_snapshot, capture_ref_tips, load_root, resolve_referenced_activations,
     visibility_is_ready,
 };
 use crab_metadata::capsule_protocol::{
-    apply_control_refs, materialize_visible_ref_heads, order_ref_controls,
-    select_ref_control_frontiers, select_ref_journal_controls,
+    materialize_visible_ref_heads, order_ref_controls, select_ref_control_frontiers,
+    select_ref_journal_controls,
 };
 use crab_storage::{Store, StoreLayout};
 use futures_util::{StreamExt, TryStreamExt};
@@ -155,7 +155,9 @@ impl CapsuleRepositoryCapture {
         let (pending, transactions, capture) = Self::inspect(layout, root).await?;
         Ok((pending, transactions, async move {
             let capture = capture.await?;
-            capture.control_view(limits, ControlRead::Repack).await
+            capture
+                .control_view(limits, ControlRead::Repack, None)
+                .await
         }))
     }
 
@@ -237,10 +239,65 @@ impl CapsuleRepositoryCapture {
         })
     }
 
+    /// Show heads that a durable log accepted before this origin holds them.
+    ///
+    /// This capture's store must also serve the accepted leaves. Supply every
+    /// entry the origin may still lack, in log order.
+    pub async fn with_accepted(
+        &self,
+        accepted: impl IntoIterator<Item = &AcceptedRefHead>,
+    ) -> Result<Self> {
+        let root = self.root.record().root();
+        let heads = self
+            .heads
+            .with_accepted(root, accepted)
+            .map_err(metadata_control_error)?
+            .resolve_history(&self.layout, root)
+            .await
+            .map_err(metadata_control_error)?;
+        Ok(Self {
+            layout: self.layout.clone(),
+            root: self.root.clone(),
+            heads: Arc::new(heads),
+        })
+    }
+
     /// Return the physical origin retained with this capture.
     #[must_use]
     pub fn layout(&self) -> &StoreLayout<Store> {
         &self.layout
+    }
+
+    /// Read immutable payloads through another layout of the same repository.
+    #[must_use]
+    pub fn with_layout(&self, layout: StoreLayout<Store>) -> Self {
+        Self {
+            layout,
+            root: self.root.clone(),
+            heads: Arc::clone(&self.heads),
+        }
+    }
+
+    /// Return the authoritative root captured with these heads.
+    #[must_use]
+    pub fn root_snapshot(&self) -> &crab_metadata::capsule_protocol::RootSnapshot {
+        &self.root
+    }
+
+    /// Return one captured head with only its verified visible state.
+    /// A ref that exists only in the root has no head.
+    pub fn committed_ref_head(
+        &self,
+        name: &str,
+    ) -> Result<Option<crab_metadata::capsule_protocol::CapsuleRefHead>> {
+        let heads = self.heads.heads();
+        let Ok(index) = heads.binary_search_by(|head| head.ref_name().cmp(name)) else {
+            return Ok(None);
+        };
+        let head = &heads[index];
+        head.commit(head.visible(self.heads.active()).clone())
+            .map(Some)
+            .map_err(metadata_control_error)
     }
 
     /// Return the captured ref heads with only their verified visible state.
@@ -302,12 +359,22 @@ impl CapsuleRepositoryCapture {
         })
     }
 
+    /// Materialize only `names`, as [`open_ref_view_from_root_for_refs`] does.
+    pub fn selected_ref_view(&self, names: &BTreeSet<String>) -> Result<CapsuleRefView> {
+        let mut view = self.ref_view()?;
+        view.refs.retain(|name, _| names.contains(name));
+        view.peeled_refs.retain(|name, _| names.contains(name));
+        view.visible_ref_transactions
+            .retain(|name, _| names.contains(name));
+        Ok(view)
+    }
+
     /// Open checkpoint footer and run controls without recapturing mutable refs.
     pub async fn layered_control_view(
         &self,
         limits: CapsuleReadLimits,
     ) -> Result<CapsuleRepositoryView> {
-        self.control_view(limits, ControlRead::Fetch).await
+        self.control_view(limits, ControlRead::Fetch, None).await
     }
 
     /// Open ordinary wire-fetch controls with object sets deferred until selected.
@@ -318,17 +385,39 @@ impl CapsuleRepositoryCapture {
         &self,
         limits: CapsuleReadLimits,
     ) -> Result<CapsuleRepositoryView> {
-        self.control_view(limits, ControlRead::TipBoundFetch).await
+        self.control_view(limits, ControlRead::TipBoundFetch, None)
+            .await
     }
 
     /// Open Git visibility controls from these same heads, deferring paged OID reads.
     pub async fn git_view(&self, limits: CapsuleReadLimits) -> Result<CapsuleRepositoryView> {
-        self.control_view(limits, ControlRead::Git).await
+        self.control_view(limits, ControlRead::Git, None).await
+    }
+
+    /// Open the Git view of these heads by continuing an earlier Git view.
+    ///
+    /// A checkpoint or run that both views name is not read again. Under the
+    /// same root, only transactions that `previous` lacks are ordered and
+    /// applied. Refs and closures equal those of [`Self::git_view`];
+    /// independent transactions can have another valid order. `previous` must
+    /// read this repository through the same store. A view of another kind or
+    /// repository supplies nothing.
+    pub async fn git_view_after(
+        &self,
+        previous: &CapsuleRepositoryView,
+        limits: CapsuleReadLimits,
+    ) -> Result<CapsuleRepositoryView> {
+        let previous = Some(previous).filter(|view| {
+            let layout = view.metadata_layout.as_ref();
+            view.paged_visibility.is_some()
+                && layout.is_some_and(|layout| layout.repo_prefix() == self.layout.repo_prefix())
+        });
+        self.control_view(limits, ControlRead::Git, previous).await
     }
 
     /// Open complete metadata without Git bodies or a second ref-head capture.
     pub async fn metadata_view(&self, limits: CapsuleReadLimits) -> Result<CapsuleRepositoryView> {
-        self.control_view(limits, ControlRead::Complete).await
+        self.control_view(limits, ControlRead::Complete, None).await
     }
 
     /// Open complete metadata for an owned Git visibility transfer.
@@ -340,13 +429,15 @@ impl CapsuleRepositoryCapture {
         &self,
         limits: CapsuleReadLimits,
     ) -> Result<CapsuleRepositoryView> {
-        self.control_view(limits, ControlRead::CompleteForGit).await
+        self.control_view(limits, ControlRead::CompleteForGit, None)
+            .await
     }
 
     async fn control_view(
         &self,
         limits: CapsuleReadLimits,
         read: ControlRead,
+        previous: Option<&CapsuleRepositoryView>,
     ) -> Result<CapsuleRepositoryView> {
         let mut view = assemble_layered_control_view(
             &self.layout,
@@ -355,6 +446,7 @@ impl CapsuleRepositoryCapture {
             self.heads.heads(),
             self.heads.active(),
             read,
+            previous,
         )
         .await?;
         if matches!(
@@ -419,22 +511,38 @@ fn may_have_layered_cold_clone_packs(
         })
 }
 
+/// One decoded capsule run of a captured frontier.
+///
+/// Its pointer authenticates everything here, so views of one repository share
+/// it instead of reading and checking the run again.
+struct OpenedRun {
+    pointer: CapsulePointer,
+    control: CapsuleRunControl,
+    capsules: Vec<CapsuleControl>,
+    /// The run's Git packs. Ref-only runs have none.
+    source: Option<PackSourceDescriptor>,
+}
+
 /// One authenticated repository root and every post-checkpoint capsule it names.
 #[derive(Clone)]
 pub struct CapsuleRepositoryView {
     root: crab_metadata::capsule_protocol::RootSnapshot,
     ref_head_cache: Option<RefHeadCache>,
     browse_indexes: Option<crab_metadata::capsule_protocol::BrowseIndexes>,
-    checkpoint: Option<LayeredCheckpoint>,
+    checkpoint: Option<Arc<LayeredCheckpoint>>,
     checkpoint_visibility: Option<Arc<crab_metadata::capsule_protocol::LayeredVisibilityReader>>,
     // Complete opening already reconciles every transaction. Keep that immutable
     // result so maintenance does not replay the entire history a second time.
     reconciled_visibility: Option<Arc<crab_metadata::git_visibility::GitVisibilityIndex>>,
+    // Git opening reconciles the same transactions against checkpoint pages.
+    paged_visibility: Option<Arc<CapturedVisibility>>,
     capsules: Vec<Capsule>,
     capsule_controls: Vec<CapsuleControl>,
-    tip_bound_transitions: CapsuleTipBoundTransitions,
+    tip_bound_transitions: Arc<CapsuleTipBoundTransitions>,
     metadata_layout: Option<StoreLayout<Store>>,
-    tip_bound_controls: Vec<CapsuleControl>,
+    // Decoded runs by hash. They supply the transitions that opening left out,
+    // and a later Git view continues from them.
+    capsule_runs: BTreeMap<String, Arc<OpenedRun>>,
     refs: BTreeMap<String, String>,
     peeled_refs: BTreeMap<String, String>,
     visible_ref_transactions: BTreeMap<String, String>,
@@ -661,7 +769,7 @@ impl CapsuleRepositoryView {
     /// Return the metadata-only layered checkpoint, when this view names one.
     #[must_use]
     pub fn layered_checkpoint(&self) -> Option<&LayeredCheckpoint> {
-        self.checkpoint.as_ref()
+        self.checkpoint.as_deref()
     }
 
     /// Return every verified post-checkpoint capsule in publication order.
@@ -797,8 +905,9 @@ impl CapsuleRepositoryView {
         // Keep unrelated histories cold; selected sections still receive their
         // complete hash, edit and object-set validation before supplying hints.
         let selected = self
-            .tip_bound_controls
-            .iter()
+            .capsule_runs
+            .values()
+            .flat_map(|run| &run.capsules)
             .filter(|control| {
                 control
                     .transaction()
@@ -1284,8 +1393,7 @@ impl CapsuleRepositoryView {
             .ok_or_else(|| ReadError::internal("catalog inspection has no captured origin"))?;
         Ok(crab_metadata::capsule_protocol::inspect_pointer_catalog(
             layout,
-            self.checkpoint
-                .as_ref()
+            self.layered_checkpoint()
                 .and_then(LayeredCheckpoint::catalog),
             &self.capsules,
             &self.capsule_controls,
@@ -1850,6 +1958,27 @@ impl CapsuleRepositoryView {
         .map_err(Into::into)
     }
 
+    /// Share the closures of this view's refs for membership questions.
+    ///
+    /// A Git view answers from checkpoint pages and its reconciled changes, so
+    /// its cost follows the questions. Other views copy their complete index.
+    pub async fn git_visibility(&self) -> Result<VisibilityReconciliation> {
+        let Some(closures) = &self.paged_visibility else {
+            return self
+                .git_visibility_index()
+                .await
+                .map(VisibilityReconciliation::Complete);
+        };
+        let closures = VisibilityReconciliation::Paged(Arc::clone(closures));
+        if !closures.covers(&self.refs) {
+            return Err(corrupt_path(
+                "capsule Git visibility",
+                "reconciled visibility does not cover the pinned root",
+            ));
+        }
+        Ok(closures)
+    }
+
     /// Materialize the complete view-bound Git visibility proof.
     pub async fn git_visibility_index(
         &self,
@@ -1869,7 +1998,7 @@ impl CapsuleRepositoryView {
                     snapshot.catalog_digest(),
                 )?
             }
-            _ => visibility_index_for_checkpoint(self.checkpoint.as_ref())?,
+            _ => visibility_index_for_checkpoint(self.layered_checkpoint())?,
         };
 
         if self.reconciled_visibility.is_none() {
@@ -1942,10 +2071,9 @@ impl CapsuleRepositoryView {
                 .size();
             if let Some(reader) = checkpoint.visibility_reader(layout, maximum)? {
                 self.checkpoint_visibility = Some(Arc::new(reader));
-                self.checkpoint = self
-                    .checkpoint
-                    .take()
-                    .map(LayeredCheckpoint::into_control_only);
+                self.checkpoint = self.checkpoint.take().map(|checkpoint| {
+                    Arc::new(Arc::unwrap_or_clone(checkpoint).into_control_only())
+                });
             }
         }
         Ok(index)
@@ -4621,6 +4749,7 @@ pub async fn open_view_from_committed_frontier(
         &heads,
         &active,
         ControlRead::Complete,
+        None,
     )
     .await
 }
@@ -4636,7 +4765,7 @@ pub async fn open_view_from_root_for_repack(
 ) -> Result<CapsuleRepositoryView> {
     CapsuleRepositoryCapture::from_root(router.clone(), snapshot)
         .await?
-        .control_view(limits, ControlRead::Repack)
+        .control_view(limits, ControlRead::Repack, None)
         .await
 }
 
@@ -4725,14 +4854,15 @@ pub fn compacted_view_from_checkpoint(
         ref_head_cache,
         root: snapshot,
         browse_indexes: None,
-        checkpoint: Some(checkpoint),
+        checkpoint: Some(Arc::new(checkpoint)),
         checkpoint_visibility: None,
         reconciled_visibility: Some(Arc::new(visibility)),
+        paged_visibility: None,
         capsules: Vec::new(),
         capsule_controls: Vec::new(),
-        tip_bound_transitions,
+        tip_bound_transitions: Arc::new(tip_bound_transitions),
         metadata_layout: Some(router.clone()),
-        tip_bound_controls: Vec::new(),
+        capsule_runs: BTreeMap::new(),
         visible_ref_transactions: BTreeMap::new(),
         ref_capsule_counts: BTreeMap::new(),
         ref_frontier_bytes: BTreeMap::new(),
@@ -4879,6 +5009,7 @@ async fn assemble_view(
             heads,
             active,
             ControlRead::Complete,
+            None,
         )
         .await;
     }
@@ -5084,14 +5215,15 @@ async fn assemble_view(
         ref_head_cache: None,
         root: snapshot,
         browse_indexes: None,
-        checkpoint,
+        checkpoint: checkpoint.map(Arc::new),
         checkpoint_visibility: None,
         reconciled_visibility: Some(Arc::new(visibility_index)),
+        paged_visibility: None,
         capsules: root_capsules,
         capsule_controls: Vec::new(),
-        tip_bound_transitions,
+        tip_bound_transitions: Arc::new(tip_bound_transitions),
         metadata_layout: Some(router.clone()),
-        tip_bound_controls: Vec::new(),
+        capsule_runs: BTreeMap::new(),
         refs,
         peeled_refs,
         visible_ref_transactions,
@@ -5115,11 +5247,10 @@ async fn assemble_layered_control_view(
     heads: &[crab_metadata::capsule_protocol::CapsuleRefHead],
     active: &BTreeSet<String>,
     read: ControlRead,
+    previous: Option<&CapsuleRepositoryView>,
 ) -> Result<CapsuleRepositoryView> {
     let started = std::time::Instant::now();
     let footer_only = matches!(read, ControlRead::Fetch | ControlRead::TipBoundFetch);
-    let mut refs = snapshot.record().root().refs().clone();
-    let mut peeled_refs = snapshot.record().root().peeled_refs().clone();
     let visible = materialize_visible_ref_heads(snapshot.record().root(), heads, active)
         .map_err(metadata_control_error)?;
     let pending_capsule_count = visible.capsule_count;
@@ -5140,8 +5271,14 @@ async fn assemble_layered_control_view(
             )
         })
         .collect();
-    let mut checkpoint = match snapshot.record().root().checkpoint() {
-        Some(pointer) => {
+    // Pointers authenticate what they name. Keep what an earlier Git view of
+    // this repository already read and checked under an equal pointer.
+    let checkpointed = previous.filter(|view| {
+        view.root.record().root().checkpoint() == snapshot.record().root().checkpoint()
+    });
+    let mut checkpoint = match (snapshot.record().root().checkpoint(), checkpointed) {
+        (Some(_), Some(view)) => view.checkpoint.clone(),
+        (Some(pointer), None) => {
             let checkpoint = if !matches!(
                 read,
                 ControlRead::Complete | ControlRead::CompleteForGit | ControlRead::Repack
@@ -5150,9 +5287,9 @@ async fn assemble_layered_control_view(
             } else {
                 load_layered_checkpoint(router, pointer, limits).await?
             };
-            Some(checkpoint)
+            Some(Arc::new(checkpoint))
         }
-        None => None,
+        (None, _) => None,
     };
     tracing::debug!(
         footer_only,
@@ -5171,49 +5308,59 @@ async fn assemble_layered_control_view(
     let headroom = limits.max_frontier_bytes - frontier_bytes;
     let mut remaining = headroom.min(8 << 20);
     let mut placement_bytes = (headroom - remaining).min(4 << 20);
-    let loaded = futures_util::stream::iter(pointers.iter().cloned().zip(inline).map(
-        |(pointer, inline)| {
-            let placement = matches!(read, ControlRead::TipBoundFetch)
-                && expected_refs.len() == 1
-                && pointer.level() == 0
-                && pointer.control_size() <= placement_bytes.min(16 << 10);
-            if placement {
-                placement_bytes -= pointer.control_size();
-            }
-            async move {
-                if inline {
-                    let run = load_run(router, &pointer).await?;
-                    let (control, capsules) = run.verified_controls()?;
-                    Ok::<_, ReadError>((control, capsules, Some(run.bytes().clone())))
+    let mut runs = BTreeMap::new();
+    for pointer in &pointers {
+        if let Some(run) = previous.and_then(|view| view.capsule_runs.get(pointer.hash()))
+            && run.pointer == *pointer
+        {
+            runs.insert(pointer.hash().to_owned(), Arc::clone(run));
+        }
+    }
+    let kept_runs = runs.len();
+    let missing = pointers
+        .iter()
+        .cloned()
+        .zip(inline)
+        .filter(|(pointer, _)| !runs.contains_key(pointer.hash()))
+        .collect::<Vec<_>>();
+    let loaded = futures_util::stream::iter(missing.into_iter().map(|(pointer, inline)| {
+        let placement = matches!(read, ControlRead::TipBoundFetch)
+            && expected_refs.len() == 1
+            && pointer.level() == 0
+            && pointer.control_size() <= placement_bytes.min(16 << 10);
+        if placement {
+            placement_bytes -= pointer.control_size();
+        }
+        async move {
+            if inline {
+                let run = load_run(router, &pointer).await?;
+                let (control, capsules) = run.verified_controls()?;
+                Ok::<_, ReadError>((pointer, control, capsules, Some(run.bytes().clone())))
+            } else {
+                let (control, capsules) = if placement {
+                    crab_metadata::capsule_protocol::load_capsule_run_fetch_control(
+                        router, &pointer,
+                    )
+                    .await
+                    .map_err(metadata_control_error)?
+                } else if matches!(read, ControlRead::Git | ControlRead::TipBoundFetch) {
+                    crab_metadata::capsule_protocol::load_capsule_run_git_control(router, &pointer)
+                        .await
+                        .map_err(metadata_control_error)?
                 } else {
-                    let (control, capsules) = if placement {
-                        crab_metadata::capsule_protocol::load_capsule_run_fetch_control(
-                            router, &pointer,
-                        )
-                        .await
-                        .map_err(metadata_control_error)?
-                    } else if matches!(read, ControlRead::Git | ControlRead::TipBoundFetch) {
-                        crab_metadata::capsule_protocol::load_capsule_run_git_control(
-                            router, &pointer,
-                        )
-                        .await
-                        .map_err(metadata_control_error)?
-                    } else {
-                        load_run_control(router, &pointer).await?
-                    };
-                    Ok((control, capsules, None))
-                }
+                    load_run_control(router, &pointer).await?
+                };
+                Ok((pointer, control, capsules, None))
             }
-        },
-    ))
+        }
+    }))
     .buffered(CAPSULE_FRONTIER_READ_CONCURRENCY)
     .try_collect::<Vec<_>>()
     .await?;
-    let mut runs = BTreeMap::new();
     let mut capsule_run_bytes = BTreeMap::new();
     // A single advertised branch selects its own transitions. Multiple refs
     // keep exact reads so a fetch never preloads other branches' object sets.
-    for (control, mut capsules, bytes) in loaded {
+    for (pointer, control, mut capsules, bytes) in loaded {
         if matches!(read, ControlRead::TipBoundFetch)
             && expected_refs.len() == 1
             && let [capsule] = capsules.as_mut_slice()
@@ -5225,17 +5372,24 @@ async fn assemble_layered_control_view(
         let hash = control.hash().to_owned();
         // Ref-only runs have no pack source; validate the source boundary
         // only when this run actually contributes Git members.
-        if !control.git_packs().is_empty() {
-            control.source_descriptor()?;
-        }
+        let source = (!control.git_packs().is_empty())
+            .then(|| control.source_descriptor())
+            .transpose()?;
         if let Some(bytes) = bytes {
             capsule_run_bytes.insert(hash.clone(), bytes);
         }
-        runs.insert(hash, (control, capsules));
+        let run = OpenedRun {
+            pointer,
+            control,
+            capsules,
+            source,
+        };
+        runs.insert(hash, Arc::new(run));
     }
     tracing::debug!(
         footer_only,
         frontier_runs = runs.len(),
+        kept_runs,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "layered control frontier opened"
     );
@@ -5244,7 +5398,7 @@ async fn assemble_layered_control_view(
     } else {
         Some(
             runs.values()
-                .map(|(control, _)| control.catalog_source(router))
+                .map(|run| run.control.catalog_source(router))
                 .collect::<std::result::Result<Vec<_>, _>>()?
                 .into_iter()
                 .flatten()
@@ -5253,12 +5407,15 @@ async fn assemble_layered_control_view(
     };
     let all_capsule_controls = runs
         .values()
-        .flat_map(|(_, capsules)| capsules.iter().cloned())
+        .flat_map(|run| run.capsules.iter().cloned())
         .collect::<Vec<_>>();
-    let mut tip_bound_transitions = BTreeMap::new();
-    if let Some(checkpoint) = checkpoint.as_ref() {
+    let mut tip_bound_transitions =
+        checkpointed.map_or_else(Arc::default, |view| Arc::clone(&view.tip_bound_transitions));
+    if checkpointed.is_none()
+        && let Some(checkpoint) = checkpoint.as_ref()
+    {
         append_checkpoint_tip_bound_transitions(
-            &mut tip_bound_transitions,
+            Arc::make_mut(&mut tip_bound_transitions),
             checkpoint.visibility_transitions(),
         )?;
     }
@@ -5266,7 +5423,7 @@ async fn assemble_layered_control_view(
         // Reuse canonical scalar binding checks without expanding object sets.
         // Each future owns its control to preserve Send for spawned consumers.
         if matches!(read, ControlRead::TipBoundFetch) {
-            futures_util::stream::iter(all_capsule_controls.clone().into_iter().map(
+            futures_util::stream::iter(all_capsule_controls.into_iter().map(
                 |control| async move {
                     control
                         .paged_visibility_headers(router.store())
@@ -5289,7 +5446,7 @@ async fn assemble_layered_control_view(
         }
     } else if matches!(read, ControlRead::Complete | ControlRead::CompleteForGit) {
         for (ref_name, transitions) in build_tip_bound_transitions(&[], &all_capsule_controls)? {
-            tip_bound_transitions
+            Arc::make_mut(&mut tip_bound_transitions)
                 .entry(ref_name)
                 .or_default()
                 .extend(transitions);
@@ -5304,11 +5461,11 @@ async fn assemble_layered_control_view(
         if !source_hashes.insert(pointer.hash().to_owned()) {
             continue;
         }
-        let (run, capsules) = runs
+        let opened = runs
             .get(pointer.hash())
             .ok_or_else(|| ReadError::internal("loaded capsule run control disappeared"))?;
-        if !run.git_packs().is_empty() {
-            let source = run.source_descriptor()?;
+        let run = &opened.control;
+        if let Some(source) = &opened.source {
             capsule_run_indexes.insert(pointer.hash().to_owned(), run.git_index_ranges()?);
             if let Some(admission) = run.admission() {
                 let mut member_oids = vec![Vec::new(); run.git_packs().len()];
@@ -5331,19 +5488,19 @@ async fn assemble_layered_control_view(
                 }
                 capsule_run_member_oids.insert(pointer.hash().to_owned(), member_oids);
             }
-            for capsule in capsules {
+            for capsule in &opened.capsules {
                 if !matches!(read, ControlRead::Git | ControlRead::TipBoundFetch)
                     && let Some(visibility) = capsule.visibility_delta()?
                 {
                     extend_frontier_object_admission(
                         &mut frontier_object_admission,
                         visibility,
-                        &source,
+                        source,
                         run.admission(),
                     )?;
                 }
             }
-            capsule_run_sources.push(source);
+            capsule_run_sources.push(source.clone());
         }
     }
     tracing::debug!(
@@ -5352,9 +5509,13 @@ async fn assemble_layered_control_view(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "layered control object admission assembled"
     );
-    let selected = select_ref_control_frontiers(snapshot.record().root(), &ref_frontiers, &runs)
-        .map_err(metadata_control_error)?;
-    let mut root_capsules = selected.root_controls;
+    let run_controls = runs
+        .iter()
+        .map(|(hash, run)| (hash.as_str(), run.capsules.as_slice()))
+        .collect();
+    let selected =
+        select_ref_control_frontiers(snapshot.record().root(), &ref_frontiers, &run_controls)
+            .map_err(metadata_control_error)?;
     let ref_capsule_counts = selected.counts;
     if footer_only {
         return Ok(CapsuleRepositoryView {
@@ -5364,11 +5525,12 @@ async fn assemble_layered_control_view(
             checkpoint,
             checkpoint_visibility: None,
             reconciled_visibility: None,
+            paged_visibility: None,
             capsules: Vec::new(),
             capsule_controls: Vec::new(),
             tip_bound_transitions,
             metadata_layout: matches!(read, ControlRead::TipBoundFetch).then(|| router.clone()),
-            tip_bound_controls: all_capsule_controls,
+            capsule_runs: runs,
             refs: expected_refs,
             peeled_refs: expected_peeled,
             visible_ref_transactions,
@@ -5384,100 +5546,131 @@ async fn assemble_layered_control_view(
             frontier_object_admission: Arc::new(frontier_object_admission),
         });
     }
-    let journal_capsules =
-        select_ref_journal_controls(snapshot.record().root(), &selected.required, &runs)
+    let mut journal =
+        select_ref_journal_controls(snapshot.record().root(), &selected.required, &run_controls)
             .map_err(metadata_control_error)?;
-    let transaction_predecessors = selected.predecessors;
-    let checkpoint_visibility = if matches!(read, ControlRead::Git) {
-        checkpoint
+    let checkpoint_visibility = match checkpointed {
+        Some(view) => view.checkpoint_visibility.clone(),
+        None if matches!(read, ControlRead::Git) => checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.visibility_reader(router, limits.max_capsule_bytes))
             .transpose()?
             .flatten()
-            .map(Arc::new)
-    } else {
-        None
+            .map(Arc::new),
+        None => None,
     };
-    let mut visibility = if matches!(read, ControlRead::Git) {
-        let names = snapshot.record().root().refs().keys().cloned();
-        let initial = match &checkpoint_visibility {
-            Some(reader) => {
-                CapturedVisibility::from_checkpoint(router.store().clone(), reader.clone(), names)
-                    .await
-                    .map_err(metadata_control_error)?
+    let continued = previous.and_then(|view| {
+        // Every kept transaction must still come from the run that supplied its
+        // evidence, so a view that lost one starts again from the root.
+        let same = view.root.record().digest() == snapshot.record().digest()
+            && kept_runs == view.capsule_runs.len();
+        let applied = view.capsule_controls.get(selected.root_controls.len()..)?;
+        let closures = view.paged_visibility.as_ref()?;
+        (same && continues_journal(applied, &journal, &selected.predecessors))
+            .then_some((view, closures))
+    });
+    let (mut refs, mut peeled_refs, mut visibility, mut controls) =
+        if let Some((view, closures)) = continued {
+            for control in &view.capsule_controls {
+                journal.remove(control.transaction_id());
             }
-            None => CapturedVisibility::new(
-                router.store().clone(),
-                visibility_index_for_checkpoint(None)?,
-                names,
-            ),
-        };
-        VisibilityReconciliation::Paged(Box::new(initial))
-    } else {
-        let index = if matches!(read, ControlRead::CompleteForGit) {
-            match checkpoint.as_mut() {
-                Some(checkpoint) => checkpoint
-                    .take_visibility_index(0, &"0".repeat(64), &"0".repeat(64))?
-                    .unwrap_or(visibility_index_for_checkpoint(None)?),
-                None => visibility_index_for_checkpoint(None)?,
-            }
+            (
+                view.refs.clone(),
+                view.peeled_refs.clone(),
+                VisibilityReconciliation::Paged(Arc::clone(closures)),
+                view.capsule_controls.clone(),
+            )
         } else {
-            // Maintenance readers reuse the complete ordinal admission proof later.
-            visibility_index_for_checkpoint(checkpoint.as_ref())?
+            let mut visibility = if matches!(read, ControlRead::Git) {
+                let names = snapshot.record().root().refs().keys().cloned();
+                let initial = match &checkpoint_visibility {
+                    Some(reader) => CapturedVisibility::from_checkpoint(
+                        router.store().clone(),
+                        reader.clone(),
+                        names,
+                    )
+                    .await
+                    .map_err(metadata_control_error)?,
+                    None => CapturedVisibility::new(
+                        router.store().clone(),
+                        visibility_index_for_checkpoint(None)?,
+                        names,
+                    ),
+                };
+                VisibilityReconciliation::Paged(Arc::new(initial))
+            } else {
+                let index = if matches!(read, ControlRead::CompleteForGit) {
+                    match checkpoint.as_mut() {
+                        Some(checkpoint) => Arc::make_mut(checkpoint)
+                            .take_visibility_index(0, &"0".repeat(64), &"0".repeat(64))?
+                            .unwrap_or(visibility_index_for_checkpoint(None)?),
+                        None => visibility_index_for_checkpoint(None)?,
+                    }
+                } else {
+                    // Maintenance readers reuse the complete ordinal admission proof later.
+                    visibility_index_for_checkpoint(checkpoint.as_deref())?
+                };
+                VisibilityReconciliation::Complete(index)
+            };
+            tracing::debug!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "layered control base visibility opened"
+            );
+            for control in &selected.root_controls {
+                visibility
+                    .apply(control)
+                    .await
+                    .map_err(metadata_control_error)?;
+            }
+            let root = snapshot.record().root();
+            (
+                root.refs().clone(),
+                root.peeled_refs().clone(),
+                visibility,
+                selected.root_controls,
+            )
         };
-        VisibilityReconciliation::Complete(index)
-    };
-    tracing::debug!(
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "layered control base visibility opened"
+    controls.extend(
+        order_ref_controls(
+            &mut refs,
+            &mut peeled_refs,
+            &mut visibility,
+            &selected.predecessors,
+            journal,
+        )
+        .await
+        .map_err(metadata_control_error)?,
     );
-    for capsule in &root_capsules {
-        visibility
-            .apply(capsule)
-            .await
-            .map_err(metadata_control_error)?;
-    }
-    let ordered = order_ref_controls(
-        snapshot.record().root().refs(),
-        snapshot.record().root().peeled_refs(),
-        &mut visibility,
-        &transaction_predecessors,
-        journal_capsules,
-    )
-    .await
-    .map_err(metadata_control_error)?;
     tracing::debug!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "layered control ref visibility reconciled"
     );
-    for capsule in &ordered {
-        apply_control_refs(capsule, &mut refs, &mut peeled_refs).map_err(metadata_control_error)?;
-    }
     if refs != expected_refs || peeled_refs != expected_peeled {
         return Err(corrupt_path(
             "capsule-protocol ref heads",
             "materialized capsules do not match visible ref-head state",
         ));
     }
-    root_capsules.extend(ordered);
+    let (reconciled_visibility, paged_visibility) = match visibility {
+        VisibilityReconciliation::Complete(index) => (Some(Arc::new(index)), None),
+        VisibilityReconciliation::Paged(closures) => (None, Some(closures)),
+    };
     Ok(CapsuleRepositoryView {
         ref_head_cache: None,
         root: snapshot,
         browse_indexes: None,
         checkpoint,
         checkpoint_visibility,
-        reconciled_visibility: match visibility {
-            VisibilityReconciliation::Complete(index) => Some(Arc::new(index)),
-            VisibilityReconciliation::Paged(_) => None,
-        },
+        reconciled_visibility,
+        paged_visibility,
         capsules: Vec::new(),
-        capsule_controls: root_capsules,
+        capsule_controls: controls,
         tip_bound_transitions,
         metadata_layout: Some(router.clone()),
-        tip_bound_controls: if matches!(read, ControlRead::Git) {
-            all_capsule_controls
+        capsule_runs: if matches!(read, ControlRead::Git) {
+            runs
         } else {
-            Vec::new()
+            BTreeMap::new()
         },
         refs,
         peeled_refs,
@@ -5492,6 +5685,26 @@ async fn assemble_layered_control_view(
         capsule_run_indexes,
         capsule_run_member_oids: Arc::new(capsule_run_member_oids),
         frontier_object_admission: Arc::new(frontier_object_admission),
+    })
+}
+
+/// Whether the journal order of an earlier view starts a valid order of `journal`.
+fn continues_journal(
+    applied: &[CapsuleControl],
+    journal: &BTreeMap<String, CapsuleControl>,
+    predecessors: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let applied = applied
+        .iter()
+        .map(CapsuleControl::transaction_id)
+        .collect::<BTreeSet<_>>();
+    applied.iter().all(|id| {
+        journal.contains_key(*id)
+            && predecessors
+                .get(*id)
+                .into_iter()
+                .flatten()
+                .all(|before| applied.contains(before.as_str()) || !journal.contains_key(before))
     })
 }
 

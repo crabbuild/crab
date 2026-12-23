@@ -35,10 +35,16 @@ Trace one path: `crates/crab-write/src/journal.rs` → `commit_ref_transaction` 
   Use `CapsuleTransactionRecord::matches_ref` even for a single-ref capture.
   Source: `crates/crab-metadata/src/capsule_protocol/transaction_record.rs`.
 
+- `RefHeadSnapshot::with_accepted` shows heads that a log accepted and the origin
+  lacks. Its caller proves that the log committed them and supplies them in log
+  order. A ref that shows a transaction outside its logged chain is an error.
+  Source: `crates/crab-metadata/src/capsule_protocol/store.rs`.
 - Validate manifest payloads before trusting refs and bulk index pointers; preserve the distinction between compacted manifest and journal-overlay snapshot.
   Source: `crates/crab-metadata/src/manifest_store.rs`.
 - Pack presence alone does not authorize object visibility; inspect closure evidence and its generation binding together.
   Source: `crates/crab-metadata/src/git_visibility/mod.rs`.
+- `CapturedVisibility` answers membership from checkpoint pages and applied edits. Copies share their layers, so applying a control to one copy never changes another. Its paged and complete paths must give equal answers.
+  Source: `crates/crab-metadata/src/capsule_protocol/captured_visibility.rs`.
 - Remote index writers reject entries for unopened indexes before buffering either batch. A successful write is not durable until close.
   Source: `crates/crab-metadata/src/remote_index.rs`.
 - Shared lookup initialization must not serialize its first lookup. Both point

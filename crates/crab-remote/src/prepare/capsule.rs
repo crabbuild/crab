@@ -1,4 +1,5 @@
 use super::*;
+use crab_metadata::git_visibility::GitVisibilityIndex;
 
 impl Prepared {
     /// Upload artifacts for one captured capsule-protocol repository view.
@@ -138,12 +139,8 @@ impl Prepared {
             .await?;
             // A trusted leaf can be omitted from the incoming pointer list. Select
             // source intent by final authenticated visibility, never by pack presence.
-            let mut final_visibility = match &self.captured_visibility {
-                Some(index) => index.clone(),
-                None => {
-                    GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new())?
-                }
-            };
+            let captured_visibility = view.git_visibility_index().await?;
+            let mut final_visibility = captured_visibility.clone();
             for (name, edit) in &self.visibility {
                 final_visibility.apply_ref_edit(name.clone(), edit)?;
             }
@@ -175,11 +172,7 @@ impl Prepared {
                 .collect::<BTreeMap<_, _>>();
             let destination_visible = rows
                 .keys()
-                .filter(|oid| {
-                    self.captured_visibility
-                        .as_ref()
-                        .is_some_and(|index| index.contains_hex_in_any_ref(oid))
-                })
+                .filter(|oid| captured_visibility.contains_hex_in_any_ref(oid))
                 .map(|oid| {
                     ObjectId::from_hex(oid.as_bytes())
                         .map_err(|_| Error::Request("source literal identity is invalid"))
@@ -742,6 +735,44 @@ impl CapsuleArtifacts {
             return Err(Error::Cancelled);
         }
         let result = publish(prepared).await;
+        self.finish_publication(transaction_id, result, cancel)
+            .await
+    }
+
+    /// Commit ref edits through the caller's durable log, before any origin write.
+    ///
+    /// `current` holds the committed heads that the log owner shows for the edited
+    /// refs. `append` makes the publication durable or rejects it, and keeps the leaf
+    /// bytes readable until they are installed. It must reject a new ref whose name
+    /// conflicts with one that the log shows by then. The caller retains its GC
+    /// protection until the origin has the publication.
+    pub async fn commit_logged<Fut>(
+        mut self,
+        plan_id: &str,
+        current: &BTreeMap<String, crab_metadata::capsule_protocol::CapsuleRefHead>,
+        cancel: &CancellationToken,
+        append: impl FnOnce(
+            crab_metadata::capsule_protocol::CapsuleTransaction,
+            crab_write::capsule_protocol::LoggedPublication,
+        ) -> Fut,
+    ) -> Result<CapsuleCommitOutcome>
+    where
+        Fut: Future<Output = crab_write::Result<()>>,
+    {
+        let (transaction, capsule) = self.encode(Some(plan_id)).await?;
+        let transaction_id = transaction.id()?;
+        let logged = crab_write::capsule_protocol::prepare_logged(
+            &self.layout,
+            &self.base,
+            &transaction,
+            capsule,
+            current,
+        )
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let result = append(transaction, logged).await;
         self.finish_publication(transaction_id, result, cancel)
             .await
     }

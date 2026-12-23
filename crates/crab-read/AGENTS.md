@@ -35,6 +35,13 @@ For object download changes continue into `crates/crab-read/src/store_client/mod
 
 - Replica readiness requires authenticated Capsule roots and exact captured
   views. A missing root never selects a legacy manifest/index readiness path.
+- `CapsuleRepositoryCapture::with_accepted` adds logged heads to one captured view.
+  Attach a layout that can read their leaves first.
+  Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
+- `git_view_after` reuses a run or checkpoint only when both views name the same pointer. It keeps ordered refs and closures only under the same root digest and when every applied transaction is still required. The comparison with the captured heads always runs.
+  Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
+- `git_visibility` answers from checkpoint pages on a Git view. `git_visibility_index` builds the complete index. Use it only for work that needs every closure.
+  Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
 - Requests naming hidden refs remain rejected even when arbitrary wants are enabled. This does not imply that the same SHA is denied under every other name; inspect policy and advertisement together.
   Source: `crates/crab-read/src/fetch_admission.rs`.
 - `verify_captured_installed_pointer_bytes` proves reachable Git/Crab/LFS bytes

@@ -219,19 +219,27 @@ pub struct CapsuleControlLocation {
 
 /// Transaction and metadata sections needed to validate a run without reading
 /// its Git/file payload sections.
+///
+/// Copies share the decoded record, so every view of one history can keep them.
 #[derive(Debug, Clone)]
 pub struct CapsuleControl {
+    record: Arc<ControlRecord>,
+    visibility: Option<ControlVisibility>,
+    #[cfg(feature = "storage")]
+    catalog: Option<PointerCatalog>,
+    #[cfg(feature = "storage")]
+    catalog_origin: Option<Arc<(object_store::path::Path, PackRange)>>,
+}
+
+/// Authenticated capsule identity. Equal records commit to the same evidence.
+#[derive(Debug, PartialEq, Eq)]
+struct ControlRecord {
     hash: String,
     transaction_id: String,
     base_root_digest: String,
     transaction: CapsuleTransaction,
-    visibility: Option<ControlVisibility>,
-    visibility_identity: Option<(u64, String, super::visibility::VisibilityPages)>,
-    #[cfg(feature = "storage")]
-    catalog: Option<PointerCatalog>,
-    catalog_identity: Option<(u64, String)>,
-    #[cfg(feature = "storage")]
-    catalog_origin: Option<(object_store::path::Path, PackRange)>,
+    visibility: Option<(u64, String, super::visibility::VisibilityPages)>,
+    catalog: Option<(u64, String)>,
     git_packs: Vec<PackMemberDescriptor>,
 }
 
@@ -248,13 +256,7 @@ impl PartialEq for CapsuleControl {
         // Transport origins and visibility materialization are not capsule
         // identity. Compare catalog/visibility commitments and roots so
         // compaction can relocate bytes without hiding conflicting evidence.
-        self.hash == other.hash
-            && self.transaction_id == other.transaction_id
-            && self.base_root_digest == other.base_root_digest
-            && self.transaction == other.transaction
-            && self.visibility_identity == other.visibility_identity
-            && self.catalog_identity == other.catalog_identity
-            && self.git_packs == other.git_packs
+        self.record == other.record
     }
 }
 
@@ -793,7 +795,7 @@ impl CapsuleRunControl {
             control.catalog_origin = location
                 .catalog
                 .as_ref()
-                .map(|range| (layout.capsule_path(&self.hash), range.clone()));
+                .map(|range| Arc::new((layout.capsule_path(&self.hash), range.clone())));
         }
         Ok(controls)
     }
@@ -824,28 +826,31 @@ impl CapsuleRunControl {
                 let catalog = catalog(location)?;
                 #[cfg(not(feature = "storage"))]
                 drop(catalog);
-                Ok(CapsuleControl {
+                let record = ControlRecord {
                     hash: location.hash.clone(),
                     transaction_id: location.transaction_id.clone(),
                     base_root_digest: location.base_root_digest.clone(),
                     transaction,
-                    visibility,
-                    visibility_identity: location
+                    visibility: location
                         .visibility
                         .as_ref()
                         .zip(location.visibility_pages.as_ref())
                         .map(|(section, pages)| {
                             (section.length(), section.blake3().to_owned(), pages.clone())
                         }),
-                    #[cfg(feature = "storage")]
-                    catalog,
-                    catalog_identity: location
+                    catalog: location
                         .catalog
                         .as_ref()
                         .map(|range| (range.length(), range.blake3().to_owned())),
+                    git_packs,
+                };
+                Ok(CapsuleControl {
+                    record: Arc::new(record),
+                    visibility,
+                    #[cfg(feature = "storage")]
+                    catalog,
                     #[cfg(feature = "storage")]
                     catalog_origin: None,
-                    git_packs,
                 })
             })
             .collect()
@@ -896,24 +901,24 @@ impl CapsuleControl {
     /// Return the immutable capsule identity.
     #[must_use]
     pub fn hash(&self) -> &str {
-        &self.hash
+        &self.record.hash
     }
 
     /// Return the transaction identity.
     #[must_use]
     pub fn transaction_id(&self) -> &str {
-        &self.transaction_id
+        &self.record.transaction_id
     }
 
     /// Return the capsule base root identity.
     #[must_use]
     pub fn base_root_digest(&self) -> &str {
-        &self.base_root_digest
+        &self.record.base_root_digest
     }
 
     /// Return the authenticated transaction.
     pub fn transaction(&self) -> &CapsuleTransaction {
-        &self.transaction
+        &self.record.transaction
     }
 
     /// Return already materialized visibility, distinguishing cold data from absence.
@@ -1025,7 +1030,7 @@ impl CapsuleControl {
         if let Some(catalog) = &self.catalog {
             return Ok(Some(catalog.clone()));
         }
-        let Some((path, range)) = &self.catalog_origin else {
+        let Some((path, range)) = self.catalog_origin.as_deref() else {
             return Ok(None);
         };
         let end = range
@@ -1043,12 +1048,12 @@ impl CapsuleControl {
     /// Report the presence of an authenticated catalog delta without loading its body.
     #[must_use]
     pub fn has_catalog_delta(&self) -> bool {
-        self.catalog_identity.is_some()
+        self.record.catalog.is_some()
     }
 
     /// Return this capsule's authenticated pack directory with capsule-relative ranges.
     pub fn git_packs(&self) -> &[PackMemberDescriptor] {
-        &self.git_packs
+        &self.record.git_packs
     }
 }
 

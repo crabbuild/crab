@@ -379,6 +379,10 @@ impl Descriptor {
 
 #[cfg(feature = "storage")]
 impl VisibilityEditHeader {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Return the prior tip used by the edit.
     pub fn old_oid(&self) -> Option<&str> {
         self.old_oid.as_deref()
@@ -392,6 +396,14 @@ impl VisibilityEditHeader {
     /// Whether the added set replaces the prior closure.
     pub fn replaces(&self) -> bool {
         self.replaces
+    }
+
+    /// Return the exact authenticated added-set count.
+    pub fn added_count(&self) -> u32 {
+        self.shared.as_ref().map_or_else(
+            || self.added.as_ref().map_or(0, |root| root.count),
+            |sets| sets.added.as_ref().map_or(0, |root| root.count),
+        )
     }
 
     /// Return the exact authenticated removed-set count.

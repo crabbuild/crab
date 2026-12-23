@@ -768,7 +768,7 @@ where
                 }
                 if refs.is_empty() {
                     if fetch.wants.is_empty() {
-                        write_acknowledgments(writer, &[], cancellation).await?;
+                        write_acknowledgments(writer, &[], None, cancellation).await?;
                         write_response_end(writer, cancellation).await?;
                         continue;
                     }
@@ -893,7 +893,7 @@ where
                         UploadPackVisibilityProof::Materialized(_) => false,
                     };
                     if fetch.wait_for_done || (common_haves.is_empty() && !transition_ready) {
-                        write_acknowledgments(writer, &common_haves, cancellation).await?;
+                        write_acknowledgments(writer, &common_haves, None, cancellation).await?;
                         write_response_end(writer, cancellation).await?;
                     } else {
                         if transition_ready {

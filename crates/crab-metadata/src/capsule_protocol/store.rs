@@ -9,9 +9,10 @@ use futures_util::{StreamExt, TryStreamExt};
 use object_store::ObjectMeta;
 
 use crate::capsule_protocol::{
-    CapsuleControl, CapsuleRefHead, CapsuleRun, CapsuleRunControl, CapsuleSectionKind,
-    HistorySegment, HistorySegmentPointer, LayeredCheckpoint, MAX_CAPSULE_REF_HEADS,
-    MAX_HISTORY_SEGMENT_BYTES, MAX_ROOT_BYTES, PointerCatalog, RootRecord, capsule_ref_name_key,
+    AcceptedRefHead, CapsuleControl, CapsuleRefHead, CapsuleRun, CapsuleRunControl,
+    CapsuleSectionKind, HistorySegment, HistorySegmentPointer, LayeredCheckpoint,
+    MAX_CAPSULE_REF_HEADS, MAX_HISTORY_SEGMENT_BYTES, MAX_ROOT_BYTES, PointerCatalog, RootRecord,
+    capsule_ref_name_key,
 };
 use crate::error::MetadataError;
 use crate::error::Result;
@@ -779,6 +780,60 @@ impl RefHeadSnapshot {
             head.resolve_history(router, root, &self.active).await?;
         }
         Ok(self)
+    }
+
+    /// Layer heads that a durable log accepted before the origin shows them.
+    ///
+    /// Supply `accepted` in log order. Each ref joins its chain at the transaction
+    /// this capture shows, which skips entries the origin already holds. Fails if
+    /// a ref shows a transaction outside its chain: something else moved it.
+    pub fn with_accepted<'a>(
+        &self,
+        root: &super::RepositoryRoot,
+        accepted: impl IntoIterator<Item = &'a AcceptedRefHead>,
+    ) -> Result<Self> {
+        let mut heads = self
+            .heads
+            .iter()
+            .map(|head| (head.ref_name(), head.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let mut unjoined = BTreeSet::new();
+        for AcceptedRefHead { predecessor, head } in accepted {
+            if head.ref_epoch() != self.ref_epoch || head.prepared_activation_id().is_some() {
+                return Err(contract_error(
+                    "accepted ref head is not a committed state of this epoch",
+                ));
+            }
+            let name = head.ref_name();
+            let previous = heads.get(name).map(|head| head.visible(&self.active));
+            let shown = previous.and_then(|state| state.transaction_id());
+            if shown == head.visible(&BTreeSet::new()).transaction_id() {
+                unjoined.remove(name);
+            } else if shown == predecessor.as_deref() {
+                let next = match previous {
+                    Some(previous) => head.following(previous, root),
+                    None => head.clone(),
+                };
+                unjoined.remove(name);
+                heads.insert(name, next);
+            } else {
+                unjoined.insert(name);
+            }
+        }
+        if let Some(name) = unjoined.first() {
+            return Err(contract_error(format!(
+                "origin moved {name} outside its accepted publications"
+            )));
+        }
+        Ok(Self {
+            heads: heads.into_values().collect(),
+            active: self.active.clone(),
+            repository_id: self.repository_id.clone(),
+            ref_epoch: self.ref_epoch.clone(),
+            // Accepted heads have no provider identity to bind a body cache.
+            identities: Vec::new(),
+            origin: None,
+        })
     }
 
     /// Return the validated current-epoch heads in canonical ref-name order.

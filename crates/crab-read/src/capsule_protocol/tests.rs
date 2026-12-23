@@ -2046,6 +2046,63 @@ async fn selected_visible_ref_read_avoids_repository_wide_objects() {
 }
 
 #[tokio::test]
+async fn a_capture_shows_accepted_heads_that_the_origin_lacks() {
+    let inner = Arc::new(InMemory::new());
+    seed_prepared_multi_ref(inner.clone(), true, true).await;
+    let router = StoreLayout::new(Store::new(inner), "repositories/test".to_owned());
+    let root = load_root(&router).await.unwrap();
+    let origin = CapsuleRepositoryCapture::from_root(router.clone(), root.clone())
+        .await
+        .unwrap();
+    let name = "refs/heads/feature";
+    let head = origin.committed_ref_head(name).unwrap().unwrap();
+    let shown = head.visible(&BTreeSet::new());
+    let old = shown.oid().map(str::to_owned);
+    let edit = CapsuleRefEdit::new(name, old, Some("6".repeat(40)), None);
+    let transaction = CapsuleTransaction::new(root.record().digest(), vec![edit.clone()]).unwrap();
+    let run = CapsuleRun::leaf(Capsule::build(&transaction, Vec::new(), Vec::new()).unwrap());
+    let run = run.unwrap();
+    let pointer = CapsulePointer::new(
+        run.hash(),
+        run.bytes().len() as u64,
+        run.control_offset(),
+        run.control_size(),
+        run.footer_hash(),
+        run.level(),
+        run.transaction_ids(),
+        run.newest_base_root_digest(),
+    )
+    .unwrap();
+    let id = transaction.id().unwrap();
+    let state = shown.append_linked(&edit, &id, &pointer, &Default::default());
+    let accepted = AcceptedRefHead {
+        predecessor: shown.transaction_id().map(str::to_owned),
+        head: head.commit(state.unwrap()).unwrap(),
+    };
+
+    let live = origin.with_accepted([&accepted]).await.unwrap();
+    let selected = BTreeSet::from([name.to_owned()]);
+    assert_eq!(
+        live.selected_ref_view(&selected).unwrap().refs(),
+        &BTreeMap::from([(name.to_owned(), "6".repeat(40))])
+    );
+    assert_eq!(
+        live.ref_view().unwrap().refs().get("refs/heads/main"),
+        Some(&"2".repeat(40))
+    );
+    assert_eq!(live.committed_ref_head(name).unwrap(), Some(accepted.head));
+    assert!(
+        live.committed_ref_head("refs/heads/none")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        read_visible_refs(&router).await.unwrap().get(name),
+        Some(&"3".repeat(40))
+    );
+}
+
+#[tokio::test]
 async fn frontier_admission_fails_before_capsule_gets() {
     let inner = Arc::new(InMemory::new());
     seed_one_capsule(inner.clone(), None).await;

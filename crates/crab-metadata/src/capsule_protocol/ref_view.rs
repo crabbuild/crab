@@ -1,6 +1,6 @@
 //! Shared captured ref values and transaction ordering for Git and catalog readers.
 use crate::capsule_protocol::{
-    CapsuleControl, CapsulePointer, CapsuleRunControl, RepositoryRoot, VisibilityReconciliation,
+    CapsuleControl, CapsulePointer, RepositoryRoot, VisibilityReconciliation,
 };
 use crate::error::{MetadataError, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -171,50 +171,66 @@ fn materialize(
     })
 }
 
-/// Order selected controls and advance the caller-owned captured visibility proof.
+/// Order selected controls while advancing one captured state over each of them.
+///
+/// `refs`, `peeled` and `visibility` describe the state that the pending controls
+/// extend. A predecessor outside `pending` is already part of that state.
 pub async fn order_ref_controls(
-    base_refs: &BTreeMap<String, String>,
-    base_peeled: &BTreeMap<String, String>,
+    refs: &mut BTreeMap<String, String>,
+    peeled: &mut BTreeMap<String, String>,
     visibility: &mut VisibilityReconciliation,
     predecessors: &BTreeMap<String, BTreeSet<String>>,
-    mut pending: BTreeMap<String, CapsuleControl>,
+    pending: BTreeMap<String, CapsuleControl>,
 ) -> Result<Vec<CapsuleControl>> {
-    let mut refs = base_refs.clone();
-    let mut peeled = base_peeled.clone();
-    let tracked = pending.keys().cloned().collect::<BTreeSet<_>>();
-    let mut applied = BTreeSet::new();
-    let mut ordered = Vec::with_capacity(pending.len());
-    while !pending.is_empty() {
-        let mut ready = None;
-        for (id, capsule) in &pending {
-            if predecessors
-                .get(capsule.transaction_id())
-                .is_some_and(|required| {
-                    required
-                        .iter()
-                        .any(|id| tracked.contains(id) && !applied.contains(id))
-                })
-            {
-                continue;
+    // Positions keep the ascending transaction order. Count what each control
+    // waits for: rescanning the rest per step is quadratic in a busy frontier.
+    let (ids, mut controls): (Vec<_>, Vec<_>) = pending
+        .into_iter()
+        .map(|(id, control)| (id, Some(control)))
+        .unzip();
+    let mut waits = vec![0_usize; ids.len()];
+    let mut followers = vec![Vec::new(); ids.len()];
+    for (position, id) in ids.iter().enumerate() {
+        for required in predecessors.get(id).into_iter().flatten() {
+            if let Ok(required) = ids.binary_search(required) {
+                waits[position] += 1;
+                followers[required].push(position);
             }
-            if visibility.ready(capsule, &refs).await? {
-                ready = Some(id.clone());
+        }
+    }
+    let mut unblocked = (0..ids.len())
+        .filter(|position| waits[*position] == 0)
+        .collect::<BTreeSet<_>>();
+    let mut ordered = Vec::with_capacity(ids.len());
+    while ordered.len() < ids.len() {
+        let mut ready = None;
+        for &position in &unblocked {
+            if let Some(control) = &controls[position]
+                && visibility.ready(control, refs).await?
+            {
+                ready = Some(position);
                 break;
             }
         }
-        let id = ready.ok_or_else(|| {
+        let position = ready.ok_or_else(|| {
             corrupt_path(
                 "capsule-protocol ref heads",
                 "capsule ref history is cyclic or does not extend the compacted root",
             )
         })?;
-        let capsule = pending
-            .remove(&id)
+        let control = controls[position]
+            .take()
             .ok_or_else(|| internal("ready capsule control disappeared"))?;
-        apply_control_refs(&capsule, &mut refs, &mut peeled)?;
-        visibility.apply(&capsule).await?;
-        applied.insert(capsule.transaction_id().to_owned());
-        ordered.push(capsule);
+        apply_control_refs(&control, refs, peeled)?;
+        visibility.apply(&control).await?;
+        ordered.push(control);
+        unblocked.remove(&position);
+        for &follower in &followers[position] {
+            waits[follower] -= 1;
+            if waits[follower] == 0 {
+                unblocked.insert(follower);
+            }
+        }
     }
     Ok(ordered)
 }
@@ -273,10 +289,12 @@ pub struct RefControlFrontiers {
 }
 
 /// Resolve captured frontier offsets into verified physical run occurrences.
+///
+/// `runs` holds the controls of every run that the frontiers name, by run hash.
 pub fn select_ref_control_frontiers(
     root: &RepositoryRoot,
     ref_frontiers: &BTreeMap<String, (usize, Vec<CapsulePointer>)>,
-    runs: &BTreeMap<String, (CapsuleRunControl, Vec<CapsuleControl>)>,
+    runs: &BTreeMap<&str, &[CapsuleControl]>,
 ) -> Result<RefControlFrontiers> {
     let mut required_transactions = BTreeSet::new();
     let mut transaction_predecessors = BTreeMap::<String, BTreeSet<String>>::new();
@@ -290,7 +308,7 @@ pub fn select_ref_control_frontiers(
             })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
-            .flat_map(|(_, capsules)| capsules.iter().map(|capsule| capsule.transaction_id()))
+            .flat_map(|capsules| capsules.iter().map(CapsuleControl::transaction_id))
             .collect::<Vec<_>>();
         let required = transaction_ids.get(*start..).ok_or_else(|| {
             corrupt_path(
@@ -317,10 +335,10 @@ pub fn select_ref_control_frontiers(
     let mut root_capsules = Vec::new();
     let mut root_capsule_identities = BTreeMap::new();
     for pointer in root.capsule_frontier() {
-        let (_, capsules) = runs
+        let capsules = runs
             .get(pointer.hash())
             .ok_or_else(|| internal("loaded root capsule run control disappeared"))?;
-        for capsule in capsules {
+        for capsule in *capsules {
             match root_capsule_identities.get(capsule.transaction_id()) {
                 Some(existing) if existing != capsule => {
                     return Err(corrupt_path(
@@ -350,7 +368,7 @@ pub fn select_ref_control_frontiers(
 pub fn select_ref_journal_controls(
     root: &RepositoryRoot,
     required: &BTreeSet<String>,
-    runs: &BTreeMap<String, (CapsuleRunControl, Vec<CapsuleControl>)>,
+    runs: &BTreeMap<&str, &[CapsuleControl]>,
 ) -> Result<BTreeMap<String, CapsuleControl>> {
     let root_transactions = root
         .capsule_frontier()
@@ -358,8 +376,8 @@ pub fn select_ref_journal_controls(
         .flat_map(|pointer| pointer.transaction_ids().iter().cloned())
         .collect::<BTreeSet<_>>();
     let mut journal_capsules = BTreeMap::new();
-    for (_, capsules) in runs.values() {
-        for capsule in capsules {
+    for capsules in runs.values() {
+        for capsule in *capsules {
             if root_transactions.contains(capsule.transaction_id())
                 || !required.contains(capsule.transaction_id())
             {

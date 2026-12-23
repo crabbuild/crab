@@ -449,17 +449,18 @@ pub async fn write_packet<W: AsyncWrite + Unpin>(
 pub async fn write_acknowledgments<W: AsyncWrite + Unpin>(
     writer: &mut W,
     common: &[ObjectId],
+    band: Option<u8>,
     cancellation: &CancellationToken,
 ) -> Result<()> {
-    write_packet(writer, b"acknowledgments\n", None, cancellation).await?;
+    write_packet(writer, b"acknowledgments\n", band, cancellation).await?;
     if common.is_empty() {
-        write_packet(writer, b"NAK\n", None, cancellation).await?;
+        write_packet(writer, b"NAK\n", band, cancellation).await?;
     }
     for oid in common {
         write_packet(
             writer,
             format!("ACK {oid}\n").as_bytes(),
-            None,
+            band,
             cancellation,
         )
         .await?;

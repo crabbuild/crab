@@ -191,6 +191,18 @@ impl LayeredVisibilitySnapshot {
         self.member_admission.as_deref()
     }
 
+    /// List one ref closure in dictionary order, which is ascending.
+    #[cfg(feature = "storage")]
+    fn objects_in_ref(&self, name: &str) -> Option<Vec<GitVisibilityOid>> {
+        self.refs.get(name).map(|closure| {
+            closure
+                .positions()
+                .into_iter()
+                .filter_map(|position| self.objects.get(position as usize).copied())
+                .collect()
+        })
+    }
+
     fn retained_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(self.catalog_digest.capacity())

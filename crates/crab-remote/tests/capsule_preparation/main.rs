@@ -1014,6 +1014,87 @@ async fn committed_capsule_survives_candidate_index_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_logged_commit_leaves_its_refs_to_the_log_owner() {
+    let (directory, content) = content_fixture().await;
+    source_commit(directory.path(), &content);
+    let (layout, _) = layout().await;
+    let cancel = CancellationToken::new();
+    let (prepared, view, runtime, leases) = prepare(&layout, directory.path(), Some(content)).await;
+    assert!(matches!(
+        prepared
+            .upload_capsule(&view, proof_limits(), &cancel)
+            .await
+            .unwrap()
+            .commit(None, std::time::Duration::from_secs(60), &cancel)
+            .await
+            .unwrap(),
+        crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
+    ));
+    leases.release_after_commit().await;
+    runtime.shutdown().await;
+    let tip = || String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"])).unwrap();
+    let first = tip();
+    git(
+        directory.path(),
+        &["commit", "--allow-empty", "-m", "logged"],
+    );
+    let (prepared, view, runtime, leases) = prepare(&layout, directory.path(), None).await;
+    let artifacts = prepared
+        .upload_capsule(&view, proof_limits(), &cancel)
+        .await
+        .unwrap();
+    let capture = async || {
+        let root = crab_write::capsule_protocol::open_root(&layout)
+            .await
+            .unwrap();
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(layout.clone(), root, None)
+            .await
+            .unwrap()
+    };
+    let main = "refs/heads/main";
+    let head = capture().await.committed_ref_head(main).unwrap().unwrap();
+    let mut accepted = None;
+    let committed = artifacts
+        .commit_logged(
+            &"a".repeat(64),
+            &std::collections::BTreeMap::from([(main.to_owned(), head)]),
+            &cancel,
+            |_, logged| {
+                accepted = Some(logged);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        committed,
+        crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
+    ));
+    let accepted = accepted.unwrap();
+    let leaf = layout.capsule_path(&accepted.publication.run_hash);
+    let origin = async || capture().await.ref_view().unwrap().refs()[main].clone();
+    assert!(layout.store().head(&leaf).await.is_err());
+    assert_eq!(origin().await, first.trim());
+
+    layout
+        .store()
+        .put_if_absent(&leaf, accepted.leaf)
+        .await
+        .unwrap();
+    crab_write::capsule_protocol::install_logged_head(
+        &layout,
+        capture().await.root_snapshot().record().root(),
+        &accepted.heads,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(origin().await, tip().trim());
+    leases.release().await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn historical_pointer_lookup_preserves_declared_size_checks() {
     for size_delta in [0, 1] {
         let (directory, content) = content_fixture().await;

@@ -352,6 +352,29 @@ impl LayeredVisibilityReader {
 
     /// Authenticate the whole captured section for explicit bulk inspection.
     pub async fn materialize(&self, store: &Store) -> Result<Arc<LayeredVisibilitySnapshot>> {
+        let snapshot = self.snapshot(store).await?;
+        Ok(self.complete.get_or_init(|| snapshot).clone())
+    }
+
+    /// List one ref closure in ascending order. The complete section serves it
+    /// in a single read and is not retained.
+    pub(crate) async fn objects_in_ref(
+        &self,
+        store: &Store,
+        name: &str,
+    ) -> Result<Option<Vec<[u8; 20]>>> {
+        Ok(self.snapshot(store).await?.objects_in_ref(name))
+    }
+
+    /// Build the complete editable index without retaining it here.
+    pub(crate) async fn index(&self, store: &Store) -> Result<GitVisibilityIndex> {
+        let snapshot = self.snapshot(store).await?;
+        let digest = snapshot.catalog_digest().to_owned();
+        Arc::unwrap_or_clone(snapshot).into_index(0, &"0".repeat(64), &"0".repeat(64), &digest)
+    }
+
+    /// Read the complete section, unless [`Self::materialize`] retained it.
+    async fn snapshot(&self, store: &Store) -> Result<Arc<LayeredVisibilitySnapshot>> {
         if let Some(snapshot) = self.complete.get() {
             return Ok(snapshot.clone());
         }
@@ -370,10 +393,10 @@ impl LayeredVisibilityReader {
                 "checkpoint visibility section differs from captured roots",
             ));
         }
-        let snapshot = Arc::new(LayeredVisibilitySnapshot::decode(&bytes)?);
+        let snapshot = LayeredVisibilitySnapshot::decode(&bytes)?;
         for member in snapshot.member_admission().unwrap_or_default() {
             member.validate_sources(&self.sources)?;
         }
-        Ok(self.complete.get_or_init(|| snapshot).clone())
+        Ok(Arc::new(snapshot))
     }
 }

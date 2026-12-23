@@ -262,8 +262,8 @@ async fn checkpoint_replay_base_binds_catalog_precedence() {
     let empty =
         GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new()).unwrap();
     let ordered = order_ref_controls(
-        &BTreeMap::new(),
-        &BTreeMap::new(),
+        &mut BTreeMap::new(),
+        &mut BTreeMap::new(),
         &mut VisibilityReconciliation::Complete(empty.clone()),
         &BTreeMap::new(),
         controls
@@ -422,7 +422,7 @@ async fn independent_visibility_can_reorder_prior_borrowing_controls() {
             let index = GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new())
                 .unwrap();
             let mut visibility = if is_paged {
-                VisibilityReconciliation::Paged(Box::new(
+                VisibilityReconciliation::Paged(Arc::new(
                     crate::capsule_protocol::CapturedVisibility::new(
                         fixture.layout.store().clone(),
                         index,
@@ -438,8 +438,8 @@ async fn independent_visibility_can_reorder_prior_borrowing_controls() {
                 .map(|(id, c)| (id.clone(), c.clone()))
                 .collect();
             let ordered = order_ref_controls(
-                &BTreeMap::new(),
-                &BTreeMap::new(),
+                &mut BTreeMap::new(),
+                &mut BTreeMap::new(),
                 &mut visibility,
                 &BTreeMap::new(),
                 pending,
@@ -557,7 +557,7 @@ async fn deleting_a_visible_producer_can_delay_borrowing_controls() {
         let index =
             GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new()).unwrap();
         let mut visibility = if is_paged {
-            VisibilityReconciliation::Paged(Box::new(
+            VisibilityReconciliation::Paged(Arc::new(
                 crate::capsule_protocol::CapturedVisibility::new(
                     fixture.layout.store().clone(),
                     index,
@@ -568,8 +568,8 @@ async fn deleting_a_visible_producer_can_delay_borrowing_controls() {
             VisibilityReconciliation::Complete(index)
         };
         let ordered = order_ref_controls(
-            &BTreeMap::new(),
-            &BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
             &mut visibility,
             &BTreeMap::new(),
             controls,

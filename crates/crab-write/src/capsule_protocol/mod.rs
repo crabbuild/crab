@@ -27,7 +27,9 @@ mod publication_scaling_tests;
 mod bundle;
 mod format_upgrade;
 mod group;
+mod logged;
 pub use group::{group_activation_id, publish_authorized_group, repair_authorized_group};
+pub use logged::{InstalledHead, LoggedPublication, install_logged_head, prepare_logged};
 mod ref_commit;
 pub use format_upgrade::{publish_format_upgrade_checkpoint, upgrade_unborn};
 
@@ -718,7 +720,18 @@ async fn capture_heads(
     .buffered(REF_PREPARATION_CONCURRENCY)
     .try_collect::<Vec<_>>()
     .await?;
-    for (edit, snapshot) in transaction.edits().iter().zip(&snapshots) {
+    let history = predecessor_pages(router, transaction, &snapshots)?;
+    Ok((snapshots, history))
+}
+
+/// Require every expected old value, then collect the full pages the next leaf must carry.
+fn predecessor_pages(
+    router: &StoreLayout<Store>,
+    transaction: &CapsuleTransaction,
+    snapshots: &[RefHeadSnapshot],
+) -> Result<RefHistory> {
+    let mut history = RefHistory::default();
+    for (edit, snapshot) in transaction.edits().iter().zip(snapshots) {
         if snapshot.visible.oid() != edit.expected_old() {
             return Err(WriteError::RefChanged {
                 ref_name: edit.ref_name().to_owned(),
@@ -729,13 +742,9 @@ async fn capture_heads(
                     .to_string(),
             });
         }
-    }
-
-    let mut history = RefHistory::default();
-    for snapshot in &snapshots {
         history.include(snapshot.head.ref_name(), &snapshot.visible);
     }
-    Ok((snapshots, history))
+    Ok(history)
 }
 
 /// Prepare publication using ref-head versions already captured by push admission.
@@ -1834,6 +1843,19 @@ async fn read_ref_head_from_capture(
     captured: Option<(Bytes, ETag)>,
     recent: Option<&CommittedActivations>,
 ) -> Result<RefHeadSnapshot> {
+    let mut snapshot = resolve_ref_head(router, root, ref_name, captured, recent).await?;
+    snapshot.visible = snapshot.visible.linked_base(router, root, ref_name).await?;
+    Ok(snapshot)
+}
+
+/// Decode one captured head and settle its prepared activation, keeping its own history.
+async fn resolve_ref_head(
+    router: &StoreLayout<Store>,
+    root: &RepositoryRoot,
+    ref_name: &str,
+    captured: Option<(Bytes, ETag)>,
+    recent: Option<&CommittedActivations>,
+) -> Result<RefHeadSnapshot> {
     let path = router.capsule_ref_head_path(
         &crab_metadata::capsule_protocol::capsule_ref_name_key(ref_name),
     );
@@ -1878,7 +1900,6 @@ async fn read_ref_head_from_capture(
         active.insert(activation_id.to_owned());
     }
     let visible = head.visible(&active).clone();
-    let visible = visible.linked_base(router, root, ref_name).await?;
     Ok(RefHeadSnapshot {
         head,
         visible,

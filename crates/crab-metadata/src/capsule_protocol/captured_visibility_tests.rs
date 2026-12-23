@@ -61,6 +61,10 @@ async fn control_set(
         )],
     )
     .unwrap();
+    store_control(layout, capsule).await
+}
+
+async fn store_control(layout: &StoreLayout<Store>, capsule: Capsule) -> CapsuleControl {
     let run = CapsuleRun::leaf(capsule).unwrap();
     layout
         .store()
@@ -86,6 +90,70 @@ async fn control_set(
 
 fn initial() -> GitVisibilityIndex {
     GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new()).unwrap()
+}
+
+/// Store a checkpoint of `index` and open its paged closures.
+async fn checkpoint(
+    layout: &StoreLayout<Store>,
+    index: &GitVisibilityIndex,
+) -> Arc<LayeredVisibilityReader> {
+    use crate::capsule_protocol::{
+        CapsuleGitPack, LayeredCheckpoint, LayeredObjectMember, LayeredVisibilitySnapshot,
+        PackLayer, PointerCatalog, source_catalog_digest,
+    };
+    use bytes::Bytes;
+    let objects = index.objects().len();
+    let pack = CapsuleGitPack::new(
+        Bytes::from_static(b"pack"),
+        Bytes::from_static(b"index"),
+        Bytes::from_static(b"reverse"),
+        Bytes::from_static(b"locator"),
+        "1".repeat(40),
+        objects as u64,
+    )
+    .unwrap();
+    let source = PackLayer::build(&pack)
+        .unwrap()
+        .source_descriptor()
+        .unwrap();
+    let digest = source_catalog_digest(std::slice::from_ref(&source)).unwrap();
+    let snapshot = LayeredVisibilitySnapshot::from_index_with_member_admission(
+        index,
+        &digest,
+        vec![LayeredObjectMember::new(0, 0); objects],
+    )
+    .unwrap();
+    let checkpoint = LayeredCheckpoint::build(
+        1,
+        &"3".repeat(64),
+        vec![source],
+        PointerCatalog::new(),
+        Some(snapshot),
+    )
+    .unwrap();
+    layout
+        .store()
+        .create_strict(
+            &layout.capsule_checkpoint_path(checkpoint.hash()),
+            checkpoint.bytes().clone(),
+        )
+        .await
+        .unwrap();
+    let control = LayeredCheckpoint::decode_control(
+        checkpoint
+            .bytes()
+            .slice(checkpoint.control_offset() as usize..),
+        checkpoint.bytes().len() as u64,
+        checkpoint.control_offset(),
+        checkpoint.hash(),
+        checkpoint.footer_hash(),
+    )
+    .unwrap();
+    let reader = control
+        .visibility_reader(layout, 128 * 1024 * 1024)
+        .unwrap()
+        .unwrap();
+    Arc::new(reader)
 }
 
 #[tokio::test]
@@ -145,10 +213,10 @@ async fn check_paged_replacement_reads(shared: bool) {
     }
     reads.0.store(0, Ordering::Relaxed);
     let captured = CapturedVisibility::new(layout.store().clone(), initial(), std::iter::empty());
-    let mut visibility = VisibilityReconciliation::Paged(Box::new(captured));
+    let mut visibility = VisibilityReconciliation::Paged(Arc::new(captured));
     let ordered = crate::capsule_protocol::order_ref_controls(
-        &BTreeMap::new(),
-        &BTreeMap::new(),
+        &mut BTreeMap::new(),
+        &mut BTreeMap::new(),
         &mut visibility,
         &BTreeMap::new(),
         pending,
@@ -285,7 +353,7 @@ async fn layered_closures_match_complete_edits_and_preserve_captured_bases() {
         .collect::<BTreeMap<_, _>>();
     assert_eq!(actual, expected);
     let complete = VisibilityReconciliation::Complete(full);
-    let paged = VisibilityReconciliation::Paged(Box::new(lazy));
+    let paged = VisibilityReconciliation::Paged(Arc::new(lazy));
     assert_eq!(
         paged.contains_any(&requested).await.unwrap(),
         complete.contains_any(&requested).await.unwrap()
@@ -665,12 +733,6 @@ async fn appended_initial_objects_preserve_captured_membership() {
 
 #[tokio::test]
 async fn shared_checkpoint_captures_wait_for_their_visible_parent() {
-    use crate::capsule_protocol::PointerCatalog;
-    use crate::capsule_protocol::{
-        CapsuleGitPack, LayeredCheckpoint, LayeredObjectMember, LayeredVisibilitySnapshot,
-        PackLayer, source_catalog_digest,
-    };
-    use bytes::Bytes;
     let layout = StoreLayout::new(
         Store::new(Arc::new(InMemory::new())),
         "repositories/shared-checkpoint".into(),
@@ -686,59 +748,10 @@ async fn shared_checkpoint_captures_wait_for_their_visible_parent() {
     )
     .unwrap();
     index.remove_ref("refs/heads/deleted");
-    let pack = CapsuleGitPack::new(
-        Bytes::from_static(b"pack"),
-        Bytes::from_static(b"index"),
-        Bytes::from_static(b"reverse"),
-        Bytes::from_static(b"locator"),
-        "1".repeat(40),
-        3,
-    )
-    .unwrap();
-    let source = PackLayer::build(&pack)
-        .unwrap()
-        .source_descriptor()
-        .unwrap();
-    let digest = source_catalog_digest(std::slice::from_ref(&source)).unwrap();
-    let snapshot = LayeredVisibilitySnapshot::from_index_with_member_admission(
-        &index,
-        &digest,
-        vec![LayeredObjectMember::new(0, 0); 3],
-    )
-    .unwrap();
-    let checkpoint = LayeredCheckpoint::build(
-        1,
-        &"3".repeat(64),
-        vec![source],
-        PointerCatalog::new(),
-        Some(snapshot),
-    )
-    .unwrap();
-    layout
-        .store()
-        .create_strict(
-            &layout.capsule_checkpoint_path(checkpoint.hash()),
-            checkpoint.bytes().clone(),
-        )
-        .await
-        .unwrap();
-    let checkpoint_control = LayeredCheckpoint::decode_control(
-        checkpoint
-            .bytes()
-            .slice(checkpoint.control_offset() as usize..),
-        checkpoint.bytes().len() as u64,
-        checkpoint.control_offset(),
-        checkpoint.hash(),
-        checkpoint.footer_hash(),
-    )
-    .unwrap();
-    let reader = checkpoint_control
-        .visibility_reader(&layout, 128 * 1024 * 1024)
-        .unwrap()
-        .unwrap();
+    let reader = checkpoint(&layout, &index).await;
     let mut captured = CapturedVisibility::from_checkpoint(
         layout.store().clone(),
-        Arc::new(reader),
+        reader,
         std::iter::once("refs/heads/main".into()),
     )
     .await
@@ -880,4 +893,340 @@ async fn dense_shared_tip_scan_reads_one_body_and_keeps_ref_membership_separate(
             [true, true, false]
         );
     }
+}
+
+/// Reference closures for random histories: each ref's tip and all its objects.
+type Closures = BTreeMap<String, (u32, BTreeSet<u32>)>;
+
+fn reachable(closures: &Closures) -> BTreeSet<u32> {
+    closures
+        .values()
+        .flat_map(|(_, objects)| objects.iter().copied())
+        .collect()
+}
+
+fn number(value: u32) -> String {
+    format!("{value:040x}")
+}
+
+fn numbers(values: impl IntoIterator<Item = u32>) -> Vec<String> {
+    values.into_iter().map(number).collect()
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+
+    fn pick(&mut self, values: &BTreeSet<u32>) -> u32 {
+        *values.iter().nth(self.below(values.len())).unwrap()
+    }
+
+    fn some_of(&mut self, values: &BTreeSet<u32>, limit: usize) -> BTreeSet<u32> {
+        (0..self.below(limit + 1).min(values.len()))
+            .map(|_| self.pick(values))
+            .collect()
+    }
+}
+
+/// Plan one random ref change against the reference closures and advance them.
+///
+/// `visible` holds what any ref reached before this transaction. A new ref can
+/// borrow only that, because readiness is judged before the transaction applies.
+fn random_change(
+    random: &mut Random,
+    closures: &mut Closures,
+    visible: &BTreeSet<u32>,
+    next: &mut u32,
+    name: &str,
+) -> (Option<String>, Option<GitVisibilityEdit>) {
+    // Some closures exceed the size that a layer keeps in memory.
+    let mut fresh = |random: &mut Random, small: usize| {
+        let count = if random.below(6) == 0 { 1_100 } else { small };
+        let start = *next;
+        *next += count as u32;
+        (start..*next).collect::<BTreeSet<_>>()
+    };
+    let known = reachable(closures);
+    let prior = closures.remove(name);
+    let expected = prior.as_ref().map(|(tip, _)| number(*tip));
+    // A ref edit must move its ref.
+    let new_tip = |random: &mut Random, objects: &BTreeSet<u32>| {
+        let mut objects = objects.clone();
+        if let Some((tip, _)) = &prior {
+            objects.remove(tip);
+        }
+        random.pick(&objects)
+    };
+    let base = match &prior {
+        Some((tip, objects)) => Some((*tip, objects.clone())),
+        // A new ref can borrow the first closure that holds the named object.
+        None => {
+            let lendable = known
+                .intersection(visible)
+                .copied()
+                .collect::<BTreeSet<_>>();
+            (!lendable.is_empty() && random.below(2) == 0).then(|| {
+                let old = random.pick(&lendable);
+                let (_, objects) = closures
+                    .values()
+                    .find(|(_, objects)| objects.contains(&old))
+                    .unwrap();
+                (old, objects.clone())
+            })
+        }
+    };
+    let (edit, tip, objects) = match base {
+        Some(_) if prior.is_some() && random.below(6) == 0 => return (expected, None),
+        Some((old, mut objects)) if random.below(4) != 0 => {
+            let mut added = fresh(random, 1 + random.0 as usize % 4);
+            added.extend(random.some_of(&known, 3));
+            let tip = new_tip(random, &added);
+            let mut removed = random.some_of(&objects, 4);
+            removed.retain(|object| !added.contains(object));
+            objects.retain(|object| !removed.contains(object));
+            objects.extend(&added);
+            let edit = GitVisibilityEdit::from_delta_objects(
+                Some(number(old)),
+                number(tip),
+                numbers(added),
+                numbers(removed),
+            );
+            (edit, tip, objects)
+        }
+        _ => {
+            let mut objects = fresh(random, 3);
+            objects.extend(random.some_of(&known, 20));
+            let tip = new_tip(random, &objects);
+            let edit = GitVisibilityEdit::from_replacement_objects(
+                expected.clone(),
+                number(tip),
+                numbers(objects.iter().copied()),
+            );
+            (edit, tip, objects)
+        }
+    };
+    closures.insert(name.to_owned(), (tip, objects));
+    (expected, Some(edit))
+}
+
+async fn publish_changes(
+    layout: &StoreLayout<Store>,
+    changes: Vec<(String, Option<String>, Option<GitVisibilityEdit>)>,
+) -> CapsuleControl {
+    let transaction = CapsuleTransaction::new(
+        &"1".repeat(64),
+        changes
+            .iter()
+            .map(|(name, expected, edit)| {
+                CapsuleRefEdit::new(
+                    name,
+                    expected.clone(),
+                    edit.as_ref().map(|edit| edit.new_oid.clone()),
+                    None,
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    let edits = changes
+        .into_iter()
+        .filter_map(|(name, _, edit)| edit.map(|edit| (name, edit)))
+        .collect::<BTreeMap<_, _>>();
+    let sections = if edits.is_empty() {
+        Vec::new()
+    } else {
+        vec![CapsuleSection::new(
+            CapsuleSectionKind::VisibilityDelta,
+            CapsuleVisibilityDelta::new(edits)
+                .unwrap()
+                .encode()
+                .unwrap(),
+        )]
+    };
+    store_control(
+        layout,
+        Capsule::build(&transaction, Vec::new(), sections).unwrap(),
+    )
+    .await
+}
+
+/// Compare every question a capture answers with the reference closures.
+async fn assert_closures(proof: &VisibilityReconciliation, closures: &Closures, objects: u32) {
+    let asked = (0..objects)
+        .step_by(1 + objects as usize / 400)
+        .chain(closures.values().map(|(tip, _)| *tip))
+        .collect::<Vec<_>>();
+    let oids = asked
+        .iter()
+        .map(|object| decode_oid(&number(*object)).unwrap())
+        .collect::<Vec<_>>();
+    for (name, (_, closure)) in closures {
+        assert!(proof.contains_ref(name));
+        assert_eq!(
+            proof.contains_in_ref(name, &oids).await.unwrap(),
+            asked
+                .iter()
+                .map(|object| closure.contains(object))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            proof.objects_in_ref(name).await.unwrap().unwrap(),
+            closure
+                .iter()
+                .map(|object| decode_oid(&number(*object)).unwrap())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(
+        proof.contains_any(&oids).await.unwrap(),
+        asked
+            .iter()
+            .map(|object| closures.values().any(|(_, held)| held.contains(object)))
+            .collect::<Vec<_>>(),
+    );
+    let absent = "refs/heads/never-existed";
+    assert!(!proof.contains_ref(absent));
+    assert!(proof.objects_in_ref(absent).await.unwrap().is_none());
+    assert!(
+        !proof
+            .contains_in_ref(absent, &oids)
+            .await
+            .unwrap()
+            .contains(&true)
+    );
+}
+
+#[tokio::test]
+async fn paged_and_complete_evidence_agree_over_random_histories() {
+    for seed in 1..=8_u64 {
+        let layout = StoreLayout::new(
+            Store::new(Arc::new(InMemory::new())),
+            format!("repositories/random-{seed}"),
+        );
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut next = 40;
+        let mut closures = (0..3)
+            .map(|reference| {
+                let objects = (0..12).map(|_| random.below(40) as u32).collect();
+                let tip = random.pick(&objects);
+                (format!("refs/heads/r{reference}"), (tip, objects))
+            })
+            .collect::<Closures>();
+        let index = GitVisibilityIndex::new(
+            0,
+            "0".repeat(64),
+            "0".repeat(64),
+            closures
+                .iter()
+                .map(|(name, (_, objects))| (name.clone(), numbers(objects.iter().copied())))
+                .collect(),
+        )
+        .unwrap();
+        let captured = CapturedVisibility::from_checkpoint(
+            layout.store().clone(),
+            checkpoint(&layout, &index).await,
+            closures.keys().cloned(),
+        )
+        .await
+        .unwrap();
+        let mut paged = VisibilityReconciliation::Paged(Arc::new(captured));
+        let mut complete = VisibilityReconciliation::from(index);
+        for _ in 0..24 {
+            let refs = closures
+                .iter()
+                .map(|(name, (tip, _))| (name.clone(), number(*tip)))
+                .collect::<BTreeMap<_, _>>();
+            let before = (paged.clone(), closures.clone(), next);
+            let visible = reachable(&closures);
+            let names = (0..1 + random.below(2))
+                .map(|_| format!("refs/heads/r{}", random.below(5)))
+                .collect::<BTreeSet<_>>();
+            let changes = names
+                .into_iter()
+                .map(|name| {
+                    let (expected, edit) =
+                        random_change(&mut random, &mut closures, &visible, &mut next, &name);
+                    (name, expected, edit)
+                })
+                .filter(|(_, expected, edit)| expected.is_some() || edit.is_some())
+                .collect::<Vec<_>>();
+            if changes.is_empty() {
+                continue;
+            }
+            let control = publish_changes(&layout, changes).await;
+            let materialized = control
+                .materialize_visibility(layout.store())
+                .await
+                .unwrap();
+            assert!(complete.ready(&materialized, &refs).await.unwrap());
+            assert!(paged.ready(&control, &refs).await.unwrap());
+            complete.apply(&materialized).await.unwrap();
+            paged.apply(&control).await.unwrap();
+            assert_closures(&paged, &closures, next).await;
+            assert_closures(&complete, &closures, next).await;
+            // Extending a copy must leave the earlier capture as it was.
+            assert_closures(&before.0, &before.1, before.2).await;
+        }
+        assert_closures(&paged.for_bulk().await.unwrap(), &closures, next).await;
+    }
+}
+
+#[tokio::test]
+async fn ordinary_updates_answer_from_memory_after_they_apply() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    let requests = Arc::new(AtomicU64::new(0));
+    let observed = requests.clone();
+    let store =
+        Store::new(Arc::new(InMemory::new())).with_read_request_observer(Arc::new(move |_| {
+            observed.fetch_add(1, Relaxed);
+        }));
+    let layout = StoreLayout::new(store.clone(), "repositories/loaded".into());
+    let mut captured = VisibilityReconciliation::Paged(Arc::new(CapturedVisibility::new(
+        store,
+        initial(),
+        std::iter::empty(),
+    )));
+    for tip in 1..=20_u8 {
+        let edit = if tip == 1 {
+            GitVisibilityEdit::from_replacement_objects(None, hex(1), vec![hex(1), hex(101)])
+        } else {
+            GitVisibilityEdit::from_delta_objects(
+                Some(hex(tip - 1)),
+                hex(tip),
+                vec![hex(tip), hex(100 + tip)],
+                vec![],
+            )
+        };
+        let expected = (tip > 1).then(|| tip - 1);
+        let control = control(&layout, "refs/heads/main", expected, edit).await;
+        captured.apply(&control).await.unwrap();
+    }
+    requests.store(0, Relaxed);
+    let asked = [object(1), object(20), object(111), object(200)];
+    let answer = [true, true, true, false];
+    assert_eq!(
+        captured
+            .contains_in_ref("refs/heads/main", &asked)
+            .await
+            .unwrap(),
+        answer
+    );
+    assert_eq!(captured.contains_any(&asked).await.unwrap(), answer);
+    assert_eq!(
+        captured
+            .objects_in_ref("refs/heads/main")
+            .await
+            .unwrap()
+            .unwrap()
+            .len(),
+        40
+    );
+    assert_eq!(requests.load(Relaxed), 0);
 }

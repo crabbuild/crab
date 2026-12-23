@@ -57,6 +57,34 @@ impl CapsuleRefState {
         self.prior.is_some_and(|count| count > 0) && self.resolved.is_none()
     }
 
+    /// Extend `previous`'s complete run list by this state's own leaf.
+    ///
+    /// Only for a state that directly follows `previous` under `base`. Like
+    /// `resolve_history`, this expands a state only when its inline page is not
+    /// the whole suffix. An incomplete predecessor leaves it unresolved.
+    #[cfg(feature = "storage")]
+    pub(in crate::capsule_protocol) fn extend_history(
+        &mut self,
+        previous: &Self,
+        base: Option<&String>,
+    ) {
+        if !self.needs_history() && self.checkpoint_transaction_id.as_ref() == base {
+            return;
+        }
+        let mut runs = match &previous.resolved {
+            _ if previous.transaction_id.as_ref() == base => Vec::new(),
+            Some((resolved, runs)) if resolved.as_ref() == base => runs.clone(),
+            None if !previous.needs_history()
+                && previous.checkpoint_transaction_id.as_ref() == base =>
+            {
+                previous.frontier.clone()
+            }
+            _ => return,
+        };
+        runs.extend(self.frontier.last().cloned());
+        self.resolved = Some((base.cloned(), runs));
+    }
+
     /// Append one leaf without reading or rewriting prior Git data.
     pub fn append_linked(
         &self,
@@ -145,6 +173,11 @@ impl CapsuleRefState {
                 "ref head names a checkpoint absent from the repository root",
             ));
         }
+        if let Some((resolved, runs)) = &self.resolved
+            && resolved.as_deref() == base
+        {
+            return Ok(runs.clone());
+        }
         let mut remaining = self.prior.unwrap_or_default() as usize;
         let mut runs = self.frontier.iter().rev().cloned().collect::<Vec<_>>();
         let mut ids = std::collections::BTreeSet::new();
@@ -219,6 +252,18 @@ impl CapsuleRefState {
 
 #[cfg(feature = "storage")]
 impl CapsuleRefHead {
+    /// Carry `previous`'s resolved history into the head that directly follows it.
+    pub(in crate::capsule_protocol) fn following(
+        &self,
+        previous: &CapsuleRefState,
+        root: &RepositoryRoot,
+    ) -> Self {
+        let mut head = self.clone();
+        let base = root.compacted_ref_transactions().get(&self.ref_name);
+        head.committed.extend_history(previous, base);
+        head
+    }
+
     /// Expand only the visible version. Uncommitted and retired versions
     /// cannot keep a missing immutable page on the active read path.
     pub async fn resolve_history(
