@@ -146,6 +146,7 @@ fn native_git_negotiates_exact_commands_packs_and_failure_status() {
         let mut pack_bytes = body.as_slice();
         let request = receive_wire::read_request(&mut pack_bytes).unwrap();
         assert!(request.report_status);
+        assert!(request.sideband);
         assert_eq!(request.updates.len(), refspecs.len());
         for update in &request.updates {
             assert_eq!(update.old, refs.get(&update.name).copied());
@@ -178,7 +179,11 @@ fn native_git_negotiates_exact_commands_packs_and_failure_status() {
                 "deletion-only requests must not carry a pack"
             );
         }
-        receive_wire::report(&mut input, &request.updates, unpack, rejection).unwrap();
+        // A server that is still working sends empty packets before its report.
+        input.write_all(b"0005\x010005\x01").unwrap();
+        let mut report = Vec::new();
+        receive_wire::report(&mut report, &request.updates, unpack, rejection).unwrap();
+        receive_wire::sideband(&mut input, &report).unwrap();
         drop(input);
         let mut stderr = String::new();
         child

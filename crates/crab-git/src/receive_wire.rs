@@ -20,7 +20,7 @@ pub const MAX_COMMAND_BYTES: usize = 1024 * 1024;
 const MAX_PACKET_DATA: usize = 65_516;
 
 const CAPABILITIES: &str =
-    "report-status delete-refs ofs-delta atomic object-format=sha1 agent=crab";
+    "report-status side-band-64k delete-refs ofs-delta atomic object-format=sha1 agent=crab";
 
 /// A complete command section, with the input positioned at the pack boundary.
 #[derive(Debug)]
@@ -29,6 +29,8 @@ pub struct ReceiveRequest {
     pub updates: Vec<RefUpdate>,
     /// Whether the client negotiated per-ref status output.
     pub report_status: bool,
+    /// Whether the client reads the reply from sideband packets.
+    pub sideband: bool,
 }
 
 /// Bounds used while parsing a receive command section.
@@ -90,6 +92,7 @@ pub fn read_request_with_limits(
     let mut request = ReceiveRequest {
         updates: Vec::new(),
         report_status: false,
+        sideband: false,
     };
     let mut total = 0usize;
     let mut records = 0usize;
@@ -160,6 +163,7 @@ pub fn read_request_with_limits(
                 }
                 match capability {
                     "report-status" => request.report_status = true,
+                    "side-band-64k" => request.sideband = true,
                     "delete-refs" | "ofs-delta" | "atomic" | "object-format=sha1" => {}
                     value
                         if value.starts_with("agent=")
@@ -258,6 +262,15 @@ pub fn advertise(writer: &mut impl Write, refs: &BTreeMap<String, ObjectId>) -> 
             format!("{oid} {name}{capabilities}\n").as_bytes(),
             &mut *writer,
         )?;
+    }
+    encode::flush_to_write(writer)?;
+    Ok(())
+}
+
+/// Carry a finished reply to a client that negotiated `side-band-64k`.
+pub fn sideband(writer: &mut impl Write, reply: &[u8]) -> Result<()> {
+    for data in reply.chunks(MAX_PACKET_DATA - 1) {
+        encode::band_to_write(gix_packetline::Channel::Data, data, &mut *writer)?;
     }
     encode::flush_to_write(writer)?;
     Ok(())

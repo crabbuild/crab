@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Arc,
     time::Instant,
 };
 
@@ -15,7 +16,7 @@ use gix_object::Kind;
 use gix_pack::data::entry::Header;
 use sha1::{Digest, Sha1};
 
-use crate::delta;
+use crate::{delta, object_check::Node, pointer_detect::PointerKind};
 
 mod prepared;
 pub(crate) mod scratch;
@@ -24,6 +25,10 @@ pub use scratch::{ScratchAdmission, ScratchError, ScratchSpace};
 use scratch::{ScratchDirectory, ScratchFile};
 
 type Result<T> = std::result::Result<T, IncomingPackError>;
+
+/// Memory for the parsed trees of one incoming pack. Validation reads the
+/// trees beyond it again, so this bounds large pushes without limiting them.
+const MAX_PARSED_TREES: usize = 64 * 1024 * 1024;
 
 /// Resource bounds enforced before accepting incoming objects.
 #[derive(Clone, Copy, Debug)]
@@ -177,6 +182,51 @@ pub struct IncomingObject {
     offset: u64,
     prefix_delta_base: Option<ObjectId>,
     verified_data: Option<Bytes>,
+    /// Supplied by the authorized base lookup instead of the client.
+    pub(crate) base: bool,
+    pub(crate) parsed: Parsed,
+}
+
+/// What parsing an object found while its bytes were at hand.
+#[derive(Clone)]
+pub(crate) enum Parsed {
+    /// It breaks an object rule. Validation parses it again to report which.
+    Invalid,
+    /// A valid tree that did not fit in [`MAX_PARSED_TREES`].
+    Dropped,
+    Retained(Arc<Node>),
+}
+
+/// Parses received objects within one memory allowance.
+struct Parser {
+    plain_blob: Option<Arc<Node>>,
+    room: usize,
+}
+
+impl Parser {
+    fn new() -> Self {
+        Self {
+            plain_blob: None,
+            room: MAX_PARSED_TREES,
+        }
+    }
+
+    fn parse(&mut self, kind: Kind, data: &[u8]) -> Parsed {
+        let Ok(node) = Node::parse(kind, data) else {
+            return Parsed::Invalid;
+        };
+        if kind == Kind::Blob && matches!(node.pointer, PointerKind::NotAPointer) {
+            let shared = self.plain_blob.get_or_insert_with(|| Arc::new(node));
+            return Parsed::Retained(Arc::clone(shared));
+        }
+        if kind == Kind::Tree {
+            let Some(room) = self.room.checked_sub(node.retained_bytes()) else {
+                return Parsed::Dropped;
+            };
+            self.room = room;
+        }
+        Parsed::Retained(Arc::new(node))
+    }
 }
 
 impl std::fmt::Debug for IncomingObject {
@@ -281,6 +331,7 @@ impl IncomingPack {
         let directory = space.directory(space.path(), "crab-generated-")?;
         let mut generated = BTreeMap::new();
         let mut stored = BTreeMap::new();
+        let mut parser = Parser::new();
         let mut decoded_bytes = 0_u64;
         for (kind, data, oid, prefix_delta_base) in objects {
             check(&cancelled)?;
@@ -311,6 +362,8 @@ impl IncomingPack {
                     offset,
                     prefix_delta_base,
                     verified_data,
+                    base: false,
+                    parsed: parser.parse(kind, &data),
                 },
             );
             generated.insert(oid, data);
@@ -391,6 +444,7 @@ struct Quarantine<C> {
     known: HashMap<Base, Resolved>,
     waiting: HashMap<Base, Vec<usize>>,
     ready: VecDeque<usize>,
+    parser: Parser,
     limits: ReceiveLimits,
     inflated_bytes: u64,
     cancelled: C,
@@ -401,6 +455,8 @@ struct Quarantine<C> {
 /// The scratch space must exist on the caller's temporary volume. `lookup` is
 /// called only for unresolved ref-delta bases after in-pack objects are exhausted;
 /// it must enforce repository visibility and its own I/O and allocation bounds.
+/// Validation treats every returned base as proven, so return one only under the
+/// same proof as [`crate::receive_plan::GraphSource::trusted_kinds`].
 /// The returned bytes are independently checked against the requested Git OID.
 /// Call on a blocking worker; `cancelled` is checked between bounded chunks and
 /// delta instructions. The reader and lookup must provide their own I/O deadlines.
@@ -457,6 +513,7 @@ where
         known: HashMap::new(),
         waiting: HashMap::new(),
         ready: VecDeque::new(),
+        parser: Parser::new(),
         limits,
         inflated_bytes: 0,
         cancelled,
@@ -565,6 +622,9 @@ where
                 ));
             }
             let resolved = state.store(object.kind, &object.data, 0)?;
+            if let Some(object) = state.objects.get_mut(oid) {
+                object.base = true;
+            }
             state.wake(Base::Oid(*oid), resolved);
             found = true;
         }
@@ -626,6 +686,8 @@ impl<C: Fn() -> bool> Quarantine<C> {
             offset,
             prefix_delta_base: None,
             verified_data: None,
+            base: false,
+            parsed: self.parser.parse(kind, data),
         };
         self.objects.insert(oid, object.clone());
         Ok(Resolved { object, depth })

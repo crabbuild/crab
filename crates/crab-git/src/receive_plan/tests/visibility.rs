@@ -7,8 +7,11 @@ struct Visibility {
 }
 
 impl GraphSource for Visibility {
-    fn trusted_kind(&mut self, oid: &ObjectId) -> std::result::Result<Option<Kind>, SourceError> {
-        self.source.trusted_kind(oid)
+    fn trusted_kinds(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<Kind>>, SourceError> {
+        self.source.trusted_kinds(oids)
     }
 
     fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError> {
@@ -21,9 +24,35 @@ impl VisibilitySource for Visibility {
         self.prior
     }
 
-    fn in_prior_closure(&mut self, oid: &ObjectId) -> std::result::Result<bool, SourceError> {
-        Ok(self.members.contains(oid))
+    fn in_prior_closure(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<bool>, SourceError> {
+        Ok(oids.iter().map(|oid| self.members.contains(oid)).collect())
     }
+}
+
+/// Plan without what a validation would have learned.
+fn plan_visibility_with_commits<R: Received>(
+    incoming: &R,
+    new: ObjectId,
+    source: &mut Visibility,
+    limits: GraphLimits,
+    cancelled: impl Fn() -> bool,
+    observe: Option<&mut CommitObserver<'_>>,
+) -> Result<RefVisibility> {
+    let mut graph = ReceivedGraph::new(incoming);
+    super::plan_visibility_with_commits(&mut graph, new, source, limits, cancelled, observe)
+}
+
+fn plan_visibility<R: Received>(
+    incoming: &R,
+    new: ObjectId,
+    source: &mut Visibility,
+    limits: GraphLimits,
+    cancelled: impl Fn() -> bool,
+) -> Result<RefVisibility> {
+    plan_visibility_with_commits(incoming, new, source, limits, cancelled, None)
 }
 
 fn sorted(objects: impl IntoIterator<Item = ObjectId>) -> Vec<ObjectId> {
@@ -103,7 +132,7 @@ fn rewrite_expands_shared_subtrees_without_retaining_old_history_or_unrelated_vi
         source: Source {
             objects,
             trusted: true,
-            reads: Vec::new(),
+            ..Source::default()
         },
         prior: Some(old),
         members: HashSet::from([old, old_root, subtree_oid, shared, removed]),
@@ -365,11 +394,9 @@ fn streamed_structure_refuses_to_feed_commit_observers() {
 }
 
 #[test]
-fn received_frontier_stops_at_committed_commits_without_reading_them() {
-    let (mut source, old, root) = base();
-    let side_body = commit(root, &[], "side");
-    let side = object_id(Kind::Commit, &side_body);
-    source.objects.insert(side, (Kind::Commit, side_body));
+fn received_frontier_stops_at_committed_commits() {
+    let (_, old, root) = base();
+    let side = object_id(Kind::Commit, &commit(root, &[], "side"));
     let first_body = commit(root, &[old], "first");
     let first = object_id(Kind::Commit, &first_body);
     let merge_body = commit(root, &[first, side], "merge");
@@ -387,13 +414,178 @@ fn received_frontier_stops_at_committed_commits_without_reading_them() {
         (old, BTreeSet::from([old])),
     ] {
         assert_eq!(
-            received_frontier(&incoming, tip, &mut source, graph_limits(), || false).unwrap(),
+            ReceivedGraph::new(&incoming).frontier(tip).unwrap(),
             expected,
             "{tip}"
         );
     }
-    assert!(
-        source.reads.is_empty(),
-        "the frontier is found from received objects alone"
+}
+
+#[test]
+fn received_objects_that_the_old_branch_already_reaches_are_not_added() {
+    let (source, old, root) = base();
+    let mut source = Visibility {
+        source,
+        prior: Some(old),
+        members: HashSet::from([old, root]),
+    };
+    let blob = object_id(Kind::Blob, b"new");
+    let files = tree(&[("100644", b"file", blob)]);
+    let files_oid = object_id(Kind::Tree, &files);
+    let first = commit(files_oid, &[old], "add");
+    let first_oid = object_id(Kind::Commit, &first);
+    let revert = commit(root, &[first_oid], "revert");
+    let new = object_id(Kind::Commit, &revert);
+    let incoming = incoming(&[
+        (Kind::Tree, Vec::new()),
+        (Kind::Blob, b"new".to_vec()),
+        (Kind::Tree, files),
+        (Kind::Commit, first),
+        (Kind::Commit, revert),
+    ]);
+    assert_eq!(
+        plan_visibility(&incoming, new, &mut source, graph_limits(), || false).unwrap(),
+        RefVisibility::Additive {
+            base: old,
+            added: sorted([blob, files_oid, first_oid, new])
+        }
     );
+}
+
+#[test]
+fn refs_that_share_received_directories_each_get_their_complete_closure() {
+    let kept = object_id(Kind::Blob, b"kept");
+    let old_directory = tree(&[("100644", b"kept", kept)]);
+    let old_directory_oid = object_id(Kind::Tree, &old_directory);
+    let old_root = tree(&[("40000", b"src", old_directory_oid)]);
+    let old_root_oid = object_id(Kind::Tree, &old_root);
+    let old_body = commit(old_root_oid, &[], "old");
+    let old = object_id(Kind::Commit, &old_body);
+    let added = object_id(Kind::Blob, b"added");
+    let directory = tree(&[("100644", b"added", added), ("100644", b"kept", kept)]);
+    let directory_oid = object_id(Kind::Tree, &directory);
+    let root = tree(&[("40000", b"src", directory_oid)]);
+    let root_oid = object_id(Kind::Tree, &root);
+    let next = commit(root_oid, &[old], "next");
+    let next_oid = object_id(Kind::Commit, &next);
+    let copy = commit(root_oid, &[], "copy");
+    let copy_oid = object_id(Kind::Commit, &copy);
+    let tag_body = tag(directory_oid, Kind::Tree, "files");
+    let tagged = object_id(Kind::Tag, &tag_body);
+    let mut source = Visibility {
+        source: Source {
+            objects: HashMap::from([
+                (kept, (Kind::Blob, b"kept".to_vec())),
+                (old_directory_oid, (Kind::Tree, old_directory)),
+                (old_root_oid, (Kind::Tree, old_root)),
+                (old, (Kind::Commit, old_body)),
+            ]),
+            trusted: true,
+            ..Source::default()
+        },
+        prior: None,
+        members: HashSet::new(),
+    };
+    let incoming = incoming(&[
+        (Kind::Blob, b"added".to_vec()),
+        (Kind::Tree, directory),
+        (Kind::Tree, root),
+        (Kind::Commit, next),
+        (Kind::Commit, copy),
+        (Kind::Tag, tag_body),
+    ]);
+    // Validation learns that both new trees hold what the old ones do.
+    let mut graph = ReceivedGraph::new(&incoming);
+    super::super::validate(
+        &mut graph,
+        &BTreeMap::from([("refs/heads/main".to_owned(), old)]),
+        &[
+            update("refs/heads/main", Some(old), Some(next_oid)),
+            update("refs/heads/copy", None, Some(copy_oid)),
+            update("refs/tags/files", None, Some(tagged)),
+        ],
+        policy,
+        &mut source,
+        graph_limits(),
+        || false,
+    )
+    .unwrap();
+    let content = [added, kept, directory_oid];
+    let everything = [old, old_root_oid, old_directory_oid, root_oid, next_oid];
+    for (tip, objects) in [
+        (
+            copy_oid,
+            sorted(content.into_iter().chain([root_oid, copy_oid])),
+        ),
+        (next_oid, sorted(content.into_iter().chain(everything))),
+        (tagged, sorted(content.into_iter().chain([tagged]))),
+    ] {
+        let plan = super::plan_visibility(&mut graph, tip, &mut source, graph_limits(), || false);
+        assert_eq!(plan.unwrap(), RefVisibility::Replacement { objects });
+    }
+    source.prior = Some(old);
+    source.members = HashSet::from([old, old_root_oid, old_directory_oid, kept]);
+    assert_eq!(
+        super::plan_visibility(&mut graph, next_oid, &mut source, graph_limits(), || false)
+            .unwrap(),
+        RefVisibility::Additive {
+            base: old,
+            added: sorted([added, directory_oid, root_oid, next_oid])
+        }
+    );
+}
+
+#[test]
+fn a_ref_that_named_a_tree_keeps_its_closure_when_a_commit_holds_that_tree() {
+    let (source, _, root) = base();
+    let mut source = Visibility {
+        source,
+        prior: Some(root),
+        members: HashSet::from([root]),
+    };
+    let body = commit(root, &[], "new");
+    let new = object_id(Kind::Commit, &body);
+    let incoming = incoming(&[(Kind::Commit, body)]);
+    assert_eq!(
+        plan_visibility(&incoming, new, &mut source, graph_limits(), || false).unwrap(),
+        RefVisibility::Additive {
+            base: root,
+            added: vec![new]
+        }
+    );
+}
+
+#[test]
+fn new_commits_are_observed_once_from_the_newest_even_when_history_is_rewritten() {
+    let (source, old, root) = base();
+    let mut bodies = Vec::new();
+    let mut new_commit = |parents: &[ObjectId], message: &str| {
+        let body = commit(root, parents, message);
+        let oid = object_id(Kind::Commit, &body);
+        bodies.push((Kind::Commit, body));
+        oid
+    };
+    let first = new_commit(&[], "first");
+    let left = new_commit(&[first], "left");
+    let right = new_commit(&[first], "right");
+    let merge = new_commit(&[left, right], "merge");
+    let mut source = Visibility {
+        source,
+        prior: Some(old),
+        members: HashSet::from([old, root]),
+    };
+    let mut observed = Vec::new();
+    let plan = plan_visibility_with_commits(
+        &incoming(&bodies),
+        merge,
+        &mut source,
+        graph_limits(),
+        || false,
+        Some(&mut |oid, _| {
+            observed.push(oid);
+            Ok(())
+        }),
+    );
+    assert!(matches!(plan, Ok(RefVisibility::Replacement { .. })));
+    assert_eq!(observed, [merge, left, right, first]);
 }

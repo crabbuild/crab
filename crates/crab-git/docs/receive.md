@@ -153,10 +153,21 @@ reporting a ref rejection.
 Shallow pushes, certificates, sidebands and push options
 are not advertised. Framing alone does not enable HTTP push.
 
-`receive_plan::GraphSource` supplies committed objects and an optional trusted
-kind. A trusted kind must come from a generation-bound proof of the object's
+`receive_plan::GraphSource` supplies committed objects and says which of them are
+proven. A trusted kind must come from a generation-bound proof of the object's
 complete closure; pack/locator presence alone does not suffice. Without that proof,
-validation traverses the object.
+validation traverses the object. Quarantine's base lookup needs the same proof,
+because validation treats every returned base as proven.
+
+`receive_plan::ReceivedGraph` keeps each parsed object and each answer for one
+received pack. Pass the same value to `validate` and then to the visibility
+planners. Its answers hold only for the pinned source that gave them.
+
+| How the work stays proportional to the push | Effect |
+| --- | --- |
+| A received tree is compared with the tree it replaces | Only changed entries need a check |
+| The source answers questions in batches | One level of the graph needs one lookup |
+| Connectivity is checked last | A push that breaks several rules may name another rule first |
 
 The planner checks every incoming object, supports
 raw-byte tree names and external gitlinks, and rejects malformed/sortedness/mode

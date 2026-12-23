@@ -1,43 +1,44 @@
 //! Objects received with one ref batch, read by validation before the repository.
 //!
-//! A pushed pack is quarantined as bytes that validation parses. A fetched pack
-//! can instead be parsed once while it streams, retaining only structure, so
-//! validation and visibility planning need neither its bytes nor local files.
+//! The receiver parses each object once, while its bytes are at hand. A pushed
+//! pack stays quarantined on local disk. A fetched pack can retain structure
+//! alone, so validation and visibility planning need neither its bytes nor
+//! local files.
 
 use super::*;
+use crate::incoming_pack::Parsed;
 
 /// Objects validation reads before the committed repository source.
 ///
-/// Sealed: [`IncomingPack`] supplies quarantined bytes and [`VerifiedObjects`]
+/// Sealed: [`IncomingPack`] supplies a quarantined pack and [`VerifiedObjects`]
 /// supplies structure parsed while a fetched pack streamed.
 pub trait Received: private::Sealed {
-    /// Identity and kind of every received object.
-    fn objects(&self) -> impl Iterator<Item = (ObjectId, Kind)> + '_;
+    /// Every received object, in a stable order.
+    fn objects(&self) -> impl Iterator<Item = (ObjectId, ReceivedEntry)> + '_;
 
-    /// Decoded size of a received object.
-    fn size(&self, oid: &ObjectId) -> Option<usize>;
+    fn get(&self, oid: &ObjectId) -> Option<ReceivedEntry>;
 
-    /// A received object; `None` defers to the repository source.
+    /// Require that a received object passes the receive rules and return its pointer.
+    fn check(&self, oid: &ObjectId) -> Result<PointerKind>;
+
+    /// Structure of a received object that passes the receive rules.
     fn load(&self, oid: &ObjectId) -> Result<Option<ReceivedObject>>;
+
+    /// Bytes of a received object, if the receiver kept them.
+    fn read(&self, oid: &ObjectId) -> Result<Option<BaseObject>>;
+}
+
+/// Facts the receiver verified about one object.
+#[derive(Clone, Copy)]
+pub struct ReceivedEntry {
+    pub kind: Kind,
+    pub size: usize,
+    /// The authorized repository lookup supplied this object as a delta base.
+    pub base: bool,
 }
 
 /// One received object as validation consumes it.
-pub struct ReceivedObject(Inner);
-
-pub(super) enum Inner {
-    Bytes(BaseObject),
-    Verified {
-        node: Node,
-        size: usize,
-        pointer: PointerKind,
-    },
-}
-
-impl ReceivedObject {
-    pub(super) fn into_inner(self) -> Inner {
-        self.0
-    }
-}
+pub struct ReceivedObject(pub(super) Arc<Node>);
 
 mod private {
     pub trait Sealed {}
@@ -47,20 +48,64 @@ mod private {
     impl Sealed for super::VerifiedObjects {}
 }
 
+impl From<&crate::incoming_pack::IncomingObject> for ReceivedEntry {
+    fn from(object: &crate::incoming_pack::IncomingObject) -> Self {
+        Self {
+            kind: object.kind,
+            size: object.size,
+            base: object.base,
+        }
+    }
+}
+
 impl Received for IncomingPack {
-    fn objects(&self) -> impl Iterator<Item = (ObjectId, Kind)> + '_ {
-        IncomingPack::objects(self).map(|object| (object.oid, object.kind))
+    fn objects(&self) -> impl Iterator<Item = (ObjectId, ReceivedEntry)> + '_ {
+        IncomingPack::objects(self).map(|object| (object.oid, object.into()))
     }
 
-    fn size(&self, oid: &ObjectId) -> Option<usize> {
-        self.object(oid).map(|object| object.size)
+    fn get(&self, oid: &ObjectId) -> Option<ReceivedEntry> {
+        self.object(oid).map(ReceivedEntry::from)
+    }
+
+    fn check(&self, oid: &ObjectId) -> Result<PointerKind> {
+        if let Some(Parsed::Dropped) = self.object(oid).map(|object| &object.parsed) {
+            return Ok(PointerKind::NotAPointer);
+        }
+        let object = Received::load(self, oid)?.ok_or(ReceivePlanError::Missing { oid: *oid })?;
+        Ok(object.0.pointer.clone())
     }
 
     fn load(&self, oid: &ObjectId) -> Result<Option<ReceivedObject>> {
-        Ok(self
-            .read_object(oid)?
-            .map(|object| ReceivedObject(Inner::Bytes(object))))
+        if let Some(Parsed::Retained(node)) = self.object(oid).map(|object| &object.parsed) {
+            return Ok(Some(ReceivedObject(Arc::clone(node))));
+        }
+        self.read_object(oid)?
+            .map(|object| parse(*oid, &object).map(|node| ReceivedObject(Arc::new(node))))
+            .transpose()
     }
+
+    fn read(&self, oid: &ObjectId) -> Result<Option<BaseObject>> {
+        self.read_object(oid)?
+            .map(|object| verify(*oid, &object).map(|()| object))
+            .transpose()
+    }
+}
+
+/// Require that bytes read again still have the identity they were asked for by.
+pub(super) fn verify(oid: ObjectId, object: &BaseObject) -> Result<()> {
+    if crate::incoming_pack::object_id(object.kind, &object.data) == oid {
+        return Ok(());
+    }
+    Err(ReceivePlanError::Invalid {
+        oid,
+        reason: "object identity mismatch",
+    })
+}
+
+pub(super) fn parse(oid: ObjectId, object: &BaseObject) -> Result<Node> {
+    verify(oid, object)?;
+    Node::parse(object.kind, &object.data)
+        .map_err(|violation| ReceivePlanError::violation(oid, violation))
 }
 
 /// Structure of a fetched pack's objects, parsed once with the receive rules.
@@ -75,9 +120,8 @@ pub struct VerifiedObjects {
 }
 
 struct Verified {
-    node: Node,
+    node: Arc<Node>,
     size: usize,
-    pointer: PointerKind,
 }
 
 impl VerifiedObjects {
@@ -96,32 +140,18 @@ impl VerifiedObjects {
         if self.objects.contains_key(&oid) {
             return Ok(());
         }
-        let structure = crate::object_check::inspect(kind, data, true)
+        let node = Node::parse(kind, data)
             .map_err(|violation| ReceivePlanError::violation(oid, violation))?;
         self.steps = self
             .steps
-            .checked_add(1 + structure.entries.len())
+            .checked_add(1 + node.entry_count())
             .filter(|steps| *steps <= self.max_steps)
             .ok_or(ReceivePlanError::Limit("graph steps"))?;
-        let node = Node {
-            kind,
-            links: structure.links,
-            tree: structure
-                .entries
-                .into_iter()
-                .map(|entry| TreeEntry {
-                    name: entry.name.to_vec(),
-                    oid: entry.oid,
-                    mode: entry.mode,
-                })
-                .collect(),
-        };
         self.objects.insert(
             oid,
             Verified {
-                node,
+                node: Arc::new(node),
                 size: data.len(),
-                pointer: structure.pointer,
             },
         );
         Ok(())
@@ -139,24 +169,42 @@ impl VerifiedObjects {
     }
 }
 
+impl From<&Verified> for ReceivedEntry {
+    fn from(verified: &Verified) -> Self {
+        Self {
+            kind: verified.node.kind,
+            size: verified.size,
+            base: false,
+        }
+    }
+}
+
 impl Received for VerifiedObjects {
-    fn objects(&self) -> impl Iterator<Item = (ObjectId, Kind)> + '_ {
+    fn objects(&self) -> impl Iterator<Item = (ObjectId, ReceivedEntry)> + '_ {
         self.objects
             .iter()
-            .map(|(oid, verified)| (*oid, verified.node.kind))
+            .map(|(oid, verified)| (*oid, verified.into()))
     }
 
-    fn size(&self, oid: &ObjectId) -> Option<usize> {
-        self.objects.get(oid).map(|verified| verified.size)
+    fn get(&self, oid: &ObjectId) -> Option<ReceivedEntry> {
+        self.objects.get(oid).map(ReceivedEntry::from)
+    }
+
+    fn check(&self, oid: &ObjectId) -> Result<PointerKind> {
+        self.objects
+            .get(oid)
+            .map(|verified| verified.node.pointer.clone())
+            .ok_or(ReceivePlanError::Missing { oid: *oid })
     }
 
     fn load(&self, oid: &ObjectId) -> Result<Option<ReceivedObject>> {
-        Ok(self.objects.get(oid).map(|verified| {
-            ReceivedObject(Inner::Verified {
-                node: verified.node.clone(),
-                size: verified.size,
-                pointer: verified.pointer.clone(),
-            })
-        }))
+        Ok(self
+            .objects
+            .get(oid)
+            .map(|verified| ReceivedObject(Arc::clone(&verified.node))))
+    }
+
+    fn read(&self, _oid: &ObjectId) -> Result<Option<BaseObject>> {
+        Ok(None)
     }
 }

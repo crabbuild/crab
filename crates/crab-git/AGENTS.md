@@ -11,7 +11,7 @@ Owns Git discovery, refs, pointers, packs, and bounded protocol mechanics. Trans
 
 1. `crates/crab-git/src/lib.rs` — public mechanics and optional facade.
 2. `crates/crab-git/src/discover.rs` — `discover_git_dir_from / resolve_common_dir`: Git directory and common-directory discovery.
-3. `crates/crab-git/src/receive_plan/mod.rs` — `validate / GraphSource`: ref comparisons and graph validation.
+3. `crates/crab-git/src/receive_plan/mod.rs` — `validate / GraphSource`: ref comparisons and policy. `receive_plan/graph.rs` checks received objects and their links.
 4. `crates/crab-git/src/pack.rs` — `verify_pack_sha1 / install_pack_file_from_path`: pack/index integrity and installation.
 5. `crates/crab-git/src/refname.rs` — `validate_push_refname / validate_ref_namespace`: individual names versus final namespace validation.
 
@@ -35,6 +35,8 @@ Trace one path: `crates/crab-server/src/git/receive/validate.rs` → `validate` 
   Source: `crates/crab-git/src/refname.rs`.
 - A receive plan is not publication authority: callers supply policy, verify pointer dependencies, and recheck the captured base under writer leases.
   Source: `crates/crab-git/src/receive_plan/mod.rs`.
+- `GraphSource::trusted_kinds` and quarantine's base lookup answer only for objects whose complete closure is proven visible. Validation skips everything below them, so presence in a pack or locator is never enough.
+  Source: `crates/crab-git/src/receive_plan/graph.rs`.
 - Import, receive and the CLI push share one object rule set; change it only in `object_check`, or one publisher accepts objects another rejects. Pack installation verifies identities only; Git's own fsck severities differ from these rules.
   Sources: `crates/crab-git/src/object_check.rs`, `crates/crab-git/src/import_graph.rs`, `crates/crab-git/src/receive_plan/mod.rs` (`check_object`).
 - Read `GIT_DIR` with `var_os`; an explicit OS path must not disappear because

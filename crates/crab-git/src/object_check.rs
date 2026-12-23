@@ -1,5 +1,7 @@
 //! Structural Git object rules shared by receive validation and streamed imports.
 
+use std::cmp::Ordering;
+
 use bstr::ByteSlice;
 use gix_hash::ObjectId;
 use gix_object::Kind;
@@ -15,21 +17,130 @@ pub(crate) enum Violation {
     TagName(gix_validate::tag::name::Error),
 }
 
-/// One tree entry borrowed from the inspected object bytes.
+/// One entry of a valid tree.
+#[derive(Clone, Copy)]
 pub(crate) struct TreeEntryRef<'a> {
     pub(crate) name: &'a [u8],
     pub(crate) oid: ObjectId,
     pub(crate) mode: u16,
 }
 
+impl TreeEntryRef<'_> {
+    pub(crate) fn is_tree(&self) -> bool {
+        self.mode == 0o040000
+    }
+
+    /// The object this entry adds to a closure. A gitlink adds none.
+    pub(crate) fn link(&self) -> Option<(ObjectId, Kind)> {
+        match self.mode {
+            0o160000 => None,
+            0o040000 => Some((self.oid, Kind::Tree)),
+            _ => Some((self.oid, Kind::Blob)),
+        }
+    }
+
+    /// Git's tree order, which compares a directory as if its name ended in `/`.
+    pub(crate) fn order(&self, other: &Self) -> Ordering {
+        let common = self.name.len().min(other.name.len());
+        let next = |entry: &Self| {
+            let end = entry.is_tree().then_some(b'/');
+            entry.name.get(common).copied().or(end)
+        };
+        self.name[..common]
+            .cmp(&other.name[..common])
+            .then_with(|| next(self).cmp(&next(other)))
+    }
+}
+
+/// Entries of one valid tree in Git order.
+///
+/// Histories hold millions of entries, so the names of a tree share one buffer.
+#[derive(Default)]
+pub(crate) struct TreeEntries {
+    names: Vec<u8>,
+    entries: Vec<PackedEntry>,
+}
+
+struct PackedEntry {
+    name_end: usize,
+    oid: ObjectId,
+    mode: u16,
+}
+
+impl TreeEntries {
+    fn push(&mut self, entry: TreeEntryRef<'_>) {
+        self.names.extend_from_slice(entry.name);
+        self.entries.push(PackedEntry {
+            name_end: self.names.len(),
+            oid: entry.oid,
+            mode: entry.mode,
+        });
+    }
+
+    fn iter(&self) -> impl Iterator<Item = TreeEntryRef<'_>> {
+        let mut start = 0;
+        self.entries.iter().map(move |entry| {
+            let name = &self.names[start..entry.name_end];
+            start = entry.name_end;
+            TreeEntryRef {
+                name,
+                oid: entry.oid,
+                mode: entry.mode,
+            }
+        })
+    }
+}
+
+/// What graph checks need from one valid object once its bytes are gone.
+pub(crate) struct Node {
+    pub(crate) kind: Kind,
+    pub(crate) pointer: PointerKind,
+    links: Vec<(ObjectId, Kind)>,
+    entries: TreeEntries,
+}
+
+impl Node {
+    pub(crate) fn parse(kind: Kind, data: &[u8]) -> Result<Self, Violation> {
+        let structure = inspect(kind, data, true)?;
+        Ok(Self {
+            kind,
+            pointer: structure.pointer,
+            links: structure.links,
+            entries: structure.entries,
+        })
+    }
+
+    /// Outgoing closure links with the kind each target must have.
+    pub(crate) fn links(&self) -> impl Iterator<Item = (ObjectId, Kind)> + '_ {
+        let entries = self.entries.iter().filter_map(|entry| entry.link());
+        self.links.iter().copied().chain(entries)
+    }
+
+    /// Entries of a tree in Git order. Other kinds have none.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = TreeEntryRef<'_>> {
+        self.entries.iter()
+    }
+
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.entries.len()
+    }
+
+    /// Approximate memory that retaining this object takes.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.links.capacity() * size_of::<(ObjectId, Kind)>()
+            + self.entries.names.capacity()
+            + self.entries.entries.capacity() * size_of::<PackedEntry>()
+    }
+}
+
 /// Graph-relevant content of one valid object.
 pub(crate) struct Structure<'a> {
-    /// Outgoing closure links with the kind each target must have.
+    /// Outgoing closure links with the kind each target must have. A tree whose
+    /// entries were collected links through those instead.
     pub(crate) links: Vec<(ObjectId, Kind)>,
     /// Tree entries, collected only when requested.
-    pub(crate) entries: Vec<TreeEntryRef<'a>>,
-    /// Number of tree entries, including uncollected ones.
-    pub(crate) entry_count: usize,
+    pub(crate) entries: TreeEntries,
     /// Commit message bytes for commit observers.
     pub(crate) message: Option<&'a [u8]>,
     pub(crate) pointer: PointerKind,
@@ -45,8 +156,7 @@ pub(crate) fn inspect(
 ) -> Result<Structure<'_>, Violation> {
     let mut structure = Structure {
         links: Vec::new(),
-        entries: Vec::new(),
-        entry_count: 0,
+        entries: TreeEntries::default(),
         message: None,
         pointer: PointerKind::NotAPointer,
     };
@@ -76,7 +186,12 @@ pub(crate) fn inspect(
         Kind::Tree => {
             let mut previous = None;
             let mut file_prefixes: Vec<&[u8]> = Vec::new();
-            structure.links.reserve((data.len() / 32).min(256));
+            if collect_entries {
+                structure.entries.entries.reserve(data.len() / 40);
+                structure.entries.names.reserve(data.len() / 4);
+            } else {
+                structure.links.reserve((data.len() / 32).min(256));
+            }
             for entry in gix_object::TreeRefIter::from_bytes(data, gix_hash::Kind::Sha1) {
                 let entry = entry.map_err(Violation::Parse)?;
                 let name = entry.filename.as_bytes();
@@ -116,16 +231,14 @@ pub(crate) fn inspect(
                 if target.is_null() {
                     return Err(Violation::Invalid("null tree entry"));
                 }
-                if let Some(kind) = linked {
-                    structure.links.push((target, kind));
-                }
-                structure.entry_count += 1;
                 if collect_entries {
                     structure.entries.push(TreeEntryRef {
-                        name: entry.filename.as_bytes(),
+                        name,
                         oid: target,
                         mode: entry.mode.value(),
                     });
+                } else if let Some(kind) = linked {
+                    structure.links.push((target, kind));
                 }
                 previous = Some(entry);
             }
