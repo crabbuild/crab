@@ -4417,6 +4417,107 @@ body:has([data-discussion-filter]) {
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
 }
+.field-required {
+  margin-left: --spacing(0.5);
+  color: var(--destructive);
+}
+/* Issue forms: label, prompt and control read as one tight unit; fields
+   are separated by a larger rhythm so each answer stands on its own. */
+.issue-form {
+  display: grid;
+  gap: --spacing(7);
+}
+.issue-form-field {
+  display: grid;
+  gap: --spacing(2);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.issue-form-label {
+  padding: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1.4;
+}
+fieldset.issue-form-field > .issue-form-label {
+  margin-bottom: --spacing(2);
+}
+.issue-form-help {
+  margin-top: --spacing(-1);
+  color: var(--muted-foreground);
+}
+.issue-form-help .discussion-markdown,
+.issue-form-option .discussion-markdown {
+  padding: 0;
+  font-size: var(--text-caption);
+  line-height: 1.5;
+}
+.issue-form-help .discussion-markdown p {
+  margin-bottom: --spacing(1);
+}
+.issue-form-help .discussion-markdown > :last-child,
+.issue-form-option .discussion-markdown > :last-child,
+.issue-form-note .discussion-markdown > :last-child {
+  margin-bottom: 0;
+}
+.issue-form-option .discussion-markdown {
+  font-size: var(--text-sm);
+}
+.issue-form-note .discussion-markdown {
+  padding: --spacing(3) --spacing(4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: color-mix(in oklab, var(--muted) 45%, transparent);
+}
+.issue-form-options {
+  display: grid;
+  gap: --spacing(2.5);
+}
+.issue-form-option {
+  display: flex;
+  align-items: flex-start;
+  gap: --spacing(2.5);
+}
+.issue-form-option > [role="checkbox"] {
+  margin-top: 3px;
+}
+.issue-form-option > label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: --spacing(2);
+  min-width: 0;
+}
+.issue-form-option-required {
+  font-size: var(--text-xs);
+  color: var(--muted-foreground);
+}
+.issue-form-code textarea {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  line-height: 1.6;
+  resize: vertical;
+}
+.issue-form-code-hint {
+  margin: --spacing(1.5) 0 0;
+  font-size: var(--text-xs);
+  color: var(--muted-foreground);
+}
+.issue-form-code-hint code {
+  font-family: var(--font-mono);
+  color: var(--foreground);
+  background: var(--muted);
+  border-radius: var(--radius-sm);
+  padding: 0 --spacing(1);
+}
+.issue-form-missing {
+  margin: 0 --spacing(2) 0 0;
+  font-size: var(--text-caption);
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
 .creation-metadata section {
   padding-bottom: --spacing(5);
 }

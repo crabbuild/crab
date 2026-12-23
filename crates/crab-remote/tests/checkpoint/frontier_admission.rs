@@ -40,52 +40,17 @@ async fn checkpointed_ref_heads_do_not_repeat_body_gets() {
 
 async fn straddling_frontier() -> (StoreLayout<Store>, Arc<Observations>) {
     let (layout, observations) = empty_fixture().await;
-    let name = "refs/tags/changing";
     let mut previous = None;
     let mut captured = None;
     for version in 0..4 {
-        let root = crab_write::capsule_protocol::open_root(&layout)
-            .await
-            .unwrap();
-        let (oid, pack) = blob_pack(format!("version {version}").as_bytes());
-        let transaction = CapsuleTransaction::new(
-            root.record().digest(),
-            vec![CapsuleRefEdit::new(
-                name,
-                previous.clone(),
-                Some(oid.clone()),
-                None,
-            )],
-        )
-        .unwrap();
-        let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
-            name.to_owned(),
-            GitVisibilityEdit::from_replacement_objects(
-                previous.clone(),
-                oid.clone(),
-                vec![oid.clone()],
-            ),
-        )]))
-        .unwrap();
-        let capsule = Capsule::build(
-            &transaction,
-            vec![pack],
-            vec![CapsuleSection::new(
-                CapsuleSectionKind::VisibilityDelta,
-                visibility.encode().unwrap(),
-            )],
-        )
-        .unwrap();
-        crab_write::capsule_protocol::publish(&layout, root, &transaction, capsule)
-            .await
-            .unwrap();
-        previous = Some(oid);
+        let pack = blob_pack(format!("version {version}").as_bytes());
+        previous = advance_tag(&layout, "changing", previous, pack).await;
         if version == 1 {
             captured = Some(view(&layout).await);
         }
     }
-    // The fourth publication rolls all four transactions into one run before
-    // the older capture checkpoints only the first two transactions.
+    // The fourth publication pages the first three transactions into its own run
+    // before the older capture checkpoints only the first two of them.
     crab_remote::checkpoint::publish_capsule_checkpoint_from_view(
         &layout,
         &captured.unwrap(),
@@ -182,6 +147,28 @@ async fn below_threshold_checkpoint_keeps_immutable_metadata_cold() {
                 && !request.location.contains("/v2/checkpoints/")
         }),
         "below-threshold admission needs only the captured root and ref heads"
+    );
+}
+
+#[tokio::test]
+async fn due_backlog_inside_one_tagged_run_requires_the_format_upgrade() {
+    let layout = tagged_repository().await;
+    let error = crab_remote::checkpoint::publish_capsule_checkpoint(
+        &layout,
+        32,
+        LIMIT,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crab_remote::checkpoint::CheckpointError::Metadata(
+                crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired { .. }
+            )
+        ),
+        "one run can hold a whole due backlog: {error:?}"
     );
 }
 

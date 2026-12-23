@@ -1215,6 +1215,10 @@ async fn linked_frontier_bytes_trigger_checkpoint_before_the_count_window() {
         cancel.clone(),
         Metrics::new().unwrap(),
     );
+    let blocked = Arc::clone(&coordinator.checkpoints.physical_permits)
+        .acquire_owned()
+        .await
+        .unwrap();
     for index in 0..40 {
         coordinated_put(
             &coordinator,
@@ -1267,6 +1271,14 @@ async fn linked_frontier_bytes_trigger_checkpoint_before_the_count_window() {
         before.capsule_run_sources()
     );
     assert_eq!(after.ref_capsule_count("refs/heads/main"), 1);
+
+    // The write kept every pack. Its checkpoint queued their merge instead.
+    drop(blocked);
+    coordinator.checkpoints.wait_idle().await;
+    let root = crab_metadata::capsule_protocol::load_root(&repository.layout)
+        .await
+        .unwrap();
+    assert!(root.record().root().checkpoint().unwrap().pack_count() < 40);
     assert_eq!(
         read(&repository, Arc::clone(&runtime), &cancel, "object-0").await,
         Bytes::from_static(b"before")

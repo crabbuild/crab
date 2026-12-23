@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
-    Capsule, CapsuleGitPack, CapsuleRefEdit, CapsuleSection, CapsuleSectionKind,
-    CapsuleTransaction, CapsuleVisibilityDelta,
+    Capsule, CapsuleGitPack, CapsulePointer, CapsuleRefEdit, CapsuleRefHead, CapsuleRun,
+    CapsuleSection, CapsuleSectionKind, CapsuleTransaction, CapsuleVisibilityDelta, RootRecord,
+    capsule_ref_name_key,
 };
 use crab_metadata::git_visibility::GitVisibilityEdit;
 use crab_read::capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryView};
@@ -78,6 +79,7 @@ async fn maintenance_reuses_committed_checkpoint_without_reloading_authority() {
         &layout,
         1,
         LIMIT,
+        u64::MAX,
         &CancellationToken::new(),
     )
     .await
@@ -108,6 +110,7 @@ async fn checkpoint_receipt_avoids_checkpoint_reload_under_the_same_scratch_limi
         &layout,
         1,
         LIMIT,
+        u64::MAX,
         &CancellationToken::new(),
     )
     .await
@@ -123,6 +126,10 @@ async fn checkpoint_receipt_avoids_checkpoint_reload_under_the_same_scratch_limi
     // Enough to enter maintenance, but too little for two source members. Both
     // paths must defer identical physical work without changing the root.
     let scratch = 32 * 1024 * 1024 + 1;
+    assert!(
+        !crab_remote::checkpoint::maintenance_is_due(&checkpoint, LIMIT, scratch).unwrap(),
+        "callers must not schedule work that cannot fit"
+    );
     observations.0.lock().unwrap().clear();
     let warm = crab_remote::checkpoint::repack_capsule_checkpoint_from_receipt_with_scratch_limit(
         &layout,
@@ -180,6 +187,7 @@ async fn checkpoint_receipt_rejects_another_root_before_storage_io() {
         &layout,
         1,
         LIMIT,
+        u64::MAX,
         &CancellationToken::new(),
     )
     .await
@@ -192,6 +200,7 @@ async fn checkpoint_receipt_rejects_another_root_before_storage_io() {
         &layout,
         1,
         LIMIT,
+        u64::MAX,
         &CancellationToken::new(),
     )
     .await
@@ -221,19 +230,22 @@ async fn retained_checkpoint_physical_publication_preserves_exact_refs_and_visib
         &layout,
         1,
         LIMIT,
+        u64::MAX,
         &CancellationToken::new(),
     )
     .await
     .unwrap()
     .committed
     .unwrap();
+    let scratch = 64 * 1024 * 1024;
+    assert!(crab_remote::checkpoint::maintenance_is_due(&checkpoint, LIMIT, scratch).unwrap());
     observations.0.lock().unwrap().clear();
     let work = crab_remote::checkpoint::repack_capsule_checkpoint_from_receipt_with_scratch_limit(
         &layout,
         root,
         checkpoint,
         LIMIT,
-        64 * 1024 * 1024,
+        scratch,
         &CancellationToken::new(),
     )
     .await
@@ -539,7 +551,7 @@ async fn cancelled_physical_maintenance_keeps_its_completed_logical_publication(
 }
 
 #[tokio::test]
-async fn compacted_frontier_uses_resident_indexes_and_verifies_payloads() {
+async fn frontier_uses_resident_indexes_and_verifies_payloads() {
     use object_store::ObjectStoreExt;
     let (layout, observations) = empty_fixture().await;
     publish_blob(&layout, "seed").await;
@@ -600,7 +612,7 @@ async fn compacted_frontier_uses_resident_indexes_and_verifies_payloads() {
     let view = crab_read::capsule_protocol::open_view_from_root_with_control(&layout, root, LIMITS)
         .await
         .unwrap();
-    assert_eq!(view.capsule_run_sources().len(), 1);
+    assert_eq!(view.capsule_run_sources().len(), 32);
     let source = &view.capsule_run_sources()[0];
     let oids = expected.iter().map(|(oid, _)| *oid).collect::<Vec<_>>();
     let runtime = Arc::new(crab_remote_git::RemoteGitRuntime::default());
@@ -716,6 +728,106 @@ async fn empty_fixture() -> (StoreLayout<Store>, Arc<Observations>) {
     (layout, observations)
 }
 
+/// A tagged format-1 repository whose 32 pushes alternate two packs inside one run.
+/// Current writers keep one run per push, so only an old repository has this shape.
+async fn tagged_repository() -> StoreLayout<Store> {
+    let layout = StoreLayout::new(
+        Store::new(Arc::new(object_store::memory::InMemory::new())),
+        "repositories/tagged".to_owned(),
+    );
+    let root = RootRecord::decode(Bytes::from_static(include_bytes!(
+        "../../../crab-metadata/tests/fixtures/capsule-v1/root.bin"
+    )))
+    .unwrap();
+    layout
+        .store()
+        .create_strict(&layout.capsule_root_path(), root.bytes().clone())
+        .await
+        .unwrap();
+    let name = "refs/tags/repeated";
+    let packs = [blob_pack(b"first"), blob_pack(b"second")];
+    let mut previous = None;
+    let mut leaves = Vec::new();
+    for sequence in 0..32 {
+        let (oid, pack) = &packs[sequence % packs.len()];
+        let transaction = CapsuleTransaction::new(
+            root.digest(),
+            vec![CapsuleRefEdit::new(
+                name,
+                previous.clone(),
+                Some(oid.clone()),
+                None,
+            )],
+        )
+        .unwrap();
+        let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
+            name.to_owned(),
+            GitVisibilityEdit::from_replacement_objects(previous, oid.clone(), vec![oid.clone()]),
+        )]))
+        .unwrap();
+        let capsule = Capsule::build(
+            &transaction,
+            vec![pack.clone()],
+            vec![CapsuleSection::new(
+                CapsuleSectionKind::VisibilityDelta,
+                visibility.encode().unwrap(),
+            )],
+        )
+        .unwrap();
+        leaves.push(CapsuleRun::leaf(capsule).unwrap());
+        previous = Some(oid.clone());
+    }
+    let run = CapsuleRun::compact(leaves).unwrap();
+    layout
+        .store()
+        .put(&layout.capsule_path(run.hash()), run.bytes().clone())
+        .await
+        .unwrap();
+    let pointer = CapsulePointer::new(
+        run.hash(),
+        run.bytes().len() as u64,
+        run.control_offset(),
+        run.control_size(),
+        run.footer_hash(),
+        run.level(),
+        run.transaction_ids(),
+        run.newest_base_root_digest(),
+    )
+    .unwrap();
+    let head =
+        CapsuleRefHead::from_root(name, root.root().ref_epoch().to_owned(), None, None).unwrap();
+    let state = head
+        .visible(&Default::default())
+        .successor(
+            previous,
+            None,
+            run.transaction_ids().last().unwrap().clone(),
+            vec![pointer],
+        )
+        .unwrap();
+    layout
+        .store()
+        .create_strict(
+            &layout.capsule_ref_head_path(&capsule_ref_name_key(name)),
+            head.commit(state).unwrap().encode().unwrap(),
+        )
+        .await
+        .unwrap();
+    layout
+}
+
+/// Incompressible bytes that differ for every seed.
+fn noise(seed: u32, bytes: usize) -> Vec<u8> {
+    (0..bytes.div_ceil(32) as u32)
+        .flat_map(|ordinal| {
+            let mut input = seed.to_le_bytes().to_vec();
+            input.extend(ordinal.to_le_bytes());
+            *blake3::hash(&input).as_bytes()
+        })
+        .take(bytes)
+        .collect()
+}
+
 async fn publish_blob(layout: &StoreLayout<Store>, name: &str) -> String {
     publish_blobs(layout, &[(name, name.as_bytes())]).await[0].clone()
 }
@@ -817,6 +929,60 @@ async fn publish_blobs_in_packs(
         .await
         .unwrap();
     oids
+}
+
+/// Build one pack as the next value of a tag without publishing it.
+async fn tag_capsule(
+    layout: &StoreLayout<Store>,
+    name: &str,
+    previous: Option<String>,
+    (oid, pack): (String, CapsuleGitPack),
+) -> (crab_metadata::capsule_protocol::RootSnapshot, Capsule) {
+    let root = crab_write::capsule_protocol::open_root(layout)
+        .await
+        .unwrap();
+    let ref_name = format!("refs/tags/{name}");
+    let transaction = CapsuleTransaction::new(
+        root.record().digest(),
+        vec![CapsuleRefEdit::new(
+            &ref_name,
+            previous.clone(),
+            Some(oid.clone()),
+            None,
+        )],
+    )
+    .unwrap();
+    let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
+        ref_name,
+        GitVisibilityEdit::from_replacement_objects(previous, oid.clone(), vec![oid]),
+    )]))
+    .unwrap();
+    let capsule = Capsule::build(
+        &transaction,
+        vec![pack],
+        vec![CapsuleSection::new(
+            CapsuleSectionKind::VisibilityDelta,
+            visibility.encode().unwrap(),
+        )],
+    )
+    .unwrap();
+    (root, capsule)
+}
+
+/// Publish one pack as the next value of a tag and return that value.
+async fn advance_tag(
+    layout: &StoreLayout<Store>,
+    name: &str,
+    previous: Option<String>,
+    pack: (String, CapsuleGitPack),
+) -> Option<String> {
+    let value = Some(pack.0.clone());
+    let (root, capsule) = tag_capsule(layout, name, previous, pack).await;
+    let transaction = capsule.transaction().unwrap();
+    crab_write::capsule_protocol::publish(layout, root, &transaction, capsule)
+        .await
+        .unwrap();
+    value
 }
 
 async fn view(layout: &StoreLayout<Store>) -> CapsuleRepositoryView {
@@ -1320,13 +1486,16 @@ async fn cancelled_repack_leaves_the_logical_checkpoint_visible() {
 }
 
 #[tokio::test]
-async fn source_limit_rollup_preserves_geometric_tiers_and_ref_state() {
+async fn source_limit_merges_new_commits_and_keeps_checkpointed_packs() {
     let (layout, _) = fixture().await;
+    let checkpointed = checkpoint(&layout).await;
+    let existing = checkpointed.layered_checkpoint().unwrap().sources();
+    assert_eq!(existing.len(), 2);
     for ordinal in 2..65 {
         publish_blob(&layout, &format!("blob-{ordinal:02}")).await;
     }
     let before = view(&layout).await;
-    assert_eq!(before.capsule_run_sources().len(), 65);
+    assert_eq!(before.capsule_run_sources().len(), 63);
     let outcome = crab_remote::checkpoint::publish_capsule_checkpoint_from_view(
         &layout,
         &before,
@@ -1339,18 +1508,19 @@ async fn source_limit_rollup_preserves_geometric_tiers_and_ref_state() {
     assert!(outcome.published);
     let after = view(&layout).await;
     let sources = after.layered_checkpoint().unwrap().sources();
-    assert_eq!(sources.len(), 2);
-    assert_eq!(sources[0], before.capsule_run_sources()[0]);
+    assert_eq!(sources.len(), 3);
+    assert_eq!(&sources[..2], existing);
     assert_eq!(
         outcome.pack_bytes_read,
-        before.capsule_run_sources()[1..]
+        before
+            .capsule_run_sources()
             .iter()
             .map(|source| source.compressed_bytes().unwrap())
             .sum::<u64>()
     );
     assert_eq!(
         outcome.pack_bytes_written,
-        sources[1].compressed_bytes().unwrap()
+        sources[2].compressed_bytes().unwrap()
     );
     assert_eq!(after.refs(), before.refs());
     assert_eq!(
@@ -1360,53 +1530,110 @@ async fn source_limit_rollup_preserves_geometric_tiers_and_ref_state() {
 }
 
 #[tokio::test]
-async fn compacted_repeated_packs_preserve_member_positions_and_ref_state() {
-    let (layout, _) = empty_fixture().await;
-    let packs = [blob_pack(b"first"), blob_pack(b"second")];
-    let name = "refs/tags/repeated";
-    let mut previous = None;
-    for sequence in 0..32 {
-        let (oid, pack) = &packs[sequence % packs.len()];
-        let root = crab_write::capsule_protocol::open_root(&layout)
-            .await
-            .unwrap();
-        let transaction = CapsuleTransaction::new(
-            root.record().digest(),
-            vec![CapsuleRefEdit::new(
-                name,
-                previous.clone(),
-                Some(oid.clone()),
-                None,
-            )],
-        )
-        .unwrap();
-        let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
-            name.to_owned(),
-            GitVisibilityEdit::from_replacement_objects(previous, oid.clone(), vec![oid.clone()]),
-        )]))
-        .unwrap();
-        let capsule = Capsule::build(
-            &transaction,
-            vec![pack.clone()],
-            vec![CapsuleSection::new(
-                CapsuleSectionKind::VisibilityDelta,
-                visibility.encode().unwrap(),
-            )],
-        )
-        .unwrap();
-        crab_write::capsule_protocol::publish(&layout, root, &transaction, capsule)
-            .await
-            .unwrap();
-        previous = Some(oid.clone());
+async fn source_limit_without_merge_capacity_changes_nothing_and_can_be_retried() {
+    let (layout, _) = fixture().await;
+    for ordinal in 2..65 {
+        publish_blob(&layout, &format!("blob-{ordinal:02}")).await;
     }
+    let before = view(&layout).await;
+    let mib = 1024 * 1024;
+    for (scratch, fits) in [(32 * mib, false), (64 * mib, true)] {
+        let result = crab_remote::checkpoint::publish_capsule_checkpoint_with_receipt(
+            &layout,
+            1,
+            LIMIT,
+            scratch,
+            &CancellationToken::new(),
+        )
+        .await;
+        if fits {
+            assert!(result.unwrap().work.published);
+            continue;
+        }
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error,
+            crab_remote::checkpoint::CheckpointError::Capacity { sources: 65, .. }
+        ));
+        assert!(error.is_out_of_capacity());
+        assert_eq!(view(&layout).await.root().digest(), before.root().digest());
+    }
+}
 
+#[tokio::test]
+async fn source_limit_merge_between_older_packs_keeps_newer_copies() {
+    let (layout, _) = empty_fixture().await;
+    // Only two small neighbours are cheap to join. The blob they share is also
+    // in an older pack and in a newer one.
+    for ordinal in 0..64_u32 {
+        let name = format!("{ordinal:02}");
+        if [10, 30, 31, 50].contains(&ordinal) {
+            let shared = format!("{name}-shared");
+            let blobs: [(&str, &[u8]); 2] = [(&name, name.as_bytes()), (&shared, b"shared")];
+            publish_blobs_in_packs(&layout, &blobs, true).await;
+        } else {
+            publish_blobs(&layout, &[(&name, &noise(ordinal, 2048))]).await;
+        }
+    }
+    let before = checkpoint(&layout).await;
+    let older = before.layered_checkpoint().unwrap().sources();
+    assert_eq!(older.len(), 64);
+    publish_blob(&layout, "newest").await;
+    let after = checkpoint(&layout).await;
+    let merged = after.layered_checkpoint().unwrap();
+    let sources = merged.sources();
+    assert_eq!(sources.len(), 64);
+    assert_eq!(sources[..30], older[..30]);
+    assert_eq!(sources[30].object_count().unwrap(), 3);
+    assert_eq!(sources[31..63], older[32..]);
+    let oid = crab_remote::objects::object_id(gix_object::Kind::Blob, b"shared").unwrap();
+    let snapshot = merged.visibility_ordinal_snapshot().unwrap().unwrap();
+    let position = snapshot
+        .objects()
+        .binary_search(oid.as_bytes().try_into().unwrap())
+        .unwrap();
+    let admitted = &snapshot.member_admission().unwrap()[position];
+    assert_eq!(sources[usize::from(admitted.source_index())], older[50]);
+    assert_eq!(after.refs()["refs/tags/31-shared"], oid.to_string());
+    verify_git_blobs(
+        &layout,
+        &after,
+        &[("30", b"30"), ("31", b"31"), ("50-shared", b"shared")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn maintenance_checkpoints_without_merging_packs_that_exceed_scratch() {
+    let (layout, _) = fixture().await;
+    for (scratch, packs) in [(32 * 1024 * 1024, 2), (u64::MAX, 1)] {
+        let outcome = crab_remote::checkpoint::maintain_capsule_repository(
+            &layout,
+            1,
+            LIMIT,
+            scratch,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.published);
+        assert_eq!(view(&layout).await.git_pack_count(), packs);
+    }
+}
+
+#[tokio::test]
+async fn format_upgrade_preserves_repeated_pack_positions_and_ref_state() {
+    let layout = tagged_repository().await;
     let before = view(&layout).await;
     assert_eq!(before.capsule_run_sources().len(), 1);
     let members = before.capsule_run_sources()[0].members();
     assert_eq!(members.len(), 32);
     assert_eq!(members[0].pack().blake3(), members[2].pack().blake3());
     assert_ne!(members[0].pack().offset(), members[2].pack().offset());
-    let after = checkpoint(&layout).await;
+    crab_remote::checkpoint::upgrade_repository_format(&layout, LIMIT, &CancellationToken::new())
+        .await
+        .unwrap();
+    let after = view(&layout).await;
     assert_eq!(
         after.layered_checkpoint().unwrap().sources(),
         before.capsule_run_sources()
@@ -1442,10 +1669,8 @@ async fn compacted_repeated_packs_preserve_member_positions_and_ref_state() {
         .operation(crab_remote_git::OperationKind::UploadPack, &cancel)
         .await
         .unwrap();
-    let oids = packs
-        .iter()
-        .map(|(oid, _)| gix_hash::ObjectId::from_hex(oid.as_bytes()).unwrap())
-        .collect::<Vec<_>>();
+    let oids = [blob_pack(b"first").0, blob_pack(b"second").0]
+        .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).unwrap());
     let result = operation.read_objects(&oids).await;
     let objects = operation.finish(result).await.unwrap();
     assert_eq!(objects[0].data.as_ref(), b"first");
@@ -1527,6 +1752,41 @@ async fn duplicate_only_suffix_can_be_consolidated() {
         &layout,
         &after,
         &[("first", b"same content"), ("second", b"same content")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn merges_that_recreate_a_listed_pack_keep_one_entry() {
+    let (layout, _) = empty_fixture().await;
+    // Pushing the same commit again under another name stores the same pack.
+    let publish = async |names: std::ops::Range<u32>| {
+        for name in names {
+            publish_blobs(&layout, &[(&format!("{name:02}"), b"same content")]).await;
+        }
+    };
+    let maintain = async || {
+        crab_remote::checkpoint::maintain_capsule_repository(
+            &layout,
+            1,
+            LIMIT,
+            u64::MAX,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    };
+    publish(0..2).await;
+    maintain().await;
+    assert_eq!(view(&layout).await.git_pack_count(), 1);
+    // More copies than one checkpoint may list make it merge them again.
+    publish(2..66).await;
+    let after = checkpoint(&layout).await;
+    assert_eq!(after.layered_checkpoint().unwrap().sources().len(), 1);
+    verify_git_blobs(
+        &layout,
+        &after,
+        &[("00", b"same content"), ("65", b"same content")],
     )
     .await;
 }

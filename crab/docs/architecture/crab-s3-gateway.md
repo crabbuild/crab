@@ -663,8 +663,11 @@ gateway and HTTP-server maintenance share the same root-pinned, verified
 complete-pack checkpoint implementation. Warm per-ref state checkpoints after
 the native 500-transaction roll-up window or at 1 GiB of physical frontier runs.
 
-The shared writer compacts those runs within the unchanged 64-segment and
-512-transaction-per-run ceilings; original transactions are not run segments.
+That checkpoint merges the new commits with each other and leaves larger merges
+to a background job, within the scratch space that is free. The
+[merge sizes](../../../crates/crab-remote/docs/checkpoints.md#choose-a-merge-size)
+apply to every checkpoint owner.
+
 The gateway charges exact prepared successor bytes after publication and rejects
 a successor above its 2 GiB read budget before the ref CAS.
 

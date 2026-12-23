@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// Collect all `.rs` files under a directory, recursively.
+/// Collect all `.rs` files under a directory, recursively, except test modules.
 fn collect_rs_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let entries = match std::fs::read_dir(dir) {
@@ -20,6 +20,15 @@ fn collect_rs_files(dir: &Path) -> Vec<PathBuf> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        // Test modules in their own files are exempt, like the inline ones that
+        // scan_file skips: a child test process may print JSON for its parent.
+        if name == "tests" || name.ends_with("_tests") {
+            continue;
+        }
         if path.is_dir() {
             files.extend(collect_rs_files(&path));
         } else if path.extension().is_some_and(|ext| ext == "rs") {

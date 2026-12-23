@@ -32,7 +32,7 @@ Normal checkpoint, GC and restore operations preserve the selected format.
 `checkpoint` separates metadata-first logical publication from physical pack
 maintenance using the layered format only. Foreground admission checkpoints the
 authenticated source directory; the hard 64-source or 8 MiB footer limit can
-force a suffix roll-up.
+force it to merge packs first.
 
 Member-heavy runs can exhaust footer bytes before the
 source-count limit. Every publication path admits the required source metadata
@@ -45,18 +45,54 @@ reads.
 
 ## Choose a merge size
 
-Other candidates retain minimal footer admission; larger
-merges remain background work. Source-count admission uses the compressed-byte
-geometric cut to amortize work across later checkpoints. Keeping a fixed
-63-source prefix would repeatedly rewrite the growing tail during continuous
-writes.
+Only neighbouring sources merge. A delta's base is in its own source or an
+earlier one, and replacing neighbours in place keeps that order for readers.
 
-The existing 512 MiB suffix budget still defers a larger geometric
-merge in favor of the minimum consolidation required for format admission.
+Each merge must fit the caller's memory and scratch disk.
+
+| Limit | Largest merge input |
+| --- | --- |
+| Memory, because publication holds the merged pack twice | Half of `maximum_bytes` |
+| Scratch, when Git may rewrite the packs | A quarter of `maximum_scratch_bytes`, after 32 MiB of fixed overhead |
+| Scratch, when a background job only joins compressed packs | A third of the same space |
+
+The S3 gateway passes the free space it measured. Crab Server and the CLI do
+not measure their disk, so only memory limits their merges.
+
+Only merges that shrink an oversized footer may exceed these limits, because no
+checkpoint can be published without them.
+
+### During a checkpoint
+
+A checkpoint that would list more than 64 sources merges in this order:
+
+1. New pushes merge with each other in groups of up to 512 MiB. Packs from the
+   previous checkpoint stay as they are.
+2. While more than 64 sources remain, the two neighbours with the least to copy
+   merge. Neighbours within four times each other's size go first.
+
+No pack therefore grows with every checkpoint.
+
+### In the background
+
+Each pass merges one group. It first keeps the newest packs in size tiers,
+reading up to 512 MiB. When they need no work, it merges older neighbours of
+similar size until 32 sources remain. A waiting write then rarely has to copy an
+older pack.
+
+### When nothing fits
+
+`CheckpointError::Capacity` means that more than 64 sources remain and no two
+neighbours fit one merge. Nothing is published, and a retry fails the same way
+until the caller has more scratch or memory.
+
+Stored packs must first exceed about 32 times the merge limit. That is 32 GiB
+for a 2 GiB `maximum_bytes` with enough scratch, or about 3 GiB on an empty
+512 MiB gateway scratch disk.
 
 ## Pin the published checkpoint
 
-Background owners then pin the published checkpoint for geometric repacking without folding
+Background owners then pin the published checkpoint and merge its packs without folding
 newer per-ref heads. The shared maintenance pass retains the successful root-CAS
 receipt and complete checkpoint between phases; it does not reread its own
 publication. The metadata owner and HTTP server use this two-phase pass, with
@@ -67,15 +103,17 @@ phase-boundary checks; already-completed logical publication remains visible.
 
 ## Repack from the CLI
 
-Explicit CLI repack consolidates the
-selected suffix and checkpoints its pinned view with one root CAS. Small
-frontiers reuse already authenticated capsule bodies; large frontiers retain
+Explicit CLI repack merges the newest packs into size tiers and checkpoints its
+pinned view with one root CAS. If more than 64 sources would remain, it merges
+what a checkpoint would. It does not merge older packs to make extra room.
+
+Small frontiers reuse already authenticated capsule bodies; large frontiers retain
 bounded control and range reads.
 
 A stale root loses its CAS without changing visible refs or
-history. Suffix installation is restricted to selected physical sources, and
-stable-prefix descriptors and member positions remain unchanged even when the
-suffix contains identical pack bytes.
+history. Installation is restricted to the selected sources. Descriptors and
+member positions of the other sources remain unchanged, even when a selected
+source contains identical pack bytes.
 
 Bases already present in the selected pack inventory remain compressed in
 those bodies. Only outside bases and the additional REF bases required by an
@@ -97,7 +135,7 @@ captured checkpoint, excluding newer ref heads.
 ## Interpret maintenance counters
 
 Maintenance returns publication status separately from logical pack-body work.
-The input count is the deduplicated installed suffix, not the whole inventory;
+The input count is the deduplicated merge input, not the whole inventory;
 the output count is the replacement body submitted to verified immutable
 publication, excluding its sidecars and envelope. A losing root CAS retains
 both counts. Retrying the same source can repeat this work even when the
@@ -107,7 +145,7 @@ These are not transport counters: readback,
 retries, external-base resolution, metadata and range overread are separate.
 
 Metadata-only and no-op passes return zero body work. Callers combine logical
-and physical outcomes so a forced source-limit roll-up is not omitted.
+and physical outcomes, so merges that the source limit forced are included.
 
 The pinned-view outcome also reports the last inventory published by that pass,
 or the input inventory if neither phase published. It deliberately excludes

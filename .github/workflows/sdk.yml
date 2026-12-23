@@ -229,7 +229,7 @@ jobs:
               cargo "+${SDK_MSRV}" test -p crab-metadata --locked --features storage \
               "$target_kind" "$target"
           done <<'CASES'
-          capsule-plan 3 --lib capsule_protocol::plan::tests crates/crab-metadata/src/capsule_protocol/plan.rs
+          capsule-plan 4 --lib capsule_protocol::plan::tests crates/crab-metadata/src/capsule_protocol/plan.rs
           plan-receipt 14 --lib plan_receipt::tests crates/crab-metadata/src/plan_receipt.rs
           receipt-recovery 1 --test plan_receipt_recovery crates/crab-metadata/tests/plan_receipt_recovery.rs
           CASES

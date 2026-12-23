@@ -4340,6 +4340,16 @@ fn direct_store_classifications() -> &'static [DirectStoreClassification] {
             reason: "initialization must create the descriptor before repository validation can succeed",
         },
         DirectStoreClassification {
+            call: "src/cmd/push.rs::run_push_once",
+            class: "primary-write-authority",
+            reason: "a direct push must pin the primary before reading its root, which write_store reads as it opens",
+        },
+        DirectStoreClassification {
+            call: "src/cmd/push_stream.rs::run",
+            class: "primary-write-authority",
+            reason: "a streamed push must pin the primary before reading its root, which write_store reads as it opens",
+        },
+        DirectStoreClassification {
             call: "src/storage/resolver.rs::build_cloud_store",
             class: "domain-specific",
             reason: "raw import/export opens user-supplied source and target endpoints outside repository replica read routing",

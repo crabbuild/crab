@@ -756,7 +756,7 @@ async fn local_history_replacements_cannot_forge_fast_forward() {
 
 mod data;
 
-fn remove_fixture_loose_object(target: &Path) {
+pub(super) fn remove_fixture_loose_object(target: &Path) {
     #[cfg(windows)]
     {
         let mut permissions = std::fs::metadata(target).unwrap().permissions();
@@ -1100,4 +1100,48 @@ fn candidate_probe_defers_oversized_or_parentless_tips_to_catalog_capture() {
     check(large.clone());
     git(path, &["repack", "-ad"]);
     check(large);
+}
+
+#[test]
+fn candidate_probe_defers_missing_blobs_to_catalog_capture() {
+    let repository = tempfile::tempdir().unwrap();
+    let path = repository.path();
+    git(path, &["init", "-b", "main"]);
+    git(path, &["config", "user.name", "Crab Test"]);
+    git(path, &["config", "user.email", "crab@example.invalid"]);
+    git(path, &["config", "commit.gpgsign", "false"]);
+    git(path, &["commit", "--allow-empty", "-m", "base"]);
+    let base = git(path, &["rev-parse", "HEAD"]).trim().to_owned();
+    for number in 0..24 {
+        std::fs::write(path.join(format!("file-{number}")), number.to_string()).unwrap();
+    }
+    git(path, &["add", "."]);
+    git(path, &["commit", "-m", "files"]);
+    let tip = git(path, &["rev-parse", "HEAD"]).trim().to_owned();
+    let probe = || {
+        let update = RefUpdate {
+            ref_name: "refs/heads/main".to_owned(),
+            old_sha: Some(base.clone()),
+            new_sha: tip.clone(),
+            force: false,
+        };
+        incoming_native_candidates(
+            &path.join(".git"),
+            &local_objects(&path.join(".git")).unwrap(),
+            &[update],
+            std::slice::from_ref(&base),
+            &CancellationToken::new(),
+            &mut None,
+        )
+        .unwrap()
+    };
+    assert_eq!(probe(), Some(BTreeMap::new()));
+    // A partial clone lacks blobs that a merge of fetched history can name.
+    for number in 5..20 {
+        let blob = git(path, &["rev-parse", &format!("HEAD:file-{number}")]);
+        let blob = blob.trim();
+        let objects = path.join(".git/objects");
+        remove_fixture_loose_object(&objects.join(&blob[..2]).join(&blob[2..]));
+    }
+    assert_eq!(probe(), None);
 }

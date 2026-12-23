@@ -235,6 +235,11 @@ coverage. The gateway does not maintain a v1 manifest or SlateDB object catalog.
 Foreground writers checkpoint at the native roll-up window or physical-frontier
 byte limit before appending; this applies to cold and warm writers alike.
 
+That checkpoint merges the new commits with each other. Larger merges go to a
+background job, which is queued only when packs are due and scratch has room.
+Jobs run one at a time, each on the newest checkpoint.
+See [merge sizes](../../crab-remote/docs/checkpoints.md#choose-a-merge-size).
+
 After a five-second local quiet window, one background owner performs shared
 root-pinned checkpoint and physical pack maintenance. New writes cancel only a
 scheduled pass; an admitted pass drains before the next owner starts.

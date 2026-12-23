@@ -2,8 +2,10 @@
 
 **Keep rollout gated.** On December 21, 2026, all 80 immediate fetch and
 pull samples used 17–30 requests. All 4,000 candidate pushes used exactly
-four. Kubernetes push p95 rose 29.5 ms and crossed 200 ms. More upload
-bytes and slower repacks also need attention.
+four. Kubernetes push p95 rose 29.5 ms and crossed 200 ms. With a
+[push update](#push-latency-follow-up) it measured 118.63 ms at a similar host
+load. A Redis replay on a busier disk stayed above 200 ms with and without
+bundles. More upload bytes and slower repacks also need attention.
 
 ## Reads before repack
 
@@ -63,6 +65,66 @@ One-minute host load sampled every 25 pushes ranged from 3.34 to 11.41
 (median 5.01) for Redis and 4.04 to 10.26 (median 7.73) for Kubernetes.
 Sampled compiler and linker CPU peaked at 698% and 296% respectively.
 Interleaving reduces exposure to drift but does not eliminate contention.
+
+## Push latency follow-up
+
+Most slow pushes waited on the client, not on storage. Of the 103 above, 101
+spent more time in the client, as did 65 of the 68 slow baseline pushes. Both
+versions had the same two delays:
+
+- They read new commits, trees and blobs from the source pack one at a time.
+  When the pack was not cached, each disk read waited for the one before it.
+- 917 of the 4,000 updates started `git rev-list` to find the new commits.
+
+[Push](../../../crates/crab-cli/src/git/capsule_push/mod.rs) now warms each
+tree depth with up to eight parallel lookups before the verified reads. It
+finds the new commits in process when that takes at most 1,024 commit reads.
+All 4,000 updates selected the same commits and objects as before, and none
+started `git rev-list`.
+
+| Repository | Version | Pushes/s | Median | p95 | p99 | 200 ms or more |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Redis | Baseline | 9.91 | 66.84 ms | 241.00 ms | 611.77 ms | 126 |
+| Redis | Bundles, updated push | 9.37 | 68.53 ms | 217.42 ms | 572.47 ms | 105 |
+| Kubernetes | Baseline | 11.73 | 53.98 ms | 124.84 ms | 364.97 ms | 45 |
+| Kubernetes | Bundles, updated push | 13.50 | 51.26 ms | 118.63 ms | 337.00 ms | 40 |
+
+Kubernetes completed 2,000 pairs and met the 200 ms target. Redis was stopped
+after 1,750 pairs, when other builds had raised the host load above 35. It
+missed the target in both versions. Its disk was busier, and the same baseline
+binary had measured 107.40 ms above.
+
+Single stalls dominate raw throughput. Kubernetes update 84 took 26.0 s in the
+baseline and 10.9 s with bundles. Redis update 1,574 took 13.7 s with bundles,
+only 0.1 s of it inside the CLI. Removing the slowest 1% of pairs by the slower
+arm gives 15.25 → 15.89 Kubernetes pushes/s and 10.95 → 10.88 for Redis.
+
+Every push used four requests. With bundles, the 40 immediate Kubernetes fetch
+and pull samples used 17–28 requests and the 38 Redis samples used 17–34. One
+Redis pull exceeded 30. It spent four extra requests on two admission slots
+that were already taken.
+
+Bundles add one local write to most pushes, and a busy disk can hold up any
+local write. In Redis, 1,698 pushes made that write. Of these, 66 took 100 ms
+or more between the stored capsule and the audit record, against 31 for the
+same updates in the baseline. The 52 pushes that carried a bundle skip the
+write and showed no extra wait. Faster local reads offset the cost. Mean time
+inside the CLI was 73.4 ms in the baseline and 73.2 ms with bundles (95%
+interval of the difference −7.3 to 6.9 ms). On the quieter disk of the
+Kubernetes run, the wait after the last upload had a p95 of 3.7 ms in the
+baseline and 4.2 ms with bundles.
+
+The target still depends on the host. Both versions had a p95 above 200 ms in
+two of the eight 250-push stretches for Kubernetes and four of seven for Redis.
+In a separate Kubernetes replay with load rising to 17.5, bundles without and
+with the update had a p95 of 221.26 → 215.57 ms.
+
+These replays follow the method below with two differences. Pairs pause while
+the one-minute load is above 10, for 1,141 s in Redis and 505 s in Kubernetes.
+Load otherwise ranged from 6.45 to 10.02 (median 7.98) and from 6.08 to 10.69
+(median 7.53). Binaries are linked into the run directory instead of copied.
+The updated push was built on `1bfdea10c4b`, with SHA-256
+`c61dcef9ad26daf0c24380278f46bfb82e2692a1e0142bb6ee734aa0da909372`.
 
 ## Maintenance and recovery
 

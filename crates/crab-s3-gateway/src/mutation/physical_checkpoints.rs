@@ -6,7 +6,32 @@ pub(super) struct RetainedPhysicalCheckpoint {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
+/// Scratch that background merges may use while leaving room for writes.
+pub(crate) fn background_scratch(
+    metrics: &Metrics,
+) -> std::result::Result<u64, crate::metrics::ScratchCapacityError> {
+    metrics.background_scratch_budget(MAX_WARM_BRANCH_STATE_BYTES as u64)
+}
+
 impl CheckpointScheduler {
+    /// Whether a job for this checkpoint has packs to merge and room to do it.
+    pub(super) fn physical_is_due(
+        &self,
+        checkpoint: &crab_metadata::capsule_protocol::LayeredCheckpoint,
+    ) -> bool {
+        let Ok(scratch) = background_scratch(&self.metrics) else {
+            return false;
+        };
+        matches!(
+            crab_remote::checkpoint::maintenance_is_due(
+                checkpoint,
+                MAX_CAPSULE_READ_BYTES,
+                scratch
+            ),
+            Ok(true)
+        )
+    }
+
     pub(super) fn retain_checkpoint(
         &self,
         checkpoint: crab_metadata::capsule_protocol::LayeredCheckpoint,
@@ -33,7 +58,6 @@ impl CheckpointScheduler {
     pub(super) fn schedule_physical(
         self: &Arc<Self>,
         repository: &Repository,
-        root: crab_metadata::capsule_protocol::RootSnapshot,
         retained: Option<RetainedPhysicalCheckpoint>,
     ) {
         let key = repository.config.name.clone();
@@ -67,9 +91,10 @@ impl CheckpointScheduler {
                 let metrics = scheduler.metrics.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     handle.block_on(async {
-                        let maximum_scratch_bytes = metrics.background_scratch_budget(
-                            MAX_WARM_BRANCH_STATE_BYTES as u64,
-                        )?;
+                        let maximum_scratch_bytes = background_scratch(&metrics)?;
+                        // Writes may have published newer checkpoints while this job
+                        // waited. A merge of the older one could not be published.
+                        let root = crab_metadata::capsule_protocol::load_root(&repository.layout).await?;
                         let fences = GcWriterFences::acquire(&repository, &cancellation).await?;
                         let retained = retained.filter(|retained| {
                             root.record().root().checkpoint().is_some_and(|pointer| {

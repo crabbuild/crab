@@ -107,6 +107,7 @@ export function Editor({
   required = false,
   autoFocus = false,
   hint,
+  describedBy,
   attachments = true,
   attachmentDraft,
   rows = 8,
@@ -125,6 +126,8 @@ export function Editor({
   required?: boolean;
   autoFocus?: boolean;
   hint?: ReactNode;
+  /** Element IDs that describe this field, such as a form prompt. */
+  describedBy?: string;
   attachments?: boolean;
   attachmentDraft?: AttachmentDraft;
   rows?: number;
@@ -424,7 +427,9 @@ export function Editor({
               <Textarea
                 ref={textarea}
                 aria-label={label}
-                aria-describedby={`${id}-help`}
+                aria-describedby={
+                  describedBy ? `${describedBy} ${id}-help` : `${id}-help`
+                }
                 aria-autocomplete="list"
                 aria-controls={trigger ? menuId : undefined}
                 aria-activedescendant={

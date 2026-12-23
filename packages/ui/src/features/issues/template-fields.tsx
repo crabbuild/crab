@@ -2,6 +2,8 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { FieldSelect } from "@/components/ui/field-select";
 import { useId } from "react";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
+import { Editor } from "@/components/discussion/editor";
+import type { AttachmentDraft } from "@/components/discussion/attachment-draft";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 
@@ -39,21 +41,31 @@ export function initialAnswers(fields: FormField[]): Answer[] {
   });
 }
 
-export function completeForm(fields: FormField[], answers: Answer[]) {
-  return fields.every((field, i) => {
-    if (field.type === "markdown") return true;
-    const answer = answers[i];
-    if (typeof answer === "string")
-      return !field.validations.required || Boolean(answer.trim());
-    if (
-      field.type === "checkboxes" &&
-      !field.attributes.options.every(
-        (option, index) => !option.required || answer.includes(index),
-      )
+function fieldComplete(field: FormField, answer: Answer) {
+  if (field.type === "markdown") return true;
+  if (typeof answer === "string")
+    return !field.validations.required || Boolean(answer.trim());
+  if (
+    field.type === "checkboxes" &&
+    !field.attributes.options.every(
+      (option, index) => !option.required || answer.includes(index),
     )
-      return false;
-    return !field.validations.required || answer.length > 0;
-  });
+  )
+    return false;
+  return !field.validations.required || answer.length > 0;
+}
+
+export function completeForm(fields: FormField[], answers: Answer[]) {
+  return missingFields(fields, answers).length === 0;
+}
+
+/** Labels of fields that still block submission, in form order. */
+export function missingFields(fields: FormField[], answers: Answer[]) {
+  return fields.flatMap((field, i) =>
+    field.type === "markdown" || fieldComplete(field, answers[i])
+      ? []
+      : [field.attributes.label],
+  );
 }
 
 function markdownText(value: string) {
@@ -98,46 +110,58 @@ export function formMarkdown(fields: FormField[], answers: Answer[]) {
     .join("\n\n");
 }
 
+function RequiredMark() {
+  return (
+    <>
+      <span className="field-required" aria-hidden="true">
+        *
+      </span>
+      <span className="sr-only"> (required)</span>
+    </>
+  );
+}
+
 export function TemplateFields({
   fields,
   answers,
   onAnswer,
+  attachmentDraft,
   disabled,
 }: {
   fields: FormField[];
   answers: Answer[];
   onAnswer: (index: number, value: Answer) => void;
+  attachmentDraft: (index: number) => AttachmentDraft;
   disabled: boolean;
 }) {
   const prefix = useId();
   return (
-    <div className="grid gap-5">
+    <div className="issue-form">
       {fields.map((field, index) => {
         const id = `${prefix}-${index}`;
         if (field.type === "markdown")
           return (
-            <DiscussionMarkdown key={id}>
-              {field.attributes.value}
-            </DiscussionMarkdown>
+            <div className="issue-form-note" key={id}>
+              <DiscussionMarkdown>{field.attributes.value}</DiscussionMarkdown>
+            </div>
           );
         const attributes = field.attributes;
         const answer = answers[index];
         const required = field.validations.required;
-        const description = `${id}-description`;
-        const help = attributes.description && (
-          <div className="muted" id={description}>
-            <DiscussionMarkdown>{attributes.description}</DiscussionMarkdown>
+        const description = attributes.description
+          ? `${id}-description`
+          : undefined;
+        const help = description && (
+          <div className="issue-form-help" id={description}>
+            <DiscussionMarkdown>{attributes.description!}</DiscussionMarkdown>
           </div>
         );
         const label = (
           <>
             {attributes.label}
-            {required && <span className="muted"> (required)</span>}
+            {required && <RequiredMark />}
           </>
         );
-        const accessibility = {
-          "aria-describedby": attributes.description ? description : undefined,
-        };
         if (
           field.type === "checkboxes" ||
           (field.type === "dropdown" && field.attributes.multiple)
@@ -154,45 +178,59 @@ export function TemplateFields({
             <fieldset
               key={id}
               disabled={disabled}
-              {...accessibility}
-              className="grid gap-2"
+              aria-describedby={description}
+              className="issue-form-field"
             >
-              <legend className="font-medium">{label}</legend>
+              <legend className="issue-form-label">{label}</legend>
               {help}
-              {checks.map((option, optionIndex) => (
-                <div key={optionIndex} className="flex items-start gap-2">
-                  <Checkbox
-                    className="mt-1"
-                    id={`${id}-${optionIndex}`}
-                    checked={selected.includes(optionIndex)}
-                    required={option.required}
-                    onCheckedChange={(checked) =>
-                      onAnswer(
-                        index,
-                        checked === true
-                          ? [...selected, optionIndex].sort((a, b) => a - b)
-                          : selected.filter((value) => value !== optionIndex),
-                      )
-                    }
-                  />
-                  <label htmlFor={`${id}-${optionIndex}`}>
-                    <DiscussionMarkdown>{option.label}</DiscussionMarkdown>
-                    {option.required && (
-                      <span className="muted"> Required</span>
-                    )}
-                  </label>
-                </div>
-              ))}
+              <div className="issue-form-options">
+                {checks.map((option, optionIndex) => (
+                  <div key={optionIndex} className="issue-form-option">
+                    <Checkbox
+                      id={`${id}-${optionIndex}`}
+                      checked={selected.includes(optionIndex)}
+                      required={option.required}
+                      onCheckedChange={(checked) =>
+                        onAnswer(
+                          index,
+                          checked === true
+                            ? [...selected, optionIndex].sort((a, b) => a - b)
+                            : selected.filter((value) => value !== optionIndex),
+                        )
+                      }
+                    />
+                    <label htmlFor={`${id}-${optionIndex}`}>
+                      <DiscussionMarkdown>{option.label}</DiscussionMarkdown>
+                      {option.required && (
+                        <span className="issue-form-option-required">
+                          {" "}
+                          Required
+                        </span>
+                      )}
+                    </label>
+                  </div>
+                ))}
+              </div>
             </fieldset>
           );
         }
-        const props = { id, disabled, required, ...accessibility };
+        const text = typeof answer === "string" ? answer : "";
+        const placeholder =
+          field.type === "dropdown"
+            ? undefined
+            : (field.attributes.placeholder ?? undefined);
+        const render =
+          field.type === "textarea" ? field.attributes.render : null;
+        const renderHint = render ? `${id}-render` : undefined;
         let control;
         if (field.type === "dropdown") {
           const selected = Array.isArray(answer) ? answer[0] : undefined;
           control = (
             <FieldSelect
-              {...props}
+              id={id}
+              disabled={disabled}
+              required={required}
+              aria-describedby={description}
               value={selected === undefined ? "" : String(selected)}
               onValueChange={(nextValue) =>
                 onAnswer(index, nextValue === "" ? [] : [Number(nextValue)])
@@ -206,26 +244,54 @@ export function TemplateFields({
               ]}
             />
           );
+        } else if (field.type === "textarea" && !render) {
+          // Free-form answers are Markdown, so each one gets the full editor.
+          // Its uploads share the draft's manifest but write to this answer.
+          control = (
+            <Editor
+              id={id}
+              label={`${attributes.label}${required ? " (required)" : ""}`}
+              value={text}
+              onChange={(value) => onAnswer(index, value)}
+              attachmentDraft={attachmentDraft(index)}
+              disabled={disabled}
+              required={required}
+              describedBy={description}
+              rows={5}
+              compact
+              placeholder={placeholder ?? ""}
+            />
+          );
         } else {
-          const text = {
-            ...props,
-            value: typeof answer === "string" ? answer : "",
+          const props = {
+            id,
+            disabled,
+            required,
+            value: text,
             maxLength: 65536,
-            placeholder: field.attributes.placeholder ?? undefined,
+            placeholder,
+            "aria-describedby":
+              [description, renderHint].filter(Boolean).join(" ") || undefined,
             onChange: (
               event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
             ) => onAnswer(index, event.target.value),
           };
           control =
             field.type === "textarea" ? (
-              <Textarea {...text} rows={5} />
+              <div className="issue-form-code">
+                <Textarea {...props} rows={6} spellCheck={false} />
+                <p id={renderHint} className="issue-form-code-hint">
+                  Posted as a <code>{render}</code> code block, so Markdown is
+                  shown as typed.
+                </p>
+              </div>
             ) : (
-              <Input {...text} />
+              <Input {...props} />
             );
         }
         return (
-          <div className="grid gap-2" key={id}>
-            <label htmlFor={id} className="font-medium">
+          <div className="issue-form-field" key={id}>
+            <label htmlFor={id} className="issue-form-label">
               {label}
             </label>
             {help}

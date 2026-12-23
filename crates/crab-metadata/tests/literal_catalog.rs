@@ -103,9 +103,12 @@ fn supported_root_header_and_payload_versions_must_agree() {
         .unwrap(),
     )
     .unwrap();
-    for (envelope, other_version) in [(LEGACY_ROOT, 2_u32), (current.bytes().as_ref(), 1)] {
+    let current = current.bytes().as_ref();
+    for (envelope, other) in [(LEGACY_ROOT, current), (current, LEGACY_ROOT)] {
         let mut bytes = envelope.to_vec();
-        bytes[8..12].copy_from_slice(&other_version.to_be_bytes());
+        // Each version has its own marker. Swap both, or the marker check
+        // rejects the root before its payload version is compared.
+        bytes[..12].copy_from_slice(&other[..12]);
         let payload_end = bytes.len() - 32;
         let digest = blake3::hash(&bytes[..payload_end]);
         bytes[payload_end..].copy_from_slice(digest.as_bytes());

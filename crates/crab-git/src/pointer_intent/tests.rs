@@ -1,5 +1,6 @@
 use super::*;
 use crate::incoming_pack::GeneratedObject;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -433,4 +434,44 @@ fn introduced_pointer_failures_stay_errors() {
         run(tip, blob, 1000, true),
         Err(IntentError::Cancelled)
     ));
+}
+
+#[test]
+fn introduced_objects_are_announced_one_depth_at_a_time() {
+    let mut objects = Objects::default();
+    let mut commits = Vec::new();
+    for seed in 0..3_u8 {
+        let deep = objects.add(Kind::Blob, vec![seed]);
+        let shallow = objects.add(Kind::Blob, vec![seed, seed]);
+        let inner = objects.tree(&[(b"deep", 0o100644, deep)]);
+        let outer = objects.tree(&[(b"inner", 0o040000, inner)]);
+        let root = objects.tree(&[(b"outer", 0o040000, outer), (b"shallow", 0o100644, shallow)]);
+        commits.push(objects.commit(root, commits.last().copied()));
+    }
+    let depths = RefCell::new(Vec::<HashSet<ObjectId>>::new());
+    visit_introduced_objects(
+        &commits,
+        limits(),
+        &mut |oid| {
+            let (kind, data) = &objects.0[oid];
+            assert!(
+                *kind == Kind::Commit
+                    || depths
+                        .borrow()
+                        .last()
+                        .is_some_and(|depth| depth.contains(oid)),
+                "{kind} {oid} was read before its depth was announced"
+            );
+            Ok(Some(BaseObject {
+                kind: *kind,
+                data: data.clone(),
+            }))
+        },
+        &mut |depth| depths.borrow_mut().push(depth.iter().copied().collect()),
+        || false,
+        |_, _| {},
+    )
+    .unwrap();
+    // Three trees deep, then the deepest blobs. More commits add no waits.
+    assert_eq!(depths.borrow().len(), 4);
 }

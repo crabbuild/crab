@@ -62,6 +62,7 @@ async fn ordinary_http_reads_use_verified_edge_bodies_and_keep_native_controls()
         &repo.layout,
         1,
         16 * 1024 * 1024,
+        u64::MAX,
         &server.cancellation,
     )
     .await
