@@ -277,7 +277,8 @@ async fn catalog_control_identity_is_independent_of_materialization() {
         paged[0].materialize_catalog(layout.store()).await.unwrap(),
         Some(expected)
     );
-    let mut conflicting = paged[0].clone();
-    conflicting.catalog_identity.as_mut().unwrap().1 = "f".repeat(64);
-    assert_ne!(conflicting, full[0]);
+    let mut conflicting = paged;
+    let record = Arc::get_mut(&mut conflicting[0].record).unwrap();
+    record.catalog.as_mut().unwrap().1 = "f".repeat(64);
+    assert_ne!(conflicting, full);
 }

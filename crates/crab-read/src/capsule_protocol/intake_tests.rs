@@ -440,16 +440,14 @@ async fn pack_selection_requires_physical_candidates_for_every_requested_object(
     let run = CapsuleRun::leaf(candidate).unwrap();
     let source = PackSourceDescriptor::from_capsule_run(&run).unwrap();
     let pack = source.members()[0].pack().blake3().to_owned();
-    view.checkpoint = Some(
-        LayeredCheckpoint::build(
-            1,
-            &"1".repeat(64),
-            vec![source],
-            PointerCatalog::new(),
-            None,
-        )
-        .unwrap(),
+    let checkpoint = LayeredCheckpoint::build(
+        1,
+        &"1".repeat(64),
+        vec![source],
+        PointerCatalog::new(),
+        None,
     );
+    view.checkpoint = Some(Arc::new(checkpoint.unwrap()));
     // Visibility keys may have no frontier placement: an inherited object
     // can need checkpoint placement that this capture has not materialized.
     view.frontier_object_admission = Arc::new(BTreeMap::from([

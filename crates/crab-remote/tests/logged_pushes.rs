@@ -17,6 +17,7 @@ use crab_git::{
 use crab_read::capsule_protocol::{
     CapsuleReadLimits, CapsuleRepositoryCapture, CapsuleRepositoryView,
 };
+use crab_remote::checkpoint::maintain_capsule_repository;
 use crab_remote_git::{
     ObjectLimits, OperationLimits, RemoteGitRuntime, RepositoryIdentity, RepositoryOptions,
 };
@@ -193,7 +194,7 @@ impl Session {
     /// Fold every push into a checkpoint and capture the new root.
     async fn checkpoint(&mut self) {
         let cancel = CancellationToken::new();
-        crab_remote::checkpoint::maintain_capsule_repository(&self.layout, 1, LIMIT, &cancel)
+        maintain_capsule_repository(&self.layout, 1, LIMIT, LIMIT, &cancel)
             .await
             .unwrap();
         self.capture = capture(&self.layout).await;
