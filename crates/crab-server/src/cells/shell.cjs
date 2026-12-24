@@ -534,6 +534,24 @@ function restore(artifact, index) {
     return join(base, ...prefix);
 }
 
+// The JavaScript actions that started, by their step. At the end of the job each
+// cleans up with the settings of that step and the state that it kept.
+const programs = new Map();
+// Returns the step as its phase runs it, or nothing if there is nothing to run.
+function phase(step, index, calls = []) {
+    const { program, env } = step;
+    if (program.main === undefined) {
+        programs.set(index, {
+            with: step.with, "timeout-minutes": step["timeout-minutes"],
+            "continue-on-error": step["continue-on-error"] || calls.some(call => call.tolerated),
+            env: Object.fromEntries(program.env.map(name => [name, env[name]])), state: {},
+        });
+        return { ...step, state: {} };
+    }
+    const main = programs.get(program.main);
+    return main && { ...step, ...main, env: { ...env, ...main.env } };
+}
+
 async function execute(step, index, output, environment, artifact) {
     log.notice = artifact?.error ?? artifact?.warning;
     // Every version that planning accepts behaves alike.
@@ -590,8 +608,8 @@ async function execute(step, index, output, environment, artifact) {
     const path = join(root, "path-" + index);
     fs.writeFileSync(path, "", {flag: "wx"});
     env.GITHUB_PATH = path;
-    // Workflows expect both files in every step. Nothing reads them: a shell
-    // step has no post phase, and summaries bypass the approved log lines.
+    // Workflows expect both files in every step. Only the post phase of an action
+    // reads a state. Nothing reads a summary: it bypasses the approved log lines.
     for (const name of ["GITHUB_STATE", "GITHUB_STEP_SUMMARY"]) {
         env[name] = join(root, name + "-" + index);
         fs.writeFileSync(env[name], "", {flag: "wx"});
@@ -613,16 +631,31 @@ async function execute(step, index, output, environment, artifact) {
         }
         return status;
     }
-    const shell = step.shell || "bash";
-    requireValid(typeof step.run === "string" && (shell === "bash" || shell === "sh"));
-    const args = step.shell === "bash" ? ["--noprofile", "--norc", "-eo", "pipefail"] : ["-e"];
-    // Only the steps of a shared action have an absolute path, to its files.
-    const directory = step["working-directory"] ?? ".";
-    const shared = directory.startsWith(actions + "/");
-    log.exit = await run("/bin/" + shell, [...args, "-c", step.run], env, shared
-        ? join(actionsRoot, ...parts(directory.slice(actions.length + 1)))
-        : join(workspaceRoot, ...parts(directory)));
-    attempt("commands", () => addPaths(commandLines(path).filter(Boolean)));
+    if (step.program) {
+        const { node, file } = step.program;
+        allow(fs.existsSync(file), "program");
+        for (const [name, value] of Object.entries(step.with)) {
+            env["INPUT_" + name.replaceAll(" ", "_").toUpperCase()] = value;
+        }
+        for (const [name, value] of Object.entries(step.state)) env["STATE_" + name] = value;
+        // The image has Node.js 24 beside the version that runs this file.
+        log.exit = await run(node === 24 ? "/home/runner/externals/node24/bin/node" : process.execPath, [file], env);
+    } else {
+        const shell = step.shell || "bash";
+        requireValid(typeof step.run === "string" && (shell === "bash" || shell === "sh"));
+        const args = step.shell === "bash" ? ["--noprofile", "--norc", "-eo", "pipefail"] : ["-e"];
+        // Only the steps of a shared action have an absolute path, to its files.
+        const directory = step["working-directory"] ?? ".";
+        const shared = directory.startsWith(actions + "/");
+        log.exit = await run("/bin/" + shell, [...args, "-c", step.run], env, shared
+            ? join(actionsRoot, ...parts(directory.slice(actions.length + 1)))
+            : join(workspaceRoot, ...parts(directory)));
+    }
+    attempt("commands", () => {
+        addPaths(commandLines(path).filter(Boolean));
+        const main = programs.get(index);
+        if (main) main.state = entries(env.GITHUB_STATE);
+    });
     return log.exit;
 }
 
@@ -634,11 +667,12 @@ async function collect() {
         Buffer.byteLength(JSON.stringify({ ...state, env, runner, files: null })) <= STATE_BYTES;
     requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 32);
     for (let index = 0; index < first.count; index++) {
-        const { step, id, file_scope, artifact, error, reserve = 0, state: turned = state } =
+        const { step: sent, id, file_scope, artifact, error, reserve = 0, state: turned = state } =
             index === 0 ? first : await receive(index);
         // The host opens and closes local actions. A step reports to the last
         // one that is open, or else to the job.
         state = turned;
+        const step = sent?.program ? phase(sent, index, state.calls) : sent;
         const scope = state.calls?.at(-1) ?? state;
         const steps = scope.steps = Object.assign(Object.create(null), scope.steps);
         totals = { stdout: 0, stderr: 0 };

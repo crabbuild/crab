@@ -519,15 +519,25 @@ fn planning_names_the_file_and_line_of_a_problem_in_an_action() {
     let step = "- {run: echo, shell: sh}";
     for (action, line, reason) in [
         (
-            "runs: {using: node20, main: index.js}".into(),
+            "runs: {using: docker, image: Dockerfile}".into(),
             1,
             "unsupported kind of action",
         ),
         ("name: none".into(), 1, "unsupported kind of action"),
         (
+            "runs: {using: node20, main: ../../index.js}".into(),
+            1,
+            "invalid program of an action",
+        ),
+        (
+            "runs:\n  using: node24\n  main: a.js\n  post: b.js\n  post-if: secrets.KEY".into(),
+            5,
+            "unsupported condition or undeclared dependency",
+        ),
+        (
             format!("inputs: {{'a b': {{}}}}\n{}", action(step)),
             1,
-            "invalid input of a composite action",
+            "invalid input of an action",
         ),
         (
             format!("{}outputs: {{x: {{}}}}\n", action(step)),
@@ -557,6 +567,18 @@ fn planning_names_the_file_and_line_of_a_problem_in_an_action() {
     let bare = workflow("- uses: ./a").replace("- uses: actions/checkout@v4", "- run: echo");
     let reason = "a local action needs the commit in the workspace";
     assert_eq!(refused(bare, action(step)), at_call(reason));
+}
+
+#[test]
+fn a_condition_can_skip_a_step_with_the_shell_of_another_system() {
+    let step =
+        |system: &str| format!("- {{if: \"runner.os == '{system}'\", shell: pwsh, run: dir}}");
+    let steps = workflow(&[step("Windows"), step("Linux")].join("\n"));
+    let mut job = Job::new(&[(CI, &steps)]);
+    job.seen.runner.insert("os".into(), "Linux".into());
+    assert!(job.step(0, &[]).0["step"].is_null());
+    let error = "This step could not start: unsupported shell.";
+    assert_eq!(job.step(1, &[]).0["error"], error);
 }
 
 #[test]
@@ -775,11 +797,140 @@ fn planning_names_the_problem_of_a_shared_action() {
         let inside = ("acme/lint/action.yml@v1".into(), Some(4), reason.to_owned());
         assert_eq!(refused("acme/lint@v1", &found), inside, "{step}");
     }
-    let node = "runs: {using: node20, main: index.js}";
-    let found = [("acme/lint@v1", Ok(import(1, 'a', node)))];
-    let kind = "unsupported kind of action".to_owned();
+    let pre = "runs: {using: node20, pre: index.js, main: index.js}";
+    let found = [("acme/lint@v1", Ok(import(1, 'a', pre)))];
+    let reason = "unsupported pre phase of an action".to_owned();
     assert_eq!(
         refused("acme/lint@v1", &found),
-        ("acme/lint/action.yml@v1".into(), Some(1), kind)
+        ("acme/lint/action.yml@v1".into(), Some(1), reason)
     );
+}
+
+const CACHE: &str = r#"inputs:
+  key: {default: none}
+  token: {default: "${{ github.server_url == 'https://github.com' && github.token || '' }}"}
+runs: {using: node24, main: dist/main.js, post: ../lib/post.js, post-if: "success() || env.KEEP == 'yes'"}
+"#;
+
+#[test]
+fn javascript_actions_run_and_then_clean_up_in_reverse_order() {
+    let mut discovery = discovery(&[
+        (
+            CI,
+            &workflow(
+                r#"- {id: cache, uses: ./tools/cache, with: {KEY: "${{ github.event_name }}", extra: 1}, env: {MODE: fast}, timeout-minutes: 3}
+- uses: acme/tag@v1
+- run: echo "${{ steps.cache.outputs.hit }}""#,
+            ),
+        ),
+        ("tools/cache/action.yml", CACHE),
+    ]);
+    let tag = "runs: {using: node20, main: tag.js, post: tag.js}";
+    let tag = Ok(import(1, 'a', tag));
+    discovery.imports.insert("acme/tag@v1".into(), tag);
+    let plan = || manual(&discovery, CI, Fields::new(), "refs/heads/main").unwrap();
+    let mut job = Job::of(plan());
+    let (cache, _) = job.step(0, &[("hit", "yes")]);
+    assert_eq!(cache["count"], 6);
+    assert_eq!(
+        cache["step"]["with"],
+        json!({"key": "workflow_dispatch", "token": "", "extra": "1"})
+    );
+    assert_eq!(cache["step"]["timeout-minutes"], 3);
+    assert_eq!(
+        cache["step"]["program"],
+        json!({"node": 24, "file": "/tmp/job/workspace/tools/cache/dist/main.js", "env": ["MODE"]})
+    );
+    let labels = [
+        "actions/checkout@v4",
+        "./tools/cache",
+        "acme/tag@v1",
+        "Run shell command",
+        "Post acme/tag@v1",
+        "Post ./tools/cache",
+    ];
+    assert_eq!(cache["labels"], json!(labels));
+    let file = format!("/tmp/job/actions/{}/tag.js", "a".repeat(40));
+    let main = json!({"node": 20, "file": file, "env": []});
+    assert_eq!(job.step(0, &[]).0["step"]["program"], main);
+    assert_eq!(job.step(1, &[]).0["step"]["run"], "echo \"yes\"");
+    // Without a condition, an action cleans up also after a failure.
+    let (post, _) = job.step(0, &[]);
+    let main = json!({"node": 20, "file": file, "main": 2});
+    assert_eq!(post["step"]["program"], main);
+    let kept = job.seen.clone();
+    assert!(job.step(0, &[]).0["step"].is_null());
+    // The end of the job sees what its steps left in the environment.
+    (job.seen, job.index) = (kept, 5);
+    job.seen.env.insert("KEEP".into(), "yes".into());
+    let (post, _) = job.step(0, &[]);
+    assert_eq!(
+        post["step"]["program"],
+        json!({"node": 24, "file": "/tmp/job/workspace/tools/lib/post.js", "main": 1})
+    );
+}
+
+#[test]
+fn a_javascript_action_reports_to_the_composite_action_around_it() {
+    let setup = r#"inputs: {level: {default: high}}
+outputs: {found: {value: "${{ steps.scan.outputs.found }}"}}
+runs:
+  using: composite
+  steps:
+    - {id: scan, uses: ./scan, with: {depth: "${{ inputs.level }}"}, env: {DEPTH: 1}}
+"#;
+    let scan = "inputs: {depth: {}}\nruns: {using: node20, main: a.js, post: b.js}";
+    let steps = workflow(
+        r#"- {id: setup, uses: ./setup, env: {TEAM: blue}}
+- run: echo "${{ steps.setup.outputs.found }}""#,
+    );
+    let mut job = Job::new(&[
+        (CI, &steps),
+        ("setup/action.yml", setup),
+        ("scan/action.yml", scan),
+    ]);
+    let (scan, _) = job.step(0, &[("found", "3")]);
+    assert_eq!(scan["step"]["with"], json!({"depth": "high"}));
+    assert_eq!(scan["step"]["program"]["env"], json!(["DEPTH", "TEAM"]));
+    assert_eq!(scan["step"]["env"]["TEAM"], "blue");
+    assert_eq!(job.step(0, &[]).0["step"]["run"], "echo \"3\"");
+    // The action around it has ended long before.
+    let (post, _) = job.step(0, &[]);
+    assert_eq!(post["labels"][3], "Post ./setup / ./scan");
+    assert_eq!(post["step"]["program"]["main"], 1);
+    assert_eq!(post["step"]["env"], json!({}));
+}
+
+#[test]
+fn a_local_javascript_action_runs_only_as_it_was_planned() {
+    let files: &[(&str, &str)] = &[
+        (CI, &workflow("- run: echo\n- uses: ./tools/cache")),
+        ("tools/cache/action.yml", CACHE),
+    ];
+    let file = "tools/cache/action.yml".to_owned();
+    let mut job = Job::new(files);
+    // The step before the action reports the file.
+    let scope = job.step(0, &[]).0["file_scope"].clone();
+    assert_eq!(scope, json!([[file, ""]]));
+    let seen = job.seen.clone();
+    let mut error = |files: Option<BTreeMap<String, [u8; 32]>>| {
+        job.seen = seen.clone();
+        job.seen.files = files;
+        job.index = 2;
+        job.step(1, &[]).0["error"].clone()
+    };
+    let known = seen.files.clone().unwrap();
+    let changed = known.keys().map(|name| (name.clone(), [0; 32])).collect();
+    assert_eq!(error(Some(known)), Value::Null);
+    for (files, reason) in [
+        (Some(changed), "its file has changed since the checkout"),
+        (
+            Some(BTreeMap::new()),
+            "its file is missing in the workspace",
+        ),
+        (None, "its file could not be read"),
+    ] {
+        let expected = format!("This action could not start: {reason}.");
+        assert_eq!(error(files), expected);
+    }
 }

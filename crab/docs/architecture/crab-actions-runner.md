@@ -331,7 +331,7 @@ another implementation under a commit identity.
    the same verification path. A missing revision fails locally with its exact
    reference. No runtime Marketplace lookup, GitHub download, registry proxy
    to GitHub or external-provider retry is allowed.
-5. Take other composite actions from the repository with their name on this
+5. Take other actions from the repository with their name on this
    server, which administrators can import or mirror. Git verifies its content,
    and the plan pins the commit. A catalog name never resolves there, so no
    repository can replace a native action.
@@ -4664,6 +4664,14 @@ these steps and the outputs after the last one. In between, the runner keeps the
 inputs, step results and status of each open action beside those of the job, in
 the same 16 KiB. The [evaluator](../../../crates/crab-server/src/actions/plan/composite.rs)
 compares the file in the workspace with the plan before an action starts.
+
+A JavaScript action is one step for its `main` program and one at the end of the
+job for its `post` program. Its inputs reach the program as `INPUT_*` variables.
+The runner keeps them, the variables of the step and the saved state in memory
+for the `post` program, so no later step can change them. An action that never
+started has no such record, and its `post` step is skipped. Planning refuses a
+`pre` program, because Crab would have to run it before the checkout. None of
+the 68 most used actions of a public sample has one.
 
 An action of another repository on the server runs the same way. While
 [planning](../../../crates/crab-server/src/actions/imports.rs) an event, the

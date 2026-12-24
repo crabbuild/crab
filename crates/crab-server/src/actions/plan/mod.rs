@@ -14,6 +14,7 @@ mod language_tests;
 mod matrix;
 mod runtime;
 mod schedule;
+mod script;
 pub(crate) use runtime::{Instruction, MAX_STEPS, Observation};
 pub(crate) use schedule::{Change, Outcome};
 mod source;
@@ -337,8 +338,11 @@ fn permissions(v: Option<&Value>, inherited: bool) -> Check<bool> {
 }
 
 fn run_options(options: &Fields, scope: &condition::Context<'_>) -> Check<()> {
+    // Its condition can skip a step that belongs to another system.
+    let sure = |v| Ok::<_, &'static str>(scope.condition(v)? == Some(true));
     if let Some(v) = options.get("shell")
-        && !matches!(scope.resolve(v)?.as_str(), Some("bash" | "sh"))
+        && !supported_shell(&scope.resolve(v)?)
+        && sure(options.get("if"))?
     {
         return Err("unsupported shell");
     }
@@ -349,6 +353,10 @@ fn run_options(options: &Fields, scope: &condition::Context<'_>) -> Check<()> {
         return Err("invalid working directory");
     }
     Ok(())
+}
+
+fn supported_shell(shell: &Value) -> bool {
+    matches!(shell.as_str(), Some("bash" | "sh"))
 }
 
 fn defaults(options: &Fields, scope: &condition::Context<'_>) -> Check<()> {
@@ -704,7 +712,16 @@ fn build(
                     "Name the repository of the action instead of ./, which means the workspace of the job."
                 }
                 "unsupported kind of action" => {
-                    "Use an action with runs.using: composite. Crab runs no JavaScript or Docker actions from repositories."
+                    "Use a composite action, or a JavaScript action for node20 or node24. Crab runs no Docker actions."
+                }
+                "unsupported pre phase of an action" => {
+                    "Crab runs the main and post programs of an action. Move the work of pre to a step of the job."
+                }
+                "invalid program of an action" => {
+                    "Set runs.main to a file in the repository of the action."
+                }
+                "unsupported shell" => {
+                    "Set shell to bash or sh. Give a step for another system a condition, such as if: runner.os == 'Windows'."
                 }
                 "missing shell" => {
                     "Set shell to bash or sh for each run step of a composite action."
@@ -897,7 +914,7 @@ impl<'a> Builder<'a> {
                 if !step.contains_key("shell") && !step.contains_key("working-directory") =>
             {
                 self.line = Some(loc.at("uses").line);
-                if composite::is_composite(action) {
+                if composite::from_repository(action) {
                     return self.action(step, action, inherited, scope, loc);
                 }
                 if composite && action.starts_with("actions/checkout@") {
@@ -908,7 +925,11 @@ impl<'a> Builder<'a> {
             }
             _ => return Err("invalid run or uses step"),
         }
-        self.steps += 1;
+        self.count(1)
+    }
+
+    fn count(&mut self, steps: usize) -> Check<()> {
+        self.steps += steps;
         if self.steps > 64 {
             return Err("invalid step count");
         }

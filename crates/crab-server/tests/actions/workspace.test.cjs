@@ -908,6 +908,106 @@ test("a job without the files of its shared actions fails in its first step", ()
     }
 });
 
+// An action whose two programs are these lines, and the steps that run them.
+function javascript(main, post, settings = {}, node = 20) {
+    const action = committed(cwd => {
+        fs.writeFileSync(join(cwd, "main.js"), prologue + main.join("\n"));
+        fs.writeFileSync(join(cwd, "post.js"), prologue + post.join("\n"));
+    });
+    const file = name => "$TMPDIR/actions/" + action.commit + "/" + name;
+    const { env = {}, own = Object.keys(env), ...step } = settings;
+    return {
+        source: { commit: action.commit, actions: [action] },
+        main: { id: "main", step: { with: {}, ...step, env, program: { node, file: file("main.js"), env: own } } },
+        // The main phase is the second step of each test.
+        post: { step: { env: {}, program: { node, file: file("post.js"), main: 1 } } },
+    };
+}
+const prologue = "const { env } = process, fs = require('node:fs');\n" +
+    "const set = (file, text) => fs.appendFileSync(env['GITHUB_' + file], text + '\\n');\n";
+
+test("a JavaScript action cleans up with its own settings and the state that it kept", () => {
+    const keep = ["LEVEL", "MODE", "INPUT_KEY-NAME", "INPUT_EMPTY", "STATE_saved", "STATE_two-lines", "GITHUB_JOB", "CI"];
+    const report = "set('ENV', 'SEEN<<EOF\\n' + JSON.stringify(" + JSON.stringify(keep) + ".map(name => env[name])) + '\\nEOF');";
+    const { source, main, post } = javascript([
+        "if (process.cwd() !== fs.realpathSync(env.GITHUB_WORKSPACE)) process.exit(9);",
+        "set('OUTPUT', 'keys=' + Object.keys(env).filter(name => /^STATE_/.test(name)));",
+        "set('PATH', '/opt/added');",
+        "set('STATE', 'saved=1\\ntwo-lines<<EOF\\na=b\\nc\\nEOF');",
+        report,
+    ], [report], { with: { "key-name": "a b", empty: "" }, env: { LEVEL: "own", MODE: "job" }, own: ["LEVEL"] });
+    const later = { id: "later", step: { run: 'case "$PATH" in /opt/added:*) echo "keys=$STATE_saved" >> "$GITHUB_OUTPUT";; esac' } };
+    post.step.env = { LEVEL: "later", MODE: "later" };
+    const result = collect({ run: "true" }, 60000, [main, later, post], source);
+    assert.equal(result.status, 0, result.stderr);
+    const [, first, , end] = records(result);
+    assert.deepEqual(end.steps.main.outputs, { keys: "" });
+    assert.deepEqual(end.steps.later.outputs, { keys: "" });
+    const seen = page => JSON.parse(page.env.SEEN);
+    assert.deepEqual(seen(first), ["own", "job", "a b", "", null, null, "build", "true"]);
+    assert.deepEqual(seen(end), ["own", "later", "a b", "", "1", "a=b\nc", "build", "true"]);
+    assert.equal(end.failed, false);
+});
+
+test("an action cleans up unless it never started", () => {
+    const post = ["set('ENV', 'CLEANED=' + env.STATE_done);"];
+    const failing = javascript(["set('STATE', 'done=yes');", "process.exit(3);"], post);
+    const slow = javascript(["setInterval(() => {}, 1000);"], post, { "timeout-minutes": 1 });
+    // The host sends no program of a step that it could not prepare.
+    const refused = { id: "main", step: {}, error: "Unsupported value" };
+    for (const [action, main, exit, cleaned] of [
+        [failing, failing.main, 3, "yes"],
+        [slow, slow.main, 1, "undefined"],
+        [failing, { id: "main", step: null }, null, undefined],
+        [failing, refused, 1, undefined],
+    ]) {
+        const result = collect({ run: "true" }, 600000, [main, action.post], action.source, undefined,
+            action === slow ? faster(60) : "");
+        assert.equal(result.status, 0, result.stderr);
+        const [, first, end] = records(result);
+        assert.equal(first.log.exit, exit);
+        assert.equal(end.log.exit, cleaned ? 0 : null);
+        assert.equal(end.env.CLEANED, cleaned);
+    }
+});
+
+test("cleaning up cannot fail a job that tolerates the action", () => {
+    const { source, main, post } = javascript([], ["process.exit(4);"]);
+    const outer = tolerated => ({ path: "/", inputs: {}, env: {}, steps: {}, failed: false, closed: false, tolerated });
+    const inside = tolerated => ({ ...main, state: { failed: false, steps: {}, calls: [outer(tolerated)] } });
+    const after = { ...post, state: { failed: false, steps: {} } };
+    for (const [first, failed] of [
+        [main, true],
+        [{ ...main, step: { ...main.step, "continue-on-error": true } }, false],
+        [inside(false), true],
+        [inside(true), false],
+    ]) {
+        const end = last(collect({ run: "true" }, 60000, [first, after], source));
+        assert.equal(end.log.exit, 4);
+        assert.equal(end.failed, failed);
+    }
+});
+
+test("an action selects its version of Node.js", () => {
+    const { source, main } = javascript(["set('OUTPUT', 'node=' + env.COMMAND);"], [], {}, 24);
+    // Only the runner image has this version.
+    const prelude = 'const child = require("node:child_process"), real = child.spawn;' +
+        "child.spawn = (command, args, options) => real(command.includes('node24') ? process.execPath : command, args, " +
+        "{ ...options, env: { ...options.env, COMMAND: command } });";
+    const end = last(collect({ run: "true" }, 60000, [main], source, undefined, prelude));
+    assert.equal(end.steps.main.outputs.node, "/home/runner/externals/node24/bin/node");
+});
+
+test("an action without its program or with an invalid state says so", () => {
+    const { source, main } = javascript(["set('STATE', 'no assignment');"], []);
+    const missing = structuredClone(main);
+    missing.step.program.file += "x";
+    for (const [step, exit, notice] of [[main, 1, "commands"], [missing, 1, "program"]]) {
+        const { log, failed } = last(collect({ run: "true" }, 60000, [step], source));
+        assert.deepEqual([log.exit, log.notice, failed], [exit, notice, true]);
+    }
+});
+
 test("checkout is shallow, detached and bound to the supplied commit", () => {
     const cwd = fs.mkdtempSync(join(tmpdir(), "checkout-"));
     try {

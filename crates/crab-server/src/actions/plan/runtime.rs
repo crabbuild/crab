@@ -363,6 +363,7 @@ fn supported_job(layout: &composite::Layout, read: bool) -> bool {
         && steps.iter().enumerate().all(|(index, entry)| {
             let uses = entry.step.get("uses").and_then(Value::as_str);
             match uses {
+                _ if entry.program.is_some() => true,
                 None => entry.step.get("run").is_some_and(Value::is_string),
                 // The catalog holds only actions that the runner implements.
                 Some(name) => !name.starts_with("actions/checkout@") || (read && index == 0),
@@ -419,7 +420,8 @@ impl<'a> Definition<'a> {
         index: usize,
         runtime: &Observation,
     ) -> Check<Instruction> {
-        let step = &layout.steps.get(index).ok_or("invalid step index")?.step;
+        let entry = layout.steps.get(index).ok_or("invalid step index")?;
+        let step = &entry.step;
         layout.check(index, runtime)?;
         let mut observed = runtime.clone();
         let refused = layout.open(index, self, &mut observed);
@@ -446,7 +448,7 @@ impl<'a> Definition<'a> {
             Ok(None) => return Ok(prepared),
             Ok(Some(observed)) => {
                 let mut step = step.clone();
-                let result = self.expand(&mut step, &observed);
+                let result = self.expand(entry, &mut step, &observed);
                 if result.is_err() {
                     // GitHub lets a job continue only after the condition passed.
                     step.retain(|key, value| key == "continue-on-error" && value.is_boolean());
@@ -459,7 +461,12 @@ impl<'a> Definition<'a> {
                 Some(reason)
             }
         };
-        prepared.error = failure.map(|reason| format!("This step could not start: {reason}."));
+        let what = if entry.program.is_some() {
+            "action"
+        } else {
+            "step"
+        };
+        prepared.error = failure.map(|reason| format!("This {what} could not start: {reason}."));
         Ok(prepared)
     }
 
@@ -480,7 +487,12 @@ impl<'a> Definition<'a> {
         Ok(enabled.then_some(observed))
     }
 
-    fn expand(&self, step: &mut Fields, observed: &Observation) -> Check<()> {
+    fn expand(
+        &self,
+        entry: &composite::Entry,
+        step: &mut Fields,
+        observed: &Observation,
+    ) -> Check<()> {
         let context = self.context(observed);
         let env = &observed.env;
         step.remove("if");
@@ -514,10 +526,18 @@ impl<'a> Definition<'a> {
                 *v = context.template(v)?.ok_or("unresolved step value")?;
             }
         }
-        if let Some(args) = step.get_mut("with").and_then(Value::as_object_mut) {
+        if let Some(program) = &entry.program {
+            program.load(entry, step, &context, observed)?;
+        } else if let Some(args) = step.get_mut("with").and_then(Value::as_object_mut) {
             for value in args.values_mut() {
                 *value = context.resolve(value)?;
             }
+        }
+        if step
+            .get("shell")
+            .is_some_and(|v| !super::supported_shell(v))
+        {
+            return Err("unsupported shell");
         }
         // A previous step can supply the directory only after admission.
         if let Some(path) = step.get_mut("working-directory") {

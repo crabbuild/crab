@@ -511,8 +511,9 @@ the server only as an [approved server](#network-access).
 
 ### Local actions
 
-A step can use a composite action of the same repository. Its path starts with
-`./`, and `actions/checkout` must be the first step of the job:
+A step can use an action of the same repository, either a composite or a
+[JavaScript action](#javascript-actions). Its path starts with `./`, and
+`actions/checkout` must be the first step of the job:
 
 ```yaml
 steps:
@@ -525,26 +526,27 @@ steps:
 ```
 
 Crab reads `action.yml`, or else `action.yaml`, from this folder of the commit.
+These rules apply to the steps of a composite action:
 
 | Topic | Rule |
 | --- | --- |
 | Log and limits | Each step of an action has its own place in the log, such as `setup / Install`. It counts toward the 32 steps of the job |
 | `run` | Needs its own `shell`, `bash` or `sh`. The `defaults.run` of the workflow do not apply |
-| `uses` | The [supported actions](#supported-actions) other than checkout, and more local actions. Workflows and actions can use each other up to ten levels deep |
+| `uses` | The [supported actions](#supported-actions) other than checkout, and more actions. Workflows and actions can use each other up to ten levels deep |
 | Expressions | `inputs`, `steps` and `success()` or `failure()` belong to the action. `job.status` stays that of the job. `needs` is not available |
 | Files | `${{ github.action_path }}` and `GITHUB_ACTION_PATH` name the folder of the action |
 
-The signed approval covers the files of local actions like the workflow file. A
-pull request that changes one starts no run. An action does not start if an
-earlier step changed its file in the workspace.
+The signed approval covers the `action.yml` of local actions like the workflow
+file. A pull request that changes one starts no run. An action does not start if
+an earlier step changed this file in the workspace.
 
-Local JavaScript and Docker actions return 422, and so does `timeout-minutes` on
-a step that uses a local action.
+Docker actions return 422, and so does `timeout-minutes` on a step that uses a
+composite action.
 
 ### Actions of other repositories
 
-A step can also use a composite action of another repository on the same server.
-Name the repository, the folder of the action and a revision:
+A step can also use an action of another repository on the same server. Name the
+repository, the folder of the action and a revision:
 
 ```yaml
 steps:
@@ -569,6 +571,26 @@ Crab looks up the revision when it plans a run, and a rerun keeps that commit.
 If a tag or branch moves, new runs use its new commit, so their plan needs a new
 approval. Keep old commits of a shared action on a branch or tag. A job fails if
 its action no longer exists.
+
+### JavaScript actions
+
+Crab runs the `main` program of a JavaScript action in its step, and the `post`
+program at the end of the job. With one you can set up another language, for
+example with `actions/setup-python` or `actions/setup-go` after you
+[mirror their repositories](#actions-of-other-repositories).
+
+| Topic | Rule |
+| --- | --- |
+| Programs | Built files that the repository contains, such as `dist/index.js`. A `pre` program returns 422 |
+| Node.js | `node24` runs with version 24. `node20` and older ones run with version 20 |
+| `post` | Runs if `main` started, also after a failure unless `post-if` excludes it, but not in a cancelled run. The last action cleans up first. It counts toward the 32 steps |
+| Downloads | Without a network, an action only finds tools that the [runner image](../CELLAR.md#tools-for-jobs) has in `RUNNER_TOOL_CACHE`. Else its servers need an [approval](#network-access) |
+| GitHub | There is no token, API or cache service. An input default of `${{ github.token }}` or `${{ github.server_url }}` is empty |
+| Results | Only from the [step command files](#step-command-files). An old action that prints `::set-output` or `::save-state` sets nothing |
+
+The approval covers the commit of an action from another repository, and so its
+programs. For a local action it covers only `action.yml`. A pull request can
+change the programs, as it can change a script.
 
 ### Planning conditions
 
@@ -721,7 +743,9 @@ before launching the command. An unusable directory fails the step.
 
 The default shell runs Bash with `-e`. Explicit `shell: bash` also
 enables `pipefail` and skips startup profiles. Explicit `shell: sh` uses
-`sh -e`. Changing directories leaves `GITHUB_WORKSPACE` unchanged.
+`sh -e`. Another shell such as `pwsh` returns 422, unless a condition such as
+`if: runner.os == 'Windows'` can skip the step. The step fails if it does start.
+Changing directories leaves `GITHUB_WORKSPACE` unchanged.
 Artifact paths and `hashFiles` patterns still start at that root.
 
 ### Trusted branch pushes
@@ -974,7 +998,7 @@ the text can change.
 | --- | --- | --- |
 | `filtered` | The event, branch, activity or path filters do not match | Check the filters under `on` |
 | `unsupported` | Crab cannot run part of the workflow. `source` has its `path` and `line` | Follow `remediation` |
-| `executor` | A job has steps that the executor cannot run | Use at most 32 steps, with those of composite actions. Put `actions/checkout` first and allow `contents: read` |
+| `executor` | A job has steps that the executor cannot run | Use at most 32 steps, with those of composite actions and `post` programs. Put `actions/checkout` first and allow `contents: read` |
 | `unapproved` | No current signed approval covers the plan | Ask the administrator to sign it again |
 | `definition` | The pull request changes the workflow, or a workflow or local action that it uses | Merge that change first |
 | `conflict` | The pull request conflicts with its base | Resolve the conflict and push |
@@ -1165,7 +1189,8 @@ not those of a single step. A malformed entry or an exceeded limit fails
 the step.
 
 Steps can also write to `GITHUB_STEP_SUMMARY` and `GITHUB_STATE`. Crab
-discards both files, so the run page shows no summary text.
+discards the summary, so the run page shows none. Only the `post` program of
+the same [JavaScript action](#javascript-actions) gets the state.
 
 ```yaml
 steps:

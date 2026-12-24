@@ -139,6 +139,7 @@ pub(super) enum Notice {
     Commands,
     State,
     Directory,
+    Program,
     Spawn,
     Disk,
     Checkout,
@@ -162,6 +163,9 @@ impl Notice {
             }
             Self::State => "Step outputs and environment values exceed 16 KiB for this job.",
             Self::Directory => "The working directory does not exist in the workspace.",
+            Self::Program => {
+                "The program of this action does not exist. Commit the built files of a JavaScript action."
+            }
             Self::Spawn => {
                 "The command could not start. The job may have reached its limit of 400 processes."
             }
