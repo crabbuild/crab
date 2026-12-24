@@ -1,4 +1,4 @@
-//! Reads of immutable bodies that a durable log accepted before their origin upload.
+//! Reads of immutable bodies that a durable log accepted and the origin may lack.
 
 use std::{fmt, sync::Arc};
 
@@ -10,16 +10,29 @@ use object_store::{
     path::Path,
 };
 
-use crate::{Result, Store, map_object_store_error};
+use crate::{Result, Store, StoreLayout, map_object_store_error};
 
-/// Bodies served from memory until the origin holds them.
+/// Bodies that a durable log accepted, served from memory.
 ///
-/// Insert only content-addressed bytes that a durable log already retains, and
-/// remove them only after the origin upload succeeds. A verified read cache may
-/// then keep a range it read here, because the origin holds the same bytes.
-/// Clones share one set.
+/// Insert only content-addressed bytes that the log still retains. The origin may
+/// only ever store them inside a larger object. Whoever names one by its own path
+/// therefore keeps the set. Clones share it, and only clones are equal.
 #[derive(Clone, Default)]
 pub struct PendingObjects(Arc<InMemory>);
+
+impl PartialEq for PendingObjects {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PendingObjects {}
+
+impl fmt::Debug for PendingObjects {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PendingObjects")
+    }
+}
 
 impl PendingObjects {
     /// Serve `bytes` at `path` before any origin read.
@@ -28,14 +41,6 @@ impl PendingObjects {
             .put(path, bytes.into())
             .await
             .map(drop)
-            .map_err(|error| map_object_store_error(error, path.as_ref()))
-    }
-
-    /// Return later reads of `path` to the origin.
-    pub async fn remove(&self, path: &Path) -> Result<()> {
-        self.0
-            .delete(path)
-            .await
             .map_err(|error| map_object_store_error(error, path.as_ref()))
     }
 
@@ -54,6 +59,9 @@ impl Store {
     /// HEAD requests keep describing the origin alone.
     #[must_use]
     pub fn with_pending_objects(mut self, pending: PendingObjects) -> Self {
+        if self.pending.as_ref() == Some(&pending) {
+            return self;
+        }
         // Signed requests skip `inner`. They stay available for paths that
         // `pending` does not hold, unlike under admission or observation.
         let read_wrapped = self.read_wrapped;
@@ -66,6 +74,24 @@ impl Store {
         self.read_wrapped = read_wrapped;
         self.pending = Some(pending);
         self
+    }
+
+    /// Bodies that this store reads before the origin, if any.
+    #[must_use]
+    pub fn pending_objects(&self) -> Option<&PendingObjects> {
+        self.pending.as_ref()
+    }
+}
+
+impl StoreLayout<Store> {
+    /// Read `pending` bodies before this layout's origin.
+    #[must_use]
+    pub fn with_pending_objects(&self, pending: &PendingObjects) -> Self {
+        Self::with_global_prefix(
+            self.store().clone().with_pending_objects(pending.clone()),
+            self.repo_prefix().to_owned(),
+            self.global_prefix().to_owned(),
+        )
     }
 }
 
@@ -176,8 +202,6 @@ mod tests {
 
         assert!(store.put_if_absent(&path, body.clone()).await.unwrap());
         assert_eq!(origin.get_with_etag(&path).await.unwrap().0, body);
-        pending.remove(&path).await.unwrap();
-        assert_eq!(store.get_with_etag(&path).await.unwrap().0, body);
     }
 
     #[tokio::test]

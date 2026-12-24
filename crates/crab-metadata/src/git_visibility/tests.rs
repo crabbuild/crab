@@ -517,18 +517,20 @@ fn new_ref_delta_can_reuse_an_existing_base_closure() {
     )
     .expect("valid base visibility index");
     let edit = GitVisibilityEdit::from_delta_objects(
-        Some(base_oid),
+        Some(base_oid.clone()),
         new_oid.clone(),
         vec![new_oid.clone()],
         Vec::new(),
     );
 
     index
-        .apply_edit_with_base(
-            "refs/heads/feature".to_owned(),
-            &edit,
-            Some("refs/heads/main"),
+        .keep_bases(
+            BTreeSet::from([decode_oid(&base_oid).unwrap()]),
+            &BTreeMap::from([("refs/heads/main".to_owned(), base_oid)]),
         )
+        .unwrap();
+    index
+        .apply_borrowed_ref_edit("refs/heads/feature".to_owned(), &edit)
         .expect("base closure delta applies");
 
     assert_eq!(
@@ -613,7 +615,7 @@ fn fast_forward_transitions_compose_and_rewrites_invalidate_them() {
         ]),
     );
     index
-        .apply_edit("refs/heads/main".to_owned(), &first)
+        .apply_ref_edit("refs/heads/main".to_owned(), &first)
         .expect("first fast-forward");
     let second = GitVisibilityEdit::delta(
         Some("3".repeat(40)),
@@ -633,7 +635,7 @@ fn fast_forward_transitions_compose_and_rewrites_invalidate_them() {
         ]),
     );
     index
-        .apply_edit("refs/heads/main".to_owned(), &second)
+        .apply_ref_edit("refs/heads/main".to_owned(), &second)
         .expect("second fast-forward");
     let first_tip = decode_oid(&"1".repeat(40)).expect("valid OID");
     let second_tip = decode_oid(&"3".repeat(40)).expect("valid OID");
@@ -658,7 +660,7 @@ fn fast_forward_transitions_compose_and_rewrites_invalidate_them() {
         &BTreeSet::from(["6".repeat(40)]),
     );
     index
-        .apply_edit("refs/heads/main".to_owned(), &rewrite)
+        .apply_ref_edit("refs/heads/main".to_owned(), &rewrite)
         .expect("replacement update");
     let rewritten_tip = decode_oid(&"6".repeat(40)).expect("valid OID");
 
@@ -686,7 +688,7 @@ fn long_fast_forward_history_keeps_exact_incremental_closures() {
         next.insert(new_oid.clone());
         let edit = GitVisibilityEdit::delta(Some(oid(value - 1)), new_oid, &prior, &next);
         index
-            .apply_edit("refs/heads/main".to_owned(), &edit)
+            .apply_ref_edit("refs/heads/main".to_owned(), &edit)
             .expect("fast-forward visibility edit");
         prior = next;
     }
@@ -732,7 +734,7 @@ fn checkpoint_history_retains_one_fetch_interval() {
         next.insert(new_oid.clone());
         let edit = GitVisibilityEdit::delta(Some(oid(value - 1)), new_oid, &prior, &next);
         index
-            .apply_edit("refs/heads/main".to_owned(), &edit)
+            .apply_ref_edit("refs/heads/main".to_owned(), &edit)
             .expect("fast-forward visibility edit");
         prior = next;
     }
@@ -770,7 +772,7 @@ fn fast_forward_delta_positions_are_catalog_sorted() {
     let edit = GitVisibilityEdit::delta(Some(oid(0)), oid(3), &old, &new);
 
     index
-        .apply_edit("refs/heads/main".to_owned(), &edit)
+        .apply_ref_edit("refs/heads/main".to_owned(), &edit)
         .expect("fast-forward visibility edit");
 
     index
@@ -966,7 +968,7 @@ fn unrelated_ref_transition_bitmaps_follow_dictionary_growth() {
     let other_old = (100..164).map(oid).collect::<BTreeSet<_>>();
     let other_new = (100..196).map(oid).collect::<BTreeSet<_>>();
     index
-        .apply_edit(
+        .apply_ref_edit(
             "refs/heads/other".to_owned(),
             &GitVisibilityEdit::delta(Some(oid(163)), oid(195), &other_old, &other_new),
         )
@@ -976,7 +978,7 @@ fn unrelated_ref_transition_bitmaps_follow_dictionary_growth() {
     let mut main_new = main_old.clone();
     main_new.insert(oid(196));
     index
-        .apply_edit(
+        .apply_ref_edit(
             "refs/heads/main".to_owned(),
             &GitVisibilityEdit::delta(Some(oid(63)), oid(196), &main_old, &main_new),
         )
@@ -1013,7 +1015,7 @@ async fn stored_long_fast_forward_history_keeps_incremental_fetch_exact() {
         next.insert(new_oid.clone());
         let edit = GitVisibilityEdit::delta(Some(oid(value - 1)), new_oid, &prior, &next);
         index
-            .apply_edit("refs/heads/main".to_owned(), &edit)
+            .apply_ref_edit("refs/heads/main".to_owned(), &edit)
             .expect("fast-forward visibility edit");
         prior = next;
     }
@@ -1386,7 +1388,7 @@ async fn digest_v1_proof_promotes_to_exact_catalog_ordinals() {
     let closure = BTreeSet::from(["1".repeat(40), "2".repeat(40)]);
     let edit = GitVisibilityEdit::delta(Some("1".repeat(40)), "2".repeat(40), &closure, &closure);
     history_index
-        .apply_edit("refs/heads/main".to_owned(), &edit)
+        .apply_ref_edit("refs/heads/main".to_owned(), &edit)
         .expect("append catalog-bound visibility history");
     let mut history_manifest = manifest.clone();
     history_manifest
@@ -2485,7 +2487,7 @@ async fn journal_fast_forward_retains_the_exact_incremental_closure() {
 
 #[cfg(feature = "storage")]
 #[tokio::test]
-async fn new_ref_journal_delta_reuses_the_base_visibility_closure() {
+async fn new_ref_journal_delta_reuses_the_exact_base_closure() {
     use std::sync::Arc;
 
     use crab_storage::{Store, StoreLayout};
@@ -2526,17 +2528,31 @@ async fn new_ref_journal_delta_reuses_the_base_visibility_closure() {
     let evidence_hash = upload_edit(&store, &router, &evidence)
         .await
         .expect("upload new-ref visibility evidence");
-    let edits = [RefJournalEdit {
-        ref_name: "refs/heads/feature".to_owned(),
-        old_oid: None,
-        new_oid: Some(new_oid.clone()),
+    let moved_oid = "4".repeat(40);
+    let moved = GitVisibilityEdit::from_delta_objects(
+        Some(base_oid.clone()),
+        moved_oid.clone(),
+        vec![moved_oid.clone()],
+        Vec::new(),
+    );
+    let moved_hash = upload_edit(&store, &router, &moved)
+        .await
+        .expect("upload evidence of the base ref's later update");
+    let edit = |name: &str, old_oid, new_oid: &str, evidence| RefJournalEdit {
+        ref_name: name.to_owned(),
+        old_oid,
+        new_oid: Some(new_oid.to_owned()),
         peeled_oid: None,
         lock_holder: None,
-        visibility_evidence_hash: Some(evidence_hash),
-    }];
+        visibility_evidence_hash: Some(evidence),
+    };
+    let edits = [
+        edit("refs/heads/main", Some(base_oid), &moved_oid, moved_hash),
+        edit("refs/heads/feature", None, &new_oid, evidence_hash),
+    ];
     let final_refs = BTreeMap::from([
         ("refs/heads/feature".to_owned(), new_oid.clone()),
-        ("refs/heads/main".to_owned(), base_oid),
+        ("refs/heads/main".to_owned(), moved_oid),
     ]);
     let mut target = base.clone();
     target.generation = 5;
@@ -2558,9 +2574,10 @@ async fn new_ref_journal_delta_reuses_the_base_visibility_closure() {
     .expect("compact new-ref visibility evidence")
     .expect("base-anchored evidence should avoid a full rebuild");
 
-    assert!(compacted.contains_hex_in_ref("refs/heads/main", &"1".repeat(40)));
-    assert!(compacted.contains_hex_in_ref("refs/heads/feature", &new_oid));
-    assert!(compacted.contains_hex_in_ref("refs/heads/feature", &"2".repeat(40)));
+    assert_eq!(
+        compacted.objects_for_ref("refs/heads/feature"),
+        Some(["1", "2", "3"].map(|digit| digit.repeat(40)).to_vec())
+    );
 }
 
 #[cfg(feature = "storage")]

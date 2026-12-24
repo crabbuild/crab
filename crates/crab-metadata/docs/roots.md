@@ -44,10 +44,22 @@ The `CRBROOT2` envelope distinguishes linked format 2 from unpublished
 development layouts. The tagged `CRBROOT1` envelope is valid only for format 1.
 
 [Root format 2](../../crab-cli/docs/storage.md#linked-history-in-root-format-2)
-keeps up to three leaf pointers in each committed or prepared state. The
-next leaf stores that full page under the ref name in its authenticated run
-footer. The head records how many older leaves precede its inline pointers.
-Both states, the grant and the ref identity share one 4 KiB encoded limit.
+keeps the newest run pointers in each committed or prepared state. Once a state
+lists three, the next run stores that full page under the ref name in its
+authenticated footer. The head records how many older publications precede its
+inline pointers. Both states, the grant and the ref identity share one 64 KiB
+encoded limit.
+
+| Writer | Run of one publication | Page |
+| --- | --- | --- |
+| Direct push | A leaf | Every third leaf carries one |
+| Crab Server's push log | Up to 64 successive publications of the same refs | The run that follows a full state carries it |
+| Crab Server, leaf above 1 MiB | A leaf stored before the log took it | It carries none, so a state can list up to 32 runs until a later run does |
+
+A server's log shows accepted pushes before the origin has them.
+`CapsuleRefHead::accepted` builds those heads. They name each publication by its
+own leaf, which may only ever be stored inside a run, so they never leave the
+log's owner.
 
 A stable capture resolves the activation first. It follows only the visible
 state, verifying footer hashes, run identities and transaction order back to

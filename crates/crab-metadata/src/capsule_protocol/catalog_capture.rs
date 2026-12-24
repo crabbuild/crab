@@ -5,7 +5,7 @@ use super::{
     PointerCatalogAssembly, PointerCatalogInspection, PointerCatalogLookup, RootSnapshot,
     RunCatalogSource, VisibilityReconciliation, VisibleRefHeads, capture_ref_heads,
     load_layered_checkpoint, load_layered_checkpoint_control, materialize_visible_ref_heads,
-    order_ref_controls, select_ref_control_frontiers, select_ref_journal_controls,
+    order_ref_controls, refs_before, select_ref_control_frontiers, select_ref_journal_controls,
 };
 use crate::error::{MetadataError, Result};
 use crate::git_visibility::{GitVisibilityIndex, decode_oid};
@@ -435,25 +435,27 @@ async fn reconcile(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "catalog new tip proofs opened"
     );
+    // The checkpoint's closures precede the root's own controls.
+    let tips = refs_before(
+        root.refs(),
+        selected
+            .root_controls
+            .iter()
+            .map(CapsuleControl::transaction),
+    );
+    let store = layout.store().clone();
     let initial = match checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.visibility_reader(layout, MAX_CATALOG_BYTES))
         .transpose()?
         .flatten()
     {
-        Some(reader) => {
-            CapturedVisibility::from_checkpoint(
-                layout.store().clone(),
-                Arc::new(reader),
-                root.refs().keys().cloned(),
-            )
-            .await?
-        }
+        Some(reader) => CapturedVisibility::from_checkpoint(store, Arc::new(reader), &tips).await?,
         None => CapturedVisibility::new(
-            layout.store().clone(),
+            store,
             GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new())?,
-            root.refs().keys().cloned(),
-        ),
+            &tips,
+        )?,
     };
     tracing::debug!(
         elapsed_ms = started.elapsed().as_millis() as u64,

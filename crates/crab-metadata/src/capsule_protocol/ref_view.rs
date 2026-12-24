@@ -1,9 +1,13 @@
 //! Shared captured ref values and transaction ordering for Git and catalog readers.
 use crate::capsule_protocol::{
-    CapsuleControl, CapsulePointer, RepositoryRoot, VisibilityReconciliation,
+    CapsuleControl, CapsulePointer, CapsuleRefHead, CapsuleRefState, RepositoryRoot,
+    VisibilityReconciliation,
 };
 use crate::error::{MetadataError, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Borrow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// Visible ref values, publication positions and immutable frontiers for one capture.
 pub struct VisibleRefHeads {
@@ -19,8 +23,8 @@ pub struct VisibleRefHeads {
 
 /// Materialize only ref-head metadata from one epoch-filtered stable capture.
 pub fn materialize_visible_ref_heads(
-    root: &crate::capsule_protocol::RepositoryRoot,
-    heads: &[crate::capsule_protocol::CapsuleRefHead],
+    root: &RepositoryRoot,
+    heads: &[impl Borrow<CapsuleRefHead>],
     active: &BTreeSet<String>,
 ) -> Result<VisibleRefHeads> {
     materialize(root, heads, active, false)
@@ -33,11 +37,12 @@ pub struct RefTips {
     pub transactions: BTreeMap<String, String>,
 }
 
-/// Resolve advertised tips without opening linked history. The writer must
-/// recheck each edited checkpoint boundary before the conditional update.
+/// Resolve advertised tips without reading linked history, even if a capture holds
+/// it. The writer must recheck each edited checkpoint boundary before the
+/// conditional update.
 pub fn materialize_ref_tips(
     root: &RepositoryRoot,
-    heads: &[super::CapsuleRefHead],
+    heads: &[impl Borrow<CapsuleRefHead>],
     active: &BTreeSet<String>,
 ) -> Result<RefTips> {
     let view = materialize(root, heads, active, true)?;
@@ -50,7 +55,7 @@ pub fn materialize_ref_tips(
 
 fn materialize(
     root: &RepositoryRoot,
-    heads: &[super::CapsuleRefHead],
+    heads: &[impl Borrow<CapsuleRefHead>],
     active: &BTreeSet<String>,
     tips_only: bool,
 ) -> Result<VisibleRefHeads> {
@@ -59,10 +64,11 @@ fn materialize(
     let mut transactions = BTreeMap::new();
     let mut frontiers = BTreeMap::new();
     let mut pointers = root.capsule_frontier().to_vec();
-    let mut by_hash = pointers
+    let mut by_hash = root
+        .capsule_frontier()
         .iter()
         .enumerate()
-        .map(|(index, p)| (p.hash().to_owned(), index))
+        .map(|(index, pointer)| (pointer.hash(), index))
         .collect::<BTreeMap<_, _>>();
     // A physical run may retain a checkpointed prefix. Count only selected
     // transactions, deduplicating publications shared by several ref heads.
@@ -72,7 +78,7 @@ fn materialize(
         .flat_map(CapsulePointer::transaction_ids)
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    for head in heads {
+    for head in heads.iter().map(Borrow::borrow) {
         let state = head.visible(active);
         if state.transaction_id().is_some() && root.linked_refs() != state.is_linked() {
             return Err(frontier_contract(
@@ -107,10 +113,10 @@ fn materialize(
                 peeled_refs.remove(head.ref_name());
             }
         }
+        if tips_only && root.linked_refs() {
+            continue;
+        }
         if state.needs_history() {
-            if tips_only && root.linked_refs() {
-                continue;
-            }
             return Err(frontier_contract("unresolved ref history"));
         }
         for pointer in state.frontier() {
@@ -123,38 +129,13 @@ fn materialize(
                 }
                 Some(_) => {}
                 None => {
-                    by_hash.insert(pointer.hash().to_owned(), pointers.len());
+                    by_hash.insert(pointer.hash(), pointers.len());
                     pointers.push(pointer.clone());
                 }
             }
         }
-        // Pointers commit to exact ordered transaction IDs; both run loaders
-        // verify that binding. Resolve the checkpoint offset once for all readers.
-        let ids = state
-            .frontier()
-            .iter()
-            .flat_map(|pointer| pointer.transaction_ids())
-            .collect::<Vec<_>>();
-        let start = match root.compacted_ref_transactions().get(head.ref_name()) {
-            Some(compacted) => match ids.iter().position(|id| *id == compacted) {
-                Some(index) => index + 1,
-                None if state.checkpoint_transaction_id() == Some(compacted.as_str()) => 0,
-                None => {
-                    return Err(frontier_contract(format!(
-                        "ref {} does not extend its compacted transaction",
-                        head.ref_name()
-                    )));
-                }
-            },
-            None if state.checkpoint_transaction_id().is_none() => 0,
-            None => {
-                return Err(frontier_contract(format!(
-                    "ref {} names a checkpoint absent from the repository root",
-                    head.ref_name()
-                )));
-            }
-        };
-        pending.extend(ids[start..].iter().map(|id| id.as_str()));
+        let start = frontier_start(root, head.ref_name(), state)?;
+        pending.extend(transactions_of(state).skip(start).map(String::as_str));
         frontiers.insert(
             head.ref_name().to_owned(),
             (start, state.frontier().to_vec()),
@@ -171,6 +152,105 @@ fn materialize(
     })
 }
 
+fn transactions_of(state: &CapsuleRefState) -> impl Iterator<Item = &String> {
+    let frontier = state.frontier().iter();
+    frontier.flat_map(CapsulePointer::transaction_ids)
+}
+
+/// Count the leading frontier transactions that the root's checkpoint holds.
+///
+/// Pointers commit to exact ordered transaction IDs; both run loaders verify that
+/// binding. Resolve the checkpoint offset once for all readers.
+fn frontier_start(root: &RepositoryRoot, name: &str, state: &CapsuleRefState) -> Result<usize> {
+    let known = state.checkpoint_transaction_id();
+    let Some(compacted) = root.compacted_ref_transactions().get(name) else {
+        return match known {
+            None => Ok(0),
+            Some(_) => Err(frontier_contract(format!(
+                "ref {name} names a checkpoint absent from the repository root"
+            ))),
+        };
+    };
+    match transactions_of(state).position(|id| id == compacted) {
+        Some(index) => Ok(index + 1),
+        None if known == Some(compacted) => Ok(0),
+        None => Err(frontier_contract(format!(
+            "ref {name} does not extend its compacted transaction"
+        ))),
+    }
+}
+
+/// One ref whose history a later capture extended.
+pub struct ExtendedRef<'a> {
+    pub name: &'a str,
+    pub state: &'a CapsuleRefState,
+    /// Runs behind those that the earlier capture shows for this ref.
+    pub added: &'a [CapsulePointer],
+    /// Distinct transactions of the ref that its checkpoint does not cover.
+    pub pending: u32,
+    /// How many transactions of `added` the checkpoint already covers.
+    covered: usize,
+}
+
+impl<'a> ExtendedRef<'a> {
+    pub(super) fn new(
+        root: &RepositoryRoot,
+        name: &'a str,
+        previous: Option<&CapsuleRefState>,
+        state: &'a CapsuleRefState,
+    ) -> Option<Self> {
+        let compacted = root.compacted_ref_transactions().get(name);
+        let is_pending =
+            |state: &&CapsuleRefState| state.transaction_id() != compacted.map(String::as_str);
+        if state.transaction_id().is_none()
+            || !is_pending(&state)
+            || root.linked_refs() != state.is_linked()
+            || state.needs_history()
+        {
+            return None;
+        }
+        let previous = previous.filter(is_pending);
+        let shown = previous.map_or(&[][..], CapsuleRefState::frontier);
+        let added = state.frontier().strip_prefix(shown)?;
+        let start = frontier_start(root, name, state).ok()?;
+        if added.is_empty()
+            || previous.is_some_and(|state| frontier_start(root, name, state).ok() != Some(start))
+        {
+            return None;
+        }
+        // A history that returns to a transaction has no order.
+        let mut new = BTreeSet::new();
+        for id in added.iter().flat_map(CapsulePointer::transaction_ids) {
+            if !new.insert(id) {
+                return None;
+            }
+        }
+        let mut before = 0_usize;
+        for id in shown.iter().flat_map(CapsulePointer::transaction_ids) {
+            if new.contains(id) {
+                return None;
+            }
+            before += 1;
+        }
+        Some(Self {
+            name,
+            state,
+            added,
+            pending: u32::try_from(before + new.len() - start).ok()?,
+            covered: start.saturating_sub(before),
+        })
+    }
+
+    /// Transactions that the later capture adds to the ref, in publication order.
+    pub fn transactions(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        self.added
+            .iter()
+            .flat_map(CapsulePointer::transaction_ids)
+            .skip(self.covered)
+            .map(String::as_str)
+    }
+}
+
 /// Order selected controls while advancing one captured state over each of them.
 ///
 /// `refs`, `peeled` and `visibility` describe the state that the pending controls
@@ -182,6 +262,7 @@ pub async fn order_ref_controls(
     predecessors: &BTreeMap<String, BTreeSet<String>>,
     pending: BTreeMap<String, CapsuleControl>,
 ) -> Result<Vec<CapsuleControl>> {
+    visibility.keep_bases(pending.values(), refs)?;
     // Positions keep the ascending transaction order. Count what each control
     // waits for: rescanning the rest per step is quadratic in a busy frontier.
     let (ids, mut controls): (Vec<_>, Vec<_>) = pending
@@ -232,7 +313,27 @@ pub async fn order_ref_controls(
             }
         }
     }
+    visibility.drop_bases();
     Ok(ordered)
+}
+
+/// Return the refs as they were before `transactions`, which led to `refs` in
+/// this order.
+pub fn refs_before<'a>(
+    refs: &BTreeMap<String, String>,
+    transactions: impl DoubleEndedIterator<Item = &'a super::CapsuleTransaction>,
+) -> BTreeMap<String, String> {
+    let mut refs = refs.clone();
+    for edit in transactions
+        .rev()
+        .flat_map(|transaction| transaction.edits())
+    {
+        match edit.expected_old() {
+            Some(old) => refs.insert(edit.ref_name().to_owned(), old.to_owned()),
+            None => refs.remove(edit.ref_name()),
+        };
+    }
+    refs
 }
 
 /// Apply expected-old-checked ref edits to captured ref and peeled-ref maps.

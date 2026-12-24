@@ -400,11 +400,9 @@ async fn retained_git_repository_shared_reconciliation_stays_bounded() {
     assert_eq!(controls.len(), 1);
     let initial =
         GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new()).unwrap();
-    let mut captured = VisibilityReconciliation::Paged(Arc::new(CapturedVisibility::new(
-        layout.store().clone(),
-        initial,
-        std::iter::empty(),
-    )));
+    let captured =
+        CapturedVisibility::new(layout.store().clone(), initial, &BTreeMap::new()).unwrap();
+    let mut captured = VisibilityReconciliation::Paged(Arc::new(captured));
     let pending = controls
         .into_iter()
         .map(|control| (control.transaction_id().to_owned(), control))

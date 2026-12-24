@@ -56,6 +56,8 @@ impl CatalogCheckpointMarker {
 
 use crab_xet::hash::MerkleHash;
 
+use crate::manifests::PackManifestEntry;
+
 fn catalog_checkpoint_name(digest: MerkleHash) -> String {
     format!("{READER_CHECKPOINT_PREFIX}{}", digest.hex())
 }
@@ -191,6 +193,23 @@ pub struct GitPackInventoryEntry {
     pub object_count: u64,
     /// Pack body size including header and trailer.
     pub pack_size: u64,
+}
+
+impl From<GitPackInventoryEntry> for PackManifestEntry {
+    /// Name a pack of a captured state as the manifest of that state does.
+    ///
+    /// Indexes derived from the state bind a hash of every field, so all
+    /// readers and builders must take the entry from here.
+    fn from(pack: GitPackInventoryEntry) -> Self {
+        let pack_id = pack.pack_id.to_string();
+        Self {
+            content_hash: pack_id.clone(),
+            pack_id,
+            size: pack.pack_size,
+            ref_tips: Vec::new(),
+            object_count: pack.object_count,
+        }
+    }
 }
 
 /// Latest immutable pack inventory fully covered by the locator.

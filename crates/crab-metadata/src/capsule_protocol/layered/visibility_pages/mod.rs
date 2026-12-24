@@ -7,6 +7,8 @@ use crate::shared_visibility as shared;
 mod reader;
 #[cfg(feature = "storage")]
 pub use reader::LayeredVisibilityReader;
+#[cfg(feature = "storage")]
+pub(crate) use reader::RecordedStep;
 #[cfg(all(test, feature = "storage"))]
 mod tests;
 

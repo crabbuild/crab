@@ -2198,6 +2198,12 @@ pub async fn compact_journal_edits(
         }
     };
 
+    // New-ref evidence can extend a tip of the base manifest whose ref moves on
+    // in an earlier edit.
+    if edits.iter().any(|edit| edit.old_oid.is_none()) {
+        let tips = base.refs.values().map(|tip| super::decode_oid(tip));
+        index.keep_bases(tips.collect::<Result<_>>()?, &base.refs)?;
+    }
     for edit in edits {
         match &edit.new_oid {
             None => {
@@ -2217,21 +2223,17 @@ pub async fn compact_journal_edits(
                         reason: "visibility edit does not match its ref journal edit".to_owned(),
                     });
                 }
-                let base_ref = match (&edit.old_oid, &evidence.old_oid) {
-                    (expected, actual) if expected == actual => None,
+                match (&edit.old_oid, &evidence.old_oid) {
+                    (expected, actual) if expected == actual => {
+                        index.apply_ref_edit(edit.ref_name.clone(), &evidence)?;
+                    }
                     (None, Some(base_oid)) => {
-                        // New-ref evidence may be a delta from an existing
-                        // visible ref. An unbound local-only base stays on
-                        // the owner's full repair path.
-                        let Some(base_ref) = base
-                            .refs
-                            .iter()
-                            .find(|(_, tip)| *tip == base_oid)
-                            .map(|(name, _)| name.as_str())
-                        else {
+                        // An unbound local-only base stays on the owner's full
+                        // repair path.
+                        if !index.has_base(&super::decode_oid(base_oid)?) {
                             return Ok(None);
-                        };
-                        Some(base_ref)
+                        }
+                        index.apply_borrowed_ref_edit(edit.ref_name.clone(), &evidence)?;
                     }
                     _ => {
                         return Err(crate::error::MetadataError::CorruptObject {
@@ -2243,18 +2245,11 @@ pub async fn compact_journal_edits(
                                 .to_owned(),
                         });
                     }
-                };
-                match base_ref {
-                    Some(base_ref) => index.apply_edit_with_base(
-                        edit.ref_name.clone(),
-                        &evidence,
-                        Some(base_ref),
-                    )?,
-                    None => index.apply_edit(edit.ref_name.clone(), &evidence)?,
                 }
             }
         }
     }
+    index.drop_bases();
 
     if index.refs.keys().ne(final_refs.keys()) {
         return Err(crate::error::MetadataError::CorruptObject {

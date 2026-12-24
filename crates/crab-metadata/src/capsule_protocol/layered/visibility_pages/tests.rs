@@ -424,7 +424,7 @@ async fn paged_control_replay_keeps_unrequested_checkpoint_history_cold() {
     let initial = CapturedVisibility::from_checkpoint(
         layout.store().clone(),
         Arc::new(reader),
-        std::iter::once(name.to_owned()),
+        &BTreeMap::from([(name.to_owned(), format!("{:040x}", 1))]),
     )
     .await
     .unwrap();

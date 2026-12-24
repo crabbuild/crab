@@ -4,8 +4,9 @@ use crate::capsule_protocol::RunCatalogSource;
 use crate::capsule_protocol::pointer::object::{CatalogPages, shard_from_rows, xorb_from_rows};
 use crate::capsule_protocol::run::catalog::{CatalogOrigin, CatalogValue};
 use crate::pages::{PageCache, PageWork};
-use crab_storage::Store;
+use crab_storage::{PendingObjects, Store};
 use futures_util::StreamExt;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -24,6 +25,8 @@ pub struct PointerCatalogLookup {
     checkpoint: Option<Arc<CatalogPages>>,
     runs: Vec<RunCatalogSource>,
     ranks: BTreeMap<String, usize>,
+    /// Accepted runs that the origin may lack.
+    pending: Option<PendingObjects>,
     cache: PageCache,
     maximum: u64,
 }
@@ -34,6 +37,7 @@ impl PointerCatalogLookup {
             checkpoint: Some(pages),
             runs: Vec::new(),
             ranks: BTreeMap::new(),
+            pending: None,
             cache: PageCache::default(),
             maximum,
         }
@@ -46,6 +50,7 @@ impl PointerCatalogLookup {
             checkpoint: None,
             runs: Vec::new(),
             ranks: BTreeMap::new(),
+            pending: None,
             cache: PageCache::default(),
             maximum,
         }
@@ -80,6 +85,20 @@ impl PointerCatalogLookup {
         }
         self.runs = runs;
         Ok(self)
+    }
+
+    /// Read captured runs from `pending` before the store of each query.
+    #[must_use]
+    pub fn with_pending_objects(mut self, pending: Option<PendingObjects>) -> Self {
+        self.pending = pending;
+        self
+    }
+
+    fn readable<'a>(&self, store: &'a Store) -> Cow<'a, Store> {
+        match &self.pending {
+            Some(pending) => Cow::Owned(store.clone().with_pending_objects(pending.clone())),
+            None => Cow::Borrowed(store),
+        }
     }
 
     pub(in crate::capsule_protocol) fn retained_members(
@@ -163,6 +182,7 @@ impl PointerCatalogLookup {
         keys: &[Vec<u8>],
         work: &mut PageWork,
     ) -> Result<Vec<Vec<CatalogValue>>> {
+        let store = &*self.readable(store);
         let mut output = (0..keys.len()).map(|_| Vec::new()).collect::<Vec<_>>();
         if let Some(source) = &self.checkpoint {
             let rows = source.rows(store, kind, keys, work).await?;
@@ -228,6 +248,7 @@ impl PointerCatalogLookup {
                 "offset scan requested for an object-backed catalog",
             ));
         };
+        let store = &*self.readable(store);
         self.cache
             .scan(store, path, *layer, range.clone(), root, kind, work)
             .await
@@ -283,6 +304,7 @@ impl PointerCatalogLookup {
                 "xorb enumeration requested an unselected publication",
             ));
         }
+        let store = &*self.readable(store);
         let mut keys = BTreeSet::new();
         let mut work = self.work();
         for (index, run) in self.runs.iter().enumerate() {
@@ -466,6 +488,7 @@ impl PointerCatalogLookup {
 
     /// Enumerate literal intent without materializing native file or payload recipes.
     pub async fn all_literals(&self, store: &Store) -> Result<BTreeMap<String, u64>> {
+        let store = &*self.readable(store);
         let mut work = self.work();
         let mut keys = BTreeSet::new();
         if let Some(source) = &self.checkpoint {

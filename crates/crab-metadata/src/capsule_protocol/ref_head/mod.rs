@@ -17,6 +17,8 @@ const REF_HEAD_VERSION: u32 = 1;
 pub const MAX_CAPSULE_REF_HEADS: usize = 1_000_000;
 /// Maximum immutable run segments retained by one independently mutable ref.
 pub const MAX_CAPSULE_REF_FRONTIER: usize = 64;
+/// Three runs of 64 publications take about 15 KiB in each of a head's two states.
+const MAX_LINKED_HEAD_BYTES: usize = 64 * 1024;
 
 /// One visible or prepared ref value and its bounded immutable capsule frontier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,13 +138,46 @@ struct CapsulePreparedRefState {
     state: CapsuleRefState,
 }
 
-/// One committed ref head that a durable log accepted ahead of the origin.
+/// One publication that a durable log accepted ahead of the origin.
+///
+/// The origin can hold it in a run together with later publications, so this
+/// states only what the publication changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AcceptedRefHead {
-    /// Transaction the ref showed immediately before this head.
+pub struct AcceptedPublication {
+    /// Root authority epoch of every ref that moved.
+    pub ref_epoch: String,
+    /// Run that holds this publication alone.
+    pub leaf: CapsulePointer,
+    /// Refs that moved, in transaction order.
+    pub refs: Vec<AcceptedRef>,
+}
+
+/// One ref that a logged publication moved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedRef {
+    pub name: String,
+    /// Transaction the ref showed immediately before this one.
     pub predecessor: Option<String>,
-    pub head: CapsuleRefHead,
+    pub oid: Option<String>,
+    pub peeled_oid: Option<String>,
+    /// Ref whose current tip the visibility evidence builds on, if not this one.
+    ///
+    /// The origin must show that tip first, and this ref before the tip moves on.
+    /// Otherwise a checkpoint could drop the closure that the evidence needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lender: Option<String>,
+}
+
+impl AcceptedPublication {
+    /// Transaction that every ref shows from here on.
+    pub fn transaction_id(&self) -> Result<&str> {
+        match self.leaf.transaction_ids() {
+            [transaction] => Ok(transaction),
+            _ => Err(contract_error("a logged leaf holds one publication")),
+        }
+    }
 }
 
 impl CapsuleRefHead {
@@ -195,14 +230,14 @@ impl CapsuleRefHead {
             .map_err(|source| {
                 MetadataError::Internal(format!("capsule ref-head serialization failed: {source}"))
             })?;
-        if bytes.len() > 4096
+        if bytes.len() > MAX_LINKED_HEAD_BYTES
             && (self.committed.prior.is_some()
                 || self
                     .prepared
                     .as_ref()
                     .is_some_and(|p| p.state.prior.is_some()))
         {
-            return Err(contract_error("linked ref head exceeds 4 KiB"));
+            return Err(contract_error("linked ref head exceeds 64 KiB"));
         }
         Ok(bytes)
     }

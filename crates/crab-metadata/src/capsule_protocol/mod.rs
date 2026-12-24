@@ -27,6 +27,7 @@ mod ref_head;
 mod ref_view;
 mod root;
 mod run;
+mod shared;
 #[cfg(feature = "storage")]
 mod source_retention;
 #[cfg(feature = "storage")]
@@ -51,8 +52,8 @@ pub use capsule::{
 };
 #[cfg(feature = "storage")]
 pub use captured_visibility::{
-    CapturedVisibility, VisibilityReconciliation, apply_transaction_visibility_index,
-    visibility_is_ready,
+    CapturedVisibility, Closure, VisibilityReconciliation, apply_transaction_visibility_index,
+    borrowed_tips, control_borrowed_tips, visibility_is_ready,
 };
 #[cfg(feature = "storage")]
 pub use catalog_capture::{
@@ -70,6 +71,8 @@ pub use history::{
     HistorySegment, HistorySegmentPointer, HistorySegmentState, MAX_HISTORY_CHAIN_BYTES,
     MAX_HISTORY_CHAIN_SEGMENTS, MAX_HISTORY_SEGMENT_BYTES,
 };
+#[cfg(feature = "storage")]
+use layered::RecordedStep;
 pub use layered::{
     CatalogInput, CheckpointCatalog, LayeredCheckpoint, LayeredObjectMember,
     LayeredVisibilitySnapshot, PackLayer, PackMemberDescriptor, PackRange, PackSourceDescriptor,
@@ -95,15 +98,15 @@ pub use pointer::{
 #[cfg(feature = "storage")]
 pub use read_capture::{RetainedReadCapture, store_read_capture};
 pub use ref_head::{
-    AcceptedRefHead, CapsuleRefHead, CapsuleRefState, MAX_CAPSULE_REF_FRONTIER,
+    AcceptedPublication, AcceptedRef, CapsuleRefHead, CapsuleRefState, MAX_CAPSULE_REF_FRONTIER,
     MAX_CAPSULE_REF_HEADS, RefHeadCache, RefHistory, capsule_ref_name_from_key,
     capsule_ref_name_key,
 };
 #[cfg(feature = "storage")]
 pub use ref_view::{
-    RefControlFrontiers, RefTips, VisibleRefHeads, apply_control_refs, materialize_ref_tips,
-    materialize_visible_ref_heads, order_ref_controls, select_ref_control_frontiers,
-    select_ref_journal_controls,
+    ExtendedRef, RefControlFrontiers, RefTips, VisibleRefHeads, apply_control_refs,
+    materialize_ref_tips, materialize_visible_ref_heads, order_ref_controls, refs_before,
+    select_ref_control_frontiers, select_ref_journal_controls,
 };
 pub use root::{
     CapsulePointer, CheckpointPointer, GcFence, MAX_CAPSULE_FRONTIER, MAX_ROOT_BYTES,

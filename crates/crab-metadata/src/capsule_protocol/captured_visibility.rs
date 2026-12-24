@@ -2,15 +2,17 @@
 use super::pointer::paged::MAX_CATALOG_BYTES;
 use crate::capsule_protocol::{
     CapsuleControl, CapsuleTransaction, CapsuleVisibilityDelta, CapsuleVisibilityReader,
-    LayeredVisibilityReader, VisibilityChange, VisibilityEditHeader,
+    LayeredVisibilityReader, RecordedStep, VisibilityChange, VisibilityEditHeader,
 };
 use crate::error::{MetadataError, Result};
-use crate::git_visibility::{GitVisibilityIndex, decode_oid, encode_oid};
+use crate::git_visibility::{GitVisibilityIndex, GitVisibilityOid, decode_oid, encode_oid};
 use crate::pages::PageWork;
 use crab_storage::Store;
 use futures_util::StreamExt;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 /// Tip evidence reads in flight while one many-ref control applies.
 const TIP_READS: usize = 16;
@@ -18,13 +20,25 @@ const TIP_READS: usize = 16;
 /// Largest edit that a layer answers from memory instead of its pages.
 ///
 /// An ordinary push changes a few objects, and one ref can own thousands of
-/// layers. Only a copied closure is larger. Its pages stay on demand.
-const LOADED_EDIT: u64 = 1024;
+/// layers. A branch from an older commit also removes what its base gained since.
+const LOADED_EDIT: u64 = 16 * 1024;
+
+/// The same for a complete closure. A repository can have one for every ref, so the
+/// pages of larger ones stay on demand.
+const LOADED_CLOSURE: u64 = 1024;
 
 /// Changed objects one capture keeps in memory. Later edits stay paged.
 const LOADED_OBJECTS: u64 = 1 << 20;
 
+/// Recorded steps that one [`CapturedVisibility::recall`] adds at first. Each
+/// further one doubles what is known.
+const RECALLED_STEPS: u32 = 256;
+
+/// Recorded steps of one ref that a capture can recall.
+const MAX_RECALLED_STEPS: u32 = 8 * 1024;
+
 /// Reconcile captured controls against complete or paged visibility evidence.
+#[expect(clippy::large_enum_variant, reason = "one value per open view")]
 #[derive(Clone)]
 pub enum VisibilityReconciliation {
     Complete(GitVisibilityIndex),
@@ -43,46 +57,18 @@ impl VisibilityReconciliation {
     /// Retained dictionary entries alone do not grant membership. Query output
     /// and each paged lookup retain the metadata byte bounds; missing proof errors.
     pub async fn contains_any(&self, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
-        let found = self.find(oids, &[], usize::MAX).await?;
-        Ok(found.into_iter().map(|found| found == Some(true)).collect())
-    }
-
-    /// Answer [`Self::contains_any`] from the `likely` refs first and then from
-    /// the refs that changed last.
-    ///
-    /// Each checkpoint closure can cost page reads. Stop after `closures` of them
-    /// and leave the other objects undecided as `None`. Before asking for those,
-    /// read the whole checkpoint once with [`Self::load_checkpoint`].
-    pub async fn find(
-        &self,
-        oids: &[[u8; 20]],
-        likely: &[&str],
-        closures: usize,
-    ) -> Result<Vec<Option<bool>>> {
-        admit_query(oids)?;
         match self {
-            Self::Complete(index) => Ok(oids
-                .iter()
-                .map(|oid| Some(index.contains_hex_in_any_ref(&encode_oid(oid))))
-                .collect()),
-            Self::Paged(index) => index.find(oids, likely, closures).await,
-        }
-    }
-
-    /// Check batched object membership in one current closure, in requested order.
-    ///
-    /// An absent ref holds nothing. The bounds match [`Self::contains_any`].
-    pub async fn contains_in_ref(&self, name: &str, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
-        admit_query(oids)?;
-        match self {
-            Self::Complete(index) => Ok(oids
-                .iter()
-                .map(|oid| index.contains_in_ref(name, oid))
-                .collect()),
-            Self::Paged(index) => match index.refs.get(name) {
-                Some(layer) => index.contains(Some(*layer), oids).await,
-                None => Ok(vec![false; oids.len()]),
-            },
+            Self::Complete(index) => {
+                admit_query(oids)?;
+                Ok(oids
+                    .iter()
+                    .map(|oid| index.contains_hex_in_any_ref(&encode_oid(oid)))
+                    .collect())
+            }
+            Self::Paged(index) => {
+                let found = index.find(oids, &[], usize::MAX).await?;
+                Ok(found.into_iter().map(|found| found == Some(true)).collect())
+            }
         }
     }
 
@@ -106,28 +92,34 @@ impl VisibilityReconciliation {
         }
     }
 
-    /// List one current closure in ascending order, or `None` for an absent ref.
+    /// Prepare for `controls`, which extend the state that `refs` describes.
     ///
-    /// This reads whole sets. Ask for single objects with [`Self::contains_in_ref`].
-    pub async fn objects_in_ref(&self, name: &str) -> Result<Option<Vec<[u8; 20]>>> {
-        match self {
-            Self::Complete(index) => Ok(complete_closure(index, name)),
-            Self::Paged(index) => index.objects_in_ref(name).await,
+    /// A complete index holds only current closures. It also keeps the ones that
+    /// a control borrows, because their refs can move on first. The paged form
+    /// keeps every closure anyway.
+    pub(super) fn keep_bases<'a>(
+        &mut self,
+        controls: impl Iterator<Item = &'a CapsuleControl>,
+        refs: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let Self::Complete(index) = self else {
+            return Ok(());
+        };
+        let mut tips = BTreeSet::new();
+        for control in controls {
+            tips.extend(borrowed_tips(
+                control.transaction(),
+                control.visibility_delta()?,
+            )?);
         }
+        index.keep_bases(tips, refs)
     }
 
-    /// Hold the checkpoint's closures in memory for an operation with many questions.
-    ///
-    /// One read of the whole section is cheaper than the pages of many closures.
-    /// Other copies stay paged, so drop this one with its operation.
-    pub async fn load_checkpoint(&mut self) -> Result<()> {
-        if let Self::Paged(index) = self
-            && let Initial::Paged(reader) = &index.initial
-        {
-            let complete = reader.index(&index.store).await?;
-            Arc::make_mut(index).initial = Initial::Complete(Arc::new(complete));
+    /// Release what [`Self::keep_bases`] kept.
+    pub(super) fn drop_bases(&mut self) {
+        if let Self::Complete(index) = self {
+            index.drop_bases();
         }
-        Ok(())
     }
 
     /// Check expected ref values and captured prior-closure availability.
@@ -188,11 +180,36 @@ fn complete_closure(index: &GitVisibilityIndex, name: &str) -> Option<Vec<[u8; 2
     })
 }
 
-/// One ref closure, as its difference from the closure of `parent`.
+/// The exact closure of `tip`, as its difference from the closure of `parent`.
 struct Layer {
+    tip: [u8; 20],
     parent: Option<usize>,
     evidence: Evidence,
 }
+
+impl Layer {
+    /// The closure that this one differs from by [`Self::size`] objects.
+    fn base(&self) -> Option<usize> {
+        self.parent.filter(|_| !self.evidence.replaces())
+    }
+
+    fn size(&self) -> u64 {
+        match &self.evidence {
+            Evidence::Initial(_) => 0,
+            Evidence::Loaded { changes, .. } => {
+                (changes.added.len() + changes.removed.len()) as u64
+            }
+            Evidence::Paged { header, .. } => {
+                u64::from(header.added_count()) + u64::from(header.removed_count())
+            }
+            Evidence::Recalled { step, .. } => step.object_count(),
+        }
+    }
+}
+
+/// One exact closure of a [`CapturedVisibility`]. Later copies of it hold it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closure(usize);
 
 enum Evidence {
     /// The named ref's closure in the captured checkpoint.
@@ -205,9 +222,49 @@ enum Evidence {
         reader: Arc<CapsuleVisibilityReader>,
         header: Arc<VisibilityEditHeader>,
     },
+    /// The older side of a step that the checkpoint recorded for one ref.
+    Recalled {
+        reader: Arc<LayeredVisibilityReader>,
+        step: Box<RecordedStep>,
+        changes: OnceCell<Changes>,
+    },
+}
+
+impl Evidence {
+    fn replaces(&self) -> bool {
+        match self {
+            Self::Loaded { replaces, .. } => *replaces,
+            Self::Paged { header, .. } => header.replaces(),
+            Self::Initial(_) | Self::Recalled { .. } => false,
+        }
+    }
+
+    /// Read both complete change sets, or `None` for a checkpoint closure.
+    async fn changes(&self, store: &Store) -> Result<Option<Cow<'_, Changes>>> {
+        Ok(match self {
+            Self::Initial(_) => None,
+            Self::Loaded { changes, .. } => Some(Cow::Borrowed(changes)),
+            Self::Paged { reader, header } => {
+                Some(Cow::Owned(Changes::load(reader, store, header).await?))
+            }
+            Self::Recalled {
+                reader,
+                step,
+                changes,
+            } => {
+                let load = || async {
+                    let removed = reader.recorded_objects(store, step).await?;
+                    let added = Vec::new();
+                    Ok::<_, MetadataError>(Changes { added, removed })
+                };
+                Some(Cow::Borrowed(changes.get_or_try_init(load).await?))
+            }
+        })
+    }
 }
 
 /// Both complete change sets of one edit, in ascending order and disjoint.
+#[derive(Clone)]
 struct Changes {
     added: Vec<[u8; 20]>,
     removed: Vec<[u8; 20]>,
@@ -295,60 +352,378 @@ impl Initial {
 pub struct CapturedVisibility {
     store: Store,
     initial: Initial,
+    /// The checkpoint's recorded steps, which `initial` drops when it is loaded.
+    history: Option<Arc<LayeredVisibilityReader>>,
     layers: Vec<Arc<Layer>>,
     refs: BTreeMap<String, usize>,
     /// Changed objects that the layers hold in memory.
     loaded: u64,
+    /// The refs of which this copy recalled older tips.
+    recalled: BTreeMap<String, Recalled>,
+}
+
+/// How far one ref's recorded steps lead back so far.
+#[derive(Clone, Copy)]
+struct Recalled {
+    steps: u32,
+    oldest: usize,
+    is_complete: bool,
 }
 
 impl CapturedVisibility {
     /// Seed captured closures from complete authenticated visibility evidence.
-    #[must_use]
+    ///
+    /// `tips` names the refs as `initial` describes them.
     pub fn new(
         store: Store,
         initial: GitVisibilityIndex,
-        names: impl Iterator<Item = String>,
-    ) -> Self {
-        let names = names
-            .filter(|name| initial.contains_ref(name))
+        tips: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let present = tips
+            .keys()
+            .map(|name| initial.contains_ref(name))
             .collect::<Vec<_>>();
-        Self::seed(store, Initial::Complete(Arc::new(initial)), names)
+        let initial = Initial::Complete(Arc::new(initial));
+        Self::seed(store, initial, None, tips, present)
     }
 
     /// Seed captured closures from the checkpoint's authenticated visibility pages.
+    ///
+    /// `tips` names the refs as the checkpoint describes them.
     pub async fn from_checkpoint(
         store: Store,
         reader: Arc<LayeredVisibilityReader>,
-        names: impl Iterator<Item = String>,
+        tips: &BTreeMap<String, String>,
     ) -> Result<Self> {
-        let names = names.collect::<Vec<_>>();
-        let borrowed = names.iter().map(String::as_str).collect::<Vec<_>>();
-        let present = reader.refs_present(&store, &borrowed).await?;
-        let names = names
-            .into_iter()
-            .zip(present)
-            .filter_map(|(name, present)| present.then_some(name))
-            .collect();
-        Ok(Self::seed(store, Initial::Paged(reader), names))
+        let names = tips.keys().map(String::as_str).collect::<Vec<_>>();
+        let present = reader.refs_present(&store, &names).await?;
+        let initial = Initial::Paged(Arc::clone(&reader));
+        Self::seed(store, initial, Some(reader), tips, present)
     }
 
-    fn seed(store: Store, initial: Initial, names: Vec<String>) -> Self {
+    /// Forget the steps that the checkpoint recorded, so that no older tip is known.
+    ///
+    /// Use this for a root of the tagged format. Its steps can repeat objects that the
+    /// ref already had, and an older closure derived from them would lack these.
+    #[must_use]
+    pub fn without_history(mut self) -> Self {
+        self.history = None;
+        self
+    }
+
+    fn seed(
+        store: Store,
+        initial: Initial,
+        history: Option<Arc<LayeredVisibilityReader>>,
+        tips: &BTreeMap<String, String>,
+        present: Vec<bool>,
+    ) -> Result<Self> {
         let mut layers = Vec::new();
         let mut refs = BTreeMap::new();
-        for name in names {
-            refs.insert(name.clone(), layers.len());
-            layers.push(Arc::new(Layer {
-                parent: None,
-                evidence: Evidence::Initial(name),
-            }));
+        for ((name, tip), present) in tips.iter().zip(present) {
+            if present {
+                refs.insert(name.clone(), layers.len());
+                layers.push(Arc::new(Layer {
+                    tip: decode_oid(tip)?,
+                    parent: None,
+                    evidence: Evidence::Initial(name.clone()),
+                }));
+            }
         }
-        Self {
+        Ok(Self {
             store,
             initial,
+            history,
             layers,
             refs,
             loaded: 0,
+            recalled: BTreeMap::new(),
+        })
+    }
+
+    /// The current closure of `name`.
+    #[must_use]
+    pub fn closure(&self, name: &str) -> Option<Closure> {
+        self.refs.get(name).copied().map(Closure)
+    }
+
+    /// List every tip whose exact closure this capture knows, also of refs that
+    /// moved on. A tip can occur again.
+    pub fn tips(&self) -> impl Iterator<Item = ([u8; 20], Closure)> + '_ {
+        let layers = self.layers.iter().enumerate();
+        layers.map(|(index, layer)| (layer.tip, Closure(index)))
+    }
+
+    /// Count the current refs.
+    #[must_use]
+    pub fn ref_count(&self) -> usize {
+        self.refs.len()
+    }
+
+    /// Drop the refs that `keep` does not accept. Their closures stay known by tip.
+    pub fn retain_refs(&mut self, keep: impl Fn(&str) -> bool) {
+        self.refs.retain(|name, _| keep(name));
+    }
+
+    /// Tell whether `closure` holds `oid`, or `None` if only a read can tell.
+    #[must_use]
+    pub fn recollect(&self, closure: Closure, oid: &[u8; 20]) -> Option<bool> {
+        let mut next = Some(closure.0);
+        while let Some(layer) = next.and_then(|index| self.layers.get(index)) {
+            // No newer change removed this tip, or it would have decided.
+            if layer.tip == *oid {
+                return Some(true);
+            }
+            let changes = match &layer.evidence {
+                Evidence::Loaded { changes, .. } => changes,
+                Evidence::Recalled { changes, .. } => changes.get()?,
+                Evidence::Paged { .. } => return None,
+                Evidence::Initial(name) => {
+                    return match &self.initial {
+                        Initial::Complete(index) => Some(index.contains_in_ref(name, oid)),
+                        Initial::Paged(_) => None,
+                    };
+                }
+            };
+            if let Some(change) = changes.get(oid) {
+                return Some(change == VisibilityChange::Added);
+            }
+            if layer.evidence.replaces() {
+                return Some(false);
+            }
+            next = layer.parent;
         }
+        None
+    }
+
+    /// The ref whose checkpoint closure the recorded changes of `closure` start from.
+    #[must_use]
+    pub fn origin(&self, closure: Closure) -> Option<&str> {
+        let mut next = self.layers.get(closure.0);
+        while let Some(layer) = next {
+            if let Evidence::Initial(name) = &layer.evidence {
+                return Some(name);
+            }
+            next = layer.base().and_then(|base| self.layers.get(base));
+        }
+        None
+    }
+
+    /// Hold the checkpoint's closures in memory for an operation with many questions.
+    ///
+    /// One read of the whole section is cheaper than the pages of many closures.
+    /// Other copies stay paged, so drop this one with its operation.
+    pub async fn load_checkpoint(&mut self) -> Result<()> {
+        if let Initial::Paged(reader) = &self.initial {
+            let complete = reader.index(&self.store).await?;
+            self.initial = Initial::Complete(Arc::new(complete));
+        }
+        Ok(())
+    }
+
+    /// Learn older tips of `name` from the steps that the checkpoint recorded.
+    ///
+    /// Steps end where the ref did not simply grow. Returns whether new tips are
+    /// known now. Only a private copy should recall them.
+    pub async fn recall(&mut self, name: &str) -> Result<bool> {
+        let Some(reader) = &self.history else {
+            return Ok(false);
+        };
+        let recalled = match self.recalled.get(name) {
+            Some(recalled) => *recalled,
+            None => {
+                let mut layers = self.layers.iter();
+                let is_initial = |layer: &Arc<Layer>| matches!(&layer.evidence, Evidence::Initial(initial) if initial == name);
+                let Some(oldest) = layers.position(is_initial) else {
+                    return Ok(false);
+                };
+                Recalled {
+                    steps: 0,
+                    oldest,
+                    is_complete: false,
+                }
+            }
+        };
+        let room = MAX_RECALLED_STEPS - recalled.steps;
+        let limit = recalled.steps.max(RECALLED_STEPS).min(room);
+        if recalled.is_complete || limit == 0 {
+            return Ok(false);
+        }
+        let steps = reader
+            .recorded_steps(&self.store, name, recalled.steps, limit)
+            .await?;
+        let mut next = Recalled {
+            steps: recalled.steps + limit,
+            is_complete: (steps.len() as u64) < u64::from(limit),
+            ..recalled
+        };
+        for step in steps {
+            if step.to != self.layer(next.oldest)?.tip {
+                next.is_complete = true;
+                break;
+            }
+            let layer = Layer {
+                tip: step.from,
+                parent: Some(next.oldest),
+                evidence: Evidence::Recalled {
+                    reader: Arc::clone(reader),
+                    step: Box::new(step),
+                    changes: OnceCell::new(),
+                },
+            };
+            next.oldest = self.layers.len();
+            self.layers.push(Arc::new(layer));
+        }
+        self.recalled.insert(name.to_owned(), next);
+        Ok(next.oldest != recalled.oldest)
+    }
+
+    /// Check batched object membership in one known closure, in requested order.
+    pub async fn contains_in(&self, closure: Closure, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+        admit_query(oids)?;
+        self.contains(Some(closure.0), oids).await
+    }
+
+    /// Tell which objects any of some known closures holds, in requested order.
+    pub async fn contains_in_any(
+        &self,
+        closures: &[Closure],
+        oids: &[[u8; 20]],
+    ) -> Result<Vec<bool>> {
+        let mut search = self.start_search(oids, usize::MAX).await?;
+        let layers = closures.iter().map(|closure| closure.0);
+        self.search(oids, &layers.collect::<Vec<_>>(), &mut search)
+            .await?;
+        let found = search.result.into_iter();
+        Ok(found.map(|found| found == Some(true)).collect())
+    }
+
+    /// Find the one of `others` that the fewest recorded changes separate from
+    /// `closure`, or `None` if they connect none of them.
+    #[must_use]
+    pub fn nearest(&self, closure: Closure, others: &[Closure]) -> Option<Closure> {
+        let distances = self.distances(closure);
+        let near = others
+            .iter()
+            .filter_map(|other| Some(((*distances.get(other.0)?)?, *other)));
+        near.min_by_key(|(distance, _)| *distance)
+            .map(|(_, other)| other)
+    }
+
+    /// Count the changed objects between `from` and each layer that they connect with it.
+    fn distances(&self, from: Closure) -> Vec<Option<u64>> {
+        let mut distances = vec![None; self.layers.len()];
+        let mut next = Some((from.0, 0_u64));
+        while let Some((index, distance)) = next
+            && let Some(layer) = self.layers.get(index)
+        {
+            distances[index] = Some(distance);
+            next = layer.base().map(|base| (base, distance + layer.size()));
+        }
+        // Every closure comes after the one that it differs from.
+        for (index, layer) in self.layers.iter().enumerate() {
+            if distances[index].is_none()
+                && let Some(distance) = layer.base().and_then(|base| distances[base])
+            {
+                distances[index] = Some(distance + layer.size());
+            }
+        }
+        distances
+    }
+
+    /// Find the ref whose current closure the fewest recorded changes separate
+    /// from `closure`. Of equally near ones, prefer `likely` refs.
+    #[must_use]
+    pub fn nearest_ref(&self, closure: Closure, likely: &[&str]) -> Option<(&str, Closure)> {
+        let distances = self.distances(closure);
+        let refs = self.refs.iter().filter_map(|(name, layer)| {
+            let distance = distances[*layer]?;
+            Some((
+                distance,
+                !likely.contains(&name.as_str()),
+                name.as_str(),
+                *layer,
+            ))
+        });
+        let (_, _, name, layer) = refs.min()?;
+        Some((name, Closure(layer)))
+    }
+
+    /// List what `want` holds and `have` lacks, as recorded changes tell it.
+    ///
+    /// Every such object is listed, in ascending order. An object that both hold
+    /// can be listed too, if a change added it once more. `None` means that no
+    /// recorded changes connect the closures, or more than `limit` do.
+    pub async fn missing(
+        &self,
+        want: Closure,
+        have: Closure,
+        limit: u64,
+    ) -> Result<Option<Vec<[u8; 20]>>> {
+        let mut wanted = Side::new(want);
+        let mut held = Side::new(have);
+        let mut left = limit;
+        let common = loop {
+            let side = match (wanted.next, held.next) {
+                (None, _) => break None,
+                (Some(want), Some(have)) if self.layer(want)?.tip == self.layer(have)?.tip => {
+                    break Some(want);
+                }
+                // Every closure comes after the one that it differs from.
+                (Some(want), Some(have)) if have > want => &mut held,
+                (Some(want), _) => {
+                    if matches!(self.layer(want)?.evidence, Evidence::Initial(_)) {
+                        return Ok(None);
+                    }
+                    &mut wanted
+                }
+            };
+            let Some(rest) = side.follow(self, left).await? else {
+                return Ok(None);
+            };
+            left = rest;
+        };
+        let Some(common) = common else {
+            // The recorded changes alone make up the whole wanted closure.
+            let objects = wanted.changes.iter().filter(|(_, change)| change.last);
+            let objects = objects.map(|(oid, _)| *oid).collect::<Vec<_>>();
+            let present = self.contains(Some(have.0), &objects).await?;
+            let missing = objects.into_iter().zip(present);
+            return Ok(Some(
+                missing
+                    .filter_map(|(oid, present)| (!present).then_some(oid))
+                    .collect(),
+            ));
+        };
+        let mut missing = Vec::new();
+        for (oid, change) in &wanted.changes {
+            let is_held = match held.changes.get(oid) {
+                Some(change) => change.last,
+                // Only a closure that holds an object can lose it.
+                None => !change.first,
+            };
+            if change.last && !is_held {
+                missing.push(*oid);
+            }
+        }
+        let mut unsure = Vec::new();
+        for (oid, change) in &held.changes {
+            if change.last || wanted.changes.contains_key(oid) {
+                continue;
+            }
+            // The common closure held what a change removed first. What one
+            // added first, it held only if that change repeated it.
+            if change.first {
+                unsure.push(*oid);
+            } else {
+                missing.push(*oid);
+            }
+        }
+        let present = self.contains(Some(common), &unsure).await?;
+        let present = unsure.into_iter().zip(present);
+        missing.extend(present.filter_map(|(oid, present)| present.then_some(oid)));
+        missing.sort_unstable();
+        Ok(Some(missing))
     }
 
     fn layer(&self, index: usize) -> Result<&Layer> {
@@ -392,11 +767,16 @@ impl CapturedVisibility {
                         result[position] = present;
                     }
                 }
-                Evidence::Loaded { changes, replaces } => pending.retain(|position| {
-                    let change = changes.get(&oids[*position]);
-                    result[*position] = change == Some(VisibilityChange::Added);
-                    change.is_none() && !replaces
-                }),
+                Evidence::Loaded { .. } | Evidence::Recalled { .. } => {
+                    let changes = layer.evidence.changes(&self.store).await?;
+                    let replaces = layer.evidence.replaces();
+                    pending.retain(|position| {
+                        let changes = changes.as_ref();
+                        let change = changes.and_then(|changes| changes.get(&oids[*position]));
+                        result[*position] = change == Some(VisibilityChange::Added);
+                        change.is_none() && !replaces
+                    });
+                }
                 Evidence::Paged { reader, header } => {
                     let mut changes = reader
                         .lookup(&self.store, header.name(), &select(oids, &pending))
@@ -417,21 +797,19 @@ impl CapturedVisibility {
         Ok(result)
     }
 
-    async fn find(
+    /// Tell which objects any current ref holds, asking the `likely` refs first and
+    /// then the ones that changed last.
+    ///
+    /// Each checkpoint closure can cost page reads. Stop after `closures` of them
+    /// and leave the other objects undecided as `None`. Before asking for those,
+    /// read the whole checkpoint once with [`Self::load_checkpoint`].
+    pub async fn find(
         &self,
         oids: &[[u8; 20]],
         likely: &[&str],
         closures: usize,
     ) -> Result<Vec<Option<bool>>> {
-        // Most asked objects are new. One dictionary read spares every ref that
-        // did not change since the checkpoint its own closure lookup.
-        let retained = self.initial.may_contain(&self.store, oids).await?;
-        let mut search = Search {
-            result: vec![Some(false); oids.len()],
-            pending: (0..oids.len()).collect(),
-            retained,
-            closures,
-        };
+        let mut search = self.start_search(oids, closures).await?;
         let mut first = Vec::with_capacity(likely.len());
         for layer in likely.iter().filter_map(|name| self.refs.get(*name)) {
             if !first.contains(layer) {
@@ -447,6 +825,19 @@ impl CapturedVisibility {
             self.search(oids, &others, &mut search).await?;
         }
         Ok(search.result)
+    }
+
+    async fn start_search(&self, oids: &[[u8; 20]], closures: usize) -> Result<Search> {
+        admit_query(oids)?;
+        // Most asked objects are new. One dictionary read spares every ref that
+        // did not change since the checkpoint its own closure lookup.
+        let retained = self.initial.may_contain(&self.store, oids).await?;
+        Ok(Search {
+            result: vec![Some(false); oids.len()],
+            pending: (0..oids.len()).collect(),
+            retained,
+            closures,
+        })
     }
 
     /// Ask one closure after another about the objects that none held so far.
@@ -483,29 +874,23 @@ impl CapturedVisibility {
         Ok(())
     }
 
-    async fn objects_in_ref(&self, name: &str) -> Result<Option<Vec<[u8; 20]>>> {
-        let mut next = self.refs.get(name).copied();
-        if next.is_none() {
-            return Ok(None);
-        }
+    /// List one known closure in ascending order. This reads whole sets.
+    pub async fn objects_in(&self, closure: Closure) -> Result<Vec<[u8; 20]>> {
+        let mut next = Some(closure.0);
         // The newest change of an object decides, so read the layers newest first.
         let mut decided = BTreeMap::new();
         let mut objects = Vec::new();
         while let Some(index) = next {
             let layer = self.layer(index)?;
-            let loaded;
-            let (changes, replaces) = match &layer.evidence {
-                Evidence::Initial(name) => {
-                    objects = self.initial.objects(&self.store, name).await?;
-                    break;
-                }
-                Evidence::Loaded { changes, replaces } => (changes, *replaces),
-                Evidence::Paged { reader, header } => {
-                    loaded = Changes::load(reader, &self.store, header).await?;
-                    (&loaded, header.replaces())
-                }
-            };
-            if replaces {
+            if let Evidence::Initial(name) = &layer.evidence {
+                objects = self.initial.objects(&self.store, name).await?;
+                break;
+            }
+            let changes = layer.evidence.changes(&self.store).await?;
+            let changes = changes.ok_or_else(|| {
+                MetadataError::Internal("a closure layer has no changes".to_owned())
+            })?;
+            if layer.evidence.replaces() {
                 objects.clone_from(&changes.added);
                 break;
             }
@@ -523,16 +908,18 @@ impl CapturedVisibility {
                 .filter_map(|(oid, present)| present.then_some(oid)),
         );
         objects.sort_unstable();
-        Ok(Some(objects))
+        Ok(objects)
     }
 
-    async fn first_ref(&self, object: [u8; 20]) -> Result<Option<usize>> {
-        for index in self.refs.values() {
-            if self.contains(Some(*index), &[object]).await?[0] {
-                return Ok(Some(*index));
-            }
-        }
-        Ok(None)
+    /// Find the exact closure of `tip` among the first `end` layers.
+    ///
+    /// A tip that merely lies in a closure does not count: the rest of that
+    /// closure is not reachable from it. Layers stay after their refs move on or
+    /// disappear, because a capture can order such a change before its borrower.
+    fn known(&self, tip: &str, end: usize) -> Result<Option<usize>> {
+        let tip = decode_oid(tip)?;
+        let mut layers = self.layers.iter().take(end);
+        Ok(layers.rposition(|layer| layer.tip == tip))
     }
 
     /// Check expected ref values and captured prior-closure availability.
@@ -559,10 +946,8 @@ impl CapturedVisibility {
             if edit.expected_old().is_some() && !self.refs.contains_key(edit.ref_name()) {
                 return Ok(false);
             }
-            if edit.expected_old().is_none()
-                && !header.replaces()
-                && let Some(old) = header.old_oid()
-                && self.first_ref(decode_oid(old)?).await?.is_none()
+            if let Some(tip) = header.borrowed_base(edit.expected_old())
+                && self.known(tip, self.layers.len())?.is_none()
             {
                 return Ok(false);
             }
@@ -599,7 +984,12 @@ impl CapturedVisibility {
             .map(|header| {
                 let load = header.as_ref().is_some_and(|header| {
                     let count = u64::from(header.added_count()) + u64::from(header.removed_count());
-                    let load = count <= LOADED_EDIT && self.loaded + count <= LOADED_OBJECTS;
+                    let limit = if header.replaces() {
+                        LOADED_CLOSURE
+                    } else {
+                        LOADED_EDIT
+                    };
+                    let load = count <= limit && self.loaded + count <= LOADED_OBJECTS;
                     self.loaded += if load { count } else { 0 };
                     load
                 });
@@ -632,19 +1022,18 @@ impl CapturedVisibility {
             .then(|read| read)
             .chain(futures_util::stream::iter(reads).buffered(TIP_READS));
         let mut tips = std::pin::pin!(tips);
+        // One control moves its refs together, so it borrows only earlier closures.
+        let earlier = self.layers.len();
         for (edit, header) in edits.iter().zip(headers) {
             let tip = tips.next().await;
             let Some(header) = header else {
                 self.refs.remove(edit.ref_name());
                 continue;
             };
-            let mut parent = self.refs.get(edit.ref_name()).copied();
-            if parent.is_none()
-                && !header.replaces()
-                && let Some(old) = header.old_oid()
-            {
-                parent = self.first_ref(decode_oid(old)?).await?;
-            }
+            let parent = match header.borrowed_base(edit.expected_old()) {
+                Some(tip) => self.known(tip, earlier)?,
+                None => self.refs.get(edit.ref_name()).copied(),
+            };
             if let Some(old) = header.old_oid()
                 && !self.contains(parent, &[decode_oid(old)?]).await?[0]
             {
@@ -708,9 +1097,60 @@ impl CapturedVisibility {
             };
             self.refs
                 .insert(edit.ref_name().to_owned(), self.layers.len());
-            self.layers.push(Arc::new(Layer { parent, evidence }));
+            self.layers.push(Arc::new(Layer {
+                tip: new,
+                parent,
+                evidence,
+            }));
         }
         Ok(())
+    }
+}
+
+/// The changes between one closure and an older one.
+struct Side {
+    /// Where the changes led so far, or `None` once they make up a whole closure.
+    next: Option<usize>,
+    changes: BTreeMap<[u8; 20], Membership>,
+}
+
+/// Whether the oldest and the newest change of an object added it.
+struct Membership {
+    first: bool,
+    last: bool,
+}
+
+impl Side {
+    fn new(closure: Closure) -> Self {
+        Self {
+            next: Some(closure.0),
+            changes: BTreeMap::new(),
+        }
+    }
+
+    /// Follow one closure to the one that it differs from. Returns what then is
+    /// left of `limit` changes, or `None` if that is too few.
+    async fn follow(&mut self, captured: &CapturedVisibility, limit: u64) -> Result<Option<u64>> {
+        let Some(index) = self.next else {
+            return Ok(Some(limit));
+        };
+        let layer = captured.layer(index)?;
+        let Some(left) = limit.checked_sub(layer.size()) else {
+            return Ok(None);
+        };
+        self.next = layer.base();
+        if let Some(changes) = layer.evidence.changes(&captured.store).await? {
+            for (oids, added) in [(&changes.added, true), (&changes.removed, false)] {
+                for oid in oids {
+                    let last = Membership {
+                        first: added,
+                        last: added,
+                    };
+                    self.changes.entry(*oid).or_insert(last).first = added;
+                }
+            }
+        }
+        Ok(Some(left))
     }
 }
 
@@ -737,7 +1177,48 @@ fn select(oids: &[[u8; 20]], positions: &[usize]) -> Vec<[u8; 20]> {
     positions.iter().map(|position| oids[*position]).collect()
 }
 
+/// List the tips whose closures the evidence of one control borrows.
+///
+/// `store` reads the evidence of a paged control.
+pub async fn control_borrowed_tips(
+    control: &CapsuleControl,
+    store: &Store,
+) -> Result<Vec<GitVisibilityOid>> {
+    if control.paged_visibility().is_none() {
+        return borrowed_tips(control.transaction(), control.visibility_delta()?);
+    }
+    let headers = control.paged_visibility_headers(store).await?;
+    let headers = headers.map(|(_, headers)| headers).unwrap_or_default();
+    let edits = control.transaction().edits().iter();
+    edits
+        .zip(&headers)
+        .filter_map(|(edit, header)| {
+            let tip = header.as_ref()?.borrowed_base(edit.expected_old())?;
+            Some(decode_oid(tip))
+        })
+        .collect()
+}
+
+/// List the tips whose closures the evidence of one transaction borrows.
+pub fn borrowed_tips(
+    transaction: &CapsuleTransaction,
+    delta: Option<&CapsuleVisibilityDelta>,
+) -> Result<Vec<GitVisibilityOid>> {
+    let evidence = delta.map(CapsuleVisibilityDelta::edits);
+    transaction
+        .edits()
+        .iter()
+        .filter_map(|edit| {
+            let evidence = evidence?.get(edit.ref_name())?;
+            evidence.borrowed_base(edit.expected_old()).map(decode_oid)
+        })
+        .collect()
+}
+
 /// Validate publication evidence and check its prior ref dependencies.
+///
+/// `visibility_index` keeps the closures that evidence borrows, see
+/// [`GitVisibilityIndex::keep_bases`].
 pub fn visibility_is_ready(
     transaction: &CapsuleTransaction,
     delta: Option<&CapsuleVisibilityDelta>,
@@ -782,27 +1263,19 @@ pub fn visibility_is_ready(
                 "visibility evidence does not match its ref edit",
             ));
         }
-        match edit.expected_old() {
-            Some(expected_old) => {
-                if visibility.old_oid.as_deref() != Some(expected_old) {
-                    return Err(corrupt_path(
-                        "capsule Git visibility",
-                        "visibility evidence does not match the expected old ref",
-                    ));
-                }
-                if !visibility_index.contains_ref(edit.ref_name()) {
-                    return Ok(false);
-                }
-            }
-            None if visibility.replaces => {}
-            None => {
-                let Some(old_oid) = visibility.old_oid.as_deref() else {
-                    continue;
-                };
-                if !visibility_index.contains_hex_in_any_ref(old_oid) {
-                    return Ok(false);
-                }
-            }
+        if !visibility.extends(edit.expected_old()) {
+            return Err(corrupt_path(
+                "capsule Git visibility",
+                "visibility evidence does not match the expected old ref",
+            ));
+        }
+        if edit.expected_old().is_some() && !visibility_index.contains_ref(edit.ref_name()) {
+            return Ok(false);
+        }
+        if let Some(tip) = visibility.borrowed_base(edit.expected_old())
+            && !visibility_index.has_base(&decode_oid(tip)?)
+        {
+            return Ok(false);
         }
     }
     if evidence.len() != matched {
@@ -868,15 +1341,18 @@ pub fn apply_transaction_visibility_index(
                 "visibility evidence does not match its ref edit",
             ));
         }
-        if let Some(expected_old) = edit.expected_old()
-            && visibility.old_oid.as_deref() != Some(expected_old)
-        {
+        if !visibility.extends(edit.expected_old()) {
             return Err(corrupt_path(
                 "capsule Git visibility",
                 "visibility evidence does not match the expected old ref",
             ));
         }
-        index.apply_ref_edit(edit.ref_name().to_owned(), visibility)?;
+        let name = edit.ref_name().to_owned();
+        if visibility.borrowed_base(edit.expected_old()).is_some() {
+            index.apply_borrowed_ref_edit(name, visibility)?;
+        } else {
+            index.apply_ref_edit(name, visibility)?;
+        }
     }
     if evidence.is_some_and(|rows| rows.len() != matched) {
         return Err(corrupt_path(

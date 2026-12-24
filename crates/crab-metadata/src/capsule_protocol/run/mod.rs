@@ -695,6 +695,11 @@ impl CapsuleRunControl {
         self.admission.as_deref()
     }
 
+    /// Move the materialized admission out, for a caller that keeps another form of it.
+    pub fn take_admission(&mut self) -> Option<Arc<CapsuleRunAdmission>> {
+        self.admission.take()
+    }
+
     /// Return the BLAKE3 identity of the authenticated run footer.
     #[must_use]
     pub fn footer_hash(&self) -> &str {
@@ -996,13 +1001,14 @@ impl CapsuleControl {
         let names = edits.iter().map(|edit| edit.ref_name()).collect::<Vec<_>>();
         let headers = reader.headers(store, &names).await?;
         for (edit, header) in edits.iter().zip(&headers) {
+            let old = edit.expected_old();
             match (edit.new_oid(), header) {
                 (None, None) => {}
                 (Some(new), Some(header))
                     if header.new_oid() == new
-                        && edit
-                            .expected_old()
-                            .is_none_or(|old| header.old_oid() == Some(old)) => {}
+                        && (old.is_none()
+                            || header.old_oid() == old
+                            || header.borrowed_base(old).is_some()) => {}
                 _ => return Err(corrupt("visibility evidence differs from its ref edit")),
             }
         }
@@ -1156,13 +1162,23 @@ impl CapsuleRun {
     ///
     /// Requires at least two runs and a bounded total capsule count.
     pub fn compact(runs: Vec<Self>) -> Result<Self> {
+        if runs.len() < 2 {
+            return Err(contract_error("capsule compaction requires multiple runs"));
+        }
+        Self::linked(runs, Default::default())
+    }
+
+    /// Join ordered adjacent runs and bind the previous ref pages to the result.
+    ///
+    /// This keeps the capsule bytes, but neither pages nor bundles of the runs.
+    pub fn linked(runs: Vec<Self>, history: super::RefHistory) -> Result<Self> {
         let count = runs
             .iter()
             .try_fold(0_usize, |count, run| count.checked_add(run.capsules.len()))
             .ok_or_else(|| contract_error("capsule run count overflowed"))?;
-        if runs.len() < 2 || count > MAX_CAPSULES_PER_RUN {
+        if count > MAX_CAPSULES_PER_RUN {
             return Err(contract_error(
-                "capsule compaction requires multiple runs within the capsule-count bound",
+                "joined capsule run exceeds the capsule-count bound",
             ));
         }
         let level = level_for_count(count)?;
@@ -1186,7 +1202,7 @@ impl CapsuleRun {
                 .ok_or_else(|| contract_error("capsule run member count overflowed"))?;
             capsules.extend(run.capsules);
         }
-        Self::encode(level, capsules, admission, Default::default(), None)
+        Self::encode(level, capsules, admission, history, None)
     }
 
     fn encode(

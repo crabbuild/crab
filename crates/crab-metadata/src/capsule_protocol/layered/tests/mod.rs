@@ -66,7 +66,7 @@ fn repeated_run_members_preserve_positions_and_reject_conflicting_evidence() {
         "bases",
     ] {
         let mut corrupt = source.clone();
-        let member = &mut corrupt.members[1];
+        let member = corrupt.0.edit().members[1].0.edit();
         match field {
             "pack-size" => member.pack.length -= 1,
             "index" => member.index.blake3 = "c".repeat(64),

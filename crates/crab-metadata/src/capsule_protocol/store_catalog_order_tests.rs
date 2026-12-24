@@ -277,6 +277,7 @@ async fn checkpoint_replay_base_binds_catalog_precedence() {
     let mut visibility = VisibilityReconciliation::Complete(empty);
     let mut refs = BTreeMap::new();
     let mut peeled = BTreeMap::new();
+    visibility.keep_bases(ordered.iter(), &refs).unwrap();
     for control in &ordered {
         apply_control_refs(control, &mut refs, &mut peeled).unwrap();
         visibility.apply(control).await.unwrap();
@@ -426,8 +427,9 @@ async fn independent_visibility_can_reorder_prior_borrowing_controls() {
                     crate::capsule_protocol::CapturedVisibility::new(
                         fixture.layout.store().clone(),
                         index,
-                        std::iter::empty(),
-                    ),
+                        &BTreeMap::new(),
+                    )
+                    .unwrap(),
                 ))
             } else {
                 VisibilityReconciliation::Complete(index)
@@ -470,7 +472,7 @@ async fn independent_visibility_can_reorder_prior_borrowing_controls() {
 }
 
 #[tokio::test]
-async fn deleting_a_visible_producer_can_delay_borrowing_controls() {
+async fn deleting_a_visible_producer_keeps_its_exact_tip_for_borrowing_controls() {
     let mut fixture = borrowing_fixture().await;
     let borrowed_id = fixture.borrowed.id().unwrap();
     let original_id = fixture.original.id().unwrap();
@@ -561,8 +563,9 @@ async fn deleting_a_visible_producer_can_delay_borrowing_controls() {
                 crate::capsule_protocol::CapturedVisibility::new(
                     fixture.layout.store().clone(),
                     index,
-                    std::iter::empty(),
-                ),
+                    &BTreeMap::new(),
+                )
+                .unwrap(),
             ))
         } else {
             VisibilityReconciliation::Complete(index)
@@ -576,9 +579,8 @@ async fn deleting_a_visible_producer_can_delay_borrowing_controls() {
         )
         .await
         .unwrap();
-        // The transient source disappears before borrowing wins admission.
-        // Treating visibility as monotone would incorrectly put borrowing
-        // before the surviving producer and reverse their file-binding winner.
+        // The order selects the file-binding winner, so both forms must agree
+        // that the deletion hides the ref and not what its tip reached.
         observed.push(
             ordered
                 .iter()
@@ -586,6 +588,6 @@ async fn deleting_a_visible_producer_can_delay_borrowing_controls() {
                 .collect::<Vec<_>>(),
         );
     }
-    let expected = vec![producer_id, deletion_id, original_id, borrowed_id];
+    let expected = vec![producer_id, deletion_id, borrowed_id, original_id];
     assert_eq!(observed, vec![expected.clone(), expected]);
 }

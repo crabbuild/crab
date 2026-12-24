@@ -388,6 +388,11 @@ impl VisibilityEditHeader {
         self.old_oid.as_deref()
     }
 
+    /// Return the tip whose closure this evidence borrows from another ref.
+    pub(crate) fn borrowed_base(&self, expected_old: Option<&str>) -> Option<&str> {
+        crate::git_visibility::borrowed_base(expected_old, self.old_oid(), self.replaces)
+    }
+
     /// Return the edit's new tip.
     pub fn new_oid(&self) -> &str {
         &self.new_oid
