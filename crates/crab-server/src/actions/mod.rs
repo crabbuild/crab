@@ -1,4 +1,5 @@
 pub(crate) mod changes;
+pub(crate) mod imports;
 pub(crate) mod plan;
 
 use crab_remote_git::{
@@ -79,6 +80,10 @@ pub(crate) struct Discovery {
     /// The definitions of local actions that `load_actions` read, by path.
     #[serde(skip)]
     actions: BTreeMap<String, String>,
+    /// The actions that these files take from repositories of this server.
+    /// `load_actions` adds their names and `imports::load` what they mean.
+    #[serde(skip)]
+    imports: BTreeMap<String, plan::Imported>,
 }
 
 impl Discovery {
@@ -101,7 +106,8 @@ impl Discovery {
     }
 
     /// Reads the local actions that these workflows use, also through each
-    /// other. Planning names those that are missing or cannot be read.
+    /// other. Planning names those that are missing or cannot be read. Call
+    /// `imports::load` next, because any of them can use a shared action.
     pub(crate) async fn load_actions(
         &mut self,
         paths: impl IntoIterator<Item = &String>,
@@ -109,24 +115,32 @@ impl Discovery {
         operation: &OperationContext,
     ) -> Result<()> {
         let sources = paths.into_iter().filter_map(|path| self.source(path));
-        let mut pending: Vec<_> = sources.flat_map(|s| plan::local_uses(s)).collect();
+        let mut shared = BTreeSet::new();
+        let mut local = |source: &str| {
+            let (local, other) = plan::uses(source);
+            shared.extend(other);
+            local
+        };
+        let mut pending: Vec<_> = sources.flat_map(|source| local(source)).collect();
         let mut seen = BTreeSet::new();
         while let Some(used) = pending.pop() {
             if seen.len() == MAX_ACTIONS || !seen.insert(used.clone()) {
                 continue;
             }
             if let Some(workflow) = self.source(&used) {
-                pending.extend(plan::local_uses(workflow));
+                pending.extend(local(workflow));
                 continue;
             }
             for path in plan::action_files(&used) {
                 if let Some(source) = small_text(&path, snapshot, operation).await? {
-                    pending.extend(plan::local_uses(&source));
+                    pending.extend(local(&source));
                     self.actions.insert(path, source);
                     break;
                 }
             }
         }
+        let unknown = |uses| (uses, Err("unavailable action repository"));
+        self.imports = shared.into_iter().map(unknown).collect();
         Ok(())
     }
 

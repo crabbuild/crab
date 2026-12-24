@@ -331,6 +331,10 @@ another implementation under a commit identity.
    the same verification path. A missing revision fails locally with its exact
    reference. No runtime Marketplace lookup, GitHub download, registry proxy
    to GitHub or external-provider retry is allowed.
+5. Take other composite actions from the repository with their name on this
+   server, which administrators can import or mirror. Git verifies its content,
+   and the plan pins the commit. A catalog name never resolves there, so no
+   repository can replace a native action.
 
 ### Event and definition selection
 
@@ -4660,6 +4664,17 @@ these steps and the outputs after the last one. In between, the runner keeps the
 inputs, step results and status of each open action beside those of the job, in
 the same 16 KiB. The [evaluator](../../../crates/crab-server/src/actions/plan/composite.rs)
 compares the file in the workspace with the plan before an action starts.
+
+An action of another repository on the server runs the same way. While
+[planning](../../../crates/crab-server/src/actions/imports.rs) an event, the
+server resolves its revision to a commit and keeps this commit and the
+definition in the plan. A preview reads what its reader can read. Everything else
+reads public repositories and the private ones that an approval of the repository
+names, and reports any other like a missing one. Before the job starts, the host
+of its sandbox checks access again, now with the approval of this run, and writes
+the files of the commit beside those of the checkout. The runner unpacks them
+outside the workspace. Planning takes 64 of these actions at most. For each
+repository it verifies the current refs once, so it sees a tag that has just moved.
 
 The [Git push test](../../../crates/crab-server/src/api/pulls/tests/candidate.rs)
 verified that writers cannot create a source ref in the reserved event tree

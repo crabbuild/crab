@@ -20,17 +20,23 @@ const imageVariables = ["PATH=/usr/bin:/bin", "HOME=/nonexistent", "TOOLS=/opt/t
 function collect(step, ttl = 60000, following = [], source, file_scope, prelude = "", visible = { lines: ["approved"] }, proxy) {
     const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
     const slot = name => inbox.replace("$TMPDIR", dir) + name;
+    // The host knows where the files of a shared action will be.
+    const located = instruction => JSON.stringify(instruction).replaceAll("$TMPDIR/actions/", dir + "/actions/");
     try {
         fs.writeFileSync(slot("image"), imageVariables);
         for (const [i, instruction] of following.entries()) {
-            fs.writeFileSync(slot("step-" + (i + 1)), JSON.stringify(instruction) + "\n");
+            fs.writeFileSync(slot("step-" + (i + 1)), located(instruction) + "\n");
         }
         if (source) {
-            const { commit, pack } = source;
-            const files = source.files ?? { HEAD: commit + "\n", shallow: commit + "\n", config: null };
-            fs.writeFileSync(join(dir, "source.pack"), pack);
-            fs.writeFileSync(join(dir, "source.json"), JSON.stringify(files));
-            source = { commit };
+            const deliver = (name, { commit, pack, files }) => {
+                files ??= { HEAD: commit + "\n", shallow: commit + "\n", config: null };
+                fs.writeFileSync(join(dir, name + ".pack"), pack);
+                fs.writeFileSync(join(dir, name + ".json"), JSON.stringify(files));
+            };
+            const actions = source.actions ?? [];
+            if (source.pack) deliver("source", source);
+            for (const action of actions) deliver("source-" + action.commit, action);
+            source = { commit: source.commit, actions: actions.map(action => action.commit) };
         }
         const first = { step, file_scope, id: step?.id, count: following.length + 1,
             github_env: { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
@@ -830,16 +836,82 @@ test("links count as their target's content without entering linked folders", ()
     assert.deepEqual(files([]), {});
 });
 
+function runGit(cwd, ...args) {
+    const result = spawnSync("/usr/bin/git", args, {
+        cwd, maxBuffer: 12 * 1024 * 1024, env: { PATH: "/usr/bin:/bin", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
+    });
+    assert.equal(result.status, 0, result.stderr.toString());
+    return result.stdout;
+}
+
+const author = ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid"];
+
+// A commit of the files that `write` leaves in a folder.
+function committed(write) {
+    const cwd = fs.mkdtempSync(join(tmpdir(), "action-"));
+    try {
+        runGit(cwd, "init", "--object-format=sha1", "--template=", ".");
+        write(cwd);
+        runGit(cwd, "add", ".");
+        runGit(cwd, ...author, "commit", "-m", "files");
+        const commit = runGit(cwd, "rev-parse", "HEAD").toString().trim();
+        return { commit, pack: runGit(cwd, "pack-objects", "--stdout", "--all") };
+    } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+    }
+}
+
+test("the files of a shared action lie beside the workspace", () => {
+    const action = committed(cwd => {
+        fs.mkdirSync(join(cwd, "greet"));
+        fs.writeFileSync(join(cwd, "greet/run.sh"), '#!/bin/sh\necho "hello $1"\n', { mode: 0o755 });
+        fs.writeFileSync(join(cwd, "shared"), "library");
+        fs.symlinkSync("/", join(cwd, "greet/out"));
+    });
+    const project = committed(cwd => fs.writeFileSync(join(cwd, "own"), "mine"));
+    const at = "$TMPDIR/actions/" + action.commit;
+    const greet = at + "/greet";
+    const steps = [
+        { id: "files", step: { action_path: greet, run: [
+            'test "$("$GITHUB_ACTION_PATH/run.sh" you)" = "hello you"',
+            'test "$(cat "$GITHUB_ACTION_PATH/../shared")" = library',
+            'test "$PWD" = "$(cd "$GITHUB_WORKSPACE" && pwd -P)" || test "$PWD" = "$GITHUB_WORKSPACE"',
+            'test ! -e "$GITHUB_ACTION_PATH/../.git" && test -z "$(ls "$TMPDIR" | grep ^source)"',
+        ].join("\n") } },
+        { id: "folder", step: { action_path: greet, "working-directory": greet, run: 'test "$(./run.sh me)" = "hello me"' } },
+        { id: "root", step: { action_path: at, "working-directory": at, run: "test -f shared" } },
+        { id: "escaped", step: { "working-directory": greet + "/out", run: "exit 0" } },
+    ];
+    const outcomes = page => Object.fromEntries(Object.entries(page.steps).map(([id, step]) => [id, step.outcome]));
+    const beside = collect({ id: "source", uses: "actions/checkout@v7" }, 60000, [
+        ...steps, { id: "own", step: { run: 'test "$(cat own)" = mine && test "$(ls)" = own' } },
+    ], { ...project, actions: [action] });
+    assert.equal(beside.status, 0, beside.stderr);
+    const all = { files: "success", folder: "success", root: "success", escaped: "failure" };
+    assert.deepEqual(outcomes(last(beside)), { source: "success", ...all, own: "success" });
+    // A job without a checkout has an empty workspace, and its first step can be skipped.
+    const alone = collect(null, 60000, steps, { ...action, pack: undefined, actions: [action] });
+    assert.equal(alone.status, 0, alone.stderr);
+    assert.deepEqual(outcomes(last(alone)), all);
+});
+
+test("a job without the files of its shared actions fails in its first step", () => {
+    const action = committed(cwd => fs.writeFileSync(join(cwd, "shared"), "library"));
+    const damaged = { commit: action.commit, pack: action.pack.subarray(0, -30) };
+    for (const step of [null, { run: "exit 0" }]) {
+        const result = collect(step, 60000, [], { commit: action.commit, actions: [damaged] });
+        assert.equal(result.status, 0, result.stderr);
+        const page = last(result);
+        assert.equal(page.failed, true);
+        assert.equal(page.log.notice, "checkout");
+        assert.equal(page.log.exit, 1);
+    }
+});
+
 test("checkout is shallow, detached and bound to the supplied commit", () => {
     const cwd = fs.mkdtempSync(join(tmpdir(), "checkout-"));
     try {
-        function git(...args) {
-            const result = spawnSync("/usr/bin/git", args, {
-                cwd, maxBuffer: 12 * 1024 * 1024, env: { PATH: "/usr/bin:/bin", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
-            });
-            assert.equal(result.status, 0, result.stderr.toString());
-            return result.stdout;
-        }
+        const git = (...args) => runGit(cwd, ...args);
         git("init", "--object-format=sha1", "--template=", ".");
         fs.writeFileSync(join(cwd, "payload"), randomBytes(9 * 1024 * 1024));
         fs.writeFileSync(join(cwd, "compressible"), Buffer.alloc(13 * 1024 * 1024));
@@ -849,7 +921,7 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         for (const value of ["before", "captured"]) {
             fs.writeFileSync(join(cwd, "message"), value);
             git("add", ".");
-            git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-m", value);
+            git(...author, "commit", "-m", value);
         }
         const commit = git("rev-parse", "HEAD").toString().trim();
         const pack = git("pack-objects", "--stdout", "--all");

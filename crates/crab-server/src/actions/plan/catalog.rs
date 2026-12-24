@@ -22,18 +22,31 @@ pub(crate) fn digest() -> String {
     format!("{:x}", Sha256::digest(MANIFEST.as_bytes()))
 }
 
-pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
-    let (action, reference) = action.split_once('@').ok_or("expected a pinned action")?;
-    // The majors since v4 changed the JavaScript runtime and inputs that
-    // planning refuses. Exact releases such as v4.1.0 can behave differently.
-    let tags: &[&str] = match action {
+// The tags of an action that this server implements itself. The majors since v4
+// changed the JavaScript runtime and inputs that planning refuses. Exact
+// releases such as v4.1.0 can behave differently.
+fn tags(action: &str) -> Option<&'static [&'static str]> {
+    Some(match action {
         "actions/cache" | "actions/cache/restore" | "actions/cache/save" => &["v4", "v5", "v6"],
         "actions/checkout" | "actions/setup-node" | "actions/upload-artifact" => {
             &["v4", "v5", "v6", "v7"]
         }
         "actions/download-artifact" => &["v4", "v5", "v6", "v7", "v8"],
-        _ => return Err("action absent from catalog"),
-    };
+        _ => return None,
+    })
+}
+
+/// Whether this server implements an action itself. No repository of the same
+/// name can replace it.
+pub(super) fn implements(action: &str) -> bool {
+    tags(action).is_some()
+}
+
+pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
+    let pinned = action.split_once('@');
+    let (action, reference, tags) = pinned
+        .and_then(|(action, reference)| Some((action, reference, tags(action)?)))
+        .ok_or("expected a pinned action")?;
     let name = &action["actions/".len()..];
     let archived = matches!(name, "checkout" | "setup-node");
     // A native service can implement a tag contract. An explicit commit
@@ -74,9 +87,7 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
             .strip_suffix(".tar.gz")?;
         Some((sha, checksum))
     });
-    let Some((revision, checksum)) = entries.next() else {
-        return Err("action absent from catalog");
-    };
+    let (revision, checksum) = entries.next().ok_or("invalid action catalog")?;
     // The qualification installer extracts exactly one revision per action.
     // Never select the first archive if a second version makes a tag ambiguous.
     let hex =

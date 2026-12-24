@@ -11,9 +11,13 @@ const RUNS: &str = "/api/repos/team/private/actions/runs";
 const ROUTE: &str = "/api/repos/team/private/actions/workflows";
 
 async fn enable_pushes(h: &Harness, alice: &str) -> String {
+    enable_pushes_to(h, alice, "private").await
+}
+
+async fn enable_pushes_to(h: &Harness, alice: &str, name: &str) -> String {
     h.write(
         Method::PUT,
-        "/api/repos/team/private/settings/branch-protections",
+        &format!("/api/repos/team/{name}/settings/branch-protections"),
         alice,
         json!({"expected_version":0,"rules":[]}),
     )
@@ -25,7 +29,7 @@ async fn enable_pushes(h: &Harness, alice: &str) -> String {
             Method::POST,
             "/api/git-token",
             alice,
-            json!({"owner":"team","repository":"private","access":"write"}),
+            json!({"owner":"team","repository":name,"access":"write"}),
         )
         .await
         .error_for_status()
@@ -242,8 +246,8 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
             matrix.replace("checkout@v4", "setup-python@v4"),
             Some((
                 "- uses: actions/setup-python@v4",
-                "action absent from catalog",
-                "supports this action",
+                "unavailable action repository",
+                "on this server",
             )),
         ),
         (
@@ -343,6 +347,88 @@ async fn a_plan_reads_the_local_actions_of_its_commit() {
     let problem = plan().await;
     assert_eq!(problem["path"], "tools/greet/action.yml");
     assert_eq!(problem["reason"], "unavailable action file");
+    h.close().await;
+}
+
+const LINT: &str = "runs:\n  using: composite\n  steps: [{run: echo lint, shell: bash}]\n";
+
+// Whoever looks at a plan sees only the actions that they can read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_reads_the_actions_of_another_repository() {
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(origin.clone())).await;
+    let alice = h.login().await;
+    let (tools, first) = Checkout::tools(&h, &alice).await;
+    let id = h.server.repositories.named("TEAM", "tools").unwrap().id;
+    let other = LINT.replace("lint", "other");
+    let second = tools.commit("lint/action.yml", &other).await;
+    tools.push("main").await;
+    // Such a tag must not replace the commit that has this name.
+    tools.push(&format!("main:refs/tags/{first}")).await;
+    let catalog = h.server.catalog().unwrap();
+    let alone = vec![crate::RepositoryMember {
+        subject: "alice-id".into(),
+        name: "Alice".into(),
+        access: crate::RepositoryAccess::Admin,
+    }];
+    let changed = catalog.set_members("team", "tools", alone, true).await;
+    changed.unwrap();
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    let use_action = async |uses: &str| {
+        let job = format!("{{runs-on: ubuntu-latest, steps: [{{uses: {uses}}}]}}");
+        checkout
+            .commit(CI, &format!("on: push\njobs:\n  ci: {job}\n"))
+            .await;
+        checkout.push("main").await;
+    };
+    let plan = async |reader: &str| {
+        let event = json!({"event":"push","branch":"main"});
+        let route = format!("{ROUTE}/ci.yml/plan");
+        let plan = h.write(Method::POST, &route, reader, event).await;
+        plan.json::<Value>().await.unwrap()
+    };
+    for (revision, commit) in [("v1", &first), (first.as_str(), &first), ("main", &second)] {
+        let uses = format!("Team/Tools/lint@{revision}");
+        use_action(&uses).await;
+        let expected = json!([{"uses":uses,"repository":id,"commit":commit,"private":true}]);
+        let _ = calls();
+        assert_eq!(plan(&alice).await["shared_actions"], expected);
+        let cost = calls();
+        assert!(
+            cost.gets + cost.heads <= 160 && cost.lists <= 24 && cost.puts <= 40,
+            "plan with a shared action exceeded its storage budget: {cost:?}"
+        );
+        assert!(cost.read_bytes <= 256 * 1024);
+    }
+    for (uses, reason) in [
+        ("team/tools/lint@v2", "unavailable action revision"),
+        ("team/tools/absent@v1", "unavailable action file"),
+        ("team/absent/lint@v1", "unavailable action repository"),
+    ] {
+        use_action(uses).await;
+        let problem = plan(&alice).await;
+        assert_eq!(problem["reason"], reason);
+        assert_eq!(problem["line"], 3);
+    }
+
+    use_action("team/tools/lint@v1").await;
+    let before = plan(&alice).await;
+    let hidden = plan(&bob).await;
+    assert_eq!(hidden["reason"], "unavailable action repository");
+    h.publish(id).await;
+    let visible = plan(&bob).await;
+    assert_eq!(visible["shared_actions"][0]["private"], false);
+    assert_eq!(visible["plan_digest"], before["plan_digest"]);
+    // Another commit under the same tag needs an approval of its own.
+    tools.push(":refs/tags/v1").await;
+    tools.push("main:refs/tags/v1").await;
+    let moved = plan(&bob).await;
+    assert_eq!(moved["shared_actions"][0]["commit"], second);
+    assert_ne!(moved["plan_digest"], before["plan_digest"]);
     h.close().await;
 }
 
@@ -3261,6 +3347,19 @@ impl Checkout {
         Self { dir, remote, token }
     }
 
+    // A private repository `team/tools` whose tag `v1` has the action `lint`.
+    async fn tools(h: &Harness, alice: &str) -> (Self, String) {
+        h.add_repository("tools").await;
+        let mut tools = Self::new(h, enable_pushes_to(h, alice, "tools").await).await;
+        tools.remote = format!("{}/git/team/tools.git", h.origin);
+        std::fs::create_dir(tools.dir.path().join("lint")).unwrap();
+        let commit = tools.commit("lint/action.yml", LINT).await;
+        tools.git(&["tag", "-a", "v1", "-m", "first"]).await;
+        tools.push("main").await;
+        tools.push("v1").await;
+        (tools, commit)
+    }
+
     async fn git(&self, args: &[&str]) -> String {
         git::success(self.dir.path(), args).await
     }
@@ -3612,6 +3711,64 @@ async fn an_operator_approves_a_new_workflow_version_without_a_restart() {
     let left = h.json(skipped, &alice).await["events"].take();
     let left: Vec<_> = left.as_array().unwrap().iter().collect();
     assert!(left.iter().all(|event| event["trigger"] == "pull_request"));
+    close_with_worker(h, worker).await;
+}
+
+// Jobs of a repository can use a private action once an approval names its
+// repository, whoever starts them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_lets_a_repository_use_private_actions() {
+    use ed25519_dalek::SigningKey;
+
+    let keys = tempfile::tempdir().unwrap();
+    let every = || "any".to_owned();
+    let plans = vec![(CI, every(), Some(every()))];
+    let mut h = approving_host(memory(), keys.path(), plans).await;
+    let worker = start_output_worker(&mut h);
+    let alice = h.login().await;
+    Checkout::tools(&h, &alice).await;
+    let id = h.server.repositories.named("team", "tools").unwrap().id;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    let source = SKIPPED
+        .replace("{run: exit}", "{uses: team/tools/lint@v1}")
+        .replace("push,", "push, workflow_dispatch,");
+    let commit = checkout.commit(CI, &source).await;
+    checkout.push("main").await;
+    let skipped = "/api/repos/team/private/actions/skipped";
+    let refused = async {
+        loop {
+            let skips = h.json(skipped, &alice).await;
+            if let Some(event) = skips["events"].get(0) {
+                return event.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(60), refused).await;
+    assert_eq!(refused.unwrap()["reason"], "unavailable action repository");
+
+    let approvals = keys.path().join("approvals");
+    let current = std::fs::read(approvals.join("policy-0.json")).unwrap();
+    let mut next: Value = serde_json::from_slice(&current).unwrap();
+    next["actions"] = json!([id]);
+    let issuer = SigningKey::from_bytes(&ISSUER);
+    crate::tests::actions::approve(&approvals, "policy-0", &issuer, &next);
+    h.executor.clone().unwrap().approvals.reload().await;
+    let pushed = ended(&h, &alice, 1).await;
+    assert_eq!(pushed["run"]["commit"], commit);
+    assert_eq!(h.json(skipped, &alice).await["events"], json!([]));
+
+    let request = json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit});
+    let route = format!("{ROUTE}/ci.yml/dispatch");
+    let requested = h.write(Method::POST, &route, &alice, request).await;
+    assert_eq!(requested.status(), StatusCode::ACCEPTED);
+    ended(&h, &alice, 2).await;
+    checkout.git(&["switch", "-c", "topic"]).await;
+    checkout.commit("topic", "first").await;
+    checkout.push("topic").await;
+    propose(&h, &alice, "topic").await;
+    let tested = ended(&h, &alice, 3).await;
+    assert_eq!(tested["run"]["pull"]["activity"], "opened");
     close_with_worker(h, worker).await;
 }
 
@@ -4398,27 +4555,17 @@ async fn a_queued_merge_runs_the_push_workflow_of_the_base_branch() {
 // Until the merge copies them, these commits exist only in the fork.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merged_fork_runs_the_push_workflow_of_its_upstream() {
-    use crate::catalog::{MembershipActor, visibility};
-
     let site = Merging::new(memory()).await;
     let Merging { h, checkout, .. } = &site;
     h.initialize_directory().await;
-    let catalog = h.server.catalog().unwrap();
     let id = h.server.repositories.values()[0].id;
-    catalog.mark_cell_ready(id).await.unwrap();
-    let (document, _) = catalog.load_snapshot().await.unwrap();
-    let public = visibility::Setting {
-        version: 0,
-        value: visibility::Visibility::Public,
-    };
-    let owner = MembershipActor {
-        issuer: h.provider.issuer.clone(),
-        subject: "alice-id".into(),
-    };
-    let public = catalog
-        .change_visibility(document.version, id, public, owner, 1)
+    h.server
+        .catalog()
+        .unwrap()
+        .mark_cell_ready(id)
         .await
         .unwrap();
+    let public = h.publish(id).await;
     h.server.install_catalog(public).await.unwrap();
 
     *h.provider.mode.lock().await = "member".into();

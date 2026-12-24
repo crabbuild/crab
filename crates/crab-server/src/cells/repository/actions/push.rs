@@ -342,11 +342,9 @@ impl Mutation for Resolve {
         let refused = refused.into_iter();
         let reasons = refused.filter_map(|(path, reason)| Some((path, reason?)));
         let reasons: BTreeMap<_, _> = reasons.collect();
-        let mut missing = reasons.values();
-        let missing = missing.any(|r| matches!(r, skips::Reason::Unapproved));
         // Nothing keeps the previous tip of a rewritten branch until then, and
         // path filters need it.
-        if missing && pending.lines.len() == 1 {
+        if reasons.values().any(skips::Reason::unapproved) && pending.lines.len() == 1 {
             let policy = pull::configured(ctx)?;
             let unapproved = Unapproved {
                 push: Push {

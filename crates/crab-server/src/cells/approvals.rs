@@ -50,6 +50,8 @@ struct Approval {
     log_text: bool,
     #[serde(default)]
     network: Vec<Endpoint>,
+    #[serde(default)]
+    actions: Vec<Uuid>,
     repository: Uuid,
     owner_epoch: u32,
     commit: Option<String>,
@@ -248,6 +250,10 @@ impl Terms {
                 "network takes up to 16 HTTPS servers by their full host names, none of them of GitHub",
             ),
             (
+                approval.actions.len() <= 16 && !approval.actions.iter().any(Uuid::is_nil),
+                "actions takes the IDs of up to 16 private repositories",
+            ),
+            (
                 !approval.repository.is_nil() && approval.valid_source(),
                 "its commit or trusted branch does not match its events and plan digests",
             ),
@@ -399,6 +405,18 @@ impl Approvals {
     /// The servers that the jobs of this approval can reach.
     pub(super) fn network(&self, id: &str) -> Option<&[Endpoint]> {
         Some(&self.approvals.get(id)?.network)
+    }
+
+    /// The private repositories whose actions the jobs of this approval can use.
+    pub(super) fn actions(&self, id: &str) -> Option<&[Uuid]> {
+        Some(&self.approvals.get(id)?.actions)
+    }
+
+    /// Whether some approval lets jobs of `repository` use the actions of
+    /// `other`. Planning cannot know which one will cover the run.
+    pub fn shares(&self, repository: Uuid, other: Uuid) -> bool {
+        let mut approvals = self.approvals.values();
+        approvals.any(|a| a.repository == repository && a.actions.contains(&other))
     }
 }
 

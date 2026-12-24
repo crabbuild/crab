@@ -336,11 +336,11 @@ impl Watchdog {
 
     // A large commit takes longer than one request, so the job asks again.
     async fn source(self: &Arc<Self>, scope: &str, ticket: &[u8]) -> Result<Delivery> {
-        let source = Source::verify(ticket, scope, &self.key)?;
+        let sources = Source::verify(ticket, scope, &self.key)?;
         let start = || {
             let (host, scope) = (self.clone(), scope.to_owned());
             let work = AbortOnDropHandle::new(tokio::spawn(async move {
-                match Box::pin(host.deliver(&scope, &source)).await {
+                match Box::pin(host.deliver(&scope, &sources)).await {
                     Ok(delivery) => Some(delivery),
                     Err(error) => {
                         tracing::warn!(%scope, ?error, "Actions commit not delivered");
@@ -364,16 +364,16 @@ impl Watchdog {
         Ok(Delivery::Pending)
     }
 
-    async fn deliver(&self, scope: &str, source: &Source) -> Result<Delivery> {
+    async fn deliver(&self, scope: &str, sources: &[Source]) -> Result<Delivery> {
         let server = self.server.get().and_then(Weak::upgrade);
         let server = server.ok_or(Error::Unavailable)?;
-        let checkout = match source.prepare(&server).await {
-            Err(Error::Invalid(reason)) => return Ok(Delivery::Refused(reason.into())),
-            checkout => checkout?,
-        };
         let rows = self.containers(scope, false).await?;
         let id = target(&rows, scope, &self.image)?;
-        checkout::write(&self.docker, &id, &checkout).await
+        let approval = rows[0]["Labels"]["cellar.user.approval"].as_str();
+        let approvals = self.approvals.current();
+        let private = approval.and_then(|approval| approvals.actions(approval));
+        let private = private.ok_or(Error::RequestConflict)?;
+        checkout::deliver(&server, &self.docker, &id, sources, private).await
     }
 
     async fn arm(self: &Arc<Self>, scope: &str, ticket: &[u8]) -> Result<()> {

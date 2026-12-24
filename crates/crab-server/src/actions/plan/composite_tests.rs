@@ -30,6 +30,26 @@ fn planned(files: &[(&str, &str)]) -> Result<Plan, super::super::Diagnostic> {
     manual(&discovery(files), CI, Fields::new(), "refs/heads/main")
 }
 
+// As the server found the shared actions with these names.
+fn planned_with(
+    workflow: &str,
+    shared: &[(&str, Result<Import, &'static str>)],
+) -> Result<Plan, super::super::Diagnostic> {
+    let mut discovery = discovery(&[(CI, workflow)]);
+    let shared = shared.iter().cloned();
+    discovery.imports = shared.map(|(uses, found)| (uses.into(), found)).collect();
+    manual(&discovery, CI, Fields::new(), "refs/heads/main")
+}
+
+fn import(repository: u128, commit: char, source: &str) -> Import {
+    Import {
+        repository: Uuid::from_u128(repository),
+        commit: commit.to_string().repeat(40),
+        file: "action.yml".into(),
+        source: source.into(),
+    }
+}
+
 // A workflow whose job has these steps after its checkout.
 fn workflow(steps: &str) -> String {
     let steps = steps.replace('\n', "\n      ");
@@ -47,7 +67,10 @@ struct Job {
 
 impl Job {
     fn new(files: &[(&str, &str)]) -> Self {
-        let plan = planned(files).unwrap();
+        Self::of(planned(files).unwrap())
+    }
+
+    fn of(plan: Plan) -> Self {
         assert!(plan.supports_executor());
         let files = plan.sources.iter();
         let files = files.map(|(path, text)| (path.clone(), Sha256::digest(text).into()));
@@ -472,7 +495,7 @@ fn planning_names_the_file_and_line_of_a_problem_in_an_action() {
         (
             "- uses: actions/checkout@v4",
             4,
-            "unsupported checkout in a local action",
+            "unsupported checkout in a composite action",
         ),
         ("- uses: ./a", 4, "recursive or excessive action calls"),
         ("- uses: ./missing", 4, "unavailable action file"),
@@ -498,18 +521,18 @@ fn planning_names_the_file_and_line_of_a_problem_in_an_action() {
         (
             "runs: {using: node20, main: index.js}".into(),
             1,
-            "unsupported kind of local action",
+            "unsupported kind of action",
         ),
-        ("name: none".into(), 1, "unsupported kind of local action"),
+        ("name: none".into(), 1, "unsupported kind of action"),
         (
             format!("inputs: {{'a b': {{}}}}\n{}", action(step)),
             1,
-            "invalid input of a local action",
+            "invalid input of a composite action",
         ),
         (
             format!("{}outputs: {{x: {{}}}}\n", action(step)),
             5,
-            "invalid output of a local action",
+            "invalid output of a composite action",
         ),
     ] {
         assert_eq!(refused(caller(local), action), inside(line, reason));
@@ -520,7 +543,7 @@ fn planning_names_the_file_and_line_of_a_problem_in_an_action() {
         ("uses: ./../a", "expected a pinned action"),
         (
             "{uses: ./a, timeout-minutes: 5}",
-            "unsupported timeout for a local action",
+            "unsupported timeout for a composite action",
         ),
         ("{uses: ./a, shell: sh}", "invalid run or uses step"),
     ] {
@@ -570,9 +593,193 @@ fn only_local_paths_name_an_action() {
     let source = r#"jobs:
   call: {uses: ./.github/workflows/x.yml}
   build: {steps: [{uses: actions/checkout@v4}, {uses: ./a}, {run: echo ./b}]}
-runs: {steps: [{uses: ./c/}]}
+  other: {uses: acme/flows/.github/workflows/x.yml@v1, steps: [{uses: acme/lint@v1}]}
+runs: {steps: [{uses: ./c/}, {uses: acme/tools/setup@main}]}
 "#;
-    let found: Vec<_> = uses(source).into_iter().collect();
-    assert_eq!(found, [".github/workflows/x.yml", "a", "c"]);
-    assert!(uses("jobs: [./a").is_empty());
+    let (local, shared) = uses(source);
+    assert_eq!(Vec::from_iter(local), [".github/workflows/x.yml", "a", "c"]);
+    assert_eq!(
+        Vec::from_iter(shared),
+        ["acme/lint@v1", "acme/tools/setup@main"]
+    );
+    assert_eq!(uses("jobs: [./a"), Default::default());
+}
+
+#[test]
+fn a_shared_action_names_a_repository_and_a_revision() {
+    let shared = |owner, name, folder: &str, revision| {
+        Some(Shared {
+            owner,
+            name,
+            folder: folder.into(),
+            revision,
+        })
+    };
+    for (uses, expected) in [
+        ("acme/lint@v1", shared("acme", "lint", "", "v1")),
+        (
+            "Swatinem/rust-cache@v2.7",
+            shared("Swatinem", "rust-cache", "", "v2.7"),
+        ),
+        (
+            "acme/tools//setup/@releases/v1",
+            shared("acme", "tools", "setup", "releases/v1"),
+        ),
+        // Nothing replaces what the server implements, whatever the revision.
+        ("actions/checkout@v4", None),
+        ("actions/cache/save@unknown", None),
+        (
+            "actions/setup-python@v5",
+            shared("actions", "setup-python", "", "v5"),
+        ),
+        ("acme/lint", None),
+        ("acme/lint@", None),
+        ("acme/lint@v1@v2", None),
+        ("acme@v1", None),
+        ("acme/lint/../x@v1", None),
+        ("acme/l nt@v1", None),
+        ("docker://acme/lint@sha256:1", None),
+        ("./acme/lint@v1", None),
+        ("../acme/lint@v1", None),
+    ] {
+        assert_eq!(Shared::parse(uses), expected, "{uses}");
+    }
+}
+
+#[test]
+fn a_shared_action_runs_from_the_folder_of_its_commit() {
+    let tools = r#"inputs: {who: {default: nobody}}
+outputs: {text: {value: "${{ steps.lint.outputs.text }}"}}
+runs:
+  using: composite
+  steps:
+    - {shell: sh, working-directory: "${{ github.action_path }}/bin", run: "echo ${{ inputs.who }}"}
+    - {id: lint, uses: acme/lint@v1, with: {path: "${{ github.action_path }}"}}
+"#;
+    let lint = r#"inputs: {path: {}}
+outputs: {text: {value: "${{ steps.a.outputs.x }}"}}
+runs: {using: composite, steps: [{id: a, shell: bash, run: "lint ${{ inputs.path }}"}]}
+"#;
+    let steps = "- {id: tools, uses: acme/tools/setup@main, with: {who: me}}
+- run: echo ${{ steps.tools.outputs.text }}";
+    // Neither the job nor a shared action needs the commit in the workspace.
+    let workflow = workflow(steps).replace("- uses: actions/checkout@v4", "- run: echo first");
+    let shared = [
+        (
+            "acme/tools/setup@main",
+            Ok(Import {
+                file: "setup/action.yaml".into(),
+                ..import(1, 'a', tools)
+            }),
+        ),
+        ("acme/lint@v1", Ok(import(2, 'b', lint))),
+    ];
+    let plan = planned_with(&workflow, &shared).unwrap();
+    let first = plan
+        .prepare_step(&BTreeMap::new(), 0, 0, &Observation::default())
+        .unwrap();
+    let commits = ['a', 'b'].map(|c| c.to_string().repeat(40));
+    assert_eq!(
+        first.actions,
+        BTreeMap::from([
+            (commits[0].clone(), Uuid::from_u128(1)),
+            (commits[1].clone(), Uuid::from_u128(2)),
+        ])
+    );
+    // No file of the workspace decides about a shared action.
+    let first = serde_json::to_value(first).unwrap();
+    assert_eq!(first["file_scope"], json!([]));
+    assert_eq!(first.get("actions"), None);
+
+    let mut job = Job::of(plan);
+    job.seen.files = None;
+    let folders = commits.map(|commit| format!("/tmp/job/actions/{commit}"));
+    let setup = format!("{}/setup", folders[0]);
+    let (greet, _) = job.step(0, &[]);
+    assert_eq!(greet["step"]["run"], "echo me");
+    assert_eq!(greet["step"]["action_path"], setup);
+    assert_eq!(greet["step"]["working-directory"], format!("{setup}/bin"));
+    let (lint, _) = job.step(0, &[("x", "clean")]);
+    assert_eq!(lint["step"]["run"], format!("lint {setup}"));
+    assert_eq!(lint["step"]["action_path"], folders[1]);
+    assert_eq!(
+        lint["labels"][2],
+        "acme/tools/setup@main / acme/lint@v1 / a"
+    );
+    assert_eq!(job.step(0, &[]).0["step"]["run"], "echo clean");
+}
+
+#[test]
+fn the_plan_holds_what_a_shared_action_meant() {
+    let workflow = workflow("- uses: acme/lint@v1");
+    let lint = "runs: {using: composite, steps: [{shell: sh, run: echo lint}]}";
+    let plan = |import: Import| planned_with(&workflow, &[("acme/lint@v1", Ok(import))]).unwrap();
+    let first = plan(import(1, 'a', lint));
+    let digest = first.digest().unwrap();
+    // A tag that moved, another repository of that name and another text each
+    // need a new approval.
+    for other in [
+        import(1, 'b', lint),
+        import(2, 'a', lint),
+        import(1, 'a', &lint.replace("echo lint", "echo other")),
+    ] {
+        assert_ne!(plan(other).digest().unwrap(), digest);
+    }
+    let encoded = serde_json::to_vec(&first).unwrap();
+    let restored: Plan = serde_json::from_slice(&encoded).unwrap();
+    assert!(restored.supports_executor());
+    assert_eq!(restored.digest().unwrap(), digest);
+    // The trusted definitions of a branch name the same action.
+    assert!(first.matches_definitions(&discovery(&[(CI, &workflow)])));
+    // A plan without shared actions keeps its form.
+    let plain = planned(&[(
+        CI,
+        "on: workflow_dispatch\njobs: {a: {runs-on: ubuntu-latest, steps: [{run: echo}]}}",
+    )]);
+    let plain = serde_json::to_value(plain.unwrap()).unwrap();
+    assert_eq!(plain.get("imports"), None);
+}
+
+#[test]
+fn planning_names_the_problem_of_a_shared_action() {
+    let caller = |uses: &str| workflow(&format!("- uses: {uses}"));
+    let action = |step: &str| format!("runs:\n  using: composite\n  steps:\n    - {step}\n");
+    let refused = |uses: &str, shared: &[(&str, Result<Import, &'static str>)]| {
+        let problem = planned_with(&caller(uses), shared).err().unwrap();
+        (problem.path, problem.line, problem.reason.into_owned())
+    };
+    let at_call = |reason: &str| (CI.to_owned(), Some(7), reason.to_owned());
+    let missing = "unavailable action repository";
+    assert_eq!(refused("acme/lint@v1", &[]), at_call(missing));
+    for reason in [
+        missing,
+        "unavailable action revision",
+        "unavailable action file",
+    ] {
+        let found = [("acme/lint@v1", Err(reason))];
+        assert_eq!(refused("acme/lint@v1", &found), at_call(reason));
+    }
+    // Inside the action, the diagnostic names its file and line.
+    for (step, reason) in [
+        ("run: echo", "missing shell"),
+        ("uses: ./other", "a shared action cannot use a local one"),
+        ("uses: acme/lint@v1", "recursive or excessive action calls"),
+        ("uses: acme/other@v1", missing),
+        (
+            "uses: actions/checkout@v4",
+            "unsupported checkout in a composite action",
+        ),
+        ("uses: docker://alpine", "expected a pinned action"),
+    ] {
+        let found = [("acme/lint@v1", Ok(import(1, 'a', &action(step))))];
+        let inside = ("acme/lint/action.yml@v1".into(), Some(4), reason.to_owned());
+        assert_eq!(refused("acme/lint@v1", &found), inside, "{step}");
+    }
+    let node = "runs: {using: node20, main: index.js}";
+    let found = [("acme/lint@v1", Ok(import(1, 'a', node)))];
+    let kind = "unsupported kind of action".to_owned();
+    assert_eq!(
+        refused("acme/lint@v1", &found),
+        ("acme/lint/action.yml@v1".into(), Some(1), kind)
+    );
 }

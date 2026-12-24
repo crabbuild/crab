@@ -149,10 +149,16 @@ impl Harness {
             .repositories
             .get(&("team".into(), "private".into()))
             .unwrap();
+        let placement = format!("test-{name}");
         let mut config = primary.config.clone();
         config.name = name.into();
-        config.prefix = format!("test-{name}");
-        let layout = StoreLayout::new(primary.store.clone(), config.prefix.clone());
+        let root = config.prefix.strip_suffix("test").unwrap();
+        config.prefix = format!("{root}{placement}");
+        let layout = StoreLayout::with_global_prefix(
+            primary.store.clone(),
+            config.prefix.clone(),
+            primary.layout.global_prefix().into(),
+        );
         crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), "refs/heads/main")
             .await
             .unwrap();
@@ -161,7 +167,7 @@ impl Harness {
             .adopt_repository(
                 config.owner.clone(),
                 config.name.clone(),
-                config.prefix.clone(),
+                placement,
                 config.description.clone(),
                 config.members.clone(),
             )
@@ -206,6 +212,25 @@ impl Harness {
                 document.version,
                 repositories,
             ));
+    }
+
+    // Lets every visitor read a repository without an organization.
+    pub(crate) async fn publish(&self, id: Uuid) -> crate::catalog::CatalogDocument {
+        use crate::catalog::{MembershipActor, visibility};
+        let catalog = self.server.catalog().unwrap();
+        let (document, _) = catalog.load_snapshot().await.unwrap();
+        let public = visibility::Setting {
+            version: 0,
+            value: visibility::Visibility::Public,
+        };
+        let owner = MembershipActor {
+            issuer: self.provider.issuer.clone(),
+            subject: "alice-id".into(),
+        };
+        catalog
+            .change_visibility(document.version, id, public, owner, 1)
+            .await
+            .unwrap()
     }
 
     pub(crate) async fn drain_account_audit(&self) {
@@ -295,11 +320,13 @@ impl Harness {
         if let Some(csrf) = session["csrf"].as_str() {
             request = request.header("x-csrf-token", csrf);
         }
-        if let Some(repository) = self
-            .server
-            .repositories
-            .get(&("team".into(), "private".into()))
-        {
+        let named = path.strip_prefix("/api/repos/team/");
+        let named = named.and_then(|rest| rest.split('/').next());
+        let repository = |name: &str| {
+            let repositories = &self.server.repositories;
+            repositories.get(&("team".into(), name.into()))
+        };
+        if let Some(repository) = named.and_then(repository).or_else(|| repository("private")) {
             request = request.header("x-crab-repository-id", repository.id.to_string());
         }
         let response = request.json(&body).send().await.unwrap();

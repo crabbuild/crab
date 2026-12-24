@@ -2,7 +2,11 @@
 //! the publication leases and the pull route in the Repository transaction.
 use super::action_sources::Definitions;
 use crate::{
-    actions::{self, plan},
+    actions::{
+        self,
+        imports::{self, Reader},
+        plan,
+    },
     app::{self, Error, Result},
     cells::repository::actions::{
         gate::Parents,
@@ -262,7 +266,10 @@ async fn plan_merge(
         Ok((discovery, trusted, revision))
     }
     .await;
-    let (discovery, trusted, revision) = op.finish(result).await.map_err(crate::Error::from)?;
+    let (mut discovery, trusted, revision) = op.finish(result).await.map_err(crate::Error::from)?;
+    // The gate compares the definitions of this repository only. A merge with
+    // the same names has the same actions at this moment.
+    imports::load(&mut discovery, server, repo, Reader::Jobs, cancel).await?;
     // Filters use only the PR's changes since divergence. A target-only edit is
     // present in the test merge but must not trigger this run.
     let changed = async {

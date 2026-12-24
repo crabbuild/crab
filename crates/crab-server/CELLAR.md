@@ -300,6 +300,7 @@ profile. Never give a job the Docker socket or host keys.
    | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Logs redact all others. Defaults to empty. |
    | `log_text` | Optional boolean. `true` shows [all output](docs/checks.md#execution-logs) to everyone who can write to the repository. Cannot be combined with `log_lines`. Defaults to `false`. |
    | `network` | Optional list of up to 16 [servers that the jobs can reach](#network-access-for-jobs). Defaults to none. |
+   | `actions` | Optional list of up to 16 private repositories whose [actions the jobs can use](#actions-of-private-repositories). Defaults to none. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
    | `plan_digest` | Reviewed 64-digit plan digest. For a trusted branch also [`any`](#approve-every-version-of-a-workflow). |
    | `commit` or `trusted_branch` | Exactly one source scope. Use the reviewed 40-digit lowercase Git ID for a single commit. |
@@ -530,6 +531,25 @@ connection carries, so every approved server can receive whatever the job can
 read. Approve a mirror only if it does not fetch from GitHub on demand.
 
 The server log names the first 16 refused or failed connections of each job.
+
+#### Actions of private repositories
+
+Jobs can use [actions of other repositories](docs/checks.md#actions-of-other-repositories)
+on this server. To let the jobs of a workflow use those of private ones, name up
+to 16 repository IDs in the approval of the workflow:
+
+```json
+"actions": ["0199a7c4-5d2e-7c31-9b0a-6f1d2e3c4b5a"]
+```
+
+The preview of a plan lists the actions that it uses, with these IDs, as
+`shared_actions`. It shows a private repository only to people who can read it.
+
+**The jobs can then copy these repositories into artifacts and logs for everyone
+who can read the repository of the workflow.**
+
+A plan digest covers the exact commit of each action. With `any`, whoever can
+move the tag or branch behind an action also decides what the jobs run.
 
 #### Disk space for jobs
 

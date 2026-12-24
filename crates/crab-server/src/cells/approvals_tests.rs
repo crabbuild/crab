@@ -175,6 +175,9 @@ fn a_server_uses_only_approvals_that_match_it() {
         ("network", vec![mirror.clone(); 16].into(), true),
         ("network", vec![mirror.clone(); 17].into(), false),
         ("network", json!([mirror, {"host":"github.com"}]), false),
+        ("actions", vec![json!(Uuid::from_u128(9)); 16].into(), true),
+        ("actions", vec![json!(Uuid::from_u128(9)); 17].into(), false),
+        ("actions", json!([Uuid::nil()]), false),
         ("unknown", json!(true), false),
     ] {
         assert_eq!(accepted(field, value.clone()), expected, "{field}: {value}");
@@ -462,6 +465,23 @@ fn a_repository_starts_a_limited_number_of_workflows() {
     let approvals = approvals(&documents);
     let policy = approvals.policy(Uuid::from_u128(1)).unwrap();
     assert_eq!(policy.select(NOW, |_| true).len(), MAX_WORKFLOWS);
+}
+
+// Planning does not know yet which approval will cover the run.
+#[test]
+fn a_repository_reads_the_private_actions_that_its_approvals_name() {
+    let [own, shared, other] = [1, 9, 8].map(Uuid::from_u128);
+    let mut naming = manual();
+    naming["actions"] = json!([shared]);
+    let current = approvals(&[manual(), naming.clone()]);
+    assert!(current.shares(own, shared));
+    assert!(!current.shares(own, other));
+    assert!(!current.shares(shared, own));
+    let (id, _) = accept(&naming).unwrap();
+    assert_eq!(current.actions(&id), Some(&[shared][..]));
+    let (id, _) = accept(&manual()).unwrap();
+    assert_eq!(current.actions(&id), Some(&[][..]));
+    assert_eq!(current.actions("unknown"), None);
 }
 
 #[test]

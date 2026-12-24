@@ -1,5 +1,9 @@
 use crate::{
-    actions::{self, plan},
+    actions::{
+        self,
+        imports::{self, Reader},
+        plan,
+    },
     app::{self, Error, Result},
     cells::repository::actions::{
         cache::Collect,
@@ -387,10 +391,11 @@ async fn plan_push(server: &Server, repo: &Repository, pending: &Pending) -> Res
         Ok((snapshot, discovery, revision))
     }
     .await;
-    let (snapshot, discovery, revision) = operation
+    let (snapshot, mut discovery, revision) = operation
         .finish(outcome)
         .await
         .map_err(crate::Error::from)?;
+    imports::load(&mut discovery, server, repo, Reader::Jobs, &cancel).await?;
     let changed = async {
         let Some(base) = base else {
             return Ok(None);

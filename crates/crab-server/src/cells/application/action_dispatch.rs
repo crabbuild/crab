@@ -133,13 +133,12 @@ async fn source(
     host: &Enrollment,
     permit: &ExecutorPermit,
     lease: Lease,
-    step: &Value,
+    sources: &[Source],
 ) -> Result<Delivery> {
     let Evidence::Catalog(child) = &permit.evidence else {
         return Err(Error::RequestConflict);
     };
-    let source = Source::of(&permit.assignment.run, step)?;
-    let ticket = source.ticket(&child.execution_scope, &host.key)?;
+    let ticket = Source::ticket(sources, &child.execution_scope, &host.key)?;
     let mut answer = executor::publish(context, child, "source", &ticket)
         .await
         .map_err(Error::sdk)?;
@@ -535,14 +534,14 @@ async fn advance(
         return Ok(Look::Moved);
     }
     step["guard"] = serde_json::json!({"scope":child.execution_scope,"key":host.executor()});
-    if step["step"]["uses"]
-        .as_str()
-        .is_some_and(|s| s.starts_with("actions/checkout@"))
-        && launch == executor::Launch::Prepare
-    {
+    let sources = Source::all(run, &first)?;
+    if !sources.is_empty() && launch == executor::Launch::Prepare {
         held.end = End::Source;
-        match Box::pin(source(context, host, &permit, lease, &step["step"])).await? {
-            Delivery::Ready => step["source"] = serde_json::json!({"commit":run.commit}),
+        match Box::pin(source(context, host, &permit, lease, &sources)).await? {
+            Delivery::Ready => {
+                let actions: Vec<_> = first.actions.keys().collect();
+                step["source"] = serde_json::json!({"commit":run.commit, "actions":actions});
+            }
             // No retry can make this commit fit. Fail the step instead.
             Delivery::Refused(reason) => step["error"] = reason.into(),
             Delivery::Pending => return Ok(Look::Quiet),

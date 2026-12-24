@@ -4,23 +4,33 @@ use reqwest::Method;
 use serde_json::Value;
 
 #[test]
-fn a_ticket_admits_one_commit_to_one_sandbox() {
+fn a_ticket_admits_its_commits_to_one_sandbox() {
     let key = SigningKey::from_bytes(&rand::random());
     let source = Source {
         repository: Uuid::now_v7(),
-        owner_epoch: 3,
+        owner_epoch: Some(3),
         commit: "a".repeat(40),
-        reference: "refs/heads/main".into(),
+        reference: Some("refs/heads/main".into()),
         depth: 1,
     };
-    let ticket = source.ticket("ActionSandbox:1", &key).unwrap();
+    let action = Source {
+        owner_epoch: None,
+        commit: "c".repeat(40),
+        reference: None,
+        ..source.clone()
+    };
+    let sources = [source, action];
+    let ticket = Source::ticket(&sources, "ActionSandbox:1", &key).unwrap();
     let verify = |ticket: &[u8], scope, key: &SigningKey| {
         Source::verify(ticket, scope, &key.verifying_key()).ok()
     };
-    assert_eq!(verify(&ticket, "ActionSandbox:1", &key), Some(source));
+    assert_eq!(
+        verify(&ticket, "ActionSandbox:1", &key),
+        Some(sources.into())
+    );
     assert_eq!(verify(&ticket, "ActionSandbox:2", &key), None);
     let another = String::from_utf8(ticket.clone()).unwrap();
-    let another = another.replace("aaaa", "bbbb");
+    let another = another.replace("cccc", "bbbb");
     assert_eq!(verify(another.as_bytes(), "ActionSandbox:1", &key), None);
     let stranger = SigningKey::from_bytes(&rand::random());
     assert_eq!(verify(&ticket, "ActionSandbox:1", &stranger), None);
@@ -89,17 +99,18 @@ async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
     let repo = h.server.repositories.values()[0].clone();
     let mut source = Source {
         repository: repo.id,
-        owner_epoch: repo.ownership_epoch,
+        owner_epoch: Some(repo.ownership_epoch),
         commit,
-        reference: "refs/pull/1/merge".into(),
+        reference: Some("refs/pull/1/merge".into()),
         depth: 1,
     };
+    let cancel = CancellationToken::new();
     let requests = || std::mem::take(&mut *origin.requests.lock().unwrap());
     requests();
-    let checkout = source.prepare(&h.server).await.unwrap();
+    let checkout = source.prepare(&h.server, &[], &cancel).await.unwrap();
     let used = requests();
-    source.owner_epoch += 1;
-    let transferred = source.prepare(&h.server).await.err();
+    source.owner_epoch = Some(repo.ownership_epoch + 1);
+    let transferred = source.prepare(&h.server, &[], &cancel).await.err();
     h.close().await;
 
     let job = checked_out(&checkout).await;
@@ -151,12 +162,13 @@ async fn a_checkout_brings_the_history_that_its_depth_asks_for() {
     for depth in [1, 2, 5, 0] {
         let source = Source {
             repository: repo.id,
-            owner_epoch: repo.ownership_epoch,
+            owner_epoch: Some(repo.ownership_epoch),
             commit: commit.clone(),
-            reference: "refs/heads/main".into(),
+            reference: Some("refs/heads/main".into()),
             depth,
         };
-        let checkout = source.prepare(&h.server).await.unwrap();
+        let cancel = CancellationToken::new();
+        let checkout = source.prepare(&h.server, &[], &cancel).await.unwrap();
         let job = checked_out(&checkout).await;
         let job = job.path();
         assert_eq!(std::fs::read_to_string(job.join("file")).unwrap(), "three");
@@ -181,6 +193,65 @@ async fn a_checkout_brings_the_history_that_its_depth_asks_for() {
     assert_eq!(found, expected.map(|(n, names)| (n.into(), names.into())));
 }
 
+// Everybody can take an action from a public repository. A private one needs
+// its ID in the approval of the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_repository_of_a_shared_action_must_let_the_job_read_it() {
+    let h = Harness::new(false).await;
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path();
+    git::success(path, &["init", "--initial-branch=main", "."]).await;
+    std::fs::write(path.join("action.yml"), "runs:").unwrap();
+    git::success(path, &["add", "."]).await;
+    git::success(path, &["commit", "-m", "action"]).await;
+    pushed(&h, path, &["main"]).await;
+    let repo = h.server.repositories.values()[0].clone();
+    let source = Source {
+        repository: repo.id,
+        owner_epoch: None,
+        commit: git::success(path, &["rev-parse", "HEAD"]).await,
+        reference: None,
+        depth: 1,
+    };
+    let cancel = CancellationToken::new();
+    let prepare = async |source: &Source, private: &[Uuid]| {
+        let found = source.prepare(&h.server, private, &cancel).await;
+        found.map_err(|error| match error {
+            Error::Invalid(reason) => source.explain(&h.server, reason.into()),
+            error => panic!("{error:?}"),
+        })
+    };
+    let reason = async |source: &Source, private: &[Uuid]| {
+        let problem = prepare(source, private).await.err();
+        problem.unwrap_or_default()
+    };
+    let other = Uuid::now_v7();
+    let hidden = reason(&source, &[other]).await;
+    let named = prepare(&source, &[other, repo.id]).await.unwrap();
+    let gone = Source {
+        commit: "d".repeat(40),
+        ..source.clone()
+    };
+    let gone = reason(&gone, &[repo.id]).await;
+    let deleted = Source {
+        repository: other,
+        ..source.clone()
+    };
+    let deleted = reason(&deleted, &[other]).await;
+    h.publish(repo.id).await;
+    prepare(&source, &[]).await.unwrap();
+    h.close().await;
+
+    assert!(hidden.starts_with("team/private: This repository is private"));
+    assert!(gone.contains("no longer has the commit"), "{gone}");
+    assert!(deleted.contains("does not exist anymore"), "{deleted}");
+    let job = checked_out(&named).await;
+    let files = git::success(job.path(), &["ls-files"]).await;
+    assert_eq!(files, "action.yml");
+    let detached = std::fs::read_to_string(job.path().join(".git/HEAD")).unwrap();
+    assert_eq!(detached.trim(), source.commit);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the isolated Linux runsc qualification daemon"]
@@ -199,12 +270,17 @@ async fn a_commit_reaches_the_disk_of_a_job_unless_it_does_not_fit() {
     let repo = h.server.repositories.values()[0].clone();
     let source = Source {
         repository: repo.id,
-        owner_epoch: repo.ownership_epoch,
+        owner_epoch: Some(repo.ownership_epoch),
         commit: git::success(path, &["rev-parse", "HEAD"]).await,
-        reference: "refs/heads/main".into(),
+        reference: Some("refs/heads/main".into()),
         depth: 1,
     };
-    let checkout = source.prepare(&h.server).await.unwrap();
+    let action = Source {
+        reference: None,
+        ..source.clone()
+    };
+    let cancel = CancellationToken::new();
+    let checkout = source.prepare(&h.server, &[], &cancel).await.unwrap();
     h.close().await;
 
     let engine = watchdog::engine().unwrap();
@@ -222,10 +298,13 @@ async fn a_commit_reaches_the_disk_of_a_job_unless_it_does_not_fit() {
     let inside = |script: &str| docker(&["exec", "--user=65534:65534", &id, "sh", "-c", script]);
     // This leaves less than 20 of the 128 MiB.
     inside("head -c 118M /dev/zero > /tmp/job/filler");
-    let refused = write(&engine, &id, &checkout).await;
+    let refused = write(&engine, &id, &source, &checkout).await;
     let left = inside("ls /tmp/job; rm /tmp/job/filler");
-    let ready = write(&engine, &id, &checkout).await;
+    let ready = write(&engine, &id, &source, &checkout).await;
     let copied = inside("sha256sum < /tmp/job/source.pack; cat /tmp/job/source.json");
+    // The second commit of a job must not replace the first.
+    let shared = write(&engine, &id, &action, &checkout).await;
+    let names = inside("cd /tmp/job && ls");
     docker(&["rm", "-f", &id]);
 
     let sent = Sha256::digest(std::fs::read(checkout.pack.path()).unwrap());
@@ -233,5 +312,8 @@ async fn a_commit_reaches_the_disk_of_a_job_unless_it_does_not_fit() {
     assert_eq!(refused.unwrap(), Delivery::Refused(FULL.into()));
     assert_eq!(left, "filler");
     assert_eq!(ready.unwrap(), Delivery::Ready);
+    assert_eq!(shared.unwrap(), Delivery::Ready);
+    let named = format!("source-{0}.json\nsource-{0}.pack", source.commit);
+    assert_eq!(names, format!("{named}\nsource.json\nsource.pack"));
     assert_eq!(copied, format!("{sent:x}  -\n{files}"));
 }

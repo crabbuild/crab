@@ -449,6 +449,8 @@ source refs are created.
 The response includes `repository`, `owner_epoch`, the definition
 `commit`, `matched`, the planned `jobs` and `plan_digest`. A supported
 event with no match returns an empty job list and a null digest.
+`shared_actions` lists each [action of another repository](#actions-of-other-repositories)
+with the ID of its `repository`, its `commit` and whether it is `private`.
 Preview always reports `execution_enabled: false`. Review the source
 and the [signed approval scope](../CELLAR.md) before enabling execution.
 Unsupported patterns or a missing comparison return 422.
@@ -461,7 +463,8 @@ on rejection.
 
 ### Supported actions
 
-Crab runs these actions itself. It never downloads one from GitHub.
+Crab runs these actions itself. It never downloads one from GitHub, and it
+looks for [all others](#actions-of-other-repositories) on this server.
 
 | Action | Tags | Inputs |
 | --- | --- | --- |
@@ -537,6 +540,35 @@ earlier step changed its file in the workspace.
 
 Local JavaScript and Docker actions return 422, and so does `timeout-minutes` on
 a step that uses a local action.
+
+### Actions of other repositories
+
+A step can also use a composite action of another repository on the same server.
+Name the repository, the folder of the action and a revision:
+
+```yaml
+steps:
+  - uses: team/tools/lint@v1
+    with:
+      level: strict
+```
+
+Leave out the folder if the action is at the root. For an action from GitHub,
+first [import or mirror](repository-apis.md#start-an-import) its repository
+under the same name.
+
+| Topic | Rule |
+| --- | --- |
+| Revision | A tag, else a branch, or the full SHA of a commit on one of them |
+| Access | Each job can use public repositories and its own. The [signed approval](../CELLAR.md#actions-of-private-repositories) must name a private one |
+| Files | The whole repository at that commit, outside the workspace. The job needs no checkout |
+| `uses` in the action | Supported actions other than checkout, and more actions of other repositories. A path such as `./setup` returns 422 |
+| Other rules | As for [local actions](#local-actions), with the same limits |
+
+Crab looks up the revision when it plans a run, and a rerun keeps that commit.
+If a tag or branch moves, new runs use its new commit, so their plan needs a new
+approval. Keep old commits of a shared action on a branch or tag. A job fails if
+its action no longer exists.
 
 ### Planning conditions
 
@@ -942,7 +974,7 @@ the text can change.
 | --- | --- | --- |
 | `filtered` | The event, branch, activity or path filters do not match | Check the filters under `on` |
 | `unsupported` | Crab cannot run part of the workflow. `source` has its `path` and `line` | Follow `remediation` |
-| `executor` | A job has steps that the executor cannot run | Use at most 32 steps, with those of local actions. Put `actions/checkout` first and allow `contents: read` |
+| `executor` | A job has steps that the executor cannot run | Use at most 32 steps, with those of composite actions. Put `actions/checkout` first and allow `contents: read` |
 | `unapproved` | No current signed approval covers the plan | Ask the administrator to sign it again |
 | `definition` | The pull request changes the workflow, or a workflow or local action that it uses | Merge that change first |
 | `conflict` | The pull request conflicts with its base | Resolve the conflict and push |
@@ -954,9 +986,9 @@ the text can change.
 
 Once the administrator adds a new approval, Crab tests the open pull
 requests again if it [includes updates](#pull-request-openings). It also runs
-the last push that it skipped as `unapproved`, unless the branch has moved
-since. A push that replaced commits of the branch is not repeated. Push again
-to start its run.
+the last push that it skipped as `unapproved` or for an action that its jobs
+could not read, unless the branch has moved since. A push that replaced commits
+of the branch is not repeated. Push again to start its run.
 
 Crab keeps the last 50 pushes and the latest reason for up to 50 pull
 requests. The list leaves out events that a newer one replaced, forks, and

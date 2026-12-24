@@ -47,6 +47,21 @@ impl RepositorySet {
             .cloned()
     }
 
+    /// Finds a repository by a name that a person wrote, in any case.
+    pub(crate) fn named(&self, owner: &str, name: &str) -> Option<Arc<Repository>> {
+        let current = self
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut repositories = current.by_name.values();
+        repositories
+            .find(|repo| {
+                repo.config.owner.eq_ignore_ascii_case(owner)
+                    && repo.config.name.eq_ignore_ascii_case(name)
+            })
+            .cloned()
+    }
+
     pub(crate) fn by_id(&self, id: Uuid) -> Option<Arc<Repository>> {
         let current = self
             .current

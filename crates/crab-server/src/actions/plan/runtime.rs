@@ -8,11 +8,14 @@ use super::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 // shell.cjs creates both roots in each fresh Linux sandbox. Neither
 // may depend on observations or workflow environment overrides.
 pub(super) const WORKSPACE: &str = "/tmp/job/workspace";
 pub(super) const RUNNER_TEMP: &str = "/tmp/job/temp";
+/// Holds the repositories of shared actions, each commit in its own folder.
+pub(crate) const ACTIONS: &str = "/tmp/job/actions";
 /// The most steps of a job. The runner checks the same number.
 pub(crate) const MAX_STEPS: usize = 32;
 
@@ -36,7 +39,7 @@ pub(crate) struct Observation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_scope: Option<BTreeSet<condition::Scope>>,
     pub files: Option<BTreeMap<String, [u8; 32]>>,
-    // The local actions around the current step, outermost first.
+    // The composite actions around the current step, outermost first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<composite::Call>,
 }
@@ -163,7 +166,7 @@ pub(crate) struct Instruction {
     file_scope: Option<BTreeSet<condition::Scope>>,
     // Bytes that the outcomes of later named steps add to the job state.
     reserve: usize,
-    // Replaces the state of the runner where a local action starts or ended.
+    // Replaces the state of the runner where a composite action starts or ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<composite::State>,
     // Why the step cannot run. It fails like any other step.
@@ -172,6 +175,10 @@ pub(crate) struct Instruction {
     // Static labels stay on the host and never enter the command manifest.
     #[serde(skip)]
     pub labels: Vec<String>,
+    /// The commits that the shared actions of the job come from, and their
+    /// repositories. The host hands them over before the first step.
+    #[serde(skip)]
+    pub actions: BTreeMap<String, Uuid>,
 }
 
 impl Plan {
@@ -270,6 +277,7 @@ impl Plan {
                     if index == 0 {
                         // Bind defaults even when the first step is skipped.
                         instruction.github_env = Some(self.job_environment(&group.name));
+                        instruction.actions = layout.shared();
                     }
                     prepared = Some(instruction);
                 }
@@ -283,7 +291,7 @@ impl Plan {
         prepared.ok_or("missing step scope")
     }
 
-    /// Passes on the results of the local actions that ended with a step. The
+    /// Passes on the results of the composite actions that ended with a step. The
     /// reason tells why one of their outputs could not be evaluated.
     pub(crate) fn settle(
         &self,
@@ -394,7 +402,7 @@ impl<'a> Definition<'a> {
         }
     }
 
-    /// What the expressions of a step see, inside its local action if any.
+    /// What the expressions of a step see, inside its composite action if any.
     pub(super) fn context<'b>(&'b self, runtime: &'b Observation) -> Context<'b> {
         // Planning has checked every step ID.
         static CHECKED: BTreeSet<String> = BTreeSet::new();
@@ -544,7 +552,7 @@ impl<'a> Definition<'a> {
     }
 
     // What earlier steps wrote to GITHUB_ENV overrides the job, and that the
-    // workflow. The step that uses a local action overrides them all.
+    // workflow. The step that uses a composite action overrides them all.
     pub(super) fn environment(&self, runtime: &Observation) -> Check<BTreeMap<String, String>> {
         let mut env = resolve_env(&self.workflow["env"], self.scope)?;
         env.extend(resolve_env(&self.job["env"], self.scope)?);

@@ -1,10 +1,11 @@
-//! Local composite actions. The steps of an action run in place of the step that
-//! uses it. They see its inputs, its earlier steps and its status, not the job's.
+//! Composite actions of the workspace and of other repositories on this server.
+//! The steps of an action run in place of the step that uses it. They see its
+//! inputs, its earlier steps and its status, not the job's.
 use super::{
-    Builder, Check, Fields, Plan, Value,
+    Builder, Check, Fields, Plan, Value, catalog,
     condition::{self, Context},
     fields, identifier,
-    runtime::{Definition, Observation, Step, WORKSPACE, label},
+    runtime::{ACTIONS, Definition, Observation, Step, WORKSPACE, label},
     source::{self, Location},
     values,
 };
@@ -15,19 +16,67 @@ use std::{
     ops::Range,
     rc::Rc,
 };
+use uuid::Uuid;
 
 const MAX_DEPTH: usize = 10;
 // What the steps of a job pass on. The runner checks the same number.
 const STATE_BYTES: usize = 16 * 1024;
 
+// A path without the parts that mean nothing. The root is empty.
+fn relative(path: &str) -> Option<String> {
+    let parts = path.split('/').filter(|part| !matches!(*part, "" | "."));
+    let path = parts.collect::<Vec<_>>().join("/");
+    (path.is_empty() || super::workspace_directory(&path)).then_some(path)
+}
+
 /// The folder of a local action, empty for the root, or the path of a local
 /// workflow.
 pub(super) fn target(uses: &str) -> Option<String> {
-    let parts = uses.strip_prefix("./")?.split('/');
-    let parts: Vec<_> = parts.filter(|part| !matches!(*part, "" | ".")).collect();
-    let path = parts.join("/");
-    (path.is_empty() || super::workspace_directory(&path)).then_some(path)
+    relative(uses.strip_prefix("./")?)
 }
+
+/// An action from a repository of this server: `owner/name/folder@revision`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Shared<'a> {
+    pub owner: &'a str,
+    pub name: &'a str,
+    pub folder: String,
+    pub revision: &'a str,
+}
+
+impl<'a> Shared<'a> {
+    /// None also for the actions that this server implements itself.
+    pub(crate) fn parse(uses: &'a str) -> Option<Self> {
+        let (action, revision) = uses.split_once('@')?;
+        let mut parts = action.splitn(3, '/');
+        let (owner, name) = (parts.next()?, parts.next()?);
+        let folder = relative(parts.next().unwrap_or_default())?;
+        let valid = [owner, name].map(crate::config::valid_repository_component);
+        let shared = valid == [true; 2]
+            && !revision.is_empty()
+            && !revision.contains('@')
+            && !catalog::implements(action);
+        shared.then_some(Self {
+            owner,
+            name,
+            folder,
+            revision,
+        })
+    }
+}
+
+/// What the name of a shared action meant when the run was planned.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Import {
+    pub repository: Uuid,
+    pub commit: String,
+    pub file: String,
+    pub source: String,
+}
+
+/// A shared action, or the reason why planning cannot use it.
+pub(crate) type Imported = Result<Import, &'static str>;
 
 /// The files that can define the action in a folder. The first one wins.
 pub(crate) fn files(folder: &str) -> [String; 2] {
@@ -35,23 +84,23 @@ pub(crate) fn files(folder: &str) -> [String; 2] {
     ["yml", "yaml"].map(|ending| format!("{folder}{slash}action.{ending}"))
 }
 
-/// The local actions and workflows that a workflow or an action names.
-pub(crate) fn uses(source: &str) -> BTreeSet<String> {
-    let parsed = source
-        .contains("./")
-        .then(|| source::parse(source, &mut None));
-    let Some(Ok((doc, _))) = parsed else {
-        return BTreeSet::new();
+/// The local actions and workflows, and the shared actions, that a workflow or
+/// an action names.
+pub(crate) fn uses(source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut local, mut shared) = (BTreeSet::new(), BTreeSet::new());
+    let Ok((doc, _)) = source::parse(source, &mut None) else {
+        return (local, shared);
     };
     let jobs = doc["jobs"].as_object().into_iter().flat_map(Fields::values);
-    let owners = jobs.chain([&doc["runs"]]);
-    owners
-        .flat_map(|owner| {
-            let steps = owner["steps"].as_array().into_iter().flatten();
-            steps.chain([owner])
-        })
-        .filter_map(|user| user["uses"].as_str().and_then(target))
-        .collect()
+    for owner in jobs.chain([&doc["runs"]]) {
+        local.extend(owner["uses"].as_str().and_then(target));
+        let steps = owner["steps"].as_array().into_iter().flatten();
+        for uses in steps.filter_map(|step| step["uses"].as_str()) {
+            local.extend(target(uses));
+            shared.extend(Shared::parse(uses).map(|_| uses.to_owned()));
+        }
+    }
+    (local, shared)
 }
 
 // The inputs of an action are text. As in `Context`, a mapping stands for one
@@ -79,7 +128,7 @@ fn inputs(definition: &Value, mut arguments: Fields, caller: &Context<'_>) -> Ch
     let mut inputs = Fields::new();
     for (name, spec) in values(definition.get("inputs"))? {
         if !identifier(&name) {
-            return Err("invalid input of a local action");
+            return Err("invalid input of a composite action");
         }
         let given = arguments.keys().find(|key| key.eq_ignore_ascii_case(&name));
         let given = given.cloned().and_then(|key| arguments.remove(&key));
@@ -93,26 +142,45 @@ fn inputs(definition: &Value, mut arguments: Fields, caller: &Context<'_>) -> Ch
     Ok(inputs)
 }
 
-fn action_path(folder: &str) -> String {
+fn action_path(root: &str, folder: &str) -> String {
     let slash = if folder.is_empty() { "" } else { "/" };
-    format!("{WORKSPACE}{slash}{folder}")
+    format!("{root}{slash}{folder}")
 }
 
-impl Builder<'_> {
-    // Checks a local action with the inputs of the step that uses it.
+// The commit names the folder, because it names the content of all files.
+fn shared_root(commit: &str) -> String {
+    format!("{ACTIONS}/{commit}")
+}
+
+// Where a composite action comes from.
+enum Origin<'a> {
+    Local(String),
+    Shared(Shared<'a>),
+}
+
+impl<'a> Origin<'a> {
+    fn parse(uses: &'a str) -> Option<Self> {
+        let shared = || Shared::parse(uses).map(Self::Shared);
+        target(uses).map(Self::Local).or_else(shared)
+    }
+}
+
+pub(super) fn is_composite(uses: &str) -> bool {
+    Origin::parse(uses).is_some()
+}
+
+impl<'a> Builder<'a> {
+    // Checks a composite action with the inputs of the step that uses it.
     pub(super) fn action(
         &mut self,
         step: &Fields,
-        folder: &str,
+        uses: &str,
         inherited: usize,
         scope: &Context<'_>,
         loc: &Location,
     ) -> Check<()> {
-        if !self.checked_out {
-            return Err("a local action needs the commit in the workspace");
-        }
         if step.contains_key("timeout-minutes") {
-            return Err("unsupported timeout for a local action");
+            return Err("unsupported timeout for a composite action");
         }
         let mut arguments = Fields::new();
         for (name, raw) in values(step.get("with"))? {
@@ -120,29 +188,26 @@ impl Builder<'_> {
             arguments.insert(name, argument(&raw, scope)?);
         }
         self.line = Some(loc.at("uses").line);
-        let mut files = files(folder).into_iter();
-        let file = files
-            .find(|file| self.discovery.actions.contains_key(file))
-            .ok_or("unavailable action file")?;
+        let (file, path, source) = self.locate(uses, scope)?;
         if self.stack.len() >= MAX_DEPTH || self.stack.contains(&file) {
             return Err("recursive or excessive action calls");
         }
         // From here on, a problem is in the file of the action.
-        self.stack.push(file.clone());
-        let parsed = self.definition(file)?;
+        self.stack.push(file);
+        let parsed = self.definition(source)?;
         let (definition, loc) = &*parsed;
         self.line = Some(loc.at("runs").line);
         let runs = &definition["runs"];
         let using = runs["using"].as_str().unwrap_or_default();
         if !using.eq_ignore_ascii_case("composite") {
-            return Err("unsupported kind of local action");
+            return Err("unsupported kind of action");
         }
         let steps = fields(runs, &["using", "steps"])?.get("steps");
         let steps = steps.and_then(Value::as_array).ok_or("missing steps")?;
         self.line = Some(loc.at("inputs").line);
         let inputs = inputs(definition, arguments, scope)?;
         let mut github = scope.github.clone();
-        github.insert("action_path".into(), action_path(folder).into());
+        github.insert("action_path".into(), path.into());
         let context = Context {
             inputs: &inputs,
             github: &github,
@@ -159,29 +224,66 @@ impl Builder<'_> {
         for (name, spec) in values(definition.get("outputs"))? {
             self.line = Some(loc.at("outputs").at(&name).line);
             let value = spec.get("value").filter(|_| identifier(&name));
-            context.template(value.ok_or("invalid output of a local action")?)?;
+            context.template(value.ok_or("invalid output of a composite action")?)?;
         }
         self.stack.pop();
         Ok(())
     }
 
-    fn definition(&mut self, file: String) -> Check<Rc<(Value, Location)>> {
-        if let Some(known) = self.actions.get(&file) {
+    // The file that defines an action, its folder in the sandbox and its text.
+    // The digest of the plan covers them, so that a changed action needs a new
+    // approval, as a changed workflow does.
+    fn locate(&mut self, uses: &str, scope: &Context<'_>) -> Check<(String, String, &'a str)> {
+        match Origin::parse(uses).ok_or("expected a pinned action")? {
+            Origin::Local(folder) => {
+                let around = scope.github.get("action_path").and_then(Value::as_str);
+                if around.is_some_and(|path| path.starts_with(ACTIONS)) {
+                    return Err("a shared action cannot use a local one");
+                }
+                if !self.checked_out {
+                    return Err("a local action needs the commit in the workspace");
+                }
+                let (file, source) = files(&folder)
+                    .iter()
+                    .find_map(|file| self.discovery.actions.get_key_value(file))
+                    .ok_or("unavailable action file")?;
+                let known = self.plan.sources.entry(file.clone());
+                known.or_insert_with(|| source.clone());
+                Ok((file.clone(), action_path(WORKSPACE, &folder), source))
+            }
+            Origin::Shared(shared) => {
+                let found = self.discovery.imports.get(uses);
+                let import = found.ok_or("unavailable action repository")?;
+                let import = import.as_ref().map_err(|reason| *reason)?;
+                let known = self.plan.imports.entry(uses.to_owned());
+                known.or_insert_with(|| import.clone());
+                let Shared {
+                    owner,
+                    name,
+                    revision,
+                    ..
+                } = shared;
+                Ok((
+                    format!("{owner}/{name}/{}@{revision}", import.file),
+                    action_path(&shared_root(&import.commit), &shared.folder),
+                    &import.source,
+                ))
+            }
+        }
+    }
+
+    fn definition(&mut self, source: &'a str) -> Check<Rc<(Value, Location)>> {
+        if let Some(known) = self.actions.get(source) {
             return Ok(known.clone());
         }
         self.line = None;
-        let source = self.discovery.actions.get(&file);
-        let source = source.ok_or("unavailable action file")?;
         let parsed = Rc::new(source::parse(source, &mut self.line)?);
-        // The digest of the plan covers the action. A changed action needs a
-        // new approval, as a changed workflow does.
-        self.plan.sources.insert(file.clone(), source.clone());
-        self.actions.insert(file, parsed.clone());
+        self.actions.insert(source, parsed.clone());
         Ok(parsed)
     }
 }
 
-/// A local action while its steps run. The runner keeps it between two steps.
+/// A composite action while its steps run. The runner keeps it between two steps.
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Call {
@@ -235,8 +337,8 @@ impl Observation {
     }
 }
 
-/// The steps of a job in the order they run. The steps of a local action take
-/// the place of the step that uses it.
+/// The steps of a job in the order they run. The steps of a composite action
+/// take the place of the step that uses it.
 #[derive(Default)]
 pub(super) struct Layout {
     pub steps: Vec<Entry>,
@@ -250,15 +352,23 @@ pub(super) struct Entry {
     action: Option<usize>,
 }
 
-// A step that uses a local action.
+// A step that uses a composite action.
 struct Site {
     step: Fields,
     action: Option<usize>,
-    folder: String,
-    file: String,
+    // The folder of the action in the sandbox.
+    path: String,
+    origin: Definer,
+    // Of the text that the plan holds.
     digest: [u8; 32],
     definition: Value,
     range: Range<usize>,
+}
+
+// What must hold the definition of an action in the sandbox.
+enum Definer {
+    File(String),
+    Commit(String, Uuid),
 }
 
 impl Plan {
@@ -274,16 +384,30 @@ impl Layout {
     fn add(&mut self, plan: &Plan, steps: &Value, action: Option<usize>) -> Check<()> {
         for step in steps.as_array().ok_or("missing steps")? {
             let step = step.as_object().ok_or("invalid step")?.clone();
-            let folder = step.get("uses").and_then(Value::as_str).and_then(target);
-            let Some(folder) = folder else {
+            let uses = step.get("uses").and_then(Value::as_str);
+            let uses = uses.and_then(|uses| Some((uses, Origin::parse(uses)?)));
+            let Some((uses, origin)) = uses else {
                 self.steps.push(Entry { step, action });
                 continue;
             };
-            let mut files = files(&folder).into_iter();
-            let (file, source) = files
-                .find_map(|file| plan.sources.get_key_value(&file))
-                .ok_or("missing local action")?;
-            let known = self.actions.iter().find(|site| site.file == *file);
+            let (path, origin, source) = match origin {
+                Origin::Local(folder) => {
+                    let (file, source) = files(&folder)
+                        .iter()
+                        .find_map(|file| plan.sources.get_key_value(file))
+                        .ok_or("missing composite action")?;
+                    let path = action_path(WORKSPACE, &folder);
+                    (path, Definer::File(file.clone()), source)
+                }
+                Origin::Shared(shared) => {
+                    let import = plan.imports.get(uses).ok_or("missing composite action")?;
+                    let path = action_path(&shared_root(&import.commit), &shared.folder);
+                    let commit = Definer::Commit(import.commit.clone(), import.repository);
+                    (path, commit, &import.source)
+                }
+            };
+            let digest = Sha256::digest(source).into();
+            let known = self.actions.iter().find(|site| site.digest == digest);
             let definition = match known {
                 Some(site) => site.definition.clone(),
                 None => source::parse(source, &mut None)?.0,
@@ -293,9 +417,9 @@ impl Layout {
             self.actions.push(Site {
                 step,
                 action,
-                folder,
-                file: file.clone(),
-                digest: Sha256::digest(source).into(),
+                path,
+                origin,
+                digest,
                 definition,
                 range: self.steps.len()..self.steps.len(),
             });
@@ -303,6 +427,15 @@ impl Layout {
             self.actions[site].range.end = self.steps.len();
         }
         Ok(())
+    }
+
+    /// The commits that hold the shared actions, and their repositories.
+    pub(super) fn shared(&self) -> BTreeMap<String, Uuid> {
+        let commits = self.actions.iter().filter_map(|site| match &site.origin {
+            Definer::Commit(commit, repository) => Some((commit.clone(), *repository)),
+            Definer::File(_) => None,
+        });
+        commits.collect()
     }
 
     fn starting(&self, index: usize) -> impl Iterator<Item = &Site> {
@@ -393,8 +526,11 @@ impl Layout {
         let last = step.is_none().then_some(outputs);
         let step = step.into_iter().flatten();
         let mut scopes = condition::hash_scopes(ending.chain(starting).chain(step).chain(last))?;
-        // An action must still be the planned one when it starts.
-        scopes.extend(self.starting(next).map(|s| (s.file.clone(), String::new())));
+        // A local action must still be the planned one when it starts.
+        scopes.extend(self.starting(next).filter_map(|site| match &site.origin {
+            Definer::File(file) => Some((file.clone(), String::new())),
+            Definer::Commit(..) => None,
+        }));
         Some(scopes)
     }
 
@@ -467,7 +603,7 @@ impl Layout {
             } else {
                 site.outputs(job, observed)
             };
-            let call = observed.calls.pop().ok_or("missing local action")?;
+            let call = observed.calls.pop().ok_or("missing composite action")?;
             let outputs = outputs.and_then(|outputs| {
                 let size = serde_json::to_vec(&outputs).map_or(usize::MAX, |v| v.len());
                 let room = STATE_BYTES.saturating_sub(observed.size() + self.reserve(index + 1));
@@ -512,11 +648,13 @@ impl Site {
 
     fn start(&self, job: &Definition<'_>, view: &Observation) -> Check<Call> {
         // An earlier step can change any file of the workspace.
-        let files = view.files.as_ref().ok_or("its file could not be read")?;
-        match files.get(&self.file) {
-            Some(digest) if *digest == self.digest => {}
-            Some(_) => return Err("its file has changed since the checkout"),
-            None => return Err("its file is missing in the workspace"),
+        if let Definer::File(file) = &self.origin {
+            let files = view.files.as_ref().ok_or("its file could not be read")?;
+            match files.get(file) {
+                Some(digest) if *digest == self.digest => {}
+                Some(_) => return Err("its file has changed since the checkout"),
+                None => return Err("its file is missing in the workspace"),
+            }
         }
         let context = job.context(view);
         let mut arguments = Fields::new();
@@ -525,13 +663,13 @@ impl Site {
         }
         let inputs = inputs(&self.definition, arguments, &context)?;
         if inputs.values().any(Value::is_object) {
-            return Err("unresolved input of a local action");
+            return Err("unresolved input of a composite action");
         }
         let env = self.step.get("env").and_then(Value::as_object);
         let env = env.into_iter().flat_map(Fields::keys);
         let env = env.filter_map(|name| view.env.get_key_value(name));
         Ok(Call {
-            path: action_path(&self.folder),
+            path: self.path.clone(),
             inputs,
             env: env.map(|(k, v)| (k.clone(), v.clone())).collect(),
             ..Default::default()
@@ -549,7 +687,7 @@ impl Site {
         let outputs = values(self.definition.get("outputs"))?.into_iter();
         let outputs = outputs.map(|(name, spec)| {
             let value = context.template(&spec["value"])?;
-            let value = value.ok_or("unresolved output of a local action")?;
+            let value = value.ok_or("unresolved output of a composite action")?;
             Ok((name, condition::text(&value)?))
         });
         outputs.collect()

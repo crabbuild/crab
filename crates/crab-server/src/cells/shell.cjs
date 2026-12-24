@@ -27,9 +27,12 @@ process.env.HOME = home;
 const defaults = Object.fromEntries(fs.readFileSync(image, "utf8").split("\0")
     .map(entry => /^([^=]+)=(.*)$/s.exec(entry)?.slice(1))
     .filter(entry => entry && !/^(CELLAR|CLOUDFLARE)_/.test(entry[0])));
+// The files of shared actions, in a folder for each commit.
+const actions = join(process.env.TMPDIR, "actions");
 fs.mkdirSync(runnerTemp);
 fs.mkdirSync(workspace);
-const workspaceRoot = fs.realpathSync.native(workspace);
+fs.mkdirSync(actions);
+const [workspaceRoot, actionsRoot] = [workspace, actions].map(path => fs.realpathSync.native(path));
 const inside = path => path === workspaceRoot || path.startsWith(workspaceRoot + "/");
 // Any other error ends the job without another observation.
 function requireValid(condition) {
@@ -376,13 +379,14 @@ function stop(leader) {
     }
 }
 
-async function run(command, args, env, directory = []) {
+async function run(command, args, env, directory = workspaceRoot) {
     remaining();
     // Inherit the checked directory itself. Passing its name to spawn would
     // resolve it again after a background process could replace a parent.
     attempt("directory", () => {
-        process.chdir(join(workspaceRoot, ...directory));
-        requireValid(inside(process.cwd()));
+        process.chdir(directory);
+        const path = process.cwd();
+        requireValid(inside(path) || path.startsWith(actionsRoot + "/"));
     });
     const child = attempt("spawn", () => spawn(command, args, {
         env, detached: true,
@@ -419,7 +423,52 @@ async function run(command, args, env, directory = []) {
     }
 }
 
-let gitDirectory;
+// Makes a repository from the two files that the host left under a name: a pack
+// with everything that the job asks for, and what a repository keeps beside its
+// objects. Disable templates, local filters and network fallback.
+async function unpack(name, commit, directory) {
+    requireValid(/^[0-9a-f]{40}$/.test(commit));
+    fs.mkdirSync(directory, { recursive: true });
+    const git = async args => {
+        const status = await run("/usr/bin/git", args, {
+            ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0",
+        }, directory);
+        // Git leaves the file behind that did not fit.
+        allow(status === 0, fs.statfsSync(workspace).bavail < 256 ? "disk" : "checkout");
+    };
+    await git(["init", "--quiet", "--template=", "--object-format=sha1"]);
+    const source = join(process.env.TMPDIR, name);
+    const metadata = JSON.parse(fs.readFileSync(source + ".json", "utf8"));
+    fs.rmSync(source + ".json");
+    const file = name => join(directory, ".git", name);
+    // Move the pack, because there can be no room for a copy. Git checks
+    // each object while it indexes the pack in place.
+    const pack = file("objects/pack/pack-" + commit + ".pack");
+    fs.renameSync(source + ".pack", pack);
+    await git(["index-pack", pack]);
+    attempt("checkout", () => {
+        for (const [name, text] of Object.entries(metadata)) {
+            if (text) fs.writeFileSync(file(name), text, { flag: name === "config" ? "a" : "w" });
+        }
+    });
+    await git(["reset", "--quiet", "--hard"]);
+}
+
+// Returns the code of what went wrong, if anything did.
+async function unpackActions(commits) {
+    try {
+        for (const commit of commits) {
+            const directory = join(actionsRoot, commit);
+            await unpack("source-" + commit, commit, directory);
+            // As on GitHub, an action is a folder and no repository.
+            fs.rmSync(join(directory, ".git"), { recursive: true });
+        }
+    } catch (error) {
+        if (!(error instanceof Fault)) throw error;
+        return error.message;
+    }
+}
 
 function restore(artifact, index) {
     const { chunks, sha256, destination } = artifact;
@@ -518,39 +567,10 @@ async function execute(step, index, output, environment, artifact) {
         return 0;
     }
     if (action === "actions/checkout") {
-        // The host left a pack with everything that this step asks for, and the
-        // files that a repository keeps beside its objects. Disable templates,
-        // local filters and network fallback.
-        const { commit } = first.source;
-        requireValid(index === 0 && /^[0-9a-f]{40}$/.test(commit));
-        const directory = parts(step.with?.path ?? ".");
         // Checkout runs first in a new workspace, before any workflow code.
-        if (directory.length) fs.mkdirSync(join(workspace, ...directory), { recursive: true });
-        gitDirectory = join(...directory, ".git");
-        const git = async args => {
-            const status = await run("/usr/bin/git", args, {
-                ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-                GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0",
-            }, directory);
-            // Git leaves the file behind that did not fit.
-            allow(status === 0, fs.statfsSync(workspace).bavail < 256 ? "disk" : "checkout");
-        };
-        await git(["init", "--quiet", "--template=", "--object-format=sha1"]);
-        const source = join(process.env.TMPDIR, "source");
-        const metadata = JSON.parse(fs.readFileSync(source + ".json", "utf8"));
-        fs.rmSync(source + ".json");
-        const file = name => join(workspace, gitDirectory, name);
-        // Move the pack, because there can be no room for a copy. Git checks
-        // each object while it indexes the pack in place.
-        const pack = file("objects/pack/pack-" + commit + ".pack");
-        fs.renameSync(source + ".pack", pack);
-        await git(["index-pack", pack]);
-        attempt("checkout", () => {
-            for (const [name, text] of Object.entries(metadata)) {
-                if (text) fs.writeFileSync(file(name), text, { flag: name === "config" ? "a" : "w" });
-            }
-        });
-        await git(["reset", "--quiet", "--hard"]);
+        requireValid(index === 0);
+        const { commit } = first.source;
+        await unpack("source", commit, join(workspaceRoot, ...parts(step.with?.path ?? ".")));
         fs.writeFileSync(output, "commit=" + commit + "\n");
         return 0;
     }
@@ -596,8 +616,12 @@ async function execute(step, index, output, environment, artifact) {
     const shell = step.shell || "bash";
     requireValid(typeof step.run === "string" && (shell === "bash" || shell === "sh"));
     const args = step.shell === "bash" ? ["--noprofile", "--norc", "-eo", "pipefail"] : ["-e"];
-    const directory = parts(step["working-directory"] ?? ".");
-    log.exit = await run("/bin/" + shell, [...args, "-c", step.run], env, directory);
+    // Only the steps of a shared action have an absolute path, to its files.
+    const directory = step["working-directory"] ?? ".";
+    const shared = directory.startsWith(actions + "/");
+    log.exit = await run("/bin/" + shell, [...args, "-c", step.run], env, shared
+        ? join(actionsRoot, ...parts(directory.slice(actions.length + 1)))
+        : join(workspaceRoot, ...parts(directory)));
     attempt("commands", () => addPaths(commandLines(path).filter(Boolean)));
     return log.exit;
 }
@@ -626,18 +650,22 @@ async function collect() {
         if (!readable) share = Math.min(share, 8);
         log = { part: 0, exit: null, stdout: emptyStream(), stderr: emptyStream() };
         waiting = undefined;
-        if (!step) {
+        // Any later step can need these files, so without them even a first
+        // step fails that its condition skips.
+        const fault = index === 0 && !error ? await unpackActions(first.source?.actions ?? []) : undefined;
+        if (!step && !error && !fault) {
             if (id) steps[id] = { outcome: "skipped", conclusion: "skipped", outputs: {} };
         } else {
             const output = join(root, "output-" + index);
             const environment = join(root, "env-" + index);
             fs.writeFileSync(output, "", {flag: "wx"});
             fs.writeFileSync(environment, "", {flag: "wx"});
-            const minutes = step["timeout-minutes"] ?? 60;
+            const minutes = step?.["timeout-minutes"] ?? 60;
             requireValid(Number.isInteger(minutes) && minutes >= 1 && minutes <= 60);
             stepDeadline = performance.now() + minutes * 60000;
             let outputs = {};
             try {
+                allow(!fault, fault);
                 // The host logs why it could not prepare the step.
                 log.exit = error ? 1 : await execute(step, index, output, environment, artifact);
                 const [found, next] = attempt("commands", () => {
@@ -658,7 +686,7 @@ async function collect() {
                 stepDeadline = Infinity;
             }
             const outcome = log.exit === 0 ? "success" : "failure";
-            const conclusion = log.exit !== 0 && !step["continue-on-error"] ? "failure" : "success";
+            const conclusion = log.exit !== 0 && !step?.["continue-on-error"] ? "failure" : "success";
             scope.failed ||= conclusion === "failure";
             if (id) steps[id] = { outcome, conclusion, outputs };
         }

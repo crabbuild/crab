@@ -40,6 +40,18 @@ pub(crate) enum Reason {
     Unsupported(Diagnostic),
 }
 
+impl Reason {
+    /// Whether another approval can let the workflow run.
+    pub(super) fn unapproved(&self) -> bool {
+        match self {
+            Self::Unapproved => true,
+            // An approval can also open a private repository to a job.
+            Self::Unsupported(issue) => issue.reason == "unavailable action repository",
+            _ => false,
+        }
+    }
+}
+
 impl From<Diagnostic> for Reason {
     fn from(mut issue: Diagnostic) -> Self {
         // The path can repeat an arbitrary `uses` value. A document has a
@@ -178,7 +190,7 @@ impl Reason {
             Reason::Executor => (
                 "executor",
                 "a job has steps that the executor cannot run",
-                "Use at most 32 steps per job, with those of local actions. Put actions/checkout first and allow contents: read.",
+                "Use at most 32 steps per job, with those of composite actions. Put actions/checkout first and allow contents: read.",
             ),
             Reason::Unapproved => (
                 "unapproved",

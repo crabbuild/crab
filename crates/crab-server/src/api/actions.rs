@@ -23,7 +23,10 @@ use uuid::Uuid;
 use super::{artifact_content::Capture, read_admission};
 use crate::repository::{Repository, settings};
 use crate::{
-    actions,
+    actions::{
+        self,
+        imports::{self, Reader},
+    },
     app::{self, Result},
     auth::{Identity, Principal},
     server::Server,
@@ -99,7 +102,7 @@ async fn inspect(
     let branch = selected
         .as_ref()
         .or_else(|| git.refs().head.as_ref().map(|h| &h.name));
-    let (commit, discovery) = if let Some(name) = branch {
+    let (commit, mut discovery) = if let Some(name) = branch {
         let revision = Revision::Reference(name.clone());
         let operation = git
             .operation(OperationKind::Tree, &cancel)
@@ -130,6 +133,8 @@ async fn inspect(
             return Err(Error::NotFound);
         }
         let reference = branch.ok_or(Error::NotFound)?.clone();
+        let reader = Reader::Person(principal);
+        imports::load(&mut discovery, server, &repo, reader, &cancel).await?;
         let plan = tokio::task::spawn_blocking(move || {
             actions::plan::preview(&discovery, &path, event, &reference)
         })
@@ -142,10 +147,12 @@ async fn inspect(
                     .then(|| plan.digest())
                     .transpose()
                     .map_err(Error::Cell)?;
+                // An approval names the private repositories among these.
+                let shared = imports::describe(server, &plan).await?;
                 Json(json!({
                     "repository":repo.id, "owner_epoch":repo.ownership_epoch,
                     "commit":commit, "matched":matched, "plan_digest":digest,
-                    "jobs":plan.jobs, "execution_enabled":false
+                    "jobs":plan.jobs, "shared_actions":shared, "execution_enabled":false
                 }))
                 .into_response()
             }
@@ -382,11 +389,12 @@ pub(super) async fn dispatch(
         Ok(Some((paths, discovery, snapshot.commit(&operation).await?)))
     }
     .await;
-    let (paths, discovery, revision) = operation
+    let (paths, mut discovery, revision) = operation
         .finish(outcome)
         .await
         .map_err(crate::Error::from)?
         .ok_or(Error::NotFound)?;
+    imports::load(&mut discovery, &server, &repo, Reader::Jobs, &cancel).await?;
     let workflow = path.clone();
     let reference = selected.to_owned();
     let plan = match tokio::task::spawn_blocking(move || {

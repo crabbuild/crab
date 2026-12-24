@@ -4,7 +4,7 @@ pub(crate) mod cache;
 mod catalog;
 pub(crate) use catalog::digest as inventory_digest;
 mod composite;
-pub(crate) use composite::{files as action_files, uses as local_uses};
+pub(crate) use composite::{Import, Imported, Shared, files as action_files, uses};
 mod condition;
 mod event;
 mod inputs;
@@ -48,6 +48,9 @@ pub(crate) struct Plan {
     // Reusable workflows with inputs that only a run knows, by scope.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     calls: BTreeMap<String, schedule::Call>,
+    // Shared actions, by the text that names them in a step.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub imports: BTreeMap<String, Import>,
     github: Fields,
     groups: Vec<schedule::Group>,
 }
@@ -413,11 +416,13 @@ fn workspace_directory(path: &str) -> bool {
         && path.split('/').all(|part| part.len() <= 255)
 }
 
-// Only the sandbox workspace may prefix an absolute working directory.
-// Keep the command protocol relative so the collector checks every component.
+// Only the sandbox workspace and the folder of shared actions may prefix an
+// absolute working directory. A path in the workspace stays relative in the
+// command protocol, so the collector checks every component.
 fn run_directory(path: &str) -> Option<&str> {
     let path = runtime::relative_to(path, runtime::WORKSPACE).unwrap_or(path);
-    workspace_directory(path).then_some(path)
+    let shared = runtime::relative_to(path, runtime::ACTIONS);
+    workspace_directory(shared.unwrap_or(path)).then_some(path)
 }
 
 pub(crate) fn artifact_path(path: &str) -> bool {
@@ -428,7 +433,7 @@ pub(crate) fn artifact_path(path: &str) -> bool {
         && path.split('/').count() <= 16
 }
 
-// GitHub knows no timeout for the steps of a local action.
+// GitHub knows no timeout for the steps of a composite action.
 const STEP_KEYS: [&str; 11] = [
     "timeout-minutes",
     "id",
@@ -553,9 +558,9 @@ struct Builder<'a> {
     edges: usize,
     calls: usize,
     line: Option<usize>,
-    // Definitions of local actions. Many steps can use the same one.
-    actions: BTreeMap<String, Rc<(Value, source::Location)>>,
-    // The steps of the current job, with those of its local actions.
+    // Parsed composite actions, by their text. Many steps can use the same one.
+    actions: BTreeMap<&'a str, Rc<(Value, source::Location)>>,
+    // The steps of the current job, with those of its composite actions.
     steps: usize,
     // Local actions come from the commit that the first step checks out.
     checked_out: bool,
@@ -630,6 +635,7 @@ fn build(
         concurrency: None,
         contexts: BTreeMap::new(),
         calls: BTreeMap::new(),
+        imports: BTreeMap::new(),
         github,
         groups: Vec::new(),
     };
@@ -680,29 +686,37 @@ fn build(
                     "Check the step ID in steps.<id>.outputs.<name> or declare the job in needs before using needs.<job>.outputs.<name>."
                 }
                 "expected a pinned action" => {
-                    "Use owner/action@revision from the server catalog, or ./folder for a local action. Docker URLs are unsupported."
+                    "Use owner/repository/folder@revision, or ./folder for a local action. Docker URLs are unsupported."
+                }
+                "unavailable action repository" => {
+                    "Crab takes other actions from the repository with this name on this server, never from GitHub. Import or mirror it here. The signed approval must name a private one."
+                }
+                "unavailable action revision" => {
+                    "Push the tag or branch that follows @ to the repository of the action, or name one of its commits in full."
                 }
                 "unavailable action file" => {
-                    "Commit an action.yml or action.yaml of up to 64 KiB to this folder. Planning reads up to 64 local actions and workflows."
+                    "Commit an action.yml or action.yaml of up to 64 KiB to this folder. Planning reads up to 64 local and 64 shared actions."
                 }
                 "a local action needs the commit in the workspace" => {
                     "Start the job with actions/checkout, without a path."
                 }
-                "unsupported kind of local action" => {
-                    "Local actions must have runs.using: composite. Crab runs no local JavaScript or Docker actions."
+                "a shared action cannot use a local one" => {
+                    "Name the repository of the action instead of ./, which means the workspace of the job."
                 }
-                "missing shell" => "Set shell to bash or sh for each run step of a local action.",
-                "unsupported timeout for a local action" => {
+                "unsupported kind of action" => {
+                    "Use an action with runs.using: composite. Crab runs no JavaScript or Docker actions from repositories."
+                }
+                "missing shell" => {
+                    "Set shell to bash or sh for each run step of a composite action."
+                }
+                "unsupported timeout for a composite action" => {
                     "Set timeout-minutes on the job or on other steps."
                 }
-                "unsupported checkout in a local action" => {
+                "unsupported checkout in a composite action" => {
                     "Use actions/checkout as the first step of the job."
                 }
                 "recursive or excessive action calls" => {
-                    "Remove the cycle. Workflows and local actions can use each other up to ten levels deep."
-                }
-                "action absent from catalog" => {
-                    "Ask the administrator for a Crab Server release that supports this action. Crab never downloads missing actions from GitHub."
+                    "Remove the cycle. Workflows and composite actions can use each other up to ten levels deep."
                 }
                 "action revision absent from catalog" => {
                     "Use a major tag: v4 to v6 for cache, v4 to v8 for download-artifact, v4 to v7 for the others. A commit works only if the server catalog contains its verified source."
@@ -768,7 +782,7 @@ fn build(
     Ok(builder.plan)
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
     // The steps and outputs of one leg of a job.
     fn job(
         &mut self,
@@ -801,14 +815,14 @@ impl Builder<'_> {
         Ok(())
     }
 
-    // The steps of a job or of a local action. Returns their IDs.
+    // The steps of a job or of a composite action. Returns their IDs.
     fn steps(
         &mut self,
         steps: &[Value],
         inherited: usize,
         context: &condition::Context<'_>,
         location: &source::Location,
-        local: bool,
+        composite: bool,
     ) -> Check<BTreeSet<String>> {
         if steps.is_empty() {
             return Err("invalid step count");
@@ -817,7 +831,7 @@ impl Builder<'_> {
         for (i, step) in steps.iter().enumerate() {
             let loc = location.at(&i.to_string());
             self.line = Some(loc.line);
-            let step = fields(step, &STEP_KEYS[usize::from(local)..])?;
+            let step = fields(step, &STEP_KEYS[usize::from(composite)..])?;
             // Only earlier step IDs exist at this boundary. Validate the expression
             // now and leave its final outcome to the step runner.
             let scope = condition::Context {
@@ -844,7 +858,7 @@ impl Builder<'_> {
             {
                 return Err("invalid step continue-on-error");
             }
-            self.work(step, inherited, &scope, loc, local)?;
+            self.work(step, inherited, &scope, loc, composite)?;
             self.line = Some(loc.at("id").line);
             if let Some(id) = step.get("id")
                 && !id
@@ -864,7 +878,7 @@ impl Builder<'_> {
         inherited: usize,
         scope: &condition::Context<'_>,
         loc: &source::Location,
-        local: bool,
+        composite: bool,
     ) -> Check<()> {
         match (step.get("uses"), step.get("run")) {
             (None, Some(Value::String(cmd)))
@@ -872,7 +886,7 @@ impl Builder<'_> {
                     && cmd.len() <= 16 * 1024
                     && !step.contains_key("with") =>
             {
-                if local && !step.contains_key("shell") {
+                if composite && !step.contains_key("shell") {
                     return Err("missing shell");
                 }
                 run_options(step, scope)?;
@@ -883,11 +897,11 @@ impl Builder<'_> {
                 if !step.contains_key("shell") && !step.contains_key("working-directory") =>
             {
                 self.line = Some(loc.at("uses").line);
-                if let Some(folder) = composite::target(action) {
-                    return self.action(step, &folder, inherited, scope, loc);
+                if composite::is_composite(action) {
+                    return self.action(step, action, inherited, scope, loc);
                 }
-                if local && action.starts_with("actions/checkout@") {
-                    return Err("unsupported checkout in a local action");
+                if composite && action.starts_with("actions/checkout@") {
+                    return Err("unsupported checkout in a composite action");
                 }
                 let pin = native(action, step, scope, loc, &mut self.line)?;
                 self.plan.pins.insert(action.clone(), pin);
