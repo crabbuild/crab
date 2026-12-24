@@ -59,6 +59,9 @@ Homebrew remain on the current stable release.
 - New repositories use linked root format 2, with faster pushes and fetches.
 - Fixed Git filter setup when the path to `crab` needs shell quoting.
 - Fixed experiment pulls skipping a retained workspace snapshot.
+- Fixed `.` selecting nothing in `crab add`, `ship`, `hydrate`, `dehydrate`,
+  `reset`, `adopt` and `unadopt`, including `crab ship` with no patterns. As in
+  Git, `.` means the current directory.
 - Fixed `crab add` and `crab dehydrate` hiding a same-size edit to another file
   from `git status`.
 - Linux release binaries require glibc 2.39 (Ubuntu 24.04).
