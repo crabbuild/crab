@@ -1728,40 +1728,52 @@ async fn requests_find_the_owner_while_a_commit_waits_for_durability() {
     // Cellar proves a commit with a write to this bucket.
     let bucket = rusqlite::Connection::open(fleet.local.path().join("cellar.sqlite")).unwrap();
     bucket.busy_timeout(Duration::from_secs(5)).unwrap();
-    bucket.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let client = owner.cells.client.clone();
-    let id = repo.id;
-    let commit = tokio::spawn(async move {
-        let archive = ReplaceRepositoryLifecycleInput {
-            expected_version: 0,
-            archived: true,
+    let client = &owner.cells.client;
+    let archive = |expected_version, archived| {
+        let (client, id) = (client.clone(), repo.id);
+        tokio::spawn(async move {
+            let change = ReplaceRepositoryLifecycleInput {
+                expected_version,
+                archived,
+            };
+            let identity = crate::app::mutation_identity().unwrap();
+            let command = client.command::<ReplaceRepositoryLifecycle>(id, identity, change);
+            command.await.unwrap();
+        })
+    };
+    let repository = || client.query::<GetRepositoryLifecycle>(repo.id, None, ());
+    let membership =
+        || client.query::<ReadView>(Address::Catalog(Partition::rows(repo.id)), None, ());
+    let blink = Duration::from_millis(200);
+    let mut version = 0;
+    loop {
+        bucket.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let commit = archive(version, true);
+        let started = Instant::now();
+        while tokio::time::timeout(blink, repository()).await.is_ok() {
+            let waited = started.elapsed();
+            assert!(waited < Duration::from_secs(5), "no commit is pending");
+        }
+        // Both answers must arrive well before the held lease renewals expire.
+        let answer = async |host: &Host| {
+            let reply = tokio::time::timeout(Duration::from_secs(3), refs(host)).await;
+            reply.is_ok_and(|refs| refs.contains(&tip))
         };
-        let identity = crate::app::mutation_identity().unwrap();
-        let command = client.command::<ReplaceRepositoryLifecycle>(id, identity, archive);
-        command.await.unwrap();
-    });
-    let read = || {
-        let client = &owner.cells.client;
-        let query = client.query::<GetRepositoryLifecycle>(id, None, ());
-        tokio::time::timeout(Duration::from_millis(200), query)
-    };
-    let started = Instant::now();
-    while read().await.is_ok() {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "no commit is pending"
-        );
+        let answers = tokio::join!(answer(&owner), answer(&ingress));
+        let quiet = tokio::time::timeout(blink, membership()).await.is_ok();
+        assert!(!commit.is_finished());
+        bucket.execute_batch("ROLLBACK").unwrap();
+        commit.await.unwrap();
+        // The catalog cleans up a second after a write, and reads of the
+        // membership wait for that commit too. Such a round proves nothing.
+        if quiet {
+            assert_eq!(answers, (true, true), "the owner or the ingress waited");
+            break;
+        }
+        membership().await.unwrap();
+        archive(version + 1, false).await.unwrap();
+        version += 2;
     }
-    // Both answers must arrive well before the held lease renewals expire.
-    let answer = async |name: &str, host: &Host| {
-        let reply = tokio::time::timeout(Duration::from_secs(4), refs(host)).await;
-        assert!(reply.is_ok_and(|refs| refs.contains(&tip)), "{name} waited");
-    };
-    tokio::join!(answer("owner", &owner), answer("ingress", &ingress));
-    assert!(!commit.is_finished());
-
-    bucket.execute_batch("ROLLBACK").unwrap();
-    commit.await.unwrap();
     ingress.stop(ShutdownMode::Preserve).await;
     owner.stop(ShutdownMode::Preserve).await;
 }
