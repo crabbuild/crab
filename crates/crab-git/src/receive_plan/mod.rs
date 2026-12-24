@@ -27,7 +27,7 @@ pub use {
     graph::ReceivedGraph,
     received::{Received, ReceivedEntry, ReceivedObject, VerifiedObjects},
     visibility::{
-        CommitObserver, RefVisibility, VisibilitySource, plan_visibility,
+        CommitObserver, RefVisibility, VisibilitySource, beyond_priors, plan_visibility,
         plan_visibility_with_commits,
     },
 };

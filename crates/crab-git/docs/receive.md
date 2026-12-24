@@ -62,6 +62,25 @@ Canonical preparation uses fast zlib compression for trees, whose object IDs
 compress poorly, while other kinds retain default compression. Full entries and
 OFS/REF deltas retain the same Git format, identity checks, and output byte limits.
 
+### Keep the client's pack for a large push
+
+Up to 1 MiB of decoded objects is stored as full entries, so any of them is one
+read away. A larger push keeps the client's pack byte for byte, because its deltas
+hold a long history in a tenth of the room. Bases that a thin pack left out are
+appended in full.
+
+Other packs and readers have to work with a kept pack. Preparation rewrites one in
+full if it breaks a rule:
+
+| Received pack | Problem |
+| --- | --- |
+| Repeats an object, or also asked the repository for it as a base | Two entries can be deltas of each other |
+| Chains over 64 deltas, or more data than eight of the largest objects | A read builds every object of the chain |
+| Pads an entry far beyond the size of its data | Reads limit the length of an entry |
+| Uses pack version 3 | Pack joins expect version 2 |
+
+### Generated deltas
+
 `prepare_with_delta_bases` additionally accepts caller-proven generated-object
 relationships. It writes only self-contained OFS deltas, caps chain depth and
 eligible object size, falls back to full entries when a base is absent or a
@@ -124,6 +143,11 @@ links without recompression.
 This requires each overlapping source to be self-contained; mixing independently thin source
 representations could introduce a delta cycle. Disjoint sources retain the
 whole-body copy path, including proven cross-pack REF dependencies.
+
+The first source of an object supplies its entry unless that makes a chain of more
+than eight deltas. The union then takes the shortest chain that its sources offer.
+Otherwise every push of a large file would add a step to the chain that a reader
+of its newest version follows.
 
 The caller still proves that the source OID union equals the authorized response set, and
 native Git validates the received response before making its objects visible.

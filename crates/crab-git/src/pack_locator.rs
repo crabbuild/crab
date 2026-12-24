@@ -320,9 +320,9 @@ pub(crate) fn encode_pack_reverse_index(
 }
 
 /// Iterator over verified locations in increasing pack-offset order.
-pub struct PackLocationIter {
-    index: gix_pack::index::File,
-    reverse: Vec<u8>,
+pub struct PackLocationIter<T = gix_pack::MMap> {
+    index: gix_pack::index::File<T>,
+    reverse: Bytes,
     pack_data_end: u64,
     cursor: u32,
     object_count: u32,
@@ -333,18 +333,50 @@ pub struct PackLocationIter {
 impl PackLocationIter {
     /// Open and fully validate an index/reverse-index pair for one pack length.
     pub fn open(idx_path: &Path, rev_path: &Path, pack_len: u64) -> Result<Self, PackLocatorError> {
-        if pack_len < MIN_PACK_LEN {
-            return Err(PackLocatorError::InvalidPackLength {
-                pack_len,
-                minimum: MIN_PACK_LEN,
-            });
-        }
+        check_pack_length(pack_len)?;
         let index = open_index(idx_path)?;
         let reverse =
             std::fs::read(rev_path).map_err(|source| PackLocatorError::ReverseIndexIo {
                 path: rev_path.to_owned(),
                 source,
             })?;
+        Self::new(index, reverse.into(), idx_path, rev_path, pack_len)
+    }
+}
+
+impl PackLocationIter<Bytes> {
+    /// Fully validate an index/reverse-index pair in memory for one pack length.
+    pub(crate) fn from_bytes(
+        index: Bytes,
+        reverse: Bytes,
+        pack_len: u64,
+    ) -> Result<Self, PackLocatorError> {
+        check_pack_length(pack_len)?;
+        let idx_path = PathBuf::from("<memory>.idx");
+        let index = gix_pack::index::File::from_data(index, idx_path.clone(), gix_hash::Kind::Sha1)
+            .map_err(|source| PackLocatorError::IndexOpen {
+                path: idx_path.clone(),
+                source,
+            })?;
+        verify_index(&index, &idx_path)?;
+        Self::new(
+            index,
+            reverse,
+            &idx_path,
+            Path::new("<memory>.rev"),
+            pack_len,
+        )
+    }
+}
+
+impl<T: gix_pack::FileData + Sync> PackLocationIter<T> {
+    fn new(
+        index: gix_pack::index::File<T>,
+        reverse: Bytes,
+        idx_path: &Path,
+        rev_path: &Path,
+        pack_len: u64,
+    ) -> Result<Self, PackLocatorError> {
         let object_count = index.num_objects();
         let pack_data_end =
             pack_len
@@ -432,7 +464,7 @@ impl PackLocationIter {
     }
 }
 
-impl Iterator for PackLocationIter {
+impl<T: gix_pack::FileData + Sync> Iterator for PackLocationIter<T> {
     type Item = Result<PackObjectLocation, PackLocatorError>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -450,7 +482,7 @@ impl Iterator for PackLocationIter {
     }
 }
 
-impl ExactSizeIterator for PackLocationIter {}
+impl<T: gix_pack::FileData + Sync> ExactSizeIterator for PackLocationIter<T> {}
 
 /// Return the maximum byte size of a valid SHA-1 Git pack-index v2 file.
 ///
@@ -1081,6 +1113,16 @@ fn files_are_identical(existing_path: &Path, generated_path: &Path) -> std::io::
     Ok(true)
 }
 
+fn check_pack_length(pack_len: u64) -> Result<(), PackLocatorError> {
+    if pack_len < MIN_PACK_LEN {
+        return Err(PackLocatorError::InvalidPackLength {
+            pack_len,
+            minimum: MIN_PACK_LEN,
+        });
+    }
+    Ok(())
+}
+
 fn open_index(idx_path: &Path) -> Result<gix_pack::index::File, PackLocatorError> {
     let index = gix_pack::index::File::at(idx_path, gix_hash::Kind::Sha1).map_err(|source| {
         PackLocatorError::IndexOpen {
@@ -1088,6 +1130,14 @@ fn open_index(idx_path: &Path) -> Result<gix_pack::index::File, PackLocatorError
             source,
         }
     })?;
+    verify_index(&index, idx_path)?;
+    Ok(index)
+}
+
+fn verify_index(
+    index: &gix_pack::index::File<impl gix_pack::FileData + Sync>,
+    idx_path: &Path,
+) -> Result<(), PackLocatorError> {
     let mut progress = gix_features::progress::Discard;
     index
         .verify_checksum(&mut progress, &AtomicBool::new(false))
@@ -1101,11 +1151,11 @@ fn open_index(idx_path: &Path) -> Result<gix_pack::index::File, PackLocatorError
             version: index.version(),
         });
     }
-    Ok(index)
+    Ok(())
 }
 
 fn validate_reverse(
-    index: &gix_pack::index::File,
+    index: &gix_pack::index::File<impl gix_pack::FileData + Sync>,
     idx_path: &Path,
     rev_path: &Path,
     bytes: &[u8],

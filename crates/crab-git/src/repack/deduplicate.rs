@@ -1,26 +1,43 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use gix_hash::ObjectId;
 use gix_pack::data::entry::Header;
 use sha1::{Digest, Sha1};
 
 use super::{RepackError, RepackSource, io_error};
 use crate::pack_locator::{PackIndexEntry, PackLocationIter, PackObjectLocation};
 
+/// How many deltas of different sources a union chains to each other. When every
+/// push changes a file, its newest version ends the chain that a reader follows
+/// step by step. A source can bring a longer chain of its own.
+pub(super) const UNION_DEPTH: u32 = 8;
+
+/// Sources that supply an object in place of the first source that holds it.
+pub(super) type LaterSources = HashMap<ObjectId, usize>;
+
 pub(super) struct Requirements {
     pub(super) rewrite: bool,
-    pub(super) external_bases: BTreeSet<gix_hash::ObjectId>,
+    pub(super) external_bases: BTreeSet<ObjectId>,
+    pub(super) later_sources: LaterSources,
+}
+
+/// What one source stores for an object.
+#[derive(Clone, Copy)]
+struct Encoding {
+    source: usize,
+    base: Option<ObjectId>,
 }
 
 pub(super) fn requirements(
     sources: &[RepackSource],
-    mut inventory: Option<&mut Vec<gix_hash::ObjectId>>,
+    mut inventory: Option<&mut Vec<ObjectId>>,
 ) -> Result<Requirements, RepackError> {
-    let mut selected = HashMap::new();
+    let mut union = Union::default();
     let mut external_bases = BTreeSet::new();
-    for source in sources {
+    for (index, source) in sources.iter().enumerate() {
         let locations = source.locations()?;
         let source_objects = locations.sorted_object_ids().collect::<Vec<_>>();
         if let Some(ids) = &mut inventory {
@@ -49,30 +66,145 @@ pub(super) fn requirements(
                 }
                 _ => None,
             };
-            // Match the union writer's first-source encoding choice: a second
-            // physical alias cannot supply the same OID twice in one output pack.
-            selected.entry(location.oid).or_insert(base);
+            union.add(
+                location.oid,
+                Encoding {
+                    source: index,
+                    base,
+                },
+            );
         }
     }
-    let mut children = HashMap::<_, Vec<_>>::new();
-    let mut pending = VecDeque::new();
-    for (oid, base) in &selected {
-        match base {
-            Some(base) if selected.contains_key(base) => {
-                children.entry(*base).or_default().push(*oid)
-            }
-            _ => pending.push_back(*oid),
-        }
-    }
-    let mut resolved = 0;
-    while let Some(oid) = pending.pop_front() {
-        resolved += 1;
-        pending.extend(children.remove(&oid).into_iter().flatten());
-    }
+    let later_sources = union.later_sources();
     Ok(Requirements {
-        rewrite: resolved != selected.len(),
+        rewrite: later_sources.is_none(),
         external_bases,
+        later_sources: later_sources.unwrap_or_default(),
     })
+}
+
+/// The objects of all sources, before one encoding is chosen for each of them.
+#[derive(Default)]
+struct Union {
+    first: HashMap<ObjectId, Encoding>,
+    /// Further encodings of the objects that several sources hold, in their order.
+    repeated: HashMap<ObjectId, Vec<Encoding>>,
+}
+
+impl Union {
+    fn add(&mut self, oid: ObjectId, encoding: Encoding) {
+        match self.first.entry(oid) {
+            Entry::Vacant(slot) => {
+                slot.insert(encoding);
+            }
+            Entry::Occupied(_) => self.repeated.entry(oid).or_default().push(encoding),
+        }
+    }
+
+    /// The base of an encoding, unless a pack outside of the union holds it.
+    fn base(&self, encoding: &Encoding) -> Option<ObjectId> {
+        encoding.base.filter(|base| self.first.contains_key(base))
+    }
+
+    /// Choose where the first encoding of an object would make a chain too long.
+    /// Returns `None` if the first encodings form a cycle.
+    ///
+    /// The first source of an object wins otherwise. A thin push brings the version
+    /// that it changed in full, so that rule alone chains all pushes to the first.
+    fn later_sources(&self) -> Option<LaterSources> {
+        let mut children = HashMap::<_, Vec<_>>::new();
+        let mut pending = VecDeque::new();
+        for (oid, encoding) in &self.first {
+            match self.base(encoding) {
+                Some(base) => children.entry(base).or_default().push(*oid),
+                None => pending.push_back((*oid, 0)),
+            }
+        }
+        // Equal unions have equal results, whatever the order of a map.
+        pending.make_contiguous().sort_unstable();
+        let mut shortest = None;
+        // Objects whose whole chain is the shortest one, with its length.
+        let mut shortened = HashMap::new();
+        let mut later = LaterSources::new();
+        let mut resolved = 0;
+        while let Some((oid, mut depth)) = pending.pop_front() {
+            resolved += 1;
+            if depth > UNION_DEPTH && !self.repeated.is_empty() {
+                let shortest = shortest.get_or_insert_with(|| self.shortest_chains());
+                self.shorten(oid, shortest, &mut shortened, &mut later);
+            }
+            if let Some(shortened) = shortened.get(&oid) {
+                depth = *shortened;
+            }
+            let mut children = children.remove(&oid).unwrap_or_default();
+            children.sort_unstable();
+            pending.extend(children.into_iter().map(|child| (child, depth + 1)));
+        }
+        (resolved == self.first.len()).then_some(later)
+    }
+
+    /// Count the deltas between each object and a full one, if every encoding is
+    /// usable. A chain that leaves the union ends there.
+    fn shortest_chains(&self) -> HashMap<ObjectId, u32> {
+        let mut children = HashMap::<_, Vec<_>>::new();
+        let mut depths = HashMap::with_capacity(self.first.len());
+        let mut pending = VecDeque::new();
+        let repeated = self.repeated.iter();
+        let repeated =
+            repeated.flat_map(|(oid, later)| later.iter().map(move |later| (oid, later)));
+        for (oid, encoding) in self.first.iter().chain(repeated) {
+            match self.base(encoding) {
+                Some(base) => children.entry(base).or_default().push(*oid),
+                None => {
+                    if depths.insert(*oid, 0).is_none() {
+                        pending.push_back((*oid, 0));
+                    }
+                }
+            }
+        }
+        while let Some((oid, depth)) = pending.pop_front() {
+            for child in children.remove(&oid).into_iter().flatten() {
+                if let Entry::Vacant(slot) = depths.entry(child) {
+                    slot.insert(depth + 1);
+                    pending.push_back((child, depth + 1));
+                }
+            }
+        }
+        depths
+    }
+
+    /// Take the shortest chain of `oid`. All objects in it change together, so no
+    /// chain gets longer by this and none can close a cycle.
+    fn shorten(
+        &self,
+        oid: ObjectId,
+        shortest: &HashMap<ObjectId, u32>,
+        shortened: &mut HashMap<ObjectId, u32>,
+        later: &mut LaterSources,
+    ) {
+        let mut next = Some(oid);
+        while let Some(oid) = next.take() {
+            let Some(depth) = shortest.get(&oid) else {
+                return;
+            };
+            if shortened.insert(oid, *depth).is_some() {
+                return;
+            }
+            let first = self.first.get(&oid);
+            let repeated = self.repeated.get(&oid).into_iter().flatten();
+            for (position, encoding) in first.into_iter().chain(repeated).enumerate() {
+                let base = self.base(encoding);
+                let length = base.map_or(Some(0), |base| shortest.get(&base).map(|base| base + 1));
+                if length == Some(*depth) {
+                    if position > 0 {
+                        later.insert(oid, encoding.source);
+                    }
+                    next = base;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 // The complete body and paired index are already verified by the owner.
@@ -124,6 +256,7 @@ pub(super) fn write_body(
     sha1: &mut Sha1,
     content: &mut blake3::Hasher,
     committed: bool,
+    later_sources: &LaterSources,
 ) -> Result<(u64, Option<Vec<PackIndexEntry>>), RepackError> {
     let mut output = HashedWriter {
         output,
@@ -134,7 +267,12 @@ pub(super) fn write_body(
     let mut index = committed.then(Vec::new);
     let mut emitted = HashSet::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
-    for source in sources {
+    for (position, source) in sources.iter().enumerate() {
+        let is_supplied = |oid: &ObjectId, emitted: &HashSet<ObjectId>| {
+            later_sources
+                .get(oid)
+                .map_or(!emitted.contains(oid), |later| *later == position)
+        };
         let locations =
             PackLocationIter::open(&source.index_path, &source.reverse_index_path, source.size)?;
         if locations.object_count() != source.object_count {
@@ -152,7 +290,7 @@ pub(super) fn write_body(
         }
         // An intact source body moves by one constant offset. Preserve its
         // headers as well as its payloads so OFS links remain valid and compact.
-        let preserve_offsets = source_objects.iter().all(|oid| !emitted.contains(oid));
+        let preserve_offsets = source_objects.iter().all(|oid| is_supplied(oid, &emitted));
         let checksum = locations.pack_checksum();
         let locations = locations.collect::<Result<Vec<_>, _>>()?;
         if locations
@@ -197,7 +335,7 @@ pub(super) fn write_body(
             } else {
                 closed_header(source, &locations, &source_objects, location, entry.header)?
             };
-            let emit = emitted.insert(location.oid);
+            let emit = is_supplied(&location.oid, &emitted) && emitted.insert(location.oid);
             let mut crc = crc32fast::Hasher::new();
             let mut output_crc = crc32fast::Hasher::new();
             let offset = output.written;

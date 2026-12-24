@@ -85,6 +85,26 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
         }
         Ok(frontier)
     }
+
+    /// Commits and tags that the committed ones in `oids` link to.
+    ///
+    /// Continue a [`Self::frontier`] with it where no known tip is near.
+    pub fn earlier_history<S: GraphSource>(
+        &mut self,
+        oids: impl IntoIterator<Item = ObjectId>,
+        source: &mut S,
+        limits: GraphLimits,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<BTreeSet<ObjectId>> {
+        let mut validator = Validator::new(self, source, limits, cancelled);
+        let mut earlier = BTreeSet::new();
+        for oid in oids {
+            let node = validator.load_linked(oid, true)?;
+            let links = node.links().filter(|(_, kind)| is_history(*kind));
+            earlier.extend(links.map(|(oid, _)| oid));
+        }
+        Ok(earlier)
+    }
 }
 
 pub(super) struct Validator<'a, 'g, R, S, C> {

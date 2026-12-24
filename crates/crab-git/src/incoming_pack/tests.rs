@@ -33,14 +33,38 @@ fn pack(entries: &[(Header, Vec<u8>)]) -> Vec<u8> {
     checksum(bytes)
 }
 
+/// A delta that adds one byte to its base.
+fn append(base: &[u8], byte: u8) -> Vec<u8> {
+    let mut program = Vec::new();
+    for mut size in [base.len(), base.len() + 1] {
+        while size >= 0x80 {
+            program.push(size as u8 | 0x80);
+            size >>= 7;
+        }
+        program.push(size as u8);
+    }
+    for start in (0..base.len()).step_by(0x8000) {
+        let size = (base.len() - start).min(0x8000) as u16;
+        program.push(0xbf);
+        program.extend((start as u32).to_le_bytes());
+        program.extend(size.to_le_bytes());
+    }
+    program.extend([1, byte]);
+    program
+}
+
 fn no_base(
     _: &ObjectId,
 ) -> std::result::Result<Option<BaseObject>, Box<dyn std::error::Error + Send + Sync>> {
     Ok(None)
 }
 
+fn entries(directory: &Path) -> usize {
+    directory.read_dir().unwrap().count()
+}
+
 #[test]
-fn prepared_sidecars_share_quarantine_admission_and_failed_growth_releases_only_the_output() {
+fn a_prepared_pack_shares_quarantine_admission_and_failed_growth_releases_only_the_output() {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -67,7 +91,8 @@ fn prepared_sidecars_share_quarantine_admission_and_failed_growth_releases_only_
             held: Arc::clone(&held),
             capacity: Arc::clone(&capacity),
         },
-    );
+    )
+    .on_disk();
     let wire = pack(&[(Header::Blob, vec![b'x'; 64 * 1024])]);
     let incoming = quarantine(Cursor::new(wire), &space, limits(), || false, no_base).unwrap();
     let quarantine_bytes = held.load(Ordering::Relaxed);
@@ -76,23 +101,14 @@ fn prepared_sidecars_share_quarantine_admission_and_failed_growth_releases_only_
         .prepare(root.path(), limits().max_pack_bytes, &cancelled)
         .unwrap()
         .unwrap();
-    let prepared_bytes = [
-        prepared.pack_path(),
-        prepared.index_path(),
-        prepared.reverse_path(),
-        prepared.kinds_path(),
-    ]
-    .iter()
-    .map(|path| path.metadata().unwrap().len())
-    .sum::<u64>();
-    assert!(held.load(Ordering::Relaxed) >= quarantine_bytes + prepared_bytes);
     let output_size = prepared.size();
+    assert_eq!(held.load(Ordering::Relaxed), quarantine_bytes + output_size);
+    assert_eq!(entries(root.path()), 2);
     drop(prepared);
     assert_eq!(held.load(Ordering::Relaxed), quarantine_bytes);
 
-    // The pack itself fits. Index admission must fail before writing sidecars,
-    // while the verified quarantine and its reservation remain usable.
-    capacity.store(quarantine_bytes + output_size, Ordering::Relaxed);
+    // The verified quarantine and its reservation remain usable without the output.
+    capacity.store(quarantine_bytes + output_size - 1, Ordering::Relaxed);
     let error = incoming
         .prepare(root.path(), limits().max_pack_bytes, &cancelled)
         .unwrap_err();
@@ -143,7 +159,7 @@ fn generated_objects_retain_owned_bytes_with_identity_and_resource_bounds() {
     .unwrap();
 
     assert_eq!(generated.received_objects(), 2);
-    assert_eq!(generated.directory.path().read_dir().unwrap().count(), 0);
+    assert_eq!(entries(temp.path()), 0);
     assert_eq!(
         generated
             .read_object(&object_id(Kind::Blob, b"second"))
@@ -251,20 +267,15 @@ fn generated_and_quarantined_objects_produce_identical_artifacts() {
             .prepare(temp.path(), limits().max_pack_bytes, &cancelled)
             .unwrap()
             .unwrap();
-        for (generated, quarantined) in [
-            (generated_pack.pack_path(), quarantined_pack.pack_path()),
-            (generated_pack.index_path(), quarantined_pack.index_path()),
-            (
-                generated_pack.reverse_path(),
-                quarantined_pack.reverse_path(),
-            ),
-            (generated_pack.kinds_path(), quarantined_pack.kinds_path()),
-        ] {
-            assert_eq!(
-                std::fs::read(generated).unwrap(),
-                std::fs::read(quarantined).unwrap()
-            );
-        }
+        let artifacts = |pack: &PreparedPack| {
+            [
+                pack.body().read().unwrap(),
+                pack.index().clone(),
+                pack.reverse_index().clone(),
+                pack.kinds().clone(),
+            ]
+        };
+        assert_eq!(artifacts(&generated_pack), artifacts(&quarantined_pack));
         verify_prepared_artifacts_with_native_git(&generated, &generated_pack, temp.path());
     }
 }
@@ -294,12 +305,10 @@ fn generated_corruption_fails_full_and_delta_preparation_without_retaining_outpu
         )
         .unwrap();
         let corrupt_oid = if corrupt_base { base_oid } else { target_oid };
-        let bytes = generated
-            .generated
-            .as_mut()
-            .unwrap()
-            .get_mut(&corrupt_oid)
-            .unwrap();
+        let Decoded::Generated(objects) = &mut generated.decoded else {
+            panic!("generated objects stay in memory")
+        };
+        let bytes = objects.get_mut(&corrupt_oid).unwrap();
         let mut corrupt = bytes.to_vec();
         if truncate {
             corrupt.pop();
@@ -323,7 +332,7 @@ fn generated_corruption_fails_full_and_delta_preparation_without_retaining_outpu
             ),
             Err(PreparePackError::Mismatch(_))
         ));
-        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+        assert_eq!(entries(temp.path()), 0);
     }
 }
 
@@ -340,7 +349,7 @@ fn resolves_forward_ref_deltas_and_cleans_private_spools() {
     ]);
     let accepted = quarantine(
         Cursor::new(bytes),
-        &ScratchSpace::new(temp.path(), limits()),
+        &ScratchSpace::new(temp.path(), limits()).on_disk(),
         limits(),
         || false,
         |_| panic!("in-pack base should not be fetched"),
@@ -352,9 +361,9 @@ fn resolves_forward_ref_deltas_and_cleans_private_spools() {
         .unwrap();
     assert_eq!(result.data, b"abcd");
     assert_eq!(accepted.objects().count(), 2);
-    let directory = accepted.directory.path().to_owned();
+    assert_eq!(entries(temp.path()), 1);
     drop(accepted);
-    assert!(!directory.exists());
+    assert_eq!(entries(temp.path()), 0);
 }
 
 #[test]
@@ -655,7 +664,13 @@ fn native_git_full_and_thin_packs_reconstruct_byte_identical_objects() {
     std::fs::write(source.join("file"), &contents).unwrap();
     git(&source, &["add", "file"], b"");
     git(&source, &["commit", "-qm", "update"], b"");
-    for (thin, revisions) in [(false, "HEAD\n"), (true, "HEAD\n^HEAD^\n")] {
+    let space = ScratchSpace::new(temp.path(), limits());
+    for (thin, revisions, space) in [
+        (false, "HEAD\n", space.clone()),
+        (false, "HEAD\n", space.clone().on_disk()),
+        (true, "HEAD\n^HEAD^\n", space.clone()),
+        (true, "HEAD\n^HEAD^\n", space.on_disk()),
+    ] {
         let mut args = vec!["pack-objects", "--stdout", "--revs", "--delta-base-offset"];
         if thin {
             args.push("--thin");
@@ -664,7 +679,7 @@ fn native_git_full_and_thin_packs_reconstruct_byte_identical_objects() {
         let mut lookups = 0;
         let accepted = quarantine(
             Cursor::new(bytes),
-            &ScratchSpace::new(temp.path(), limits()),
+            &space,
             limits(),
             || false,
             |oid| {
@@ -716,10 +731,7 @@ fn verify_prepared_with_native_git(accepted: &IncomingPack, temp: &Path) {
         .prepare(temp, 16 * 1024 * 1024, &AtomicBool::new(false))
         .unwrap()
         .unwrap();
-    let path = prepared.pack_path().parent().unwrap().to_owned();
     verify_prepared_artifacts_with_native_git(accepted, &prepared, temp);
-    drop(prepared);
-    assert!(!path.exists());
 }
 
 fn verify_prepared_artifacts_with_native_git(
@@ -727,42 +739,30 @@ fn verify_prepared_artifacts_with_native_git(
     prepared: &PreparedPack,
     temp: &Path,
 ) -> Vec<u8> {
-    let bytes = std::fs::read(prepared.pack_path()).unwrap();
+    let bytes = prepared.body().read().unwrap();
     assert_eq!(prepared.content_hash(), blake3::hash(&bytes));
     assert_eq!(prepared.size(), bytes.len() as u64);
     assert_eq!(prepared.object_count() as usize, accepted.objects().count());
     assert_eq!(prepared.git_sha1().as_bytes(), &bytes[bytes.len() - 20..]);
+
+    // Native Git sees only the new self-contained pack, with no alternates or
+    // source repository. It independently reconstructs every quarantined object.
+    let client = tempfile::tempdir_in(temp).unwrap();
+    git(client.path(), &["init", "--bare", "-q"], b"");
+    let base = prepared.write_files(&client.path().join("objects/pack"));
     let locations = crate::PackLocationIter::open(
-        prepared.index_path(),
-        prepared.reverse_path(),
+        &base.with_extension("idx"),
+        &base.with_extension("rev"),
         prepared.size(),
     )
     .unwrap();
-    let mut kinds =
-        crate::decode_pack_kind_metadata(&std::fs::read(prepared.kinds_path()).unwrap(), locations)
-            .unwrap();
+    let mut kinds = crate::decode_pack_kind_metadata(prepared.kinds(), locations).unwrap();
     kinds.sort_unstable_by_key(|(oid, _)| *oid);
     let expected = accepted
         .objects()
         .map(|o| (o.oid, o.kind))
         .collect::<Vec<_>>();
     assert_eq!(kinds, expected);
-
-    // Native Git sees only the new self-contained pack, with no alternates or
-    // source repository. It independently reconstructs every quarantined object.
-    let client = tempfile::tempdir_in(temp).unwrap();
-    git(client.path(), &["init", "--bare", "-q"], b"");
-    let base = client
-        .path()
-        .join("objects/pack")
-        .join(format!("pack-{}", prepared.git_sha1()));
-    for (source, extension) in [
-        (prepared.pack_path(), "pack"),
-        (prepared.index_path(), "idx"),
-        (prepared.reverse_path(), "rev"),
-    ] {
-        std::fs::copy(source, base.with_extension(extension)).unwrap();
-    }
     let verification = git(
         client.path(),
         &[
@@ -780,14 +780,11 @@ fn verify_prepared_artifacts_with_native_git(
             "--index-version=2",
             "-o",
             oracle.to_str().unwrap(),
-            base.with_extension("pack").to_str().unwrap(),
+            base.to_str().unwrap(),
         ],
         b"",
     );
-    assert_eq!(
-        std::fs::read(oracle).unwrap(),
-        std::fs::read(prepared.index_path()).unwrap()
-    );
+    assert_eq!(&std::fs::read(oracle).unwrap(), prepared.index());
     for object in accepted.objects() {
         let bytes = git(
             client.path(),
@@ -803,8 +800,241 @@ fn verify_prepared_artifacts_with_native_git(
             accepted.read_object(&object.oid).unwrap().unwrap().data
         );
     }
-    assert!(accepted.directory.path().exists());
     verification
+}
+
+/// Commits versions of a file that differ in one line. Together they take more
+/// room than a rewritten push may.
+fn commit_versions(source: &Path, versions: usize) {
+    std::fs::create_dir(source).unwrap();
+    git(source, &["init", "-q"], b"");
+    let mut lines = (0..3000)
+        .map(|n| format!("Line {n}: deterministic content for delta compression\n"))
+        .collect::<Vec<_>>();
+    for version in 0..versions {
+        lines[version * 100] = format!("Edit {version}\n");
+        std::fs::write(source.join("file"), lines.concat()).unwrap();
+        git(source, &["add", "file"], b"");
+        git(source, &["commit", "-qm", &version.to_string()], b"");
+    }
+}
+
+#[test]
+fn a_large_push_is_stored_as_the_client_packed_it() {
+    use std::sync::atomic::AtomicBool;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    commit_versions(&source, 12);
+    let args = ["pack-objects", "--stdout", "--revs", "--delta-base-offset"];
+    let wire = git(&source, &args, b"HEAD\n");
+    let space = ScratchSpace::new(temp.path(), limits());
+    for space in [space.clone(), space.on_disk()] {
+        let accepted = quarantine(Cursor::new(&wire), &space, limits(), || false, no_base).unwrap();
+        let prepared = accepted
+            .prepare(temp.path(), wire.len() as u64, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(prepared.body().read().unwrap() == wire);
+        let verified = verify_prepared_artifacts_with_native_git(&accepted, &prepared, temp.path());
+        assert!(
+            String::from_utf8(verified)
+                .unwrap()
+                .contains("chain length")
+        );
+        assert!(matches!(
+            accepted.prepare(temp.path(), wire.len() as u64 - 1, &AtomicBool::new(false)),
+            Err(PreparePackError::Limit)
+        ));
+
+        // The upload needs the pack for longer than validation needs its objects.
+        drop(accepted);
+        assert!(prepared.body().read().unwrap() == wire);
+        drop(prepared);
+        assert_eq!(entries(temp.path()), 1);
+    }
+}
+
+#[test]
+fn a_large_thin_push_gains_only_the_objects_that_it_builds_on() {
+    use std::sync::atomic::AtomicBool;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    commit_versions(&source, 12);
+    let args = [
+        "pack-objects",
+        "--stdout",
+        "--revs",
+        "--delta-base-offset",
+        "--thin",
+    ];
+    let wire = git(&source, &args, b"HEAD\n^HEAD~9\n");
+    let space = ScratchSpace::new(temp.path(), limits());
+    for space in [space.clone(), space.on_disk()] {
+        let mut bases = Vec::new();
+        let accepted = quarantine(
+            Cursor::new(&wire),
+            &space,
+            limits(),
+            || false,
+            |oid| {
+                bases.push(*oid);
+                let data = git(&source, &["cat-file", "blob", &oid.to_string()], b"");
+                Ok(Some(BaseObject {
+                    kind: Kind::Blob,
+                    data,
+                }))
+            },
+        )
+        .unwrap();
+        assert!(!bases.is_empty(), "the fixture must be a thin pack");
+        let prepared = accepted
+            .prepare(
+                temp.path(),
+                limits().max_pack_bytes,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        let body = prepared.body().read().unwrap();
+        let entries = 12..wire.len() - 20;
+        assert!(body[entries.clone()] == wire[entries]);
+        assert_eq!(
+            prepared.object_count() as usize,
+            accepted.received_objects() as usize + bases.len()
+        );
+        verify_prepared_artifacts_with_native_git(&accepted, &prepared, temp.path());
+    }
+}
+
+/// Whether a pack is stored as it came. The repository has `known` already.
+fn is_kept(wire: &[u8], known: &[&[u8]]) -> bool {
+    use std::sync::atomic::AtomicBool;
+
+    let limits = ReceiveLimits {
+        max_delta_depth: 128,
+        ..limits()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let accepted = quarantine(
+        Cursor::new(wire),
+        &ScratchSpace::new(temp.path(), limits),
+        limits,
+        || false,
+        |oid| {
+            let data = known
+                .iter()
+                .find(|data| object_id(Kind::Blob, data) == *oid);
+            Ok(data.map(|data| BaseObject {
+                kind: Kind::Blob,
+                data: data.to_vec(),
+            }))
+        },
+    )
+    .unwrap();
+    let prepared = accepted
+        .prepare(temp.path(), limits.max_pack_bytes, &AtomicBool::new(false))
+        .unwrap()
+        .unwrap();
+    verify_prepared_artifacts_with_native_git(&accepted, &prepared, temp.path());
+    // Missing bases follow the entries of a thin pack.
+    prepared.body().read().unwrap()[12..].starts_with(&wire[12..wire.len() - 20])
+}
+
+/// Two objects that take more room than a rewritten push may.
+fn large() -> Vec<(Header, Vec<u8>)> {
+    let objects = [vec![b'x'; 600 * 1024], vec![b'y'; 600 * 1024]];
+    objects.map(|data| (Header::Blob, data)).to_vec()
+}
+
+/// `large` and a chain of deltas in front of its last object, `data`.
+fn chain(mut data: Vec<u8>, depth: u32) -> Vec<u8> {
+    let mut entries = large();
+    entries.push((Header::Blob, data.clone()));
+    for _ in 0..depth {
+        let base_id = object_id(Kind::Blob, &data);
+        entries.push((Header::RefDelta { base_id }, append(&data, b'd')));
+        data.push(b'd');
+    }
+    pack(&entries)
+}
+
+#[test]
+fn a_pack_that_repeats_objects_or_has_a_new_format_is_rewritten() {
+    let mut version_3 = pack(&large());
+    version_3.truncate(version_3.len() - 20);
+    version_3[7] = 3;
+    let repeated = [&large()[..], &large()[..1]].concat();
+    assert!(is_kept(&pack(&large()), &[]));
+    assert!(!is_kept(&pack(&repeated), &[]));
+    assert!(!is_kept(&checksum(version_3), &[]));
+}
+
+#[test]
+fn a_pack_with_long_or_large_delta_chains_is_rewritten() {
+    assert!(is_kept(&chain(b"abc".to_vec(), MAX_KEPT_DEPTH), &[]));
+    assert!(!is_kept(&chain(b"abc".to_vec(), MAX_KEPT_DEPTH + 1), &[]));
+
+    // A read builds all objects of the chain to get the last one.
+    let large = vec![b'z'; limits().max_object_bytes / 2];
+    let objects = MAX_KEPT_CHAIN as u32 * 2;
+    assert!(is_kept(&chain(large.clone(), objects - 2), &[]));
+    assert!(!is_kept(&chain(large, objects), &[]));
+}
+
+#[test]
+fn a_pack_that_needs_an_object_of_its_own_from_the_repository_is_rewritten() {
+    let delta = |base: &[u8], program: Vec<u8>| {
+        let base_id = object_id(Kind::Blob, base);
+        (Header::RefDelta { base_id }, program)
+    };
+    let with_large = |entries: &[(Header, Vec<u8>)]| pack(&[&large()[..], entries].concat());
+    let known: [&[u8]; 2] = [b"abc", b"abcd"];
+
+    // The usual thin pack builds on objects that it does not have itself.
+    let thin = with_large(&[
+        delta(b"abc", append(b"abc", b'd')),
+        delta(b"abcd", append(b"abcd", b'e')),
+    ]);
+    assert!(is_kept(&thin, &known[..1]));
+    // Two objects are deltas of each other, and one is a delta of itself.
+    let shorten = vec![4, 3, 0x90, 3];
+    let cycle = with_large(&[delta(b"abcd", shorten), delta(b"abc", append(b"abc", b'd'))]);
+    assert!(!is_kept(&cycle, &known[..1]));
+    assert!(!is_kept(&cycle, &known[1..2]));
+    let itself = with_large(&[delta(b"abc", vec![3, 3, 0x90, 3])]);
+    assert!(!is_kept(&itself, &known[..1]));
+    // Looked up first, the object in the middle hides how long the chain is.
+    assert!(object_id(Kind::Blob, b"abcd") < object_id(Kind::Blob, b"abc"));
+    assert!(!is_kept(&thin, &known[..2]));
+}
+
+#[test]
+fn a_pack_keeps_the_largest_object_even_if_zlib_makes_it_longer() {
+    let mut data = vec![0; limits().max_object_bytes];
+    blake3::Hasher::new().finalize_xof().fill(&mut data);
+    let wire = pack(&[&large()[..], &[(Header::Blob, data)]].concat());
+    assert!(is_kept(&wire, &[]));
+}
+
+#[test]
+fn a_pack_with_a_blown_up_entry_is_rewritten() {
+    // Each block of one byte is followed by an empty one.
+    let data = vec![b'z'; 2000];
+    let mut padded = pack(&large());
+    padded.truncate(padded.len() - 20);
+    padded[11] += 1;
+    Header::Blob
+        .write_to(data.len() as u64, &mut padded)
+        .unwrap();
+    let mut encoder = ZlibEncoder::new(&mut padded, Compression::default());
+    for byte in data {
+        encoder.write_all(&[byte]).unwrap();
+        encoder.flush().unwrap();
+    }
+    encoder.finish().unwrap();
+    assert!(!is_kept(&checksum(padded), &[]));
 }
 
 #[test]
@@ -932,14 +1162,15 @@ fn generated_external_tree_base_produces_bounded_cross_pack_ref_delta() {
     assert_eq!(delta.delta_depth(&target_oid), Some(1));
     assert_eq!(full.external_delta_count(), 0);
     assert_eq!(delta.external_delta_count(), 1);
-    let locations =
-        crate::PackLocationIter::open(delta.index_path(), delta.reverse_path(), delta.size())
-            .unwrap();
-    let metadata = crate::decode_pack_kind_metadata_with_external_deltas(
-        &std::fs::read(delta.kinds_path()).unwrap(),
-        locations,
+    let files = delta.write_files(temp.path());
+    let locations = crate::PackLocationIter::open(
+        &files.with_extension("idx"),
+        &files.with_extension("rev"),
+        delta.size(),
     )
     .unwrap();
+    let metadata =
+        crate::decode_pack_kind_metadata_with_external_deltas(delta.kinds(), locations).unwrap();
     assert_eq!(metadata, vec![(target_oid, Kind::Tree, Some(base_oid))]);
     let client = tempfile::tempdir_in(temp.path()).unwrap();
     git(client.path(), &["init", "--bare", "-q"], b"");
@@ -953,7 +1184,7 @@ fn generated_external_tree_base_produces_bounded_cross_pack_ref_delta() {
     git(
         client.path(),
         &["index-pack", "--fix-thin", "--stdin"],
-        &std::fs::read(delta.pack_path()).unwrap(),
+        &delta.body().read().unwrap(),
     );
     assert_eq!(
         git(
@@ -1062,7 +1293,7 @@ fn appended_generated_object_uses_its_verified_prefix_for_external_delta() {
     git(
         client.path(),
         &["index-pack", "--fix-thin", "--stdin"],
-        &std::fs::read(delta.pack_path()).unwrap(),
+        &delta.body().read().unwrap(),
     );
     assert_eq!(
         git(
@@ -1105,10 +1336,7 @@ fn prepared_artifacts_are_deterministic_and_empty_packs_need_no_artifacts() {
     let a = first.prepare(temp.path(), 1024, &flag).unwrap().unwrap();
     let b = second.prepare(temp.path(), 1024, &flag).unwrap().unwrap();
     assert_eq!(a.content_hash(), b.content_hash());
-    assert_eq!(
-        std::fs::read(a.index_path()).unwrap(),
-        std::fs::read(b.index_path()).unwrap()
-    );
+    assert_eq!(a.index(), b.index());
     verify_prepared_with_native_git(&first, temp.path());
     let empty = quarantine(
         Cursor::new(pack(&[])),
@@ -1127,7 +1355,7 @@ fn preparation_bounds_and_corruption_fail_without_retaining_artifacts() {
     let temp = tempfile::tempdir().unwrap();
     let accepted = quarantine(
         Cursor::new(pack(&[(Header::Blob, b"test data".to_vec())])),
-        &ScratchSpace::new(temp.path(), limits()),
+        &ScratchSpace::new(temp.path(), limits()).on_disk(),
         limits(),
         || false,
         no_base,
@@ -1154,8 +1382,10 @@ fn preparation_bounds_and_corruption_fail_without_retaining_artifacts() {
         accepted.prepare(temp.path(), 1024, &AtomicBool::new(true)),
         Err(PreparePackError::Cancelled)
     ));
-    let spool = accepted.directory.path().join("objects");
-    std::fs::write(&spool, b"bad bytes").unwrap();
+    let Decoded::Received(ScratchBody::File(spool)) = &accepted.decoded else {
+        panic!("the quarantine writes files")
+    };
+    std::fs::write(spool, b"bad bytes").unwrap();
     assert!(matches!(
         accepted.prepare(temp.path(), 1024, &flag),
         Err(PreparePackError::Mismatch("indexed object identities"))

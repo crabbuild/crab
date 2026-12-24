@@ -193,7 +193,7 @@ impl CapturedBlob {
                 "Git capture range exceeds its size",
             ));
         }
-        if self.file.metadata()?.len() != self.size {
+        if self.file.size()? != self.size {
             return Err(invalid("Git capture differs from verified size"));
         }
         if range.is_empty() {
