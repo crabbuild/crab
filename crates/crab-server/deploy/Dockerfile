@@ -38,6 +38,8 @@ RUN GOTOOLCHAIN=go1.27.5 xcaddy build fd83c543f05e457c00a92f38a7cddf6e72470dee -
 
 # Compose proxies build this target so they run the same patched binary.
 FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 AS proxy
+# Alpine ships BusyBox and OpenSSL fixes before the Caddy base image is rebuilt.
+RUN apk upgrade --no-cache busybox busybox-binsh libcrypto3 libssl3 ssl_client
 COPY --from=proxy-builder /usr/bin/caddy /usr/bin/caddy
 
 FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
