@@ -451,6 +451,8 @@ USER 65534:65534
    peers.
 
 Jobs cannot install packages, so install every tool while you build the image.
+Steps start with the variables that its `ENV` instructions set, for example a
+longer `PATH`. Only `HOME` and `TMPDIR` belong to the job.
 **Crab trusts this image.** Its Node runtime reports the results of the steps, so
 a changed one could report a failed job as successful. Keep `/probe` as released.
 A server with sandboxes does not start if the image sets an entrypoint or another

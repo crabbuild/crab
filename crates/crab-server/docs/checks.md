@@ -638,8 +638,9 @@ the branch moved or the repository was renamed. Attempts start at `1`. Keep
 the decimal run ID as text to preserve every digit. Use the UUID for HTTP
 routes.
 
-Every command also receives these environment variables. A step cannot
-replace one that starts with `GITHUB_` or `RUNNER_`.
+Every command starts with the variables of the runner image, such as `PATH`,
+and also receives these. A step cannot replace one that starts with `GITHUB_`
+or `RUNNER_`.
 
 | Variables | Value |
 | --- | --- |

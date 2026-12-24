@@ -7,7 +7,7 @@ const { join } = require("node:path");
 const { createHash } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { stripVTControlCharacters } = require("node:util");
-const { first, runner, until: initial, inbox } = JSON.parse(process.argv[1]);
+const { first, runner, until: initial, inbox, image } = JSON.parse(process.argv[1]);
 const started = performance.now();
 const epoch = Date.now();
 let until = initial;
@@ -22,6 +22,11 @@ const runnerTemp = join(process.env.TMPDIR, "temp");
 const home = join(process.env.TMPDIR, "home");
 fs.mkdirSync(home, { mode: 0o700 });
 process.env.HOME = home;
+// Steps get the variables of the runner image. The runner starts without them,
+// so that none can change how it works. The sandbox host adds names of its own.
+const defaults = Object.fromEntries(fs.readFileSync(image, "utf8").split("\0")
+    .map(entry => /^([^=]+)=(.*)$/s.exec(entry)?.slice(1))
+    .filter(entry => entry && !/^(CELLAR|CLOUDFLARE)_/.test(entry[0])));
 fs.mkdirSync(runnerTemp);
 fs.mkdirSync(workspace);
 const workspaceRoot = fs.realpathSync.native(workspace);
@@ -550,7 +555,8 @@ async function execute(step, index, output, environment, artifact) {
         return 0;
     }
     // As on GitHub, a workflow can replace CI but none of the other defaults.
-    const env = { ...process.env, CI: "true", ...network, ...step.env, ...first.github_env,
+    const env = { ...defaults, HOME: home, TMPDIR: process.env.TMPDIR,
+        CI: "true", ...network, ...step.env, ...first.github_env,
         ...(step.action_path ? { GITHUB_ACTION_PATH: step.action_path } : {}),
         GITHUB_ACTIONS: "true", GITHUB_WORKSPACE: workspace,
         RUNNER_OS: runner.os, RUNNER_ARCH: runner.arch, RUNNER_ENVIRONMENT: runner.environment,

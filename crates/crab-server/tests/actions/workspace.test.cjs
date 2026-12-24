@@ -14,11 +14,14 @@ const collector = strict("shell.cjs");
 
 // The host delivers files under this prefix, and nothing under another one.
 const inbox = "$TMPDIR/in-";
+const imageVariables = ["PATH=/usr/bin:/bin", "HOME=/nonexistent", "TOOLS=/opt/tools", "NOTE=a=b\nc", "EMPTY=",
+    "CELLAR_NODE_ID=node", "CLOUDFLARE_REGION=REGN", ""].join("\0");
 // The prelude replaces parts of Node before the runner uses them.
 function collect(step, ttl = 60000, following = [], source, file_scope, prelude = "", visible = { lines: ["approved"] }, proxy) {
     const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
     const slot = name => inbox.replace("$TMPDIR", dir) + name;
     try {
+        fs.writeFileSync(slot("image"), imageVariables);
         for (const [i, instruction] of following.entries()) {
             fs.writeFileSync(slot("step-" + (i + 1)), JSON.stringify(instruction) + "\n");
         }
@@ -33,7 +36,7 @@ function collect(step, ttl = 60000, following = [], source, file_scope, prelude 
             github_env: { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
                 GITHUB_REF: "refs/heads/topic", GITHUB_EVENT_NAME: "push", GITHUB_JOB: "build" },
             source, visible, proxy };
-        const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" }, inbox: slot("") });
+        const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" }, inbox: slot(""), image: slot("image") });
         return spawnSync(process.execPath, ["-e", prelude + collector, input], {
             env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir },
             // A busy macOS can take seconds to check a new executable.
@@ -496,6 +499,18 @@ test("a skipped step observes an empty workspace", () => {
     assert.deepEqual(JSON.parse(result.stdout).files, {});
 });
 
+test("steps start with the variables of the runner image", () => {
+    const result = collect({ run: [
+        `test "$TOOLS:$NOTE:\${EMPTY-unset}" = "/opt/tools:a=b`, 'c:"',
+        `test "\${CELLAR_NODE_ID-unset}:\${CLOUDFLARE_REGION-unset}" = unset:unset`,
+        'touch "$HOME/writable"',
+    ].join("\n") }, 60000, [
+        { step: { env: { TOOLS: "/own" }, run: 'test "$TOOLS" = /own' } },
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(last(result).failed, false);
+});
+
 test("shell path additions take effect in later steps, newest first, without entering observations", () => {
     const result = collect({ env: { GITHUB_PATH: "/untrusted" }, run: [
         'test ! -s "$GITHUB_PATH"',
@@ -918,7 +933,9 @@ for (const [mode, code] of Object.entries({ renewed: 0, disconnected: 2, "other 
         const inbox = join(dir, "in-");
         try {
             if (mode === "late") fs.writeFileSync(inbox + "lease", ticket);
-            const child = spawn(process.execPath, ["-e", collector, JSON.stringify({ first, until, runner: {}, inbox })], {
+            const image = inbox + "image";
+            fs.writeFileSync(image, imageVariables);
+            const child = spawn(process.execPath, ["-e", collector, JSON.stringify({ first, until, runner: {}, inbox, image })], {
                 env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir }, timeout: 5500,
             });
             const exited = once(child, "close");

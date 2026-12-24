@@ -81,7 +81,10 @@ pub(super) fn retire(
 }
 
 pub(super) fn command(first: Value, runner: Value, until: i64) -> Value {
-    let input = json!({"first":first,"runner":runner,"until":until,"inbox":slot("")});
+    // The first process of the sandbox still has the variables of its image.
+    let image = "/proc/1/environ";
+    let inbox = slot("");
+    let input = json!({"first":first,"runner":runner,"until":until,"inbox":inbox,"image":image});
     job_command(&[
         "/probe/runtime/bin/node",
         "-e",
