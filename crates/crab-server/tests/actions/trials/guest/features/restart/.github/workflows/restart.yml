@@ -1,0 +1,9 @@
+name: Restart
+on: push
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: test "$(cat src/value)" = short || { sleep 60; echo survived; }
+      - run: echo worked

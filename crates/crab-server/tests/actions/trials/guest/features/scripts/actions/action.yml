@@ -1,0 +1,14 @@
+inputs: {name: {default: inner}}
+outputs: {node: {value: "${{ steps.track.outputs.node }}"}}
+runs:
+  using: composite
+  steps:
+    - id: track
+      uses: ./actions/track
+      with: {name: "${{ inputs.name }}"}
+      env: {COLOR: green}
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: Write-Output unreachable
+    - shell: bash
+      run: exit 4

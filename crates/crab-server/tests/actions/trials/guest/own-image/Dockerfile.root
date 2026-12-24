@@ -1,0 +1,3 @@
+FROM crab-runsc-probe
+USER 0:0
+COPY own-tool /usr/local/bin/own-tool

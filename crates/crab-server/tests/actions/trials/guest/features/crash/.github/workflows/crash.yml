@@ -1,0 +1,44 @@
+name: Crash
+on: push
+jobs:
+  parent:
+    runs-on: ubuntu-latest
+    steps:
+      - run: kill -9 $PPID; sleep 20
+      - if: always()
+        run: echo unreachable
+  everything:
+    runs-on: ubuntu-latest
+    steps:
+      - run: for p in /proc/[0-9]*; do p=${p#/proc/}; [ "$p" = $$ ] || kill -9 "$p" 2>/dev/null; done; sleep 20
+  memory:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - run: node --max-old-space-size=16000 -e 'const all = []; for (;;) all.push(Buffer.alloc(64 << 20, 1))'
+  disk:
+    runs-on: ubuntu-latest
+    steps:
+      - run: head -c 200000000 /dev/zero > big
+      - if: always()
+        run: rm -f big; echo disk cleanup
+  forks:
+    runs-on: ubuntu-latest
+    steps:
+      - run: for i in $(seq 1 2000); do sleep 300 & done; echo forked
+      - if: always()
+        run: echo forks cleanup
+  expired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: sleep 300
+      - if: always()
+        run: echo unreachable
+  after:
+    needs: [parent, everything, memory, disk, forks, expired]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo still working

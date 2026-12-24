@@ -1,0 +1,13 @@
+const fs = require("node:fs");
+const { env } = process;
+const set = (file, text) => fs.appendFileSync(env["GITHUB_" + file], text + "\n");
+const name = env.INPUT_NAME;
+const node = process.versions.node.split(".")[0];
+console.log(`main ${name} on node ${node} in ${env.COLOR} with token [${env.INPUT_TOKEN}] unknown [${env.INPUT_UNKNOWN}]`);
+set("OUTPUT", "node=" + node);
+set("STATE", "name<<END\n" + name + "\nEND");
+const tools = env.RUNNER_TEMP + "/tools-" + name;
+fs.mkdirSync(tools);
+fs.writeFileSync(tools + "/tracked-" + name, "#!/bin/sh\necho " + name + "\n", { mode: 0o755 });
+set("PATH", tools);
+process.exitCode = Number(env.INPUT_EXIT);

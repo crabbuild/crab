@@ -1,0 +1,11 @@
+name: Track
+description: Shows what each phase of an action sees
+inputs:
+  name: {required: true}
+  exit: {default: "0"}
+  token: {default: "${{ github.token }}"}
+outputs: {node: {description: The major version of Node.js}}
+runs:
+  using: node20
+  main: main.js
+  post: post.js

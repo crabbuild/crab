@@ -1,0 +1,92 @@
+name: Local actions
+on:
+  push: {branches: [main]}
+  pull_request:
+permissions:
+  contents: read
+env:
+  LEVEL: workflow
+defaults:
+  run:
+    shell: sh
+    working-directory: src
+jobs:
+  works:
+    runs-on: ubuntu-latest
+    outputs:
+      text: ${{ steps.setup.outputs.text }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          lane: blue
+          SHOUT: ${{ github.event_name == 'push' }}
+        env:
+          FROM_CALLER: caller
+      - run: |
+          test "$PWD" = "$GITHUB_WORKSPACE/src"
+          test "${{ steps.setup.outputs.lane }}" = blue
+          test "$FROM_ACTION" = action
+          test -z "$FROM_CALLER"
+          test -z "$GITHUB_ACTION_PATH"
+          test "$LEVEL" = workflow
+          case "$(command -v node)" in *22.*) ;; *) exit 1;; esac
+          echo "works ok"
+  uses-output:
+    needs: works
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "got ${{ needs.works.outputs.text }}"
+        working-directory: ${{ github.workspace }}
+  fails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: broken
+        uses: ./.github/actions/broken
+      - run: echo unreachable
+      - if: failure()
+        run: echo "job saw ${{ steps.broken.outcome }} ${{ steps.broken.outputs.stage }}"
+  tolerated:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: broken
+        uses: ./.github/actions/broken
+        continue-on-error: true
+      - run: echo "job continued after ${{ steps.broken.outcome }} as ${{ steps.broken.conclusion }}"
+  skipped-call:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: broken
+        if: github.ref == 'refs/heads/none'
+        uses: ./.github/actions/broken
+      - run: echo "call was ${{ steps.broken.outcome }}"
+  changed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo '# another line' >> ../.github/actions/one/action.yml
+      - uses: ./.github/actions/one
+      - if: always()
+        run: echo "changed cleanup"
+  many:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/one
+      - uses: ./.github/actions/one
+      - uses: ./.github/actions/one
+      - uses: ./.github/actions/one
+      - uses: ./.github/actions/one
+      - uses: ./.github/actions/one
+      - uses: ./.github/actions/one
+      - uses: ./.github/actions/one
+      - uses: ./.github/actions/one
+      - uses: ./.github/actions/one
+      - run: echo "counted $(cat ../count | wc -l)"
+  called:
+    uses: ./.github/workflows/called.yml
+    with: {text: passed}

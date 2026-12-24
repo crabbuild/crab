@@ -1,0 +1,72 @@
+name: Language
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", ".github/**"]
+permissions:
+  contents: read
+env:
+  LEVEL: workflow
+defaults:
+  run:
+    shell: bash
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      name: ${{ steps.pick.outputs.name }}
+    steps:
+      - id: pick
+        name: Pick a name
+        run: echo "name=crab" >> "$GITHUB_OUTPUT"
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [a, b, c]
+        exclude:
+          - target: b
+        include:
+          - target: a
+            extra: more
+    env:
+      LEVEL: job
+      NAME: ${{ needs.prepare.outputs.name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Check values
+        env:
+          LEVEL: step
+        run: |
+          test "$LEVEL/$NAME" = step/crab
+          test "$(cat src/value)" = value
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          case "${{ matrix.target }}" in a) test "${{ matrix.extra }}" = more;; *) test -z "${{ matrix.extra }}";; esac
+      - if: matrix.target == 'c'
+        run: exit 3
+      - if: failure()
+        run: echo "failed ${{ matrix.target }}"
+      - if: always()
+        run: echo "done ${{ matrix.target }} ${{ job.status }}"
+  call:
+    needs: prepare
+    uses: ./.github/workflows/called.yml
+    with:
+      name: ${{ needs.prepare.outputs.name }}
+      loud: true
+  skipped:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo unreachable
+  report:
+    needs: [build, call, skipped]
+    if: always() && needs.build.result == 'failure' && needs.skipped.result == 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.call.outputs.message }}"

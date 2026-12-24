@@ -1,0 +1,7 @@
+name: Lasting
+on: push
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 330 && echo lasted

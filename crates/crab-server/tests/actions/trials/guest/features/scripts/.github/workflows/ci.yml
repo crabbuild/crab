@@ -1,0 +1,54 @@
+name: scripts
+on: push
+env: {COLOR: grey}
+jobs:
+  original:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: node
+        uses: team/shared-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: echo "node $(node --version | cut -d. -f1) npm $(npm --version | cut -d. -f1) output ${{ steps.node.outputs.node-version }}"
+  own:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: first
+        uses: ./actions/track
+        with: {name: first}
+        env: {COLOR: red}
+      - id: second
+        uses: team/shared-scripts/track@v1
+        with: {name: second, unknown: 1}
+      - id: third
+        uses: ./actions/track
+        with: {name: third, exit: 3}
+        continue-on-error: true
+      - if: false
+        uses: ./actions/track
+        with: {name: skipped}
+      - run: |
+          echo "outputs ${{ steps.first.outputs.node }} ${{ steps.second.outputs.node }} ${{ steps.third.outcome }}"
+          echo "tools $(tracked-first) $(tracked-second)"
+          echo LATER=yes >> "$GITHUB_ENV"
+          echo COLOR=blue >> "$GITHUB_ENV"
+  inside:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: both
+        uses: ./actions
+      - if: always()
+        run: echo "composite ${{ steps.both.outputs.node }} ${{ steps.both.outcome }}"
+  broken:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./actions/track
+        with: {name: before}
+      - uses: ./actions/missing
+      - if: failure()
+        run: echo "saw the missing program"

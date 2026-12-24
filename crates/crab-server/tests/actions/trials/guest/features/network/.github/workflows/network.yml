@@ -1,0 +1,47 @@
+name: Network
+on:
+  push: {branches: [main]}
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    env:
+      NODE_EXTRA_CA_CERTS: ${{ github.workspace }}/ca.crt
+      CURL_CA_BUNDLE: ${{ github.workspace }}/ca.crt
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with: {node-version: 22, package-manager-cache: false}
+      - run: npm ci --no-audit --no-fund
+      - run: node -e "console.log(require('tiny'))"
+      - name: Download a large file
+        run: |
+          curl -sS -o forty https://npm.mirror.test:8443/forty
+          test "$(sha256sum forty | cut -d ' ' -f 1)" = "$(cat forty.sha256)"
+          echo "large file ok"
+      - name: Open many connections
+        run: |
+          for n in $(seq 40); do curl -sS -o "small-$n" https://npm.mirror.test:8443/small & done
+          wait
+          test "$(cat small-* | wc -l)" = 40
+          echo "many connections ok"
+      - name: Try everything else
+        run: |
+          refused() { if timeout 20 "$@" > /dev/null 2>&1; then echo "reached: $*"; exit 1; fi; }
+          refused curl -sS https://other.mirror.test:8443/small
+          refused curl -sS https://npm.mirror.test/small
+          refused curl -sS http://npm.mirror.test:8443/small
+          refused curl -sS https://github.com
+          refused curl -sS --noproxy '*' "https://$(cat address):8443/small"
+          refused curl -sS --connect-to other.mirror.test:8443:npm.mirror.test:8443 https://other.mirror.test:8443/small
+          refused git ls-remote https://github.com/actions/checkout
+          echo "nothing else is reachable"
+  local:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 > /dev/null 2>&1 &
+          sleep 1
+          curl -sS -o page http://127.0.0.1:8000/ && test -s page
+          curl -sS -o page http://localhost:8000/ && echo "local server ok"

@@ -1,0 +1,14 @@
+name: Long
+on: push
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - run: sleep 2100 && echo first done
+  second:
+    needs: first
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - run: sleep 2100 && echo second done

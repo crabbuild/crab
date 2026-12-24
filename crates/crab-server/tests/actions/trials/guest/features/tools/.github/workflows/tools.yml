@@ -1,0 +1,19 @@
+name: Tools
+on:
+  push: {branches: [main]}
+permissions:
+  contents: read
+jobs:
+  own:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with: {node-version: 22, package-manager-cache: false}
+      - run: |
+          own-tool
+          test "$(command -v own-tool):$OWN_HOME" = /opt/own/bin/own-tool:/opt/own
+          test -z "$CELLAR_NODE_ID$CLOUDFLARE_REGION"
+          touch "$HOME/mine" "$TMPDIR/mine"
+          test "$(id -u):$(id -g)" = 65534:65534
+          node --version

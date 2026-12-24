@@ -1,0 +1,10 @@
+name: Concurrency
+on: push
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 15 && echo work done

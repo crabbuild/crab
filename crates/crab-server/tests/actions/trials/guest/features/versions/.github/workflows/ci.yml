@@ -1,0 +1,21 @@
+name: Versions
+on:
+  push: {branches: [main]}
+permissions:
+  contents: read
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: {version: [20, 22]}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        env: {NODE_EXTRA_CA_CERTS: "${{ github.workspace }}/ca.crt"}
+        with:
+          node-version: ${{ matrix.version }}
+          mirror: https://npm.mirror.test:8443
+      - run: |
+          echo "${{ matrix.version }} is $(node --version | cut -d. -f1) with npm $(npm --version | cut -d. -f1)"
+          du -sm "$RUNNER_TOOL_CACHE"/node/* "$RUNNER_TEMP" | tr '\n' ' '

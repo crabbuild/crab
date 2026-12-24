@@ -1,0 +1,130 @@
+name: Wide
+on:
+  push: {branches: [main]}
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  node:
+    runs-on: ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-latest]
+        version: ${{ fromJSON('{"push":["22","22.x"],"pull_request":[">=20"]}')[github.event_name] }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.version }}
+          cache: npm
+      - run: echo "${{ matrix.version }} is $(node --version | cut -d. -f1) with npm $(npm --version | cut -d. -f1)"
+  file:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        id: node
+        with: {node-version-file: .nvmrc, registry-url: "https://registry.example.com", scope: "@team"}
+      - run: |
+          echo "the file selects ${{ steps.node.outputs.node-version }}"
+          echo "registry $(npm config get @team:registry)"
+  missing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v6
+        id: node
+        continue-on-error: true
+        with: {node-version: 20}
+      - run: echo "version 20 is a ${{ steps.node.outcome }}"
+  labels:
+    runs-on: [self-hosted, big]
+    steps:
+      - run: echo "runs on $RUNNER_OS with other labels"
+  facts:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with: {ref: "${{ github.sha }}", fetch-depth: 2}
+      - env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          REF: ${{ github.event.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          FORK: ${{ github.event.pull_request.head.repo.fork }}
+          REPO: ${{ github.event.repository.full_name }}
+        run: |
+          git symbolic-ref -q HEAD || echo "detached ok"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA" && echo "commit ok"
+          test "$REPO" = "$GITHUB_REPOSITORY" && echo "repository ok"
+          if [ "$EVENT" = push ]; then
+            test "$BEFORE $AFTER $REF" = "$(git rev-parse HEAD~1) $GITHUB_SHA refs/heads/main" && echo "push ok"
+          else
+            test "$HEAD_REPO $FORK" = "$GITHUB_REPOSITORY false" && echo "pull request ok"
+          fi
+  many:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 1 >> count
+      - run: echo 2 >> count
+      - run: echo 3 >> count
+      - run: echo 4 >> count
+      - run: echo 5 >> count
+      - run: echo 6 >> count
+      - run: echo 7 >> count
+      - run: echo 8 >> count
+      - run: echo 9 >> count
+      - run: echo 10 >> count
+      - run: echo 11 >> count
+      - run: echo 12 >> count
+      - run: echo 13 >> count
+      - run: echo 14 >> count
+      - run: echo 15 >> count
+      - run: echo 16 >> count
+      - run: echo 17 >> count
+      - run: echo 18 >> count
+      - run: echo 19 >> count
+      - run: echo 20 >> count
+      - run: echo 21 >> count
+      - run: echo 22 >> count
+      - run: echo 23 >> count
+      - run: echo 24 >> count
+      - run: echo 25 >> count
+      - run: echo 26 >> count
+      - run: echo 27 >> count
+      - run: echo 28 >> count
+      - run: echo 29 >> count
+      - run: echo 30 >> count
+      - run: echo 31 >> count
+      - run: echo 32 >> count
+      - run: echo 33 >> count
+      - run: echo 34 >> count
+      - run: echo 35 >> count
+      - run: echo 36 >> count
+      - run: echo 37 >> count
+      - run: echo 38 >> count
+      - run: echo 39 >> count
+      - run: echo 40 >> count
+      - run: echo 41 >> count
+      - run: echo 42 >> count
+      - run: echo 43 >> count
+      - run: echo 44 >> count
+      - run: echo 45 >> count
+      - run: echo 46 >> count
+      - run: echo 47 >> count
+      - run: echo "steps before this one $(wc -l < count)"
+  cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v6
+        id: same
+        with: {path: same, key: same-one}
+      - uses: actions/cache@v6
+        id: own
+        with: {path: own, key: "own-${{ github.event_name }}", restore-keys: own-}
+      - run: |
+          echo "same '${{ steps.same.outputs.cache-hit }}' from '$(cat same/from 2>/dev/null)'"
+          echo "own '${{ steps.own.outputs.cache-hit }}' from '$(cat own/from 2>/dev/null)'"
+          mkdir -p same own
+          echo "${{ github.event_name }}" | tee same/from > own/from

@@ -1,0 +1,11 @@
+name: Repositories
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 25 && echo "turn taken"

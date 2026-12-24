@@ -1,0 +1,7 @@
+name: Rotate
+on: push
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 25 && echo rotated

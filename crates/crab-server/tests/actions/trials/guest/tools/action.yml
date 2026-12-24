@@ -1,0 +1,21 @@
+inputs:
+  file:
+    required: true
+outputs:
+  text:
+    value: ${{ steps.greet.outputs.text }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 22
+    - shell: bash
+      working-directory: ${{ github.action_path }}/greet
+      run: echo "node $(node --version | cut -d. -f1) beside $(ls greet.sh)"
+    - shell: bash
+      run: echo "workspace file has $(cat "${{ inputs.file }}")"
+    - id: greet
+      uses: team/shared-tools/greet@v1
+      with:
+        name: action

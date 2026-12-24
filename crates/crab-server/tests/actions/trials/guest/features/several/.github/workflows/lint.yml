@@ -1,0 +1,17 @@
+name: Lint
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for bad values
+        run: |
+          if grep -q bad src/value; then echo "lint found bad"; exit 1; fi
+          echo "lint ok"

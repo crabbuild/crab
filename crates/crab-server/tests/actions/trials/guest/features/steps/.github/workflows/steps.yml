@@ -1,0 +1,98 @@
+name: Steps
+on: push
+jobs:
+  links:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          test -L current && test -L docs/latest && test -L dangling
+          test "$(cat current)" = first
+          test "$(cat docs/latest/note)" = note
+          test ! -e dangling
+          test -z "$(git status --porcelain)"
+          echo links ok
+      - run: test "$(cat note)" = note && echo linked directory ok
+        working-directory: docs/latest
+  noisy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo noisy start
+          seq 1 5000
+          echo noisy ok
+  flood:
+    runs-on: ubuntu-latest
+    steps:
+      - run: head -c 5000000 /dev/zero | tr '\0' 'x' | fold -w 100
+      - if: always()
+        run: echo flood cleanup
+  slow:
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 300
+        timeout-minutes: 1
+      - if: failure()
+        run: echo slow cleanup
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 1}
+      - uses: actions/setup-node@v7
+        with: {node-version: 22.x, package-manager-cache: false}
+      - run: node server.js &
+      - run: node -e 'fetch("http://127.0.0.1:8123").then(r => r.text()).then(t => console.log("server said " + t))'
+  killed:
+    runs-on: ubuntu-latest
+    steps:
+      - id: shot
+        run: kill -9 $$
+        continue-on-error: true
+      - run: test "${{ steps.shot.outcome }}/${{ steps.shot.conclusion }}" = failure/success && echo killed ok
+  commands:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "no separator" >> "$GITHUB_OUTPUT"
+      - if: always()
+        run: echo commands cleanup
+  directory:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo never
+        working-directory: missing
+      - if: always()
+        run: echo directory cleanup
+  hash:
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ hashFiles('**/package-lock.json') }}
+    steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 1}
+      - uses: actions/setup-node@v5
+        with: {node-version: 22.x, package-manager-cache: false}
+      - env:
+          DIGEST: ${{ hashFiles('**/package-lock.json') }}
+        run: node hash.js && echo hash ok
+  digest:
+    needs: hash
+    runs-on: ubuntu-latest
+    env:
+      DIGEST: ${{ needs.hash.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 1}
+      - uses: actions/setup-node@v6
+        with: {node-version: 22.x, package-manager-cache: false}
+      - run: node hash.js && echo digest ok
+  state:
+    runs-on: ubuntu-latest
+    steps:
+      - id: big
+        run: |
+          printf 'blob=%s\n' "$(head -c 7000 /dev/zero | tr '\0' a)" >> "$GITHUB_OUTPUT"
+          printf 'BLOB=%s\n' "$(head -c 7000 /dev/zero | tr '\0' b)" >> "$GITHUB_ENV"
+      - env:
+          OUTPUT: ${{ steps.big.outputs.blob }}
+        run: test ${#OUTPUT} -eq 7000 && test ${#BLOB} -eq 7000 && echo state ok

@@ -1,0 +1,10 @@
+name: Three steps
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: echo x >> count
+    - shell: bash
+      run: echo x >> count
+    - shell: bash
+      run: echo x >> count

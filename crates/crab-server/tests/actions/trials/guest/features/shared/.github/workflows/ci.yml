@@ -1,0 +1,27 @@
+on: push
+permissions:
+  contents: read
+jobs:
+  alone:
+    runs-on: ubuntu-latest
+    steps:
+      - id: greet
+        uses: team/shared-tools/greet@v1
+        with:
+          name: sandbox
+      - run: echo "output is ${{ steps.greet.outputs.text }}"
+      - run: test -z "$(ls -A)" && echo "the workspace is empty"
+  beside:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: all
+        uses: team/shared-tools@main
+        with:
+          file: src/value
+      - run: echo "nested output is ${{ steps.all.outputs.text }}"
+      - id: broken
+        uses: team/shared-tools/broken@v1
+        continue-on-error: true
+      - run: echo "broken is ${{ steps.broken.outcome }}, job is ${{ job.status }}"
+      - run: git status --short | wc -l | sed 's/^/changed files /'

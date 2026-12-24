@@ -1,0 +1,33 @@
+name: Many caches
+on:
+  push: {branches: [main]}
+permissions:
+  contents: read
+jobs:
+  caches:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v5
+        with: {path: part-0, key: part-0-v1}
+      - uses: actions/cache@v5
+        with: {path: part-1, key: part-1-v1}
+      - uses: actions/cache@v5
+        with: {path: part-2, key: part-2-v1}
+      - uses: actions/cache@v5
+        with: {path: part-3, key: part-3-v1}
+      - uses: actions/cache@v5
+        with: {path: part-4, key: part-4-v1}
+      - uses: actions/cache@v5
+        with: {path: part-5, key: part-5-v1}
+      - uses: actions/cache@v5
+        with: {path: part-6, key: part-6-v1}
+      - uses: actions/cache@v5
+        with: {path: part-7, key: part-7-v1}
+      - uses: actions/cache@v5
+        with: {path: part-8, key: part-8-v1}
+      - uses: actions/cache@v5
+        with: {path: part-9, key: part-9-v1}
+      - run: |
+          echo "found $(ls -d part-* 2>/dev/null | wc -l)"
+          for n in 0 1 2 3 4 5 6 7 8 9; do mkdir -p part-$n; echo $n > part-$n/file; done

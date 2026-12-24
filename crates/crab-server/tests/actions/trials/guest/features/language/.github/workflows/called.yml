@@ -1,0 +1,20 @@
+name: Called
+on:
+  workflow_call:
+    inputs:
+      name: {type: string, required: true}
+      loud: {type: boolean, default: false}
+    outputs:
+      message:
+        value: ${{ jobs.greet.outputs.message }}
+jobs:
+  greet:
+    runs-on: ubuntu-latest
+    outputs:
+      message: ${{ steps.say.outputs.message }}
+    steps:
+      - id: say
+        run: |
+          mark=.
+          if ${{ inputs.loud }}; then mark='!'; fi
+          echo "message=hello ${{ inputs.name }}$mark" >> "$GITHUB_OUTPUT"

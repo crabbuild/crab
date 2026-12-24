@@ -1,0 +1,22 @@
+name: Disk
+on:
+  push: {branches: [main]}
+permissions:
+  contents: read
+jobs:
+  large:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          df -m --output=size "$RUNNER_TEMP" | tail -1
+          head -c 1610612736 /dev/zero > large
+          test "$(wc -c < large)" = 1610612736 && echo "wrote 1.5 GiB"
+          rm large
+          head -c 1610612736 /dev/zero > again && echo "wrote it again"
+      - run: test "$(wc -c < again)" = 1610612736 && echo "it is still there"
+      - run: head -c 1610612736 /dev/zero > third
+      - if: failure()
+        run: |
+          rm -f again third
+          echo "cleanup after a full disk"

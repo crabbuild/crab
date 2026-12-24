@@ -1,0 +1,41 @@
+name: Setup
+description: Prepares a lane
+inputs:
+  lane:
+    description: The lane
+    required: true
+  greeting:
+    default: hello
+  shout:
+    default: 'false'
+outputs:
+  lane:
+    value: ${{ steps.pick.outputs.lane }}
+  text:
+    value: ${{ steps.nested.outputs.text }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v6
+      with: {node-version: 22, package-manager-cache: false}
+    - id: pick
+      name: Pick a lane
+      shell: bash
+      env: {FROM_STEP: "${{ inputs.greeting }}"}
+      run: |
+        test "$FROM_CALLER/$FROM_STEP" = caller/hello
+        test "$PWD" = "$GITHUB_WORKSPACE"
+        test "$GITHUB_ACTION_PATH" = "$GITHUB_WORKSPACE/.github/actions/setup"
+        test "${{ github.action_path }}" = "$GITHUB_ACTION_PATH"
+        "$GITHUB_ACTION_PATH/pick.sh" "${{ inputs.lane }}" >> "$GITHUB_OUTPUT"
+        echo FROM_ACTION=action >> "$GITHUB_ENV"
+    - id: nested
+      uses: ./.github/actions/nested
+      with:
+        text: ${{ inputs.greeting }} ${{ steps.pick.outputs.lane }}
+    - if: inputs.shout == 'true'
+      shell: bash
+      run: echo "SHOUT ${{ steps.nested.outputs.text }}"
+    - if: failure()
+      shell: bash
+      run: echo unreachable

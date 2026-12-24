@@ -1,0 +1,39 @@
+name: Context
+on: [push, pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  elsewhere:
+    if: github.repository != 'team/context'
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
+  values:
+    if: github.repository_owner == 'team' && github.head_ref != 'skip'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the standard variables
+        run: |
+          set -eu
+          # The first commit of the first pull request waits to be replaced.
+          case "$(cat note-one 2>/dev/null)" in First) sleep 90;; esac
+          test "$CI/$GITHUB_ACTIONS" = true/true
+          test "$GITHUB_REPOSITORY/$GITHUB_REPOSITORY_OWNER" = team/context/team
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              test -z "$GITHUB_HEAD_REF$GITHUB_BASE_REF"
+              test "$GITHUB_REF" = refs/heads/main
+              ;;
+            pull_request)
+              test "$GITHUB_HEAD_REF/$GITHUB_BASE_REF" = "${{ github.event.pull_request.head.ref }}/main"
+              test "$GITHUB_REF" = "refs/pull/${{ github.event.pull_request.number }}/merge"
+              ;;
+          esac
+          echo "context ok on $GITHUB_EVENT_NAME"
+      - name: Replace one default
+        env: {CI: "false"}
+        run: test "$CI" = false && echo replaced ok

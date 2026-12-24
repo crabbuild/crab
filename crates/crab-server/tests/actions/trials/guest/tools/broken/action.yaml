@@ -1,0 +1,8 @@
+runs:
+  using: composite
+  steps:
+    - run: echo "about to fail"; exit 3
+      shell: sh
+    - if: failure()
+      run: echo "the action saw its failure"
+      shell: sh

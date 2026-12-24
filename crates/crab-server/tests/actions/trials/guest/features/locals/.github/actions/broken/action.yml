@@ -1,0 +1,22 @@
+name: Broken
+outputs:
+  stage: {value: "${{ steps.first.outputs.stage }}"}
+runs:
+  using: composite
+  steps:
+    - id: first
+      shell: bash
+      run: echo stage=late >> "$GITHUB_OUTPUT"
+    - id: second
+      shell: bash
+      run: |
+        echo "about to fail"
+        exit 3
+    - shell: bash
+      run: echo unreachable
+    - if: failure()
+      shell: bash
+      run: echo "action saw ${{ steps.second.outcome }}"
+    - if: always()
+      shell: bash
+      run: echo "action cleanup"

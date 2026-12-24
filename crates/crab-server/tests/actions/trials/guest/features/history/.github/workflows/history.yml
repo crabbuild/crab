@@ -1,0 +1,43 @@
+name: History
+on:
+  push: {branches: [main]}
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  all:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - name: Look around
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test -z "$(git status --porcelain)"
+          echo "described $(git describe --tags --abbrev=0)"
+          echo "branches $(git for-each-ref --format='%(refname:short)' refs/remotes/origin | tr '\n' ' ')"
+          echo "commits $(git rev-list --count origin/main)"
+          echo "remote '$(git config remote.origin.url)'"
+      - if: github.event_name == 'push'
+        run: echo "on $(git branch --show-current)"
+      - if: github.event_name == 'pull_request'
+        run: |
+          test -z "$(git branch --show-current)"
+          echo "changed $(git diff --name-only "origin/$GITHUB_BASE_REF...HEAD" | tr '\n' ' ')"
+      - run: git fsck --full --strict && echo "history intact"
+  two:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 2}
+      - run: |
+          test "$(git rev-parse --is-shallow-repository)" = true
+          git rev-parse HEAD^1 > /dev/null
+          ! git rev-parse --quiet --verify HEAD~2
+          echo "two: $(git diff --name-only HEAD^1 | wc -l) changed"
+  one:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo "one has $(git rev-list --count HEAD)"

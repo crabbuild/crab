@@ -1,0 +1,17 @@
+name: Inputs
+on:
+  workflow_dispatch:
+    inputs:
+      target: {type: choice, options: [test, release], default: test}
+      count: {type: number, default: 2}
+      dry: {type: boolean, default: true}
+      note: {type: string, required: true}
+jobs:
+  use:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          NOTE: ${{ inputs.note }}
+        run: test "$NOTE/${{ inputs.target }}/${{ inputs.count }}/${{ inputs.dry }}" = "it's ok/release/3/false" && echo inputs ok
+      - if: inputs.dry
+        run: exit 1

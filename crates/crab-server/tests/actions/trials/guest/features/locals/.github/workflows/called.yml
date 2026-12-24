@@ -1,0 +1,16 @@
+name: Called
+on:
+  workflow_call:
+    inputs:
+      text: {type: string, required: true}
+permissions:
+  contents: read
+jobs:
+  inner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: nested
+        uses: ./.github/actions/nested
+        with: {text: "${{ inputs.text }}"}
+      - run: echo "called ${{ steps.nested.outputs.text }}"

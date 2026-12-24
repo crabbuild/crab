@@ -1,0 +1,12 @@
+name: Nested
+inputs:
+  text: {default: nothing}
+outputs:
+  text: {value: "${{ steps.say.outputs.text }}"}
+runs:
+  using: composite
+  steps:
+    - id: say
+      shell: sh
+      working-directory: src
+      run: echo "text=${{ inputs.text }} with $(cat value | wc -c) bytes" >> "$GITHUB_OUTPUT"

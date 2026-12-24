@@ -1,0 +1,35 @@
+name: Boundaries
+on: push
+jobs:
+  registry:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - run: npm ci --fetch-retries=0
+  github:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - run: node -e 'fetch("https://github.com").then(() => process.exit(0), error => { console.log("no " + error.cause.code); process.exit(1) })'
+  metadata:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - run: node -e 'fetch("http://169.254.169.254/", {signal:AbortSignal.timeout(5000)}).then(() => process.exit(0), () => { console.log("no metadata"); process.exit(1) })'
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          test "$(id -u)" != 0
+          test ! -e /var/run/docker.sock
+          ! env | grep -i -E 'aws|secret|token'
+          ! touch /usr/bin/planted
+          echo isolated
+  tool:
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker version

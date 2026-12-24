@@ -1,0 +1,13 @@
+name: Greet
+inputs:
+  name:
+    required: true
+outputs:
+  text:
+    value: ${{ steps.say.outputs.text }}
+runs:
+  using: composite
+  steps:
+    - id: say
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/greet.sh" "${{ inputs.name }}"'

@@ -1,0 +1,31 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: deps
+          key: deps-one
+      - run: |
+          echo "cache hit is '${{ steps.cache.outputs.cache-hit }}'"
+          mkdir -p deps
+          echo dependency > deps/file
+      - run: |
+          echo "value is $(cat src/value)"
+          if grep -q slow src/value; then sleep 60; fi
+          mkdir -p out
+          cp src/value out/value
+      - uses: actions/upload-artifact@v7
+        with:
+          name: value
+          path: out/value
