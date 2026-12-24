@@ -1,0 +1,14 @@
+[[members]]
+subject = "a11ce000-0000-4000-8000-000000000001"
+name = "Alice"
+access = "admin"
+
+[[members]]
+subject = "b0b00000-0000-4000-8000-000000000002"
+name = "Bob"
+access = "write"
+
+[[members]]
+subject = "c0000000-0000-4000-8000-000000000003"
+name = "Reader"
+access = "read"

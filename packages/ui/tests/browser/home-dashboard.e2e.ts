@@ -1164,3 +1164,41 @@ test("Create new menu supports issues, repositories, organizations, and reposito
     `/-/organizations/${orgId}/projects/${orgProjectCommands[0].command.id}`,
   );
 });
+
+test("local onboarding offers the first repository and follows a real catalog entry", async ({
+  page,
+}) => {
+  const repositories: { owner: string; name: string; id: string }[] = [];
+  await page.route("**/api/**", (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/api/session")
+      return route.fulfill({
+        json: { mode: "local", authenticated: true, user: null, csrf: null },
+      });
+    if (pathname === "/api/repos")
+      return route.fulfill({ json: { repositories, next: null } });
+    return route.fulfill({
+      json: { items: [], next: null, profile: null, unread: false },
+    });
+  });
+  await page.goto("/");
+  const guide = page
+    .locator("details")
+    .filter({ hasText: "Try Crab Server locally" });
+  await expect(
+    guide.getByRole("link", { name: "Create a repository" }),
+  ).toHaveAttribute("href", "/-/repositories/new");
+  repositories.push({
+    owner: "local",
+    name: "lab",
+    id: "01900000-0000-7000-8000-000000000001",
+  });
+  await page.reload();
+  await expect(guide.getByRole("link", { name: "local/lab" })).toHaveAttribute(
+    "href",
+    "/local/lab",
+  );
+  await expect(
+    guide.getByRole("link", { name: "pull request" }),
+  ).toHaveAttribute("href", "/local/lab/pulls");
+});

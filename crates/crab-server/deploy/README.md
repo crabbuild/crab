@@ -60,39 +60,71 @@ publish [evaluation images](#try-a-published-image) that are not qualified.
 
 ## Try a published image
 
-Each alpha release publishes `ghcr.io/crabbuild/crab-server`, the server with
-its web UI, for `linux/amd64` and `linux/arm64`. It is an evaluation build, so
-keep production data out of it.
+Use Docker Compose 2.30+ on Linux AMD64 or ARM64, including Docker Desktop.
+The demo uses the published `ghcr.io/crabbuild/crab-server:alpha` image,
+the embedded UI and local RustFS. It trusts local requests. Keep the port on
+loopback and use disposable data.
 
-The quickstart stack adds a bundled RustFS store and needs only Docker Compose v2.
-
-1. Download the stack and start it.
-
-   ```sh
-   curl -fsSLO https://raw.githubusercontent.com/crabbuild/crab/main/crates/crab-server/deploy/compose.quickstart.yaml
-   docker compose --file compose.quickstart.yaml up --detach --wait
-   ```
-
-2. Create a repository.
+1. From the repository root, start the demo. If port 8788 is busy, set
+   `CRAB_SERVER_PORT` first and use that port below.
 
    ```sh
-   docker compose --file compose.quickstart.yaml exec server \
-     crab-server --config /etc/crab/server.toml repository create \
-     --owner team --name project --prefix team/project
+   docker compose up -d --wait
    ```
 
-3. Clone it, then browse it at <http://127.0.0.1:8788/team/project>.
+2. Open [crab/hello](http://127.0.0.1:8788/crab/hello). Preview
+   `observations.csv`. Compare `sample` with `main`, open a pull request
+   and merge it. The CSV on `main` should now include Lagoon.
+3. Create an issue. Run `docker compose down` and repeat step 1. The issue and
+   merged change should still be there. The demo seeds once per server volume.
+
+Set `CRAB_SERVER_IMAGE` to test a specific image. The UI is embedded in the
+image. Version `2.0.0-alpha.2` predates the dashboard checklist and the
+**View file** fix. To use a [locally built image](#run-one-container-with-your-aws-bucket),
+run `CRAB_SERVER_IMAGE=crab-server:local docker compose up -d --wait`.
+
+To verify Git, Git LFS and persistence automatically, run the following from
+the repository root with Git LFS, curl, jq and uuidgen installed. It uses a
+separate project and deletes only its own test volumes.
+
+```sh
+CRAB_SERVER_IMAGE=ghcr.io/crabbuild/crab-server:alpha CRAB_SERVER_PORT=18788 \
+  crates/crab-server/deploy/smoke-quickstart.sh
+```
+
+To start **without sample data**, use the standalone stack instead. Run these
+commands in a clean directory, then select **New repository** on the dashboard
+and enable **Add README**. This example pins both the file and the image.
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/crabbuild/crab/v2.0.0-alpha.2/crates/crab-server/deploy/compose.quickstart.yaml
+export CRAB_SERVER_IMAGE=ghcr.io/crabbuild/crab-server:2.0.0-alpha.2
+docker compose -f compose.quickstart.yaml up -d --wait
+```
+
+Use the same file selection with `down` to stop a stack. **Adding `--volumes`
+permanently deletes its repositories, settings and identities.**
+
+### Test with local users
+
+The development realm uses known passwords. Never connect it to shared data
+or expose it beyond loopback. Stop the single-operator demo first. Keep the
+default project names so the two stacks use independent storage.
+
+1. From the repository root, start Keycloak, RustFS and Crab. Ports 8788 and
+   18080 must be free. The browser and issuer use these exact loopback addresses.
 
    ```sh
-   git clone http://127.0.0.1:8788/git/team/project.git
+   docker compose -f crates/crab-server/deploy/compose.users.yaml up -d --wait
    ```
 
-The stack trusts one local operator and listens on loopback only. Set
-`CRAB_SERVER_PORT` if `8788` is taken, or `CRAB_SERVER_IMAGE` to pin a version
-such as `ghcr.io/crabbuild/crab-server:2.0.0-alpha.2`.
-
-Stop it with `docker compose --file compose.quickstart.yaml down`. Adding
-`--volumes` also deletes the repositories.
+2. Open [Crab](http://127.0.0.1:8788/) in separate browser profiles.
+   Use **Continue to sign in** with the [local realm accounts](oidc/README.md#start-the-idp).
+3. Check `demo/team`. Alice administers it, Bob can push, Reader can browse and
+   open issues, and Outsider cannot see it. Try creating a label as Bob and
+   Reader. Only Bob should succeed.
+4. Stop the stack with `docker compose -f crates/crab-server/deploy/compose.users.yaml down`.
+   The volumes retain accounts, repository state and the authentication key.
 
 ## Run one container with your AWS bucket
 

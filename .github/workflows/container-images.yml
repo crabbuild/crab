@@ -123,13 +123,17 @@ jobs:
           git archive --format=tar HEAD | docker build \
             --file crates/crab-server/deploy/Dockerfile \
             --build-arg "GIT_SHA=$(git rev-parse HEAD)" \
+            --build-arg "CRAB_SERVER_VERSION=${TAG#v}" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.version=${TAG#v}" \
             --tag "$SERVER_IMAGE:${TAG#v}-$ARCH" \
             -
 
       - name: Smoke-test the quickstart
-        run: CRAB_SERVER_IMAGE="$SERVER_IMAGE:${TAG#v}-$ARCH" crates/crab-server/deploy/smoke-quickstart.sh
+        run: |
+          export CRAB_SERVER_IMAGE="$SERVER_IMAGE:${TAG#v}-$ARCH"
+          test "$(docker run --rm "$CRAB_SERVER_IMAGE" --version)" = "crab-server ${TAG#v}"
+          crates/crab-server/deploy/smoke-quickstart.sh
 
       - name: Reject fixable high-severity image vulnerabilities
         run: |

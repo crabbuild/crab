@@ -211,6 +211,14 @@ export function HomeDashboard({
                 importHref={importHref}
               />
               {compact && topRepositories}
+              {session.mode === "local" &&
+                context.kind === "personal" &&
+                repositoryCatalog.data &&
+                !repositoryCatalog.error && (
+                  <LocalGuide
+                    repo={repositories.find((repo) => !repo.archived)}
+                  />
+                )}
               <HomeWorkSection kind="pull" scopeOwner={scopeOwner} />
               <HomeWorkSection kind="issue" scopeOwner={scopeOwner} />
             </>
@@ -225,6 +233,66 @@ export function HomeDashboard({
         <HomeRail organizations={organizations} />
       </div>
     </div>
+  );
+}
+
+function LocalGuide({ repo }: { repo?: Repository }) {
+  return (
+    <details
+      open
+      className="rounded-lg border border-border bg-card p-4 text-sm"
+    >
+      <summary className="cursor-pointer font-semibold">
+        Try Crab Server locally
+      </summary>
+      <p className="mt-2 text-muted-foreground">
+        This server trusts local requests. Keep it on loopback and use test
+        data.
+      </p>
+      <ol className="mt-3 list-decimal space-y-2 pl-5 marker:text-muted-foreground [&_a]:underline">
+        <li>
+          {repo ? (
+            <>
+              Open{" "}
+              <Link href={repoHref(repo)}>
+                {repo.owner}/{repo.name}
+              </Link>{" "}
+              or{" "}
+            </>
+          ) : null}
+          <Link href="/-/repositories/new">
+            {repo ? "create another repository" : "Create a repository"}
+          </Link>{" "}
+          with <strong>Add README</strong> enabled.
+        </li>
+        <li>
+          Use <strong>Code</strong> to clone it. Push a change on a new branch
+          and check the commit in History.
+        </li>
+        <li>
+          Track a file with Git LFS. Push it, then compare the downloaded file
+          with the original in a fresh clone.
+        </li>
+        <li>
+          {repo ? (
+            <>
+              Open an{" "}
+              <Link href={repoHref(repo, { view: "issues" })}>issue</Link> and
+              review a{" "}
+              <Link href={repoHref(repo, { view: "pulls" })}>pull request</Link>
+              .
+            </>
+          ) : (
+            "Open an issue and review a pull request."
+          )}{" "}
+          Merge the branch and pull the change locally.
+        </li>
+        <li>
+          Restart the server with the same storage. Check the issue and commit
+          again.
+        </li>
+      </ol>
+    </details>
   );
 }
 

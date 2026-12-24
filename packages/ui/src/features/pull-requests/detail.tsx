@@ -119,8 +119,6 @@ function PublicPullFiles({
     <ChangeComparison
       state={comparison}
       repo={repo}
-      base={comparison.data?.base}
-      rev={comparison.data?.commit ?? ""}
       theme={theme}
       codeThemes={codeThemes}
       fullScreen

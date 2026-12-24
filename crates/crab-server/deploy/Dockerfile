@@ -23,6 +23,7 @@ COPY packages/ui/src/ packages/ui/src/
 COPY packages/web/crab.optimized.svg packages/web/crab.optimized.svg
 COPY --from=frontend /build/packages/ui/dist/ packages/ui/dist/
 ARG GIT_SHA=unknown
+ARG CRAB_SERVER_VERSION
 ARG TARGETARCH
 # Separate compiler processes exceed small builders' memory when pipelined.
 # Private caches preserve dependencies without sharing concurrent Cargo writers.

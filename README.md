@@ -29,24 +29,23 @@ Developers use familiar clients without needing bucket credentials or the Crab C
 
 ## Try Crab Server locally
 
-Run this from the repository root with Docker Compose v2. The stack builds the
-server, starts a local RustFS object store, and creates a demo repository.
+From the repository root, use Docker Compose 2.30+ to start the published
+evaluation image, its web UI and a private RustFS store. Keep this
+single-operator demo on loopback and use test data only.
 
 ```sh
-docker compose --file crates/crab-server/deploy/compose.yaml up --detach --build --wait
-git -c protocol.version=2 clone http://127.0.0.1:8788/git/crab/hello.git
+docker compose up -d --wait
 ```
 
-Open [crab/hello](http://127.0.0.1:8788/crab/hello) in the browser.
-The [local Compose guide](crates/crab-server/deploy/README.md#start-locally-with-docker-compose)
-covers configuration and shutdown.
+Open [crab/hello](http://127.0.0.1:8788/crab/hello). Preview
+`observations.csv`, then compare `sample` with `main` to open a pull request.
+`docker compose down` keeps your work.
 
-This demo trusts the local operator. For a team deployment, start with
-[sign-in](crates/crab-server/docs/sign-in.md) and the
-[deployment guide](crates/crab-server/deploy/README.md).
-**Qualified server releases remain blocked** pending
-[native Cellar qualification](crates/crab-server/CELLAR.md). To evaluate without
-a source build, [try a published alpha image](crates/crab-server/deploy/README.md#try-a-published-image).
+The [quickstart guide](crates/crab-server/deploy/README.md#try-a-published-image)
+covers an empty stack, [local test users](crates/crab-server/deploy/README.md#test-with-local-users)
+and verification. For a team, configure [sign-in](crates/crab-server/docs/sign-in.md)
+and follow the [deployment guide](crates/crab-server/deploy/README.md).
+Qualified releases await [native Cellar qualification](crates/crab-server/CELLAR.md).
 
 ## Work with your existing tools
 

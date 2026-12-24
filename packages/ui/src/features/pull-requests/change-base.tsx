@@ -164,8 +164,6 @@ export function ChangeBase({
               idPrefix="base-preview-"
               state={comparison}
               repo={headRepo}
-              rev={preview?.commit ?? pull.head_ref}
-              base={preview?.base}
               theme={theme}
               codeThemes={codeThemes}
             />
