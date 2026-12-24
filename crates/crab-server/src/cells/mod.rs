@@ -1,5 +1,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Version of the Cellar runtime this server links, as reported to operators.
+/// Keep it in step with the `cellar-main` pin in the workspace manifest.
+pub const CELLAR_VERSION: &str = "0.4.0";
+
 mod address;
 pub(crate) use address::Address;
 pub(crate) mod application;

@@ -32,6 +32,7 @@ mod transfer_admission;
 mod ui_build_tests;
 
 pub use billing::BillingConfig;
+pub use cells::CELLAR_VERSION;
 pub use cells::directory::DirectoryState;
 pub use cells::organization::membership::OrganizationMembershipState;
 pub use cells::organization::teams::OrganizationTeamState;
@@ -39,7 +40,6 @@ pub use cells::repository::collaboration::lifecycle::LifecycleStatus;
 pub use cells::repository::search::index::{
     RebuildSearchInput, SearchIndexPhase, SearchIndexProgress, SearchIndexStatus,
 };
-pub use cells::runtime::CELLAR_VERSION;
 pub use config::{
     AuthProvider, BranchProtection, BuildkiteBinding, BuildkiteJob, CellDurabilityMode,
     CellsConfig, Config, DownloadConfig, ExternalBinding, ExternalJob, GitHubActionsBinding,

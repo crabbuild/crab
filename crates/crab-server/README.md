@@ -72,6 +72,7 @@ Pick the start that fits:
 
 | Goal | Path |
 | --- | --- |
+| Try a published alpha image | [Quickstart stack](deploy/README.md#try-a-published-image) |
 | Try it locally in one command | Docker Compose, below |
 | Set up your own single-host Git server and first organization | [Guided Docker setup](deploy/README.md#set-up-your-own-server-on-one-host) |
 | Run one private container with your S3 bucket | [Single-container quick start](deploy/README.md#run-one-container-with-your-aws-bucket) |

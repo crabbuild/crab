@@ -496,5 +496,20 @@ pub fn resolve_crab_bin() -> std::path::PathBuf {
 }
 
 #[cfg(test)]
+pub(crate) fn test_exit_status(code: u8) -> ExitStatus {
+    // Unix stores an exit code in wait-status bits; Windows stores the code directly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(i32::from(code) << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(u32::from(code))
+    }
+}
+
+#[cfg(test)]
 #[path = "shellout_tests.rs"]
 mod tests;

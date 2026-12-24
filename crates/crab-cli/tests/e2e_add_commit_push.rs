@@ -784,3 +784,52 @@ fn committed_recipe_on_another_branch_survives_skip_then_git_add_until_first_pus
         &[(&first_pointer, &first), (&second_pointer, &second)],
     );
 }
+
+// Git keeps its filter process running while `stash` runs `update-index`, whose
+// own filter cleans the same file and needs the staging lock the first one took.
+#[cfg(unix)]
+#[test]
+fn git_stash_does_not_wait_for_a_lock_its_own_filter_holds() {
+    use std::os::unix::process::CommandExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache_dir = tmp.path().join("cache");
+    let _cache_guard = CacheEnvGuard::new(&cache_dir);
+    init_repo(&repo).expect("init repo");
+    configure_crab_filter(&repo).expect("configure filter");
+    commit_crab_attributes(&repo);
+    std::fs::write(repo.join("model.bin"), deterministic_content(256 * 1024)).expect("write");
+    require_git_ok(&repo, &["add", "model.bin"]).expect("git add");
+    require_git_ok(&repo, &["commit", "-qm", "add model"]).expect("commit");
+    // Same size, so Git has to run the filter itself to see that the file changed.
+    let mut changed = deterministic_content(256 * 1024);
+    changed.reverse();
+    std::fs::write(repo.join("model.bin"), changed).expect("modify");
+
+    let mut stash = Command::new("git")
+        .args(["stash", "push", "--quiet"])
+        .current_dir(&repo)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .process_group(0)
+        .spawn()
+        .expect("spawn git stash");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = stash.try_wait().expect("poll git stash") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", stash.id())])
+                .status();
+            panic!("git stash is still waiting on the staging lock");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+
+    assert!(status.success(), "git stash failed: {status}");
+    let status = require_git_ok(&repo, &["status", "--porcelain", "model.bin"]).expect("status");
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+}

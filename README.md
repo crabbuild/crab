@@ -44,8 +44,9 @@ covers configuration and shutdown.
 This demo trusts the local operator. For a team deployment, start with
 [sign-in](crates/crab-server/docs/sign-in.md) and the
 [deployment guide](crates/crab-server/deploy/README.md).
-**Server image publication remains blocked** pending
-[native Cellar qualification](crates/crab-server/CELLAR.md).
+**Qualified server releases remain blocked** pending
+[native Cellar qualification](crates/crab-server/CELLAR.md). To evaluate without
+a source build, [try a published alpha image](crates/crab-server/deploy/README.md#try-a-published-image).
 
 ## Work with your existing tools
 

@@ -50,6 +50,42 @@ fn local_options(skip_smudge: bool) -> LfsInstallOptions {
 }
 
 #[test]
+fn configured_filters_launch_the_exact_executable_through_git() {
+    let dir = temp_git_repo();
+    let executable = dir.path().join("filter with 'quotes'.sh");
+    fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for (skip, expected) in [
+        (false, "lfs\nfilter-process\n"),
+        (true, "lfs\nfilter-process\n--skip\n"),
+    ] {
+        let values = lfs_filter_config(executable.to_str().unwrap(), skip);
+        let (_, command) = values
+            .iter()
+            .find(|(key, _)| *key == "filter.lfs.process")
+            .unwrap();
+        // Git uses its POSIX shell for filter commands, including on Windows.
+        // A shell alias exercises that same parser without faking argv splitting.
+        let alias = format!("alias.crab-filter-proof=!{command}");
+        let output = Command::new("git")
+            .args(["-c", &alias, "crab-filter-proof"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            (output.status.success(), output.stdout),
+            (true, expected.as_bytes().to_vec()),
+            "{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+#[test]
 fn install_sets_lfs_transfer_agent_config() {
     let dir = temp_git_repo();
     run_lfs_install_in(dir.path(), local_options(false)).unwrap();

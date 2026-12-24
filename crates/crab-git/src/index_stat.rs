@@ -62,7 +62,7 @@ fn git_index_size(len: u64) -> u32 {
     }
 }
 
-/// Refresh only verified paths, preserving object IDs, modes and sibling entries.
+/// Refresh verified paths, preserving object IDs, modes and sibling staging.
 ///
 /// Callers must retain the stat captured during verification, rather than
 /// capturing a later external edit. Paths are worktree-relative. A changed
@@ -82,6 +82,7 @@ pub fn refresh(root: &Path, updates: &[IndexStatUpdate]) -> Result<usize> {
     let mut index = repo
         .open_index()
         .map_err(|error| operation("read Git index stat cache", error))?;
+    let timestamp = index.timestamp();
     let updates: HashMap<_, _> = updates
         .iter()
         .map(|update| (path_bytes(&update.path), update))
@@ -95,6 +96,12 @@ pub fn refresh(root: &Path, updates: &[IndexStatUpdate]) -> Result<usize> {
             )
         {
             continue;
+        }
+        // Rewriting advances the index timestamp. Unverified entries that alias
+        // its old timestamp must retain Git's zero-size dirty-check marker, or
+        // same-size sibling edits can become falsely clean after publication.
+        if entry.stat.is_racy(timestamp, Default::default()) {
+            entry.stat.size = 0;
         }
         let Some(update) = updates.get(path.as_bytes()) else {
             continue;

@@ -57,7 +57,7 @@ async fn wait_for_receive(data: &Path, prefix: &[u8]) {
                     continue;
                 };
                 for transfer in transfers {
-                    let file = transfer.unwrap().path().join("receive");
+                    let file = transfer.unwrap().path();
                     if std::fs::read(file).is_ok_and(|body| body == prefix) {
                         return;
                     }

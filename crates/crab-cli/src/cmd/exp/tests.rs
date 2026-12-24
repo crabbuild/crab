@@ -1890,6 +1890,58 @@ async fn push_pull_round_trips_checkpoint_lineage_and_objects() {
 }
 
 #[tokio::test]
+async fn exp_pull_uses_primary_when_saved_replica_has_only_metadata() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let primary = Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let replica = Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let prefix = "team/experiments";
+    let id = ExperimentId::new_v7();
+    let mut metadata = test_exp_metadata(id, &"a".repeat(40));
+    metadata.status = "saved".to_owned();
+    write_local_metadata(root, &metadata).unwrap();
+    let snapshot = workspace_dir_path(root, &id);
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::write(snapshot.join("result.txt"), b"captured bytes").unwrap();
+    fs::write(
+        workspace_manifest_path(root, &id),
+        serde_json::to_vec(&ExpWorkspaceManifest {
+            deleted: Vec::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    push_experiments_to_remote(
+        &primary,
+        prefix,
+        root,
+        &[id],
+        false,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    write_remote_metadata_for_test(&replica, prefix, &metadata).await;
+    remove_experiment_files(root, &id).unwrap();
+
+    let remote = ExperimentRemote {
+        store: replica,
+        prefix: prefix.to_owned(),
+        primary_fallback: Some(ExperimentPrimaryFallback {
+            store: primary,
+            prefix: prefix.to_owned(),
+        }),
+    };
+    pull_experiments_from_remote(&remote, root, &[id], false)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(workspace_dir_path(root, &id).join("result.txt")).unwrap(),
+        b"captured bytes"
+    );
+}
+
+#[tokio::test]
 async fn exp_pull_uses_primary_fallback_after_selected_replica_miss() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_root = tmp.path();

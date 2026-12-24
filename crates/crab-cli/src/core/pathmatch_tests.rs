@@ -75,3 +75,22 @@ fn pathspec_magic_exclude_is_respected() {
     assert!(f.matches("model.bin"));
     assert!(!f.matches("build.tmp"));
 }
+
+#[test]
+fn current_directory_specs_match_every_path() {
+    for spec in [".", "./"] {
+        let f = build_filter(&[s(spec)], &[]).unwrap();
+        assert!(f.matches("model.bin"), "{spec} must match a root file");
+        assert!(
+            f.matches("models/v1/model.bin"),
+            "{spec} must match nested files"
+        );
+    }
+}
+
+#[test]
+fn current_directory_spec_composes_with_excludes() {
+    let f = build_filter(&[s("."), s(":(exclude)*.tmp")], &[]).unwrap();
+    assert!(f.matches("model.bin"));
+    assert!(!f.matches("scratch.tmp"));
+}

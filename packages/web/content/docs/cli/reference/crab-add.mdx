@@ -110,6 +110,7 @@ modified.
 
 - `*.bin` — matches files ending in `.bin` anywhere in the tree
 - `models/**` — matches every path under `models/`
+- `.` — the current directory, as in git; other patterns are relative to the repository root
 - `:(exclude)*.tmp` — excludes `.tmp` files from the result
 - `:(glob)models/**.bin` — force glob semantics
 - `:(icase)README.md` — case-insensitive match

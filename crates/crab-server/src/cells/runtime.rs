@@ -24,9 +24,6 @@ use super::{
 };
 use crate::{CellDurabilityMode, Config};
 
-/// Published Cellar release this server embeds, as reported to operators.
-pub const CELLAR_VERSION: &str = "0.4.0";
-
 pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(crate) struct RunningCells {
@@ -739,7 +736,8 @@ mod transport_tests {
     fn the_reported_runtime_version_is_the_workspace_pin() {
         let manifest = include_str!("../../../../Cargo.toml");
         assert!(manifest.contains(&format!(
-            r#"cellar = {{ package = "cellar-main", version = "={CELLAR_VERSION}" }}"#
+            r#"cellar = {{ package = "cellar-main", version = "={}" }}"#,
+            crate::CELLAR_VERSION
         )));
     }
 
