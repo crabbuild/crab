@@ -23,13 +23,8 @@ function collect(step, ttl = 60000, following = [], source, file_scope, prelude 
             fs.writeFileSync(slot("step-" + (i + 1)), JSON.stringify(instruction) + "\n");
         }
         if (source) {
-            const { pack, commit } = source;
-            const chunk = 128 * 1024;
-            for (let i = 0; i < pack.length; i += chunk) {
-                fs.writeFileSync(slot("pack-" + (i / chunk)), pack.subarray(i, i + chunk));
-            }
-            source = { commit, chunks: Math.ceil(pack.length / chunk),
-                sha256: source.sha256 ?? createHash("sha256").update(pack).digest("hex") };
+            fs.writeFileSync(join(dir, "source.pack"), source.pack);
+            source = { commit: source.commit };
         }
         const first = { step, file_scope, id: step?.id, count: following.length + 1,
             github_env: { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
@@ -811,7 +806,7 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
             'test "$(cat file-999)" = 999',
             'test "$(cat file-2599)" = 2599',
             'test "$(wc -c < compressible)" -eq 13631488',
-            `test ! -e "${inbox}pack-0"`,
+            'test ! -e "$TMPDIR/source.pack"',
             'test -z "$(git status --porcelain)"',
             'test "$(git rev-list --count HEAD)" = 1',
             'test -z "$(git remote)"',
@@ -834,12 +829,18 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         assert.equal(restored.failed, false);
         assert.equal(restored.steps.source.outputs.commit, commit);
         assert.deepEqual(restored.files, { "project/src/payload": page.files.payload });
-        const corrupt = collect(checkout, 60000, [], { commit, pack, sha256: "0".repeat(64) });
-        assert.equal(corrupt.status, 1);
-        assert.equal(corrupt.stdout, "");
-        const wrong = last(collect(checkout, 60000, [], { commit: "a".repeat(40), pack }));
-        assert.equal(wrong.steps.source.outcome, "failure");
-        assert.equal(wrong.log.notice, "checkout");
+        const damaged = Buffer.from(pack);
+        damaged[pack.length >> 1] ^= 1;
+        const full = "const fs = require('node:fs'); fs.statfsSync = () => ({ bavail: 0 });";
+        for (const [source, prelude, notice] of [
+            [{ commit, pack: damaged }, "", "checkout"],
+            [{ commit: "a".repeat(40), pack }, "", "checkout"],
+            [{ commit: "a".repeat(40), pack }, full, "disk"],
+        ]) {
+            const failed = last(collect(checkout, 60000, [], source, undefined, prelude));
+            assert.equal(failed.steps.source.outcome, "failure");
+            assert.equal(failed.log.notice, notice);
+        }
     } finally {
         fs.rmSync(cwd, { recursive: true, force: true });
     }

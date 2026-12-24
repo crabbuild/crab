@@ -1,26 +1,51 @@
 //! The container owner enforces the committed lease even if the guest stops responding.
 use super::{
-    Error, Result, loaded,
+    Error, Result,
+    checkout::{self, Delivery, Source},
+    loaded,
     network::{self, Endpoint},
     sandbox::CLASS,
     unix_now_ms,
 };
+use crate::server::Server;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::BytesMut;
 use cellar::sdk::{
     Context, HandlerFuture,
     containers::{SandboxExecutor, SandboxFailure, SandboxFailureKind},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, MutexGuard, OnceLock, PoisonError, Weak},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
     process::{ChildStdin, Command},
     sync::{Mutex, oneshot},
     task::{AbortHandle, Id, JoinHandle},
     time::Instant,
 };
-use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tokio_util::{
+    codec::{FramedRead, LengthDelimitedCodec},
+    io::StreamReader,
+    sync::CancellationToken,
+    task::AbortOnDropHandle,
+};
+
+// A request to a sandbox delays the next one, also the one that cancels its job.
+const SOURCE_WAIT: Duration = Duration::from_secs(2);
+// Each attempt reads the whole commit again.
+const SOURCE_RETRY: Duration = Duration::from_secs(5);
+
+// The commits that sandboxes wait for or have. None says that it failed.
+type Sources = BTreeMap<String, Shared<BoxFuture<'static, Option<Delivery>>>>;
 
 fn engine() -> Result<reqwest::Client> {
     let client = reqwest::Client::builder()
@@ -149,6 +174,8 @@ pub(super) struct Watchdog {
     fence: String,
     platform: &'static str,
     slots: u8,
+    server: Arc<OnceLock<Weak<Server>>>,
+    sources: std::sync::Mutex<Sources>,
     timers: Mutex<BTreeMap<String, Timer>>,
     // Dropping a sender lets Cellar unload the Cell of that sandbox.
     held: Mutex<BTreeMap<String, oneshot::Sender<()>>>,
@@ -202,6 +229,7 @@ impl Watchdog {
         fence: &str,
         platform: &'static str,
         slots: u8,
+        server: Arc<OnceLock<Weak<Server>>>,
         closing: CancellationToken,
     ) -> Result<Arc<Self>> {
         let digest = super::sandbox::configuration();
@@ -216,6 +244,8 @@ impl Watchdog {
             fence: fence.to_owned(),
             platform,
             slots,
+            server,
+            sources: Default::default(),
             timers: Default::default(),
             held: Default::default(),
             closing,
@@ -270,6 +300,52 @@ impl Watchdog {
         let id = rows[0]["Id"].as_str().ok_or(Error::RequestConflict)?;
         let url = format!("http://localhost/containers/{id}/json");
         Ok(inspect(self.docker.get(url)).await?["State"]["OOMKilled"] == true)
+    }
+
+    fn sources(&self) -> MutexGuard<'_, Sources> {
+        self.sources.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // A large commit takes longer than one request, so the job asks again.
+    async fn source(self: &Arc<Self>, scope: &str, ticket: &[u8]) -> Result<Delivery> {
+        let source = Source::verify(ticket, scope, &self.key)?;
+        let start = || {
+            let (host, scope) = (self.clone(), scope.to_owned());
+            let work = AbortOnDropHandle::new(tokio::spawn(async move {
+                match Box::pin(host.deliver(&scope, &source)).await {
+                    Ok(delivery) => Some(delivery),
+                    Err(error) => {
+                        tracing::warn!(%scope, ?error, "Actions commit not delivered");
+                        tokio::time::sleep(SOURCE_RETRY).await;
+                        None
+                    }
+                }
+            }));
+            work.map(|found| found.ok().flatten()).boxed().shared()
+        };
+        let work = self
+            .sources()
+            .entry(scope.to_owned())
+            .or_insert_with(start)
+            .clone();
+        match tokio::time::timeout(SOURCE_WAIT, work).await {
+            Ok(Some(delivery)) => return Ok(delivery),
+            Ok(None) => drop(self.sources().remove(scope)),
+            Err(_) => {}
+        }
+        Ok(Delivery::Pending)
+    }
+
+    async fn deliver(&self, scope: &str, source: &Source) -> Result<Delivery> {
+        let server = self.server.get().and_then(Weak::upgrade);
+        let server = server.ok_or(Error::Unavailable)?;
+        let pack = match source.pack(&server).await {
+            Err(Error::Invalid(reason)) => return Ok(Delivery::Refused(reason.into())),
+            pack => pack?,
+        };
+        let rows = self.containers(scope, false).await?;
+        let id = target(&rows, scope, &self.image)?;
+        checkout::write(&self.docker, &id, pack.path(), pack.size()).await
     }
 
     async fn arm(self: &Arc<Self>, scope: &str, ticket: &[u8]) -> Result<()> {
@@ -424,6 +500,48 @@ pub(super) async fn inspect(request: reqwest::RequestBuilder) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// The input and output of a command in a container.
+pub(super) struct Exec {
+    pub input: WriteHalf<reqwest::Upgraded>,
+    // Docker names the stream and length of each piece of output before it.
+    pub output:
+        StreamReader<FramedRead<ReadHalf<reqwest::Upgraded>, LengthDelimitedCodec>, BytesMut>,
+}
+
+/// Runs a command in a container. It ends with its input or with its container.
+pub(super) async fn attach(
+    docker: &reqwest::Client,
+    container: &str,
+    user: &str,
+    command: Value,
+) -> Result<Exec> {
+    let post = |path: String, body: Value| {
+        docker
+            .post(format!("http://localhost/{path}"))
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+    };
+    let options = json!({"AttachStdin":true,"AttachStdout":true,"User":user,"Cmd":command});
+    let exec = inspect(post(format!("containers/{container}/exec"), options)).await?;
+    let id = exec["Id"].as_str().ok_or(Error::Unavailable)?;
+    let started = post(format!("exec/{id}/start"), json!({"Detach":false}))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "tcp")
+        .send()
+        .await
+        .map_err(Error::sdk)?;
+    let stream = started.upgrade().await.map_err(Error::sdk)?;
+    let (output, input) = tokio::io::split(stream);
+    let frames = LengthDelimitedCodec::builder()
+        .length_field_offset(4)
+        .length_field_length(4)
+        .new_read(output);
+    Ok(Exec {
+        input,
+        output: StreamReader::new(frames),
+    })
+}
+
 fn target(rows: &Value, scope: &str, image: &str) -> Result<String> {
     let Some([row]) = rows.as_array().map(Vec::as_slice) else {
         return Err(Error::RequestConflict);
@@ -479,13 +597,24 @@ impl SandboxExecutor for Watchdog {
                 .into());
             }
             // The parent routes through Cellar so this runs on the child host.
-            // Only the fixed lease writer carries an executor-signed deadline.
+            // Only the fixed writer carries what the executor signed for it.
             let cmd = &input["options"]["cmd"];
-            let arm =
-                operation == "container.exec_output" && cmd[5] == super::executor::slot("lease");
-            if arm {
-                let scope = &context.identity().ok_or(Error::RequestConflict)?.scope;
-                let ticket = STANDARD.decode(cmd[6].as_str().ok_or(Error::RequestConflict)?)?;
+            let ticket = |name| {
+                let slot = super::executor::slot(name);
+                (operation == "container.exec_output" && cmd[5] == slot)
+                    .then(|| STANDARD.decode(cmd[6].as_str().unwrap_or_default()))
+                    .transpose()
+            };
+            let scope = context.identity().map(|identity| identity.scope.as_str());
+            if let Some(ticket) = ticket("source")? {
+                let scope = scope.ok_or(Error::RequestConflict)?;
+                let source = self.source(scope, &ticket).await?;
+                return Ok(json!({"exit_code":0,"source":source}));
+            }
+            let ticket = ticket("lease")?;
+            let arm = ticket.is_some();
+            if let Some(ticket) = ticket {
+                let scope = scope.ok_or(Error::RequestConflict)?;
                 self.arm(scope, &ticket).await?;
             }
             // A caller can disconnect during the start, so hold the Cell first.
@@ -497,6 +626,7 @@ impl SandboxExecutor for Watchdog {
             if destroy && let Some(identity) = context.identity() {
                 // Cellar erases the Cell after this event.
                 self.held.lock().await.remove(&identity.scope);
+                drop(self.sources().remove(&identity.scope));
                 // Cellar persists Deleting before invoking the child host. Fence
                 // renewals here even if the earlier managed cancel lost its reply.
                 let mut timers = self.timers.lock().await;

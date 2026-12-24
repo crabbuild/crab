@@ -290,7 +290,7 @@ fn policies(approvals: &[Approval]) -> BTreeMap<Uuid, Policy> {
 pub(crate) struct Enrollment {
     // The server owns the Cell node. A strong reference here would keep
     // both alive during shutdown. Until installation checkout fails closed.
-    pub server: std::sync::OnceLock<std::sync::Weak<crate::server::Server>>,
+    pub server: Arc<std::sync::OnceLock<std::sync::Weak<crate::server::Server>>>,
     approvals: Vec<Approval>,
     /// What starts runs of a repository without a request.
     pub policies: BTreeMap<Uuid, Policy>,
@@ -508,6 +508,7 @@ impl Enrollment {
             &self.fence_image,
             architecture()?,
             self.slots(),
+            self.server.clone(),
             self.closing.clone(),
         )
         .await?;

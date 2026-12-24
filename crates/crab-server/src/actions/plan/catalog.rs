@@ -46,7 +46,7 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
                 include_str!("artifact.rs"),
                 include_str!("cache.rs"),
                 include_str!("../../cells/repository/actions/cache.rs"),
-                include_str!("../../cells/application/checkout.rs"),
+                include_str!("../../cells/checkout.rs"),
                 include_str!("../../cells/application/artifact_transfer.rs"),
                 include_str!("../../cells/application/artifact.cjs"),
                 include_str!("../../cells/shell.cjs"),

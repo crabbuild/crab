@@ -10,7 +10,7 @@ use crate::{
         action_artifacts::{self, Artifact, MAX_CONTENT},
         action_logs::Notice,
         enrollment::Enrollment,
-        executor::{self, PACK_CHUNK_BYTES},
+        executor::{self, CHUNK_BYTES},
         repository::actions::{
             cache,
             permits::{Evidence, ExecutorPermit},
@@ -345,7 +345,7 @@ impl Transfer<'_> {
         } else {
             files
         };
-        for (i, block) in body.chunks(PACK_CHUNK_BYTES).enumerate() {
+        for (i, block) in body.chunks(CHUNK_BYTES).enumerate() {
             if i.is_multiple_of(8) {
                 self.check(i != 0).await?;
             }
@@ -355,7 +355,7 @@ impl Transfer<'_> {
                 .map_err(Error::sdk)?;
         }
         Ok(
-            json!({"files":files,"sha256":found.sha256,"chunks":body.len().div_ceil(PACK_CHUNK_BYTES),"root":root,"destination":destination}),
+            json!({"files":files,"sha256":found.sha256,"chunks":body.len().div_ceil(CHUNK_BYTES),"root":root,"destination":destination}),
         )
     }
 

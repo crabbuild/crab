@@ -3,6 +3,7 @@ use super::*;
 use crate::actions::plan::{Observation, Outcome};
 use crate::cells::{
     action_logs::{self, Record},
+    checkout::{Delivery, Source},
     enrollment::Enrollment,
     executor::{self, End},
     repository::actions::{
@@ -15,7 +16,6 @@ use cellar::sdk::containers::{SandboxAllocationState, SandboxFailure, SandboxFai
 use ed25519_dalek::Signer;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 
 // The runner itself looks for its next step ten times per second.
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
@@ -126,62 +126,34 @@ async fn heartbeat(
     Ok(true)
 }
 
-async fn stage_checkout(
+// The host of the sandbox builds the pack and writes it there. It answers at
+// once, so a large commit takes several looks.
+async fn source(
     context: &Context,
     host: &Enrollment,
     permit: &ExecutorPermit,
-    mut lease: Lease,
-    pack: crab_remote_git::GeneratedPack,
-) -> Result<(Value, Lease)> {
+    lease: Lease,
+) -> Result<Delivery> {
     let Evidence::Catalog(child) = &permit.evidence else {
         return Err(Error::RequestConflict);
     };
-    let assignment = &permit.assignment;
-    let mut file = tokio::fs::File::open(pack.path())
+    let ticket = Source::of(&permit.assignment.run).ticket(&child.execution_scope, &host.key)?;
+    let mut answer = executor::publish(context, child, "source", &ticket)
         .await
         .map_err(Error::sdk)?;
-    let mut buffer = vec![0; executor::PACK_CHUNK_BYTES];
-    let mut digest = Sha256::new();
-    let mut remaining = pack.size();
-    let mut chunks = 0_usize;
-    while remaining > 0 {
-        // Bound unobserved revocation to eight writes. Until submit, the
-        // trusted writer can replace a numbered slot after an uncertain reply.
-        if chunks.is_multiple_of(8)
-            && authority(context, assignment).await? != Some((permit.evidence.clone(), lease))
-        {
-            return Err(Error::RequestConflict);
-        }
-        let size = remaining.min(buffer.len() as u64) as usize;
-        let bytes = &mut buffer[..size];
-        file.read_exact(bytes).await.map_err(Error::sdk)?;
-        if lease.until <= unix_now_ms()? {
-            return Err(Error::RequestConflict);
-        }
-        executor::publish(context, child, &format!("pack-{chunks}"), bytes)
-            .await
-            .map_err(Error::sdk)?;
-        digest.update(bytes);
-        remaining -= size as u64;
-        chunks += 1;
-        // Renew only after a confirmed write. The durable sequence limits
-        // retries across owner loss. No workload can run until the host arms.
-        if lease.sequence < 4
-            && lease.until < lease.deadline
-            && lease.until <= unix_now_ms()? + LEASE_MS / 2
-        {
-            lease.until = report(context, host, permit, lease, None, Vec::new())
-                .await?
-                .ok_or(Error::RequestConflict)?;
-            lease.sequence += 1;
-        }
+    let delivery = serde_json::from_value(answer["source"].take())?;
+    // The durable sequence limits the time for a commit, also across owner
+    // loss. No workload can run until the host arms.
+    if delivery == Delivery::Pending
+        && lease.sequence < 4
+        && lease.until < lease.deadline
+        && lease.until <= unix_now_ms()? + LEASE_MS / 2
+    {
+        report(context, host, permit, lease, None, Vec::new())
+            .await?
+            .ok_or(Error::RequestConflict)?;
     }
-    let source = serde_json::json!({
-        "commit": assignment.run.commit,
-        "chunks": chunks,
-        "sha256": format!("{:x}", digest.finalize()),
-    });
-    Ok((source, lease))
+    Ok(delivery)
 }
 
 // The durable frame checkpoint survives a lost PUT reply. Sync the exact
@@ -566,29 +538,14 @@ async fn advance(
         .is_some_and(|s| s.starts_with("actions/checkout@"))
         && launch == executor::Launch::Prepare
     {
-        let server = host
-            .server
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or(Error::Unavailable)?;
-        match checkout::pack(&server, run).await {
-            Ok(pack) => {
-                let staged = stage_checkout(context, host, &permit, lease, pack);
-                let (source, renewed) = Box::pin(staged).await?;
-                step["source"] = source;
-                lease = renewed;
-            }
+        held.end = End::Source;
+        match Box::pin(source(context, host, &permit, lease)).await? {
+            Delivery::Ready => step["source"] = serde_json::json!({"commit":run.commit}),
             // No retry can make this commit fit. Fail the step instead.
-            Err(Error::Invalid(reason)) => step["error"] = reason.into(),
-            Err(error) => return Err(error),
+            Delivery::Refused(reason) => step["error"] = reason.into(),
+            Delivery::Pending => return Ok(Look::Quiet),
         }
-        // A transfer may outlive the grant or ownership epoch. The signed
-        // attempt binds the Git commit, not a particular pack encoding.
-        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
-            || lease.until <= unix_now_ms()?
-        {
-            return Ok(Look::Done);
-        }
+        held.end = End::Lost;
     }
     if launch == executor::Launch::Prepare {
         Box::pin(super::artifact_transfer::stage(

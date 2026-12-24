@@ -1,7 +1,10 @@
 //! Carries the connections of a job to the endpoints that its approval names.
 //! A sandbox has no network. A proxy inside it passes each request on over the
 //! streams of a container exec, and only this host opens connections.
-use super::{Error, Result, watchdog::inspect};
+use super::{
+    Error, Result,
+    watchdog::{self, Exec},
+};
 use crate::server::webhooks::is_global_ip;
 use bytes::Bytes;
 use http_body_util::Empty;
@@ -11,7 +14,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     convert::Infallible,
     io::{Cursor, ErrorKind},
@@ -27,7 +30,7 @@ use tokio::{
     net::TcpStream,
     time::timeout,
 };
-use tokio_util::{codec::LengthDelimitedCodec, io::StreamReader, task::AbortOnDropHandle};
+use tokio_util::task::AbortOnDropHandle;
 
 /// Where the runner finds the proxy of its sandbox.
 pub(super) const PROXY: &str = "http://127.0.0.1:3128";
@@ -113,34 +116,18 @@ pub(super) async fn relay(
     container: &str,
     endpoints: Arc<[Endpoint]>,
 ) -> Result<AbortOnDropHandle<()>> {
-    let post = |path: String, body: Value| {
-        docker
-            .post(format!("http://localhost/{path}"))
-            .header("Content-Type", "application/json")
-            .body(body.to_string())
-    };
+    let command = json!([
+        "/usr/bin/env",
+        "-i",
+        "/probe/runtime/bin/node",
+        "-e",
+        include_str!("network.cjs"),
+        PORT,
+        STREAMS.to_string()
+    ]);
     // Another user than that of the job, whose steps could stop it by accident.
-    let command = json!({
-        "AttachStdin":true, "AttachStdout":true, "User":"65533:65533",
-        "Cmd":["/usr/bin/env", "-i", "/probe/runtime/bin/node", "-e",
-            include_str!("network.cjs"), PORT, STREAMS.to_string()],
-    });
-    let exec = inspect(post(format!("containers/{container}/exec"), command)).await?;
-    let id = exec["Id"].as_str().ok_or(Error::Unavailable)?;
-    let started = post(format!("exec/{id}/start"), json!({"Detach":false}))
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "tcp")
-        .send()
-        .await
-        .map_err(Error::sdk)?;
-    let stream = started.upgrade().await.map_err(Error::sdk)?;
-    let (output, input) = tokio::io::split(stream);
-    // Docker names the stream and length of each piece of output before it.
-    let frames = LengthDelimitedCodec::builder()
-        .length_field_offset(4)
-        .length_field_length(4)
-        .new_read(output);
-    let mut output = StreamReader::new(frames);
+    let Exec { input, mut output } =
+        watchdog::attach(docker, container, "65533:65533", command).await?;
     let mut ready = [0; 24];
     timeout(START, output.read_exact(&mut ready))
         .await

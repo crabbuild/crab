@@ -8,6 +8,7 @@ mod address;
 pub(crate) use address::Address;
 pub(crate) mod application;
 pub(crate) mod catalog;
+mod checkout;
 mod client;
 pub(crate) mod directory;
 pub(crate) mod enrollment;

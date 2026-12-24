@@ -16,7 +16,7 @@ const MAX_BYTES: u64 = 1 << 30;
 // One stored ZIP block beyond the content budget covers both copies of
 // each bounded filename, local headers and the central directory.
 pub(super) const MAX_CONTENT: usize = 16 << 20;
-pub(super) const MAX_ARCHIVE: u64 = (MAX_CONTENT + super::executor::PACK_CHUNK_BYTES) as u64;
+pub(super) const MAX_ARCHIVE: u64 = (MAX_CONTENT + super::executor::CHUNK_BYTES) as u64;
 const DAY: i64 = 86_400_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

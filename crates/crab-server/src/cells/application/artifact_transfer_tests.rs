@@ -23,7 +23,7 @@ fn file(path: &str, bytes: &[u8]) -> File {
 
 #[test]
 fn artifact_archive_is_repeatable_and_ranges_reconstruct_every_file() {
-    let payload = vec![42; PACK_CHUNK_BYTES * 2 + 11];
+    let payload = vec![42; CHUNK_BYTES * 2 + 11];
     let build = || {
         let files = vec![file("dist/a", &[]), file("dist/sub/b", &payload)];
         assert_eq!(selection(&files, "dist", false).unwrap(), payload.len());
@@ -52,7 +52,7 @@ fn full_cache_offsets_fit_the_verified_side_file_and_archive_budget() {
     files.pop();
     files[0].mode = 0o751;
     let body = archive(files, ".", vec![b'x'; MAX_FILES]).unwrap();
-    assert!(body.len() <= MAX_FILES + PACK_CHUNK_BYTES);
+    assert!(body.len() <= MAX_FILES + CHUNK_BYTES);
     let table = offsets(body).unwrap();
     assert_eq!(table.as_array().unwrap().len(), MAX_FILES);
     assert_eq!(table[0][3], 0o751);

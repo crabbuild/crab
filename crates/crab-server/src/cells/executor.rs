@@ -21,7 +21,7 @@ const EXPIRED: i64 = 2;
 pub(super) const SANDBOX_LIFE: std::time::Duration =
     std::time::Duration::from_secs((crate::actions::plan::MAX_MINUTES + 10) * 60);
 // Each request includes the writer and base64 data inside Cellar's 256 KiB envelope.
-pub(super) const PACK_CHUNK_BYTES: usize = 128 * 1024;
+pub(super) const CHUNK_BYTES: usize = 128 * 1024;
 
 // Both the parent and the ledger compare all immutable Cellar fields.
 // A name can be reused after deletion and never identifies a generation alone.
@@ -252,6 +252,8 @@ pub(super) enum End {
     Memory,
     /// Nothing can tell how the runner is doing.
     Lost,
+    /// The commit of the job did not reach the sandbox.
+    Source,
 }
 
 impl End {
@@ -265,6 +267,9 @@ impl End {
             Self::Stopped => "The sandbox stopped before this step finished.",
             Self::Memory => "The sandbox stopped because the job used all of its memory.",
             Self::Lost => "The runner lost its connection to Crab.",
+            Self::Source => {
+                "The commit did not reach the sandbox in time. The server log has the cause."
+            }
         }
     }
 
@@ -367,10 +372,10 @@ fn delivery_request(path: &str, bytes: &[u8]) -> Value {
 }
 
 #[test]
-fn full_checkout_chunk_fits_the_sandbox_message_and_each_linux_argument() {
+fn full_chunk_fits_the_sandbox_message_and_each_linux_argument() {
     use cellar::sdk::containers::MAX_SANDBOX_MESSAGE_BYTES;
 
-    let request = delivery_request(&slot("pack-191"), &vec![0xff; PACK_CHUNK_BYTES]);
+    let request = delivery_request(&slot("artifact-7-128"), &vec![0xff; CHUNK_BYTES]);
     assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_SANDBOX_MESSAGE_BYTES);
     for arg in request["options"]["cmd"].as_array().unwrap() {
         assert!(arg.as_str().unwrap().len() < 128 * 1024);
@@ -382,7 +387,7 @@ pub(super) async fn publish(
     child: &SandboxAllocation,
     name: &str,
     bytes: &[u8],
-) -> <HandlerFuture<()> as std::future::Future>::Output {
+) -> <HandlerFuture<Value> as std::future::Future>::Output {
     let request = delivery_request(&slot(name), bytes);
     let delivery = SandboxCatalog::open(ctx)?
         .execute_child(ctx, child, "container.exec_output", request)
@@ -390,7 +395,7 @@ pub(super) async fn publish(
     if delivery["exit_code"] != 0 || (name == "lease" && delivery["armed"] != true) {
         return Err(std::io::Error::other("Actions sandbox delivery failed").into());
     }
-    Ok(())
+    Ok(delivery)
 }
 
 // A reply can be lost after the process consumes its input. Retry only

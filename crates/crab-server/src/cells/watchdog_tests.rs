@@ -89,6 +89,7 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
         arch,
         1,
         Default::default(),
+        Default::default(),
     )
     .await
     .unwrap();

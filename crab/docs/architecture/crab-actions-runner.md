@@ -4605,22 +4605,19 @@ reaches the sandbox. No repository credential crosses that boundary.
 Larger trees, multiple checkouts, machine grants and their revocation
 remain open.
 
-The v6 profile caps the selection at 8,192 entries, 1,024 directories,
-16 directory levels and 48 MiB of blobs counted by path. Read directories
-in pages of 128. Each remote Git operation has a budget of 32,768 logical
-objects, 512 storage requests, 64 MiB fetched and 128 MiB inflated.
-The resulting shallow pack contains at most 8,194 unique objects and
-occupies at most 24 MiB.
+A commit can have 100,000 entries, 64 MiB per file and a 256 MiB pack.
+The selection reads the folders of one level together, so neighbouring
+folders share a storage request. An earlier version read one folder per
+request and refused commits with more than about 500 folders.
 
-The parent streams up to 192 chunks of 128 KiB from the verified temporary
-pack. Each delivery fits Cellar's 256 KiB envelope after base64 encoding
-and splits input across arguments below Linux's per-argument limit.
-Recheck the grant before every eight chunks, after staging and after arming
-the host. At most four signed renewals can cover staging. Each requires
-a confirmed write and at most 30 seconds left on a live lease. A lost
-reply cannot reset the Repository sequence. The collector removes each
-chunk as it writes the pack, verifies the delivery digest and asks Git
-to index the file in place. The 128 MiB overlay must also hold the
+The host of the sandbox builds the pack from storage and writes it to the
+disk of the job over one container exec. The parent only sends a signed
+ticket that names the sandbox, repository, ownership epoch and commit, and
+asks again until the pack is there. Sending the pack in chunks through
+Cellar took about three GETs and 0.13 seconds per 128 KiB. At most four
+signed renewals can cover the wait. A lost reply cannot reset the Repository
+sequence. The runner moves the pack into its new repository and asks Git to
+index it in place, which verifies every object. The disk must also hold the
 worktree, block rounding, index and job outputs. After recording submit
 intent, later observations do no Git work.
 

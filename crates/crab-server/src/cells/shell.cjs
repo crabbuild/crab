@@ -415,37 +415,6 @@ async function run(command, args, env, directory = []) {
 }
 
 let gitDirectory;
-// Reclaim each staged chunk while assembling the pack. Until both the
-// delivery digest and Git's own checksum pass, no step can see a checkout.
-function installPack({ chunks, sha256 }) {
-    requireValid(Number.isInteger(chunks) && chunks >= 1 && chunks <= 192);
-    const temp = join(root, "source.pack");
-    const fd = fs.openSync(temp, "wx+");
-    const tail = Buffer.alloc(20);
-    const hash = createHash("sha256");
-    let size = 0;
-    try {
-        for (let i = 0; i < chunks; i++) {
-            remaining();
-            const path = inbox + "pack-" + i;
-            const data = read(path, 128 * 1024);
-            requireValid(data.length > 0 && (i === chunks - 1 || data.length === 128 * 1024));
-            fs.writeFileSync(fd, data);
-            hash.update(data);
-            size += data.length;
-            fs.unlinkSync(path);
-        }
-        requireValid(hash.digest("hex") === sha256 && size >= 32);
-        // The SHA-1 trailer can straddle two chunks. Git indexes this
-        // filename in place without copying the pack again on the overlay.
-        requireValid(fs.readSync(fd, tail, 0, tail.length, size - tail.length) === tail.length);
-    } finally {
-        fs.closeSync(fd);
-    }
-    const path = join(workspace, gitDirectory, "objects/pack", "pack-" + tail.toString("hex") + ".pack");
-    fs.renameSync(temp, path);
-    return path;
-}
 
 function restore(artifact, index) {
     const { chunks, sha256, destination } = artifact;
@@ -552,12 +521,20 @@ async function execute(step, index, output, environment, artifact) {
         // Checkout runs first in a new workspace, before any workflow code.
         if (directory.length) fs.mkdirSync(join(workspace, ...directory), { recursive: true });
         gitDirectory = join(...directory, ".git");
-        const git = async args => allow(await run("/usr/bin/git", args, {
-            ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-            GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0",
-        }, directory) === 0, "checkout");
+        const git = async args => {
+            const status = await run("/usr/bin/git", args, {
+                ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+                GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0",
+            }, directory);
+            // Git leaves the file behind that did not fit.
+            allow(status === 0, fs.statfsSync(workspace).bavail < 256 ? "disk" : "checkout");
+        };
         await git(["init", "--quiet", "--template=", "--object-format=sha1"]);
-        await git(["index-pack", installPack(first.source)]);
+        // The host left the pack on this disk, and there is no room for a copy.
+        // Git checks each object while it indexes the pack in place.
+        const pack = join(workspace, gitDirectory, "objects/pack/pack-" + commit + ".pack");
+        fs.renameSync(join(process.env.TMPDIR, "source.pack"), pack);
+        await git(["index-pack", pack]);
         fs.writeFileSync(join(workspace, gitDirectory, "shallow"), commit + "\n");
         await git(["checkout", "--quiet", "--detach", commit]);
         fs.writeFileSync(output, "commit=" + commit + "\n");

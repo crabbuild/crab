@@ -1369,7 +1369,7 @@ jobs:
           test "$(wc -c < payload)" -eq PAYLOAD_BYTES
           test "$(wc -c < compressible)" -eq TEXT_BYTES
           test "$(git ls-files | wc -l)" -eq FILES
-          test ! -e "$TMPDIR/pack-0"
+          test ! -e "$TMPDIR/source.pack"
           test "$(git rev-parse --is-shallow-repository)" = true
           test "$(cat src/sample-320)" = 320
           for i in {1..512}; do echo private; done
@@ -1405,7 +1405,7 @@ jobs:
     std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
     std::fs::write(path.join(".github/workflows/ci.yml"), &source).unwrap();
     std::fs::write(path.join("message"), "captured").unwrap();
-    // Incompressible data crosses multiple bounded sandbox messages.
+    // Incompressible data is larger than one message to a sandbox.
     let mut payload = vec![0; payload_bytes];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut payload);
     std::fs::write(path.join("payload"), payload).unwrap();

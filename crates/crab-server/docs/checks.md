@@ -986,11 +986,11 @@ The signed approval's expiry ends it earlier. No merge check is issued.
 operator authorize a specific commit and expanded plan for up to eight
 steps per job. An authorized submission returns `execution_enabled: true`.
 Each job starts with an empty workspace. A first `actions/checkout`
-step can populate it with a shallow checkout from Crab with at most
-8,192 entries (including up to 1,024 directories), 16 directory levels,
-48 MiB of blobs and a 24 MiB pack. Symbolic links stay links. Submodules
-are left out. See the [evidence limits](../CELLAR.md#step-execution) for
-`hashFiles`.
+step can populate it with a shallow checkout from Crab. The commit can have
+100,000 files and folders, 64 MiB per file and 256 MiB compressed. Its Git
+data and files must fit on the [disk of the job](#step-results-and-time-limits).
+Symbolic links stay links. Submodules are left out. See the
+[evidence limits](../CELLAR.md#step-execution) for `hashFiles`.
 `actions/setup-node` can select Node 22 from the enrolled image.
 Steps share files, environment updates and outputs. Jobs receive no Git
 credentials and reach only [approved servers](#network-access). The enrolled

@@ -533,12 +533,10 @@ it ends, and a long one costs one look every three seconds.
 
 - A leading `actions/checkout` with contents read permission installs
   the approved commit as a detached, shallow Git checkout. The server
-  produces a pack from the retained commit and its tree. No remote,
-  credentials or other history are installed. The native checkout
-  allows 8,192 tree entries including up to 1,024 directories, 16
-  directory levels, 48 MiB of blob content and a 24 MiB pack. Repeated
-  files count at every path. The sandbox releases each staged chunk
-  as it assembles the pack, verifies SHA-256 and indexes it in place.
+  that runs the sandbox builds a pack from the retained commit and its
+  tree and writes it to the disk of the job. Git verifies each object
+  there. No remote, credentials or other history are installed. A commit
+  can have 100,000 files and folders, 64 MiB per file and a 256 MiB pack.
   Symbolic links stay links and submodules are left out. Checkout leaves
   LFS and Xet pointers intact.
 - `actions/setup-node` with `node-version: 22` runs the installed
@@ -578,11 +576,12 @@ or a lost reply leaves the key for retry. Ownership changes block cleanup
 until the original ownership record can be reconciled.
 
 Opening, checkout and collection count toward the 60-second lease.
-During staging the parent rechecks authority before every eight chunks
-and before launch. With at most 30 seconds left it can renew after a
-confirmed chunk write, up to four times across retries. A stalled or
-disconnected writer cannot renew. Only the fixed staging helper runs
-before the host guard is armed.
+The parent asks for the commit until its host has written it. During other
+transfers it rechecks authority before every eight chunks, and always before
+launch. With at most 30 seconds left it can renew after an answer of the
+host, up to four times across retries. A commit that needs longer fails the
+job with a reason. Only the fixed staging helpers run before the host guard
+is armed.
 
 After submission, renewal with at most 30 seconds left requires the
 parent to observe a running, uncancelled execution. It signs the next

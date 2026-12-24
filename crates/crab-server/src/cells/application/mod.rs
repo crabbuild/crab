@@ -18,7 +18,6 @@ mod action_output_tests;
 mod action_recovery;
 mod artifact_transfer;
 mod catalog_recovery;
-mod checkout;
 mod dataset_recovery;
 mod issue_transfer_recovery;
 mod project_issue_recovery;
