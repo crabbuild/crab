@@ -1,13 +1,22 @@
 # Crab Actions: Cellar sandbox runner design and implementation plan
 
-Status: Phases 0–5 are in progress. A Linux Cellar child ran the unchanged Node
-workflow with local checkout and setup-node actions under `runsc`.
-[Cellar 0.2.2](https://github.com/crabbuild/cellar/releases/tag/v0.2.2) includes
-the [late helper fix](https://github.com/crabbuild/cellar/pull/395). The server
-exposes discovery, manual dispatch and plan previews. Operators can opt in to
-automatic branch pushes or same-repository PR openings and updates. A signed
-[executor profile](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
-admits only reviewed short shell jobs. General workflow execution remains gated.
+Status: Phases 0–5 work from end to end on one ARM64 Linux host. A push, a
+same-repository pull request, a merge queue candidate or a manual dispatch runs
+its unchanged workflow in gVisor sandboxes, and a required check gates the merge.
+Nothing runs until an operator signs an
+[approval](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment) of
+the workflow. The [workflow guide](../../../crates/crab-server/docs/checks.md#inspect-native-workflow-sources)
+lists what a workflow can use.
+
+Phase 6 is in progress:
+
+| Part | State |
+| --- | --- |
+| Shared and JavaScript actions, computed matrices, further runner labels, caches of the base branch | Implemented and covered by automated tests. No trial through a server in real sandboxes yet |
+| Schedules, then pushed tags, forks and public repositories | Open |
+| AMD64, several hosts, production keys and media, an upgrade between two builds | Not qualified |
+
+The sections below keep earlier decisions and measurements with their dates.
 
 The original design used `origin/crab-v2` at `395a4487745`. The 0.2.2
 qualification uses `origin/main` at `ec94a4feb8a` plus the local Actions changes.
