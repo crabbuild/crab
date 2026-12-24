@@ -34,6 +34,42 @@ fn query(key: &str) -> Query {
     }
 }
 
+#[test]
+fn a_pull_request_reads_what_pushes_to_its_base_branch_saved() {
+    let (id, oid) = (Uuid::now_v7(), "c".repeat(40));
+    let run = |reference: &str, origin: Value| -> Run {
+        let mut run = json!({
+            "key": {"repository": id, "run": id, "attempt": 1},
+            "workflow": id, "event": id, "source_transaction": "t",
+            "full_name": "team/private", "path": ".github/workflows/ci.yml",
+            "reference": reference, "commit": oid, "owner_epoch": 1,
+            "plan_digest": "", "queued_ms": 0, "source_expires_ms": 0,
+            "queue_deadline_ms": 0, "deadline_ms": 0,
+        });
+        let run = run.as_object_mut().unwrap();
+        run.extend(origin.as_object().unwrap().clone());
+        serde_json::from_value(run.clone().into()).unwrap()
+    };
+    let pull = |base: &str| {
+        let origin = json!({"activity": "opened", "number": 1, "version": 1, "base_ref": base,
+            "base_oid": oid, "head_ref": "refs/heads/topic", "head_oid": oid});
+        run("refs/pull/1/merge", json!({"pull": origin}))
+    };
+    let main = "refs/heads/main";
+    let push = run(main, json!({"push": {"plan": ""}}));
+    let query = query("linux-1");
+    let saved = query.scope(&push, push.trigger(), main).unwrap();
+    for (run, shared) in [
+        (push, true),
+        (pull(main), true),
+        (pull("refs/heads/next"), false),
+        // The inputs of a manual run could change what others read.
+        (run(main, json!({})), false),
+    ] {
+        assert_eq!(query.readable(&run).unwrap() == saved, shared, "{run:?}");
+    }
+}
+
 fn matching(ctx: &Transaction<'_>, repo: Uuid) -> Result<()> {
     let first = entry(repo, "linux-1");
     let second = entry(repo, "linux-1");
@@ -62,6 +98,8 @@ fn matching(ctx: &Transaction<'_>, repo: Uuid) -> Result<()> {
     assert_eq!(find(ctx, "main", &request, 0)?.unwrap().key, "linux-1");
     request.key = "linux-3".into();
     assert_eq!(find(ctx, "main", &request, 0)?.unwrap().key, "linux-2");
+    request.key = "other".into();
+    assert_eq!(find(ctx, "main", &request, 0)?.unwrap().key, "other-1");
     retire(ctx, first.source)?;
     let abandoned = due(ctx)?.unwrap();
     assert_eq!(abandoned.id, first.archive.id);

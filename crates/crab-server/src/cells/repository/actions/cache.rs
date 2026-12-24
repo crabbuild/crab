@@ -36,7 +36,7 @@ pub(in crate::cells) struct Query {
 }
 
 impl Query {
-    fn scope(&self, run: &Run) -> Result<String> {
+    fn scope(&self, run: &Run, trigger: &str, reference: &str) -> Result<String> {
         if !valid_key(&self.key)
             || self.version.len() != 64
             || prefixes(&self.restore).count() > 9
@@ -49,12 +49,21 @@ impl Query {
             run.key.repository,
             run.owner_epoch,
             run.workflow,
-            run.trigger(),
-            &run.reference,
+            trigger,
+            reference,
             &run.enrollment,
             &self.version,
         ))?;
         Ok(blake3::hash(&bytes).to_string())
+    }
+
+    // A pull request reads what pushes to its base branch saved. It saves
+    // nothing itself, so it cannot change what others or its next commit read.
+    fn readable(&self, run: &Run) -> Result<String> {
+        match &run.pull {
+            Some(pull) => self.scope(run, "push", &pull.base_ref),
+            None => self.scope(run, run.trigger(), &run.reference),
+        }
     }
 }
 
@@ -118,7 +127,7 @@ impl Mutation for Find {
         ctx: &mut Transaction<'_>,
         (assignment, query): Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let scope = query.scope(&assignment.run)?;
+        let scope = query.readable(&assignment.run)?;
         let until = authorize(ctx, assignment)?.deadline;
         Ok(MutationResult::Success(find(ctx, &scope, &query, until)?))
     }
@@ -128,7 +137,10 @@ fn find(ctx: &Transaction<'_>, scope: &str, query: &Query, until: i64) -> Result
     if !installed(ctx)? {
         return Ok(None);
     }
-    for (i, key) in std::iter::once(query.key.as_str())
+    // After its exact match, the key itself is the first prefix, as on GitHub.
+    let key = query.key.as_str();
+    for (i, key) in [key, key]
+        .into_iter()
         .chain(prefixes(&query.restore))
         .enumerate()
     {
@@ -192,7 +204,7 @@ impl Mutation for Reserve {
         let entry = Entry {
             source: run.key,
             archive,
-            scope: query.scope(run)?,
+            scope: query.scope(run, run.trigger(), &run.reference)?,
             key: query.key,
             epoch: run.owner_epoch,
         };

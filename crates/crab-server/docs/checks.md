@@ -1442,7 +1442,8 @@ workspace, `runner.temp` or the private job home. Use `~/` for paths
 such as `~/.npm`. This root stays fixed even if a step changes `HOME`.
 Use a nonempty key of up to 512 bytes. Keys cannot contain commas or control
 characters. For restores, list up to nine prefixes under `restore-keys`,
-one per line. The last column applies only to the combined action.
+one per line. The key itself is the first prefix, as on GitHub. The last
+column applies only to the combined action.
 
 | Match | `cache-hit` | After a successful job |
 | --- | --- | --- |
@@ -1464,11 +1465,18 @@ published entry. An exhausted quota skips the save. So does a selection
 that is empty or holds links, special files, more than 1,024 files or more
 than 16 MiB. The step then succeeds with a warning in its log.
 
-Crab isolates entries by repository, ownership epoch, workflow, event,
-ref, signed executor approval, runner architecture, path input and archive
-format. A renewed approval keeps its entries. Any other change of it causes a
-miss. Pull request and merge group
-jobs cannot save entries. There is no default-branch fallback.
+The event and branch of a run decide which entries it can use:
+
+| Run | Saves | Restores |
+| --- | --- | --- |
+| Push | For its branch | Those of its branch |
+| Pull request, merge group | Nothing | Those that pushes to its base branch saved |
+| Manual run | For manual runs of its branch | Those of manual runs of its branch |
+
+So an earlier commit of a pull request cannot influence a required check. Entries
+also belong to one workflow, signed approval, runner architecture and path input.
+A renewed approval keeps its entries. Any other change of it causes a miss, and
+so does a transfer of the repository.
 
 Cache only disposable regular files. Hidden files are included. Never
 cache credentials. The artifact path patterns, file limits and attempt

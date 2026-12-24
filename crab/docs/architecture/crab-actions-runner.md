@@ -4816,6 +4816,11 @@ captures bytes at the selected step. Crab waits for signed job success
 before publishing even an explicit save. A failed job cannot populate
 a subsequent job's cache.
 
+Pull requests and merge groups read what pushes to their base branch saved, in
+GitHub's order of matches. They cannot write there. GitHub lets a pull request
+save for its own later commits. Crab does not, because an earlier commit could
+then influence the required check of a clean one.
+
 The parent freezes the hit or miss in ActionRun storage before delivery.
 The [repository index](../../../crates/crab-server/src/cells/repository/actions/cache.rs)
 charges concurrent reservations before PUT. Only the signed successful
