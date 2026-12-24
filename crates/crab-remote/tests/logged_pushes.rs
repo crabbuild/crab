@@ -766,9 +766,13 @@ async fn assert_fetch(session: &Session, developer: &mut Developer, step: &str) 
 
 /// Open what the origin shows by itself, without the pushes that it lacks.
 async fn open_origin(session: &Session) -> CapsuleRepositoryView {
-    let root = crab_write::capsule_protocol::open_root(&session.layout);
+    open_stored(&session.layout).await
+}
+
+async fn open_stored(layout: &StoreLayout<Store>) -> CapsuleRepositoryView {
+    let root = crab_write::capsule_protocol::open_root(layout);
     let root = root.await.unwrap();
-    let origin = CapsuleRepositoryCapture::capture(session.layout.clone(), root, None);
+    let origin = CapsuleRepositoryCapture::capture(layout.clone(), root, None);
     origin.await.unwrap().git_view(LIMITS).await.unwrap()
 }
 
@@ -1269,69 +1273,81 @@ async fn a_busy_branch_costs_the_origin_two_writes_for_many_pushes() {
     session.runtime.shutdown().await;
 }
 
-/// Counts how often its client waits, however many requests it sends at once.
-#[derive(Default)]
-struct Rounds {
-    running: AtomicUsize,
-    waits: AtomicUsize,
-}
+/// How long each read of a distant bucket takes.
+const DISTANCE: Duration = Duration::from_millis(20);
 
-impl StorageObserver for Rounds {
-    fn started(&self, _operation: StorageOperation) {
-        if self.running.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.waits.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn finished(&self, _observation: StorageObservation) {
-        self.running.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Open the origin as a new process does, for which every read takes a while.
-async fn open_remotely(
-    session: &mut Session,
+/// Use the origin as a new process does that is far away from it. Returns what `work`
+/// returns, the number of its reads, and how many of them follow one another at most.
+///
+/// The clock moves only while `work` waits for a read.
+fn from_afar<T: Send>(
+    session: &Session,
     bucket: Arc<dyn ObjectStore>,
-) -> (CapsuleRepositoryView, Arc<Rounds>) {
-    let delay = Duration::from_millis(20);
+    work: impl AsyncFnOnce(StoreLayout<Store>) -> T + Send,
+) -> (T, usize, u128) {
     let config = ThrottleConfig {
-        wait_get_per_call: delay,
-        wait_list_per_call: delay,
+        wait_get_per_call: DISTANCE,
+        wait_list_per_call: DISTANCE,
         ..ThrottleConfig::default()
     };
-    let rounds = Arc::new(Rounds::default());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
     let store = Store::new(Arc::new(ThrottledStore::new(bucket, config)))
-        .with_storage_observer(rounds.clone());
-    session.layout = StoreLayout::new(store, session.layout.repo_prefix().to_owned());
-    (open_origin(session).await, rounds)
+        .with_read_request_observer(Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+    let layout = StoreLayout::new(store, session.layout.repo_prefix().to_owned());
+    let run = || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(async {
+            let started = tokio::time::Instant::now();
+            let result = work(layout).await;
+            let waited = started.elapsed().as_millis();
+            (result, waited / DISTANCE.as_millis())
+        })
+    };
+    let (result, rounds) = std::thread::scope(|threads| threads.spawn(run).join().unwrap());
+    (result, reads.load(Ordering::SeqCst), rounds)
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_process_waits_only_for_the_history_of_one_branch() {
+async fn a_new_process_reads_a_history_that_branches_share_once() {
     const PUSHES: usize = 24;
+    const BRANCHES: usize = 8;
     let directory = tempfile::tempdir().unwrap();
     let (base, commits) = history(directory.path(), 200, 1, PUSHES);
-    let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut session = Session::new(Store::new(Arc::clone(&bucket))).await;
-    let mut old = None;
-    for new in std::iter::once(base).chain(commits) {
-        let new = Some(new);
-        let updates = [MAIN, "refs/heads/release"].map(|name| RefUpdate {
-            name: name.to_owned(),
-            old,
-            new,
-        });
-        session.push(directory.path(), updates.to_vec()).await;
-        // Each push gets a stored run of its own.
-        session.install().await;
-        old = new;
-    }
-    let (_, rounds) = open_remotely(&mut session, bucket).await;
-    let rounds = rounds.waits.load(Ordering::SeqCst);
-    println!("{PUSHES} pushes to two branches take {rounds} rounds to open");
+    let [alone, together] = [1, BRANCHES].map(|branches| {
+        let commits = std::iter::once(base).chain(commits.clone());
+        let directory = directory.path();
+        async move {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let mut session = Session::new(Store::new(Arc::clone(&bucket))).await;
+            let mut old = None;
+            for new in commits.map(Some) {
+                let updates = (0..branches).map(|branch| RefUpdate {
+                    name: format!("refs/heads/b{branch}"),
+                    old,
+                    new,
+                });
+                session.push(directory, updates.collect()).await;
+                // Each push gets a stored run of its own.
+                session.install().await;
+                old = new;
+            }
+            let open = async |layout| drop(open_stored(&layout).await);
+            let ((), reads, rounds) = from_afar(&session, bucket, open);
+            println!("{PUSHES} pushes to {branches} branches: {reads} reads, {rounds} in a row");
+            session.runtime.shutdown().await;
+            (reads, rounds)
+        }
+    });
+    let (alone, together) = (alone.await, together.await);
+    // Each branch has a head of its own.
+    assert!(together.0 <= alone.0 + 2 * BRANCHES);
+    assert!(together.1 <= alone.1 + 1);
     // A branch names its runs in pages of three, and each page leads to the next.
-    assert!(rounds <= PUSHES / 3 + 8);
-    session.runtime.shutdown().await;
+    assert!(alone.1 <= (PUSHES / 3 + 8) as u128);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1352,10 +1368,14 @@ async fn a_complete_index_reads_the_evidence_of_all_pushes_at_once() {
         session.push(directory.path(), vec![create]).await;
         session.install().await;
     }
-    let (origin, rounds) = open_remotely(&mut session, bucket).await;
-    rounds.waits.store(0, Ordering::SeqCst);
-    origin.git_visibility_index().await.unwrap();
-    let rounds = rounds.waits.load(Ordering::SeqCst);
+    let open = async |layout| drop(open_stored(&layout).await);
+    let ((), _, opened) = from_afar(&session, Arc::clone(&bucket), open);
+    let list = async |layout| {
+        let origin = open_stored(&layout).await;
+        origin.git_visibility_index().await.unwrap();
+    };
+    let ((), _, listed) = from_afar(&session, bucket, list);
+    let rounds = listed - opened;
     println!("{PUSHES} new branches take {rounds} rounds to list");
     assert!((1..=4).contains(&rounds));
     session.runtime.shutdown().await;

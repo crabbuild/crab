@@ -17,6 +17,8 @@ use crate::capsule_protocol::{
 use crate::error::MetadataError;
 use crate::error::Result;
 
+use super::ref_head::HistoryPages;
+
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
@@ -790,8 +792,11 @@ impl RefHeadSnapshot {
             }
         }
         // Each page of a ref names the one before it. Other refs need not wait for them.
+        let pages = HistoryPages::default();
         futures_util::stream::iter(incomplete.into_iter().map(Ok))
-            .try_for_each_concurrent(32, |head| head.resolve_history(router, root, active))
+            .try_for_each_concurrent(32, |head| {
+                head.resolve_history_through(&pages, router, root, active)
+            })
             .await?;
         Ok(self)
     }

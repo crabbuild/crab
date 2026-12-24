@@ -10,6 +10,8 @@ use super::{CapsulePointer, valid_ref_name};
 pub(in crate::capsule_protocol) mod cache;
 pub use cache::RefHeadCache;
 mod linked;
+#[cfg(feature = "storage")]
+pub(in crate::capsule_protocol) use linked::HistoryPages;
 pub use linked::RefHistory;
 
 const REF_HEAD_VERSION: u32 = 1;

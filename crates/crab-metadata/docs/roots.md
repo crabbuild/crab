@@ -69,7 +69,8 @@ repeated transactions and inconsistent checkpoint positions fail closed.
 Resolved pointers stay out of serialized heads and checkpoint caches.
 
 Each page names the one before it, so a ref waits for one read per page. A
-capture follows up to 32 refs at once, so it waits for the longest history only.
+capture follows up to 32 refs at once. Refs that move together find their pages
+in the same runs, and the capture reads each of these runs once.
 
 GC marks the same physical runs as the captured Git and pointer views.
 Each page lives inside its successor run. A checkpoint retains the previous

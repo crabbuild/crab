@@ -98,18 +98,58 @@ fn leaves(runs: &[CapsulePointer]) -> usize {
 use super::super::{CapsuleRunControl, RepositoryRoot};
 #[cfg(feature = "storage")]
 use crab_storage::{Store, StoreLayout};
+#[cfg(feature = "storage")]
+use std::{
+    collections::HashMap,
+    sync::{Arc, PoisonError},
+};
+#[cfg(feature = "storage")]
+use tokio::sync::OnceCell;
 
 #[cfg(feature = "storage")]
 fn last_transaction(run: &CapsulePointer) -> Option<&str> {
     run.transaction_ids().last().map(String::as_str)
 }
 
+/// Pages that the refs of one capture have read, by the run that holds them.
+///
+/// Refs that move together have their pages in the same runs. Each of them would
+/// otherwise read the same bytes.
 #[cfg(feature = "storage")]
-async fn page(
-    layout: &StoreLayout<Store>,
-    name: &str,
-    next: &CapsulePointer,
-) -> Result<Vec<CapsulePointer>> {
+#[derive(Default)]
+pub(in crate::capsule_protocol) struct HistoryPages(
+    std::sync::Mutex<HashMap<String, Arc<OnceCell<RefHistory>>>>,
+);
+
+#[cfg(feature = "storage")]
+impl HistoryPages {
+    async fn page(
+        &self,
+        layout: &StoreLayout<Store>,
+        name: &str,
+        next: &CapsulePointer,
+    ) -> Result<Vec<CapsulePointer>> {
+        let history = {
+            let mut pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(pages.entry(next.hash().to_owned()).or_default())
+        };
+        let history = history
+            .get_or_try_init(|| load_history(layout, next))
+            .await?;
+        let runs = history
+            .0
+            .get(name)
+            .filter(|runs| (PAGE..=MAX_INLINE).contains(&runs.len()))
+            .ok_or_else(|| corrupt("missing ref history page"))?;
+        for run in runs {
+            validate_capsule_pointer(run).map_err(as_corruption)?;
+        }
+        Ok(runs.clone())
+    }
+}
+
+#[cfg(feature = "storage")]
+async fn load_history(layout: &StoreLayout<Store>, next: &CapsulePointer) -> Result<RefHistory> {
     layout.retain_capsule(next.hash(), next.size()).await?;
     let path = layout.capsule_path(next.hash());
     let limit = super::super::run::MAX_RUN_FOOTER_BYTES as u64 + CapsuleRunControl::trailer_bytes();
@@ -126,19 +166,9 @@ async fn page(
                 .checked_sub(start)
                 .filter(|_| bytes.len() as u64 == next.size() - start)
                 .ok_or_else(|| corrupt("truncated history page"))?;
-            let mut control =
-                CapsuleRunControl::decode_footer(bytes.slice(offset as usize..), next)?;
+            let control = CapsuleRunControl::decode_footer(bytes.slice(offset as usize..), next)?;
             control.retain_bundle(layout).await?;
-            let runs = control
-                .history
-                .0
-                .remove(name)
-                .filter(|runs| (PAGE..=MAX_INLINE).contains(&runs.len()))
-                .ok_or_else(|| corrupt("missing ref history page"))?;
-            for run in &runs {
-                validate_capsule_pointer(run).map_err(as_corruption)?;
-            }
-            Ok(runs)
+            Ok(control.history)
         })
         .await
 }
@@ -148,6 +178,17 @@ impl CapsuleRefState {
     /// Recover the verified runs behind `base` for exact physical byte accounting.
     pub async fn suffix(
         &self,
+        layout: &StoreLayout<Store>,
+        name: &str,
+        base: Option<&str>,
+    ) -> Result<Vec<CapsulePointer>> {
+        self.suffix_through(&HistoryPages::default(), layout, name, base)
+            .await
+    }
+
+    async fn suffix_through(
+        &self,
+        pages: &HistoryPages,
         layout: &StoreLayout<Store>,
         name: &str,
         base: Option<&str>,
@@ -195,7 +236,7 @@ impl CapsuleRefState {
             let first = runs
                 .last()
                 .ok_or_else(|| corrupt("missing ref history anchor"))?;
-            let mut previous = page(layout, name, first).await?;
+            let mut previous = pages.page(layout, name, first).await?;
             while remaining > 0
                 && let Some(run) = previous.pop()
             {
@@ -312,6 +353,17 @@ impl CapsuleRefHead {
         root: &RepositoryRoot,
         active: &std::collections::BTreeSet<String>,
     ) -> Result<()> {
+        self.resolve_history_through(&HistoryPages::default(), layout, root, active)
+            .await
+    }
+
+    pub(in crate::capsule_protocol) async fn resolve_history_through(
+        &mut self,
+        pages: &HistoryPages,
+        layout: &StoreLayout<Store>,
+        root: &RepositoryRoot,
+        active: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
         if !self.lacks_history(root, active)? {
             return Ok(());
         }
@@ -321,7 +373,7 @@ impl CapsuleRefHead {
         };
         let base = root.compacted_ref_transactions().get(&self.ref_name);
         let runs = state
-            .suffix(layout, &self.ref_name, base.map(String::as_str))
+            .suffix_through(pages, layout, &self.ref_name, base.map(String::as_str))
             .await?;
         state.resolved = Some((base.cloned(), runs));
         Ok(())
