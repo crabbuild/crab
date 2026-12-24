@@ -323,7 +323,7 @@ test("artifact receipt exposes the verified digest and a duplicate upload fails 
 });
 
 test("a full disk or process table fails only the step that meets it", () => {
-    const upload = { uses: "actions/upload-artifact@v4", with: { path: "file" } };
+    const upload = { uses: "actions/upload-artifact@v7", with: { path: "file" } };
     const cleanup = { id: "cleanup", step: { run: "true" } };
     // Both errors come from Node as they do at the limits of the sandbox.
     const full = "const fs = require('node:fs'), write = fs.writeFileSync; fs.writeFileSync = (path, data, ...rest) => {" +
@@ -378,11 +378,11 @@ test("cache distinguishes misses, prefix restores, exact lookups and required mi
 });
 
 test("split cache actions report primary and matched keys independently of download", () => {
-    const step = { uses: "actions/cache/restore@v4" };
+    const step = { uses: "actions/cache/restore@v6" };
     const result = collect({ run: "true" }, 60000, [
         { id: "cold", step, artifact: { primary: "new" } },
         { id: "prefix", step, artifact: { primary: "new", matched: "old=1", hit: false } },
-        { id: "save", step: { uses: "actions/cache/save@v4" }, artifact: {} },
+        { id: "save", step: { uses: "actions/cache/save@v6" }, artifact: {} },
         { id: "required", step, artifact: { primary: "absent", error: "cache_miss" } },
     ]);
     assert.equal(result.status, 0, result.stderr);
@@ -397,7 +397,7 @@ test("split cache actions report primary and matched keys independently of downl
 });
 
 test("home cache restores only through the verified offset table", () => {
-    const step = { uses: "actions/cache@v4" };
+    const step = { uses: "actions/cache@v6" };
     const sha256 = createHash("sha256").update("data").digest("hex");
     const table = JSON.stringify([[".npm/item", 0, 4, 0o755]]);
     const digest = createHash("sha256").update(table).digest("hex");
@@ -418,7 +418,7 @@ test("home cache restores only through the verified offset table", () => {
 });
 
 test("download rejects changed bytes, path escapes and reserved directories", () => {
-    const step = { uses: "actions/download-artifact@v4", with: { name: "site" } };
+    const step = { uses: "actions/download-artifact@v8", with: { name: "site" } };
     const digest = createHash("sha256").update("bytes").digest("hex");
     const attempt = (name, sha256 = digest, mode = 0o644) => {
         const result = collect({ run: `printf bytes > "${inbox}artifact-1-0"` }, 60000, [
@@ -790,7 +790,7 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         const commit = git("rev-parse", "HEAD").toString().trim();
         const pack = git("pack-objects", "--stdout", "--all");
         assert.ok(pack.length > 8 * 1024 * 1024);
-        const checkout = { id: "source", uses: "actions/checkout@v4" };
+        const checkout = { id: "source", uses: "actions/checkout@v7" };
         const payload = [["", "payload"]];
         const verify = { id: "verify", file_scope: payload, step: { run: [
             'test "$(cat message)" = captured',

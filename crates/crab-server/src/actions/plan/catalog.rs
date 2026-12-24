@@ -23,18 +23,22 @@ pub(crate) fn digest() -> String {
 }
 
 pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
-    let (name, reference) = action.split_once('@').ok_or("expected a pinned action")?;
+    let (action, reference) = action.split_once('@').ok_or("expected a pinned action")?;
+    // The majors since v4 changed the JavaScript runtime and inputs that
+    // planning refuses. Exact releases such as v4.1.0 can behave differently.
+    let tags: &[&str] = match action {
+        "actions/cache" | "actions/cache/restore" | "actions/cache/save" => &["v4", "v5", "v6"],
+        "actions/checkout" | "actions/setup-node" | "actions/upload-artifact" => {
+            &["v4", "v5", "v6", "v7"]
+        }
+        "actions/download-artifact" => &["v4", "v5", "v6", "v7", "v8"],
+        _ => return Err("action absent from catalog"),
+    };
+    let name = &action["actions/".len()..];
+    let archived = matches!(name, "checkout" | "setup-node");
     // A native service can implement a tag contract. An explicit commit
     // always requires the original verified tree.
-    if super::cache::Action::named(name).is_some()
-        || matches!(
-            name,
-            "actions/upload-artifact" | "actions/download-artifact"
-        )
-    {
-        if reference != "v4" {
-            return Err("action revision absent from catalog");
-        }
+    if tags.contains(&reference) && !(archived && reference == "v4") {
         // Retained plans bind the raw source below. Even comment-only edits
         // change the native pin and prevent reruns across an upgrade.
         static DIGEST: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -42,6 +46,7 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
                 include_str!("artifact.rs"),
                 include_str!("cache.rs"),
                 include_str!("../../cells/repository/actions/cache.rs"),
+                include_str!("../../cells/application/checkout.rs"),
                 include_str!("../../cells/application/artifact_transfer.rs"),
                 include_str!("../../cells/application/artifact.cjs"),
                 include_str!("../../cells/shell.cjs"),
@@ -56,12 +61,11 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
         let pin = Pin::Native {
             implementation_sha256: DIGEST.clone(),
         };
-        return Ok((&name["actions/".len()..], pin));
+        return Ok((name, pin));
     }
-    let name = name
-        .strip_prefix("actions/")
-        .filter(|n| matches!(*n, "checkout" | "setup-node"))
-        .ok_or("action absent from catalog")?;
+    if !archived {
+        return Err("action revision absent from catalog");
+    }
     let mut entries = MANIFEST.lines().filter_map(|line| {
         let (checksum, file) = line.split_once("  ")?;
         let sha = file
@@ -101,6 +105,37 @@ impl Plan {
                 .pins
                 .iter()
                 .all(|(name, pin)| resolve(name).is_ok_and(|(_, expected)| expected == *pin))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn newer_major_tags_use_the_native_implementation_and_commits_never_do() {
+    for (name, last) in [
+        ("cache", 6),
+        ("cache/restore", 6),
+        ("cache/save", 6),
+        ("checkout", 7),
+        ("setup-node", 7),
+        ("upload-artifact", 7),
+        ("download-artifact", 8),
+    ] {
+        let pin = |reference: &str| {
+            let action = format!("actions/{name}@{reference}");
+            resolve(&action).ok().map(|(short, pin)| {
+                assert_eq!(short, name);
+                matches!(pin, Pin::Native { .. })
+            })
+        };
+        let archived = matches!(name, "checkout" | "setup-node");
+        assert_eq!(pin("v4"), Some(!archived), "{name}");
+        for major in 5..=last {
+            assert_eq!(pin(&format!("v{major}")), Some(true), "{name} v{major}");
+        }
+        let next = format!("v{}", last + 1);
+        for other in ["v3", &next, "v4.2.0", "main", "", &"a".repeat(40)] {
+            assert_eq!(pin(other), None, "{name}@{other}");
+        }
     }
 }
 

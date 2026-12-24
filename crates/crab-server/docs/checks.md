@@ -453,11 +453,30 @@ Unsupported patterns or a missing comparison return 422.
 
 For an invalid action input, preview and manual dispatch return 422
 with the workflow path, input line and a suggested correction. For
-example, `fetch-depth: 0` points to the `fetch-depth` line. The checkout
-planner accepts only `path` and `persist-credentials`. A workflow requiring
-full history cannot use the current shallow checkout. For setup-node,
-every matrix leg must request Node 22. A missing version points to
-`with` or, when absent, `uses`. No run is queued on rejection.
+example, `fetch-depth: 0` points to the `fetch-depth` line. A missing
+Node version points to `with` or, when absent, `uses`. No run is queued
+on rejection.
+
+### Supported actions
+
+Crab runs these actions itself. It never downloads one from GitHub.
+
+| Action | Tags | Inputs |
+| --- | --- | --- |
+| `actions/checkout` | `v4` to `v7` | `path`, `persist-credentials`, `fetch-depth: 1` |
+| `actions/setup-node` | `v4` to `v7` | `node-version: 22` or `22.x`, `package-manager-cache: false` |
+| `actions/cache`, `actions/cache/restore`, `actions/cache/save` | `v4` to `v6` | See [dependency caches](#dependency-caches) |
+| `actions/upload-artifact` | `v4` to `v7` | See [workflow artifacts](#workflow-artifacts) |
+| `actions/download-artifact` | `v4` to `v8` | See [workflow artifacts](#workflow-artifacts) |
+
+All tags of an action behave alike. The releases since `v4` changed the
+JavaScript runtime and inputs that Crab refuses. An exact release such as
+`v4.2.2` returns 422. A full commit SHA works only for the checkout and
+setup-node revisions in the [qualification inventory](../tests/actions/inputs.sha256).
+
+A job gets the commit under test without its history, so a workflow that
+needs `fetch-depth: 0` cannot run. Every matrix leg must request Node 22.
+Crab never caches packages on its own, as newer setup-node releases do.
 
 ### Planning conditions
 
@@ -530,12 +549,12 @@ Runtime outputs remain unknown until their producer settles.
 - Step timeouts, `continue-on-error` and the qualified setup-node input
   can use expressions over known values. Every leg must resolve
   to a supported value. Node 22 is the only qualified tool version.
-- `actions/checkout@v4` accepts `persist-credentials` and `path`. For
-  `persist-credentials` use a boolean or the string `true` or `false`.
-  The action defaults to `true`. For `path` use a relative Linux workspace
-  path such as `packages/web`. Planning rejects parent traversal, empty
-  path components, `.git`, backslashes, colons, control characters and
-  surrounding whitespace. One invalid matrix value rejects the workflow.
+- For the `persist-credentials` input of `actions/checkout` use a boolean
+  or the string `true` or `false`. It defaults to `true`. For `path` use a
+  relative Linux workspace path such as `packages/web`. Planning rejects
+  parent traversal, empty path components, `.git`, backslashes, colons,
+  control characters and surrounding whitespace. One invalid matrix value
+  rejects the workflow.
   Source, ref and token overrides remain unsupported.
 
 #### Values of a run
@@ -964,13 +983,13 @@ The signed approval's expiry ends it earlier. No merge check is issued.
 [Executor enrollment](../CELLAR.md#actions-executor-enrollment) lets an
 operator authorize a specific commit and expanded plan for up to eight
 steps per job. An authorized submission returns `execution_enabled: true`.
-Each job starts with an empty workspace. A first `actions/checkout@v4`
+Each job starts with an empty workspace. A first `actions/checkout`
 step can populate it with a shallow checkout from Crab with at most
 8,192 entries (including up to 1,024 directories), 16 directory levels,
 48 MiB of blobs and a 24 MiB pack. Symbolic links stay links. Submodules
 are left out. See the [evidence limits](../CELLAR.md#step-execution) for
 `hashFiles`.
-`actions/setup-node@v4` can select Node 22 from the enrolled image.
+`actions/setup-node` can select Node 22 from the enrolled image.
 Steps share files, environment updates and outputs. Jobs receive no Git
 credentials or Internet access. The enrolled executor can renew a running
 job beyond its initial minute within the approved deadlines. On loss of
@@ -983,7 +1002,8 @@ preview always return `execution_enabled: false`.
 
 Preview and manual admission resolve `actions/checkout` and `actions/setup-node`
 at `v4` or the corresponding full commit SHA in the
-[qualification inventory](../tests/actions/inputs.sha256). A new reservation
+[qualification inventory](../tests/actions/inputs.sha256). For other tags
+and actions the plan records the digest of Crab's implementation. A new reservation
 checks the inventory digest, revision and archive SHA-256 before charging
 quota. Replaying the same submission keeps its original pins. Execution also requires
 an independent release signature binding that inventory to the server
@@ -1178,8 +1198,8 @@ locally on an approved executor.
 
 | Action | Supported inputs | Outputs |
 | --- | --- | --- |
-| `actions/upload-artifact@v4` | One or more file, directory or pattern lines in `path`, optional `name` (default `artifact`) | `artifact-id`, server-relative `artifact-url`, `artifact-digest` |
-| `actions/download-artifact@v4` | One `name` from this attempt, optional destination `path` (default workspace) | `download-path` |
+| `actions/upload-artifact` | One or more file, directory or pattern lines in `path`, optional `name` (default `artifact`) | `artifact-id`, server-relative `artifact-url`, `artifact-digest` |
+| `actions/download-artifact` | One `name` from this attempt, optional destination `path` (default workspace) | `download-path` |
 
 Use relative paths or paths under `${{ github.workspace }}` or `${{ runner.temp }}`.
 The [temporary directory example](../tests/actions/artifact-context.yml)
@@ -1222,9 +1242,9 @@ actions without contacting GitHub.
 
 | Action | When it reads or saves |
 | --- | --- |
-| `actions/cache@v4` | Restore now and save on job success after a miss or prefix match |
-| `actions/cache/restore@v4` | Restore or look up a key without scheduling a save |
-| `actions/cache/save@v4` | Snapshot the files at this step, before later steps can change them |
+| `actions/cache` | Restore now and save on job success after a miss or prefix match |
+| `actions/cache/restore` | Restore or look up a key without scheduling a save |
+| `actions/cache/save` | Snapshot the files at this step, before later steps can change them |
 
 All three require `path` and `key`. Choose paths under one root, either the
 workspace, `runner.temp` or the private job home. Use `~/` for paths

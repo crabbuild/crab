@@ -1,4 +1,4 @@
-//! Native v4 artifact steps. Only the parent receives repository storage access.
+//! Native artifact and cache steps. Only the parent receives repository storage access.
 use super::{
     Address, Error, Result, Transaction,
     action_dispatch::{authority, deliver_lease, report},
@@ -370,7 +370,9 @@ impl Transfer<'_> {
         let assignment = &self.permit.assignment;
         let key = assignment.run.key;
         let job = assignment.job;
-        let download = step["uses"] == "actions/download-artifact@v4";
+        let download = step["uses"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("actions/download-artifact@"));
         let name = match args.get("name") {
             None if !download => "artifact",
             Some(value) => value
@@ -452,8 +454,8 @@ pub(super) async fn stage(
     let cache = action.and_then(inputs::Action::step);
     if cache.is_none()
         && !matches!(
-            action,
-            Some("actions/upload-artifact@v4" | "actions/download-artifact@v4")
+            action.and_then(|a| a.split('@').next()),
+            Some("actions/upload-artifact" | "actions/download-artifact")
         )
     {
         return Ok(());

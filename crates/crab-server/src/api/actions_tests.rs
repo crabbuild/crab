@@ -250,7 +250,7 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
             Some((
                 "- uses: actions/checkout@v9",
                 "action revision absent from catalog",
-                "exact tag or commit",
+                "v4 to v7 for the others",
             )),
         ),
     ] {

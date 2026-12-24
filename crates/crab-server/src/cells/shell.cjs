@@ -508,14 +508,16 @@ function restore(artifact, index) {
 
 async function execute(step, index, output, environment, artifact) {
     log.notice = artifact?.error ?? artifact?.warning;
-    if (step.uses === "actions/cache/save@v4") {
+    // Every version that planning accepts behaves alike.
+    const action = step.uses?.split("@")[0];
+    if (action === "actions/cache/save") {
         requireValid(artifact);
         return artifact.error ? 1 : 0;
     }
-    if (step.uses === "actions/cache@v4" || step.uses === "actions/cache/restore@v4") {
+    if (action === "actions/cache" || action === "actions/cache/restore") {
         requireValid(artifact);
         const lines = [];
-        if (step.uses === "actions/cache/restore@v4" && artifact.primary) {
+        if (action === "actions/cache/restore" && artifact.primary) {
             lines.push("cache-primary-key=" + artifact.primary);
             if (artifact.matched) lines.push("cache-matched-key=" + artifact.matched);
         }
@@ -524,10 +526,10 @@ async function execute(step, index, output, environment, artifact) {
         if (lines.length) attempt("restore", () => fs.writeFileSync(output, lines.join("\n") + "\n"));
         return artifact.error ? 1 : 0;
     }
-    if (step.uses === "actions/upload-artifact@v4" || step.uses === "actions/download-artifact@v4") {
+    if (action === "actions/upload-artifact" || action === "actions/download-artifact") {
         requireValid(artifact);
         if (artifact.error) return 1;
-        if (step.uses === "actions/download-artifact@v4") {
+        if (action === "actions/download-artifact") {
             attempt("restore", () =>
                 fs.writeFileSync(output, "download-path=" + restore(artifact, index) + "\n"));
         } else if (artifact.id) {
@@ -536,7 +538,7 @@ async function execute(step, index, output, environment, artifact) {
         }
         return 0;
     }
-    if (step.uses?.startsWith("actions/checkout@")) {
+    if (action === "actions/checkout") {
         // A self-contained shallow pack contains only this approved tree.
         // Disable templates, local filters and network fallback.
         const { commit } = first.source;
@@ -576,8 +578,8 @@ async function execute(step, index, output, environment, artifact) {
         env[name] = join(root, name + "-" + index);
         fs.writeFileSync(env[name], "", {flag: "wx"});
     }
-    if (step.uses?.startsWith("actions/setup-node@")) {
-        requireValid(String(step.with["node-version"]) === "22");
+    if (action === "actions/setup-node") {
+        requireValid(["22", "22.x"].includes(String(step.with["node-version"])));
         const status = await run("/probe/runtime/bin/node", ["/probe/setup-node/dist/setup/index.js"], {
             ...env,
             "INPUT_NODE-VERSION": "22", INPUT_ARCHITECTURE: process.arch,

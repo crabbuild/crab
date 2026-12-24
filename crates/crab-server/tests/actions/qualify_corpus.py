@@ -16,6 +16,14 @@ ARTIFACT_INPUTS = {
 }
 
 
+# The newest major tag that Crab implements, as in src/actions/plan/catalog.rs.
+MAJORS = {
+    "actions/cache": 6, "actions/cache/restore": 6, "actions/cache/save": 6,
+    "actions/checkout": 7, "actions/setup-node": 7,
+    "actions/upload-artifact": 7, "actions/download-artifact": 8,
+}
+
+
 class Source(yaml.BaseLoader):
     """Preserve scalar spelling (including 'on') and reject ambiguous input."""
 
@@ -36,9 +44,7 @@ class Source(yaml.BaseLoader):
 def catalog_revisions():
     # Use this scanner's qualification media, never a scanned repository's
     # manifest. Native implementations cover tags only, never upstream SHAs.
-    catalog = {name: {"v4"} for name in ARTIFACT_INPUTS}
-    for name in ("actions/cache", "actions/cache/restore", "actions/cache/save"):
-        catalog[name] = {"v4"}
+    catalog = {name: {f"v{major}" for major in range(4, last + 1)} for name, last in MAJORS.items()}
     lines = Path(__file__).with_name("inputs.sha256").read_text().splitlines()
     for name in ("checkout", "setup-node"):
         pins = [line for line in lines if line.partition("  ")[2].startswith(name + "-")]
@@ -46,7 +52,7 @@ def catalog_revisions():
             rf"[0-9a-f]{{64}}  {name}-([0-9a-f]{{40}})\.tar\.gz", pins[0]
         )):
             raise ValueError(f"expected one pinned {name} archive")
-        catalog["actions/" + name] = {"v4", pin[1]}
+        catalog["actions/" + name].add(pin[1])
     return catalog
 
 
@@ -55,8 +61,8 @@ def artifact_review(action, revision, args):
     if not isinstance(args, dict) or not all(isinstance(v, str) for v in args.values()):
         return ["invalid artifact inputs"]
     review = []
-    if revision != "v4":
-        review.append("artifact revision outside v4 tag")
+    if not re.fullmatch(rf"v[4-{MAJORS[action]}]", revision):
+        review.append("artifact revision outside supported tags")
     if args.keys() - ARTIFACT_INPUTS[action]:
         review.append("additional artifact inputs")
     if action == "actions/download-artifact" and not args.get("name"):

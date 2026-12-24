@@ -17,17 +17,14 @@ pub(crate) enum Action {
 }
 
 impl Action {
-    pub(super) fn named(name: &str) -> Option<Self> {
-        match name {
+    // The catalog has accepted the version of this action.
+    pub(crate) fn step(action: &str) -> Option<Self> {
+        match action.split('@').next()? {
             "actions/cache" => Some(Self::Combined),
             "actions/cache/restore" => Some(Self::Restore),
             "actions/cache/save" => Some(Self::Save),
             _ => None,
         }
-    }
-
-    pub(crate) fn step(action: &str) -> Option<Self> {
-        Self::named(action.strip_suffix("@v4")?)
     }
 
     pub(crate) fn validate(self, name: &str, value: Option<&Value>) -> Check<()> {

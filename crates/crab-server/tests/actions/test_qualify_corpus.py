@@ -44,10 +44,11 @@ class Corpus(unittest.TestCase):
 
     def test_action_catalog_uses_scanner_pins_and_never_substitutes_a_tag(self):
         pinned = Path(__file__).with_name("node-pinned.yml").read_text()
-        (self.workflows / "test.yml").write_text(pinned + """      - uses: actions/checkout@v6
+        (self.workflows / "test.yml").write_text(pinned + """      - uses: actions/checkout@v7
+      - uses: actions/checkout@v8
       - uses: actions/upload-artifact@0123456789abcdef0123456789abcdef01234567
-      - uses: actions/download-artifact@v4
-      - uses: actions/cache@v4
+      - uses: actions/download-artifact@v8
+      - uses: actions/cache@v6
       - uses: actions/cache/restore@v4
       - uses: actions/cache/save@v4
       - uses: actions/cache/save@v3
@@ -57,7 +58,7 @@ class Corpus(unittest.TestCase):
         row, = scan(self.repo, self.capture())["workflows"]
         self.assertEqual(row["catalog_gaps"], {
             "actions/cache/save@v3": "action revision absent from catalog",
-            "actions/checkout@v6": "action revision absent from catalog",
+            "actions/checkout@v8": "action revision absent from catalog",
             "actions/upload-artifact@0123456789abcdef0123456789abcdef01234567": "action revision absent from catalog",
             "example/setup-node@v4": "action absent from catalog",
         })
@@ -142,7 +143,7 @@ jobs:
         self.assertEqual(caller["artifact_steps"], {})
         upload, download = jobs["artifact_steps"]["build"]
         self.assertCountEqual(upload["review"], [
-            "artifact revision outside v4 tag", "artifact input expression",
+            "artifact revision outside supported tags", "artifact input expression",
             "artifact input mentions github.run_id", "artifact input mentions github.run_attempt",
             "artifact input mentions github.workspace", "artifact input mentions github.sha",
             "artifact input mentions runner.temp",

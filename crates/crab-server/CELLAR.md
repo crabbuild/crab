@@ -475,7 +475,7 @@ progress it looks again within 100 ms, then after twice that time and so on,
 until the next alarm takes over. A short step is therefore recorded soon after
 it ends, and a long one costs one look every three seconds.
 
-- A leading `actions/checkout@v4` with contents read permission installs
+- A leading `actions/checkout` with contents read permission installs
   the approved commit as a detached, shallow Git checkout. The server
   produces a pack from the retained commit and its tree. No remote,
   credentials or other history are installed. The native checkout
@@ -485,7 +485,7 @@ it ends, and a long one costs one look every three seconds.
   as it assembles the pack, verifies SHA-256 and indexes it in place.
   Symbolic links stay links and submodules are left out. Checkout leaves
   LFS and Xet pointers intact.
-- `actions/setup-node@v4` with `node-version: 22` runs the installed
+- `actions/setup-node` with `node-version: 22` runs the installed
   JavaScript action offline. The next shell uses its selected Node binary.
 - The two [native artifact actions](docs/checks.md#workflow-artifacts)
   use the parent for repository storage. The sandbox receives only bounded

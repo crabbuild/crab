@@ -317,6 +317,9 @@ another implementation under a commit identity.
 2. Qualify `actions/checkout@v4`, `actions/setup-node@v4` with Node 22 and npm
    caching, `actions/cache@v4` and `actions/upload-artifact@v4` /
    `actions/download-artifact@v4` first. Exercise both tags and full SHAs.
+   Later major tags share this implementation while their releases differ
+   only in the JavaScript runtime and in inputs that planning refuses.
+   Check the release notes before accepting another one.
    A copy of the action source alone is insufficient. For example,
    [setup-node v4](https://github.com/actions/setup-node/blob/v4/README.md)
    can fetch Node from GitHub on a tool-cache miss. Supply the tool locally
@@ -1165,7 +1168,7 @@ diagnostics relative to each caller.
 Read `catalog_gaps` to distinguish missing actions from missing revisions.
 Each workflow includes direct steps and reachable local calls. The scanner
 uses its own [pinned archives](../../../crates/crab-server/tests/actions/inputs.sha256)
-and the native v4 artifact and cache tags. It never substitutes a tag for an exact
+and the major tags that Crab implements. It never substitutes a tag for an exact
 commit. An empty map covers references only. Check the inputs, runner
 profile and signed release separately.
 

@@ -564,12 +564,17 @@ fn steps(
                                 return Err("invalid checkout path");
                             }
                         }
+                        // A job gets the commit under test and no history.
+                        ("checkout", "fetch-depth") if value == 1 || value == "1" => {}
                         ("checkout", _) => return Err("unsupported checkout input"),
                         ("setup-node", "node-version") => {
-                            if value != "22" && value.as_u64() != Some(22) {
+                            if value != 22 && value != "22" && value != "22.x" {
                                 return Err("unsupported node-version");
                             }
                         }
+                        // Later majors cache packages unless a workflow opts out.
+                        ("setup-node", "package-manager-cache")
+                            if value == false || value == "false" => {}
                         _ => return Err("unsupported setup-node input"),
                     }
                 }
@@ -733,7 +738,7 @@ fn build(
                     "Ask the administrator for a Crab Server release that supports this action. Crab never downloads missing actions from GitHub."
                 }
                 "action revision absent from catalog" => {
-                    "The action is available, but this revision is missing. Ask the administrator to check support for the exact tag or commit before retrying."
+                    "Use a major tag: v4 to v6 for cache, v4 to v8 for download-artifact, v4 to v7 for the others. A commit works only if the server catalog contains its verified source."
                 }
                 "invalid persist-credentials" => "Set persist-credentials to true or false.",
                 "invalid checkout path" | "invalid working directory" => {
@@ -761,12 +766,12 @@ fn build(
                     "Use name and path. Uploads also accept if-no-files-found, include-hidden-files and retention-days (0 to 30)."
                 }
                 "unsupported checkout input" => {
-                    "The checkout planner accepts only path and persist-credentials."
+                    "The checkout planner accepts only path, persist-credentials and fetch-depth 1. A job gets the commit under test without its history."
                 }
                 "missing node-version"
                 | "unsupported node-version"
                 | "unsupported setup-node input" => {
-                    "Use node-version 22 for every matrix leg. The setup-node planner accepts no other inputs."
+                    "Use node-version 22 for every matrix leg. The setup-node planner accepts no other inputs, except package-manager-cache false."
                 }
                 "empty concurrency group" => {
                     "Add a fallback for events without this property, such as ${{ github.head_ref || github.run_id }}."
@@ -1214,7 +1219,7 @@ mod tests {
         assert!(plan.matches_catalog());
         for (from, to) in [
             ("cache/restore@v4", "cache/restore@v3"),
-            ("cache/save@v4", "cache/save@v5"),
+            ("cache/save@v4", "cache/save@v7"),
             ("cache/restore@v4", "cache/save@v4"),
             ("key: never-save", "lookup-only: true"),
             ("path: ~/.npm", "path: ../outside"),
@@ -1268,15 +1273,20 @@ jobs:
             "'false'",
             "true",
             "'true'",
+            "false, fetch-depth: 1",
             "maybe",
             "false, ref: main",
+            "false, fetch-depth: 0",
         ] {
             let yaml = format!(
                 "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with: {{persist-credentials: {value}}}"
             );
             assert_eq!(
                 fixture(&yaml).is_ok(),
-                !matches!(value, "maybe" | "false, ref: main"),
+                !matches!(
+                    value,
+                    "maybe" | "false, ref: main" | "false, fetch-depth: 0"
+                ),
                 "{value}"
             );
         }
@@ -1285,6 +1295,10 @@ jobs:
     #[test]
     fn setup_node_points_to_the_input_that_prevents_admission() {
         let job = "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4";
+        for args in ["22", "'22'", "22.x", "22, package-manager-cache: false"] {
+            let source = format!("{job}\n        with: {{node-version: {args}}}");
+            assert!(fixture(&source).is_ok(), "{args}");
+        }
         for (args, line, reason) in [
             ("", 6, "missing node-version"),
             ("\n        with: {}", 7, "missing node-version"),
