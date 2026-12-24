@@ -122,7 +122,8 @@ impl IntoResponse for GitError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Git transfers are busy; retry shortly",
             ),
-            Self::Cancelled => (
+            // A server that stops drops requests that are fine, so clients may repeat them.
+            Self::Cancelled | Self::Wire(wire::WireError::Cancelled) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Git transfer was cancelled",
             ),
@@ -1054,5 +1055,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response, b"0000");
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_ends_because_the_server_stops_is_no_bad_request() {
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let refs = RepositoryRefs::default();
+        let error = write_refs(&mut Vec::new(), &refs, &Default::default(), &stopped)
+            .await
+            .unwrap_err();
+        let status = error.into_response().status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 }
