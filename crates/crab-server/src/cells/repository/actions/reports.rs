@@ -83,6 +83,15 @@ impl Entry {
         batch.entry(job).or_insert(change);
         Ok(())
     }
+
+    /// Ends a job that gets no result, because its lease ended or its sandbox
+    /// is gone.
+    pub(super) fn lose(&mut self, ctx: &Transaction<'_>, job: usize) -> Result<()> {
+        let lease = self.leases.get(&job).ok_or(Error::RequestConflict)?;
+        let at = lease.until.min(ctx.now_ms());
+        let lost = at < lease.deadline;
+        self.observe(ctx, job, Change::Expired { at, lost })
+    }
 }
 
 fn first(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid, usize)>> {
@@ -109,7 +118,7 @@ pub(super) fn expire(ctx: &Transaction<'_>) -> Result<()> {
         if row.revoked(ctx, ledger.epoch()) {
             row.stop(ctx, Stop::Writer)?;
         }
-        row.observe(ctx, job, Change::Expired)?;
+        row.lose(ctx, job)?;
         ctx.put_document(&index(id), &row)?;
         super::super::advance_revision(ctx)?;
         schedule(ctx)?;

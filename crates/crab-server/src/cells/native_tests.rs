@@ -922,6 +922,7 @@ async fn lost_lease_revokes_steps_and_results_but_holds_capacity_until_deletion(
 
 async fn exercise_signed_executor(expire: bool) {
     use crate::cells::{
+        action_logs::Page,
         actions::{Inspect, PrepareStep},
         repository::actions::{
             Lookup,
@@ -1086,6 +1087,21 @@ jobs:
         })
         .await
         .unwrap();
+        // The job printed nothing, and no host is left to say why it ended.
+        let page = Page {
+            run: row.run.clone(),
+            job: "build[0]".into(),
+            cursor: 0,
+        };
+        let log = client
+            .query::<Page>(Address::ActionRun(row.run.key), None, page)
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(
+            serde_json::to_value(log).unwrap()["value"]["open"]["stderr"]["lines"],
+            serde_json::json!(["Error: The runner lost its connection to Crab."])
+        );
         assert!(matches!(
             send(signed(2, None)).await,
             Err(Error::RequestConflict)

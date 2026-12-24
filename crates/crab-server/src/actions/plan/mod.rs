@@ -1383,7 +1383,7 @@ jobs:
             plan.schedule(
                 &cancelled
                     .into_iter()
-                    .map(|i| (i, Change::Expired))
+                    .map(|i| (i, Change::Cancelled))
                     .collect(),
             )
             .unwrap()

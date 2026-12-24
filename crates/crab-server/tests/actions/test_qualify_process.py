@@ -163,16 +163,18 @@ class ProcessEvidence(unittest.TestCase):
 
     def test_a_lost_job_must_give_its_reason_and_a_cancellation_stays_cancelled(self):
         def view(status, reason=""):
-            page = {"eof": True, "step": {"stderr": {"lines": ["redacted", reason]}}}
+            lines = {"stderr": {"lines": ["redacted", reason]}}
+            # Nobody seals the log of a job whose host is gone.
+            page = {"eof": True, "step": lines} if status == "failure" else {"eof": False, "step": None, "open": lines}
             detail = {"status": status, "executor_jobs": [], "artifacts": [],
                       "jobs": [{"id": "build[0]", "state": status}, {"id": "check[0]", "state": "skipped"}]}
             return lambda path: page if "/jobs/build%5B0%5D/logs?cursor=0" in path else detail
         with patch("sys.stdout", io.StringIO()):
             ended(view("failure", "Error: The sandbox stopped before this step finished."), "run")
-            ended(view("cancelled"), "run")
+            ended(view("cancelled", "Error: The runner lost its connection to Crab."), "run")
             ended(view("cancelled"), "run", cancelled=True)
             for request, cancelled in ((view("failure", "no reason"), False), (view("success"), False),
-                                       (view("failure", "Error: lost"), True)):
+                                       (view("cancelled"), False), (view("failure", "Error: lost"), True)):
                 with self.assertRaises(AssertionError):
                     ended(request, "run", cancelled)
 

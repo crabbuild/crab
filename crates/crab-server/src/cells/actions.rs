@@ -4,6 +4,7 @@ use super::{
     application::{
         Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
     },
+    executor::End,
 };
 use crate::actions::plan::{Admission, Change, Instruction, Job, Outcome, Plan, conclusion};
 use serde::{Deserialize, Serialize};
@@ -288,6 +289,16 @@ pub(super) fn permits(ctx: &Transaction<'_>) -> Result<BTreeSet<usize>> {
     ctx.document(PERMITS)?.ok_or(Error::NotInitialized)
 }
 
+/// When and why a job ended without a result from its runner.
+pub(super) fn lost(ctx: &Transaction<'_>, job: usize) -> Result<Option<(i64, End)>> {
+    let mut changes: BTreeMap<usize, Change> = ctx.document(OBSERVED)?.unwrap_or_default();
+    Ok(match changes.remove(&job) {
+        Some(Change::Expired { at, lost: true }) => Some((at, End::Lost)),
+        Some(Change::Expired { at, lost: false }) => Some((at, End::Expired)),
+        _ => None,
+    })
+}
+
 pub(super) fn opening_key(job: usize) -> String {
     format!("{OPEN}{job:02}")
 }
@@ -428,7 +439,10 @@ impl Mutation for Apply {
                 .unwrap_or_default();
             let mut changed = false;
             for (i, observation) in targets {
-                if matches!(observation, Change::Reused { .. } | Change::Skipped) {
+                if matches!(
+                    observation,
+                    Change::Reused { .. } | Change::Skipped | Change::Cancelled
+                ) {
                     return Err(Error::RequestConflict);
                 }
                 let (_, job) = jobs

@@ -54,7 +54,7 @@ enum Line {
     Text(String),
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Rendered {
     bytes: u32,
     lines: Vec<String>,
@@ -67,6 +67,18 @@ impl Rendered {
         self.lines.insert(at, text);
         self.times_ms.insert(at, time);
     }
+}
+
+// This line explains the output before it. The sandbox clock may run ahead, so
+// never let a reader sort it any earlier.
+fn explain([stdout, stderr]: &mut [Rendered; 2], message: String, at: Option<i64>) {
+    let time = [&*stdout, &*stderr]
+        .into_iter()
+        .filter_map(|stream| stream.times_ms.last().copied())
+        .chain(at.and_then(|at| at.try_into().ok()))
+        .max()
+        .unwrap_or_default();
+    stderr.insert(stderr.lines.len(), message, time);
 }
 
 impl Stream {
@@ -262,6 +274,17 @@ fn expired_key(job: usize) -> String {
 }
 
 impl Log {
+    fn new(visible: Visible) -> Self {
+        Self {
+            visible,
+            pages: vec![],
+            pending: None,
+            deleted: 0,
+            sealed: false,
+            digest: String::new(),
+        }
+    }
+
     // Each step's final chunk includes its earlier partial counts. Use
     // only those totals and the current cumulative pair, never page sums.
     fn check_bytes(&self, stdout: u32, stderr: u32) -> Result<()> {
@@ -338,14 +361,8 @@ pub(super) struct Record<'a> {
 
 impl Record<'_> {
     fn log(&self, ctx: &Transaction<'_>) -> Result<Log> {
-        let log = Log::load(ctx, self.run, self.job)?.unwrap_or_else(|| Log {
-            visible: self.visible.clone(),
-            pages: vec![],
-            pending: None,
-            deleted: 0,
-            sealed: false,
-            digest: String::new(),
-        });
+        let log =
+            Log::load(ctx, self.run, self.job)?.unwrap_or_else(|| Log::new(self.visible.clone()));
         if !actions::permits(ctx)?.contains(&self.job)
             || log.visible != *self.visible
             || self.index >= 8
@@ -598,18 +615,11 @@ impl Receipt {
             return Err(Error::Invalid("Actions log chunk integrity failure"));
         }
         let step: Step = serde_json::from_slice(&body)?;
-        let [stdout, mut stderr] = step.render(&visible)?;
+        let mut streams = step.render(&visible)?;
         if let Some(message) = chunk.message {
-            // This line explains the output before it. The sandbox clock may
-            // run ahead, so never let a reader sort it any earlier.
-            let time = [&stdout, &stderr]
-                .into_iter()
-                .filter_map(|stream| stream.times_ms.last().copied())
-                .chain(chunk.recorded_ms.and_then(|at| at.try_into().ok()))
-                .max()
-                .unwrap_or_default();
-            stderr.insert(stderr.lines.len(), message, time);
+            explain(&mut streams, message, chunk.recorded_ms);
         }
+        let [stdout, stderr] = streams;
         self.value["step"] = json!({
             "index":chunk.index,"part":step.part,"partial":chunk.partial,"exit":step.exit,
             "stdout":stdout,"stderr":stderr,"recorded_ms":chunk.recorded_ms,
@@ -648,24 +658,38 @@ impl Read for Page {
             return Ok(None);
         };
         let expires = ctx.document::<i64>(EXPIRY)?;
-        let Some(log) = Log::load(ctx, &page.run, index)? else {
-            return Ok(ctx.document(&expired_key(index))?.map(metadata));
+        let retained = expires.is_none_or(|at| ctx.now_ms() < at);
+        // The host that ran the job can be gone without a word in its log.
+        let lost = actions::lost(ctx, index)?.filter(|_| retained);
+        let log = match Log::load(ctx, &page.run, index)? {
+            Some(log) => log,
+            None if lost.is_some() => Log::new(Visible::Lines(vec![])),
+            None => return Ok(ctx.document(&expired_key(index))?.map(metadata)),
         };
-        if expires.is_some_and(|at| ctx.now_ms() >= at) {
+        if !retained {
             return Ok(Some(metadata(expired(&log))));
         }
         // The page after the last stored one can already have lines.
         let mut open = Value::Null;
-        if page.cursor == log.pages.len()
-            && !log.sealed
-            && let Some(lines) = ctx.document::<Open>(&open_key(index))?
-            && (lines.index, lines.page.part) == log.next()
-        {
-            let [stdout, stderr] = lines.page.render(&log.visible)?;
-            open = json!({
-                "index":lines.index,"label":lines.label,"part":lines.page.part,"partial":true,
-                "exit":null,"stdout":stdout,"stderr":stderr,"recorded_ms":lines.recorded_ms,
-            });
+        if page.cursor == log.pages.len() && !log.sealed {
+            let (step, part) = log.next();
+            let lines = ctx
+                .document::<Open>(&open_key(index))?
+                .filter(|lines| (lines.index, lines.page.part) == (step, part));
+            let (mut streams, label, recorded) = match lines {
+                Some(l) => (l.page.render(&log.visible)?, l.label, Some(l.recorded_ms)),
+                None => (Default::default(), None, lost.map(|(at, _)| at)),
+            };
+            if let Some((at, end)) = lost {
+                explain(&mut streams, format!("Error: {}", end.text()), Some(at));
+            }
+            if let Some(recorded_ms) = recorded {
+                let [stdout, stderr] = streams;
+                open = json!({
+                    "index":step,"label":label,"part":part,"partial":true,
+                    "exit":null,"stdout":stdout,"stderr":stderr,"recorded_ms":recorded_ms,
+                });
+            }
         }
         if page.cursor > log.pages.len() || (log.pages.is_empty() && open.is_null()) {
             return Ok(None);

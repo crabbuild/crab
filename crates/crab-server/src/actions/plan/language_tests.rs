@@ -417,12 +417,12 @@ jobs:
     let groups = saved.admit(&BTreeMap::new()).unwrap().job_groups;
     assert_eq!(groups[&2].group, "report-1-second");
     assert_eq!(
-        saved.schedule(&[(0, Change::Expired)].into()).unwrap(),
+        saved.schedule(&[(0, Change::Cancelled)].into()).unwrap(),
         ["cancelled", "queued", "blocked", "blocked"]
     );
     assert_eq!(
         saved
-            .schedule(&[(0, Change::Expired), (1, Change::Expired)].into())
+            .schedule(&[(0, Change::Cancelled), (1, Change::Cancelled)].into())
             .unwrap(),
         ["cancelled", "cancelled", "queued", "blocked"]
     );
@@ -430,9 +430,9 @@ jobs:
         saved
             .schedule(
                 &[
-                    (0, Change::Expired),
-                    (1, Change::Expired),
-                    (2, Change::Expired)
+                    (0, Change::Cancelled),
+                    (1, Change::Cancelled),
+                    (2, Change::Cancelled)
                 ]
                 .into()
             )

@@ -255,6 +255,19 @@ pub(super) enum End {
 }
 
 impl End {
+    /// What the log of the job says.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Capacity => "The server had no capacity to start the sandbox.",
+            Self::Unstarted => "The sandbox did not start. The server log has the cause.",
+            Self::Failed => "The runner stopped before this step finished.",
+            Self::Expired => "The job reached its time limit.",
+            Self::Stopped => "The sandbox stopped before this step finished.",
+            Self::Memory => "The sandbox stopped because the job used all of its memory.",
+            Self::Lost => "The runner lost its connection to Crab.",
+        }
+    }
+
     pub fn of(exit: i64) -> Self {
         if exit == EXPIRED {
             Self::Expired

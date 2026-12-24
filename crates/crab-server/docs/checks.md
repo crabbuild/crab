@@ -1413,7 +1413,9 @@ has no live view.
 A drained terminal stream seals the
 log (`complete`). The final page then has `eof: true`. Cancellation or
 collection failure can leave an incomplete log. Its last lines stay in
-`open`. Check the run state before polling again.
+`open`. If the job reached its time limit or lost its runner, `open` ends
+with that reason, even without other output. Check the run state before
+polling again.
 
 After retirement and terminal delivery, ActionRun sets `expires_ms` to
 30 days after acknowledgement, independently of source expiry. At that

@@ -22,7 +22,12 @@ impl Outcome {
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Change {
     Replaced(uuid::Uuid),
-    Expired,
+    /// The lease of the job ended then, at its time limit or because its
+    /// runner was lost before that.
+    Expired {
+        at: i64,
+        lost: bool,
+    },
     Completed(Outcome),
     Reused {
         attempt: u32,
@@ -31,6 +36,8 @@ pub(crate) enum Change {
         failed: bool,
     },
     Skipped,
+    /// An earlier attempt cancelled the job.
+    Cancelled,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -97,7 +104,7 @@ impl Plan {
                     outputs: values.remove(&i).ok_or("missing job outputs")?,
                 },
                 "skipped" => Change::Skipped,
-                "cancelled" => Change::Expired,
+                "cancelled" => Change::Cancelled,
                 _ => return Err("unfinished job"),
             };
             reused.insert(i, change);

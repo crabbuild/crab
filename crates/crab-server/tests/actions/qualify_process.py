@@ -287,17 +287,18 @@ def terminal(request, detail, timeout):
 
 
 def ended(request, detail, cancelled=False):
-    # A job that loses its sandbox, runner or capacity fails and says why. It is
-    # cancelled on request, or if no host was left to report before its lease ended.
+    # A job that loses its sandbox, runner or capacity says why. It fails, or it is
+    # cancelled if no host was left to report before its lease ended.
     view = terminal(request, detail, 120)
     assert view["status"] in (["cancelled"] if cancelled else ["cancelled", "failure"]), view["status"]
     assert not view["artifacts"]
-    for job in (job["id"] for job in view["jobs"] if job["state"] == "failure"):
+    lost = ["failure"] if cancelled else ["cancelled", "failure"]
+    for job in (job["id"] for job in view["jobs"] if job["state"] in lost):
         for cursor in range(64):
             page = request(f"{detail}/jobs/{urllib.parse.quote(job, safe='')}/logs?cursor={cursor}")
-            if page["eof"]:
+            if page["eof"] or not page["step"]:
                 break
-        reason, = page["step"]["stderr"]["lines"][-1:]
+        reason, = (page["step"] or page["open"])["stderr"]["lines"][-1:]
         assert reason.startswith("Error: "), reason
         print("Reported", job, reason, flush=True)
     return view

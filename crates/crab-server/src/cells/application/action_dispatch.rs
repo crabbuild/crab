@@ -252,15 +252,7 @@ async fn stopped(
             visible: &host.visible(run),
             partial: false,
             seal: true,
-            error: Some(match end {
-                End::Capacity => "The server had no capacity to start the sandbox.",
-                End::Unstarted => "The sandbox did not start. The server log has the cause.",
-                End::Failed => "The runner stopped before this step finished.",
-                End::Stopped => "The sandbox stopped before this step finished.",
-                End::Memory => "The sandbox stopped because the job used all of its memory.",
-                End::Expired => "The job reached its time limit.",
-                End::Lost => "The runner lost its connection to Crab.",
-            }),
+            error: Some(end.text()),
         };
         publish_page(context, host, &record, log, None).await?;
     }

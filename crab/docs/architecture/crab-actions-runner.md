@@ -3607,9 +3607,9 @@ trial. Changing the runtime registration affects every job on the VM.
 | `--worker-loss` | The probe kills its own serving process during a persistent sandbox command. Its guard stops the child before restart. Replay returns the same interrupted run and a new submission completes. |
 
 A job that loses its sandbox ends in one of two ways. A server that is
-back before the lease of the job ends fails it, and the last line of the
-job's log gives the reason. Otherwise the lease ends first and the job is
-cancelled. The probe accepts both and prints the reason. Results from
+back before the lease of the job ends fails it. Otherwise the lease ends
+first and the job is cancelled. In both cases the last line of the job's
+log gives the reason. The probe accepts both and prints it. Results from
 before 2026-12-23 show only cancelled runs.
 
 The host uses three local Docker reads per start attempt for daemon

@@ -250,7 +250,7 @@ impl Mutation for ExecutorPermit {
         if released && row.leases.contains_key(&job) {
             // A lost result cannot leave a granted job permanently waiting
             // for an executor that no longer exists.
-            row.observe(ctx, job, Change::Expired)?;
+            row.lose(ctx, job)?;
             schedule(ctx)?;
         }
         ctx.put_document(&receipt, &input)?;

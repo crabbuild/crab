@@ -1073,7 +1073,20 @@ fn overdue(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     })?;
     report(ctx, &run, &[1])?;
     retire(ctx, &run, 0)?;
-    launch(ctx, &run, 1)
+    launch(ctx, &run, 1)?;
+
+    // Only the last lease of a job lasts until its time limit.
+    let limit = run.deadline_ms;
+    ctx.wait(limit - ctx.now_ms());
+    for (at, lost) in [(limit - 1, true), (limit, false)] {
+        let mut row = entry(ctx, &run)?;
+        row.leases.get_mut(&1).unwrap().until = at;
+        row.update = None;
+        row.lose(ctx, 1)?;
+        let ended = Change::Expired { at, lost };
+        assert!(row.update == Some(Scope::Jobs([(1, ended)].into())));
+    }
+    Ok(())
 }
 
 // Two planning-only runs come first. The approval of a third run is replaced
