@@ -15,8 +15,8 @@ use crate::cells::{
     },
     runtime, unix_now_ms,
 };
-use cellar::sdk::containers::SandboxFailureKind;
-use ed25519_dalek::SigningKey;
+use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState};
+use ed25519_dalek::{Signer, SigningKey};
 use permits::{Assignment, Evidence, ExecutorPermit};
 use serde_json::json;
 use std::sync::Arc;
@@ -817,15 +817,18 @@ fn report(ctx: &mut Transaction<'_>, run: &Run, ready: &[usize]) -> Result<()> {
     acknowledged(ctx, demand, now, delivered)
 }
 
-fn sandbox(ctx: &mut Transaction<'_>, run: &Run, job: usize, evidence: Evidence) -> Result<()> {
-    let assignment = Assignment {
+fn assignment(ctx: &Transaction<'_>, run: &Run, job: usize) -> Assignment {
+    Assignment {
         run: run.clone(),
         job,
         executor: ctx.executor.unwrap().executor().into(),
         manifest: "b".repeat(64),
-    };
+    }
+}
+
+fn sandbox(ctx: &mut Transaction<'_>, run: &Run, job: usize, evidence: Evidence) -> Result<()> {
     let permit = ExecutorPermit {
-        assignment,
+        assignment: assignment(ctx, run, job),
         evidence,
     };
     ExecutorPermit::execute(ctx, permit)?;
@@ -839,8 +842,21 @@ fn launch(ctx: &mut Transaction<'_>, run: &Run, job: usize) -> Result<()> {
 }
 
 fn retire(ctx: &mut Transaction<'_>, run: &Run, job: usize) -> Result<()> {
-    let gone = Evidence::OpenRefused(SandboxFailureKind::Refused);
-    sandbox(ctx, run, job, gone)
+    let mut child = SandboxAllocation {
+        name: assignment(ctx, run, job).name()?,
+        parent_incarnation: "e".repeat(32),
+        generation: 1,
+        revision: 1,
+        binding: crate::cells::sandbox::BINDING.into(),
+        parameters_digest: "c".repeat(64),
+        execution_name: format!("sandbox-{}", "f".repeat(64)),
+        execution_scope: format!("Sandbox:sandbox-{}", "f".repeat(64)),
+        state: SandboxAllocationState::Reserved,
+    };
+    sandbox(ctx, run, job, Evidence::Catalog(child.clone()))?;
+    child.revision += 1;
+    child.state = SandboxAllocationState::Deleted;
+    sandbox(ctx, run, job, Evidence::Catalog(child))
 }
 
 // A newer push waits for the run in progress and replaces the one that waited
@@ -941,6 +957,48 @@ fn legs(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     assert!(row.update.is_none() && row.permitted.is_empty());
     retire(ctx, &run, 0)?;
     launch(ctx, &run, 1)
+}
+
+// A host that cannot start a sandbox can fail the job, but not complete it.
+// The slot stays taken until the reservation is gone.
+fn unstarted(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
+    let event = publish(ctx, repository, oid('a'), push_plan())?;
+    let run = receipt(ctx, event)?.run;
+    report(ctx, &run, &[0])?;
+    launch(ctx, &run, 0)?;
+    let host = ctx.executor.unwrap();
+    let permit = ExecutorPermit {
+        assignment: assignment(ctx, &run, 0),
+        evidence: Evidence::Open,
+    };
+    let send = |ctx: &mut Transaction<'_>, result| {
+        let mut report = reports::Report {
+            assignment: permit.assignment.clone(),
+            sequence: 1,
+            valid_until_ms: entry(ctx, &run)?.leases[&0].until,
+            result,
+            caches: Vec::new(),
+            signature: Vec::new(),
+        };
+        let signature = host.key.sign(&report.message(&permit)?);
+        report.signature = signature.to_bytes().to_vec();
+        reports::Report::execute(ctx, report)
+    };
+    for result in [None, Some(Outcome::default())] {
+        assert!(matches!(send(ctx, result), Err(Error::RequestConflict)));
+    }
+    let failure = Outcome {
+        failed: true,
+        ..Default::default()
+    };
+    send(ctx, Some(failure))?;
+    report(ctx, &run, &[])?;
+    let row = entry(ctx, &run)?;
+    assert!(row.leases.is_empty() && row.permitted.is_empty());
+    assert_eq!(row.executing, [0].into());
+    retire(ctx, &run, 0)?;
+    assert!(entry(ctx, &run)?.executing.is_empty());
+    Ok(())
 }
 
 // Change a run as an earlier admission would have stored it.
@@ -1585,6 +1643,7 @@ pub(in crate::cells::repository) enum Case {
     Skipped,
     Legs,
     Overdue,
+    Unstarted,
     Capacity,
     Outranked,
     Promoted,
@@ -1651,6 +1710,7 @@ impl Mutation for Exercise {
             Case::Skipped => skipped(ctx, repository, workflow)?,
             Case::Legs => legs(ctx, repository)?,
             Case::Overdue => overdue(ctx, repository)?,
+            Case::Unstarted => unstarted(ctx, repository)?,
             Case::Capacity => capacity(ctx, repository)?,
             Case::Outranked => outranked(ctx, repository)?,
             Case::Promoted => promoted(ctx, repository)?,
@@ -1819,6 +1879,11 @@ async fn a_run_without_work_takes_no_group_and_cannot_satisfy_a_merge_rule() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_has_started_outlives_its_queue_deadline() {
     exercise(Case::Overdue).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_without_a_sandbox_can_only_fail_and_keeps_its_slot() {
+    exercise(Case::Unstarted).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

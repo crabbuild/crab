@@ -169,7 +169,7 @@ impl CellCapacityReport {
         admission.actions_slots = actions_slots;
         // A catalog read touches rows 0..=ROW_SHARDS. Leave room for the
         // three indexes, Directory, package catalog, Repository and a run and
-        // sandbox per slot. Evicting the sandbox during polling stops its container.
+        // sandbox per slot. A running sandbox keeps its Cell and cannot make room.
         let rows = usize::from(crate::cells::catalog::transaction::ROW_SHARDS) + 1;
         if actions_slots != 0
             && admission.max_active_cells < rows + 6 + 2 * usize::from(actions_slots)

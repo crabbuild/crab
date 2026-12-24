@@ -12,8 +12,14 @@ use cellar::sdk::{
 };
 
 pub(super) const OBSERVATION_BYTES: usize = 32 * 1024;
+// The last record of a step also holds a log page.
+const RECORD_BYTES: usize = OBSERVATION_BYTES + super::action_logs::PAGE_BYTES + 4096;
 // shell.cjs exits with this code when the lease or the job's time limit ends.
-pub(super) const EXPIRED: i64 = 2;
+const EXPIRED: i64 = 2;
+// Jobs run beside one idle process that keeps their sandbox alive. It outlasts
+// the longest job and ends a sandbox that nothing is left to stop.
+pub(super) const SANDBOX_LIFE: std::time::Duration =
+    std::time::Duration::from_secs((crate::actions::plan::MAX_MINUTES + 10) * 60);
 // Each request includes the writer and base64 data inside Cellar's 256 KiB envelope.
 pub(super) const PACK_CHUNK_BYTES: usize = 128 * 1024;
 
@@ -73,7 +79,7 @@ pub(super) fn retire(
 }
 
 pub(super) fn command(first: Value, runner: Value, until: i64) -> Value {
-    let input = json!({"first": first, "runner":runner, "until":until});
+    let input = json!({"first":first,"runner":runner,"until":until,"inbox":slot("")});
     job_command(&[
         "/probe/runtime/bin/node",
         "-e",
@@ -116,10 +122,12 @@ pub(super) fn take_capacity_retry(
 pub(super) fn open(
     context: &Context,
     name: &str,
+    approval: &str,
     retry: Option<SandboxAllocation>,
 ) -> HandlerFuture<SandboxAllocation> {
     let context = context.clone();
     let name = name.to_owned();
+    let labels = super::watchdog::approved(approval);
     Box::pin(async move {
         let catalog = SandboxCatalog::open(&context)?;
         let current = catalog.get(&context, &name)?;
@@ -136,12 +144,13 @@ pub(super) fn open(
             // original reservation. Never repeat an ambiguous create.
             return Ok(current);
         }
+        let idle = ["/bin/sleep", &SANDBOX_LIFE.as_secs().to_string()];
         let result = catalog
             .start_child(
                 &context,
                 &name,
                 super::sandbox::BINDING,
-                json!({"options":{"enable_internet":false}}),
+                json!({"options":{"enable_internet":false,"entrypoint":idle,"labels":labels}}),
             )
             .await;
         let Err(error) = result else {
@@ -226,6 +235,72 @@ pub(super) fn launch(
     Ok(launch_state(context.storage()?.get_json(&key)?.as_ref()))
 }
 
+/// Why a job ended before its runner completed it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum End {
+    /// The host had no room for the sandbox.
+    Capacity,
+    /// The sandbox did not start.
+    Unstarted,
+    /// The runner failed.
+    Failed,
+    /// The runner stopped at the end of its lease or of the job's time.
+    Expired,
+    /// The sandbox stopped.
+    Stopped,
+    /// The sandbox stopped at its memory limit.
+    Memory,
+    /// Nothing can tell how the runner is doing.
+    Lost,
+}
+
+impl End {
+    pub fn of(exit: i64) -> Self {
+        if exit == EXPIRED {
+            Self::Expired
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+/// Why the sandbox of a job does not run, if that is final.
+pub(super) fn gone(context: &Context, child: &SandboxAllocation) -> HandlerFuture<Option<End>> {
+    let (context, child) = (context.clone(), child.clone());
+    Box::pin(async move {
+        let catalog = SandboxCatalog::open(&context)?;
+        Ok(end(&catalog.inspect_child(&context, &child).await?))
+    })
+}
+
+// Cellar inspects a sandbox only between two operations. One that is still
+// starting then had its only start fail.
+fn end(sandbox: &Value) -> Option<End> {
+    let provider = &sandbox["provider"];
+    match sandbox["state"].as_str() {
+        _ if provider["state"] != "stopped" => None,
+        Some("starting") => Some(End::Unstarted),
+        Some("ready") if provider["memory"] == true => Some(End::Memory),
+        Some("ready") => Some(End::Stopped),
+        _ => None,
+    }
+}
+
+#[test]
+fn only_a_final_state_of_the_sandbox_ends_its_job() {
+    let end = |state, provider| end(&json!({"state":state,"provider":provider}));
+    let stopped = json!({"state":"stopped","generation":null});
+    let memory = json!({"state":"stopped","generation":null,"memory":true});
+    let running = json!({"state":"running","generation":null});
+    assert_eq!(end("ready", stopped.clone()), Some(End::Stopped));
+    assert_eq!(end("ready", memory), Some(End::Memory));
+    assert_eq!(end("starting", stopped.clone()), Some(End::Unstarted));
+    // The start can still arrive, or the job is ending already.
+    assert_eq!(end("unstarted", stopped.clone()), None);
+    assert_eq!(end("deleting", stopped), None);
+    assert_eq!(end("ready", running), None);
+}
+
 pub(super) enum Turn {
     /// Nothing to record yet.
     Wait,
@@ -233,7 +308,9 @@ pub(super) enum Turn {
     Moved,
     Page(Progress),
     /// The process ended and every complete line it wrote was consumed.
-    Stopped(i64),
+    Stopped(End),
+    /// Cellar cannot tell any more what became of the command.
+    Lost,
 }
 
 pub(super) struct Progress {
@@ -248,9 +325,15 @@ pub(super) struct Progress {
     pub remainder: Option<(String, Value)>,
 }
 
+/// Where the runner finds a delivery. Shared memory still has room for it when
+/// a step has filled the disk of the job.
+pub(super) fn slot(name: &str) -> String {
+    format!("/dev/shm/crab-{name}")
+}
+
 fn delivery_request(path: &str, bytes: &[u8]) -> Value {
-    // Docker archive writes land below runsc's private root overlay.
-    // Publish inside that overlay with fixed code. Workflow data is a
+    // Docker archive writes land below the mounts of runsc.
+    // Publish inside the sandbox with fixed code. Workflow data is a
     // separate argument, never executable text in the delivery helper.
     let writer = r#"const fs=require("node:fs"); const slot=process.argv[1]; const tmp=slot+"."+process.pid; fs.writeFileSync(tmp,Buffer.concat(process.argv.slice(2).map(s=>Buffer.from(s,"base64"))),{flag:"wx"}); fs.renameSync(tmp,slot)"#;
     // Split before encoding to keep each argument below MAX_ARG_STRLEN.
@@ -274,7 +357,7 @@ fn delivery_request(path: &str, bytes: &[u8]) -> Value {
 fn full_checkout_chunk_fits_the_sandbox_message_and_each_linux_argument() {
     use cellar::sdk::containers::MAX_SANDBOX_MESSAGE_BYTES;
 
-    let request = delivery_request("/tmp/job/pack-191", &vec![0xff; PACK_CHUNK_BYTES]);
+    let request = delivery_request(&slot("pack-191"), &vec![0xff; PACK_CHUNK_BYTES]);
     assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_SANDBOX_MESSAGE_BYTES);
     for arg in request["options"]["cmd"].as_array().unwrap() {
         assert!(arg.as_str().unwrap().len() < 128 * 1024);
@@ -284,14 +367,14 @@ fn full_checkout_chunk_fits_the_sandbox_message_and_each_linux_argument() {
 pub(super) async fn publish(
     ctx: &Context,
     child: &SandboxAllocation,
-    path: &str,
+    name: &str,
     bytes: &[u8],
 ) -> <HandlerFuture<()> as std::future::Future>::Output {
-    let request = delivery_request(path, bytes);
+    let request = delivery_request(&slot(name), bytes);
     let delivery = SandboxCatalog::open(ctx)?
         .execute_child(ctx, child, "container.exec_output", request)
         .await?;
-    if delivery["exit_code"] != 0 || (path == "/tmp/job/lease" && delivery["armed"] != true) {
+    if delivery["exit_code"] != 0 || (name == "lease" && delivery["armed"] != true) {
         return Err(std::io::Error::other("Actions sandbox delivery failed").into());
     }
     Ok(())
@@ -318,8 +401,7 @@ pub(super) fn resume(
             return Err(std::io::Error::other("Invalid Actions step").into());
         }
         let next = index + 1;
-        let path = format!("/tmp/job/step-{next}");
-        publish(&ctx, &child, &path, &bytes).await?;
+        publish(&ctx, &child, &format!("step-{next}"), &bytes).await?;
         saved["index"] = json!(next);
         saved["error"] = step["error"].clone();
         saved["data"] = json!("");
@@ -400,12 +482,14 @@ pub(super) fn advance(
             _ if status["cancel_requested"] != false => return Ok(Turn::Wait),
             Some("running") => None,
             Some("terminated") => Some(status["exit_code"].as_i64().ok_or_else(invalid)?),
+            // Without a revision the command never reached the sandbox.
+            Some("unknown") if status["revision"] != 0 => return Ok(Turn::Lost),
             _ => return Ok(Turn::Wait),
         };
         let mut data = STANDARD.decode(saved["data"].as_str().ok_or_else(invalid)?)?;
         let position = status["position"]
             .as_u64()
-            .filter(|v| *v <= 256)
+            .filter(|v| *v <= 2048)
             .ok_or_else(invalid)?;
         let cursor = status["cursor"]
             .as_u64()
@@ -422,18 +506,16 @@ pub(super) fn advance(
                 .ok_or_else(invalid)? as usize;
             let observation: Value = serde_json::from_slice(&data[..end])?;
             let error = saved["error"].as_str().map(str::to_owned);
-            let remainder = if observation.get("chunk").is_some() {
-                if end > 4096 || observation.as_object().is_none_or(|o| o.len() != 1) {
-                    return Err(invalid().into());
-                }
+            // Only the last record of a step has other fields than its page.
+            let partial = observation.get("log").is_none();
+            let single = observation.as_object().is_some_and(|o| o.len() == 1);
+            if end > RECORD_BYTES || (partial && !single) || (!partial && end + 1 != data.len()) {
+                return Err(invalid().into());
+            }
+            let remainder = partial.then(|| {
                 saved["data"] = json!(STANDARD.encode(&data[end + 1..]));
-                Some((key, saved))
-            } else {
-                if end > OBSERVATION_BYTES + 4096 || end + 1 != data.len() {
-                    return Err(invalid().into());
-                }
-                None
-            };
+                (key, saved)
+            });
             return Ok(Turn::Page(Progress {
                 index,
                 observation,
@@ -443,7 +525,7 @@ pub(super) fn advance(
             }));
         }
         if cursor == position {
-            return Ok(exit.map_or(Turn::Wait, Turn::Stopped));
+            return Ok(exit.map_or(Turn::Wait, |exit| Turn::Stopped(End::of(exit))));
         }
         let sequence = cursor + 1;
         if saved["cursor"] == cursor {
@@ -457,18 +539,17 @@ pub(super) fn advance(
             if frame["channel"] != "stdout"
                 || frame["sequence"] != sequence
                 || frame["chunk_digest"] != digest
-                || data.len() > OBSERVATION_BYTES + 4096
+                || data.len() > RECORD_BYTES
                 || bytes.len() > 64 * 1024
-                || data.len() + bytes.len() > 72 * 1024
             {
                 return Err(invalid().into());
             }
-            // Eight observations and 64 redacted pages share a checkpoint
-            // budget. Only a new frame is charged, including on lost ack.
+            // Eight observations and 64 pages share a checkpoint budget.
+            // Only a new frame is charged, including on lost ack.
             let total = saved["bytes"]
                 .as_u64()
                 .and_then(|n| n.checked_add(bytes.len() as u64))
-                .filter(|n| *n <= 512 * 1024)
+                .filter(|n| *n <= 3 * 1024 * 1024)
                 .ok_or_else(invalid)?;
             saved["bytes"] = json!(total);
             data.extend(bytes);

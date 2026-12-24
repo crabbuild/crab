@@ -336,9 +336,9 @@ impl Transfer<'_> {
             if index.len() > READ_BYTES {
                 return Err(INVALID);
             }
-            let path = format!("/tmp/job/artifact-{}-index", self.index);
+            let name = format!("artifact-{}-index", self.index);
             self.check(false).await?;
-            executor::publish(self.context, self.child, &path, &index)
+            executor::publish(self.context, self.child, &name, &index)
                 .await
                 .map_err(Error::sdk)?;
             json!({"sha256":format!("{:x}",Sha256::digest(index))})
@@ -349,8 +349,8 @@ impl Transfer<'_> {
             if i.is_multiple_of(8) {
                 self.check(i != 0).await?;
             }
-            let path = format!("/tmp/job/artifact-{}-{i}", self.index);
-            executor::publish(self.context, self.child, &path, block)
+            let name = format!("artifact-{}-{i}", self.index);
+            executor::publish(self.context, self.child, &name, block)
                 .await
                 .map_err(Error::sdk)?;
         }

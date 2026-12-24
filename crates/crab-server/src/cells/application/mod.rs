@@ -125,6 +125,21 @@ impl<'a> Transaction<'a> {
         self.storage.delete(key).map_err(Error::sdk)
     }
 
+    /// Deletes values without decoding them, so that a large one cannot stop
+    /// the cleanup of the others. Returns their number.
+    pub(in crate::cells) fn delete_first(&self, prefix: &str, limit: usize) -> Result<usize> {
+        let options = cellar::sdk::storage::ListOptions {
+            prefix: Some(prefix.to_owned()),
+            limit: Some(limit),
+            ..Default::default()
+        };
+        let values = self.storage.list(&options).map_err(Error::sdk)?;
+        for (key, _) in &values {
+            self.delete_document(key)?;
+        }
+        Ok(values.len())
+    }
+
     pub(in crate::cells) fn set_alarm(&self, deadline: Option<i64>) -> Result<()> {
         match deadline {
             Some(deadline) => self.storage.set_alarm(deadline),

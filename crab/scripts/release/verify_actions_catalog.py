@@ -147,6 +147,8 @@ def verify_image(stream, manifest, platform, tools=None, stage=None):
         if tools is not None:
             settings = config["config"]
             require(not settings.get("Volumes"), "unexpected runner volumes")
+            # The server's idle command would only become its arguments.
+            require(not settings.get("Entrypoint"), "unexpected runner entrypoint")
             require(re.fullmatch(r"[1-9][0-9]*(?::[1-9][0-9]*)?", settings.get("User", "")),
                     "expected a numeric unprivileged runner user")
         layers = image["layers"]

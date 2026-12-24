@@ -6,17 +6,18 @@ const { constants: { signals } } = require("node:os");
 const { join } = require("node:path");
 const { createHash } = require("node:crypto");
 const { spawn } = require("node:child_process");
-const { first, runner, until: initial } = JSON.parse(process.argv[1]);
+const { stripVTControlCharacters } = require("node:util");
+const { first, runner, until: initial, inbox } = JSON.parse(process.argv[1]);
 const started = performance.now();
 const epoch = Date.now();
 let until = initial;
 let stepDeadline = Infinity;
-const ticket = join(process.env.TMPDIR, "lease");
+const ticket = inbox + "lease";
 const root = fs.mkdtempSync(join(process.env.TMPDIR, "crab-"));
 // The host's isolated artifact reader addresses the same per-job workspace.
 const workspace = join(process.env.TMPDIR, "workspace");
-// Keep workflow temporary files away from lease tickets, file commands
-// and staged chunks. Both roots live only for this sandbox generation.
+// Keep workflow temporary files away from the file commands of the steps.
+// Both roots live only for this sandbox generation.
 const runnerTemp = join(process.env.TMPDIR, "temp");
 const home = join(process.env.TMPDIR, "home");
 fs.mkdirSync(home, { mode: 0o700 });
@@ -40,7 +41,8 @@ function allow(condition, code) {
 function attempt(code, action) {
     try { return action(); }
     catch (error) {
-        throw error instanceof Fault || error instanceof Expired ? error : new Fault(code);
+        if (error instanceof Fault || error instanceof Expired) throw error;
+        throw new Fault(error.code === "ENOSPC" ? "disk" : code);
     }
 }
 
@@ -169,7 +171,7 @@ function inventory(scope) {
 // A slot is written only after the parent persists the previous observation
 // and verifies the lease again. Each rename publishes a complete slot.
 async function receive(index) {
-    const slot = join(process.env.TMPDIR, "step-" + index);
+    const slot = inbox + "step-" + index;
     for (;;) {
         remaining();
         if (fs.existsSync(slot)) {
@@ -193,52 +195,121 @@ function emit(value) {
     }
 }
 
+// A log shows all output if the operator allows it. Otherwise it only says
+// which approved line a line equals, and no other text leaves the sandbox.
+const readable = first.visible === "text";
+const approved = (first.visible?.lines ?? []).map(line => Buffer.from(line));
+// A readable line shows this many characters. The collector keeps at least
+// twice as many, so it finds every value to hide that starts among them.
+const LINE = 4096;
+const LINE_BYTES = readable ? 6 * LINE : 128;
+// Leaves room in a 32 KiB page for its other fields.
+const PAGE_BYTES = 31 * 1024;
+const clock = () => epoch + Math.floor(performance.now() - started);
+// The pages this job has filled, and how many its current step can fill.
+let pages = 0, share;
+// When the oldest visible line arrived that no reader can see yet.
+let waiting;
+
+// The count and size cover a whole page, also its lines that were sent.
 function emptyStream() {
-    // One byte for the approved index (255 means redacted) plus elapsed
-    // milliseconds. Even two 255-line streams fit the 4 KiB page together.
-    return { bytes: 0, lines: [], toJSON() {
-        if (!this.lines.length) return { bytes: this.bytes, lines: [] };
+    return { bytes: 0, lines: [], count: 0, size: 0, toJSON() {
         return { bytes: this.bytes, omitted: this.omitted,
-            lines: { epoch, data: Buffer.concat(this.lines).toString("base64") } };
+            lines: this.lines.map(line => line.value), times_ms: this.lines.map(line => line.at) };
     } };
 }
-// Every producer encodes its lines here. Any other value in a page would
-// abort serialization before the terminal observation.
-function record(channel, index) {
-    const line = Buffer.alloc(5);
-    line[0] = index < 0 ? 255 : index;
-    line.writeUInt32LE(Math.floor(performance.now() - started), 1);
-    channel.lines.push(line);
+// Keep the object. A step assigns its result to it when its command ends.
+function turnPage() {
+    emit({ chunk: log });
+    Object.assign(log, { part: log.part + 1, stdout: emptyStream(), stderr: emptyStream() });
+    pages++;
+    waiting = undefined;
 }
-// Compare complete lines, including partial writes across pipe reads. Only
-// allowlisted indices and redaction markers enter the managed output spool.
+// Send the new lines of a page that has room for more. The host joins them.
+// Only a complete page says how its step ended.
+function send() {
+    const { part, stdout, stderr } = log;
+    if (!stdout.lines.length && !stderr.lines.length) return;
+    emit({ open: { part, exit: null, stdout, stderr } });
+    for (const stream of [stdout, stderr]) Object.assign(stream, { bytes: 0, lines: [] });
+    waiting = undefined;
+}
+// Readers see a line within seconds. Every record costs the host requests, so
+// a longer job sends fewer. The last page waits, because it can drop lines.
+function show() {
+    const now = clock();
+    if (now - waiting >= Math.max(3000, (now - epoch) / 100) && log.part + 1 < share) send();
+}
+// The last page of a step keeps approved lines, then the newest others.
+function drop(stream) {
+    const oldest = readable ? 0 : Math.max(stream.lines.findIndex(line => line.value === null), 0);
+    stream.size -= stream.lines.splice(oldest, 1)[0].size;
+    stream.count--;
+    stream.omitted = (stream.omitted ?? 0) + 1;
+}
+function record(name, bytes, value) {
+    // The encoded line and time, and their commas.
+    const line = { value, at: clock(), size: Buffer.byteLength(JSON.stringify(value)) + 15 };
+    const long = () => log[name].count === 256;
+    const full = () => long() || log.stdout.size + log.stderr.size + line.size > PAGE_BYTES;
+    if (full() && log.part + 1 < share) turnPage();
+    while (full()) drop(long() ? log[name] : log.stdout.size > log.stderr.size ? log.stdout : log.stderr);
+    const stream = log[name];
+    stream.lines.push(line);
+    stream.bytes += bytes;
+    stream.count++;
+    stream.size += line.size;
+    if (value !== null) waiting ??= line.at;
+}
+
+// Values that a step hid with add-mask. They stay hidden in later steps.
+const hidden = new Set();
+const clean = text => /[\x00-\x08\x0a-\x1f\x7f-\x9f]/.test(text)
+    ? stripVTControlCharacters(text).replace(/[\x00-\x08\x0a-\x1f\x7f-\x9f]/g, "") : text;
+// Show what a terminal would: no control characters, and only the last state
+// of a line that redraws itself.
+function textOf(data, cut) {
+    const raw = data.toString().replace(/\r+$/, "");
+    const text = clean(raw.slice(raw.lastIndexOf("\r") + 1));
+    const mask = /^\s*::add-mask::(.*)$/is.exec(text);
+    if (mask) {
+        const value = mask[1].replace(/%0D/gi, "\r").replace(/%0A/gi, "\n").replaceAll("%25", "%");
+        for (const line of value.split(/[\r\n]/)) {
+            const secret = clean(line).trim().slice(0, LINE);
+            if (secret) hidden.add(secret);
+        }
+        return "::add-mask::***";
+    }
+    // Nobody knows if a value starts where a cut line ends.
+    const end = Math.min(LINE, cut ? Math.max(text.length - LINE, 0) : text.length);
+    const spans = [];
+    for (const secret of hidden) {
+        for (let at = text.indexOf(secret); at >= 0 && at < end; at = text.indexOf(secret, at + 1)) {
+            spans.push([at, at + secret.length]);
+        }
+    }
+    let shown = "", last = 0;
+    for (const [from, to] of spans.sort((a, b) => a[0] - b[0])) {
+        // Values that touch or overlap must not reveal parts of each other.
+        if (from > last || !shown) shown += text.slice(last, from) + "***";
+        last = Math.max(last, to);
+    }
+    shown += text.slice(last, end);
+    return (cut || end < text.length ? shown + " [cut]" : shown).toWellFormed();
+}
+// Records complete lines, including partial writes across pipe reads.
 // Returns a function that records an unfinished line and ends the capture.
 function capture(stream, name, reject) {
-    const channel = log[name];
     let open = true;
     let length = 0;
     let pending = Buffer.alloc(0);
-    let oversized = false;
+    let cut = false;
     const finish = () => {
-        channel.bytes += length;
+        const index = readable || cut ? -1 : approved.findIndex(line => pending.equals(line));
+        record(name, length, readable ? textOf(pending, cut) : index < 0 ? null : index);
         length = 0;
-        record(channel, oversized ? -1 : (first.log_lines ?? []).findIndex(line => pending.equals(Buffer.from(line))));
-        // Flush one full stream only. The other pipe can still hold an
-        // incomplete line, which must not be matched or counted twice.
-        if (channel.lines.length === 256 && log.part === 7) {
-            // The last page keeps approved lines, then the newest others.
-            const oldest = channel.lines.findIndex(line => line[0] === 255);
-            channel.lines.splice(Math.max(oldest, 0), 1);
-            channel.omitted = (channel.omitted ?? 0) + 1;
-        } else if (channel.lines.length === 256) {
-            const chunk = { part: log.part++, exit: null, stdout: emptyStream(), stderr: emptyStream() };
-            chunk[name] = channel;
-            emit({ chunk });
-            channel.lines = [];
-            channel.bytes = 0;
-        }
         pending = Buffer.alloc(0);
-        oversized = false;
+        cut = false;
     };
     function consume(chunk) {
         totals[name] += chunk.length;
@@ -248,8 +319,9 @@ function capture(stream, name, reject) {
             const end = chunk.indexOf(10, start);
             const part = chunk.subarray(start, end < 0 ? chunk.length : end);
             length += part.length + Number(end >= 0);
-            oversized ||= pending.length + part.length > 128;
-            if (!oversized) pending = Buffer.concat([pending, part]);
+            const room = LINE_BYTES - pending.length;
+            cut ||= part.length > room;
+            if (room) pending = Buffer.concat([pending, part.subarray(0, room)]);
             if (end < 0) break;
             finish();
             start = end + 1;
@@ -302,31 +374,33 @@ async function run(command, args, env, directory = []) {
         process.chdir(join(workspaceRoot, ...directory));
         requireValid(inside(process.cwd()));
     });
-    const child = spawn(command, args, {
+    const child = attempt("spawn", () => spawn(command, args, {
         env, detached: true,
         stdio: ["ignore", "pipe", "pipe"],
-    });
-    if (child.pid) leaders.add(child.pid);
+    }));
+    // A job at its process limit gets a child without a process.
+    child.on("error", () => {});
+    allow(child.pid, "spawn");
+    leaders.add(child.pid);
     let captures = [];
     let timer, grace;
     try {
         const status = await new Promise((resolve, reject) => {
             // Report a signal the way a shell does.
             const settle = (code, signal) => resolve(code ?? 128 + signals[signal]);
-            child.on("error", reject);
             child.on("close", settle);
             // A step may leave a server running for the next steps. It can
             // hold the output open, so do not wait for it.
             child.on("exit", (...status) => { grace = setTimeout(settle, 5000, ...status); });
             captures = ["stdout", "stderr"].map(name => capture(child[name], name, reject));
             timer = setInterval(() => {
-                try { remaining(); } catch (error) { reject(error); }
+                try { remaining(); show(); } catch (error) { reject(error); }
             }, 200);
         });
         remaining();
         return status;
     } catch (error) {
-        if (child.pid) stop(child.pid);
+        stop(child.pid);
         throw error;
     } finally {
         clearInterval(timer);
@@ -348,7 +422,7 @@ function installPack({ chunks, sha256 }) {
     try {
         for (let i = 0; i < chunks; i++) {
             remaining();
-            const path = join(process.env.TMPDIR, "pack-" + i);
+            const path = inbox + "pack-" + i;
             const data = read(path, 128 * 1024);
             requireValid(data.length > 0 && (i === chunks - 1 || data.length === 128 * 1024));
             fs.writeFileSync(fd, data);
@@ -374,7 +448,7 @@ function restore(artifact, index) {
     const base = join(process.env.TMPDIR, artifact.root);
     let files = artifact.files;
     if (!Array.isArray(files)) {
-        const path = join(process.env.TMPDIR, "artifact-" + index + "-index");
+        const path = inbox + "artifact-" + index + "-index";
         const table = read(path, 65536);
         fs.unlinkSync(path);
         requireValid(createHash("sha256").update(table).digest("hex") === files.sha256);
@@ -385,7 +459,7 @@ function restore(artifact, index) {
     const blocks = [];
     for (let i = 0; i < chunks; i++) {
         remaining();
-        const path = join(process.env.TMPDIR, "artifact-" + index + "-" + i);
+        const path = inbox + "artifact-" + index + "-" + i;
         blocks.push(read(path, 128 * 1024));
         fs.unlinkSync(path);
     }
@@ -447,18 +521,18 @@ async function execute(step, index, output, environment, artifact) {
         }
         if (artifact.files) attempt("restore", () => restore(artifact, index));
         if (typeof artifact.hit === "boolean") lines.push("cache-hit=" + artifact.hit);
-        if (lines.length) fs.writeFileSync(output, lines.join("\n") + "\n");
+        if (lines.length) attempt("restore", () => fs.writeFileSync(output, lines.join("\n") + "\n"));
         return artifact.error ? 1 : 0;
     }
     if (step.uses === "actions/upload-artifact@v4" || step.uses === "actions/download-artifact@v4") {
         requireValid(artifact);
         if (artifact.error) return 1;
         if (step.uses === "actions/download-artifact@v4") {
-            const path = attempt("restore", () => restore(artifact, index));
-            fs.writeFileSync(output, "download-path=" + path + "\n");
+            attempt("restore", () =>
+                fs.writeFileSync(output, "download-path=" + restore(artifact, index) + "\n"));
         } else if (artifact.id) {
-            fs.writeFileSync(output, "artifact-id=" + artifact.id + "\nartifact-url=" +
-                artifact.url + "\nartifact-digest=" + artifact.sha256 + "\n");
+            attempt("restore", () => fs.writeFileSync(output, "artifact-id=" + artifact.id +
+                "\nartifact-url=" + artifact.url + "\nartifact-digest=" + artifact.sha256 + "\n"));
         }
         return 0;
     }
@@ -540,7 +614,10 @@ async function collect() {
         const { step, id, file_scope, artifact, error, reserve = 0 } =
             index === 0 ? first : await receive(index);
         totals = { stdout: 0, stderr: 0 };
+        // A step can use the pages that the steps before it left over.
+        share = readable ? Math.floor((64 - pages) / (first.count - index)) : 8;
         log = { part: 0, exit: null, stdout: emptyStream(), stderr: emptyStream() };
+        waiting = undefined;
         if (!step) {
             if (id) steps[id] = { outcome: "skipped", conclusion: "skipped", outputs: {} };
         } else {
@@ -583,13 +660,18 @@ async function collect() {
         if (Buffer.byteLength(JSON.stringify(observation)) > 32768) observation.files = null;
         remaining();
         requireValid(fits(steps, env, 0));
-        requireValid(Buffer.byteLength(JSON.stringify(log)) < 4096);
         emit({ ...observation, log });
+        pages++;
+        log = undefined;
     }
 }
 // Background processes end with the job. Records are written synchronously,
 // so nothing is lost here. The host tells the exit codes apart.
-collect().then(() => 0, error => error instanceof Expired ? 2 : 1).then(code => {
+collect().then(() => 0, error => {
+    // Keep what the step printed before its job had to end.
+    try { if (log) send(); } catch {}
+    return error instanceof Expired ? 2 : 1;
+}).then(code => {
     for (const leader of leaders) stop(leader);
     process.exit(code);
 });

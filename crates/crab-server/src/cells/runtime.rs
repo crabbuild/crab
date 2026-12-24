@@ -540,6 +540,9 @@ impl TestRuntime {
         };
         #[cfg(target_os = "linux")]
         let host = self.engine.then(|| node.info().clone());
+        if let Some(executor) = &self.executor {
+            executor.closing.cancel();
+        }
         let outcome = node
             .shutdown(cellar::sdk::ShutdownMode::Preserve)
             .await

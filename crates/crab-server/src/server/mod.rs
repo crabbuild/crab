@@ -687,6 +687,9 @@ async fn run(config: Config, role: Role) -> Result<()> {
     let repositories = match repositories {
         Ok(repositories) => repositories,
         Err(error) => {
+            if let Some(executor) = &started.executor {
+                executor.closing.cancel();
+            }
             let stopped = started
                 .node
                 .shutdown(cellar::sdk::ShutdownMode::Preserve)
@@ -800,7 +803,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
         metrics,
         security_audit_scan: Default::default(),
     });
-    if let Some(executor) = started.executor {
+    if let Some(executor) = &started.executor {
         executor
             .server
             .set(Arc::downgrade(&server))
@@ -1099,6 +1102,9 @@ async fn run(config: Config, role: Role) -> Result<()> {
             background_result = background_result.and(result);
         }
         started.client.close_admission();
+        if let Some(executor) = &started.executor {
+            executor.closing.cancel();
+        }
         // Restarts preserve this logical node. Explicit scale-down releases
         // ownership and waits for a successor before the transport closes.
         let shutdown_mode = *server.shutdown_mode.borrow();

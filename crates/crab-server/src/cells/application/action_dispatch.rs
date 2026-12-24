@@ -4,7 +4,7 @@ use crate::actions::plan::{Observation, Outcome};
 use crate::cells::{
     action_logs::{self, Record},
     enrollment::Enrollment,
-    executor,
+    executor::{self, End},
     repository::actions::{
         permits::{Assignment, Authority, Evidence, ExecutorPermit, Receipt},
         reports::{LEASE_MS, Lease, Report},
@@ -19,6 +19,8 @@ use tokio::io::AsyncReadExt;
 
 // The runner itself looks for its next step ten times per second.
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
+// Two alarms and one report fit in the last part of a lease.
+const LAST_MS: i64 = 10_000;
 
 pub(super) async fn authority(
     context: &Context,
@@ -75,7 +77,7 @@ pub(super) async fn deliver_lease(
     let message = format!("crab/actions/lease/v1/{}/{until}", child.execution_scope);
     let signature = host.key.sign(message.as_bytes()).to_bytes().to_vec();
     let ticket = serde_json::to_vec(&(until, signature))?;
-    executor::publish(context, child, "/tmp/job/lease", &ticket)
+    executor::publish(context, child, "lease", &ticket)
         .await
         .map_err(Error::sdk)?;
     Ok(())
@@ -156,8 +158,7 @@ async fn stage_checkout(
         if lease.until <= unix_now_ms()? {
             return Err(Error::RequestConflict);
         }
-        let path = format!("/tmp/job/pack-{chunks}");
-        executor::publish(context, child, &path, bytes)
+        executor::publish(context, child, &format!("pack-{chunks}"), bytes)
             .await
             .map_err(Error::sdk)?;
         digest.update(bytes);
@@ -216,7 +217,7 @@ async fn publish_page(
     storage.sync().await.map_err(Error::sdk)
 }
 
-// The runner process ended without completing the job. Say so in the log.
+// The runner ended without completing the job. Say so in the log.
 // A failed job can be rerun by itself, unlike one whose lease ran out.
 async fn stopped(
     context: &Context,
@@ -224,8 +225,11 @@ async fn stopped(
     permit: &ExecutorPermit,
     lease: Lease,
     labels: &[String],
-    exit: i64,
+    mut end: End,
 ) -> Result<()> {
+    if end == End::Expired && lease.until < lease.deadline {
+        end = End::Lost;
+    }
     let (run, job) = (&permit.assignment.run, permit.assignment.job);
     let storage = context.storage().map_err(Error::sdk)?;
     let position = storage
@@ -234,33 +238,34 @@ async fn stopped(
             Ok(action_logs::position(&ctx, run, job)?)
         })
         .map_err(Error::sdk)?;
-    let expired = exit == executor::EXPIRED;
     // No page is missing if the process failed after its final record.
     if let Some((index, part)) = position
         && let Some(label) = labels.get(index)
     {
-        let stream = serde_json::json!({"bytes":0,"lines":[]});
+        let stream = serde_json::json!({"bytes":0,"lines":[],"times_ms":[]});
         let log = serde_json::json!({"part":part,"exit":1,"stdout":stream,"stderr":stream});
         let record = Record {
             run,
             job,
             index,
             label: Some(label),
-            approved: host.log_lines(),
+            visible: &host.visible(),
             partial: false,
             seal: true,
-            error: Some(if !expired {
-                "The runner stopped before this step finished."
-            } else if lease.until < lease.deadline {
-                "The runner lost its connection to Crab."
-            } else {
-                "The job reached its time limit."
+            error: Some(match end {
+                End::Capacity => "The server had no capacity to start the sandbox.",
+                End::Unstarted => "The sandbox did not start. The server log has the cause.",
+                End::Failed => "The runner stopped before this step finished.",
+                End::Stopped => "The sandbox stopped before this step finished.",
+                End::Memory => "The sandbox stopped because the job used all of its memory.",
+                End::Expired => "The job reached its time limit.",
+                End::Lost => "The runner lost its connection to Crab.",
             }),
         };
         publish_page(context, host, &record, log, None).await?;
     }
     // The lease ends within seconds and cancels the job.
-    if !expired {
+    if end != End::Expired {
         let outcome = Outcome {
             failed: true,
             ..Default::default()
@@ -278,6 +283,31 @@ enum Look {
     Quiet,
     /// Only another alarm can find news.
     Done,
+    /// Nothing will complete the job any more.
+    Lost,
+}
+
+/// A job that holds a permit for its sandbox.
+struct Held {
+    permit: ExecutorPermit,
+    lease: Lease,
+    labels: Vec<String>,
+    /// Why the job ends if its lease runs out now.
+    end: End,
+}
+
+impl Held {
+    fn ready(&self) -> bool {
+        matches!(&self.permit.evidence,
+            Evidence::Catalog(child) if child.state == SandboxAllocationState::Ready)
+    }
+
+    // A runner that answers renews its lease long before, except at the time
+    // limit of its job. It reports that limit itself.
+    fn late(&self, lease: &Lease) -> Result<bool> {
+        Ok((!self.ready() || lease.until < lease.deadline)
+            && lease.until <= unix_now_ms()? + LAST_MS)
+    }
 }
 
 /// Drives a granted job for one alarm turn.
@@ -311,18 +341,60 @@ where
                 tokio::time::sleep(wait).await;
                 pause = Some(wait * 2);
             }
-            Look::Done => break,
+            Look::Done | Look::Lost => break,
         }
     }
     Ok(())
 }
 
+// Nobody would see why a job ended if a missing or dead sandbox only let its
+// lease run out. Fail the job with the reason instead.
 async fn look(
     context: &Context,
     opening: &[tokio::sync::Mutex<()>],
     host: &Enrollment,
     run: &actions::Run,
     job: usize,
+) -> Result<Look> {
+    let mut held = None;
+    let found = advance(context, opening, host, run, job, &mut held).await;
+    let Some(held) = held else { return found };
+    let fine = match &found {
+        Ok(Look::Moved | Look::Done) => true,
+        Ok(Look::Quiet) => held.ready() && !held.late(&held.lease)?,
+        Ok(Look::Lost) | Err(_) => false,
+    };
+    if fine {
+        return found;
+    }
+    let gone = match &held.permit.evidence {
+        Evidence::Catalog(child) => executor::gone(context, child).await.unwrap_or_default(),
+        _ => None,
+    };
+    // This look can have renewed the lease or recorded newer evidence.
+    let Ok(Some((evidence, lease))) = authority(context, &held.permit.assignment).await else {
+        return found;
+    };
+    let lost = matches!(found, Ok(Look::Lost)) || held.late(&lease)?;
+    let Some(end) = gone.or(lost.then_some(held.end)) else {
+        return found;
+    };
+    if evidence != held.permit.evidence {
+        return found;
+    }
+    let error = found.err();
+    tracing::warn!(run=%run.key.run, job, ?end, ?error, "Actions sandbox lost");
+    stopped(context, host, &held.permit, lease, &held.labels, end).await?;
+    Ok(Look::Done)
+}
+
+async fn advance(
+    context: &Context,
+    opening: &[tokio::sync::Mutex<()>],
+    host: &Enrollment,
+    run: &actions::Run,
+    job: usize,
+    held: &mut Option<Held>,
 ) -> Result<Look> {
     let now = unix_now_ms()?;
     if !host.authorizes(run, now) || !host.installed(run) {
@@ -367,7 +439,8 @@ async fn look(
     )?;
     let count = first.count;
     let mut step = serde_json::to_value(&first)?;
-    step["log_lines"] = serde_json::to_value(host.log_lines())?;
+    let visible = host.visible();
+    step["visible"] = serde_json::to_value(&visible)?;
     // The lease is assigned after reservation. Bind all static command
     // bytes first, then obtain the deadline only from Repository authority.
     let template = executor::command(step.clone(), runner.clone(), 0);
@@ -406,6 +479,15 @@ async fn look(
     if lease.until <= unix_now_ms()? {
         return Ok(Look::Done);
     }
+    let held = held.insert(Held {
+        permit: ExecutorPermit {
+            assignment: assignment.clone(),
+            evidence: evidence.clone(),
+        },
+        lease,
+        labels: first.labels.clone(),
+        end: End::Unstarted,
+    });
     let child = match evidence {
         Evidence::Open => {
             let name = assignment.name()?;
@@ -427,7 +509,7 @@ async fn look(
             if lease.until <= unix_now_ms()? || !granted()? {
                 return Ok(Look::Done);
             }
-            let result = executor::open(context, &name, retry).await;
+            let result = executor::open(context, &name, host.digest(), retry).await;
             drop(guard);
             let child = match result {
                 Ok(child) => child,
@@ -435,11 +517,11 @@ async fn look(
                     match error.downcast_ref::<SandboxFailure>().map(|f| f.kind) {
                         // The next alarm rechecks authority. Do not renew the
                         // lease or release a slot while waiting for placement.
-                        Some(SandboxFailureKind::Capacity) => return Ok(Look::Done),
-                        Some(SandboxFailureKind::Refused) => {
-                            record(Evidence::OpenRefused(SandboxFailureKind::Refused)).await?;
-                            return Ok(Look::Done);
+                        Some(SandboxFailureKind::Capacity) => {
+                            held.end = End::Capacity;
+                            return Ok(Look::Quiet);
                         }
+                        Some(SandboxFailureKind::Refused) => return Ok(Look::Lost),
                         _ => return Err(Error::sdk(error)),
                     }
                 }
@@ -475,6 +557,8 @@ async fn look(
         assignment: assignment.clone(),
         evidence: Evidence::Catalog(child.clone()),
     };
+    held.permit.evidence = permit.evidence.clone();
+    held.end = End::Lost;
     let launch = executor::launch(context, &child).map_err(Error::sdk)?;
     if launch == executor::Launch::Observe
         && Box::pin(heartbeat(context, host, &permit, lease)).await?
@@ -545,8 +629,9 @@ async fn look(
     let mut progress = match turn {
         executor::Turn::Wait => return Ok(Look::Quiet),
         executor::Turn::Moved => return Ok(Look::Moved),
-        executor::Turn::Stopped(exit) => {
-            stopped(context, host, &permit, lease, &first.labels, exit).await?;
+        executor::Turn::Lost => return Ok(Look::Lost),
+        executor::Turn::Stopped(end) => {
+            stopped(context, host, &permit, lease, &first.labels, end).await?;
             return Ok(Look::Done);
         }
         executor::Turn::Page(progress) => progress,
@@ -555,12 +640,35 @@ async fn look(
     if (!partial && progress.observation["runner"] != runner) || progress.index >= count {
         return Err(Error::Invalid("Invalid Actions step observation"));
     }
-    let field = if partial { "chunk" } else { "log" };
-    let mut log = progress
-        .observation
-        .as_object_mut()
-        .and_then(|o| o.remove(field))
-        .ok_or(Error::Invalid("Missing Actions log"))?;
+    let mut record = Record {
+        run,
+        job,
+        index: progress.index,
+        label: first.labels.get(progress.index).map(String::as_str),
+        visible: &visible,
+        partial,
+        seal: false,
+        error: None,
+    };
+    let mut take = |field| {
+        let fields = progress.observation.as_object_mut();
+        fields.and_then(|fields| fields.remove(field))
+    };
+    // Consume the lines and their checkpoint together. The next frame syncs both.
+    if partial && let Some(lines) = take("open") {
+        storage
+            .transaction_sync(|s| {
+                record.append(&Transaction::alarm(s, unix_now_ms()?), lines)?;
+                if let Some((key, saved)) = &progress.remainder {
+                    s.put_json(key, saved)?;
+                }
+                Ok(())
+            })
+            .map_err(Error::sdk)?;
+        return Ok(Look::Moved);
+    }
+    let mut log =
+        take(if partial { "chunk" } else { "log" }).ok_or(Error::Invalid("Missing Actions log"))?;
     let observation = (!partial)
         .then(|| serde_json::from_value::<Observation>(progress.observation))
         .transpose()?;
@@ -589,16 +697,8 @@ async fn look(
             }
         }));
     }
-    let record = Record {
-        run,
-        job,
-        index: progress.index,
-        label: first.labels.get(progress.index).map(String::as_str),
-        approved: host.log_lines(),
-        partial,
-        seal: next == count && progress.exit == Some(0) && !partial,
-        error: progress.error.as_deref(),
-    };
+    record.seal = next == count && progress.exit == Some(0) && !partial;
+    record.error = progress.error.as_deref();
     publish_page(context, host, &record, log, progress.remainder).await?;
     let Some(observation) = observation else {
         return Ok(Look::Moved);
@@ -606,7 +706,8 @@ async fn look(
     if let Some(exit) = progress.exit
         && (next < count || exit != 0)
     {
-        stopped(context, host, &permit, lease, &first.labels, exit).await?;
+        let end = End::of(exit);
+        stopped(context, host, &permit, lease, &first.labels, end).await?;
         return Ok(Look::Done);
     }
     let Some(outcome) = outcome else {

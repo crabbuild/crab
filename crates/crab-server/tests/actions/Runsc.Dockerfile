@@ -11,4 +11,6 @@ RUN sh install_inputs.sh
 # An empty /tmp gets a separate gVisor tmpfs outside the root overlay quota.
 RUN mkdir /tmp/job
 WORKDIR /tmp/job
-ENTRYPOINT ["/bin/sleep", "300"]
+# Crab starts its own idle command. An entrypoint would end every longer job.
+ENTRYPOINT []
+CMD ["/bin/sleep", "300"]

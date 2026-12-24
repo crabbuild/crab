@@ -584,7 +584,7 @@ jobs:
     use crate::cells::repository::actions::permits::{
         Active, Assignment, Evidence, ExecutorPermit, Receipt,
     };
-    use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState, SandboxFailureKind};
+    use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState};
     let assignment = Assignment {
         run: matrix.run.clone(),
         job: 0,
@@ -632,17 +632,6 @@ jobs:
             .output,
         Receipt::Reconcile(name.clone())
     );
-    for kind in [SandboxFailureKind::Unknown, SandboxFailureKind::Capacity] {
-        assert!(matches!(
-            update(
-                &node.client,
-                assignment.clone(),
-                Evidence::OpenRefused(kind)
-            )
-            .await,
-            Err(Error::RequestConflict)
-        ));
-    }
     let mut allocation = SandboxAllocation {
         name,
         parent_incarnation: "e".repeat(32),
@@ -758,11 +747,7 @@ jobs:
     allocation.state = SandboxAllocationState::Deleted;
     let mut other = allocation.clone();
     other.generation += 1;
-    for evidence in [
-        Evidence::Catalog(other),
-        Evidence::OpenRefused(SandboxFailureKind::Capacity),
-        Evidence::OpenRefused(SandboxFailureKind::Unknown),
-    ] {
+    for evidence in [Evidence::Catalog(other), Evidence::NotStarted] {
         assert!(matches!(
             update(client, assignment.clone(), evidence).await,
             Err(Error::RequestConflict)
@@ -1400,6 +1385,14 @@ jobs:
         std::fs::write(&options.signature, issuer.sign(&bytes).to_bytes()).unwrap();
         enrollment::Enrollment::load(&options).await
     };
+    // A log shows all output or only the approved lines, never both.
+    policy["log_text"] = true.into();
+    assert!(load(&policy).await.is_ok());
+    policy["log_lines"] = serde_json::json!(["verified"]);
+    assert!(load(&policy).await.is_err());
+    for field in ["log_text", "log_lines"] {
+        policy.as_object_mut().unwrap().remove(field);
+    }
     for slots in [0, 2, 3] {
         policy["slots"] = serde_json::json!(slots);
         assert!(load(&policy).await.is_err());

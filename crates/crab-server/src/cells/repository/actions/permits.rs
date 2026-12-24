@@ -1,6 +1,6 @@
 //! Repository capacity remains charged across the executor's start and cleanup gates.
 use super::*;
-use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState, SandboxFailureKind};
+use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Assignment {
@@ -16,20 +16,21 @@ impl Assignment {
     }
 }
 
-// Only the trusted driver can report an open refusal or an observation from
-// the parent catalog. A command refusal on a ready child is not an open refusal.
+// Only the trusted driver can report an observation from the parent catalog.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Evidence {
     Open,
     NotStarted,
-    OpenRefused(SandboxFailureKind),
     Catalog(SandboxAllocation),
 }
 
 impl Evidence {
     fn released(&self) -> bool {
-        matches!(self, Self::NotStarted | Self::OpenRefused(_))
-            || matches!(self, Self::Catalog(child) if child.state == SandboxAllocationState::Deleted)
+        match self {
+            Self::Open => false,
+            Self::NotStarted => true,
+            Self::Catalog(child) => child.state == SandboxAllocationState::Deleted,
+        }
     }
 }
 
@@ -214,7 +215,6 @@ impl Mutation for ExecutorPermit {
                 }
                 schedule(ctx)?;
             }
-            (Some(Evidence::Open), Evidence::OpenRefused(SandboxFailureKind::Refused)) => {}
             (Some(Evidence::Open), Evidence::NotStarted)
                 if run.enrollment.is_some()
                     && (row.stop.is_some()
@@ -258,8 +258,8 @@ impl Mutation for ExecutorPermit {
             timing.finished_ms = Some(ctx.now_ms());
         }
         if released && row.leases.contains_key(&job) {
-            // An open refusal or lost result cannot leave a granted job
-            // permanently waiting for an executor that no longer exists.
+            // A lost result cannot leave a granted job permanently waiting
+            // for an executor that no longer exists.
             row.observe(ctx, job, Change::Expired)?;
             schedule(ctx)?;
         }

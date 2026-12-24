@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     cells::{
         action_artifacts::{self, Artifact},
-        action_logs::{self, Page, Record},
+        action_logs::{self, Page, Record, Visible},
         action_output::{Delete, Target},
         actions::{Key, Run},
         runtime, unix_now_ms,
@@ -265,6 +265,41 @@ async fn log_intents_survive_lost_puts_and_expire_with_unpublished_pages() {
     h.close().await;
 }
 
+// Store a run of this repository whose only job holds its permit.
+fn dispatched(
+    storage: &Storage,
+    repo: &crate::repository::Repository,
+    now: i64,
+) -> crate::cells::Result<Run> {
+    storage
+        .transaction_sync(|s| {
+            let mut run = granted(s, now)?;
+            run.key.repository = repo.id;
+            run.owner_epoch = repo.ownership_epoch;
+            Transaction::alarm(s, now).put_document(actions::STATE, &run)?;
+            Ok(run)
+        })
+        .map_err(Error::sdk)
+}
+
+fn read_page(
+    storage: &Storage,
+    run: &Run,
+    cursor: usize,
+    at: i64,
+) -> crate::cells::Result<Option<action_logs::Receipt>> {
+    storage
+        .transaction_sync(|s| {
+            let page = Page {
+                run: run.clone(),
+                job: "ci[0]".into(),
+                cursor,
+            };
+            Ok(Page::execute(&mut Transaction::alarm(s, at), page)?)
+        })
+        .map_err(Error::sdk)
+}
+
 fn check_logs(
     storage: Storage,
     origin: Arc<DelayedAuth>,
@@ -275,55 +310,21 @@ fn check_logs(
             .repositories
             .get(&("team".into(), "private".into()))
             .unwrap();
-        let key = Key {
-            repository: repo.id,
-            run: Uuid::now_v7(),
-            attempt: 1,
-        };
         let now = unix_now_ms()?;
-        let run = Run {
-            key,
-            workflow: Uuid::now_v7(),
-            event: Uuid::now_v7(),
-            source_transaction: "source".into(),
-            push: None,
-            pull: None,
-            full_name: "team/private".into(),
-            path: ".github/workflows/ci.yml".into(),
-            reference: "refs/heads/main".into(),
-            commit: "a".repeat(40),
-            owner_epoch: repo.ownership_epoch,
-            plan_digest: "b".repeat(64),
-            enrollment: Some("issuer".into()),
-            queued_ms: now,
-            source_expires_ms: now + 100,
-            queue_deadline_ms: now + 1000,
-            deadline_ms: now + 2000,
-        };
-        storage.transaction_sync(|s| {
-            let ctx = Transaction::alarm(s, now);
-            ctx.put_document(actions::STATE, &run)?;
-            let job = json!({
-                "id":"build", "workflow":"ci", "runner":"ubuntu-latest","contents_read":true,
-                "continue_on_error":false, "needs":[], "matrix":{}, "timeout_minutes":1,
-                "max_parallel":1,"fail_fast":true,"state":"running"
-            });
-            ctx.put_document("actions/v1/jobs/00", &job)?;
-            ctx.put_document("actions/v1/permits", &[0])?;
-            Ok(())
-        })?;
+        let run = dispatched(&storage, &repo, now)?;
+        let key = run.key;
         let diagnostic = "::error file=src/lib.rs,line=12,col=4::Invalid field";
-        let approved = [
+        let visible = Visible::Lines(vec![
             "build ready".to_owned(),
             diagnostic.to_owned(),
             "::error file=hidden,line=3::Unobserved".to_owned(),
-        ];
+        ]);
         let record = |index, partial| Record {
             run: &run,
             job: 0,
             index,
             label: Some("Build project"),
-            approved: &approved,
+            visible: &visible,
             partial,
             seal: false,
             error: None,
@@ -334,32 +335,23 @@ fn check_logs(
             })
         };
         assert_eq!(next()?, Some((0, 0)));
-        let page = |cursor, at| {
-            storage.transaction_sync(|s| {
-                Ok(Page::execute(
-                    &mut Transaction::alarm(s, at),
-                    Page {
-                        run: run.clone(),
-                        job: "build".into(),
-                        cursor,
-                    },
-                )?)
-            })
-        };
+        let page = |cursor, at| read_page(&storage, &run, cursor, at);
         let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
         let first = action_logs::path(&repo, key, 0, 0);
         for cursor in 0..9 {
             let partial = cursor < 7;
             let receipt = record(usize::from(cursor == 8), partial);
+            // The number of an approved line, or none for any other.
             let lines = if partial {
                 vec![None; 256]
             } else {
                 vec![Some(0), None, Some(1)]
             };
+            let times = vec![now; lines.len()];
             let mut value = json!({
                 "part":cursor%8, "exit":if cursor == 7 { Some(2) } else { None },
-                "stdout":{"bytes":512, "lines":lines},
-                "stderr":{"bytes":0, "lines":[]}
+                "stdout":{"bytes":512, "lines":lines, "times_ms":times},
+                "stderr":{"bytes":0, "lines":[], "times_ms":[]}
             });
             if cursor == 7 {
                 assert_eq!(next()?, Some((0, 7)));
@@ -385,7 +377,7 @@ fn check_logs(
             let retry = retry.store(&server, &run, 0).await?;
             let cost = calls();
             assert_eq!((cost.puts, cost.lists), (1, 0));
-            assert!(cost.gets + cost.heads <= 2 && cost.written_bytes <= 4096);
+            assert!(cost.gets + cost.heads <= 2 && cost.written_bytes <= 6 * 1024);
             if cursor == 8 {
                 storage.put_json("actions/v1/permits", &json!([]))?;
                 assert!(
@@ -423,7 +415,7 @@ fn check_logs(
         let read = calls();
         assert_eq!((read.gets, read.heads, read.lists), (1, 0, 0));
         assert!(read.read_bytes <= 4096);
-        let (body, _) = repo.store.get_with_etag_bounded(&first, 4096).await?;
+        let (body, _) = repo.store.get_with_etag_bounded(&first, 6 * 1024).await?;
         assert!(!String::from_utf8_lossy(&body).contains("build ready"));
         repo.store
             .put_overwrite(&first, vec![0; body.len()].into())
@@ -469,4 +461,152 @@ fn check_logs(
         assert_eq!(expired["sha256"], purged["sha256"]);
         Ok(())
     })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readers_follow_a_page_before_it_is_complete() {
+    let h = Harness::new(false).await;
+    let server = h.server.clone();
+    with_storage(Arc::new(move |storage| {
+        let server = server.clone();
+        check_open_page(storage, server)
+    }))
+    .await;
+    h.close().await;
+}
+
+fn check_open_page(storage: Storage, server: Arc<crate::server::Server>) -> HandlerFuture<()> {
+    Box::pin(async move {
+        let repo = server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+        let now = unix_now_ms()?;
+        let run = dispatched(&storage, &repo, now)?;
+        let visible = Visible::Text;
+        let record = |index, partial| Record {
+            run: &run,
+            job: 0,
+            index,
+            label: Some("Build"),
+            visible: &visible,
+            partial,
+            seal: false,
+            error: None,
+        };
+        let page = |part, exit: Option<u8>, lines: &[&str]| {
+            let bytes = lines.iter().map(|line| line.len() + 1).sum::<usize>();
+            json!({
+                "part":part, "exit":exit,
+                "stdout":{"bytes":bytes, "lines":lines, "times_ms":vec![now; lines.len()]},
+                "stderr":{"bytes":0, "lines":[], "times_ms":[]}
+            })
+        };
+        let append = |index, value| {
+            storage.transaction_sync(|s| {
+                Ok(record(index, true).append(&Transaction::alarm(s, now), value)?)
+            })
+        };
+        let read = async |cursor| match read_page(&storage, &run, cursor, now)? {
+            Some(receipt) => receipt.read(&repo, run.key).await.map(Some),
+            None => Ok(None),
+        };
+        assert!(read(0).await?.is_none());
+        append(0, page(0, None, &["compiling"]))?;
+        append(0, page(0, None, &["linking"]))?;
+        // A viewer that knows only complete pages waits for this one.
+        let live = read(0).await?.unwrap();
+        assert!(live["step"].is_null() && live["next"] == 0 && live["eof"] == false);
+        assert_eq!(live["open"]["label"], "Build");
+        assert_eq!(live["open"]["stdout"]["bytes"], 18);
+        assert_eq!(
+            live["open"]["stdout"]["lines"],
+            json!(["compiling", "linking"])
+        );
+        // Lines of another page, or a result, need the complete page first.
+        assert!(append(0, page(1, None, &["early"])).is_err());
+        assert!(append(1, page(0, None, &["early"])).is_err());
+        assert!(append(0, page(0, Some(0), &["ended"])).is_err());
+        assert!(append(0, page(0, None, &["\u{1b}[31m"])).is_err());
+        // The complete page has each line once, also if its delivery repeats.
+        for _ in 0..2 {
+            let last = page(0, Some(0), &["finished"]);
+            let request = storage.transaction_sync(|s| {
+                Ok(record(0, false).reserve(&Transaction::alarm(s, now), last)?)
+            })?;
+            let stored = request.store(&server, &run, 0).await?;
+            storage.transaction_sync(|s| {
+                Ok(record(0, false).commit(&Transaction::alarm(s, now), stored)?)
+            })?;
+        }
+        let stored = read(0).await?.unwrap();
+        assert!(stored["open"].is_null());
+        assert_eq!(
+            stored["step"]["stdout"]["lines"],
+            json!(["compiling", "linking", "finished"])
+        );
+        assert!(read(1).await?.unwrap()["open"].is_null());
+        append(1, page(0, None, &["next step"]))?;
+        assert_eq!(read(1).await?.unwrap()["open"]["index"], 1);
+        // A run can end before the page is complete. The lines stay readable
+        // until the log expires, and leave nothing behind.
+        storage.transaction_sync(|s| Ok(action_logs::schedule(&Transaction::alarm(s, now))?))?;
+        let open = read(1).await?.unwrap();
+        assert_eq!(open["open"]["stdout"]["lines"], json!(["next step"]));
+        let at = now + 12_000;
+        let expired = read_page(&storage, &run, 1, at)?.unwrap();
+        assert_eq!(expired.read(&repo, run.key).await?["expired"], true);
+        let leftovers = storage.transaction_sync(|s| {
+            let ctx = Transaction::alarm(s, at);
+            // A checkpoint can exceed the limit of a document.
+            s.put_json(
+                "actions/v1/command/a",
+                &json!("a".repeat(MAX_DOCUMENT_BYTES)),
+            )?;
+            let (_, target) = action_logs::cleanup(&ctx, &run)?;
+            target.unwrap().collected(&ctx)?;
+            assert_eq!(action_logs::cleanup(&ctx, &run)?, (None, None));
+            Ok(["actions/v1/command/", "actions/v1/log"]
+                .map(|prefix| ctx.documents_after::<Value>(prefix, None, 8).unwrap().len()))
+        })?;
+        // The expiry and the receipt of the expired log.
+        assert_eq!(leftovers, [0, 2]);
+        Ok(())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_without_a_complete_page_expires() {
+    with_storage(Arc::new(|storage| {
+        Box::pin(async move {
+            storage.transaction_sync(|s| {
+                let now = unix_now_ms()?;
+                let run = granted(s, now)?;
+                let ctx = Transaction::alarm(s, now);
+                let line = json!({"bytes":2, "lines":[null], "times_ms":[now]});
+                let none = json!({"bytes":0, "lines":[], "times_ms":[]});
+                let record = Record {
+                    run: &run,
+                    job: 0,
+                    index: 0,
+                    label: None,
+                    visible: &Visible::Lines(vec![]),
+                    partial: true,
+                    seal: false,
+                    error: None,
+                };
+                let lines = json!({"part":0, "exit":null, "stdout":line, "stderr":none});
+                record.append(&ctx, lines)?;
+                action_logs::schedule(&ctx)?;
+                let late = Transaction::alarm(s, now + 12_000);
+                let soon = (Some(now + 12_000), None);
+                assert_eq!(action_logs::cleanup(&late, &run)?, soon);
+                assert_eq!(action_logs::cleanup(&late, &run)?, (None, None));
+                s.rollback()?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+    }))
+    .await;
 }

@@ -1,5 +1,5 @@
 //! Operator authority for a pinned workflow and a Cellar executor.
-use super::{Error, Result, actions::Run, unix_now_ms};
+use super::{Error, Result, action_logs::Visible, actions::Run, unix_now_ms};
 use crate::ActionsExecutorConfig;
 use cellar::sdk::{Application, DeploymentGraph, ExternalNodeServices};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
@@ -30,6 +30,8 @@ struct Approval {
     catalog_sha256: String,
     #[serde(default)]
     log_lines: Vec<String>,
+    #[serde(default)]
+    log_text: bool,
     repository: uuid::Uuid,
     owner_epoch: u32,
     commit: Option<String>,
@@ -212,6 +214,9 @@ pub(crate) struct Enrollment {
     approval: Approval,
     digest: String,
     pub key: SigningKey,
+    /// Cancel this before stopping the node. Cellar waits for the events that
+    /// keep the Cells of running sandboxes loaded.
+    pub closing: tokio_util::sync::CancellationToken,
 }
 
 impl Enrollment {
@@ -260,6 +265,7 @@ impl Enrollment {
                 .log_lines
                 .iter()
                 .any(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
+            || (approval.log_text && !approval.log_lines.is_empty())
             || approval.repository.is_nil()
             || approval.executor
                 != blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string()
@@ -283,6 +289,7 @@ impl Enrollment {
             approval,
             digest: format!("{:x}", Sha256::digest(document)),
             key,
+            closing: Default::default(),
         })
     }
 
@@ -343,6 +350,10 @@ impl Enrollment {
         self.approval.slots
     }
 
+    pub(super) fn digest(&self) -> &str {
+        &self.digest
+    }
+
     pub fn executor(&self) -> &str {
         &self.approval.executor
     }
@@ -351,8 +362,11 @@ impl Enrollment {
         self.approval.expires_ms
     }
 
-    pub fn log_lines(&self) -> &[String] {
-        &self.approval.log_lines
+    pub(super) fn visible(&self) -> Visible {
+        if self.approval.log_text {
+            return Visible::Text;
+        }
+        Visible::Lines(self.approval.log_lines.clone())
     }
 
     pub async fn install(
@@ -366,7 +380,7 @@ impl Enrollment {
             super::sandbox::declare(graph);
             return Ok(super::sandbox::application(
                 application,
-                Arc::new(Remote(self.digest.clone())),
+                Arc::new(Remote(super::sandbox::configuration())),
             ));
         }
         if !cfg!(target_os = "linux") {
@@ -394,6 +408,7 @@ impl Enrollment {
             &self.approval.fence_image,
             architecture()?,
             self.slots(),
+            self.closing.clone(),
         )
         .await?;
         Ok(super::sandbox::application(application, executor))

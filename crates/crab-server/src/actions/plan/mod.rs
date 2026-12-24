@@ -30,6 +30,8 @@ type Fields = Map<String, Value>;
 type Check<T> = Result<T, &'static str>;
 
 const SHARED_GROUP: &str = "a job cannot share its own workflow group";
+/// The longest time that a workflow can give a job or step.
+pub(crate) const MAX_MINUTES: u64 = 60;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Plan {
@@ -465,7 +467,7 @@ fn steps(
         scope.condition(step.get("if"))?;
         *line = Some(loc.line);
         if let Some(v) = step.get("timeout-minutes")
-            && !matches!(scope.resolve(v)?.as_u64(), Some(1..=60))
+            && !matches!(scope.resolve(v)?.as_u64(), Some(1..=MAX_MINUTES))
         {
             return Err("invalid step timeout");
         }
@@ -1060,7 +1062,7 @@ impl Builder<'_> {
                         Some(v) => scope
                             .resolve(v)?
                             .as_u64()
-                            .filter(|n| (1..=60).contains(n))
+                            .filter(|n| (1..=MAX_MINUTES).contains(n))
                             .ok_or("invalid job timeout")?,
                         None => 30,
                     };

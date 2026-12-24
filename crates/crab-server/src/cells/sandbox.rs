@@ -3,12 +3,20 @@ use cellar::sdk::{
     Application, Cell, CellIdentity, Context, DeploymentGraph, HandlerFuture, Invocation, Output,
     containers::SandboxExecutor,
 };
+use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc};
 
 pub(super) const CLASS: &str = "ActionSandbox";
 pub(super) const BINDING: &str = "SANDBOXES";
 
 type SdkResult<T> = <HandlerFuture<T> as Future>::Output;
+
+// Cellar refuses every action on a sandbox, also its removal, once this digest
+// changes. A new approval must be able to remove the sandboxes of the last one,
+// so each start names its approval instead and the host refuses any other.
+pub(super) fn configuration() -> String {
+    format!("{:x}", Sha256::digest("crab/actions/sandbox/v1"))
+}
 
 pub(super) struct Resources {
     pub instance: &'static str,

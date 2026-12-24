@@ -319,8 +319,9 @@ class ReleaseCatalog(unittest.TestCase):
             with self.subTest(overlay=overlay), self.assertRaises(ValueError):
                 self.prepare_runner(overlay=overlay)
 
-    def test_runner_requires_unprivileged_user_no_volumes_and_matching_diff_ids(self):
-        for options in [dict(User="0:0"), dict(Volumes={"/probe": {}}), dict(wrong_diff=True)]:
+    def test_runner_requires_unprivileged_user_and_no_volumes_or_entrypoint(self):
+        for options in [dict(User="0:0"), dict(Volumes={"/probe": {}}),
+                        dict(Entrypoint=["/bin/sleep", "300"]), dict(wrong_diff=True)]:
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.prepare_runner(**options)
 

@@ -27,7 +27,7 @@ pub(crate) enum Root {
 }
 
 // Convert only the two known sandbox paths to relative paths. Neither
-// arbitrary absolute paths nor siblings such as /tmp/job/lease are inputs.
+// arbitrary absolute paths nor siblings such as /tmp/job/home are inputs.
 fn relative(value: &str) -> (Root, &str) {
     for (root, kind) in [
         (super::runtime::RUNNER_TEMP, Root::Temp),

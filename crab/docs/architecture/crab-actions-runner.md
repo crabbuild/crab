@@ -143,8 +143,11 @@ output sink stops the workload and produces an unsuccessful result. The first
 release collects output on the trusted host and redacts before immutable upload.
 Job code has no log-upload credential, host spool path or object-store key.
 
-Require a configuration digest that covers the execution permission and
-isolation profile. Keep the terminal record until confirmed child retirement.
+Require a configuration digest that names the execution permission and
+isolation profile. Cellar refuses every action on a sandbox once this digest
+changes, including its removal. Keep it the same across approvals, and let
+each start name its approval, which the host compares with its own. Keep the
+terminal record until confirmed child retirement.
 The Linux probe must test output, exit and cancellation races within ordinary
 handler budgets. A sandbox self-report cannot prove success.
 
@@ -868,7 +871,7 @@ the disk reservation.
 These are selected deployment targets to qualify, not
 claims that the pinned engine exposes every required quota. Refuse readiness
 where the full profile cannot be enforced; adjust it only through a reviewed
-profile revision and new configuration digest.
+profile revision. Drain every sandbox before a new configuration digest.
 
 ## 8. Checks, APIs and browser behavior
 
@@ -2469,28 +2472,45 @@ the worker and guard remains outside this protection.
 
 #### Execution logs
 
-The collector encodes only approved line indexes and redaction markers.
+The signed approval decides what a log shows. By default the collector
+encodes only approved line indexes and redaction markers. With `log_text`
+it sends each line as a terminal would show it, without control characters,
+and hides the values that a step names with `add-mask`. A job holds no token
+or service grant, so nothing else needs redaction yet. Filter credentials at
+this boundary before any job receives one.
+
 [Writers can page through logs](../../../crates/crab-server/docs/checks.md#execution-logs)
 as commands run. ActionRun keeps a checksummed manifest per job.
-Repository storage holds up to 64 immutable pages per job. Each step allows 4 MiB per stream, seven
-256-line pages and one final page. A longer stream keeps its approved lines
+Repository storage holds up to 64 immutable pages per job. A page ends at
+256 lines of a stream or 31 KiB of encoded lines. Each step allows 4 MiB per
+stream and eight pages. Readable logs let a step use the pages that earlier
+steps left over. A longer step keeps its approved lines
 and its newest others on the final page, with a count of the lines left out.
 Raw output shares a 16 MiB limit
 across both streams and all steps. A step over either byte limit fails.
 The collector charges incoming bytes
 and ActionRun checks cumulative receipts, counting each completed step
-once. The frame checkpoint charges up to 512 KiB for all observations
+once. The frame checkpoint charges up to 3 MiB for all observations
 and log pages in a job, with no additional charge on ack replay. This
-does not qualify aggregate spool space across jobs on Cellar 0.2.2.
+does not qualify aggregate spool space across jobs on Cellar 0.3.0.
 A managed frame can contain multiple
 pages or part of a page. Checkpoint it before provider acknowledgement.
 Consume one complete page and advance the saved byte position atomically.
 Only the final observation can release a new instruction. Stream drain
 still gates a successful seal.
 
+A quiet command would otherwise hide its last lines until its page is
+complete. The collector sends the visible lines of an unfinished page once
+the oldest has waited for three seconds, or 1% of the job's age if that is
+longer. ActionRun keeps them beside the manifest, joins later ones and
+finally stores the whole page. A steady printer costs at most about 350 such
+records in its first hour, each with three Cell commits and no object of its
+own. Redacted lines wait for their page. A job that ends early keeps the
+lines it already sent.
+
 A step that fails without output of its own needs a reason in its log. The
 collector reports only a code, such as `timeout` or `directory`. The server
-adds the matching sentence after the approved lines. The guest cannot place
+adds the matching sentence after the output. The guest cannot place
 text in a log this way.
 
 The [log ledger](../../../crates/crab-server/src/cells/action_logs.rs)
@@ -2506,10 +2526,9 @@ The [storage test](../../../crates/crab-server/src/cells/application/action_outp
 covers lost replies, revoked permits, corruption and expiry. Budget one
 PUT and up to two verification reads per page attempt, one GET per page
 view and one DELETE per key per collection attempt. No LIST, Git read
-or idle log polling is needed. Each object is at most 4 KiB. Six steps
-with one page each use at most 24 KiB. The 32-job limit bounds an
-attempt to 2,048 objects and 8 MiB. These figures exclude retries, Cell
-replication, billing and the managed frame spool.
+or idle log polling is needed. Each object is at most 32 KiB. The 32-job
+limit bounds an attempt to 2,048 objects and 64 MiB. These figures exclude
+retries, Cell replication, billing and the managed frame spool.
 
 After retirement and terminal delivery, the 30-day expiry alarm removes
 up to four frame checkpoints and schedules up to eight page deletions
@@ -2574,7 +2593,8 @@ checkout and setup-node trees, Node 20 binary and Node 22 tool cache with the
 verified inputs. It checks regular file contents, modes, npm links and the
 completion marker without extracting files to the host. Build with the
 [offline installer](../../../crates/crab-server/tests/actions/install_inputs.sh)
-and its standard umask. Use a numeric non-root user and no image volumes.
+and its standard umask. Use a numeric non-root user, no image volumes and no
+entrypoint. The server's idle command would only become its arguments.
 The selected trees must be installed once. Later replacements and
 [whiteouts](https://github.com/opencontainers/image-spec/blob/v1.1.0/layer.md#whiteouts)
 that hide them fail verification.

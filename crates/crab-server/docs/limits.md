@@ -13,8 +13,9 @@ container reservation in its pressure measurements. Admission fails if
 less than 1 GiB remains below the high watermark after that charge.
 One slot needs at least 25 resident Cells and two need 27. Allow 17 row
 partitions, three catalog indexes, the directory, package registry,
-repository and a run and sandbox per slot. Larger workloads may
-still evict running sandboxes. Check capacity under representative load.
+repository and a run and sandbox per slot. A running sandbox keeps its
+Cell loaded until the job ends. Larger workloads reload the other Cells
+more often. Check capacity under representative load.
 An API peer with `placement = "remote"` makes no sandbox reservation.
 It still needs capacity for repository, catalog and workflow operations.
 Each added runner participates in fleet replication and refreshes the

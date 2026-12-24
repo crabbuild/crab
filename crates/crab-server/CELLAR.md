@@ -266,16 +266,18 @@ on a drained host to import the selected images and check their Docker IDs.
 Hosts without a source checkout can use the
 [standalone offline installer](../../crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
 Keep the verified receipt. The runner image must provide `/usr/bin/env`,
-`/usr/bin/prlimit`, `/bin/bash`, `/bin/sh`, `/probe/runtime/bin/node`, a writable `/tmp/job`
-and an idle entrypoint. Checkout needs `/usr/bin/git`. For Node jobs install
+`/usr/bin/prlimit`, `/bin/bash`, `/bin/sh`, `/bin/sleep`,
+`/probe/runtime/bin/node` and a writable `/tmp/job`. Do not set an
+entrypoint. Crab runs `/bin/sleep` to keep the sandbox for the longest job,
+and an entrypoint would replace it. Checkout needs `/usr/bin/git`. For Node jobs install
 the pinned setup-node distribution and Node 22.24.0 cache as in
 [`install_inputs.sh`](tests/actions/install_inputs.sh) under `/probe`.
 Use identical policies, credentials, architecture
-and image IDs on every participating peer. Drain claims before rotating
-or removing the profile. A new approval cancels the unfinished runs of
-the previous one. If it includes pull request updates, the server tests
-the open pull requests again. Never give a job the Docker socket or host
-keys.
+and image IDs on every participating peer. A new approval cancels the
+unfinished runs of the previous one and removes their sandboxes. If it
+includes pull request updates, the server tests the open pull requests
+again. Drain claims before removing the profile. Never give a job the
+Docker socket or host keys.
 
 1. [Preview the manual workflow](docs/checks.md#preview-a-push-or-pull-request)
    on the default branch. Review the exact YAML, local calls, commit,
@@ -293,7 +295,8 @@ keys.
    | `profile` | `crab-steps-v6` |
    | `slots` | Optional integer, 1 or 2. Defaults to 1. Match [the configured capacity](#concurrent-jobs) on every peer. |
    | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
-   | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Defaults to empty. |
+   | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Logs redact all others. Defaults to empty. |
+   | `log_text` | Optional boolean. `true` shows [all output](docs/checks.md#execution-logs) to everyone who can write to the repository. Cannot be combined with `log_lines`. Defaults to `false`. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
    | `plan_digest` | Reviewed 64-digit plan digest |
    | `commit` or `trusted_branch` | Exactly one source scope. Use the reviewed 40-digit lowercase Git ID for a single commit. |
@@ -410,6 +413,11 @@ Enrollment rejects a mismatch. Each slot reserves one `compute-2` sandbox.
 | --- | --- | --- | --- | --- |
 | 1 | 2 | 4 GiB | 6,400 MiB | 25 |
 | 2 | 4 | 8 GiB | 11,520 MiB | 27 |
+
+A run and its job each take one resident Cell, and a running sandbox keeps
+its own. At the minimum only a few remain for repositories, so the server
+loads their Cells again and again. Give a server with several active
+repositories more memory. With 10 GiB and one slot it keeps 72 Cells.
 
 Run `cells capacity --json` and check `admission.actions_slots` and
 `admission.max_active_cells` after descriptor limits. Remote API peers
@@ -576,18 +584,21 @@ change it with `--new-peer` while retaining the same signed executor
 approval. Automatic takeover remains unqualified.
 
 [Job logs](docs/checks.md#execution-logs) stream one page when either
-pipe reaches 256 complete lines. The final page includes both remaining
-streams. Each step allows seven intermediate pages and a final page. In a
-longer stream the final page keeps approved lines first, then the newest
+pipe reaches 256 complete lines or both hold about 31 KiB of text. The
+final page includes both remaining streams. A job stores up to 64 pages.
+In a longer step the final page keeps approved lines and the newest
 others, and says how many it left out. Each pipe accepts 4 MiB per step.
 The job shares 16 MiB across all steps and both pipes. Crossing either
-limit fails the step. Managed evidence has a separate 512 KiB and
-256 frame ceiling per job, counted before acknowledgement. Crossing it
+limit fails the step. Managed evidence has a separate 3 MiB and
+2,048 frame ceiling per job, counted before acknowledgement. Crossing it
 fails collection. Earlier pages stay available as incomplete evidence.
 These limits do not bound Cellar's host-wide spool.
-The collector sends only byte counts and indexes into the approved lines.
-Other lines become `[redacted]`. Keep secrets out of the job, including
-approved literals. The observed line order and counts remain visible.
+
+Without `log_text` the collector sends only byte counts, times and indexes
+into the approved lines. Other lines become `[redacted]`. The observed
+line order and counts remain visible. With `log_text` it sends the text
+and hides only the values that a step names with `add-mask`. Keep secrets
+out of the job in both cases, including approved literals.
 
 Use fresh development Cells for the object-backed log format. The
 ActionRun manifest references immutable pages under `actions/logs/v1/`

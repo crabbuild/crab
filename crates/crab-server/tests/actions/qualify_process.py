@@ -125,7 +125,7 @@ def wait_storage(endpoint, online):
 
 
 def running_jobs(count):
-    # Wait for a persistent exec, not just the container's idle entrypoint
+    # Wait for a persistent exec, not just the container's idle command
     # or a short-lived lease writer. Never request command arguments.
     start = time.monotonic()
     deadline = start + 60

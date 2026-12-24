@@ -798,7 +798,8 @@ A missing receipt, another actor or a previous ownership epoch returns
 Open a run and select a job. Follow **Needs** to inspect a prerequisite
 or **Needed by** to see which jobs depend on it. Each selection opens the
 job in the displayed attempt.
-Writers can page through redacted output and request cancellation.
+Writers can page through [the output](#execution-logs) and request
+cancellation.
 A queued run without approval cannot start. Dispatch does not enable
 automatic push or pull request execution or publish a required check.
 
@@ -1001,8 +1002,18 @@ Later steps run only if their condition allows it, for example
 | An expression, command file or working directory is unusable | The step fails and its log gives the reason |
 | The command leaves a server in the background | Later steps can use the server, which ends with the job |
 
-A job runs for up to 30 minutes unless its own `timeout-minutes` sets 1 to
-60. At that limit it ends as `cancelled` and no further step runs.
+All steps of a job share these limits.
+
+| When a job | Result |
+| --- | --- |
+| Runs for 30 minutes, or for its own `timeout-minutes` (1 to 60) | The job ends as `cancelled` |
+| Writes more than 128 MiB of files, including the checkout | Commands fail with a full disk. Later steps can delete files. |
+| Has 400 processes | Commands and steps that need another process fail |
+| Uses more than 4 GiB of memory | The job fails |
+| Gets no sandbox within a minute, or loses it | The job fails |
+
+A job that ends early runs no further step, not even with `if: always()`.
+The last line of its log gives the reason.
 
 #### Step command files
 
@@ -1020,8 +1031,7 @@ and results. Its [job outputs](../CELLAR.md#step-execution) can take 2 KiB.
 A malformed entry or an exceeded limit fails the step.
 
 Steps can also write to `GITHUB_STEP_SUMMARY` and `GITHUB_STATE`. Crab
-discards both files. The run page never shows summary text, because it
-could contain output outside the approved log lines.
+discards both files, so the run page shows no summary text.
 
 ```yaml
 steps:
@@ -1289,16 +1299,37 @@ Use the plus and minus buttons to zoom and the percentage to reset.
 Job durations measure the time from executor claim through release.
 **Annotations** links each failed job to its workflow definition at the
 run commit when the source position is available. Choose **View logs** to
-inspect a job. For repository writers, approved error commands such as
+inspect a job. For repository writers, visible error commands such as
 `::error file=src/lib.rs,line=12,col=4::Unexpected value` link to the
 reported source line in the same revision. Only a repository-relative
 path and a positive line number produce a link. A reported location is
 a claim by the workflow. Crab does not fetch the file until you open it.
 
+The [signed executor approval](../CELLAR.md#actions-executor-enrollment)
+decides what logs show. Without either option every line reads
+`[redacted]`.
+
+| Approval | Text in the log |
+| --- | --- |
+| `log_text` | All output, as a terminal would show it |
+| `log_lines` | Up to 16 exact lines. All others read `[redacted]`. |
+
+With `log_text`, Crab removes terminal control characters and keeps the last
+state of a line that redraws itself, such as a progress bar. It cuts a line
+after 4,096 characters and marks it with `[cut]`.
+
+To hide a value, print an `add-mask` command before the value appears. Logs
+then show `***` in its place for the rest of the job.
+
+```sh
+echo "::add-mask::$value"
+```
+
+A mask covers logs only. Step outputs, caches and artifacts keep the value.
+
 Expand a step to inspect its output. **Jump to failure** opens a page
 with a nonzero exit code. UTC timestamps mark when the runner received
-each complete line, including redacted lines. Older pages can instead
-show a single page recording time. **Search job** and **Download job log**
+each complete line, including redacted lines. **Search job** and **Download job log**
 read all pages of a sealed job in order, up to 64 pages. Searches count
 all matching lines and display 100 links at a time. Downloads include UTC times
 where recorded. A rejected or incomplete read discards the entire result.
@@ -1313,44 +1344,51 @@ Repository writers can read one page at a time with
 `GET /api/repos/{owner}/{name}/actions/runs/{run}/jobs/{job}/logs?cursor=0`.
 URL-encode the expanded ID from `jobs[].id` as one path segment.
 For example, `build[0]` becomes `build%5B0%5D`. Continue with the returned
-`next` cursor. A page contains `job`, `cursor`, `next`, `step`, `complete`,
-`eof`, `expires_ms` and the job log's current `sha256`. The `steps` list
-contains pairs of zero-based step index and first page cursor.
+`next` cursor. A page contains `job`, `cursor`, `next`, `step`, `open`,
+`complete`, `eof`, `expires_ms` and the job log's current `sha256`. The
+`steps` list contains pairs of zero-based step index and first page cursor.
 `labels` provides static step names, action references or step IDs when
 available. `failures` maps a step index to the page cursor and exit code.
-Each stream’s `times_ms` contains one Unix millisecond timestamp per line,
-or null on earlier pages. `step.recorded_ms` is the separate page time.
-The `annotations` map records the first page cursor for each observed
-approved error command. Redaction still applies before indexing.
+Each stream’s `times_ms` contains one Unix millisecond timestamp per line.
+`step.recorded_ms` is the separate page time.
+The `annotations` map records the first page cursor for each of up to 50
+visible error commands of at most 512 bytes. Redaction applies before indexing.
 
 A step can span multiple pages. Group them by the zero-based `step.index`
-and append each stream in `step.part` order. A full group of 256 lines
-on either stream produces a page with `partial: true`, even if the command
-is still running. The final page of the step has `partial: false` and
-includes the exit code, or null for a skipped step. Byte counts are per
-page and stream. Only exact lines approved by the issuer can appear as
-text. Other lines read `[redacted]`. Each stream accepts 4 MiB per step.
+and append each stream in `step.part` order. A page is full at 256 lines on
+either stream or about 31 KiB of text. A full page has `partial: true`, even
+if the command is still running. The final page of the step has
+`partial: false` and includes the exit code, or null for a skipped step.
+Byte counts are per page and stream. Each stream accepts 4 MiB per step.
 The two streams share 16 MiB across the job, including redacted bytes.
 Exceeding either limit fails the step.
 
-A step has at most eight pages. The last page of a longer stream keeps the
-approved lines first, then the newest others. Crab adds two kinds of lines
-of its own to the last page.
+A job has at most 64 pages. With `log_text`, a step can fill an equal share
+of the pages that the steps before it left, so at least eight. Otherwise
+every step has eight. The last page of a longer step keeps the approved
+lines and the newest others. Crab adds two kinds of lines of its own.
 
 | Line | Meaning |
 | --- | --- |
 | `[N lines not recorded]` first in a stream | The stream had more lines than the pages hold |
 | `Error: …` or `Warning: …` last in `stderr` | Why Crab failed the step or skipped a cache or artifact |
 
-Each page becomes visible after Crab verifies its redacted contents in
+Each page becomes visible after Crab verifies its contents in
 repository storage. If a page is missing or fails verification, the
 request fails. Retry the same cursor. A failed read cannot establish EOF.
 
 Unknown jobs, missing logs and positions past the current end return 404.
-At the current end, `step` is null. A drained terminal stream seals the
+At the current end, `step` is null. Visible lines of a page that is not
+complete appear in `open` within about three seconds. This grows to 36
+seconds in a job that has run for an hour. `open` has the fields of `step`
+and the step's `label`. Read the same cursor again until `step` replaces it.
+The complete page repeats these lines. The last page that a step can fill
+has no live view.
+
+A drained terminal stream seals the
 log (`complete`). The final page then has `eof: true`. Cancellation or
-collection failure can leave an incomplete log. Check the run state
-before polling again.
+collection failure can leave an incomplete log. Its last lines stay in
+`open`. Check the run state before polling again.
 
 After retirement and terminal delivery, ActionRun sets `expires_ms` to
 30 days after acknowledgement, independently of source expiry. At that

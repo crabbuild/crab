@@ -1,4 +1,5 @@
-//! ActionRun owns page admission and manifests. Only redacted bytes reach repository storage.
+//! ActionRun owns page admission and manifests. Repository storage gets only
+//! the text that the signed approval lets a log show.
 use super::{
     Error, Result,
     action_output::Target,
@@ -6,14 +7,17 @@ use super::{
     application::{Read, Transaction},
 };
 use crate::{repository::Repository, server::Server};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
 const EXPIRY: &str = "actions/v1/log-expiry";
-const PAGE_BYTES: u64 = 4096;
+const OPEN: &str = "actions/v1/log-open/";
+pub(super) const PAGE_BYTES: usize = 32 * 1024;
+// The runner shares these among the steps of a job.
+const JOB_PAGES: usize = 64;
 const JOB_BYTES: u64 = 16 * 1024 * 1024;
 const STREAM_BYTES: u32 = 4 * 1024 * 1024;
 #[cfg(not(test))]
@@ -21,7 +25,15 @@ const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 #[cfg(test)]
 const RETENTION_MS: i64 = 12_000;
 
-// The guest can report an index or a redaction, never text for display.
+/// What a log shows of the output of a workflow.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Visible {
+    /// Lines that equal one of these. All others are redacted.
+    Lines(Vec<String>),
+    Text,
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Stream {
@@ -29,87 +41,76 @@ struct Stream {
     // Lines the last page of a step had no room for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     omitted: Option<u32>,
-    lines: Lines,
+    lines: Vec<Option<Line>>,
+    times_ms: Vec<u64>,
 }
 
-// Retained pages without capture times must keep their exact serialized digest.
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(untagged, deny_unknown_fields)]
-enum Lines {
-    Plain(Vec<Option<u8>>),
-    Timed { epoch: u64, data: String },
+// The guest reports the number of an approved line. It sends text only if the
+// approval lets the log show all output.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+enum Line {
+    Approved(u8),
+    Text(String),
 }
 
 #[derive(Serialize)]
 struct Rendered {
     bytes: u32,
     lines: Vec<String>,
-    times_ms: Option<Vec<u64>>,
+    times_ms: Vec<u64>,
 }
 
 impl Rendered {
     // Place a line the server wrote itself among the captured ones.
     fn insert(&mut self, at: usize, text: String, time: u64) {
-        if self.lines.is_empty() {
-            self.times_ms = Some(Vec::new());
-        }
         self.lines.insert(at, text);
-        if let Some(times) = &mut self.times_ms {
-            times.insert(at, time);
-        }
+        self.times_ms.insert(at, time);
     }
 }
 
 impl Stream {
-    fn render(&self, approved: &[String]) -> Result<Rendered> {
-        let invalid = Error::Invalid("Invalid Actions log timestamps");
-        let (indices, times) = match &self.lines {
-            Lines::Plain(lines) => (lines.clone(), None),
-            Lines::Timed { epoch, data } => {
-                if *epoch > 253_402_300_799_999 - u64::from(u32::MAX) || data.len() > 1708 {
-                    return Err(invalid);
-                }
-                let bytes = STANDARD
-                    .decode(data)
-                    .map_err(|_| Error::Invalid("Invalid Actions log encoding"))?;
-                if bytes.is_empty() || !bytes.len().is_multiple_of(5) {
-                    return Err(invalid);
-                }
-                let mut indices = Vec::new();
-                let mut times = Vec::new();
-                for &[index, a, b, c, d] in bytes.as_chunks::<5>().0 {
-                    indices.push((index != 255).then_some(index));
-                    times.push(*epoch + u64::from(u32::from_le_bytes([a, b, c, d])));
-                }
-                if !times.is_sorted() {
-                    return Err(invalid);
-                }
-                (indices, Some(times))
-            }
-        };
+    // Add lines of the same page that arrived later. The checks of the
+    // complete page find a sum that is too large.
+    fn extend(&mut self, later: Self) {
+        self.bytes = self.bytes.saturating_add(later.bytes);
+        self.omitted = later.omitted.or(self.omitted);
+        self.lines.extend(later.lines);
+        self.times_ms.extend(later.times_ms);
+    }
+
+    fn render(&self, visible: &Visible) -> Result<Rendered> {
         if self.bytes > STREAM_BYTES
-            || indices.len() > 256
-            || (self.bytes == 0) != indices.is_empty()
+            || self.lines.len() > 256
+            || (self.bytes == 0) != self.lines.is_empty()
         {
             return Err(Error::Invalid("Invalid Actions log size"));
         }
-        let lines = indices
-            .iter()
-            .map(|line| match line {
-                None => Ok("[redacted]".to_owned()),
-                Some(i) => approved
-                    .get(*i as usize)
-                    .cloned()
-                    .ok_or(Error::Invalid("Unknown Actions log line")),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let first = times.as_ref().and_then(|times| times.first().copied());
+        if self.times_ms.len() != self.lines.len()
+            || !self.times_ms.is_sorted()
+            || self.times_ms.last() > Some(&253_402_300_799_999)
+        {
+            return Err(Error::Invalid("Invalid Actions log timestamps"));
+        }
+        let line = |line: &Option<Line>| match (line, visible) {
+            (None, Visible::Lines(_)) => Some("[redacted]".to_owned()),
+            (Some(Line::Approved(index)), Visible::Lines(lines)) => {
+                lines.get(usize::from(*index)).cloned()
+            }
+            (Some(Line::Text(text)), Visible::Text)
+                if !text.contains(|c: char| c.is_control() && c != '\t') =>
+            {
+                Some(text.clone())
+            }
+            _ => None,
+        };
+        let lines = self.lines.iter().map(line).collect::<Option<_>>();
         let mut rendered = Rendered {
             bytes: self.bytes,
-            lines,
-            times_ms: times,
+            lines: lines.ok_or(Error::Invalid("Unknown Actions log line"))?,
+            times_ms: self.times_ms.clone(),
         };
-        if let (Some(count), Some(time)) = (self.omitted, first) {
+        if let (Some(count), Some(&time)) = (self.omitted, self.times_ms.first()) {
             rendered.insert(0, format!("[{count} lines not recorded]"), time);
         }
         Ok(rendered)
@@ -126,6 +127,8 @@ pub(super) enum Notice {
     Commands,
     State,
     Directory,
+    Spawn,
+    Disk,
     Checkout,
     Restore,
     Invalid,
@@ -147,6 +150,10 @@ impl Notice {
             }
             Self::State => "Step outputs and environment values exceed 16 KiB for this job.",
             Self::Directory => "The working directory does not exist in the workspace.",
+            Self::Spawn => {
+                "The command could not start. The job may have reached its limit of 400 processes."
+            }
+            Self::Disk => "The job has used all of its 128 MiB of disk space.",
             Self::Checkout => "Git could not check out the commit.",
             Self::Restore => {
                 "The files could not be restored. A destination may be a link or a folder."
@@ -174,6 +181,10 @@ struct Step {
 }
 
 impl Step {
+    fn render(&self, visible: &Visible) -> Result<[Rendered; 2]> {
+        Ok([self.stdout.render(visible)?, self.stderr.render(visible)?])
+    }
+
     // Why the step failed, or a warning if it succeeded.
     fn message(&self, error: Option<&str>) -> Option<String> {
         let text = error.or_else(|| self.notice.map(Notice::text))?;
@@ -185,8 +196,9 @@ impl Step {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Chunk {
+    // Errors with a source position that no page before it has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    annotations: Vec<u8>,
+    annotations: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recorded_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -205,9 +217,19 @@ struct Chunk {
     stderr: u32,
 }
 
+/// The lines of a page that is not complete. They stay here after the page is
+/// stored, because a replay of its last record joins them again.
+#[derive(Serialize, Deserialize)]
+struct Open {
+    index: usize,
+    label: Option<String>,
+    recorded_ms: i64,
+    page: Step,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Log {
-    approved: Vec<String>,
+    visible: Visible,
     pages: Vec<Chunk>,
     pending: Option<Chunk>,
     deleted: usize,
@@ -217,6 +239,10 @@ struct Log {
 
 fn key(job: usize) -> String {
     format!("actions/v1/log/{job:02}")
+}
+
+fn open_key(job: usize) -> String {
+    format!("{OPEN}{job:02}")
 }
 
 pub(super) fn path(
@@ -268,7 +294,7 @@ impl Log {
             run.key,
             job,
             &run.enrollment,
-            &self.approved,
+            &self.visible,
             &self.pages,
             self.sealed,
         ))?;
@@ -303,7 +329,7 @@ pub(super) struct Record<'a> {
     pub job: usize,
     pub index: usize,
     pub label: Option<&'a str>,
-    pub approved: &'a [String],
+    pub visible: &'a Visible,
     pub partial: bool,
     pub seal: bool,
     // Why the server itself ended the step.
@@ -311,15 +337,9 @@ pub(super) struct Record<'a> {
 }
 
 impl Record<'_> {
-    pub(super) fn reserve(&self, ctx: &Transaction<'_>, value: Value) -> Result<Publication> {
-        let step: Step =
-            serde_json::from_value(value).map_err(|_| Error::Invalid("Invalid Actions log"))?;
-        let streams = [
-            step.stdout.render(self.approved)?,
-            step.stderr.render(self.approved)?,
-        ];
-        let mut log = Log::load(ctx, self.run, self.job)?.unwrap_or_else(|| Log {
-            approved: self.approved.to_vec(),
+    fn log(&self, ctx: &Transaction<'_>) -> Result<Log> {
+        let log = Log::load(ctx, self.run, self.job)?.unwrap_or_else(|| Log {
+            visible: self.visible.clone(),
             pages: vec![],
             pending: None,
             deleted: 0,
@@ -327,27 +347,77 @@ impl Record<'_> {
             digest: String::new(),
         });
         if !actions::permits(ctx)?.contains(&self.job)
-            || log.approved != self.approved
+            || log.visible != *self.visible
             || self.index >= 8
-            || step.part >= 8
             || ctx.document::<i64>(EXPIRY)?.is_some()
         {
             return Err(Error::RequestConflict);
         }
+        Ok(log)
+    }
+
+    // The page with the lines that arrived before these.
+    fn page(&self, ctx: &Transaction<'_>, value: Value) -> Result<Step> {
+        let page: Step =
+            serde_json::from_value(value).map_err(|_| Error::Invalid("Invalid Actions log"))?;
+        if let Some(open) = ctx.document::<Open>(&open_key(self.job))?
+            && (open.index, open.page.part) == (self.index, page.part)
+        {
+            let Step {
+                mut stdout,
+                mut stderr,
+                ..
+            } = open.page;
+            stdout.extend(page.stdout);
+            stderr.extend(page.stderr);
+            return Ok(Step {
+                stdout,
+                stderr,
+                ..page
+            });
+        }
+        Ok(page)
+    }
+
+    /// Lets readers follow lines whose page is not complete.
+    pub(super) fn append(&self, ctx: &Transaction<'_>, value: Value) -> Result<()> {
+        let page = self.page(ctx, value)?;
+        page.render(self.visible)?;
+        let mut log = self.log(ctx)?;
+        if log.sealed || log.pending.is_some() || log.next() != (self.index, page.part) {
+            return Err(Error::RequestConflict);
+        }
+        if page.exit.is_some()
+            || page.notice.is_some()
+            || serde_json::to_vec(&page)?.len() > PAGE_BYTES
+        {
+            return Err(Error::Invalid("Invalid Actions log lines"));
+        }
+        let open = Open {
+            index: self.index,
+            label: self.label.map(str::to_owned),
+            recorded_ms: ctx.now_ms(),
+            page,
+        };
+        ctx.put_document(&open_key(self.job), &open)?;
+        if log.digest.is_empty() {
+            log.digest = log.digest(self.run, self.job)?;
+            ctx.put_document(&key(self.job), &log)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve(&self, ctx: &Transaction<'_>, value: Value) -> Result<Publication> {
+        let step = self.page(ctx, value)?;
+        let streams = step.render(self.visible)?;
+        let mut log = self.log(ctx)?;
         if self.partial
-            && (step.exit.is_some()
-                || self.seal
-                || step.part == 7
-                || !matches!(
-                    streams.each_ref().map(|s| s.lines.len()),
-                    [256, 0] | [0, 256]
-                ))
+            && (step.exit.is_some() || self.seal || streams.iter().all(|s| s.lines.is_empty()))
         {
             return Err(Error::Invalid("Invalid Actions log chunk"));
         }
         let body = Bytes::from(serde_json::to_vec(&step)?);
-        let bytes = body.len() as u64;
-        if bytes > PAGE_BYTES {
+        if body.len() > PAGE_BYTES {
             return Err(Error::Invalid("Actions log page limit"));
         }
         let digest = format!("{:x}", Sha256::digest(&body));
@@ -367,6 +437,10 @@ impl Record<'_> {
         if log.sealed || log.next() != (self.index, step.part) {
             return Err(Error::RequestConflict);
         }
+        // Another page must follow a partial one.
+        if log.pages.len() + usize::from(self.partial) >= JOB_PAGES {
+            return Err(Error::Invalid("Actions log page limit"));
+        }
         let mut stdout = step.stdout.bytes;
         let mut stderr = step.stderr.bytes;
         if let Some(p) = last.filter(|p| p.partial) {
@@ -374,24 +448,23 @@ impl Record<'_> {
             stderr += p.stderr;
         }
         log.check_bytes(stdout, stderr)?;
-        // Index only observed, approved commands. The checked job manifest
-        // can then locate diagnostics without downloading every log page.
-        let annotations = self
-            .approved
-            .iter()
-            .enumerate()
-            .filter_map(|(i, line)| {
-                (line.starts_with("::error ") && streams.iter().any(|s| s.lines.contains(line)))
-                    .then_some(i as u8)
-            })
-            .collect();
+        // The checked job manifest can then locate diagnostics without
+        // downloading every log page. Bound their size in the manifest.
+        let mut known: BTreeSet<_> = log.pages.iter().flat_map(|p| &p.annotations).collect();
+        let mut annotations = Vec::new();
+        for line in streams.iter().flat_map(|stream| &stream.lines) {
+            let found = line.starts_with("::error ") && line.len() <= 512;
+            if found && known.len() < 50 && known.insert(line) {
+                annotations.push(line.clone());
+            }
+        }
         let mut chunk = Chunk {
             annotations,
             failed_exit: step.exit.filter(|code| *code != 0),
             message: step.message(self.error),
             recorded_ms: Some(ctx.now_ms()),
             label: self.label.filter(|_| step.part == 0).map(str::to_owned),
-            bytes,
+            bytes: body.len() as u64,
             index: self.index,
             part: step.part,
             partial: self.partial,
@@ -491,7 +564,7 @@ struct StoredPage {
     job: usize,
     cursor: usize,
     chunk: Chunk,
-    approved: Vec<String>,
+    visible: Visible,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -506,12 +579,12 @@ impl Receipt {
             job,
             cursor,
             chunk,
-            approved,
+            visible,
         }) = self.object
         else {
             return Ok(self.value);
         };
-        if repo.id != key.repository || !(1..=PAGE_BYTES).contains(&chunk.bytes) {
+        if repo.id != key.repository || !(1..=PAGE_BYTES as u64).contains(&chunk.bytes) {
             return Err(Error::RequestConflict);
         }
         let (body, _) = repo
@@ -525,14 +598,13 @@ impl Receipt {
             return Err(Error::Invalid("Actions log chunk integrity failure"));
         }
         let step: Step = serde_json::from_slice(&body)?;
-        let stdout = step.stdout.render(&approved)?;
-        let mut stderr = step.stderr.render(&approved)?;
+        let [stdout, mut stderr] = step.render(&visible)?;
         if let Some(message) = chunk.message {
             // This line explains the output before it. The sandbox clock may
             // run ahead, so never let a reader sort it any earlier.
             let time = [&stdout, &stderr]
                 .into_iter()
-                .filter_map(|stream| stream.times_ms.as_ref()?.last().copied())
+                .filter_map(|stream| stream.times_ms.last().copied())
                 .chain(chunk.recorded_ms.and_then(|at| at.try_into().ok()))
                 .max()
                 .unwrap_or_default();
@@ -582,29 +654,40 @@ impl Read for Page {
         if expires.is_some_and(|at| ctx.now_ms() >= at) {
             return Ok(Some(metadata(expired(&log))));
         }
-        if log.pages.is_empty() || page.cursor > log.pages.len() {
+        // The page after the last stored one can already have lines.
+        let mut open = Value::Null;
+        if page.cursor == log.pages.len()
+            && !log.sealed
+            && let Some(lines) = ctx.document::<Open>(&open_key(index))?
+            && (lines.index, lines.page.part) == log.next()
+        {
+            let [stdout, stderr] = lines.page.render(&log.visible)?;
+            open = json!({
+                "index":lines.index,"label":lines.label,"part":lines.page.part,"partial":true,
+                "exit":null,"stdout":stdout,"stderr":stderr,"recorded_ms":lines.recorded_ms,
+            });
+        }
+        if page.cursor > log.pages.len() || (log.pages.is_empty() && open.is_null()) {
             return Ok(None);
         }
-        let mut annotations = std::collections::BTreeMap::new();
+        let mut annotations = BTreeMap::new();
         for (cursor, chunk) in log.pages.iter().enumerate() {
-            for index in &chunk.annotations {
-                if let Some(command) = log.approved.get(*index as usize) {
-                    annotations.entry(command.clone()).or_insert(cursor);
-                }
+            for command in &chunk.annotations {
+                annotations.insert(command.clone(), cursor);
             }
         }
         let object = log.pages.get(page.cursor).cloned().map(|chunk| StoredPage {
             job: index,
             cursor: page.cursor,
             chunk,
-            approved: log.approved,
+            visible: log.visible,
         });
         let next = page.cursor + usize::from(object.is_some());
         // Step navigation comes from the checked manifest. Do not read log
         // objects until the caller selects a page.
         let mut steps = Vec::new();
         let mut labels = Vec::new();
-        let mut failures = std::collections::BTreeMap::new();
+        let mut failures = BTreeMap::new();
         for (cursor, chunk) in log.pages.iter().enumerate() {
             if let Some(exit) = chunk.failed_exit {
                 failures.insert(chunk.index, (cursor, exit));
@@ -614,7 +697,7 @@ impl Read for Page {
                 labels.push(chunk.label.as_deref());
             }
         }
-        let value = json!({"job":page.job,"annotations":annotations,"steps":steps,"labels":labels,"failures":failures,"cursor":page.cursor,"step":null,"next":next,
+        let value = json!({"job":page.job,"annotations":annotations,"steps":steps,"labels":labels,"failures":failures,"cursor":page.cursor,"step":null,"open":open,"next":next,
             "complete":log.sealed,"eof":log.sealed && next==log.pages.len(),"sha256":log.digest,
             "expires_ms":expires});
         Ok(Some(Receipt { value, object }))
@@ -653,16 +736,16 @@ pub(super) fn cleanup(ctx: &Transaction<'_>, run: &Run) -> Result<(Option<i64>, 
     if ctx.now_ms() < until {
         return Ok((Some(until), None));
     }
-    // A command checkpoint can contain a partially consumed log frame.
-    let commands = ctx.documents_after::<Value>("actions/v1/command/", None, 4)?;
-    for (key, _) in &commands {
-        ctx.delete_document(key)?;
+    // Both can hold lines that no stored page has.
+    let mut more = false;
+    for prefix in ["actions/v1/command/", OPEN] {
+        more |= ctx.delete_first(prefix, 4)? == 4;
     }
     let Some((key, log)) = ctx
         .documents_after::<Log>("actions/v1/log/", None, 1)?
         .pop()
     else {
-        return Ok(((commands.len() == 4).then_some(ctx.now_ms()), None));
+        return Ok((more.then_some(ctx.now_ms()), None));
     };
     let job = key
         .trim_start_matches("actions/v1/log/")
@@ -671,8 +754,13 @@ pub(super) fn cleanup(ctx: &Transaction<'_>, run: &Run) -> Result<(Option<i64>, 
     // A pending PUT may have succeeded before a crash. Its key stays charged
     // until an exact deletion and accounting release have both been confirmed.
     let total = log.pages.len() + usize::from(log.pending.is_some());
-    if total > 64 || log.deleted >= total || log.digest != log.digest(run, job)? {
+    if total > JOB_PAGES || log.deleted > total || log.digest != log.digest(run, job)? {
         return Err(Error::Invalid("Actions log cleanup integrity failure"));
+    }
+    if total == 0 {
+        // The job ended before its first page was complete.
+        collected(ctx, job, 0, 0)?;
+        return Ok((Some(ctx.now_ms()), None));
     }
     let batch = Target::Logs {
         job,
@@ -723,7 +811,7 @@ mod tests {
             stderr: if partial { 0 } else { STREAM_BYTES },
         };
         let mut log = Log {
-            approved: vec![],
+            visible: Visible::Text,
             sealed: false,
             digest: String::new(),
             pending: None,
@@ -737,49 +825,80 @@ mod tests {
         assert!(log.check_bytes(1, 0).is_err());
     }
 
+    fn stream(lines: Value, times_ms: &[u64]) -> Stream {
+        serde_json::from_value(json!({"bytes":12,"lines":lines,"times_ms":times_ms})).unwrap()
+    }
+
     #[test]
-    fn capture_times_preserve_redaction_and_reject_malformed_records() {
-        let stream = |data: &[u8]| Stream {
-            bytes: 12,
-            omitted: None,
-            lines: Lines::Timed {
-                epoch: 1000,
-                data: STANDARD.encode(data),
-            },
+    fn a_page_shows_only_what_the_approval_allows() {
+        let lines = Visible::Lines(vec!["ok".into()]);
+        let show = |line: Value, visible| {
+            let rendered = stream(json!([line]), &[1]).render(visible);
+            rendered.ok().map(|r| r.lines.concat())
         };
-        let render = |data: &[u8]| stream(data).render(&["ok".into()]);
-        let output = render(&[0, 1, 0, 0, 0, 255, 0, 1, 0, 0]).unwrap();
-        assert_eq!(output.times_ms, Some(vec![1001, 1256]));
-        assert_eq!(output.lines, ["ok", "[redacted]"]);
-        let long = Stream {
+        assert_eq!(show(json!(0), &lines).as_deref(), Some("ok"));
+        assert_eq!(show(json!(null), &lines).as_deref(), Some("[redacted]"));
+        // Neither a changed runner nor a workflow can add other text.
+        assert_eq!(show(json!("raw"), &lines), None);
+        assert_eq!(show(json!(1), &lines), None);
+        assert_eq!(
+            show(json!("raw\ttext"), &Visible::Text).as_deref(),
+            Some("raw\ttext")
+        );
+        for line in [
+            json!("a\u{1b}[1m"),
+            json!("a\nb"),
+            json!("\u{9b}"),
+            json!(0),
+            json!(null),
+        ] {
+            assert_eq!(show(line, &Visible::Text), None);
+        }
+    }
+
+    #[test]
+    fn a_page_counts_its_lines_and_keeps_their_order() {
+        let text = |stream: Stream| stream.render(&Visible::Text);
+        let output = text(Stream {
             omitted: Some(7),
-            ..stream(&[0, 1, 0, 0, 0])
-        };
-        let output = long.render(&["ok".into()]).unwrap();
-        assert_eq!(output.times_ms, Some(vec![1001, 1001]));
-        assert_eq!(output.lines, ["[7 lines not recorded]", "ok"]);
-        assert!(render(&[0; 4]).is_err());
-        assert!(render(&[1, 0, 0, 0, 0]).is_err());
-        assert!(render(&[0, 2, 0, 0, 0, 0, 1, 0, 0, 0]).is_err());
-        let full = || Stream {
-            bytes: STREAM_BYTES,
-            omitted: Some(STREAM_BYTES),
-            ..stream(&[0; 255 * 5])
-        };
-        let page = Step {
-            part: 7,
-            exit: Some(255),
-            notice: Some(Notice::CacheMiss),
-            stdout: full(),
-            stderr: full(),
-        };
-        assert!(serde_json::to_vec(&page).unwrap().len() <= PAGE_BYTES as usize);
+            ..stream(json!(["a", "b"]), &[1001, 1256])
+        })
+        .unwrap();
+        assert_eq!(output.times_ms, [1001, 1001, 1256]);
+        assert_eq!(output.lines, ["[7 lines not recorded]", "a", "b"]);
+        let many = |count| stream(json!(vec!["a"; count]), &vec![1; count]);
+        assert!(text(many(256)).is_ok());
+        for invalid in [
+            many(257),
+            many(0),
+            stream(json!(["a"]), &[]),
+            stream(json!(["a", "b"]), &[2, 1]),
+            stream(json!(["a"]), &[u64::MAX]),
+            Stream {
+                bytes: 0,
+                ..many(1)
+            },
+            Stream {
+                bytes: STREAM_BYTES + 1,
+                ..many(1)
+            },
+        ] {
+            assert!(text(invalid).is_err());
+        }
+        // The lines of an open page cannot hide how much there is.
+        let mut page = many(200);
+        page.extend(Stream {
+            bytes: u32::MAX,
+            ..many(1)
+        });
+        assert_eq!((page.bytes, page.lines.len()), (u32::MAX, 201));
+        assert!(text(page).is_err());
     }
 
     #[test]
     fn a_step_explains_itself_only_through_text_of_the_server() {
         let page = |exit, notice| {
-            let stream = json!({"bytes":0,"lines":[]});
+            let stream = json!({"bytes":0,"lines":[],"times_ms":[]});
             json!({"part":0,"exit":exit,"notice":notice,"stdout":stream,"stderr":stream})
         };
         assert!(serde_json::from_value::<Step>(page(json!(1), json!("any text"))).is_err());
@@ -806,26 +925,6 @@ mod tests {
         ] {
             let step: Step = serde_json::from_value(page(exit, notice)).unwrap();
             assert_eq!(step.message(error).as_deref(), expected);
-        }
-    }
-
-    #[test]
-    fn unapproved_text_cannot_enter_a_log_page() {
-        let approved = vec!["build ready".to_owned()];
-        assert!(serde_json::from_value::<Stream>(json!({"bytes":3,"lines":["raw"]})).is_err());
-        for invalid in [
-            (1, vec![Some(1)]),
-            (1, vec![]),
-            (0, vec![None]),
-            (STREAM_BYTES + 1, vec![None]),
-            (257, vec![None; 257]),
-        ] {
-            let stream = Stream {
-                bytes: invalid.0,
-                omitted: None,
-                lines: Lines::Plain(invalid.1),
-            };
-            assert!(stream.render(&approved).is_err());
         }
     }
 }

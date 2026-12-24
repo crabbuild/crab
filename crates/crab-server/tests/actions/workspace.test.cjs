@@ -12,18 +12,21 @@ const test = require("node:test");
 const strict = name => "(() => {" + fs.readFileSync(join(__dirname, "../../src/cells", name), "utf8") + "\n})()";
 const collector = strict("shell.cjs");
 
-// With a speed, the runner's clock passes that much faster than real time.
-function collect(step, ttl = 60000, following = [], source, file_scope, speed) {
+// The host delivers files under this prefix, and nothing under another one.
+const inbox = "$TMPDIR/in-";
+// The prelude replaces parts of Node before the runner uses them.
+function collect(step, ttl = 60000, following = [], source, file_scope, prelude = "", visible = { lines: ["approved"] }) {
     const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
+    const slot = name => inbox.replace("$TMPDIR", dir) + name;
     try {
         for (const [i, instruction] of following.entries()) {
-            fs.writeFileSync(join(dir, "step-" + (i + 1)), JSON.stringify(instruction) + "\n");
+            fs.writeFileSync(slot("step-" + (i + 1)), JSON.stringify(instruction) + "\n");
         }
         if (source) {
             const { pack, commit } = source;
             const chunk = 128 * 1024;
             for (let i = 0; i < pack.length; i += chunk) {
-                fs.writeFileSync(join(dir, "pack-" + (i / chunk)), pack.subarray(i, i + chunk));
+                fs.writeFileSync(slot("pack-" + (i / chunk)), pack.subarray(i, i + chunk));
             }
             source = { commit, chunks: Math.ceil(pack.length / chunk),
                 sha256: source.sha256 ?? createHash("sha256").update(pack).digest("hex") };
@@ -31,50 +34,59 @@ function collect(step, ttl = 60000, following = [], source, file_scope, speed) {
         const first = { step, file_scope, id: step?.id, count: following.length + 1,
             github_env: { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
                 GITHUB_REF: "refs/heads/topic", GITHUB_EVENT_NAME: "push", GITHUB_JOB: "build" },
-            source, log_lines: ["approved"] };
-        const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" } });
-        const clock = speed ? "const real = performance.now.bind(performance);" +
-            "performance.now = () => real() * " + speed + ";" : "";
-        return spawnSync(process.execPath, ["-e", clock + collector, input], {
+            source, visible };
+        const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" }, inbox: slot("") });
+        return spawnSync(process.execPath, ["-e", prelude + collector, input], {
             env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir },
-            encoding: "utf8", timeout: 10000,
+            // A busy macOS can take seconds to check a new executable.
+            encoding: "utf8", timeout: 30000,
         });
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
 }
 
+// Let the runner's clock pass that much faster than real time.
+const faster = speed => "const real = performance.now.bind(performance);" +
+    "performance.now = () => real() * " + speed + ";";
+
 const last = result => decode(result.stdout.trim().split("\n").at(-1));
 
 function decode(text) {
     const page = JSON.parse(text);
-    const log = page.chunk ?? page.log;
+    const log = page.open ?? page.chunk ?? page.log;
     for (const stream of [log.stdout, log.stderr]) {
-        if (Array.isArray(stream.lines)) {
-            assert.deepEqual(stream.lines, []);
-            continue;
-        }
-        const { epoch, data } = stream.lines;
-        assert.ok(epoch > 0 && epoch <= Date.now());
-        const bytes = Buffer.from(data, "base64");
-        assert.equal(bytes.length % 5, 0);
-        stream.lines = [];
-        let last = 0;
-        for (let offset = 0; offset < bytes.length; offset += 5) {
-            const tick = bytes.readUInt32LE(offset + 1);
-            assert.ok(tick >= last);
-            last = tick;
-            stream.lines.push(bytes[offset] === 255 ? null : bytes[offset]);
-        }
+        assert.equal(stream.times_ms.length, stream.lines.length);
+        assert.deepEqual(stream.times_ms, stream.times_ms.toSorted((a, b) => a - b));
+        delete stream.times_ms;
     }
     return page;
 }
 
+const records = result => result.stdout.split("\n").slice(0, -1).map(decode);
+
+// Join the lines of an open page as the host does.
+function joined(result) {
+    const pages = [];
+    let open;
+    for (const page of records(result)) {
+        const log = page.open ?? page.chunk ?? page.log;
+        for (const name of open ? ["stdout", "stderr"] : []) {
+            assert.equal(open.part, log.part);
+            log[name].bytes += open[name].bytes;
+            log[name].lines.unshift(...open[name].lines);
+        }
+        open = page.open;
+        if (!open) pages.push(page);
+    }
+    assert.equal(open, undefined);
+    return pages;
+}
+
 test("complete lines carry independent times across reads", () => {
     const result = collect({run: "echo approved; sleep 0.1; echo hidden"});
-    const data = Buffer.from(JSON.parse(result.stdout).log.stdout.lines.data, "base64");
-    assert.equal(data.length, 10);
-    assert.ok(data.readUInt32LE(6) - data.readUInt32LE(1) >= 50);
+    const [first, second] = JSON.parse(result.stdout).log.stdout.times_ms;
+    assert.ok(second - first >= 50 && Math.abs(Date.now() - second) < 60000);
     assert.deepEqual(decode(result.stdout).log.stdout.lines, [0, null]);
 });
 
@@ -127,8 +139,128 @@ test("the last page of a long log keeps approved lines, then the newest others",
     const { log, failed } = pages[7];
     assert.equal(failed, false);
     assert.equal(log.exit, 0);
-    assert.deepEqual(log.stdout, { bytes: 8009, omitted: 746, lines: [0, ...Array(254).fill(null)] });
+    assert.deepEqual(log.stdout, { bytes: 8009, omitted: 745, lines: [0, ...Array(255).fill(null)] });
     assert.ok(!result.stdout.includes("private"));
+});
+
+// The pages of a job whose operator lets its log show all output.
+function printed(step, following = []) {
+    const result = collect(step, 600000, following, undefined, undefined, undefined, "text");
+    assert.equal(result.status, 0, result.stderr);
+    return joined(result);
+}
+
+test("a readable log shows what a terminal would show", () => {
+    const [{ log }] = printed({ run: String.raw`
+        printf 'plain "text" \\ \t tab\n\n'
+        printf '\033[1;31mred\033[0m \033]8;;https://example.com\007link\033]8;;\007\n'
+        printf 'progress 1%%\rprogress 100%%\r\n'
+        printf 'bell\007 null\000 next\302\205line \377 gr\303\274n \360\237\246\200\n'
+        printf 'no newline' >&2` });
+    assert.deepEqual(log.stdout.lines, ['plain "text" \\ \t tab', "", "red link", "progress 100%",
+        "bell null nextline \ufffd grün 🦀"]);
+    assert.deepEqual(log.stderr, { bytes: 10, lines: ["no newline"] });
+});
+
+test("a readable log cuts long lines without breaking a character", () => {
+    const [{ log }] = printed({ run: String.raw`
+        head -c 4096 /dev/zero | tr '\0' a; echo
+        printf b; for i in {1..2048}; do printf 🦀; done; echo
+        head -c 100000 /dev/zero | tr '\0' c; echo; echo after` });
+    const [whole, split, long, after] = log.stdout.lines;
+    assert.equal(whole, "a".repeat(4096));
+    assert.equal(split, "b" + "🦀".repeat(2047) + "\ufffd [cut]");
+    assert.equal(long, "c".repeat(4096) + " [cut]");
+    assert.equal(after, "after");
+    assert.equal(log.stdout.bytes, 4097 + 8194 + 100001 + 6);
+});
+
+test("add-mask hides a value for the rest of the job", () => {
+    const pages = printed({ run: String.raw`
+        echo token-1 early
+        echo ::add-mask::token-1
+        echo '  ::ADD-MASK::first%0Asecond%250'
+        echo ::add-mask::
+        echo ::add-mask::oken
+        echo "a token-1 and token-1token-1, again"
+        printf 'to\033[1mken-1 '; sleep 0.1; echo end
+        echo first second second%0 >&2` }, [{ step: { run: "echo still token-1" } }]);
+    assert.deepEqual(pages[0].log.stdout.lines, ["token-1 early", "::add-mask::***", "::add-mask::***",
+        "::add-mask::***", "::add-mask::***", "a *** and ***, again", "*** end"]);
+    assert.deepEqual(pages[0].log.stderr.lines, ["*** second ***"]);
+    assert.deepEqual(pages[1].log.stdout.lines, ["still ***"]);
+});
+
+test("a cut line never shows the start of a hidden value", () => {
+    const secret = "s3cret".repeat(100);
+    // The value starts before the shown part ends, or where the collector
+    // stops reading a line of three bytes for each character.
+    const [{ log }] = printed({ env: { SECRET: secret }, run: String.raw`
+        echo "::add-mask::$SECRET"
+        printf '%4000s%s%30000s\n' x "$SECRET" y
+        for i in {1..7900}; do printf €; done; printf '%s%30000s\n' "$SECRET" y` });
+    assert.equal(log.stdout.lines[1], " ".repeat(3999) + "x*** [cut]");
+    assert.ok(log.stdout.lines.every(line => !line.includes("s3")));
+});
+
+test("a readable page is full at its size or its lines, and the last one keeps the end", () => {
+    // Each of eight steps can fill eight pages. A step before left seven over.
+    const rest = Array.from({ length: 6 }, () => ({ step: { run: "true" } }));
+    const pages = printed({ run: "echo one" }, [
+        { step: { run: 'printf -v line "%01000d" 7; for i in {1..400}; do echo "$i $line"; done; echo oops >&2' } }, ...rest,
+    ]);
+    const long = pages.slice(1, -6);
+    assert.equal(long.length, 9);
+    assert.ok(long.slice(0, -1).every(page => page.chunk && Buffer.byteLength(JSON.stringify(page)) < 32768));
+    const { log } = long.at(-1);
+    assert.equal(log.part, 8);
+    assert.deepEqual(log.stderr.lines, ["oops"]);
+    const numbers = long.flatMap(page => (page.chunk ?? page.log).stdout.lines).map(line => parseInt(line));
+    assert.equal(numbers.length + log.stdout.omitted, 400);
+    assert.deepEqual(numbers.slice(0, 240), Array.from({ length: 240 }, (_, i) => i + 1));
+    assert.equal(numbers.at(-1), 400);
+    // Short lines fill a page by their number. It has the lines of both streams.
+    const [first, second] = printed({ run: "echo out; sleep 0.1; for i in {1..257}; do echo $i >&2; done" });
+    assert.deepEqual(first.chunk.stdout.lines, ["out"]);
+    assert.equal(first.chunk.stderr.lines.length, 256);
+    assert.deepEqual([second.log.stdout.lines, second.log.stderr.lines], [[], ["257"]]);
+});
+
+test("a visible line leaves an unfinished page within seconds", () => {
+    // The clock of the runner is ten times as fast.
+    const run = "echo hidden; sleep 0.6; echo approved; echo hidden >&2; sleep 0.6; echo approved";
+    const live = visible => records(collect({ run }, 600000, [], undefined, undefined, faster(10), visible))
+        .map(({ open, log }) => [open ? "open" : "log", (open ?? log).stdout.lines, (open ?? log).stderr.lines]);
+    assert.deepEqual(live("text"), [["open", ["hidden"], []], ["open", ["approved"], ["hidden"]], ["log", ["approved"], []]]);
+    // Nobody waits for a line that the log does not show.
+    assert.deepEqual(live(undefined), [["open", [null, 0], [null]], ["log", [0], []]]);
+});
+
+test("a longer job shows its new lines less often", () => {
+    // After half a second this clock jumps by 50 minutes, so a line can wait
+    // for 30 seconds. Three seconds pass in 0.3 seconds.
+    const clock = faster("10 + (real() > 500 && 3e6)");
+    const result = collect({ run: "echo early; sleep 1; echo late; sleep 1" }, 1e7, [], undefined, undefined, clock, "text");
+    assert.deepEqual(records(result).map(page => (page.open ?? page.log).stdout.lines), [["early"], ["late"]]);
+});
+
+test("a job whose time ends reports the lines it still holds", () => {
+    const result = collect({ run: "echo early; printf unfinished >&2; sleep 5" }, 6000, [], undefined, undefined, undefined, "text");
+    assert.equal(result.status, 2);
+    const [{ open }, ...others] = records(result);
+    assert.deepEqual(open, { part: 0, exit: null, stdout: { bytes: 6, lines: ["early"] },
+        stderr: { bytes: 10, lines: ["unfinished"] } });
+    assert.deepEqual(others, []);
+});
+
+test("a job whose time ends after its command sends no result", () => {
+    // The clock jumps when the runner lists the workspace for hashFiles.
+    const clock = "let late = 0; const fs = require('node:fs'), open = fs.opendirSync;" +
+        "fs.opendirSync = path => { late = 1e9; return open(path); };" + faster("(1 + late)");
+    const result = collect({ run: "echo early" }, 60000, [], undefined, undefined, clock, "text");
+    assert.equal(result.status, 2, result.stderr);
+    assert.deepEqual(records(result), [{ open: { part: 0, exit: null,
+        stdout: { bytes: 6, lines: ["early"] }, stderr: { bytes: 0, lines: [] } } }]);
 });
 
 test("the job output budget spans streams and step boundaries", () => {
@@ -190,6 +322,29 @@ test("artifact receipt exposes the verified digest and a duplicate upload fails 
     assert.equal(final.failed, true);
 });
 
+test("a full disk or process table fails only the step that meets it", () => {
+    const upload = { uses: "actions/upload-artifact@v4", with: { path: "file" } };
+    const cleanup = { id: "cleanup", step: { run: "true" } };
+    // Both errors come from Node as they do at the limits of the sandbox.
+    const full = "const fs = require('node:fs'), write = fs.writeFileSync; fs.writeFileSync = (path, data, ...rest) => {" +
+        "if (String(data).startsWith('artifact-id=')) throw Object.assign(new Error(), { code: 'ENOSPC' });" +
+        "write(path, data, ...rest); };";
+    const artifact = { id: "abc", url: "/download", sha256: "a".repeat(64) };
+    const busy = "const cp = require('node:child_process'), start = cp.spawn; let calls = 0;" +
+        "cp.spawn = (path, ...rest) => start(calls++ === 1 ? '/absent' : path, ...rest);";
+    for (const [notice, prelude, step] of [
+        ["disk", full, { step: upload, artifact }],
+        ["spawn", busy, { step: { run: "true" } }],
+    ]) {
+        const result = collect({ run: "true" }, 60000, [step, cleanup], undefined, undefined, prelude);
+        assert.equal(result.status, 0, result.stderr);
+        const [, failed, final] = result.stdout.trim().split("\n").map(decode);
+        assert.deepEqual([failed.log.notice, failed.log.exit], [notice, 1]);
+        assert.equal(final.steps.cleanup.outcome, "success");
+        assert.equal(final.failed, true);
+    }
+});
+
 test("an upload without files succeeds and reports why it stored nothing", () => {
     const step = { uses: "actions/upload-artifact@v4", with: { path: "missing" } };
     const result = collect({ run: "true" }, 60000, [
@@ -205,7 +360,7 @@ test("an upload without files succeeds and reports why it stored nothing", () =>
 test("cache distinguishes misses, prefix restores, exact lookups and required misses", () => {
     const step = { uses: "actions/cache@v4" };
     const sha256 = createHash("sha256").update("bytes").digest("hex");
-    const result = collect({ run: 'printf bytes > "$TMPDIR/artifact-2-0"' }, 60000, [
+    const result = collect({ run: `printf bytes > "${inbox}artifact-2-0"` }, 60000, [
         { id: "cold", step, artifact: {} },
         { id: "prefix", step, artifact: { hit: false, files: [[".deps/data", 0, 5, 0o644]], chunks: 1, sha256, destination: ".", root: "workspace" } },
         { id: "exact", step, artifact: { hit: true } },
@@ -248,7 +403,7 @@ test("home cache restores only through the verified offset table", () => {
     const digest = createHash("sha256").update(table).digest("hex");
     const attempt = (root, hash) => {
         const result = collect({
-            run: "printf data > \"$TMPDIR/artifact-1-0\"; printf '%s' '" + table + "' > \"$TMPDIR/artifact-1-index\"",
+            run: `printf data > "${inbox}artifact-1-0"; printf '%s' '${table}' > "${inbox}artifact-1-index"`,
         }, 60000, [
             { id: "restore", step, artifact: { hit: true, files: { sha256: hash }, chunks: 1, sha256, destination: ".", root } },
             { id: "check", step: { run: 'test "$(cat "$HOME/.npm/item")" = data && test -x "$HOME/.npm/item" && test ! -e .npm && test ! -e "$TMPDIR/.npm"' } },
@@ -266,7 +421,7 @@ test("download rejects changed bytes, path escapes and reserved directories", ()
     const step = { uses: "actions/download-artifact@v4", with: { name: "site" } };
     const digest = createHash("sha256").update("bytes").digest("hex");
     const attempt = (name, sha256 = digest, mode = 0o644) => {
-        const result = collect({ run: 'printf bytes > "$TMPDIR/artifact-1-0"' }, 60000, [
+        const result = collect({ run: `printf bytes > "${inbox}artifact-1-0"` }, 60000, [
             { step, artifact: { files: [[name, 0, 5, mode]], chunks: 1, sha256, destination: ".", root: "workspace" } },
             { id: "check", step: { run: 'test "$(cat out/file)" = bytes' } },
         ]);
@@ -289,7 +444,7 @@ test("run identity and temporary files are isolated from step overrides and cont
     const result = collect({
         env: { RUNNER_TEMP: "/invalid", GITHUB_RUN_ID: "0", GITHUB_RUN_ATTEMPT: "0" },
         run: 'test "$GITHUB_RUN_ID" = 12345 && test "$GITHUB_RUN_ATTEMPT" = 2 && ' +
-            'test "$RUNNER_TEMP" = "$TMPDIR/temp" && test ! -e "$RUNNER_TEMP/step-1" && ' +
+            'test "$RUNNER_TEMP" = "$TMPDIR/temp" && test -z "$(ls "$RUNNER_TEMP")" && ' +
             'printf marker > "$RUNNER_TEMP/marker"',
     }, 60000, [{ step: { run: 'test "$(cat "$RUNNER_TEMP/marker")" = marker && test ! -e marker' } }]);
     assert.equal(result.status, 0, result.stderr);
@@ -424,7 +579,7 @@ test("an expired lease ends the job without a report", () => {
 test("a step over its time limit fails and lets cleanup run", () => {
     const result = collect({ id: "slow", "timeout-minutes": 1, run: "sleep 8; touch late" }, 600000, [
         { id: "cleanup", step: { run: "test ! -e late" } },
-    ], undefined, undefined, 60);
+    ], undefined, undefined, faster(60));
     assert.equal(result.status, 0, result.stderr);
     const [page, cleanup] = result.stdout.trim().split("\n").map(line => JSON.parse(line));
     assert.equal(page.log.notice, "timeout");
@@ -435,7 +590,7 @@ test("a step over its time limit fails and lets cleanup run", () => {
 test("a step over its time limit cannot hide jobs in other process groups", { skip: process.platform !== "linux" }, () => {
     const result = collect({ "timeout-minutes": 1, run: "set -m; (sleep 2; touch late) & wait" }, 600000, [
         { id: "cleanup", step: { run: "sleep 2; test ! -e late" } },
-    ], undefined, undefined, 60);
+    ], undefined, undefined, faster(60));
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout.trim().split("\n").at(-1)).steps.cleanup.outcome, "success");
 });
@@ -495,7 +650,7 @@ test("a background process that keeps the output open cannot block or change lat
         { step: { run: "sleep 0.5; echo hidden" } },
     ]);
     assert.equal(result.status, 0, result.stderr);
-    const [first, second] = result.stdout.trim().split("\n").map(decode);
+    const [first, second] = joined(result);
     assert.ok(first.log.stdout.lines.length > 10);
     assert.equal(first.log.exit, 0);
     assert.deepEqual(second.log.stdout, { bytes: 7, lines: [null] });
@@ -643,7 +798,7 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
             'test "$(cat file-999)" = 999',
             'test "$(cat file-2599)" = 2599',
             'test "$(wc -c < compressible)" -eq 13631488',
-            'test ! -e "$TMPDIR/pack-0"',
+            `test ! -e "${inbox}pack-0"`,
             'test -z "$(git status --porcelain)"',
             'test "$(git rev-list --count HEAD)" = 1',
             'test -z "$(git remote)"',
@@ -690,9 +845,10 @@ for (const [mode, code] of Object.entries({ renewed: 0, disconnected: 2, "other 
         const scope = mode === "other allocation" ? "child:2" : guard.scope;
         const message = Buffer.from("crab/actions/lease/v1/" + scope + "/" + expiry);
         const ticket = JSON.stringify([expiry, [...sign(null, message, privateKey)]]);
+        const inbox = join(dir, "in-");
         try {
-            if (mode === "late") fs.writeFileSync(join(dir, "lease"), ticket);
-            const child = spawn(process.execPath, ["-e", collector, JSON.stringify({ first, until, runner: {} })], {
+            if (mode === "late") fs.writeFileSync(inbox + "lease", ticket);
+            const child = spawn(process.execPath, ["-e", collector, JSON.stringify({ first, until, runner: {}, inbox })], {
                 env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir }, timeout: 5500,
             });
             const exited = once(child, "close");
@@ -703,7 +859,7 @@ for (const [mode, code] of Object.entries({ renewed: 0, disconnected: 2, "other 
                     await new Promise(resolve => setTimeout(resolve, 10));
                 }
                 assert.ok(fs.existsSync(join(dir, "home", "started")));
-                if (mode !== "disconnected") fs.writeFileSync(join(dir, "lease"), ticket);
+                if (mode !== "disconnected") fs.writeFileSync(inbox + "lease", ticket);
             }
             const [status] = await exited;
             const success = mode === "renewed";

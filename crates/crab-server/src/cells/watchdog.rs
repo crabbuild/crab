@@ -11,10 +11,11 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
-    sync::Mutex,
+    sync::{Mutex, oneshot},
     task::{AbortHandle, Id, JoinHandle},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 
 fn engine() -> Result<reqwest::Client> {
     let client = reqwest::Client::builder()
@@ -133,6 +134,7 @@ struct Timer {
 
 pub(super) struct Watchdog {
     inner: Arc<dyn SandboxExecutor>,
+    approval: String,
     docker: reqwest::Client,
     key: VerifyingKey,
     image: String,
@@ -140,6 +142,14 @@ pub(super) struct Watchdog {
     platform: &'static str,
     slots: u8,
     timers: Mutex<BTreeMap<String, Timer>>,
+    // Dropping a sender lets Cellar unload the Cell of that sandbox.
+    held: Mutex<BTreeMap<String, oneshot::Sender<()>>>,
+    closing: CancellationToken,
+}
+
+/// The label that binds a sandbox to the approval of its run.
+pub(super) fn approved(digest: &str) -> Value {
+    json!([["approval", digest]])
 }
 
 fn check_host(info: &Value, slots: u8) -> Result<()> {
@@ -178,17 +188,20 @@ fn check_host(info: &Value, slots: u8) -> Result<()> {
 
 impl Watchdog {
     pub(super) async fn install(
-        digest: String,
+        approval: String,
         key: VerifyingKey,
         image: &str,
         fence: &str,
         platform: &'static str,
         slots: u8,
+        closing: CancellationToken,
     ) -> Result<Arc<Self>> {
+        let digest = super::sandbox::configuration();
         let inner =
             cellar_container::ChildExecutor::native_with_executions(digest).map_err(Error::sdk)?;
         let host = Arc::new(Self {
             inner: Arc::new(inner),
+            approval,
             docker: engine()?,
             key,
             image: image.to_owned(),
@@ -196,6 +209,8 @@ impl Watchdog {
             platform,
             slots,
             timers: Default::default(),
+            held: Default::default(),
+            closing,
         });
         host.check_capacity().await?;
         Ok(host)
@@ -222,6 +237,45 @@ impl Watchdog {
         Ok(())
     }
 
+    // Cellar unloads idle Cells to make room for others and destroys the
+    // container of each one. An open event keeps the Cell until its sandbox
+    // is destroyed, the server stops, or no job can still use it.
+    async fn hold(&self, context: &Context) -> Result<()> {
+        let scope = &context.identity().ok_or(Error::RequestConflict)?.scope;
+        let (release, released) = oneshot::channel::<()>();
+        let closing = self.closing.clone();
+        context
+            .wait_until(async move {
+                tokio::select! {
+                    _ = released => {}
+                    () = closing.cancelled() => {}
+                    () = tokio::time::sleep(super::executor::SANDBOX_LIFE) => {}
+                }
+                Ok(())
+            })
+            .map_err(Error::sdk)?;
+        self.held.lock().await.insert(scope.clone(), release);
+        Ok(())
+    }
+
+    async fn containers(&self, scope: &str, all: bool) -> Result<Value> {
+        let filters =
+            json!({"label":[format!("cellar.cell={scope}"),format!("cellar.class={CLASS}")]});
+        let request = self
+            .docker
+            .get("http://localhost/containers/json")
+            .query(&[("all", all.to_string()), ("filters", filters.to_string())]);
+        inspect(request).await
+    }
+
+    // The kernel stops the whole sandbox if its job needs more memory.
+    async fn out_of_memory(&self, scope: &str) -> Result<bool> {
+        let rows = self.containers(scope, true).await?;
+        let id = rows[0]["Id"].as_str().ok_or(Error::RequestConflict)?;
+        let url = format!("http://localhost/containers/{id}/json");
+        Ok(inspect(self.docker.get(url)).await?["State"]["OOMKilled"] == true)
+    }
+
     async fn arm(self: &Arc<Self>, scope: &str, ticket: &[u8]) -> Result<()> {
         let (until, signature): (i64, Vec<u8>) = serde_json::from_slice(ticket)?;
         let message = format!("crab/actions/lease/v1/{scope}/{until}");
@@ -235,14 +289,7 @@ impl Watchdog {
             return Err(Error::Expired);
         }
         let deadline = now + Duration::from_millis(remaining as u64);
-        let filters =
-            json!({"label":[format!("cellar.cell={scope}"),format!("cellar.class={CLASS}")]});
-        let request = self
-            .docker
-            .get("http://localhost/containers/json")
-            .query(&[("filters", filters.to_string())]);
-        let rows = inspect(request).await?;
-        let id = target(&rows, scope, &self.image)?;
+        let id = target(&self.containers(scope, false).await?, scope, &self.image)?;
         let mut timers = self.timers.lock().await;
         if Instant::now() >= deadline {
             return Err(Error::Expired);
@@ -406,11 +453,17 @@ impl SandboxExecutor for Watchdog {
         input: Value,
     ) -> HandlerFuture<Value> {
         Box::pin(async move {
+            let start = operation == "container.start";
+            // Peers can hold different approvals while one replaces the other.
+            if start && input["options"]["labels"] != approved(&self.approval) {
+                return Err(SandboxFailure {
+                    kind: SandboxFailureKind::Refused,
+                }
+                .into());
+            }
             // Only a refusal before entering the provider permits a retry.
             // A degraded host must still accept cancellation and destruction.
-            if operation == "container.start"
-                && let Err(error) = self.check_capacity().await
-            {
+            if start && let Err(error) = self.check_capacity().await {
                 tracing::warn!(%error, "Actions host unavailable before sandbox start");
                 return Err(SandboxFailure {
                     kind: SandboxFailureKind::Capacity,
@@ -420,14 +473,22 @@ impl SandboxExecutor for Watchdog {
             // The parent routes through Cellar so this runs on the child host.
             // Only the fixed lease writer carries an executor-signed deadline.
             let cmd = &input["options"]["cmd"];
-            let arm = operation == "container.exec_output" && cmd[5] == "/tmp/job/lease";
+            let arm =
+                operation == "container.exec_output" && cmd[5] == super::executor::slot("lease");
             if arm {
                 let scope = &context.identity().ok_or(Error::RequestConflict)?.scope;
                 let ticket = STANDARD.decode(cmd[6].as_str().ok_or(Error::RequestConflict)?)?;
                 self.arm(scope, &ticket).await?;
             }
+            // A caller can disconnect during the start, so hold the Cell first.
+            if start {
+                self.hold(&context).await?;
+            }
+            let observe = operation == "container.reconcile";
             let destroy = operation == "container.destroy";
             if destroy && let Some(identity) = context.identity() {
+                // Cellar erases the Cell after this event.
+                self.held.lock().await.remove(&identity.scope);
                 // Cellar persists Deleting before invoking the child host. Fence
                 // renewals here even if the earlier managed cancel lost its reply.
                 let mut timers = self.timers.lock().await;
@@ -441,13 +502,31 @@ impl SandboxExecutor for Watchdog {
                     }
                 }
             }
-            let mut result = self
+            let result = self
                 .inner
                 .clone()
                 .execute(context.clone(), operation, input)
-                .await?;
+                .await;
+            // Cellar deletes a sandbox that never started without calling us.
+            if start
+                && let Err(error) = &result
+                && error
+                    .downcast_ref::<SandboxFailure>()
+                    .is_some_and(|failure| failure.kind != SandboxFailureKind::Unknown)
+                && let Some(identity) = context.identity()
+            {
+                self.held.lock().await.remove(&identity.scope);
+            }
+            let mut result = result?;
             if arm {
                 result["armed"] = json!(true);
+            }
+            if observe
+                && result["state"] == "stopped"
+                && let Some(identity) = context.identity()
+            {
+                let memory = self.out_of_memory(&identity.scope).await;
+                result["memory"] = json!(memory.unwrap_or(false));
             }
             if destroy && let Some(identity) = context.identity() {
                 self.disarm(&identity.scope, None).await;

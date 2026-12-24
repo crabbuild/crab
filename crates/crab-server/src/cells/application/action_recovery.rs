@@ -190,7 +190,7 @@ pub(super) async fn run(
                         if let Err(error) =
                             action_dispatch::drive(context, opening, executor, run, job).await
                         {
-                            tracing::warn!(run=%run.key.run, job, %error, "Actions dispatch pending");
+                            tracing::warn!(run=%run.key.run, job, ?error, "Actions dispatch pending");
                         }
                     });
                 }
@@ -204,7 +204,7 @@ pub(super) async fn run(
     // A local timeout must be durable before crossing the sandbox boundary.
     storage.sync().await.map_err(Error::sdk)?;
     if let Err(error) = retire(context, opening, run, jobs).await {
-        tracing::warn!(run=%run.key.run, %error, "Actions executor retirement pending");
+        tracing::warn!(run=%run.key.run, ?error, "Actions executor retirement pending");
         return Ok(());
     }
     if let Some(jobs) = jobs {

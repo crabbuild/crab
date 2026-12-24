@@ -156,10 +156,11 @@ impl Mutation for Report {
         let permit = ctx
             .document::<ExecutorPermit>(&permits::receipt_key(input.assignment.run.key, job))?
             .ok_or(Error::RequestConflict)?;
-        if permit.assignment != input.assignment
-            || !matches!(&permit.evidence,
-            Evidence::Catalog(child) if child.state==SandboxAllocationState::Ready)
-        {
+        let ready = matches!(&permit.evidence,
+            Evidence::Catalog(child) if child.state == SandboxAllocationState::Ready);
+        // Without a ready sandbox the host can only say that the job failed.
+        let failed = input.result.as_ref().is_some_and(|result| result.failed);
+        if permit.assignment != input.assignment || !(ready || failed) {
             return Err(Error::RequestConflict);
         }
         let mut row = Lookup::execute(ctx, id)?
