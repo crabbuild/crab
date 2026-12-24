@@ -307,7 +307,7 @@ def main():
     parser.add_argument("--directory", type=Path, default=DEFAULT_DIRECTORY,
                         help="private deployment directory (default: %(default)s)")
     parser.add_argument("--configure-only", action="store_true", help="save configuration without starting")
-    parser.add_argument("--no-build", action="store_true", help="use the available CRAB_SERVER_IMAGE")
+    parser.add_argument("--no-build", action="store_true", help="use the available CRAB_SERVER_IMAGE and CADDY_IMAGE")
     parser.add_argument("--compose-file", type=Path, action="append", default=[],
                         help="apply an additional Docker Compose file")
     parser.add_argument("operation", nargs=argparse.REMAINDER,
@@ -346,7 +346,7 @@ def main():
     if local_https and (browser.port or 443) != settings["port"]:
         raise ValueError("Use the deployment's configured port for managed local HTTPS.")
     if not args.no_build:
-        subprocess.run(command + ["build", "server"], check=True, env=env)
+        subprocess.run(command + ["build", "server", "proxy"], check=True, env=env)
     subprocess.run(command + ["run", "--rm", "--no-deps", "-T", "settings-init"],
                    input=archive, check=True, env=env)
     subprocess.run(command + ["up", "--detach", "--no-build", "--wait"],
