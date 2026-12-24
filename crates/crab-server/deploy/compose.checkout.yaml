@@ -1,0 +1,5 @@
+# Test the checkout's seed script even when using an older published image.
+services:
+  server:
+    volumes:
+      - ./demo.sh:/etc/crab/demo.sh:ro

@@ -2,15 +2,21 @@
 # Exercise the root command in a disposable project, including a cold restart.
 set -euo pipefail
 
-: "${CRAB_SERVER_IMAGE:?set CRAB_SERVER_IMAGE to the image under test}"
 export CRAB_SERVER_PORT="${CRAB_SERVER_PORT:-8788}"
-compose=(docker compose --project-name "crab-quickstart-smoke-$$"
-    --file "$(dirname "$0")/../../../compose.yaml")
+compose=(docker compose --project-name "crab-quickstart-smoke-$$")
+if [[ ${1:-} == oci://* ]]; then
+    source_file=$1
+    up=(up --yes)
+else
+    : "${CRAB_SERVER_IMAGE:?set CRAB_SERVER_IMAGE to the image under test}"
+    source_file="$(dirname "$0")/../../../compose.yaml"
+    up=(up)
+fi
 work="$(mktemp -d)"
 trap '"${compose[@]}" down --volumes >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 
 start() {
-    if ! "${compose[@]}" up --detach --wait --wait-timeout 240; then
+    if ! "${compose[@]}" --file "$source_file" "${up[@]}" --detach --wait --wait-timeout 240; then
         "${compose[@]}" ps --all
         "${compose[@]}" logs --tail 80 server bucket-init
         exit 1
@@ -45,4 +51,4 @@ git clone --quiet "$url" "$work/clone"
 git -C "$work/clone" lfs pull
 cmp "$work/push/example.bin" "$work/clone/example.bin"
 test "$(git -C "$work/clone" rev-parse HEAD)" = "$(git -C "$work/push" rev-parse HEAD)"
-echo "Quickstart with $CRAB_SERVER_IMAGE succeeded."
+echo "Quickstart with ${CRAB_SERVER_IMAGE:-$source_file} succeeded."

@@ -1,12 +1,13 @@
 #!/bin/bash
 # Compose post_start can race both container setup and the proxy.
 set -euo pipefail
+trap 'echo "Demo setup failed. Check the server logs, then retry up with --force-recreate. Keep the data volumes." >&2' ERR
 for ((i=0; i<120; i++)); do
     if (echo > /dev/tcp/127.0.0.1/8080) 2>/dev/null; then break; fi
     sleep 1
 done
 if ((i == 120)); then
-    echo "The local proxy did not become ready." >&2
+    echo "The local proxy did not become ready. Check the server logs for startup failures." >&2
     exit 1
 fi
 
@@ -29,7 +30,7 @@ for ((i=0; i<90; i++)); do
     sleep 1
 done
 if ((i == 90)); then
-    echo "The demo repository did not become visible." >&2
+    echo "The demo repository did not become visible. Check storage and retry up with --force-recreate." >&2
     exit 1
 fi
 # An interrupted first run may already have published both branches.
