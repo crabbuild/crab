@@ -13,7 +13,12 @@ struct Source {
     closures: HashMap<ObjectId, HashSet<ObjectId>>,
     reads: Vec<ObjectId>,
     asked: Vec<Vec<ObjectId>>,
+    /// How many objects each read returned that asked for several.
+    together: Vec<usize>,
 }
+
+/// Objects that the source returns at once, no matter how many a walk asks for.
+const TOGETHER: usize = 16;
 
 impl GraphSource for Source {
     fn trusted_kinds(
@@ -34,6 +39,15 @@ impl GraphSource for Source {
             kind: *kind,
             data: data.clone(),
         }))
+    }
+
+    fn read_proven_together(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<BaseObject>>, SourceError> {
+        let oids = &oids[..oids.len().min(TOGETHER)];
+        self.together.push(oids.len());
+        oids.iter().map(|oid| self.read(oid)).collect()
     }
 
     fn reaches(

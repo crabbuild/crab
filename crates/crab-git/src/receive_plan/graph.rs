@@ -59,6 +59,13 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
         }
     }
 
+    /// Count the trees of the source that are in memory.
+    #[cfg(test)]
+    pub(super) fn kept_trees(&self) -> usize {
+        let nodes = self.nodes.values();
+        nodes.filter(|node| node.kind == Kind::Tree).count()
+    }
+
     /// Commits and tags that `new` first reaches among the committed and `known` ones.
     ///
     /// A tip in this set whose closure is proven is a candidate prior closure for
@@ -275,6 +282,17 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
         self.read_source(oid, proven).map(|(node, _)| node)
     }
 
+    /// Load an object that a walk visits only once.
+    ///
+    /// A long history has more trees than memory should hold, so none is kept.
+    pub(super) fn pass(&mut self, oid: ObjectId, proven: bool) -> Result<Arc<Node>> {
+        let node = self.load_linked(oid, proven)?;
+        if node.kind == Kind::Tree {
+            self.graph.nodes.remove(&oid);
+        }
+        Ok(node)
+    }
+
     /// Read, verify and parse one object from the source.
     pub(super) fn read_source(
         &mut self,
@@ -287,15 +305,48 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
         } else {
             self.source.read(&oid)
         };
-        let object = object
-            .map_err(|source| ReceivePlanError::Source { oid, source })?
-            .ok_or(ReceivePlanError::Missing { oid })?;
+        let object = object.map_err(|source| ReceivePlanError::Source { oid, source })?;
+        self.keep(oid, object)
+    }
+
+    /// Verify and parse one object that the source returned.
+    fn keep(
+        &mut self,
+        oid: ObjectId,
+        object: Option<BaseObject>,
+    ) -> Result<(Arc<Node>, BaseObject)> {
+        let object = object.ok_or(ReceivePlanError::Missing { oid })?;
         self.charge(object.data.len())?;
         let node = Arc::new(received::parse(oid, &object)?);
         self.steps(node.link_count())?;
         self.note_pointer(oid, &node.pointer, object.data.len());
         self.graph.nodes.insert(oid, Arc::clone(&node));
         Ok((node, object))
+    }
+
+    /// Read proven objects that a walk needs next, so that it doesn't wait for each one.
+    pub(super) fn read_together(&mut self, oids: &[ObjectId]) -> Result<()> {
+        let is_new = |oid: &&ObjectId| {
+            !self.graph.nodes.contains_key(*oid) && self.graph.incoming.get(oid).is_none()
+        };
+        let oids = oids.iter().filter(is_new).copied().collect::<Vec<_>>();
+        let mut left = oids.as_slice();
+        // The walk reads a single one itself.
+        while let [oid, _, ..] = *left {
+            self.check_cancelled()?;
+            let objects = self.source.read_proven_together(left);
+            let objects = objects.map_err(|source| ReceivePlanError::Source { oid, source })?;
+            if objects.is_empty() {
+                return Err(ReceivePlanError::Missing { oid });
+            }
+            let count = objects.len().min(left.len());
+            for (oid, object) in left.iter().zip(objects) {
+                self.step()?;
+                self.keep(*oid, object)?;
+            }
+            left = &left[count..];
+        }
+        Ok(())
     }
 
     pub(super) fn commit(&mut self, oid: ObjectId) -> Result<Arc<Node>> {

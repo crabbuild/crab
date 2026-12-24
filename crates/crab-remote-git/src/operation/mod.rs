@@ -892,8 +892,13 @@ impl OperationContext {
     /// against the same operation limits as the requested object.
     #[must_use]
     pub fn with_pack_read_ahead(mut self) -> Self {
-        self.budget.read_ahead = Some(crate::budget::PackReadAhead::Scan(Arc::default()));
+        self.read_packs_ahead();
         self
+    }
+
+    /// Do the same from now on, once a caller finds that it scans.
+    pub fn read_packs_ahead(&mut self) {
+        self.budget.read_ahead = Some(crate::budget::PackReadAhead::Scan(Arc::default()));
     }
 
     /// Read one verified Git object from the pinned repository generation.

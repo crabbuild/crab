@@ -1573,6 +1573,42 @@ async fn a_branch_from_an_old_release_lists_only_what_follows_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_branch_from_an_old_commit_reads_its_history_in_large_steps() {
+    let commits = setting("COMMITS", 1_200);
+    let mut developer = Developer::new(7);
+    let directory = developer.directory.path().to_owned();
+    let (_, commits) = history(&directory, 1_000, 1, commits);
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let create = |name: &str, new| RefUpdate {
+        name: name.to_owned(),
+        old: None,
+        new: Some(new),
+    };
+    let main = create(MAIN, *commits.last().unwrap());
+    session.push(&directory, vec![main]).await;
+    session.checkpoint().await;
+    // No release and no earlier push is near.
+    let fix = developer.commit(vec![commits[commits.len() / 2]]);
+    reads.0.lock().unwrap().clear();
+    let started = Instant::now();
+    let topic = create("refs/heads/fix", fix);
+    session.push(&directory, vec![topic]).await;
+    let elapsed = started.elapsed();
+    let read = std::mem::take(&mut *reads.0.lock().unwrap());
+    let bytes = read.iter().map(|(_, bytes)| bytes).sum::<u64>();
+    let listed = listed_objects(session.waiting.last().unwrap());
+    let requests = read.len();
+    println!("{listed} objects, {requests} requests, {bytes} bytes, {elapsed:?}");
+    assert_eq!(listed, developer.closure([&fix]).len());
+    // Single reads of all the trees took 85 requests.
+    assert!(requests <= 60, "{requests} requests");
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_large_file_stays_cheap_to_read_after_many_pushes() {
     const PUSHES: usize = 40;
     const BLOCK: usize = 32;

@@ -125,6 +125,9 @@ pub fn beyond_priors<R: Received, S: VisibilitySource, C: Fn() -> bool>(
     }
 }
 
+/// Links that a walk looks ahead for objects to read together.
+const LOOK_AHEAD: usize = 1024;
+
 fn sorted(oids: impl Iterator<Item = ObjectId>) -> Vec<ObjectId> {
     let mut oids = oids.collect::<Vec<_>>();
     oids.sort_unstable();
@@ -141,6 +144,7 @@ struct Reached {
     implied: HashSet<ObjectId>,
 }
 
+#[derive(Clone, Copy)]
 struct Link {
     oid: ObjectId,
     kind: Kind,
@@ -268,7 +272,11 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
                 .extend(members.filter_map(|(oid, member)| member.then_some(oid)));
         }
         let mut next = Vec::new();
-        for Link { oid, kind, proven } in links {
+        for (position, Link { oid, kind, proven }) in links.iter().copied().enumerate() {
+            if position % LOOK_AHEAD == 0 {
+                let links = links[position..].iter().take(LOOK_AHEAD);
+                self.look_ahead(reached, links, observe.is_some())?;
+            }
             self.step()?;
             let actual = if proven { kind } else { self.kind(oid)? };
             same_kind(oid, kind, actual)?;
@@ -303,7 +311,7 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
                     links.len()
                 }
                 _ => {
-                    let node = self.load_linked(oid, proven)?;
+                    let node = self.pass(oid, proven)?;
                     same_kind(oid, kind, node.kind)?;
                     for (oid, kind) in node.links() {
                         reached.add(Link { oid, kind, proven }, &mut next)?;
@@ -314,6 +322,27 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
             self.steps(count)?;
         }
         Ok(next)
+    }
+
+    /// Read what a walk along `links` needs, as far as it is certain already.
+    fn look_ahead<'l>(
+        &mut self,
+        reached: &Reached,
+        links: impl Iterator<Item = &'l Link>,
+        is_observed: bool,
+    ) -> Result<()> {
+        let needed = links.filter(|link| {
+            // An observer reads each commit once more for its message.
+            let is_read = match link.kind {
+                Kind::Blob => false,
+                Kind::Commit => !is_observed,
+                Kind::Tree | Kind::Tag => true,
+            };
+            let is_proven = link.proven || self.proven_kind(&link.oid).is_some();
+            is_read && is_proven && !reached.members.contains(&link.oid)
+        });
+        let needed = needed.map(|link| link.oid).collect::<Vec<_>>();
+        self.read_together(&needed)
     }
 
     fn observe(

@@ -208,6 +208,7 @@ planners. Its answers hold only for the pinned source that gave them.
 | A received tree is compared with the tree it replaces | Only changed entries need a check |
 | The source answers questions in batches | One level of the graph needs one lookup |
 | Connectivity is checked last | A push that breaks several rules may name another rule first |
+| A walk through old history reads the trees of one level together and keeps none of them | A branch from an old commit needs few round trips and little memory |
 
 The planner checks every incoming object, supports
 raw-byte tree names and external gitlinks, and rejects malformed/sortedness/mode

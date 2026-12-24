@@ -1016,8 +1016,17 @@ impl Reads<'_> {
     }
 }
 
+/// Objects that a walk reads at once.
+const READ_TOGETHER: usize = 256;
+
+/// Single reads after which a walk most likely follows a long history. Its commits lie
+/// side by side in a pack, so it then reads the pack in larger steps.
+const LONG_WALK: usize = 16;
+
 struct Source<'a> {
-    operation: &'a OperationContext,
+    operation: &'a mut OperationContext,
+    /// Objects that were read one at a time.
+    walked: usize,
     literals: BTreeMap<String, u64>,
     /// Closures of exactly the refs in `base`, and those in `pushed`.
     proof: Arc<CapturedVisibility>,
@@ -1095,6 +1104,13 @@ impl Source<'_> {
     }
 }
 
+fn base_object(object: &crab_remote_git::RemoteGitObject) -> BaseObject {
+    BaseObject {
+        kind: object.kind,
+        data: object.data.to_vec(),
+    }
+}
+
 fn raw(oids: &[ObjectId]) -> Result<Vec<[u8; 20]>> {
     oids.iter().map(raw_oid).collect()
 }
@@ -1146,12 +1162,29 @@ impl GraphSource for Source<'_> {
     }
 
     fn read_proven(&mut self, oid: &ObjectId) -> SourceResult<Option<BaseObject>> {
+        self.walked += 1;
+        if self.walked == LONG_WALK {
+            self.operation.read_packs_ahead();
+        }
         let read = self.operation.read_object(*oid);
         let object = self.reads.handle.block_on(read)?;
-        Ok(Some(BaseObject {
-            kind: object.kind,
-            data: object.data.to_vec(),
-        }))
+        Ok(Some(base_object(&object)))
+    }
+
+    fn read_proven_together(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<Option<BaseObject>>> {
+        let mut count = oids.len().min(READ_TOGETHER);
+        loop {
+            let read = self.operation.read_objects(&oids[..count]);
+            match self.reads.handle.block_on(read) {
+                // Other requests can leave too little memory for all of them.
+                Err(error) if count > 1 && error.is_short_of_memory() => count /= 2,
+                // Each object leaves its place in the shared memory once it is copied.
+                objects => {
+                    let objects = objects?.into_iter();
+                    return Ok(objects.map(|object| Some(base_object(&object))).collect());
+                }
+            }
+        }
     }
 
     fn reaches(&mut self, from: &ObjectId, to: &ObjectId) -> SourceResult<Option<bool>> {
@@ -1439,7 +1472,7 @@ async fn with_source<T: Send + 'static>(
             Arc::new(CapturedVisibility::new(store.clone(), index, &tips)?)
         }
     };
-    let operation = repository
+    let mut operation = repository
         .operation(OperationKind::Repository, cancel)
         .await?;
     let literals = match operation.literal_blobs().await {
@@ -1472,7 +1505,8 @@ async fn with_source<T: Send + 'static>(
             tips.entry(*tip).or_insert(name);
         }
         let mut source = Source {
-            operation: &operation,
+            operation: &mut operation,
+            walked: 0,
             literals,
             proof,
             pushed: BTreeMap::new(),

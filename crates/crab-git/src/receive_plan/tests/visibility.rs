@@ -18,6 +18,13 @@ impl GraphSource for Visibility {
     fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError> {
         self.source.read(oid)
     }
+
+    fn read_proven_together(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<BaseObject>>, SourceError> {
+        self.source.read_proven_together(oids)
+    }
 }
 
 impl VisibilitySource for Visibility {
@@ -741,6 +748,56 @@ fn a_known_tip_outside_the_new_history_forces_a_complete_walk() {
         )
         .unwrap(),
         RefVisibility::Replacement { objects: expected }
+    );
+}
+
+#[test]
+fn a_complete_walk_reads_old_trees_together_and_keeps_none_of_them() {
+    let mut objects = HashMap::new();
+    let mut add = |kind, body: Vec<u8>| {
+        let oid = object_id(kind, &body);
+        objects.insert(oid, (kind, body));
+        oid
+    };
+    let shared = add(Kind::Blob, b"shared".to_vec());
+    let mut tip = None;
+    for number in 0..100 {
+        let blob = add(Kind::Blob, format!("version {number}").into_bytes());
+        let files = add(Kind::Tree, tree(&[("100644", b"file", blob)]));
+        let root = tree(&[("40000", b"files", files), ("100644", b"shared", shared)]);
+        let root = add(Kind::Tree, root);
+        let parents = tip.into_iter().collect::<Vec<_>>();
+        tip = Some(add(Kind::Commit, commit(root, &parents, "old")));
+    }
+    let mut source = Visibility {
+        source: Source {
+            objects,
+            trusted: true,
+            ..Source::default()
+        },
+        priors: Vec::new(),
+        members: HashSet::new(),
+    };
+    let expected = sorted(source.source.objects.keys().copied());
+    let nothing = incoming(&[]);
+    let mut graph = ReceivedGraph::new(&nothing);
+    let plan = super::plan_visibility_with_commits(
+        &mut graph,
+        tip.unwrap(),
+        &mut source,
+        graph_limits(),
+        || false,
+        None,
+    );
+    let objects = expected;
+    assert_eq!(plan.unwrap(), RefVisibility::Replacement { objects });
+    assert_eq!(graph.kept_trees(), 0);
+    // Only the commits come one after another. No blob is read.
+    assert_eq!(source.source.reads.len(), 300);
+    assert_eq!(source.source.together.iter().sum::<usize>(), 200);
+    assert_eq!(
+        source.source.together.len(),
+        2 * 100_usize.div_ceil(TOGETHER)
     );
 }
 

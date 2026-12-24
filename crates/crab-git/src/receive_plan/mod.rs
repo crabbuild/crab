@@ -80,6 +80,17 @@ pub trait GraphSource {
         self.read(oid)
     }
 
+    /// Read the first few of `oids`, which proven objects link to, in order.
+    ///
+    /// Returns at least one. A distant source should read many of them at once.
+    fn read_proven_together(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<BaseObject>>, SourceError> {
+        let first = oids.iter().take(1);
+        first.map(|oid| self.read_proven(oid)).collect()
+    }
+
     /// Whether the committed commit or tag `from` reaches `to`, if a proven closure tells.
     ///
     /// `None` makes validation read the history of `from`.
