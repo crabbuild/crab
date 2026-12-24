@@ -5,6 +5,8 @@ if [ "$#" -gt 0 ]; then
     exec /usr/local/bin/crab-server "$@"
 fi
 
+phase="container configuration"
+trap 'echo "Crab Server failed during $phase. Check the preceding error and the storage settings. Keep the data volumes when retrying." >&2' ERR
 /usr/local/bin/crab-server --container-setup
 cp /var/lib/crab/server/server.toml /etc/crab/server.toml
 mkdir -p /var/lib/crab/cells /var/lib/crab/tmp
@@ -20,6 +22,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'cleanup; exit 0' TERM INT
 
+phase="server startup"
 /usr/local/bin/crab-server --config /etc/crab/server.toml serve &
 children+=("$!")
 ready=false
@@ -35,13 +38,15 @@ for ((attempt = 0; attempt < 120; attempt++)); do
     sleep 1
 done
 if [ "$ready" != true ]; then
-    echo 'Server startup did not become ready.' >&2
+    echo 'Crab Server did not become ready in 120 attempts. Check object storage readiness and the server logs.' >&2
     exit 1
 fi
 
 # Directory preparation is an explicit private command before browser admission.
 # A missing or outdated schema must fail setup rather than yield a partial UI.
+phase="directory initialization"
 /usr/local/bin/crab-server --config /etc/crab/server.toml cells initialize-directory >/dev/null
+phase="server or proxy operation"
 /usr/local/bin/caddy run --config /etc/crab/container.Caddyfile --adapter caddyfile &
 children+=("$!")
 wait -n "${children[@]}"
