@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn limits() -> ReceiveLimits {
+pub(super) fn limits() -> ReceiveLimits {
     ReceiveLimits {
         max_pack_bytes: 8 * 1024 * 1024,
         max_objects: 1000,
@@ -15,13 +15,13 @@ fn limits() -> ReceiveLimits {
     }
 }
 
-fn checksum(mut bytes: Vec<u8>) -> Vec<u8> {
+pub(super) fn checksum(mut bytes: Vec<u8>) -> Vec<u8> {
     let hash = Sha1::digest(&bytes);
     bytes.extend_from_slice(&hash);
     bytes
 }
 
-fn pack(entries: &[(Header, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn pack(entries: &[(Header, Vec<u8>)]) -> Vec<u8> {
     let mut bytes = b"PACK\0\0\0\x02".to_vec();
     bytes.extend_from_slice(&(entries.len() as u32).to_be_bytes());
     for (header, data) in entries {
@@ -34,7 +34,7 @@ fn pack(entries: &[(Header, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// A delta that adds one byte to its base.
-fn append(base: &[u8], byte: u8) -> Vec<u8> {
+pub(super) fn append(base: &[u8], byte: u8) -> Vec<u8> {
     let mut program = Vec::new();
     for mut size in [base.len(), base.len() + 1] {
         while size >= 0x80 {
@@ -53,7 +53,7 @@ fn append(base: &[u8], byte: u8) -> Vec<u8> {
     program
 }
 
-fn no_base(
+pub(super) fn no_base(
     _: &ObjectId,
 ) -> std::result::Result<Option<BaseObject>, Box<dyn std::error::Error + Send + Sync>> {
     Ok(None)
@@ -339,13 +339,19 @@ fn generated_corruption_fails_full_and_delta_preparation_without_retaining_outpu
 #[test]
 fn resolves_forward_ref_deltas_and_cleans_private_spools() {
     let temp = tempfile::tempdir().unwrap();
-    let oid = object_id(Kind::Blob, b"abc");
+    let ref_delta = |base: &[u8], byte| {
+        let base_id = object_id(Kind::Blob, base);
+        (Header::RefDelta { base_id }, append(base, byte))
+    };
+    let base = (Header::Blob, b"abc".to_vec());
+    // Two deltas wait for the full object, and one for a delta. One follows its base.
+    let base_distance = (pack(std::slice::from_ref(&base)).len() - 12 - 20) as u64;
     let bytes = pack(&[
-        (
-            Header::RefDelta { base_id: oid },
-            vec![3, 4, 0x90, 3, 1, b'd'],
-        ),
-        (Header::Blob, b"abc".to_vec()),
+        ref_delta(b"abcd", b'f'),
+        ref_delta(b"abc", b'd'),
+        ref_delta(b"abc", b'e'),
+        base,
+        (Header::OfsDelta { base_distance }, append(b"abc", b'g')),
     ]);
     let accepted = quarantine(
         Cursor::new(bytes),
@@ -355,12 +361,12 @@ fn resolves_forward_ref_deltas_and_cleans_private_spools() {
         |_| panic!("in-pack base should not be fetched"),
     )
     .unwrap();
-    let result = accepted
-        .read_object(&object_id(Kind::Blob, b"abcd"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(result.data, b"abcd");
-    assert_eq!(accepted.objects().count(), 2);
+    let objects: [&[u8]; 5] = [b"abc", b"abcd", b"abce", b"abcdf", b"abcg"];
+    for object in objects {
+        let oid = object_id(Kind::Blob, object);
+        assert_eq!(accepted.read_object(&oid).unwrap().unwrap().data, object);
+    }
+    assert_eq!(accepted.objects().count(), objects.len());
     assert_eq!(entries(temp.path()), 1);
     drop(accepted);
     assert_eq!(entries(temp.path()), 0);
@@ -943,7 +949,7 @@ fn is_kept(wire: &[u8], known: &[&[u8]]) -> bool {
 }
 
 /// Two objects that take more room than a rewritten push may.
-fn large() -> Vec<(Header, Vec<u8>)> {
+pub(super) fn large() -> Vec<(Header, Vec<u8>)> {
     let objects = [vec![b'x'; 600 * 1024], vec![b'y'; 600 * 1024]];
     objects.map(|data| (Header::Blob, data)).to_vec()
 }

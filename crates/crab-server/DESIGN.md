@@ -568,7 +568,7 @@ The [receive limits](docs/git.md#apply-receive-limits) constrain pack size,
 object counts, inflation and delta depth independently. The server applies
 them through [receive validation](src/git/receive/validate.rs).
 
-Decoded objects and delta programs use disk spools instead of retaining the complete pack in memory. Cancellation checks run between chunks and delta instructions.
+Inflated entries go to disk, and memory holds only a few decoded objects at a time. The objects of a large push are [never written in full](../crab-git/docs/receive.md#decode-a-pack-without-storing-its-objects). Cancellation checks run between chunks and delta instructions.
 
 Forward reference deltas resolve inside the pack. Unresolved thin-pack bases come from an injected reader bound to the admitted remote snapshot. The reader must return bytes whose computed OID matches the requested base.
 
@@ -651,10 +651,11 @@ version 2 index after normalized validation and verifies it through the locator.
 
 An empty deletion-only request needs no pack. Partial output and sidecars remain private and disappear with their temporary owner.
 
-Peak temporary disk can contain the receive body, incoming spool, inflated and
-decoded objects, prepared pack and index sidecars at the same time. A kept pack is
-the incoming spool itself, unless it needs more bases. The server's 8 GiB wire
-limit is not a disk-capacity estimate.
+Peak temporary disk can contain the receive body, incoming spool, inflated entries,
+prepared pack and index sidecars at the same time. Decoded objects join them for a
+push of up to 1 MiB and for a pack that has to be written anew. A kept pack is the
+incoming spool itself, unless it needs more bases. The server's 8 GiB wire limit is
+not a disk-capacity estimate.
 
 One caller-owned
 scratch ledger covers quarantine and preparation through the existing shared

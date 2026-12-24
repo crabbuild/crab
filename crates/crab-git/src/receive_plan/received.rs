@@ -5,6 +5,8 @@
 //! alone, so validation and visibility planning need neither its bytes nor
 //! local files.
 
+use bytes::Bytes;
+
 use super::*;
 use crate::incoming_pack::Parsed;
 
@@ -76,35 +78,37 @@ impl Received for IncomingPack {
     }
 
     fn load(&self, oid: &ObjectId) -> Result<Option<ReceivedObject>> {
-        if let Some(Parsed::Retained(node)) = self.object(oid).map(|object| &object.parsed) {
-            return Ok(Some(ReceivedObject(Arc::clone(node))));
-        }
-        self.read_object(oid)?
-            .map(|object| parse(*oid, &object).map(|node| ReceivedObject(Arc::new(node))))
-            .transpose()
+        let Some(object) = self.object(oid) else {
+            return Ok(None);
+        };
+        let node = match &object.parsed {
+            Parsed::Retained(node) => Arc::clone(node),
+            Parsed::Dropped if object.kind == Kind::Tree => {
+                Arc::new(Node::valid_tree(IncomingPack::read(self, object)?))
+            }
+            Parsed::Dropped | Parsed::Invalid => {
+                let data = IncomingPack::read(self, object)?;
+                let node = Node::parse(object.kind, &data, |_| data.clone());
+                Arc::new(node.map_err(|violation| ReceivePlanError::violation(*oid, violation))?)
+            }
+        };
+        Ok(Some(ReceivedObject(node)))
     }
 
     fn read(&self, oid: &ObjectId) -> Result<Option<BaseObject>> {
-        self.read_object(oid)?
-            .map(|object| verify(*oid, &object).map(|()| object))
-            .transpose()
+        Ok(self.read_object(oid)?)
     }
 }
 
-/// Require that bytes read again still have the identity they were asked for by.
-pub(super) fn verify(oid: ObjectId, object: &BaseObject) -> Result<()> {
-    if crate::incoming_pack::object_id(object.kind, &object.data) == oid {
-        return Ok(());
-    }
-    Err(ReceivePlanError::Invalid {
-        oid,
-        reason: "object identity mismatch",
-    })
-}
-
+/// Parse a committed object after checking that its bytes have the identity asked for.
 pub(super) fn parse(oid: ObjectId, object: &BaseObject) -> Result<Node> {
-    verify(oid, object)?;
-    Node::parse(object.kind, &object.data)
+    if crate::incoming_pack::object_id(object.kind, &object.data) != oid {
+        return Err(ReceivePlanError::Invalid {
+            oid,
+            reason: "object identity mismatch",
+        });
+    }
+    Node::parse(object.kind, &object.data, Bytes::copy_from_slice)
         .map_err(|violation| ReceivePlanError::violation(oid, violation))
 }
 
@@ -140,7 +144,7 @@ impl VerifiedObjects {
         if self.objects.contains_key(&oid) {
             return Ok(());
         }
-        let node = Node::parse(kind, data)
+        let node = Node::parse(kind, data, Bytes::copy_from_slice)
             .map_err(|violation| ReceivePlanError::violation(oid, violation))?;
         self.steps = self
             .steps

@@ -9,13 +9,13 @@ use std::{
     time::Instant,
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use flate2::{Compression, read::ZlibEncoder};
 use gix_hash::ObjectId;
 use sha1::{Digest, Sha1};
 
 use super::{
-    Decoded, IncomingObject, IncomingPack, KeptPack, ScratchBody, object_id,
+    Decoded, IncomingObject, IncomingPack, IncomingPackError, KeptPack, ScratchBody, object_id,
     scratch::{ScratchDirectory, ScratchReader},
 };
 use crate::{
@@ -44,6 +44,8 @@ pub enum PreparePackError {
     },
     #[error("normalized pack disagrees with quarantine: {0}")]
     Mismatch(&'static str),
+    #[error("received object read failed")]
+    Received(#[from] IncomingPackError),
 }
 
 /// Verified logical base for one generated cross-pack REF_DELTA entry.
@@ -315,9 +317,9 @@ impl IncomingPack {
             delta_depths,
             external_delta_count,
             external_delta_bases: external_delta_map,
-        } = match &self.kept {
-            Some(kept) => self.complete(kept, directory, max_pack_bytes, cancelled)?,
-            None => self.write_normalized(
+        } = match &self.decoded {
+            Decoded::Kept(kept) => self.complete(kept, directory, max_pack_bytes, cancelled)?,
+            _ => self.write_normalized(
                 directory,
                 max_pack_bytes,
                 cancelled,
@@ -331,7 +333,7 @@ impl IncomingPack {
             phase = "encode",
             objects = object_count,
             bytes = size,
-            kept = self.kept.is_some(),
+            kept = matches!(self.decoded, Decoded::Kept(_)),
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "Git preparation phase completed"
         );
@@ -417,7 +419,7 @@ impl IncomingPack {
         cancelled: &AtomicBool,
     ) -> Result<WrittenPack> {
         let mut index_entries = kept
-            .entries
+            .received()
             .iter()
             .map(|entry| PackIndexEntry {
                 oid: entry.oid,
@@ -426,19 +428,20 @@ impl IncomingPack {
             })
             .collect::<Vec<_>>();
         let mut delta_depths = kept
-            .entries
+            .received()
             .iter()
             .map(|entry| (entry.oid, entry.depth))
             .collect::<BTreeMap<_, _>>();
-        if kept.missing.is_empty() {
-            if kept.size > max_pack_bytes {
+        let pack = &kept.pack;
+        if kept.missing().is_empty() {
+            if pack.size > max_pack_bytes {
                 return Err(PreparePackError::Limit);
             }
             return Ok(WrittenPack {
-                directory: kept.directory.clone(),
-                body: kept.body.clone(),
-                size: kept.size,
-                git_sha1: kept.checksum,
+                directory: pack.directory.clone(),
+                body: pack.body.clone(),
+                size: pack.size,
+                git_sha1: pack.checksum,
                 index_entries,
                 delta_depths,
                 external_delta_count: 0,
@@ -453,9 +456,9 @@ impl IncomingPack {
         let mut size = 0;
         let mut header = self.pack_header()?;
         write_chunk(&mut out, &mut checksum, &mut size, max_body, &header)?;
-        let mut body = kept.body.open()?;
+        let mut body = pack.body.open()?;
         body.seek(SeekFrom::Start(size))?;
-        let mut body = body.take(kept.size - size - 20);
+        let mut body = body.take(pack.size - size - 20);
         let mut buffer = [0; 64 * 1024];
         loop {
             check(cancelled)?;
@@ -475,11 +478,11 @@ impl IncomingPack {
             return Err(PreparePackError::Mismatch("truncated received pack"));
         }
         let mut decoded = self.decoded_objects()?;
-        for oid in &kept.missing {
+        for oid in kept.missing().iter().map(|entry| entry.oid) {
             check(cancelled)?;
             let object = self
                 .objects
-                .get(oid)
+                .get(&oid)
                 .ok_or(PreparePackError::Mismatch("thin base disappeared"))?;
             let offset = size;
             header.clear();
@@ -504,11 +507,11 @@ impl IncomingPack {
                 max_body,
             )?;
             index_entries.push(PackIndexEntry {
-                oid: *oid,
+                oid,
                 crc32: entry_crc.finalize(),
                 offset,
             });
-            delta_depths.insert(*oid, 0);
+            delta_depths.insert(oid, 0);
         }
         let git_sha1 = ObjectId::from(<[u8; 20]>::from(checksum.finalize()));
         out.write_all(git_sha1.as_bytes())?;
@@ -537,6 +540,7 @@ impl IncomingPack {
         Ok(match &self.decoded {
             Decoded::Generated(objects) => DecodedObjects::Generated(objects),
             Decoded::Received(body) => DecodedObjects::Spool(body.open()?),
+            Decoded::Kept(pack) => DecodedObjects::Kept(pack),
         })
     }
 
@@ -664,6 +668,7 @@ impl IncomingPack {
 
 enum DecodedObjects<'a> {
     Spool(Box<dyn ScratchReader>),
+    Kept(&'a KeptPack),
     Generated(&'a BTreeMap<ObjectId, Bytes>),
 }
 
@@ -674,6 +679,10 @@ impl DecodedObjects<'_> {
                 file.seek(SeekFrom::Start(object.offset))?;
                 Ok(ObjectReader::Spool(file.take(object.size as u64)))
             }
+            Self::Kept(pack) => {
+                let data = pack.read(object.offset as usize, object.kind)?;
+                Ok(ObjectReader::Kept(data.reader()))
+            }
             Self::Generated(objects) => {
                 Ok(ObjectReader::Generated(generated_bytes(objects, object)?))
             }
@@ -683,6 +692,7 @@ impl DecodedObjects<'_> {
 
 enum ObjectReader<'a> {
     Spool(io::Take<&'a mut Box<dyn ScratchReader>>),
+    Kept(bytes::buf::Reader<Bytes>),
     Generated(&'a [u8]),
 }
 
@@ -690,6 +700,7 @@ impl ObjectReader<'_> {
     fn remaining(&self) -> u64 {
         match self {
             Self::Spool(reader) => reader.limit(),
+            Self::Kept(reader) => reader.get_ref().len() as u64,
             Self::Generated(bytes) => bytes.len() as u64,
         }
     }
@@ -699,6 +710,7 @@ impl Read for ObjectReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Spool(reader) => reader.read(buffer),
+            Self::Kept(reader) => reader.read(buffer),
             Self::Generated(bytes) => bytes.read(buffer),
         }
     }
@@ -861,6 +873,11 @@ fn read_object_bytes<'a>(
                 return Ok(Cow::Borrowed(bytes));
             }
             Cow::Borrowed(bytes)
+        }
+        DecodedObjects::Kept(pack) => {
+            return Ok(Cow::Owned(
+                pack.read(object.offset as usize, object.kind)?.into(),
+            ));
         }
         DecodedObjects::Spool(file) => {
             let mut bytes = Vec::new();

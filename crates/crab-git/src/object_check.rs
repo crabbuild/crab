@@ -3,8 +3,9 @@
 use std::cmp::Ordering;
 
 use bstr::ByteSlice;
+use bytes::Bytes;
 use gix_hash::ObjectId;
-use gix_object::Kind;
+use gix_object::{Kind, TreeRefIter};
 
 use crate::pointer_detect::PointerKind;
 
@@ -52,99 +53,83 @@ impl TreeEntryRef<'_> {
     }
 }
 
-/// Entries of one valid tree in Git order.
-///
-/// Histories hold millions of entries, so the names of a tree share one buffer.
-#[derive(Default)]
-pub(crate) struct TreeEntries {
-    names: Vec<u8>,
-    entries: Vec<PackedEntry>,
-}
-
-struct PackedEntry {
-    name_end: usize,
-    oid: ObjectId,
-    mode: u16,
-}
-
-impl TreeEntries {
-    fn push(&mut self, entry: TreeEntryRef<'_>) {
-        self.names.extend_from_slice(entry.name);
-        self.entries.push(PackedEntry {
-            name_end: self.names.len(),
-            oid: entry.oid,
-            mode: entry.mode,
-        });
-    }
-
-    fn iter(&self) -> impl Iterator<Item = TreeEntryRef<'_>> {
-        let mut start = 0;
-        self.entries.iter().map(move |entry| {
-            let name = &self.names[start..entry.name_end];
-            start = entry.name_end;
-            TreeEntryRef {
-                name,
-                oid: entry.oid,
-                mode: entry.mode,
-            }
-        })
-    }
-}
-
 /// What graph checks need from one valid object once its bytes are gone.
 pub(crate) struct Node {
     pub(crate) kind: Kind,
     pub(crate) pointer: PointerKind,
     /// When a commit says that it was written, in seconds. Zero for other kinds.
     pub(crate) written: i64,
+    /// Links of a commit or a tag.
     links: Vec<(ObjectId, Kind)>,
-    entries: TreeEntries,
+    /// A valid tree as Git wrote it. Histories hold millions of entries, so
+    /// readers take them from these bytes.
+    tree: Bytes,
 }
 
 impl Node {
-    pub(crate) fn parse(kind: Kind, data: &[u8]) -> Result<Self, Violation> {
-        let structure = inspect(kind, data, true)?;
+    /// Parse an object. `share` returns the bytes of a tree for the node to keep.
+    pub(crate) fn parse(
+        kind: Kind,
+        data: &[u8],
+        share: impl FnOnce(&[u8]) -> Bytes,
+    ) -> Result<Self, Violation> {
+        if kind == Kind::Tree {
+            check_tree(data, |_| {})?;
+            return Ok(Self::valid_tree(share(data)));
+        }
+        let structure = inspect(kind, data)?;
         Ok(Self {
             kind,
             pointer: structure.pointer,
             written: structure.written,
             links: structure.links,
-            entries: structure.entries,
+            tree: Bytes::new(),
         })
+    }
+
+    /// A tree that [`Self::parse`] accepted before.
+    pub(crate) fn valid_tree(tree: Bytes) -> Self {
+        Self {
+            kind: Kind::Tree,
+            pointer: PointerKind::NotAPointer,
+            written: 0,
+            links: Vec::new(),
+            tree,
+        }
     }
 
     /// Outgoing closure links with the kind each target must have.
     pub(crate) fn links(&self) -> impl Iterator<Item = (ObjectId, Kind)> + '_ {
-        let entries = self.entries.iter().filter_map(|entry| entry.link());
+        let entries = self.entries().filter_map(|entry| entry.link());
         self.links.iter().copied().chain(entries)
     }
 
     /// Entries of a tree in Git order. Other kinds have none.
     pub(crate) fn entries(&self) -> impl Iterator<Item = TreeEntryRef<'_>> {
-        self.entries.iter()
+        TreeRefIter::from_bytes(&self.tree, gix_hash::Kind::Sha1)
+            .map_while(Result::ok)
+            .map(|entry| TreeEntryRef {
+                name: entry.filename.as_bytes(),
+                oid: entry.oid.to_owned(),
+                mode: entry.mode.value(),
+            })
     }
 
     /// Number of [`Self::links`] and gitlinks, which bounds the work on this object.
     pub(crate) fn link_count(&self) -> usize {
-        self.links.len() + self.entries.entries.len()
+        self.links.len() + self.entries().count()
     }
 
     /// Approximate memory that retaining this object takes.
     pub(crate) fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.links.capacity() * size_of::<(ObjectId, Kind)>()
-            + self.entries.names.capacity()
-            + self.entries.entries.capacity() * size_of::<PackedEntry>()
+        size_of::<Self>() + self.links.capacity() * size_of::<(ObjectId, Kind)>() + self.tree.len()
     }
 }
 
 /// Graph-relevant content of one valid object.
 pub(crate) struct Structure<'a> {
-    /// Outgoing closure links with the kind each target must have. A tree whose
-    /// entries were collected links through those instead.
+    /// Outgoing closure links with the kind each target must have.
     pub(crate) links: Vec<(ObjectId, Kind)>,
-    /// Tree entries, collected only when requested.
-    pub(crate) entries: TreeEntries,
     /// Commit message bytes for commit observers.
     pub(crate) message: Option<&'a [u8]>,
     pub(crate) pointer: PointerKind,
@@ -155,14 +140,9 @@ pub(crate) struct Structure<'a> {
 /// Parse one object whose identity was already verified and apply Crab's rules.
 ///
 /// Gitlinks are validated but not linked: they name another repository's commit.
-pub(crate) fn inspect(
-    kind: Kind,
-    data: &[u8],
-    collect_entries: bool,
-) -> Result<Structure<'_>, Violation> {
+pub(crate) fn inspect(kind: Kind, data: &[u8]) -> Result<Structure<'_>, Violation> {
     let mut structure = Structure {
         links: Vec::new(),
-        entries: TreeEntries::default(),
         message: None,
         pointer: PointerKind::NotAPointer,
         written: 0,
@@ -191,64 +171,8 @@ pub(crate) fn inspect(
             structure.message = Some(commit.message.as_bytes());
         }
         Kind::Tree => {
-            let mut previous = None;
-            let mut file_prefixes: Vec<&[u8]> = Vec::new();
-            if collect_entries {
-                structure.entries.entries.reserve(data.len() / 40);
-                structure.entries.names.reserve(data.len() / 4);
-            } else {
-                structure.links.reserve((data.len() / 32).min(256));
-            }
-            for entry in gix_object::TreeRefIter::from_bytes(data, gix_hash::Kind::Sha1) {
-                let entry = entry.map_err(Violation::Parse)?;
-                let name = entry.filename.as_bytes();
-                // Git inserts a '/' after tree names for sorting. A file and
-                // a directory with the same name can have intervening entries,
-                // but all those entries still start with that raw name.
-                while file_prefixes
-                    .last()
-                    .is_some_and(|prefix| !name.starts_with(prefix))
-                {
-                    file_prefixes.pop();
-                }
-                if previous.as_ref().is_some_and(|previous| previous >= &entry)
-                    || file_prefixes.last() == Some(&name)
-                {
-                    return Err(Violation::Invalid("unsorted or duplicate tree entries"));
-                }
-                if !entry.mode.is_tree() {
-                    file_prefixes.push(name);
-                }
-                let linked = entry_kind(entry.mode.value())?;
-                let mode = entry
-                    .mode
-                    .is_link()
-                    .then_some(gix_validate::path::component::Mode::Symlink);
-                gix_validate::path::component(
-                    entry.filename,
-                    mode,
-                    gix_validate::path::component::Options {
-                        protect_windows: false,
-                        protect_hfs: true,
-                        protect_ntfs: true,
-                    },
-                )
-                .map_err(Violation::Path)?;
-                let target = entry.oid.to_owned();
-                if target.is_null() {
-                    return Err(Violation::Invalid("null tree entry"));
-                }
-                if collect_entries {
-                    structure.entries.push(TreeEntryRef {
-                        name,
-                        oid: target,
-                        mode: entry.mode.value(),
-                    });
-                } else if let Some(kind) = linked {
-                    structure.links.push((target, kind));
-                }
-                previous = Some(entry);
-            }
+            structure.links.reserve((data.len() / 32).min(256));
+            check_tree(data, |link| structure.links.push(link))?;
         }
         Kind::Tag => {
             let tag = gix_object::TagRef::from_bytes(data, gix_hash::Kind::Sha1)
@@ -263,6 +187,57 @@ pub(crate) fn inspect(
         return Err(Violation::Invalid("null object link"));
     }
     Ok(structure)
+}
+
+/// Apply the rules for trees and report every link.
+fn check_tree(data: &[u8], mut link: impl FnMut((ObjectId, Kind))) -> Result<(), Violation> {
+    let mut previous = None;
+    let mut file_prefixes: Vec<&[u8]> = Vec::new();
+    for entry in TreeRefIter::from_bytes(data, gix_hash::Kind::Sha1) {
+        let entry = entry.map_err(Violation::Parse)?;
+        let name = entry.filename.as_bytes();
+        // Git inserts a '/' after tree names for sorting. A file and
+        // a directory with the same name can have intervening entries,
+        // but all those entries still start with that raw name.
+        while file_prefixes
+            .last()
+            .is_some_and(|prefix| !name.starts_with(prefix))
+        {
+            file_prefixes.pop();
+        }
+        if previous.as_ref().is_some_and(|previous| previous >= &entry)
+            || file_prefixes.last() == Some(&name)
+        {
+            return Err(Violation::Invalid("unsorted or duplicate tree entries"));
+        }
+        if !entry.mode.is_tree() {
+            file_prefixes.push(name);
+        }
+        let linked = entry_kind(entry.mode.value())?;
+        let mode = entry
+            .mode
+            .is_link()
+            .then_some(gix_validate::path::component::Mode::Symlink);
+        gix_validate::path::component(
+            entry.filename,
+            mode,
+            gix_validate::path::component::Options {
+                protect_windows: false,
+                protect_hfs: true,
+                protect_ntfs: true,
+            },
+        )
+        .map_err(Violation::Path)?;
+        let target = entry.oid.to_owned();
+        if target.is_null() {
+            return Err(Violation::Invalid("null tree entry"));
+        }
+        if let Some(kind) = linked {
+            link((target, kind));
+        }
+        previous = Some(entry);
+    }
+    Ok(())
 }
 
 /// Return the kind a tree entry links to, or `None` for a gitlink.
@@ -292,11 +267,11 @@ mod tests {
             tree.extend_from_slice(name);
             tree.extend_from_slice(&[1; 20]);
         }
-        assert!(inspect(Kind::Tree, &tree, true).is_ok());
+        assert!(inspect(Kind::Tree, &tree).is_ok());
         tree.extend_from_slice(b"40000 dir\0");
         tree.extend_from_slice(&[2; 20]);
         assert!(matches!(
-            inspect(Kind::Tree, &tree, true),
+            inspect(Kind::Tree, &tree),
             Err(Violation::Invalid("unsorted or duplicate tree entries"))
         ));
     }
@@ -315,7 +290,7 @@ mod tests {
             tree.extend_from_slice(entry);
             tree.extend_from_slice(&[oid; 20]);
         }
-        let links = inspect(Kind::Tree, &tree, false)
+        let links = inspect(Kind::Tree, &tree)
             .map(|structure| structure.links)
             .ok();
 

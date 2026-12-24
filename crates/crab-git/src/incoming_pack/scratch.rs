@@ -197,6 +197,11 @@ impl ScratchDirectory {
         &self.0.charge.space
     }
 
+    #[cfg(test)]
+    pub(super) fn path(&self) -> io::Result<&Path> {
+        self.0.path()
+    }
+
     pub(super) fn create(&self, name: &'static str) -> ScratchFile {
         self.file(Storage::Memory {
             bytes: Cursor::default(),

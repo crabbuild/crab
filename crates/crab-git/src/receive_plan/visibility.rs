@@ -333,7 +333,7 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
             }
             None => self.read_source(oid, proven)?.1,
         };
-        let commit = crate::object_check::inspect(object.kind, &object.data, false)
+        let commit = crate::object_check::inspect(object.kind, &object.data)
             .map_err(|violation| ReceivePlanError::violation(oid, violation))?;
         observe(oid, commit.message.unwrap_or_default())
     }

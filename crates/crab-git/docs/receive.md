@@ -29,8 +29,24 @@ additional compressed-pack buffer; HTTP still owns in-memory input objects.
 explicit resource bounds, a cancellation probe and a thin-base lookup. Invoke it
 on a blocking worker. Input reads and base lookups need caller-owned deadlines;
 base lookup must authorize access before returning bounded object bytes. The
-returned `IncomingPack` retains decoded objects in a private spool, exposes exact
-object IDs/kinds/bytes, and removes its files when dropped.
+returned `IncomingPack` exposes exact object IDs, kinds and bytes, and removes its
+private files when dropped.
+
+### Decode a pack without storing its objects
+
+A long history is small as deltas and large in full. The 60 MB pack of yt-dlp stands
+for 2 GB of objects. So quarantine stores what the pack's entries inflate to, and not
+the objects that the deltas build, unless these take 1 MiB or less together.
+
+| Step | What memory holds |
+| --- | --- |
+| Decode | One chain of deltas at a time. An object leaves when its last delta is applied. Beyond 8 MiB the oldest one waits on the scratch volume |
+| Check the graph | Parsed commits and tags up to 64 MiB, and trees up to 16 MiB. A large tree is read again instead, so that it doesn't displace many small ones |
+| Read an object | The last 8 MiB of objects, because one read builds what the next ones need |
+
+Every object that a read builds is compared with its ID. An unlucky order of reads
+could build the same objects over and over, so reads that have built twice the size of
+all objects start to store what they build.
 
 ### Scratch admission and generated objects
 
@@ -69,8 +85,8 @@ read away. A larger push keeps the client's pack byte for byte, because its delt
 hold a long history in a tenth of the room. Bases that a thin pack left out are
 appended in full.
 
-Other packs and readers have to work with a kept pack. Preparation rewrites one in
-full if it breaks a rule:
+Other packs and readers have to work with a kept pack. If one breaks a rule,
+quarantine stores all of its objects and preparation writes a new pack from them:
 
 | Received pack | Problem |
 | --- | --- |

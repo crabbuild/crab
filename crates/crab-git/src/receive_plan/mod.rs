@@ -238,7 +238,7 @@ pub enum ReceivePlanError {
 /// own fsck severities differ. Returns a blob's pointer classification and
 /// `NotAPointer` for other kinds.
 pub fn check_object(oid: ObjectId, kind: Kind, data: &[u8]) -> Result<PointerKind> {
-    crate::object_check::inspect(kind, data, false)
+    crate::object_check::inspect(kind, data)
         .map(|structure| structure.pointer)
         .map_err(|violation| ReceivePlanError::violation(oid, violation))
 }
