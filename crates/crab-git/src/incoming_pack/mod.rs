@@ -216,8 +216,9 @@ pub struct IncomingObject {
 /// What parsing an object found while its bytes were at hand.
 #[derive(Clone)]
 pub(crate) enum Parsed {
-    /// It breaks an object rule. Validation parses it again to report which.
-    Invalid,
+    /// Unparsed, or against an object rule. Validation parses it and reports which.
+    /// Generated objects start here, since a caller that only packs them never asks.
+    Pending,
     /// A valid object other than a blob that memory has no room for.
     Dropped,
     Retained(Arc<Node>),
@@ -243,7 +244,7 @@ impl Parser {
 
     fn parse(&mut self, kind: Kind, data: &Bytes) -> Parsed {
         let Ok(node) = Node::parse(kind, data, |_| data.clone()) else {
-            return Parsed::Invalid;
+            return Parsed::Pending;
         };
         if kind == Kind::Blob && matches!(node.pointer, PointerKind::NotAPointer) {
             let shared = self.plain_blob.get_or_insert_with(|| Arc::new(node));
@@ -375,7 +376,6 @@ impl IncomingPack {
         let directory = space.directory(space.path(), "crab-generated-");
         let mut generated = BTreeMap::new();
         let mut stored = BTreeMap::new();
-        let mut parser = Parser::new();
         let mut decoded_bytes = 0_u64;
         for (kind, data, oid, prefix_delta_base) in objects {
             check(&cancelled)?;
@@ -407,7 +407,7 @@ impl IncomingPack {
                     prefix_delta_base,
                     verified_data,
                     base: false,
-                    parsed: parser.parse(kind, &data),
+                    parsed: Parsed::Pending,
                 },
             );
             generated.insert(oid, data);

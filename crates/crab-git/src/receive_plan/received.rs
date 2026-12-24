@@ -86,7 +86,7 @@ impl Received for IncomingPack {
             Parsed::Dropped if object.kind == Kind::Tree => {
                 Arc::new(Node::valid_tree(IncomingPack::read(self, object)?))
             }
-            Parsed::Dropped | Parsed::Invalid => {
+            Parsed::Dropped | Parsed::Pending => {
                 let data = IncomingPack::read(self, object)?;
                 let node = Node::parse(object.kind, &data, |_| data.clone());
                 Arc::new(node.map_err(|violation| ReceivePlanError::violation(*oid, violation))?)

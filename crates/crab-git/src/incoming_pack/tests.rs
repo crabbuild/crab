@@ -1110,6 +1110,30 @@ fn generated_delta_bases_produce_bounded_native_git_tree_deltas() {
 }
 
 #[test]
+fn generated_objects_are_parsed_only_when_validation_asks() {
+    use crate::receive_plan::{ReceivePlanError, Received};
+
+    let temp = tempfile::tempdir().unwrap();
+    let entry = |name: &[u8]| [b"100644 ", name, b"\0", &[1; 20]].concat();
+    let sorted = [entry(b"a"), entry(b"b")].concat();
+    let unsorted = [entry(b"b"), entry(b"a")].concat();
+    let [valid, invalid] = [&sorted, &unsorted].map(|tree| object_id(Kind::Tree, tree));
+    let pack = IncomingPack::from_generated_objects(
+        [(Kind::Tree, sorted), (Kind::Tree, unsorted)],
+        temp.path(),
+        limits(),
+        || false,
+    )
+    .unwrap();
+
+    let pending = |object: &IncomingObject| matches!(object.parsed, Parsed::Pending);
+    assert!(pack.objects().all(pending));
+    assert!(pack.load(&valid).unwrap().is_some());
+    let refused = pack.load(&invalid);
+    assert!(matches!(refused, Err(ReceivePlanError::Invalid { .. })));
+}
+
+#[test]
 fn generated_external_tree_base_produces_bounded_cross_pack_ref_delta() {
     use std::sync::atomic::AtomicBool;
 

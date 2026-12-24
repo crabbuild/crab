@@ -64,9 +64,11 @@ bounded collector.
 
 Both check count,
 individual size, aggregate decoded bytes, and cancellation without writing and
-rereading an object spool. Preparation retains a shared immutable buffer binding
-for each verified object and rejects replaced or resized buffers before encoding,
-without repeating its collision-checked hash.
+rereading an object spool. Neither parses an object: validation does when it is
+asked, and a caller that only packs its objects never pays for it. Preparation
+retains a shared immutable buffer binding for each verified object and rejects
+replaced or resized buffers before encoding, without repeating its
+collision-checked hash.
 
 Raw generated objects and quarantined
 input retain their preparation-time hash checks. `prepare`
