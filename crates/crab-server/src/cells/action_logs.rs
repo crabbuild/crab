@@ -637,6 +637,7 @@ pub(crate) struct Page {
 }
 
 impl Read for Page {
+    const RETRY_UNAVAILABLE: bool = true;
     const CLASS: &'static str = actions::CLASS;
     const ID: u32 = 3;
     type Input = Self;

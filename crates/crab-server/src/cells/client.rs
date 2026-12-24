@@ -347,11 +347,15 @@ impl CellClient {
                 match delivery {
                     // The atomic receipt protects a mutation whose reply was lost.
                     Delivery::Mutation(_) => {}
-                    // Let a recovering owner settle. Explicit admission refusals
-                    // must reach the caller without adding load to a saturated node.
+                    // Let a recovering owner settle. A 500 comes from work that
+                    // Cellar does before the handler: a checkpoint can hold the
+                    // database lock then. Explicit admission refusals must reach
+                    // the caller without adding load to a saturated node.
                     Delivery::Snapshot
-                        if status == StatusCode::SERVICE_UNAVAILABLE
-                            && !overloaded
+                        if matches!(
+                            status,
+                            StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR
+                        ) && !overloaded
                             && !retry_after =>
                     {
                         tokio::time::sleep(Duration::from_secs(1)).await;

@@ -51,9 +51,10 @@ fn refusing(status: StatusCode, header: Option<&'static str>) -> (CellClient, Ar
 }
 
 #[tokio::test]
-async fn snapshot_only_retries_one_unmarked_service_unavailable() {
+async fn snapshot_only_retries_one_unmarked_failure_of_its_cell() {
     for (status, header, attempts) in [
         (503, None, 2),
+        (500, None, 2),
         (503, Some("x-cellar-overload"), 1),
         (503, Some("retry-after"), 1),
         (502, None, 1),
