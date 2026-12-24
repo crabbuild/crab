@@ -22,6 +22,7 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+use crate::pack_space::ResponseSpace;
 use crate::{BudgetDimension, Error, OperationKind, RemoteGitObject, RemoteGitRepository, Result};
 
 // Keep enough packed entries together for delta dependencies to cross the
@@ -30,10 +31,14 @@ use crate::{BudgetDimension, Error, OperationKind, RemoteGitObject, RemoteGitRep
 const OBJECT_BATCH_SIZE: usize = 50_000;
 // A generation part's packed entries and range buffers stay resident until the
 // part is written, and a write slice's materialized objects until the slice is.
-// One eighth of the resident envelope for each leaves room for coalesced gaps,
-// deeper delta bases and concurrent operations; object counts cannot bound bytes.
+// Each kind has a room of a quarter of the resident envelope, so two parts of one
+// eighth proceed at once. Object counts cannot bound bytes.
 const GENERATION_PART_SHARE: usize = 8;
 const SIDEBAND_PAYLOAD: usize = 65_515;
+// Packets read and written at once. A slow client holds both buffers until it has
+// the pack. Whole packets fill them, so no read or write ends inside one.
+const SIDEBAND_PACKETS: usize = 2;
+const SIDEBAND_BATCH: usize = SIDEBAND_PACKETS * (SIDEBAND_PAYLOAD + 5);
 pub const GENERATED_PACK_CACHE_VERSION: u32 = 4;
 // Request-cached shallow clones carry their boundary; this bounds about 24,000 commits.
 const GENERATED_PACK_DESCRIPTOR_MAX_BYTES: u64 = 1024 * 1024;
@@ -315,6 +320,8 @@ struct GeneratedPackDescriptor {
 #[derive(Clone)]
 pub struct GeneratedPack {
     file: Arc<NamedTempFile>,
+    // Declared after the file, which is thus deleted before its space is free.
+    space: ResponseSpace,
     size: u64,
     checksum: [u8; 20],
     content_hash: [u8; 32],
@@ -383,6 +390,12 @@ impl GeneratedPack {
         self.file.path()
     }
 
+    /// Whether other copies of this handle keep the pack on disk too.
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.file) > 1
+    }
+
     /// Return the complete pack size, including its trailing checksum.
     #[must_use]
     pub const fn size(&self) -> u64 {
@@ -432,10 +445,10 @@ impl GeneratedPack {
         // Refill from disk in batches; Git's packet bound still controls each
         // outgoing frame, not the size of a filesystem read.
         let mut file =
-            tokio::io::BufReader::with_capacity(crate::reader::PACK_FILE_BUFFER_BYTES, file);
+            tokio::io::BufReader::with_capacity(SIDEBAND_PACKETS * SIDEBAND_PAYLOAD, file);
         // Batch packet prefixes and payloads for unbuffered CLI output while
         // bounding queued HTTP bytes. Flush before callers append response framing.
-        let mut writer = tokio::io::BufWriter::with_capacity(1024 * 1024, writer);
+        let mut writer = tokio::io::BufWriter::with_capacity(SIDEBAND_BATCH, writer);
         let mut chunk = vec![0u8; SIDEBAND_PAYLOAD];
         loop {
             if cancellation.is_cancelled() {
@@ -505,13 +518,13 @@ impl RemoteGitRepository {
         .unwrap_or(u64::MAX);
         let complete_catalog_visible = Self::complete_catalog_is_visible(
             self.state.catalog_identity,
-            &self.state.git_validation_digest,
+            &self.state.manifest()?.git_validation_digest,
             catalog_identity,
             &visibility.git_validation_digest,
             visible_objects,
             self.state.options.operation_limits().max_logical_objects,
         )?;
-        let inventory = self.state.inventory.values().copied().collect::<Vec<_>>();
+        let inventory = self.state.inventory.packs().copied().collect::<Vec<_>>();
         let inventory_objects = inventory
             .iter()
             .fold(0_u64, |total, pack| total.saturating_add(pack.object_count));
@@ -617,7 +630,6 @@ impl RemoteGitRepository {
     ) -> GeneratedPackCacheKey {
         generated_pack_cache_key(
             &self.state.identity,
-            &self.state.git_validation_digest,
             authorization_digest,
             object_ids,
             thin_pack,
@@ -635,12 +647,7 @@ impl RemoteGitRepository {
         authorization_digest: [u8; 32],
         request_digest: [u8; 32],
     ) -> GeneratedPackRequestCacheKey {
-        generated_pack_request_cache_key(
-            &self.state.identity,
-            &self.state.git_validation_digest,
-            authorization_digest,
-            request_digest,
-        )
+        generated_pack_request_cache_key(&self.state.identity, authorization_digest, request_digest)
     }
 
     /// Generate a self-contained pack from verified object IDs in this pinned
@@ -653,6 +660,17 @@ impl RemoteGitRepository {
     ) -> Result<GeneratedPack> {
         self.generate_pack_with_bases_mode(object_ids, &[], false, false, cancellation)
             .await
+    }
+
+    /// Whether [`Self::generate_native_fetch_pack`] can copy every pack of the pinned
+    /// inventory to the local disk and write its response beside them.
+    pub fn can_fetch_natively(&self) -> Result<bool> {
+        let inventory = self.state.inventory.packs().copied().collect::<Vec<_>>();
+        let bytes = repack_source_artifact_bytes(&inventory)?;
+        Ok(
+            bytes <= self.state.options.operation_limits().max_fetched_bytes
+                && SourcePacks::space_for(bytes) <= self.state.response_capacity(),
+        )
     }
 
     /// Generate one exact pack for a negotiation that Git evaluates natively.
@@ -671,7 +689,7 @@ impl RemoteGitRepository {
             .operation(OperationKind::UploadPack, cancellation)
             .await?;
         let result = async {
-            let inventory = self.state.inventory.values().copied().collect::<Vec<_>>();
+            let inventory = self.state.inventory.packs().copied().collect::<Vec<_>>();
             let inventory_bytes = inventory
                 .iter()
                 .fold(0_u64, |total, pack| total.saturating_add(pack.pack_size));
@@ -686,25 +704,38 @@ impl RemoteGitRepository {
 
             let started = Instant::now();
             let source_pack_count = inventory.len();
-            let workspace = tempfile::tempdir().map_err(io_error)?;
-            let download_dir = workspace.path().join("source-packs");
-            std::fs::create_dir_all(&download_dir).map_err(io_error)?;
-            let source_download_started = Instant::now();
-            let sources =
-                download_repack_sources(&operation, inventory, &download_dir, None).await?;
-            let source_download_ms = source_download_started.elapsed().as_millis() as u64;
+            let sources = SourcePacks::download(&operation, inventory, cancellation).await?;
+            let source_download_ms = sources.download_ms;
             let native = fetch.clone();
             let maximum_objects =
                 usize::try_from(operation.max_logical_objects()).unwrap_or(usize::MAX);
-            let (repacked, boundary) = tokio::task::spawn_blocking(move || {
-                crab_git::repack::repack_native_fetch(&sources, &native, maximum_objects)
-            })
-            .await
-            .map_err(|source| Error::DecodeTask { source })?
-            .map_err(|source| Error::ResponsePackConsolidation { source })?;
-            let pack = adopt_repacked_pack(&operation, repacked, cancellation)
+            let (repacked, boundary) = sources
+                .build(move |sources, workplace| {
+                    crab_git::repack::repack_native_fetch(
+                        sources,
+                        &native,
+                        maximum_objects,
+                        workplace,
+                    )
+                })
+                .await?;
+            let pack = if repacked.packs().is_empty() {
+                // The client has all that it wants.
+                drop(sources);
+                generate_pack_with_operation(
+                    &operation,
+                    &[],
+                    &[],
+                    None,
+                    false,
+                    "empty_native_negotiation",
+                    cancellation,
+                )
                 .await?
-                .with_shallow_boundary(boundary);
+            } else {
+                adopt_repacked_pack(&operation, sources, repacked, cancellation).await?
+            };
+            let pack = pack.with_shallow_boundary(boundary);
             tracing::info!(
                 target: "crab_remote_git::telemetry",
                 telemetry_event = "pack_generation",
@@ -955,7 +986,7 @@ impl RemoteGitRepository {
             repository
                 .state
                 .inventory
-                .values()
+                .packs()
                 .fold((0_u64, 0_u64), |(objects, bytes), pack| {
                     (
                         objects.saturating_add(pack.object_count),
@@ -1004,7 +1035,7 @@ impl RemoteGitRepository {
         let Some(grouped) = Self::complete_selected_pack_groups(
             object_ids,
             &locators,
-            &repository.state.inventory,
+            repository.state.inventory.entries(),
         )?
         else {
             return Ok(None);
@@ -1029,7 +1060,7 @@ impl RemoteGitRepository {
             .collect::<Vec<_>>();
 
         let source_artifact_bytes = repack_source_artifact_bytes(&selected)?;
-        if source_artifact_bytes > operation.max_fetched_bytes() {
+        if !SourcePacks::fit(operation, source_artifact_bytes) {
             return Ok(None);
         }
         let response_bytes = selected.iter().try_fold(12_u64, |total, pack| {
@@ -1045,19 +1076,10 @@ impl RemoteGitRepository {
         }
 
         let started = Instant::now();
-        let workspace = tempfile::tempdir().map_err(io_error)?;
-        let download_dir = workspace.path().join("source-packs");
-        std::fs::create_dir_all(&download_dir).map_err(io_error)?;
-        let sources = download_repack_sources(operation, selected, &download_dir, None).await?;
-        let source_pack_count = sources.len();
-        let concatenated = tokio::task::spawn_blocking(move || {
-            crab_git::repack::concatenate_complete_pack_inventory(&sources)
-        })
-        .await
-        .map_err(|source| Error::DecodeTask { source })?
-        .map_err(|source| Error::ResponsePackConsolidation { source })?;
-        let pack = adopt_concatenated_pack(operation, concatenated, cancellation).await?;
-        drop(workspace);
+        let source_pack_count = selected.len();
+        let sources = SourcePacks::download(operation, selected, cancellation).await?;
+        let concatenated = sources.build(concatenate).await?;
+        let pack = adopt_concatenated_pack(operation, sources, concatenated, cancellation).await?;
         tracing::info!(
             target: "crab_remote_git::telemetry",
             telemetry_event = "pack_generation",
@@ -1082,7 +1104,7 @@ impl RemoteGitRepository {
         let inventory = repository
             .state
             .inventory
-            .values()
+            .packs()
             .copied()
             .collect::<Vec<_>>();
         let inventory_objects = inventory
@@ -1102,30 +1124,21 @@ impl RemoteGitRepository {
         if !exact_candidate && !near_candidate {
             return Ok(None);
         }
-        if source_artifact_bytes > operation.max_fetched_bytes() {
+        if !SourcePacks::fit(operation, source_artifact_bytes) {
             return Ok(None);
         }
 
         let started = Instant::now();
         let source_pack_count = inventory.len();
-        let workspace = tempfile::tempdir().map_err(io_error)?;
-        let download_dir = workspace.path().join("source-packs");
-        std::fs::create_dir_all(&download_dir).map_err(io_error)?;
-        let source_download_started = Instant::now();
-        let sources = download_repack_sources(operation, inventory, &download_dir, None).await?;
-        let source_download_ms = source_download_started.elapsed().as_millis() as u64;
+        let sources = SourcePacks::download(operation, inventory, cancellation).await?;
+        let source_download_ms = sources.download_ms;
         let inventory_check_started = Instant::now();
-        let check_sources = sources.clone();
         let selected_oids = object_ids.to_vec();
-        let source_inventory_covers = tokio::task::spawn_blocking(move || {
-            crab_git::repack::source_pack_inventory_covers_object_ids(
-                &check_sources,
-                &selected_oids,
-            )
-        })
-        .await
-        .map_err(|source| Error::DecodeTask { source })?
-        .map_err(|source| Error::ResponsePackConsolidation { source })?;
+        let source_inventory_covers = sources
+            .build(move |sources, _| {
+                crab_git::repack::source_pack_inventory_covers_object_ids(sources, &selected_oids)
+            })
+            .await?;
         let source_inventory_check_ms = inventory_check_started.elapsed().as_millis() as u64;
         tracing::debug!(
             source_inventory_covers,
@@ -1133,17 +1146,12 @@ impl RemoteGitRepository {
             "checked staged pack indexes against the exact response object set"
         );
         if source_inventory_covers {
-            let concat_sources = sources.clone();
-            let concatenated = tokio::task::spawn_blocking(move || {
-                crab_git::repack::concatenate_complete_pack_inventory(&concat_sources)
-            })
-            .await
-            .map_err(|source| Error::DecodeTask { source })?;
+            let concatenated = sources.build(concatenate).await;
             match concatenated {
                 Ok(concatenated) => {
                     let pack =
-                        adopt_concatenated_pack(operation, concatenated, cancellation).await?;
-                    drop(workspace);
+                        adopt_concatenated_pack(operation, sources, concatenated, cancellation)
+                            .await?;
                     tracing::info!(
                         target: "crab_remote_git::telemetry",
                         telemetry_event = "pack_generation",
@@ -1160,34 +1168,23 @@ impl RemoteGitRepository {
                     );
                     return Ok(Some(pack));
                 }
-                Err(error) => {
+                Err(Error::ResponsePackConsolidation { source: error }) => {
                     tracing::debug!(
                         error = %error,
                         error_debug = ?error,
                         "complete pack concatenation was not usable; falling back to Git consolidation"
                     );
                 }
+                Err(error) => return Err(error),
             }
         }
 
         let (repacked, strategy) = if near_candidate && !source_inventory_covers {
-            let selected_oids = object_ids.to_vec();
-            let repack_sources = sources.clone();
-            let repacked = tokio::task::spawn_blocking(move || {
-                crab_git::repack::repack_selected_objects(&repack_sources, &selected_oids)
-            })
-            .await
-            .map_err(|source| Error::DecodeTask { source })?
-            .map_err(|source| Error::ResponsePackConsolidation { source })?;
-            (repacked, "selected_object_repack")
+            (sources.repack(object_ids).await?, "selected_object_repack")
         } else {
-            let repack_sources = sources.clone();
-            let repacked = tokio::task::spawn_blocking(move || {
-                crab_git::repack::consolidate_pack_suffix_for_response(&repack_sources)
-            })
-            .await
-            .map_err(|source| Error::DecodeTask { source })?
-            .map_err(|source| Error::ResponsePackConsolidation { source })?;
+            let repacked = sources
+                .build(crab_git::repack::consolidate_pack_suffix_for_response)
+                .await?;
             let strategy = if exact_candidate {
                 "complete_pack_consolidation"
             } else {
@@ -1208,22 +1205,13 @@ impl RemoteGitRepository {
                 "near-complete pack consolidation contained a different object set; reusing staged sources for exact selected repack"
             );
             drop(repacked);
-            let repack_sources = sources.clone();
-            let selected_oids = object_ids.to_vec();
-            let repacked = tokio::task::spawn_blocking(move || {
-                crab_git::repack::repack_selected_objects(&repack_sources, &selected_oids)
-            })
-            .await
-            .map_err(|source| Error::DecodeTask { source })?
-            .map_err(|source| Error::ResponsePackConsolidation { source })?;
-            (repacked, "selected_object_repack")
+            (sources.repack(object_ids).await?, "selected_object_repack")
         } else {
             return Err(Error::Corrupt {
                 stage: crate::CorruptionStage::Inventory,
             });
         };
-        let pack = adopt_repacked_pack(operation, repacked, cancellation).await?;
-        drop(workspace);
+        let pack = adopt_repacked_pack(operation, sources, repacked, cancellation).await?;
         tracing::info!(
             target: "crab_remote_git::telemetry",
             telemetry_event = "pack_generation",
@@ -1250,7 +1238,7 @@ impl RemoteGitRepository {
         let inventory = repository
             .state
             .inventory
-            .values()
+            .packs()
             .copied()
             .collect::<Vec<_>>();
         let inventory_objects = inventory
@@ -1274,28 +1262,16 @@ impl RemoteGitRepository {
         let inventory_bytes = inventory
             .iter()
             .fold(0_u64, |total, pack| total.saturating_add(pack.pack_size));
-        let source_artifact_bytes = repack_source_artifact_bytes(&inventory)?;
-        if source_artifact_bytes > operation.max_fetched_bytes() {
+        if !SourcePacks::fit(operation, repack_source_artifact_bytes(&inventory)?) {
             return Ok(None);
         }
 
         let started = Instant::now();
         let source_pack_count = inventory.len();
-        let workspace = tempfile::tempdir().map_err(io_error)?;
-        let download_dir = workspace.path().join("source-packs");
-        std::fs::create_dir_all(&download_dir).map_err(io_error)?;
-        let source_download_started = Instant::now();
-        let sources = download_repack_sources(operation, inventory, &download_dir, None).await?;
-        let source_download_ms = source_download_started.elapsed().as_millis() as u64;
-        let selected_oids = object_ids.to_vec();
-        let repacked = tokio::task::spawn_blocking(move || {
-            crab_git::repack::repack_selected_objects(&sources, &selected_oids)
-        })
-        .await
-        .map_err(|source| Error::DecodeTask { source })?
-        .map_err(|source| Error::ResponsePackConsolidation { source })?;
-        let pack = adopt_repacked_pack(operation, repacked, cancellation).await?;
-        drop(workspace);
+        let sources = SourcePacks::download(operation, inventory, cancellation).await?;
+        let source_download_ms = sources.download_ms;
+        let repacked = sources.repack(object_ids).await?;
+        let pack = adopt_repacked_pack(operation, sources, repacked, cancellation).await?;
         tracing::info!(
             target: "crab_remote_git::telemetry",
             telemetry_event = "pack_generation",
@@ -1481,7 +1457,7 @@ impl RemoteGitRepository {
         let objects = self
             .state
             .inventory
-            .values()
+            .packs()
             .fold(0_u64, |total, pack| total.saturating_add(pack.object_count));
         Self::shares_generated_pack(usize::try_from(objects).unwrap_or(usize::MAX))
     }
@@ -1622,8 +1598,132 @@ fn generated_pack_matches_object_ids(
     Ok(locations.matches_sorted_object_ids(&expected))
 }
 
+/// Packs and indexes on local disk from which Git builds one response.
+struct SourcePacks {
+    packs: Vec<crab_git::repack::RepackSource>,
+    directory: tempfile::TempDir,
+    download_ms: u64,
+    /// Disk space that the sources take.
+    bytes: u64,
+    cancellation: CancellationToken,
+    // Declared after the directory, which is thus deleted before its space is free.
+    space: ResponseSpace,
+}
+
+impl SourcePacks {
+    /// Disk space of sources of `bytes` and of the response that Git writes beside them.
+    ///
+    /// A response takes both at once. Two that each held only their sources could wait
+    /// for each other.
+    const fn space_for(bytes: u64) -> u64 {
+        bytes.saturating_mul(2)
+    }
+
+    /// Whether the operation and the local disk ever admit sources of `bytes`.
+    fn fit(operation: &crate::OperationContext, bytes: u64) -> bool {
+        bytes <= operation.max_fetched_bytes()
+            && Self::space_for(bytes) <= operation.state().response_capacity()
+    }
+
+    async fn download(
+        operation: &crate::OperationContext,
+        inventory: Vec<GitPackInventoryEntry>,
+        cancellation: &CancellationToken,
+    ) -> Result<Arc<Self>> {
+        let bytes = repack_source_artifact_bytes(&inventory)?;
+        let space = operation
+            .state()
+            .response_space(Self::space_for(bytes), cancellation)
+            .await?;
+        let started = Instant::now();
+        let directory = space.workspace().map_err(io_error)?;
+        let packs = download_repack_sources(operation, inventory, directory.path(), None).await?;
+        Ok(Arc::new(Self {
+            packs,
+            directory,
+            download_ms: started.elapsed().as_millis() as u64,
+            bytes,
+            cancellation: cancellation.clone(),
+            space,
+        }))
+    }
+
+    /// Run `work` on the sources, which stay on disk until it ends even if the caller stops.
+    ///
+    /// Its Git processes stop soon after the caller, or when the local disk has no room for
+    /// what they write.
+    async fn build<T, F>(self: &Arc<Self>, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                &[crab_git::repack::RepackSource],
+                crab_git::repack::Workplace<'_>,
+            ) -> std::result::Result<T, crab_git::repack::RepackError>
+            + Send
+            + 'static,
+    {
+        let sources = Arc::clone(self);
+        let stopped = self.cancellation.child_token();
+        let _caller = stopped.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let refusal = std::cell::Cell::new(None);
+            let admit = |written| match sources.admit(written, &stopped) {
+                Ok(()) => true,
+                Err(error) => {
+                    refusal.set(Some(error));
+                    false
+                }
+            };
+            let workplace = crab_git::repack::Workplace {
+                directory: sources.directory.path(),
+                admit: &admit,
+            };
+            let built = work(&sources.packs, workplace);
+            match refusal.take() {
+                Some(refused) => Err(refused),
+                None => built.map_err(|source| Error::ResponsePackConsolidation { source }),
+            }
+        })
+        .await
+        .map_err(|source| Error::DecodeTask { source })?
+    }
+
+    /// Hold disk space for `written` bytes beside the sources.
+    ///
+    /// A response can outgrow its sources, for example when it lacks the base of deltas.
+    fn admit(&self, written: u64, stopped: &CancellationToken) -> Result<()> {
+        if stopped.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match self.space.try_grow_to(self.bytes.saturating_add(written))? {
+            true => Ok(()),
+            false => Err(Error::ResponseSpaceBusy),
+        }
+    }
+
+    async fn repack(
+        self: &Arc<Self>,
+        object_ids: &[ObjectId],
+    ) -> Result<crab_git::repack::GeometricRepackedRepository> {
+        let object_ids = object_ids.to_vec();
+        self.build(move |sources, workplace| {
+            crab_git::repack::repack_selected_objects(sources, &object_ids, workplace)
+        })
+        .await
+    }
+}
+
+/// Join whole sources, which never takes more space than they do.
+fn concatenate(
+    sources: &[crab_git::repack::RepackSource],
+    workplace: crab_git::repack::Workplace<'_>,
+) -> std::result::Result<crab_git::repack::ConcatenatedPack, crab_git::repack::RepackError> {
+    crab_git::repack::concatenate_complete_pack_inventory(sources, workplace.directory)
+}
+
 async fn adopt_repacked_pack(
     operation: &crate::OperationContext,
+    sources: Arc<SourcePacks>,
     repacked: crab_git::repack::GeometricRepackedRepository,
     cancellation: &CancellationToken,
 ) -> Result<GeneratedPack> {
@@ -1632,6 +1732,7 @@ async fn adopt_repacked_pack(
     })?;
     let pack = adopt_pack_path(
         operation,
+        &sources.space,
         generated.pack_path(),
         generated.pack_size,
         &generated.git_sha1,
@@ -1641,16 +1742,20 @@ async fn adopt_repacked_pack(
     )
     .await?;
     drop(repacked);
+    drop(sources);
+    pack.space.shrink_to(pack.size);
     Ok(pack)
 }
 
 async fn adopt_concatenated_pack(
     operation: &crate::OperationContext,
+    sources: Arc<SourcePacks>,
     concatenated: crab_git::repack::ConcatenatedPack,
     cancellation: &CancellationToken,
 ) -> Result<GeneratedPack> {
     let pack = adopt_pack_path(
         operation,
+        &sources.space,
         concatenated.pack_path(),
         concatenated.pack_size,
         &concatenated.git_sha1,
@@ -1660,11 +1765,14 @@ async fn adopt_concatenated_pack(
     )
     .await?;
     drop(concatenated);
+    drop(sources);
+    pack.space.shrink_to(pack.size);
     Ok(pack)
 }
 
 async fn adopt_pack_path(
     operation: &crate::OperationContext,
+    space: &ResponseSpace,
     pack_path: &Path,
     pack_size: u64,
     git_sha1: &str,
@@ -1684,7 +1792,7 @@ async fn adopt_pack_path(
     let checksum = decode_hex::<20>(git_sha1).ok_or(Error::Corrupt {
         stage: crate::CorruptionStage::PackEntry,
     })?;
-    let destination = NamedTempFile::new().map_err(io_error)?;
+    let destination = space.file().map_err(io_error)?;
     let destination_path = destination.path().to_owned();
     let destination = destination.into_temp_path();
     std::fs::remove_file(&destination_path).map_err(io_error)?;
@@ -1693,6 +1801,7 @@ async fn adopt_pack_path(
     let file = NamedTempFile::from_parts(file, destination);
     let pack = GeneratedPack {
         file: Arc::new(file),
+        space: space.clone(),
         size: pack_size,
         checksum,
         content_hash,
@@ -1898,7 +2007,6 @@ fn repack_source_artifact_bytes(inventory: &[GitPackInventoryEntry]) -> Result<u
 
 fn generated_pack_cache_key(
     identity: &crate::RepositoryIdentity,
-    git_validation_digest: &str,
     authorization_digest: [u8; 32],
     object_ids: &[ObjectId],
     thin_pack: bool,
@@ -1907,7 +2015,6 @@ fn generated_pack_cache_key(
     hash.update(b"crab.generated-pack.selection.v1\0");
     hash.update(&GENERATED_PACK_CACHE_VERSION.to_be_bytes());
     identity.hash_cache_identity(&mut hash);
-    hash.update(git_validation_digest.as_bytes());
     hash.update(&authorization_digest);
     hash.update(&[u8::from(thin_pack)]);
     let selection_digest = selected_object_digest(object_ids);
@@ -1920,7 +2027,6 @@ fn generated_pack_cache_key(
 
 fn generated_pack_request_cache_key(
     identity: &crate::RepositoryIdentity,
-    git_validation_digest: &str,
     authorization_digest: [u8; 32],
     request_digest: [u8; 32],
 ) -> GeneratedPackRequestCacheKey {
@@ -1928,7 +2034,6 @@ fn generated_pack_request_cache_key(
     hash.update(b"crab.generated-pack.preplanned-request.v1\0");
     hash.update(&GENERATED_PACK_CACHE_VERSION.to_be_bytes());
     identity.hash_cache_identity(&mut hash);
-    hash.update(git_validation_digest.as_bytes());
     hash.update(&authorization_digest);
     hash.update(&request_digest);
     GeneratedPackRequestCacheKey {
@@ -2579,7 +2684,11 @@ async fn load_cached_pack(
     };
     let load = |read_cancellation: CancellationToken| async move {
         let cancellation = &read_cancellation;
-        let file = NamedTempFile::new().map_err(io_error)?;
+        let space = repository
+            .state
+            .response_space(descriptor.size, cancellation)
+            .await?;
+        let file = space.file().map_err(io_error)?;
         download_cached_pack_to_path(
             repository,
             &artifact_path,
@@ -2593,6 +2702,7 @@ async fn load_cached_pack(
         .await?;
         Ok(GeneratedPack {
             file: Arc::new(file),
+            space,
             size: descriptor.size,
             checksum,
             content_hash,
@@ -2870,8 +2980,12 @@ async fn try_reuse_exact_pack(
             });
         }
 
+        let space = operation
+            .state()
+            .response_space(inventory.pack_size, cancellation)
+            .await?;
         let started = Instant::now();
-        let file = NamedTempFile::new().map_err(io_error)?;
+        let file = space.file().map_err(io_error)?;
         let path = file.path().to_owned();
         let verified_identity = operation
             .download_pack_to_path(inventory.pack_id, inventory.pack_size, file.path(), None)
@@ -2915,6 +3029,7 @@ async fn try_reuse_exact_pack(
         );
         return Ok(Some(GeneratedPack {
             file: Arc::new(file),
+            space,
             size: inventory.pack_size,
             checksum: verified_identity.git_sha1,
             content_hash: verified_identity.content_hash,
@@ -2975,7 +3090,8 @@ async fn generate_pack_with_operation(
         actual: object_ids.len() as u64,
         maximum: u32::MAX as u64,
     })?;
-    let mut writer = PackWriter::new(object_count, operation.max_response_bytes())?;
+    let space = operation.state().response_space(0, cancellation).await?;
+    let mut writer = PackWriter::new(object_count, operation.max_response_bytes(), space)?;
     let thin_bases = thin_bases.iter().copied().collect::<HashSet<_>>();
     let mut emitted = HashSet::with_capacity(object_ids.len());
     let mut stats = PackAssemblyStats::default();
@@ -3051,9 +3167,7 @@ async fn generate_pack_with_operation(
         };
         for part in generation_parts(planned, part_bytes) {
             let (oids, locators): (Vec<_>, Vec<_>) = part.iter().copied().unzip();
-            let entries = operation
-                .read_packed_entries_with_locators(&oids, &locators)
-                .await?;
+            let (entries, _packed_room) = operation.read_packed_part(&oids, &locators).await?;
             if locator_plan.is_none() {
                 // Earlier conservative parts already emitted their bases;
                 // only the current part can introduce a new dependency cycle.
@@ -3101,16 +3215,20 @@ async fn generate_pack_with_operation(
             // cannot bound materialization. Write each slice before expanding the
             // next; every call sees the whole part for in-part delta bases.
             let mut start = 0;
-            for (end, oids) in materialization_slices(&entries, &materialize, part_bytes)? {
+            for slice in materialization_slices(&entries, &materialize, part_bytes)? {
+                let room = &operation.runtime().expanded_room;
+                let _expanded_room = room.take(slice.bytes, cancellation).await?;
                 let objects = operation
-                    .materialize_packed_entries(entries.clone(), &oids)
+                    .materialize_packed_entries(entries.clone(), &slice.oids)
                     .await?;
                 let materialized = objects
                     .into_iter()
                     .map(|object| (object.oid, object))
                     .collect::<HashMap<_, _>>();
+                let end = slice.end;
                 let slice = entries[start..end].to_vec();
                 start = end;
+                writer.reserve(&slice, &materialized, cancellation).await?;
                 let part_cancellation = cancellation.clone();
                 let (next_writer, part_stats) = tokio::task::spawn_blocking(move || {
                     writer.write_entries(slice, materialized, &part_cancellation)
@@ -3153,8 +3271,9 @@ async fn generate_pack_with_operation(
 
 /// Split pack-ordered entries into parts of at most `part_bytes` packed bytes.
 ///
-/// An entry larger than `part_bytes` forms its own part; per-entry reader
-/// limits, not the part size, decide whether it is admissible.
+/// Gaps that a range reads between two entries count too. An entry larger than
+/// `part_bytes` forms its own part; per-entry reader limits, not the part size,
+/// decide whether it is admissible.
 fn generation_parts(
     entries: &[(ObjectId, GitObjectLocator)],
     part_bytes: u64,
@@ -3165,10 +3284,13 @@ fn generation_parts(
             return None;
         }
         let mut bytes = 0_u64;
+        let mut last = None;
         let end = rest
             .iter()
             .position(|(_, locator)| {
-                bytes = bytes.saturating_add(locator.location.entry_len);
+                let gap = last.map_or(0, |last| crate::reader::coalesced_gap(last, locator));
+                last = Some(locator);
+                bytes = bytes.saturating_add(gap.saturating_add(locator.location.entry_len));
                 bytes > part_bytes
             })
             .map_or(rest.len(), |end| end.max(1));
@@ -3178,34 +3300,45 @@ fn generation_parts(
     })
 }
 
+/// Entries of a part that are written together.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Slice {
+    /// Position after the last entry.
+    end: usize,
+    /// Objects to materialize.
+    oids: Vec<ObjectId>,
+    /// Size of these objects with their immediate delta bases. Resolving a longer
+    /// chain holds two of its objects at a time.
+    bytes: u64,
+}
+
 /// Split one ordered part into write slices whose materialized objects and
 /// their immediate delta bases fit `slice_bytes`.
 ///
-/// Returns each slice's exclusive end and the objects it materializes. One
-/// object larger than `slice_bytes` forms its own slice; per-object reader
+/// One object larger than `slice_bytes` forms its own slice; per-object reader
 /// limits decide whether it is admissible.
 fn materialization_slices(
     entries: &[crate::reader::RemoteGitPackedEntry],
     materialize: &[bool],
     slice_bytes: u64,
-) -> Result<Vec<(usize, Vec<ObjectId>)>> {
+) -> Result<Vec<Slice>> {
     let mut inflate = gix_features::zlib::Inflate::default();
     let mut slices = Vec::new();
-    let mut oids = Vec::new();
-    let mut bytes = 0_u64;
+    let mut slice = Slice::default();
     for (index, (entry, materialize)) in entries.iter().zip(materialize).enumerate() {
         if !*materialize {
             continue;
         }
         let cost = crate::reader::materialized_bytes(entry, &mut inflate)?;
-        if !oids.is_empty() && bytes.saturating_add(cost) > slice_bytes {
-            slices.push((index, std::mem::take(&mut oids)));
-            bytes = 0;
+        if !slice.oids.is_empty() && slice.bytes.saturating_add(cost) > slice_bytes {
+            slice.end = index;
+            slices.push(std::mem::take(&mut slice));
         }
-        bytes = bytes.saturating_add(cost);
-        oids.push(entry.oid);
+        slice.bytes = slice.bytes.saturating_add(cost);
+        slice.oids.push(entry.oid);
     }
-    slices.push((entries.len(), oids));
+    slice.end = entries.len();
+    slices.push(slice);
     Ok(slices)
 }
 
@@ -3331,6 +3464,8 @@ impl PackAssemblyStats {
 
 struct PackWriter {
     file: NamedTempFile,
+    space: ResponseSpace,
+    size: u64,
     hash: Sha1,
     content_hash: blake3::Hasher,
     object_count: u32,
@@ -3338,7 +3473,7 @@ struct PackWriter {
 }
 
 impl PackWriter {
-    fn new(object_count: u32, max_bytes: u64) -> Result<Self> {
+    fn new(object_count: u32, max_bytes: u64, space: ResponseSpace) -> Result<Self> {
         if max_bytes < 20 {
             return Err(Error::LimitExceeded {
                 limit: "pack response bytes",
@@ -3346,10 +3481,10 @@ impl PackWriter {
                 maximum: max_bytes,
             });
         }
-        let mut file = NamedTempFile::new().map_err(io_error)?;
+        let mut file = space.file().map_err(io_error)?;
         let mut hash = Sha1::new();
         let mut content_hash = blake3::Hasher::new();
-        {
+        let size = {
             let mut sink = HashingWriter {
                 file: file.as_file_mut(),
                 hash: &mut hash,
@@ -3361,14 +3496,38 @@ impl PackWriter {
             sink.write_all(&2u32.to_be_bytes()).map_err(io_error)?;
             sink.write_all(&object_count.to_be_bytes())
                 .map_err(io_error)?;
-        }
+            sink.written
+        };
         Ok(Self {
             file,
+            space,
+            size,
             hash,
             content_hash,
             object_count,
             max_bytes,
         })
+    }
+
+    /// Take the disk space that writing `entries` needs at most.
+    async fn reserve(
+        &self,
+        entries: &[crate::reader::RemoteGitPackedEntry],
+        materialized: &HashMap<ObjectId, RemoteGitObject>,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        // Beside its data, an entry has a header, perhaps a 20-byte base, and what
+        // zlib adds to data that it can't compress.
+        let written = |entry: &crate::reader::RemoteGitPackedEntry| {
+            let data = materialized
+                .get(&entry.oid)
+                .map_or(entry.bytes.len(), |object| object.data.len());
+            (data + data / 1024 + 64) as u64
+        };
+        let added = entries.iter().map(written).sum::<u64>();
+        self.space
+            .grow_to(self.size + added + 20, cancellation)
+            .await
     }
 
     fn write_entries(
@@ -3377,15 +3536,13 @@ impl PackWriter {
         mut materialized: HashMap<ObjectId, RemoteGitObject>,
         cancellation: &CancellationToken,
     ) -> Result<(Self, PackAssemblyStats)> {
-        let written = self.file.stream_position().map_err(io_error)?;
-        // Batch small entries below the hash and response-size checks. Flush
-        // each slice before the next slice measures the physical file position.
+        // Batch small entries below the hash and response-size checks.
         let mut output = io::BufWriter::with_capacity(256 * 1024, self.file.as_file_mut());
         let mut sink = HashingWriter {
             file: &mut output,
             hash: &mut self.hash,
             content_hash: &mut self.content_hash,
-            written,
+            written: self.size,
             max_bytes: Some(self.max_bytes - 20),
         };
         let mut stats = PackAssemblyStats::default();
@@ -3425,6 +3582,7 @@ impl PackWriter {
                 invariant: "pack assembler did not consume every materialized object",
             });
         }
+        self.size = sink.written;
         output.flush().map_err(io_error)?;
         drop(output);
         Ok((self, stats))
@@ -3455,8 +3613,10 @@ impl PackWriter {
             .as_file_mut()
             .seek(SeekFrom::Start(0))
             .map_err(io_error)?;
+        self.space.shrink_to(size);
         let pack = GeneratedPack {
             file: Arc::new(self.file),
+            space: self.space,
             size,
             checksum,
             content_hash,

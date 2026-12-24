@@ -566,7 +566,7 @@ impl OperationContext {
         let lookups = tokio::select! {
             biased;
             () = self.cancellation.cancelled() => return Err(Error::Cancelled),
-            lookups = session.lookup_batch(object_ids, &self.state.inventory) => lookups?,
+            lookups = session.lookup_batch(object_ids, self.state.inventory.entries()) => lookups?,
         };
         if lookups.len() != object_ids.len() {
             return Err(Error::Corrupt {
@@ -616,7 +616,7 @@ impl OperationContext {
         let lookups = tokio::select! {
             biased;
             () = self.cancellation.cancelled() => return Err(Error::Cancelled),
-            lookups = session.lookup_batch(&object_ids, &self.state.inventory) => lookups?,
+            lookups = session.lookup_batch(&object_ids, self.state.inventory.entries()) => lookups?,
         };
         if lookups.len() != object_ids.len() {
             return Err(Error::Corrupt {
@@ -1441,18 +1441,18 @@ impl OperationContext {
             .collect())
     }
 
-    pub(crate) async fn read_packed_entries_with_locators(
+    pub(crate) async fn read_packed_part(
         &self,
         oids: &[gix_hash::ObjectId],
         locators: &[GitObjectLocator],
-    ) -> Result<Vec<RemoteGitPackedEntry>> {
+    ) -> Result<(Vec<RemoteGitPackedEntry>, crate::resident::RoomPermit)> {
         check_cancelled(&self.cancellation)?;
         self.budget
             .charge(BudgetDimension::LogicalObjects, oids.len() as u64)
             .await?;
         let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
         reader
-            .read_packed_many_with_session_and_locators(
+            .read_packed_part(
                 oids,
                 locators,
                 batch_concurrency(
@@ -1627,6 +1627,10 @@ impl OperationContext {
 
     pub(crate) fn runtime(&self) -> &crate::RemoteGitRuntime {
         &self.state.runtime
+    }
+
+    pub(crate) fn state(&self) -> &RepositoryState {
+        &self.state
     }
 }
 

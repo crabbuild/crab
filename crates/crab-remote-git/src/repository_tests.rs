@@ -199,13 +199,12 @@ async fn open_fixture(manifest_generation: u64, locator_generation: Option<u64>)
         .await
         .expect("fixture captured layout");
     let pack_id = crab_xet::hash::compute_data_hash(b"repository-open-pack");
-    let pack = PackManifestEntry {
-        pack_id: pack_id.to_string(),
-        size: 128,
-        content_hash: pack_id.to_string(),
-        ref_tips: vec!["1111111111111111111111111111111111111111".to_owned()],
+    let pack = GitPackInventoryEntry {
+        pack_id,
         object_count: 1,
+        pack_size: 128,
     };
+    let pack = PackManifestEntry::from(pack);
     let (pack_index_hash, _, pack_index) = compact_pack_index(1, &[pack]).expect("pack index");
     let (shard_index_hash, _, shard_index) = compact_shard_index(1, &[]).expect("shard index");
     upload_segmented_bulk(

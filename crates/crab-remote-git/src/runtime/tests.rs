@@ -73,11 +73,7 @@ async fn blame_comparisons_preserve_direction_and_repository_scope() {
 
 #[tokio::test]
 async fn evicted_results_remain_charged_until_their_last_owner_exits() {
-    let runtime = RemoteGitRuntime {
-        resident: crate::resident::ResidentBudget::new(4096, Arc::new(NoopMetrics)),
-        ..RemoteGitRuntime::default()
-    };
-    runtime.resident.reclaim_from(&runtime.caches);
+    let runtime = RemoteGitRuntime::with_memory(4096);
     let identity = RepositoryIdentity::new("memory", "repo", 1).unwrap();
     let parent = ObjectId::empty_blob(gix_hash::Kind::Sha1);
     let current = ObjectId::empty_tree(gix_hash::Kind::Sha1);
@@ -289,6 +285,7 @@ async fn views_of_one_placement_share_pack_indexes_but_not_objects() {
                 pack_data_end: 0,
                 pack_checksum: [0; 20],
                 external_delta_bases: Vec::new(),
+                kinds: Default::default(),
                 source_bytes: 32,
             }),
         )
@@ -383,6 +380,7 @@ async fn pack_index_cache_retains_multiple_packs_and_evicts_by_lru_order() {
                     pack_data_end: 0,
                     pack_checksum: [0; 20],
                     external_delta_bases: Vec::new(),
+                    kinds: Default::default(),
                     source_bytes: 32,
                 }),
             )
@@ -402,6 +400,7 @@ async fn pack_index_cache_retains_multiple_packs_and_evicts_by_lru_order() {
                 pack_data_end: 0,
                 pack_checksum: [0; 20],
                 external_delta_bases: Vec::new(),
+                kinds: Default::default(),
                 source_bytes: 32,
             }),
         )
@@ -521,6 +520,7 @@ async fn retired_index_flight_reuses_only_cache_within_the_source_limit() {
         pack_data_end: 0,
         pack_checksum: [0; 20],
         external_delta_bases: Vec::new(),
+        kinds: Default::default(),
         source_bytes: 128,
     });
     runtime

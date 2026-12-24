@@ -1,8 +1,168 @@
 use std::io::Write as _;
 
 use object_store::memory::InMemory;
+use proptest::prelude::*;
 
 use super::*;
+
+/// A delta that replaces the first byte of an object with `size` bytes.
+pub(crate) fn first_byte_delta(size: u16, byte: u8) -> Vec<u8> {
+    let mut size_header = Vec::new();
+    let mut rest = size;
+    while rest >= 0x80 {
+        size_header.push(rest as u8 | 0x80);
+        rest >>= 7;
+    }
+    size_header.push(rest as u8);
+    let mut delta = size_header.repeat(2);
+    // Insert one byte, then copy the rest of the base from offset 1.
+    delta.extend([1, byte, 0xb1, 1]);
+    delta.extend((size - 1).to_le_bytes());
+    delta
+}
+
+/// Blobs that differ in their first byte, each stored whole or as a delta of another.
+struct Blobs {
+    size: u16,
+    bases: Vec<Option<u8>>,
+}
+
+impl Blobs {
+    fn data(&self, blob: u8) -> Vec<u8> {
+        let mut data = vec![b'x'; usize::from(self.size)];
+        data[0] = blob;
+        data
+    }
+
+    fn oid(&self, blob: u8) -> gix_hash::ObjectId {
+        let data = self.data(blob);
+        gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, &data).unwrap()
+    }
+
+    fn key(blob: u8) -> PackedEntryKey {
+        (MerkleHash::default(), u64::from(blob))
+    }
+
+    fn entry(&self, blob: u8) -> RemoteGitPackedEntry {
+        let base = self.bases[usize::from(blob)];
+        let base_oid = base.map(|base| self.oid(base));
+        let (header, data) = match base_oid {
+            None => (Header::Blob, self.data(blob)),
+            Some(base_id) => (
+                Header::RefDelta { base_id },
+                first_byte_delta(self.size, blob),
+            ),
+        };
+        let mut bytes = Vec::new();
+        let header_size = header.write_to(data.len() as u64, &mut bytes).unwrap();
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&data).unwrap();
+        bytes.extend(encoder.finish().unwrap());
+        let (pack_id, pack_offset) = Self::key(blob);
+        RemoteGitPackedEntry {
+            pack_id,
+            base_locator: base.map(|base| GitObjectLocator {
+                ordinal: 0,
+                pack_id,
+                location: GitObjectLocation {
+                    pack_offset: Self::key(base).1,
+                    entry_len: 1,
+                    crc32: 0,
+                },
+                metadata: Default::default(),
+            }),
+            oid: self.oid(blob),
+            pack_offset,
+            header,
+            decompressed_size: data.len() as u64,
+            header_size,
+            base_oid,
+            bytes: bytes.into(),
+        }
+    }
+
+    /// Resolve these blobs while other reads leave that much memory, and count the
+    /// inflated bytes.
+    fn resolve(&self, requested: &[u8], memory: usize) -> (Result<Vec<GitObject>>, u64) {
+        let entries = (0..self.bases.len() as u8).map(|blob| (Self::key(blob), self.entry(blob)));
+        let requested = requested.iter().copied().map(Self::key);
+        let requested = requested.collect::<Vec<_>>();
+        // The share for spare objects is as large as all that is left.
+        let total = memory * SPARE_BASE_SHARE;
+        let resident = crate::resident::ResidentBudget::new(total, Arc::new(crate::NoopMetrics));
+        let others = total - memory - crate::resident::OWNER_BYTES;
+        let _others = resident.reserve(others).unwrap();
+        let mut resolver = PackedEntryResolver::new(
+            entries.collect(),
+            HashMap::new(),
+            &requested,
+            ReaderLimits::default(),
+            resident,
+        );
+        let resolved = resolver.resolve_many(&requested, u64::MAX, &CancellationToken::new());
+        assert!(resolver.objects.is_empty(), "an object outlived its uses");
+        resolved
+    }
+}
+
+#[test]
+fn a_chain_needs_memory_for_two_neighbours() {
+    let blobs = Blobs {
+        size: 60_000,
+        bases: std::iter::once(None).chain((0..60).map(Some)).collect(),
+    };
+    let (objects, _) = blobs.resolve(&[60], 3 * usize::from(blobs.size));
+    assert_eq!(objects.unwrap()[0].data, blobs.data(60));
+}
+
+#[test]
+fn deltas_that_build_on_each_other_are_corrupt() {
+    let blobs = Blobs {
+        size: 100,
+        bases: vec![Some(1), Some(0)],
+    };
+    let (result, _) = blobs.resolve(&[0], 1 << 20);
+    assert!(matches!(
+        result,
+        Err(Error::Corrupt {
+            stage: CorruptionStage::Delta
+        })
+    ));
+}
+
+proptest! {
+    #[test]
+    fn any_selection_decodes_each_needed_object_once(
+        bases in prop::collection::vec(prop::option::of(any::<u8>()), 1..20),
+        requested in prop::collection::vec(any::<u8>(), 1..20),
+    ) {
+        // A delta builds on an earlier blob, so that there are no cycles.
+        let bases = bases.into_iter().zip(0_u8..);
+        let bases = bases.map(|(base, blob)| base.and_then(|base| base.checked_rem(blob)));
+        let blobs = Blobs { size: 200, bases: bases.collect() };
+        let count = blobs.bases.len() as u8;
+        let requested = requested.into_iter().map(|blob| blob % count).collect::<Vec<_>>();
+
+        let (objects, inflated) = blobs.resolve(&requested, 1 << 20);
+        let objects = objects.unwrap().into_iter().map(|object| object.data.to_vec());
+        let expected = requested.iter().map(|blob| blobs.data(*blob));
+        prop_assert_eq!(objects.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+
+        let mut needed = HashSet::new();
+        for mut blob in requested {
+            while needed.insert(blob) && let Some(base) = blobs.bases[usize::from(blob)] {
+                blob = base;
+            }
+        }
+        let delta = first_byte_delta(blobs.size, 0).len() as u64;
+        let sizes = needed.into_iter().map(|blob| {
+            let delta = blobs.bases[usize::from(blob)].map_or(0, |_| delta);
+            u64::from(blobs.size) + delta
+        });
+        prop_assert_eq!(inflated, sizes.sum::<u64>());
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn deep_delta_reads_fit_the_default_worker_stack_and_preserve_depth_limits() {
@@ -65,6 +225,7 @@ async fn deep_delta_reads_fit_the_default_worker_stack_and_preserve_depth_limits
         pack_data_end,
         pack_checksum: checksum,
         external_delta_bases: Vec::new(),
+        kinds: Default::default(),
         source_bytes: 1072 + indexed.len() as u64 * 28,
     });
     for (maximum, batch) in [

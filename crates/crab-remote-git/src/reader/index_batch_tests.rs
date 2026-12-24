@@ -201,18 +201,18 @@ async fn index_windows_bound_gaps_span_overread_and_member_count() {
             });
         }
         let runtime = Arc::new(RemoteGitRuntime::default());
-        let reader = RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+        let reader = RemoteGitReader::new(
             Store::new(Arc::new(InMemory::new())),
             "repository",
-            inventory,
-            SnapshotLookupSources::default().with_pack_sources(sources),
+            PackInventory::of(inventory, sources),
+            SnapshotLookupSources::default(),
             ReaderLimits::default(),
             runtime.clone(),
             RepositoryIdentity::new("provider", "repository", 1).unwrap(),
             1,
         )
         .unwrap();
-        let packs = reader.inventory.values().copied().collect();
+        let packs = reader.inventory.packs().copied().collect();
         let reads = reader
             .plan_pack_index_reads(packs, &CancellationToken::new())
             .unwrap();

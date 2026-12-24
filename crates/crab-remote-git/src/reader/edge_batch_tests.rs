@@ -92,13 +92,11 @@ async fn packed_batch_denial_wins_over_a_recoverable_sibling() {
         .unwrap();
     let runtime = Arc::new(RemoteGitRuntime::default());
     let reader = Arc::new(
-        RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+        RemoteGitReader::new(
             store,
             layout.repo_prefix(),
-            inventory,
-            SnapshotLookupSources::default()
-                .with_inline_locators(locators)
-                .with_pack_sources(sources),
+            PackInventory::of(inventory, sources),
+            SnapshotLookupSources::default().with_inline_locators(locators),
             ReaderLimits::default(),
             runtime.clone(),
             RepositoryIdentity::new("provider", "repository", 1).unwrap(),

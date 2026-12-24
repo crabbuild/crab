@@ -47,6 +47,19 @@ this crate opens no stored manifest or ref journal.
   packs by the view's snapshot digest. A shared object would hide that a view's
   own inventory lacks it.
   Source: `crates/crab-remote-git/src/runtime/mod.rs`.
+- A response pack holds `ResponseSpace` for its files until they are deleted, also
+  while a cancelled caller's blocking work still runs. Create those files through
+  it, so that they land on the disk whose space was counted. Take the space of source
+  packs and of their response in one step. Two responses that each held only
+  their sources would wait for each other. Run Git through `SourcePacks::build`,
+  which takes more space while Git writes and stops Git when none is left or its
+  caller is gone.
+  Sources: `crates/crab-remote-git/src/pack_space.rs` and `pack.rs`.
+- All reads of a process share `ResidentBudget`, and a read that finds no memory fails
+  at once. Whatever a read keeps for later has to give way first, as the caches and the
+  spare delta bases do. Pack generation waits in a `Room` before it reads a part. Never
+  wait for a room while holding a permit of the same one.
+  Sources: `crates/crab-remote-git/src/resident.rs` and `reader/mod.rs`.
 - Preserve complete-path byte ordering and exclusive continuation when seeking recursive blob pages; an S3-sized page must not traverse or hydrate the complete repository.
   Source: `crates/crab-remote-git/src/tree_listing.rs`.
 

@@ -5,10 +5,19 @@ use std::sync::{
 
 use bytes::Bytes;
 use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 use crate::{Error, Result};
 
 pub(crate) const OWNER_BYTES: usize = 128;
+/// Share of the memory that one [`Room`] gives to all of its holders. Packed parts
+/// and their expanded objects have one each, and other reads the rest.
+const ROOM_SHARE: usize = 4;
+/// Share up to which a part goes ahead, so that small fetches pass large clones.
+const SMALL_SHARE: usize = 256;
+/// Name of the limit that a read exceeds when active owners leave no room for it.
+pub(crate) const LIMIT: &str = "resident read bytes";
 
 /// Disposable cached owners that admission may clear under resident pressure.
 pub(crate) trait Reclaim: Send + Sync {
@@ -22,6 +31,48 @@ pub(crate) struct ResidentBudget {
     metrics: Arc<dyn crate::RemoteGitMetrics>,
     // Weak: cached entries own reservations, which own this budget.
     disposable: OnceLock<Weak<dyn Reclaim>>,
+}
+
+/// A share of the read memory for the parts of generated packs.
+///
+/// A read that finds no memory fails at once. So a large part waits here for its
+/// turn before it reads. The holder of a room never waits for the same room.
+pub(crate) struct Room {
+    permits: Arc<Semaphore>,
+    capacity: u32,
+    small: u64,
+}
+
+/// `None` for a part that needed no room.
+pub(crate) type RoomPermit = Option<OwnedSemaphorePermit>;
+
+impl Room {
+    pub(crate) fn new(maximum: usize) -> Self {
+        let capacity = u32::try_from(maximum / ROOM_SHARE).unwrap_or(u32::MAX);
+        Self {
+            permits: Arc::new(Semaphore::new(capacity as usize)),
+            capacity,
+            small: (maximum / SMALL_SHARE) as u64,
+        }
+    }
+
+    /// Wait for `bytes`, or for the whole room if they need more.
+    pub(crate) async fn take(
+        &self,
+        bytes: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<RoomPermit> {
+        if bytes <= self.small {
+            return Ok(None);
+        }
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX).min(self.capacity);
+        let permit = Arc::clone(&self.permits).acquire_many_owned(bytes);
+        let permit = cancellation.run_until_cancelled(permit).await;
+        permit
+            .and_then(|permit| permit.ok())
+            .map(Some)
+            .ok_or(Error::Cancelled)
+    }
 }
 
 /// Reserved resident bytes for one retained read allocation.
@@ -148,7 +199,7 @@ impl ResidentBudget {
                     .filter(|total| *total <= self.maximum)
             })
             .map_err(|used| Error::LimitExceeded {
-                limit: "resident read bytes",
+                limit: LIMIT,
                 actual: (used as u64).saturating_add(amount as u64),
                 maximum: self.maximum as u64,
             })?;
@@ -179,7 +230,7 @@ fn owner_amount(payload: usize, maximum: usize) -> Result<usize> {
     payload
         .checked_add(OWNER_BYTES)
         .ok_or(Error::LimitExceeded {
-            limit: "resident read bytes",
+            limit: LIMIT,
             actual: u64::MAX,
             maximum: maximum as u64,
         })
@@ -234,7 +285,7 @@ impl ReadReservation {
         let maximum = self.amount - OWNER_BYTES;
         if bytes.len() > maximum {
             return Err(Error::LimitExceeded {
-                limit: "resident read bytes",
+                limit: LIMIT,
                 actual: bytes.len() as u64,
                 maximum: maximum as u64,
             });
