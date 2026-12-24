@@ -29,7 +29,7 @@ mod format_upgrade;
 mod group;
 mod logged;
 pub use group::{group_activation_id, publish_authorized_group, repair_authorized_group};
-pub use logged::{InstalledHeads, LoggedPublication, install_logged, prepare_logged};
+pub use logged::{InstalledHeads, LogEntry, LoggedPublication, install_logged, prepare_logged};
 mod ref_commit;
 pub use format_upgrade::{publish_format_upgrade_checkpoint, upgrade_unborn};
 
@@ -85,6 +85,15 @@ fn run_pointer(run: &CapsuleRun) -> Result<CapsulePointer> {
 /// correctness or rejecting an otherwise valid legacy fixture.
 pub fn capsule_leaf_run(capsule: Capsule) -> Result<CapsuleRun> {
     leaf_with_history(capsule, RefHistory::default(), None)
+}
+
+/// Whether a leaf holds more than Git objects, namely files or their catalog.
+fn holds_files(capsule: &Capsule) -> bool {
+    use crab_metadata::capsule_protocol::CapsuleSectionKind::{
+        CatalogDelta, FileData, FileRecipes,
+    };
+    let mut kinds = capsule.sections().iter().map(|section| section.kind());
+    kinds.any(|kind| matches!(kind, FileData | FileRecipes | CatalogDelta))
 }
 
 fn leaf_with_history(
@@ -374,7 +383,6 @@ impl PinnedGitRoot {
         let mut head = build_ref_successor(
             snapshot,
             &transaction.edits()[0],
-            &transaction.id()?,
             &run_pointer(&run)?,
             run.ref_history(),
         )?;
@@ -810,7 +818,6 @@ async fn prepare_with_activations(
     let refs = successors(
         transaction,
         snapshots,
-        &transaction_id,
         &run_pointer(&run)?,
         run.ref_history(),
     )?;
@@ -1138,13 +1145,7 @@ pub async fn publish_streamed_authorized(
         });
     }
     let pointer = &upload_streamed_run(router, &transaction_id, run, body, cancel).await?;
-    let refs = successors(
-        transaction,
-        snapshots,
-        &transaction_id,
-        pointer,
-        run.ref_history(),
-    )?;
+    let refs = successors(transaction, snapshots, pointer, run.ref_history())?;
     if cancel.is_cancelled() {
         return Err(WriteError::Cancelled);
     }
@@ -1517,7 +1518,6 @@ async fn prepare_repair(
     let refs = successors(
         transaction,
         snapshots,
-        &descriptor.transaction_id,
         &run_pointer(run)?,
         run.ref_history(),
     )?;
@@ -1710,7 +1710,8 @@ async fn ref_state_contains_transaction(
     if state.frontier().iter().any(matches) {
         return Ok(true);
     }
-    if state.linked_leaf_hint() == state.frontier().len() as u64 {
+    let inline = state.frontier().iter().map(CapsulePointer::capsule_count);
+    if state.linked_leaf_hint() == inline.map(u64::from).sum::<u64>() {
         return Ok(false);
     }
     let history = state
@@ -2043,7 +2044,6 @@ async fn resolve_prepared_activation(
 fn successors(
     transaction: &CapsuleTransaction,
     snapshots: Vec<RefHeadSnapshot>,
-    transaction_id: &str,
     leaf: &CapsulePointer,
     history: &RefHistory,
 ) -> Result<Vec<PreparedRefHead>> {
@@ -2051,20 +2051,23 @@ fn successors(
         .edits()
         .iter()
         .zip(snapshots)
-        .map(|(edit, snapshot)| build_ref_successor(snapshot, edit, transaction_id, leaf, history))
+        .map(|(edit, snapshot)| build_ref_successor(snapshot, edit, leaf, history))
         .collect()
 }
 
 fn build_ref_successor(
     snapshot: RefHeadSnapshot,
     edit: &crab_metadata::capsule_protocol::CapsuleRefEdit,
-    transaction_id: &str,
     leaf: &CapsulePointer,
     history: &RefHistory,
 ) -> Result<PreparedRefHead> {
-    let state = snapshot
-        .visible
-        .append_linked(edit, transaction_id, leaf, history)?;
+    let state = snapshot.visible.append_linked(
+        edit.ref_name(),
+        edit.new_oid(),
+        edit.peeled_oid(),
+        leaf,
+        history,
+    )?;
     let candidate = snapshot.head.commit(state)?;
     Ok(PreparedRefHead {
         original: snapshot,

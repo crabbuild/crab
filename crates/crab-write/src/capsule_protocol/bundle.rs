@@ -1,7 +1,7 @@
 //! One disposable append file per checkout. A new window retires the old bytes.
 //! The captured remote page, never a local counter or tip, selects every byte.
-use super::{Bytes, Capsule, CapsuleRun, RefHeadSnapshot, RefHistory};
-use crab_metadata::capsule_protocol::{CapsuleSectionKind, RunBundle};
+use super::{Bytes, Capsule, CapsuleRun, RefHeadSnapshot, RefHistory, holds_files};
+use crab_metadata::capsule_protocol::RunBundle;
 use std::{
     fs::File,
     io::{Read, Write},
@@ -33,16 +33,7 @@ impl Window {
         capsule: &Capsule,
     ) -> Option<Self> {
         let [snapshot] = snapshots else { return None };
-        if capsule.git_packs().is_empty()
-            || capsule.sections().iter().any(|section| {
-                matches!(
-                    section.kind(),
-                    CapsuleSectionKind::FileData
-                        | CapsuleSectionKind::FileRecipes
-                        | CapsuleSectionKind::CatalogDelta
-                )
-            })
-        {
+        if capsule.git_packs().is_empty() || holds_files(capsule) {
             return None;
         }
         Some(Self {

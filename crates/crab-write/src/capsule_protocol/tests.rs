@@ -977,7 +977,6 @@ async fn aborting_a_prepared_attempt_prevents_late_multi_ref_commit() {
     let prepared = build_ref_successor(
         snapshot,
         &transaction.edits()[0],
-        &transaction_id,
         &run_pointer(&leaf).unwrap(),
         leaf.ref_history(),
     )
