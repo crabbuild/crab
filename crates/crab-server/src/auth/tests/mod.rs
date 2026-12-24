@@ -113,6 +113,8 @@ pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
             account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
             credential_preparation_scan: Arc::default(),
+            credentials_prepared: Arc::default(),
+            known_credentials: Arc::default(),
             flow_preparation_scan: Arc::default(),
         },
         cursor_key: [7; 32],

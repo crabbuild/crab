@@ -1,5 +1,7 @@
 //! Sole lifecycle authority for account-issued PAT and S3 credentials.
 
+use std::sync::{Arc, atomic::Ordering};
+
 use bytes::Bytes;
 use crab_storage::{ETag, StorageError};
 use object_store::path::Path as ObjectPath;
@@ -7,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    AuthError, AuthState, Authentication, Identity, Principal, Session, now_epoch,
+    AccountState, AuthError, AuthState, Authentication, Identity, Principal, Session, now_epoch,
     session_state::encoded, state::revocation_settled,
 };
 use crate::{
@@ -28,9 +30,11 @@ const MAX_PRIMARY: usize = 128 * 1024;
 const MAX_INDEX: usize = 32 * 1024;
 const MAX_MATERIAL: usize = 8 * 1024;
 const MAX_CREDENTIALS: usize = 50;
+/// Credentials to remember before starting over.
+const MAX_KNOWN: usize = 4096;
 const DAY: u64 = 86400;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Family {
     PersonalToken,
@@ -300,6 +304,15 @@ impl Material {
         encoded(self, MAX_MATERIAL)
     }
 }
+
+/// What stays the same for as long as a credential exists.
+pub(super) struct KnownCredential {
+    target: IdentityKey,
+    material_digest: [u8; 32],
+    material: SecretMaterial,
+}
+
+pub(super) type KnownCredentials = std::collections::HashMap<(Family, Uuid), Arc<KnownCredential>>;
 
 pub(super) struct LiveCredential {
     pub(super) identity: Identity,

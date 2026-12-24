@@ -36,6 +36,24 @@ impl Authentication {
         Ok(uuid::Builder::from_custom_bytes(bytes).into_uuid())
     }
 
+    /// The credential with this identifier, if it is still in force.
+    pub(in crate::auth) async fn live_credential(
+        &self,
+        family: Family,
+        id: Uuid,
+    ) -> Result<Option<LiveCredential>, AuthError> {
+        let prepared = self.require_credential_preparation();
+        let credential = self.state.live_credential(self.issuer(), family, id);
+        if !self.state.credentials_prepared.load(Ordering::Acquire) {
+            // Preparation may still end this credential. Once done, it stays done.
+            prepared.await?;
+            return credential.await;
+        }
+        let (prepared, credential) = tokio::join!(prepared, credential);
+        prepared?;
+        credential
+    }
+
     pub(in crate::auth) async fn credential_status(
         &self,
         identity: &Identity,
@@ -448,6 +466,25 @@ impl Primary {
         Ok(())
     }
 
+    fn require_listed(&self, index: Option<(Index, ETag)>) -> Result<(), AuthError> {
+        let (index, _) = index.ok_or(AuthError::CredentialIntegrity)?;
+        if !index.ids.contains(&self.id) || self.index_generation != Some(index.generation) {
+            return Err(AuthError::CredentialIntegrity);
+        }
+        Ok(())
+    }
+
+    fn retirement_reason(
+        &self,
+        account: &AccountState,
+    ) -> Result<Option<audit::CredentialRevocation>, AuthError> {
+        let facts = self.facts.as_ref().ok_or(AuthError::CredentialIntegrity)?;
+        if account.suspended || account.revision != facts.account_revision {
+            return Ok(Some(audit::CredentialRevocation::AccountChanged));
+        }
+        Ok((facts.expires_at <= now_epoch()?).then_some(audit::CredentialRevocation::Expired))
+    }
+
     pub(super) fn issued_change(&self) -> Result<audit::Change, AuthError> {
         let facts = self.facts.as_ref().ok_or(AuthError::CredentialIntegrity)?;
         Ok(audit::Change::CredentialIssued {
@@ -613,31 +650,32 @@ impl AuthState {
     }
 
     pub(super) async fn require_inventory(&self, primary: &Primary) -> Result<(), AuthError> {
-        let (index, _) = self
-            .index(&primary.target, primary.family)
-            .await?
-            .ok_or(AuthError::CredentialIntegrity)?;
-        if !index.ids.contains(&primary.id) || primary.index_generation != Some(index.generation) {
-            return Err(AuthError::CredentialIntegrity);
-        }
-        Ok(())
+        primary.require_listed(self.index(&primary.target, primary.family).await?)
     }
 
     pub(super) async fn credential_retirement_reason(
         &self,
         primary: &Primary,
     ) -> Result<Option<audit::CredentialRevocation>, AuthError> {
-        let facts = primary
-            .facts
-            .as_ref()
-            .ok_or(AuthError::CredentialIntegrity)?;
         let account = self
             .account_state(&primary.target.issuer, &primary.target.subject)
             .await?;
-        if account.suspended || account.revision != facts.account_revision {
-            return Ok(Some(audit::CredentialRevocation::AccountChanged));
-        }
-        Ok((facts.expires_at <= now_epoch()?).then_some(audit::CredentialRevocation::Expired))
+        primary.retirement_reason(&account)
+    }
+
+    /// Read the two records besides its primary that can end a credential.
+    async fn credential_fences(
+        &self,
+        target: &IdentityKey,
+        family: Family,
+    ) -> (
+        Result<Option<(Index, ETag)>, AuthError>,
+        Result<AccountState, AuthError>,
+    ) {
+        tokio::join!(
+            self.index(target, family),
+            self.account_state(&target.issuer, &target.subject),
+        )
     }
 
     pub(super) async fn bound_material(&self, primary: &Primary) -> Result<Material, AuthError> {
@@ -665,28 +703,65 @@ impl AuthState {
         Ok(material)
     }
 
+    /// Read a credential's material and remember it for the next check.
+    async fn learn_material(&self, primary: &Primary) -> Result<SecretMaterial, AuthError> {
+        let material = self.bound_material(primary).await?.secret;
+        if let Some(material_digest) = primary.material_digest {
+            let mut known = self.known_credentials.lock().await;
+            if known.len() >= MAX_KNOWN {
+                known.clear();
+            }
+            let credential = KnownCredential {
+                target: primary.target.clone(),
+                material_digest,
+                material: material.clone(),
+            };
+            known.insert((primary.family, primary.id), Arc::new(credential));
+        }
+        Ok(material)
+    }
+
     pub(in crate::auth) async fn live_credential(
         &self,
         issuer: &str,
         family: Family,
         id: Uuid,
     ) -> Result<Option<LiveCredential>, AuthError> {
-        let Some((primary, _)) = self.primary(family, id).await? else {
+        // A credential keeps its account and its material, so a later check can read
+        // everything that may have changed at once. What ends a credential never
+        // reverts. If each read passes, the credential was live when the first one ran.
+        let known = {
+            let known = self.known_credentials.lock().await;
+            known.get(&(family, id)).cloned()
+        };
+        let (primary, fences) = tokio::join!(self.primary(family, id), async {
+            Some(
+                self.credential_fences(&known.as_ref()?.target, family)
+                    .await,
+            )
+        });
+        let Some((primary, _)) = primary? else {
             return Ok(None);
         };
         if primary.phase != CredentialRequestState::Active || primary.target.issuer != issuer {
             return Ok(None);
         }
-        // Both checks bind to this primary. Keep material behind both fences.
-        let (inventory, retirement) = tokio::join!(
-            self.require_inventory(&primary),
-            self.credential_retirement_reason(&primary),
-        );
-        inventory?;
-        if retirement?.is_some() {
+        let known = known.filter(|known| {
+            known.target == primary.target && primary.material_digest == Some(known.material_digest)
+        });
+        let ((index, account), material) = match (known, fences) {
+            (Some(known), Some(fences)) => (fences, Ok(known.material.clone())),
+            _ => tokio::join!(
+                self.credential_fences(&primary.target, family),
+                self.learn_material(&primary),
+            ),
+        };
+        // An ended credential may have lost its material already.
+        primary.require_listed(index?)?;
+        if primary.retirement_reason(&account?)?.is_some() {
             return Ok(None);
         }
-        let material = self.bound_material(&primary).await?;
+        let material = material?;
         let facts = primary
             .facts
             .as_ref()
@@ -701,7 +776,7 @@ impl AuthState {
             },
             scope: primary.scope,
             expires_at,
-            material: material.secret,
+            material,
         }))
     }
 }

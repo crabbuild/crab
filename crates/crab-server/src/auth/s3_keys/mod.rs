@@ -214,12 +214,7 @@ impl Authentication {
             return Ok(None);
         };
         let checked = Instant::now();
-        self.require_credential_preparation().await?;
-        let Some(record) = self
-            .state
-            .live_credential(self.issuer(), Family::S3Key, id)
-            .await?
-        else {
+        let Some(record) = self.live_credential(Family::S3Key, id).await? else {
             return Ok(None);
         };
         let SecretMaterial::S3Key { salt } = record.material else {

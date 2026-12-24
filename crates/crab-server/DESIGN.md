@@ -209,9 +209,16 @@ caller cancel unfinished work. Batch size is opportunistic.
 
 [Personal token checks](src/auth/personal_tokens.rs) can enroll together
 for two milliseconds on one replica, keyed only by public credential ID.
-The group closes before reading preparation, primary, inventory, account
-and material. Inventory and account checks run concurrently. Each caller
-verifies its own secret, expiry and access.
+The group closes before the first storage read. Each caller verifies its own
+secret, expiry and access.
+
+A replica remembers which account and which material belong to a credential,
+because neither ever changes. It then reads everything that can end the
+credential at once: preparation, primary, inventory and account. The first
+check of a credential on a replica needs a second round, for its inventory,
+account and material. The first check of a process also waits for preparation,
+which can still end a credential from before an upgrade. S3 keys are checked in
+the same way.
 
 A push sends two requests within milliseconds. A successful check of a Git
 token or personal access token therefore serves the same replica for two

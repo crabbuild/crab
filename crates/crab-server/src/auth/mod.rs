@@ -278,6 +278,8 @@ struct AuthState {
     account_audit_scan: Arc<Mutex<accounts::AccountAuditScan>>,
     account_audit_preparation_scan: Arc<Mutex<accounts::AccountAuditScan>>,
     credential_preparation_scan: Arc<Mutex<account_credentials::preparation::Scan>>,
+    credentials_prepared: Arc<AtomicBool>,
+    known_credentials: Arc<Mutex<account_credentials::KnownCredentials>>,
     flow_preparation_scan: Arc<Mutex<flows::Scan>>,
     pending_checks: Arc<Mutex<HashMap<Key, futures_util::future::WeakShared<SessionCheck>>>>,
 }
@@ -389,6 +391,8 @@ impl Authentication {
             account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
             credential_preparation_scan: Arc::default(),
+            credentials_prepared: Arc::default(),
+            known_credentials: Arc::default(),
             flow_preparation_scan: Arc::default(),
         };
         let secret = config

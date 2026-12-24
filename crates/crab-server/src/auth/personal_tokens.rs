@@ -237,16 +237,6 @@ pub(super) struct Checks {
 }
 
 impl Authentication {
-    async fn live_personal_token(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<credentials::LiveCredential>, AuthError> {
-        self.require_credential_preparation().await?;
-        self.state
-            .live_credential(self.issuer(), Family::PersonalToken, id)
-            .await
-    }
-
     pub(super) async fn verify_personal_token(&self, token: &str) -> Option<Principal> {
         let id = parse(token)?;
         // Only the public credential ID indexes enrollment. A caller knowing
@@ -303,7 +293,8 @@ impl Authentication {
                     }
                 }
                 let started = Instant::now();
-                let record = self.live_personal_token(id).await.ok().flatten()?;
+                let check = self.live_credential(Family::PersonalToken, id);
+                let record = check.await.ok().flatten()?;
                 let passed = &mut self.personal_checks.lock().await.passed;
                 passed.retain(|_, check| check.is_current());
                 if passed.len() < 4096 {
@@ -367,7 +358,7 @@ impl Authentication {
         id: Uuid,
     ) -> Result<Option<Principal>, AuthError> {
         Ok(self
-            .live_personal_token(id)
+            .live_credential(Family::PersonalToken, id)
             .await?
             .and_then(|record| personal_principal(id, &record)))
     }

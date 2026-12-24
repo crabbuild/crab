@@ -465,6 +465,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Xet access tokens and chunk URLs are keyed by a derivation of the state key. They bind one repository UUID and the issuing PAT or anonymous access, expire within five minutes, and recheck current repository access and the issuing credential on each request. Only the Hugging Face listener issues and verifies them.
 - S3 key secrets derive from the state key and a per-key salt. Only the S3 listener resolves them.
 - Deploy tokens: the Repository Cell stores versioned digests and expiry. Authentication verifies each transport request before binding the principal to that repository UUID.
+- Remember only which account and which material belong to a personal access token or an S3 key. Every check reads the current primary, inventory and account, because each of them can end the credential.
 - Automation credentials hold an independent grant. It stays out of human membership and ruleset bypass. The Organization Cell owns issuance, token ceilings, revocation, and audit.
 - SCIM reconciliation applies managed state through the same account revision authority. It preserves independent operator holds.
 - `cells/organization/teams/sync.rs` checks the current owner on link changes. It fences delayed refreshes by link generation and group revision.
