@@ -5,8 +5,12 @@ The CLI and repository HTTP server have separate release workflows.
 - `.github/workflows/release.yml` publishes CLI archives from `v*` tags.
   The `crab-cli` package builds `crab`, which also runs as `git-remote-crab`.
   The archives include mount helpers. They do not include the HTTP server.
+- `.github/workflows/container-images.yml` runs after a `v*` release is
+  published. It pushes `ghcr.io/crabbuild/crab` from the release archives and,
+  for prereleases only, an unqualified `ghcr.io/crabbuild/crab-server`
+  evaluation image built from the tag. Run it manually with `tag` to retry.
 - `.github/workflows/http-server-release.yml` handles `crab-server-v*` tags.
-  Server image publication is disabled pending [native Cellar qualification](crates/crab-server/CELLAR.md).
+  Qualified server releases are disabled pending [native Cellar qualification](crates/crab-server/CELLAR.md).
   A CLI release does not require a server tag or a server version bump.
 
 The steps below apply to the CLI. Local release tooling only builds artifacts.

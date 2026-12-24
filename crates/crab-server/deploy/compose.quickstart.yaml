@@ -1,0 +1,74 @@
+# Runs a published Crab Server image with a bundled local RustFS store.
+# Without sign-in the server trusts the local operator, so keep the port on loopback.
+name: crab-quickstart
+
+x-storage: &storage
+  AWS_ACCESS_KEY_ID: crab-local-access
+  AWS_SECRET_ACCESS_KEY: crab-local-secret-key
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_ENDPOINT_URL_S3: http://rustfs:9000
+  AWS_ALLOW_HTTP: "true"
+  AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false"
+  AWS_EC2_METADATA_DISABLED: "true"
+  AWS_PAGER: ""
+
+services:
+  rustfs:
+    image: ghcr.io/rustfs/rustfs:1.0.0-glibc@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858
+    environment:
+      RUSTFS_ACCESS_KEY: crab-local-access
+      RUSTFS_SECRET_KEY: crab-local-secret-key
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_OBS_LOG_DIRECTORY: /data/logs
+    volumes:
+      - repository-data:/data
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:9000/health/ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  bucket-init:
+    image: public.ecr.aws/aws-cli/aws-cli:2.27.41@sha256:1c2d7a51b1ff4f460bc3f1e1ee46a6cef47c7429ad9089ef99012a95e472a1a5
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket crab-server 2>/dev/null || aws --endpoint-url http://rustfs:9000 s3api create-bucket --bucket crab-server
+    environment: *storage
+    user: "65534:65534"
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=65534,gid=65534,mode=0700
+    restart: "no"
+
+  server:
+    # The alpha tag follows the newest evaluation image; set this to pin a version.
+    image: ${CRAB_SERVER_IMAGE:-ghcr.io/crabbuild/crab-server:alpha}
+    environment:
+      <<: *storage
+      AWS_BUCKET: crab-server
+    volumes:
+      - server-state:/var/lib/crab
+    ports:
+      - 127.0.0.1:${CRAB_SERVER_PORT:-8788}:8080
+    cap_drop: [ALL]
+    # The bundled Caddy carries this file capability and cannot start without it.
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      bucket-init:
+        condition: service_completed_successfully
+    stop_grace_period: 3m
+    restart: unless-stopped
+
+volumes:
+  repository-data:
+  server-state:

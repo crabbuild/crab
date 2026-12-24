@@ -53,6 +53,28 @@ accepts `CRAB_VERSION` to pin a release and `CRAB_INSTALL_DIR` for a custom path
 For several repositories, register Git drivers once with `crab install --global`.
 Both `crab configure` and `crab clone` set up the current repository automatically.
 
+### Run the CLI in Docker
+
+Releases from 2.0.0-alpha.2 publish `ghcr.io/crabbuild/crab` with `crab`,
+`git-remote-crab`, Git and FUSE for `linux/amd64` and `linux/arm64`. Open a shell on the current
+directory, with your S3 credentials exported:
+
+```bash
+docker run --rm -it --volume "$PWD:/work" \
+  --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY --env AWS_REGION \
+  --entrypoint bash ghcr.io/crabbuild/crab:2.0.0-alpha.2
+```
+
+Inside, run `crab` and `git` as usual, for example `crab version` or
+`crab clone crab://bucket/repository`. Set your commit identity in the
+repository with `git config user.name` and `git config user.email`.
+
+| Need | Add to `docker run` |
+| --- | --- |
+| Keep a Crab Server sign-in | `--volume crab-config:/root/.config/crab` |
+| S3-compatible storage | `--env AWS_ENDPOINT_URL` |
+| Files owned by you on Linux | `--user "$(id -u):$(id -g)" --env HOME=/tmp` (sign-in is not kept) |
+
 ## Sign in to Crab Server
 
 Use the CLI from this checkout for hosted examples. Replace

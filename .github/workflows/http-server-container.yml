@@ -796,6 +796,10 @@ jobs:
             | jq --exit-status '. == {profile: null}'
           curl --fail --silent --show-error http://127.0.0.1:8788/api/repos \
             | jq --exit-status '[.repositories[] | {owner, name}] == [{owner: "crab", name: "hello"}]'
+      - name: Smoke-test the published-image quickstart
+        env:
+          CRAB_SERVER_IMAGE: crab-server:test
+        run: crates/crab-server/deploy/smoke-quickstart.sh
       - name: Smoke-test guided HTTPS after a server restart
         env:
           CRAB_SERVER_IMAGE: crab-server:test
