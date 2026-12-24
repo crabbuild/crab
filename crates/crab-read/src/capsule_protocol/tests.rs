@@ -2,9 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
-    CapsuleGitPack, CapsuleRefEdit, CapsuleSection, CapsuleSectionKind, CapsuleTransaction,
-    CapsuleVisibilityDelta, CheckpointPointer, HistorySegment, HistorySegmentState, PackLayer,
-    PackRange, RepositoryRoot,
+    AcceptedRef, CapsuleGitPack, CapsuleRefEdit, CapsuleSection, CapsuleSectionKind,
+    CapsuleTransaction, CapsuleVisibilityDelta, CheckpointPointer, HistorySegment,
+    HistorySegmentState, PackLayer, PackRange, RepositoryRoot,
 };
 use crab_metadata::git_visibility::GitVisibilityEdit;
 use crab_storage::{StorageObservation, StorageObserver, StorageOperation, StorageOutcome};
@@ -259,8 +259,9 @@ async fn seed_multi_ref_at_root(
         .unwrap();
         let state = if initial.root().linked_refs() {
             head.visible(&BTreeSet::new()).append_linked(
-                edit,
-                &transaction_id,
+                edit.ref_name(),
+                edit.new_oid(),
+                edit.peeled_oid(),
                 &pointer,
                 &Default::default(),
             )
@@ -341,7 +342,6 @@ fn layered_member_read_with_pack_size(
     LayeredMemberRead {
         source_path: object_store::path::Path::from(path),
         source_size: sidecar_start + 30,
-        source_bytes: None,
         pack_id: crab_xet::hash::MerkleHash::from_hex(&seed.to_string().repeat(64)).unwrap(),
         member,
     }
@@ -2059,7 +2059,7 @@ async fn a_capture_shows_accepted_heads_that_the_origin_lacks() {
     let shown = head.visible(&BTreeSet::new());
     let old = shown.oid().map(str::to_owned);
     let edit = CapsuleRefEdit::new(name, old, Some("6".repeat(40)), None);
-    let transaction = CapsuleTransaction::new(root.record().digest(), vec![edit.clone()]).unwrap();
+    let transaction = CapsuleTransaction::new(root.record().digest(), vec![edit]).unwrap();
     let run = CapsuleRun::leaf(Capsule::build(&transaction, Vec::new(), Vec::new()).unwrap());
     let run = run.unwrap();
     let pointer = CapsulePointer::new(
@@ -2073,11 +2073,16 @@ async fn a_capture_shows_accepted_heads_that_the_origin_lacks() {
         run.newest_base_root_digest(),
     )
     .unwrap();
-    let id = transaction.id().unwrap();
-    let state = shown.append_linked(&edit, &id, &pointer, &Default::default());
-    let accepted = AcceptedRefHead {
-        predecessor: shown.transaction_id().map(str::to_owned),
-        head: head.commit(state.unwrap()).unwrap(),
+    let accepted = AcceptedPublication {
+        ref_epoch: root.record().root().ref_epoch().to_owned(),
+        leaf: pointer,
+        refs: vec![AcceptedRef {
+            name: name.to_owned(),
+            predecessor: shown.transaction_id().map(str::to_owned),
+            oid: Some("6".repeat(40)),
+            peeled_oid: None,
+            lender: None,
+        }],
     };
 
     let live = origin.with_accepted([&accepted]).await.unwrap();
@@ -2090,7 +2095,12 @@ async fn a_capture_shows_accepted_heads_that_the_origin_lacks() {
         live.ref_view().unwrap().refs().get("refs/heads/main"),
         Some(&"2".repeat(40))
     );
-    assert_eq!(live.committed_ref_head(name).unwrap(), Some(accepted.head));
+    let head = live.committed_ref_head(name).unwrap().unwrap();
+    let id = transaction.id().unwrap();
+    assert_eq!(
+        head.visible(&BTreeSet::new()).transaction_id(),
+        Some(id.as_str())
+    );
     assert!(
         live.committed_ref_head("refs/heads/none")
             .unwrap()
@@ -2606,7 +2616,7 @@ fn ref_capsules_wait_for_cross_ref_visibility_dependencies() {
 }
 
 #[test]
-fn full_ref_ordering_cannot_borrow_from_a_deleted_ref() {
+fn full_ref_ordering_keeps_the_exact_tip_of_a_deleted_ref() {
     let tip = "1".repeat(40);
     let mut pending = BTreeMap::new();
     for (key, name, old, new, evidence) in [
@@ -2664,7 +2674,7 @@ fn full_ref_ordering_cannot_borrow_from_a_deleted_ref() {
         );
     }
     let expected =
-        ["a-delete", "z-source", "b-borrow"].map(|key| pending[key].transaction_id().to_owned());
+        ["a-delete", "b-borrow", "z-source"].map(|key| pending[key].transaction_id().to_owned());
     let ordered = order_ref_capsules(
         &BTreeMap::from([("refs/heads/transient".to_owned(), tip.clone())]),
         &BTreeMap::new(),

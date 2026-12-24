@@ -597,7 +597,8 @@ async fn resident_batch_accepts_exact_and_unlimited_budgets() {
                     .await
                     .unwrap()
                 };
-                assert_eq!(installed.len(), 2);
+                // Maintenance joins the packs that it holds in memory.
+                assert_eq!(installed.len(), if native { 2 } else { 1 });
             }
             for blob in BLOBS {
                 let oid = gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Blob, blob).unwrap();

@@ -28,7 +28,7 @@ enum TraversalDepth {
 }
 
 /// Git object type accepted by the `object:type` filter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UploadPackObjectType {
     /// Annotated tag object.
     Tag,
@@ -75,7 +75,7 @@ impl UploadPackObjectType {
 
 /// A syntactically valid Git filter that the local upload-pack producer can
 /// evaluate without downloading a complete canonical pack.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum UploadPackFilter {
     /// Transfer the complete reachable object closure.
     #[default]
@@ -2067,7 +2067,7 @@ fn shallow_closure_tags_are_complete(
 /// budget sends a small response. A longer one sends history approaching the
 /// whole repository: a shallow client's walk has escaped its boundaries through
 /// a merge of older history, or a deep or filtered clone spans much of it.
-const NATIVE_FETCH_COMMITS: usize = 1_024;
+pub(crate) const NATIVE_FETCH_COMMITS: usize = 1_024;
 
 /// Select Git's native negotiation when the response's commit walk is long.
 ///
@@ -2075,8 +2075,9 @@ const NATIVE_FETCH_COMMITS: usize = 1_024;
 /// non-deepening fetch with a visible have and boundary, and to a fresh clone
 /// with a depth, a filter Git applies without reading other objects, or both.
 /// Returns `None`, keeping the object planner and its authorization errors,
-/// for other requests and when the walk ends within `NATIVE_FETCH_COMMITS`
-/// commits. Callers generate the response with
+/// for other requests, when the walk ends within `NATIVE_FETCH_COMMITS`
+/// commits and when the packs don't fit on the local disk that responses may
+/// use. Callers generate the response with
 /// `RemoteGitRepository::generate_native_fetch_pack`.
 pub async fn native_fetch(
     repository: &RemoteGitRepository,
@@ -2093,6 +2094,9 @@ pub async fn native_fetch(
     ) else {
         return Ok(None);
     };
+    if !repository.can_fetch_natively()? {
+        return Ok(None);
+    }
     let operation = repository
         .operation(OperationKind::UploadPack, cancellation)
         .await?;
@@ -3033,12 +3037,8 @@ pub const UPLOAD_PACK_MAX_DURATION: std::time::Duration =
 pub fn upload_pack_repository_options() -> crab_remote_git::Result<RepositoryOptions> {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-    let object = ObjectLimits {
-        max_packed_entry_bytes: 128 * MIB,
-        max_inflated_entry_bytes: 128 * MIB,
-        max_object_bytes: 128 * MIB,
-        ..ObjectLimits::default()
-    };
+    // Imports store the largest objects.
+    let object = ObjectLimits::for_objects_of(256 * MIB);
     let operation = OperationLimits {
         // Upload-pack is an explicit repository transfer. Its bounded profile must cover the
         // largest supported visibility generation without weakening interactive read defaults.

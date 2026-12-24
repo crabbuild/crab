@@ -238,31 +238,17 @@ async fn read_origin_window(
     if cancel.is_cancelled() {
         return Err(ReadError::Cancelled);
     }
-    // Retained runs already passed the whole-object hash. Feed the exact
-    // window through the same section validation and cancellation path.
-    let (size, actual, body) = if let Some(bytes) = store.retained_capsule(&window.path).await? {
-        let range = &window.range;
-        if range.start >= range.end || range.end > bytes.len() as u64 {
-            return Err(corrupt_path(
-                window.path.to_string(),
-                "invalid retained capsule range",
-            ));
-        }
-        let chunk = bytes.slice(range.start as usize..range.end as usize);
-        let body: crab_storage::store::StorageByteStream =
-            Box::pin(futures_util::stream::once(async move { Ok(chunk) }));
-        (bytes.len() as u64, range.clone(), body)
-    } else {
-        let (meta, actual, body) = store
-            .get_parallel_range_stream(&window.path, window.range.clone(), None, cancel)
-            .await
-            .map_err(|error| match error {
-                crab_storage::StorageError::Cancelled => ReadError::Cancelled,
-                other => other.into(),
-            })?;
-        (meta.size, actual, body)
-    };
-    if actual != window.range || size != window.source_size {
+    if let Some(run) = store.retained_capsule(&window.path).await? {
+        return retained_window(&run, window);
+    }
+    let (meta, actual, body) = store
+        .get_parallel_range_stream(&window.path, window.range.clone(), None, cancel)
+        .await
+        .map_err(|error| match error {
+            crab_storage::StorageError::Cancelled => ReadError::Cancelled,
+            other => other.into(),
+        })?;
+    if actual != window.range || meta.size != window.source_size {
         return Err(corrupt_path(
             window.path.to_string(),
             "layered source size or range differs from its descriptor",
@@ -271,6 +257,48 @@ async fn read_origin_window(
     read_window_body(window, directory, body.map(|chunk| chunk.map(Some)), cancel)
         .await?
         .ok_or_else(|| ReadError::internal("origin payload stream ended before verification"))
+}
+
+/// Take the sections of a window from a run that this operation holds.
+///
+/// The run is in memory within the operation's bound, so its packs stay there too.
+fn retained_window(run: &Bytes, window: &Window) -> Result<LayeredPayloadRead> {
+    let invalid = |reason: &str| corrupt_path(window.path.to_string(), reason);
+    if run.len() as u64 != window.source_size {
+        return Err(invalid(
+            "layered source size or range differs from its descriptor",
+        ));
+    }
+    let mut read = LayeredPayloadRead::default();
+    let mut position = window.range.start;
+    for Section {
+        member,
+        kind,
+        range,
+    } in &window.sections
+    {
+        if range.offset() < position || range.length() == 0 {
+            return Err(invalid("layered sections overlap or are empty"));
+        }
+        position = range
+            .offset()
+            .checked_add(range.length())
+            .filter(|end| *end <= window.range.end.min(window.source_size))
+            .ok_or_else(|| invalid("layered section exceeds its window"))?;
+        let section = run.slice(range.offset() as usize..position as usize);
+        if blake3::hash(&section).to_hex().as_str() != range.blake3() {
+            return Err(invalid(
+                "layered source range hash does not match its descriptor",
+            ));
+        }
+        if *kind == SectionKind::Pack {
+            read.packs.insert(*member, GitPackBody::Resident(section));
+        } else {
+            read.sidecars.insert((*member, *kind), section);
+        }
+    }
+    read.bytes = window.range.end - window.range.start;
+    Ok(read)
 }
 
 async fn read_window_body(
