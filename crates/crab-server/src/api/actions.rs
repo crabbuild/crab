@@ -6,7 +6,11 @@ use crate::cells::{
     actions::{Inspect, RerunScope},
     application::Mutation,
     directory::IdentityKey,
-    repository::actions::{self as queue, Decision},
+    repository::actions::{
+        self as queue, Decision,
+        schedules::{Due, Refuse},
+        skips::Reason,
+    },
 };
 use crate::git::receive::{ActionSource, ReceiveError, fence::Fence};
 use axum::http::StatusCode;
@@ -153,7 +157,7 @@ async fn inspect(
                     "repository":repo.id, "owner_epoch":repo.ownership_epoch,
                     "commit":commit, "matched":matched, "plan_digest":digest,
                     "jobs":plan.jobs, "shared_actions":shared, "unset":plan.unset(),
-                    "runner_labels":plan.labels(),
+                    "runner_labels":plan.labels(), "times":plan.times,
                     "execution_enabled":false
                 }))
                 .into_response()
@@ -232,6 +236,7 @@ fn decision(result: Decision) -> Result<Response> {
             .into_response()),
         Decision::Reserved(_) => Err(Error::CellUnavailable),
         Decision::Conflict => Err(Error::Conflict),
+        Decision::Unapproved => Err(Error::Forbidden),
         Decision::Unprepared => Err(Error::Cell(crate::cells::Error::SchemaUnavailable)),
     }
 }
@@ -320,7 +325,7 @@ pub(super) async fn dispatch(
                     let tracker = server.receives.clone();
                     let result = tracker
                         .spawn(async move {
-                            confirm_under_lease(&server, &principal, &repo, proof).await
+                            confirm_under_lease(&server, Some(&principal), &repo, proof).await
                         })
                         .await
                         .map_err(|_| Error::CellUnavailable)??;
@@ -333,6 +338,89 @@ pub(super) async fn dispatch(
     let Ok(_admission) = read_admission::acquire_bulk(&server) else {
         return Ok(read_admission::busy());
     };
+    let trigger = Trigger::Manual(principal, request);
+    match capture(server, repo, binding, path, trigger).await? {
+        Admission::Decided(result) => decision(result),
+        Admission::Skipped(Refuse {
+            reason: Reason::Unsupported(problem),
+            ..
+        }) => Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(problem)).into_response()),
+        Admission::Skipped(_) => Err(Error::NotFound),
+    }
+}
+
+enum Admission {
+    Decided(Decision),
+    Skipped(Refuse),
+}
+
+enum Trigger {
+    Manual(Principal, Dispatch),
+    Schedule { reference: String, line: String },
+}
+
+/// The alarm is a hint. Reserve consumes its event only under the current
+/// signed approval, with the same Git leases as a manual request.
+pub(crate) async fn scheduled(server: Arc<Server>, due: Due) -> Result<()> {
+    let repo = server
+        .repositories
+        .by_id(due.binding.repository)
+        .ok_or(Error::NotFound)?;
+    let event = due.binding.submission;
+    let refuse = |reason| Refuse {
+        event,
+        commit: String::new(),
+        reason,
+    };
+    let trigger = Trigger::Schedule {
+        reference: due.reference,
+        line: due.line,
+    };
+    let refused = if repo.ownership_epoch != due.binding.owner_epoch {
+        refuse(Reason::Unapproved)
+    } else if repo.mirror.is_some() || settings::load_lifecycle(&server, &repo).await?.archived {
+        refuse(Reason::Archived)
+    } else {
+        match capture(server.clone(), repo.clone(), due.binding, due.path, trigger).await {
+            Ok(Admission::Decided(Decision::Accepted(_))) => return Ok(()),
+            Ok(Admission::Skipped(refused)) => refused,
+            Err(Error::NotFound) => refuse(Reason::Missing),
+            Err(error) => return Err(error),
+            Ok(Admission::Decided(_)) => return Err(Error::Conflict),
+        }
+    };
+    confirm(&server, &repo, refused).await
+}
+
+async fn capture(
+    server: Arc<Server>,
+    repo: Arc<Repository>,
+    binding: queue::Binding,
+    path: String,
+    trigger: Trigger,
+) -> Result<Admission> {
+    use actions::plan::Event;
+    #[cfg(test)]
+    let short_source = matches!(&trigger, Trigger::Manual(_, request) if request.short_source);
+    let (principal, reference, expected, schedule, event) = match trigger {
+        Trigger::Manual(principal, request) => (
+            Some(principal),
+            request.reference,
+            Some(request.expected_commit),
+            None,
+            Event::WorkflowDispatch {
+                inputs: request.inputs,
+            },
+        ),
+        Trigger::Schedule { reference, line } => (
+            None,
+            Some(reference),
+            None,
+            Some(line.clone()),
+            Event::Schedule { cron: Some(line) },
+        ),
+    };
+    let scheduled = schedule.is_some();
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let capture = Capture::observe(&server, &repo.layout)
@@ -343,14 +431,23 @@ pub(super) async fn dispatch(
         .open_capsule_repository(&server, options, &cancel)
         .await?;
     let head = git.refs().head.as_ref().ok_or(Error::NotFound)?;
-    let selected = request.reference.as_deref().unwrap_or(&head.name);
+    let selected = reference.as_deref().unwrap_or(&head.name);
     if !selected.starts_with("refs/heads/") {
         return Err(Error::Invalid("Select a branch with a full reference name"));
     }
     let target = git.refs().find(selected).ok_or(Error::NotFound)?;
-    if target.target.to_string() != request.expected_commit {
+    let commit = target.target.to_string();
+    if expected.is_some_and(|expected| expected != commit) {
         return Err(Error::Conflict);
     }
+    let submission = binding.submission;
+    let refuse = |reason| {
+        Ok(Admission::Skipped(Refuse {
+            event: submission,
+            commit: commit.clone(),
+            reason,
+        }))
+    };
     // The claim and the reader must describe the same Capsule capture.
     // Observe both GC domains before opening and validate after claiming.
     let lookup = view
@@ -391,38 +488,51 @@ pub(super) async fn dispatch(
         Ok(Some((paths, discovery, snapshot.commit(&operation).await?)))
     }
     .await;
-    let (paths, mut discovery, revision) = operation
+    let Some((paths, mut discovery, revision)) = operation
         .finish(outcome)
         .await
         .map_err(crate::Error::from)?
-        .ok_or(Error::NotFound)?;
+    else {
+        return refuse(Reason::Missing);
+    };
+    if scheduled && !discovery.contains(&path) {
+        return refuse(Reason::Missing);
+    }
     imports::load(&mut discovery, &server, &repo, Reader::Jobs, &cancel).await?;
     let workflow = path.clone();
     let reference = selected.to_owned();
     let plan = match tokio::task::spawn_blocking(move || {
-        actions::plan::manual(&discovery, &workflow, request.inputs, &reference)
+        actions::plan::preview(&discovery, &workflow, event, &reference)
     })
     .await
     .map_err(crate::Error::from)?
     {
         Ok(plan) => plan,
-        Err(problem) => {
-            return Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(problem)).into_response());
-        }
+        Err(problem) if scheduled => return refuse(problem.into()),
+        Err(problem) => return refuse(Reason::Unsupported(problem)),
     };
+    if scheduled {
+        if plan.jobs.is_empty() {
+            return refuse(Reason::Filtered);
+        }
+        if !plan.supports_executor() {
+            return refuse(Reason::Executor);
+        }
+    }
     pin.ensure_valid().map_err(crate::Error::from)?;
     let intent = queue::Intent {
         #[cfg(test)]
         short_queue: false,
         #[cfg(test)]
-        short_source: request.short_source,
+        short_source,
+        schedule,
         binding,
         generation: git.generation(),
         head: (head.name.clone(), head.target.to_string()),
         paths,
         reference: selected.to_owned(),
         path,
-        commit: request.expected_commit,
+        commit: commit.clone(),
         revision: Some(actions::RevisionInfo::from_commit(&revision).with_jobs(&plan)),
         plan,
         full_name: repo.full_name(),
@@ -433,13 +543,17 @@ pub(super) async fn dispatch(
     let tracker = server.receives.clone();
     let result = tracker
         .spawn(async move {
-            let result = admit(&server, &principal, &repo, &head, intent, &pin).await;
+            let result = admit(&server, principal.as_ref(), &repo, &head, intent, &pin).await;
             drop(retained);
             result
         })
         .await
         .map_err(|_| Error::CellUnavailable)??;
-    decision(result)
+    match result {
+        Decision::Full if scheduled => refuse(Reason::QueueFull),
+        Decision::Unapproved => refuse(Reason::Unapproved),
+        result => Ok(Admission::Decided(result)),
+    }
 }
 
 fn source_error(error: ReceiveError) -> Error {
@@ -451,22 +565,31 @@ fn source_error(error: ReceiveError) -> Error {
     }
 }
 
-async fn authorize(server: &Server, principal: &Principal, repo: &Repository) -> Result<()> {
+async fn authorize(
+    server: &Server,
+    principal: Option<&Principal>,
+    repo: &Repository,
+) -> Result<()> {
     let key = (repo.config.owner.clone(), repo.config.name.clone());
-    let current = app::repository(server, principal, &key)?;
+    let current = match principal {
+        Some(person) => app::repository(server, person, &key)?,
+        None => server.repositories.get(&key).ok_or(Error::NotFound)?,
+    };
     if current.id != repo.id
         || current.ownership_epoch != repo.ownership_epoch
         || current.identity != repo.identity
     {
         return Err(Error::Conflict);
     }
-    if current.mirror.is_some()
-        || !app::membership(server, principal, &current)
+    if let Some(person) = principal
+        && !app::membership(server, person, &current)
             .await?
             .principal
             .can_write(repo.id)
-        || settings::load_lifecycle(server, &current).await?.archived
     {
+        return Err(Error::Forbidden);
+    }
+    if current.mirror.is_some() || settings::load_lifecycle(server, &current).await?.archived {
         return Err(Error::Forbidden);
     }
     Ok(())
@@ -487,7 +610,7 @@ async fn confirm<C: Mutation<Input = C>>(
 
 async fn confirm_under_lease<C: Mutation<Input = C>>(
     server: &Server,
-    principal: &Principal,
+    principal: Option<&Principal>,
     repo: &Repository,
     proof: C,
 ) -> Result<C::Output> {
@@ -509,7 +632,7 @@ async fn confirm_under_lease<C: Mutation<Input = C>>(
 
 async fn admit(
     server: &Server,
-    principal: &Principal,
+    principal: Option<&Principal>,
     repo: &Repository,
     head: &crab_remote_git::HeadReference,
     intent: queue::Intent,
@@ -517,7 +640,7 @@ async fn admit(
 ) -> Result<Decision> {
     let source = ActionSource::capture(repo, intent.binding.submission, &intent.commit)
         .map_err(source_error)?;
-    let fence = Fence::start(server, Some(principal), repo, &server.cancellation)
+    let fence = Fence::start(server, principal, repo, &server.cancellation)
         .await
         .map_err(source_error)?;
     let refs = std::collections::BTreeSet::from([head.name.clone(), intent.reference.clone()]);
@@ -602,6 +725,7 @@ pub(crate) async fn settle_capture(
         binding,
         commit,
         expired,
+        scheduled,
     } = pending;
     let source = ActionSource::capture(repo, binding.submission, &commit).map_err(source_error)?;
     // Recover an accepted publication before trusting a missing receipt.
@@ -633,13 +757,16 @@ pub(crate) async fn settle_capture(
             .map_err(source_error)?
     } else if expired {
         confirm(server, repo, proof).await?
+    } else if transferred {
+        return Err(Error::Forbidden);
+    } else if scheduled {
+        confirm_under_lease(server, None, repo, proof).await?
     } else {
         // A request that may no longer start waits for its deadline and ends.
         let writer = app::durable_writer(server, repo, requester)
             .await?
-            .filter(|_| !transferred)
             .ok_or(Error::Forbidden)?;
-        confirm_under_lease(server, &writer, repo, proof).await?
+        confirm_under_lease(server, Some(&writer), repo, proof).await?
     };
     if settled {
         Ok(())
@@ -724,7 +851,7 @@ pub(super) async fn rerun(
     };
     let tracker = server.receives.clone();
     let result = tracker
-        .spawn(async move { confirm_under_lease(&server, &principal, &repo, input).await })
+        .spawn(async move { confirm_under_lease(&server, Some(&principal), &repo, input).await })
         .await
         .map_err(|_| Error::CellUnavailable)??;
     decision(result)
@@ -904,7 +1031,7 @@ pub(super) async fn remove_cache(
     Path((owner, name, id)): Path<(String, String, Uuid)>,
 ) -> Result<StatusCode> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    authorize(&server, &principal, &repo).await?;
+    authorize(&server, Some(&principal), &repo).await?;
     let request = queue::caches::Remove {
         epoch: repo.ownership_epoch,
         id,

@@ -298,6 +298,36 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn schedule_preview_shows_utc_lines_without_dispatching() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    let source = "on:\n  schedule:\n    - cron: '0 1 * * *'\n    - cron: '30 5 * * 1-5'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: [{run: 'echo ${{ github.event.schedule }}'}]\n";
+    let commit = checkout.commit(CI, source).await;
+    checkout.push("main").await;
+    let preview = async |event| {
+        let route = format!("{ROUTE}/ci.yml/plan");
+        let response = h.write(Method::POST, &route, &alice, event).await;
+        response
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let plan = preview(json!({"event":"schedule"})).await;
+    assert_eq!(plan["times"], json!(["0 1 * * *", "30 5 * * 1-5"]));
+    assert_eq!(plan["commit"], commit);
+    assert_eq!(plan["matched"], true);
+    let selected = preview(json!({"event":"schedule","cron":"30 5 * * 1-5"})).await;
+    assert_eq!(selected["plan_digest"], plan["plan_digest"]);
+    let missing = preview(json!({"event":"schedule","cron":"* * * * *"})).await;
+    assert_eq!(missing["matched"], false);
+    assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_plan_reads_the_local_actions_of_its_commit() {
     let h = Harness::new(false).await;
     let alice = h.login().await;

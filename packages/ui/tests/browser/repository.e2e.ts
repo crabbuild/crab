@@ -1139,7 +1139,9 @@ test("native Actions retries the same submission and shows job logs and cancella
         json: { commit: oid, matched: false, plan_digest: null, jobs: [] },
       });
     }
-    if (body.event === "merge_group") {
+    if (body.event === "schedule") {
+      expect(body).toEqual({ event: "schedule" });
+    } else if (body.event === "merge_group") {
       expect(body).toEqual({ event: "merge_group", base: "main" });
     } else if (body.event === "pull_request") {
       expect(body).toEqual({
@@ -1158,6 +1160,7 @@ test("native Actions retries the same submission and shows job logs and cancella
       json: {
         commit: oid,
         matched: true,
+        times: body.event === "schedule" ? ["30 5 * * 1-5"] : [],
         plan_digest: "a".repeat(64),
         jobs: [
           { id: "build[0]", runner: "ubuntu-24.04", needs: [] },
@@ -1301,6 +1304,11 @@ test("native Actions retries the same submission and shows job logs and cancella
   await page.getByRole("button", { name: "Preview jobs" }).click();
   await expect(preview.getByText("Plan digest")).toBeVisible();
   await page.setViewportSize({ width: 1280, height: 720 });
+  await chooseSelectOption(event, "schedule");
+  await expect(page.getByLabel("Base branch")).toHaveCount(0);
+  await expect(page.getByLabel("Changed paths")).toHaveCount(0);
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(preview.getByText("30 5 * * 1-5")).toBeVisible();
   await chooseSelectOption(event, "workflow_dispatch");
   await expect(preview).toHaveCount(0);
   expect(submissions).toHaveLength(0);

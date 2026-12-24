@@ -137,6 +137,7 @@ fn granted(s: &Storage, now: i64) -> crate::cells::Result<Run> {
         },
         workflow: Uuid::now_v7(),
         event: Uuid::now_v7(),
+        schedule: None,
         source_transaction: "source".into(),
         push: None,
         pull: None,

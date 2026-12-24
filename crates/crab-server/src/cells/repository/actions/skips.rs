@@ -9,7 +9,17 @@ use std::borrow::Cow;
 
 const PUSHES: &str = "actions/v1/skips/push/";
 const PULLS: &str = "actions/v1/skips/pull/";
+const SCHEDULES: &str = "actions/v1/skips/schedule/";
 const MAX_SKIPS: usize = 50;
+
+fn schedule_key(path: &str) -> String {
+    format!("{SCHEDULES}{}", blake3::hash(path.as_bytes()))
+}
+
+pub(super) fn retract_schedule(ctx: &Transaction<'_>, path: &str) -> Result<()> {
+    ctx.delete_document(&schedule_key(path))?;
+    Ok(())
+}
 
 fn pull_key(number: u64) -> String {
     format!("{PULLS}{number:016x}")
@@ -111,6 +121,10 @@ impl Skip {
         // latest reason for each, and never let them displace a push.
         let (prefix, key) = match self.pull {
             Some(number) => (PULLS, pull_key(number)),
+            None if self.trigger == "schedule" => {
+                let path = self.reasons.keys().next().ok_or(Error::RequestConflict)?;
+                (SCHEDULES, schedule_key(path))
+            }
             None => (PUSHES, push_key(self.event)),
         };
         let kept = ctx.documents::<Self>(prefix, None, MAX_SKIPS)?;
@@ -159,7 +173,7 @@ impl Reason {
             ),
             Reason::Missing => (
                 "missing",
-                "the pushed commit has no workflow at the approved path",
+                "the selected revision has no workflow at the approved path",
                 "Restore the file or ask the administrator to approve another workflow.",
             ),
             Reason::Filtered => (
@@ -232,6 +246,7 @@ impl Read for List {
     fn execute(ctx: &mut Transaction<'_>, epoch: u32) -> Result<Self::Output> {
         let mut skips = ctx.documents::<Skip>(PUSHES, None, MAX_SKIPS)?;
         skips.extend(ctx.documents(PULLS, None, MAX_SKIPS)?);
+        skips.extend(ctx.documents(SCHEDULES, None, MAX_SKIPS)?);
         let mut skips: Vec<_> = skips.into_iter().map(|(_, skip)| skip).collect();
         skips.retain(|skip| skip.epoch == epoch);
         skips.sort_by_key(|skip| std::cmp::Reverse(skip.at));

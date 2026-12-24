@@ -125,6 +125,7 @@ fn run(start: Start) -> Run {
         },
         workflow: Uuid::from_u128(3),
         event: Uuid::from_u128(4),
+        schedule: None,
         source_transaction: digest('d'),
         reference: pull.as_ref().map_or(BRANCH.into(), pull::Origin::reference),
         push,
@@ -223,6 +224,20 @@ fn every_event_of_a_trusted_branch_needs_a_plan_of_its_own() {
         (json!({"reference":"refs/heads/*"}), false),
         (json!({"path":".github/workflows/nested/ci.yml"}), false),
         (json!({"path":".github/workflows/ci.txt"}), false),
+        (json!({"schedule":["0 0 * * *"]}), true),
+        (json!({"schedule":["0 0 30 2 *"]}), false),
+        (json!({"schedule":["invalid"]}), false),
+        (json!({"schedule":vec!["* * * * *"; 17]}), false),
+        (json!({"schedule_plan_digest":digest('3')}), false),
+        (with(json!({"schedule":["0 0 * * *"]})), false),
+        (
+            with(json!({"schedule":["0 0 * * *"], "schedule_plan_digest":digest('1')})),
+            false,
+        ),
+        (
+            with(json!({"schedule":["0 0 * * *"], "schedule_plan_digest":digest('3')})),
+            true,
+        ),
         (json!({"on_push":true}), true),
         (json!({"on_pull_request":true}), true),
         (json!({"include_updates":true}), false),
@@ -270,6 +285,25 @@ fn every_event_of_a_trusted_branch_needs_a_plan_of_its_own() {
     let mut neither = manual();
     neither.as_object_mut().unwrap().remove("commit");
     assert!(accept(&neither).is_err());
+}
+
+#[test]
+fn scheduled_runs_need_the_signed_line_and_its_own_plan() {
+    let line = "30 5 * * 1-5";
+    let (_, timed) = accept(&trusted(json!({"schedule":[line]}))).unwrap();
+    let (_, both) = accept(&trusted(json!({
+        "on_push":true,"schedule":[line],"schedule_plan_digest":digest('3')
+    })))
+    .unwrap();
+    let mut scheduled = run(Start::Request);
+    assert!(!timed.covers(&scheduled, NOW));
+    scheduled.schedule = Some(line.into());
+    assert!(timed.covers(&scheduled, NOW));
+    assert!(!both.covers(&scheduled, NOW));
+    scheduled.plan_digest = digest('3');
+    assert!(both.covers(&scheduled, NOW));
+    scheduled.schedule = Some("0 5 * * *".into());
+    assert!(!both.covers(&scheduled, NOW));
 }
 
 #[test]

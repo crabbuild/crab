@@ -12,11 +12,13 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
         && let Some(event) = storage
             .transaction_sync(|s| {
                 let mut ctx = Transaction::alarm(s, now);
+                ctx.executor = host.executor.as_deref();
                 for due in [
                     queue::push::due,
                     queue::pull::due,
                     queue::refresh::due,
                     queue::captures::due,
+                    queue::schedules::due,
                     queue::lines::due,
                 ] {
                     if let Some(work) = due(&mut ctx)? {

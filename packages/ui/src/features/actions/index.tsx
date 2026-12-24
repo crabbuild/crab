@@ -125,7 +125,12 @@ interface Summary extends Source {
   finished_ms?: number;
   attempt?: number;
   id: string;
-  trigger: "push" | "merge_group" | "pull_request" | "workflow_dispatch";
+  trigger:
+    | "push"
+    | "merge_group"
+    | "pull_request"
+    | "workflow_dispatch"
+    | "schedule";
   status: string;
   execution_enabled: boolean;
 }
@@ -141,6 +146,7 @@ interface Detail {
   run: Source & {
     key: { run: string; attempt: number };
     source_expires_ms: number;
+    schedule?: string;
     push: { previous: string | null } | null;
     pull?: {
       number: number;
@@ -161,6 +167,7 @@ interface Detail {
   execution_enabled: boolean;
 }
 interface Preview {
+  times?: string[];
   commit: string;
   matched: boolean;
   plan_digest: string | null;
@@ -382,6 +389,9 @@ function WorkflowForm({
         }
         request = { path, body };
       }
+    } else if (event === "schedule") {
+      if (action !== "plan") return;
+      body = { event };
     } else {
       if (action !== "plan") return;
       if (!branch.trim()) {
@@ -508,6 +518,7 @@ function WorkflowForm({
               push: "Push preview",
               pull_request: "Pull request preview",
               merge_group: "Merge queue preview",
+              schedule: "Schedule preview",
             }}
           />
         </Field>
@@ -599,7 +610,7 @@ function WorkflowForm({
               branch.
             </p>
           )
-        ) : (
+        ) : event === "schedule" ? null : (
           <>
             {form && "invalid" in form && (
               <p role="alert" className="text-destructive">
@@ -728,6 +739,16 @@ function WorkflowForm({
               ? "Preview only. No run was submitted."
               : "This event does not match the workflow. Check the trigger and filters."}
           </p>
+          {preview.times && preview.times.length > 0 && (
+            <div className="grid gap-1">
+              Schedule (UTC)
+              {preview.times.map((line, index) => (
+                <code className="wrap-anywhere" key={index}>
+                  {line}
+                </code>
+              ))}
+            </div>
+          )}
           {preview.matched && (
             <ul className="grid gap-2">
               {preview.jobs.map((job) => (
@@ -1161,12 +1182,16 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                             push: ["Push", GitBranch],
                             pull_request: ["Pull request", GitPullRequest],
                             merge_group: ["Merge queue", GitMerge],
+                            schedule: ["Schedule", Clock],
                             workflow_dispatch: [
                               "Manual dispatch",
                               MousePointer2,
                             ],
                           } as const;
-                          const [trigger, Icon] = event[r.trigger];
+                          const [trigger, Icon] = event[r.trigger] ?? [
+                            r.trigger,
+                            Workflow,
+                          ];
                           return (
                             <li
                               key={r.id}
@@ -1640,6 +1665,10 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                             <code title={data.run.pull.head_oid}>
                               {data.run.pull.head_oid.slice(0, 8)}
                             </code>
+                          </>
+                        ) : data.run.schedule ? (
+                          <>
+                            Schedule · <code>{data.run.schedule}</code> UTC
                           </>
                         ) : data.run.push ? (
                           "Push"

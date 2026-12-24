@@ -26,6 +26,7 @@ export const events = new Map(
     push: "Push",
     pull_request: "Pull request",
     merge_group: "Merge queue",
+    schedule: "Schedule",
     workflow_dispatch: "Manual dispatch",
   }),
 );

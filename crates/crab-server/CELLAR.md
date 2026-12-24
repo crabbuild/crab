@@ -333,7 +333,7 @@ profile. Never give a job the Docker socket or host keys.
    if the commits come from a fork. A repository from before native Actions
    starts no automatic runs until you
    [prepare its state](docs/checks.md#queue-a-manual-run-for-planning).
-   Omitting both automatic triggers leaves the branch policy manual. For a workflow
+   Omitting all automatic triggers leaves the branch policy manual. For a workflow
    with `paths` or `paths-ignore`, include a matching `changed_paths`
    list in the preview. Automatic runs derive the actual paths from Git.
    See
@@ -375,6 +375,18 @@ profile. Never give a job the Docker socket or host keys.
    `include_updates`. The executor checks the event-specific digest at
    admission and renewal. A PR-only approval cannot launch a candidate.
    See [queue checks](docs/checks.md#test-a-merge-queue-candidate-with-crab-actions).
+
+   To [schedule a workflow](docs/checks.md#scheduled-runs), preview
+   `{"event":"schedule"}` on the trusted branch. Review the commit and
+   jobs. Copy the desired UTC lines from `times` into the signed scope,
+   for example
+   `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","schedule":["30 5 * * 1-5"]}`.
+   The file must also exist on the default branch. Sign the digest in
+   `plan_digest` for a schedule alone. When the same approval includes a
+   push or pull request, keep its existing digests and add the schedule
+   digest as `trusted_branch.schedule_plan_digest`. Each workflow can have
+   up to 16 distinct lines across its approvals. A renewal preserves a
+   pending time on the same branch. Remove the line to stop future runs.
 
    Sign one document per workflow to run several. The automatic ones of a
    repository must name its current `owner_epoch` and the same branch. An event
@@ -464,9 +476,10 @@ all versions of one file instead. Use `any` in place of a digest:
 
 | Field | Approves with `any` |
 | --- | --- |
-| `plan_digest` | The only event of the approval, or its pull requests |
+| `plan_digest` | The only event, or pull requests if enabled, otherwise pushes |
 | `trusted_branch.push_plan_digest` | Its pushes, if it also covers pull requests |
 | `trusted_branch.merge_group_plan_digest` | Its merge queue candidates |
+| `trusted_branch.schedule_plan_digest` | Its schedule, if the approval also covers pushes or pull requests |
 
 **Whoever can change this file on the trusted branch then decides which jobs run
 and which steps they have.** A manual run can also use any inputs. The approval

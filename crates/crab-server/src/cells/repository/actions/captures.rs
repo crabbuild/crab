@@ -1,4 +1,4 @@
-//! Settle manual captures whose requester never confirmed their publication.
+//! Settle manual and scheduled captures that lost their publication or its confirmation.
 use super::*;
 use crate::cells::repository::git_publication;
 
@@ -73,6 +73,7 @@ impl Reservation {
         self.remove(ctx)?;
         let trigger = Trigger::Manual {
             queued_ms,
+            schedule: self.intent.schedule,
             #[cfg(test)]
             short_queue: self.intent.short_queue,
             #[cfg(test)]
@@ -136,6 +137,8 @@ pub(crate) struct Unconfirmed {
     pub commit: String,
     /// The run could no longer start, so admitting it only ends it.
     pub expired: bool,
+    /// Its approval asks for this run, and no person does.
+    pub scheduled: bool,
 }
 
 pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<push::Work>> {
@@ -148,6 +151,7 @@ pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<push::Wo
     saved.arm(ctx)?;
     Ok(Some(push::Work::Capture(Box::new(Unconfirmed {
         expired: saved.requested_ms + QUEUE_MS <= ctx.now_ms(),
+        scheduled: saved.intent.schedule.is_some(),
         binding: saved.intent.binding,
         commit: saved.intent.commit,
     }))))

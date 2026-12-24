@@ -82,6 +82,9 @@ pub(crate) struct Run {
     pub push: Option<super::repository::actions::push::Origin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull: Option<super::repository::actions::pull::Origin>,
+    /// The cron line that started this run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
     /// `owner/name` when Crab planned the first attempt. The catalog owns it.
     pub full_name: String,
     pub path: String,
@@ -113,8 +116,14 @@ impl Run {
         self.deadline_ms = self.deadline_ms.min(expires_ms);
     }
 
+    /// Whether Git started this run. Such a run has a check of its commit.
     pub(crate) fn automatic(&self) -> bool {
         self.push.is_some() || self.pull.is_some()
+    }
+
+    /// Whether a person asked for this run.
+    pub(crate) fn requested(&self) -> bool {
+        !self.automatic() && self.schedule.is_none()
     }
 
     pub(crate) fn trigger(&self) -> &'static str {
@@ -124,6 +133,8 @@ impl Run {
             "pull_request"
         } else if self.push.is_some() {
             "push"
+        } else if self.schedule.is_some() {
+            "schedule"
         } else {
             "workflow_dispatch"
         }

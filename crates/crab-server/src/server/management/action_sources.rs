@@ -89,6 +89,12 @@ pub(crate) async fn run(
                     tracing::warn!(%event,?error,"Actions pull planning pending");
                 }
             }
+            Work::Schedule(due) => {
+                let event = due.binding.submission;
+                if let Err(error) = crate::api::scheduled(server.clone(), *due).await {
+                    tracing::warn!(%event, ?error, "Actions schedule pending");
+                }
+            }
             Work::Capture(pending) => {
                 let submission = pending.binding.submission;
                 let host = server.clone();

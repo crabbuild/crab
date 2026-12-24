@@ -72,6 +72,7 @@ pub(super) fn samples(event: &str) -> Fields {
             ("event.after", sha.as_str().into()),
         ]),
         "workflow_dispatch" => values.push(("event.ref", "refs/heads/main".into())),
+        "schedule" => values.push(("event.schedule", "0 0 * * *".into())),
         "pull_request" => values.extend([
             ("ref", "refs/pull/1/merge".into()),
             ("ref_name", "1/merge".into()),
@@ -179,7 +180,7 @@ fn github(values: &Fields, name: &str) -> Check<Operand> {
     if samples(event.unwrap_or_default()).contains_key(name) {
         return Ok(None);
     }
-    let other = ["push", "pull_request", "merge_group"]
+    let other = ["push", "pull_request", "merge_group", "schedule"]
         .iter()
         .any(|event| samples(event).contains_key(name));
     let input = name.strip_prefix(EVENT_INPUTS).is_some_and(identifier);

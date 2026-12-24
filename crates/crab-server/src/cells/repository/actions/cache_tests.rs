@@ -61,6 +61,7 @@ fn a_pull_request_reads_what_pushes_to_its_base_branch_saved() {
     let saved = query.scope(&push, push.trigger(), main).unwrap();
     for (run, shared) in [
         (push, true),
+        (run(main, json!({"schedule":"30 5 * * *"})), true),
         (pull(main), true),
         (pull("refs/heads/next"), false),
         // The inputs of a manual run could change what others read.

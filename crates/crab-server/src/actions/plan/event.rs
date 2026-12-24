@@ -1,6 +1,6 @@
 //! Preview and admitted events use the same filters. Only the publication
 //! worker supplies authoritative paths for push execution.
-use super::{Check, Value, fields, names};
+use super::{Check, Value, cron, fields, names};
 use regex::Regex;
 use serde::Deserialize;
 
@@ -13,6 +13,10 @@ pub(crate) enum Event {
     WorkflowDispatch {
         #[serde(default)]
         inputs: super::Fields,
+    },
+    /// Without a line, any time of the workflow.
+    Schedule {
+        cron: Option<String>,
     },
     Push {
         branch: String,
@@ -33,6 +37,13 @@ impl Event {
         let (name, branch, changed, activity) = match self {
             Self::WorkflowDispatch { .. } => {
                 return Err("manual dispatch requires input validation");
+            }
+            Self::Schedule { cron } => {
+                let lines = cron::lines(on)?;
+                return Ok(match cron {
+                    Some(line) => lines.contains(&line.as_str()),
+                    None => !lines.is_empty(),
+                });
             }
             Self::Push {
                 branch,

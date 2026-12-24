@@ -6,6 +6,8 @@ pub(crate) use catalog::digest as inventory_digest;
 mod composite;
 pub(crate) use composite::{Import, Imported, Shared, files as action_files, uses};
 mod condition;
+mod cron;
+pub(crate) use cron::Cron;
 mod event;
 mod inputs;
 pub(crate) use inputs::{DispatchForm, dispatch_forms};
@@ -57,6 +59,9 @@ pub(crate) struct Plan {
     pub imports: BTreeMap<String, Import>,
     github: Fields,
     groups: Vec<schedule::Group>,
+    /// The cron lines of a workflow that is planned for its schedule.
+    #[serde(skip)]
+    pub times: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -104,7 +109,10 @@ impl Plan {
             ("event.repository.owner.login".into(), owner.into()),
         ]);
         self.bind_identity(run.key, &run.commit);
-        if run.pull.is_none() {
+        if let Some(line) = &run.schedule {
+            let line = line.as_str();
+            self.github.insert("event.schedule".into(), line.into());
+        } else if run.pull.is_none() {
             let reference = run.reference.as_str();
             self.github.insert("event.ref".into(), reference.into());
         }
@@ -699,6 +707,7 @@ pub(crate) fn preview(
     let github = match event {
         Event::WorkflowDispatch { inputs } => return manual(discovery, path, inputs, default_ref),
         Event::Push { ref branch, .. } => branch_context("push", &format!("refs/heads/{branch}")),
+        Event::Schedule { .. } => branch_context("schedule", default_ref),
         Event::MergeGroup { ref base } => Fields::from_iter([
             ("event_name".into(), Value::from("merge_group")),
             (
@@ -747,6 +756,7 @@ fn build(
         imports: BTreeMap::new(),
         github,
         groups: Vec::new(),
+        times: Vec::new(),
     };
     let mut builder = Builder {
         discovery,
@@ -781,6 +791,12 @@ fn build(
                 }
                 "invalid or excessive event filters" => {
                     "Use at least one positive pattern, up to 256 patterns per filter, at most 64 with wildcards and up to 300 changed paths."
+                }
+                "invalid workflow schedule" => {
+                    "List each time as cron: with five fields, such as '30 5 * * 1-5'. Days of the week go from 0 for Sunday to 6 or from SUN to SAT."
+                }
+                "unsupported schedule time zone" => {
+                    "Write the times in UTC and remove timezone."
                 }
                 "unsupported event glob" => {
                     "Use nonempty names of up to 256 bytes with *, **, ?, + or sets such as [0-9]."
@@ -1106,6 +1122,9 @@ impl<'a> Builder<'a> {
             if !event.matches(on)? {
                 self.stack.pop();
                 return Ok(());
+            }
+            if matches!(event, Event::Schedule { .. }) {
+                self.plan.times = cron::lines(on)?.into_iter().map(Into::into).collect();
             }
             Fields::new()
         } else {

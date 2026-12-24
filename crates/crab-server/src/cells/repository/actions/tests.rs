@@ -75,6 +75,15 @@ jobs:
     steps: [{run: "echo ${{ github.event_name }}"}]
 "#;
 
+const TIMED: &str = r#"on:
+  schedule:
+    - cron: '* * * * *'
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps: [{run: "echo ${{ github.event.schedule }}"}]
+"#;
+
 const MANUAL: &str = r#"on: workflow_dispatch
 concurrency: {group: deploy, cancel-in-progress: true}
 jobs:
@@ -1250,7 +1259,11 @@ fn renewed(ctx: &mut Transaction<'_>) -> Result<()> {
     assert!(current.updates.is_some());
     for updates in [Some("f".repeat(64)), None] {
         let pushes = current.pushes.clone();
-        let unknown = push::Names { pushes, updates };
+        let unknown = push::Names {
+            pushes,
+            updates,
+            schedules: None,
+        };
         assert_eq!(named(ctx, &unknown)?, (false, false));
     }
     assert_eq!(named(ctx, &current)?, (true, true));
@@ -1554,6 +1567,66 @@ fn undecided(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     Ok(())
 }
 
+fn scheduled(ctx: &mut Transaction<'_>) -> Result<()> {
+    let next = |ctx: &Transaction<'_>| schedules::next(ctx).map(Option::unwrap);
+    let due = |ctx: &mut Transaction<'_>| -> Result<_> {
+        let wait = next(ctx)? - ctx.now_ms();
+        ctx.wait(wait);
+        let Some(push::Work::Schedule(due)) = schedules::due(ctx)? else {
+            panic!("expected a scheduled workflow")
+        };
+        Ok(*due)
+    };
+    schedules::approved(ctx)?;
+    let first = due(ctx)?;
+    let retry = due(ctx)?;
+    assert_eq!(first.binding, retry.binding);
+    let refusal = schedules::Refuse {
+        event: first.binding.submission,
+        commit: oid('a'),
+        reason: skips::Reason::Missing,
+    };
+    schedules::Refuse::execute(ctx, refusal)?;
+    assert_eq!(skips::List::execute(ctx, 1)?.len(), 1);
+    assert!(next(ctx)? >= ctx.now_ms() + 240_000);
+
+    let due = due(ctx)?;
+    assert_ne!(first.binding, due.binding);
+    let event = Event::Schedule {
+        cron: Some(due.line.clone()),
+    };
+    let intent = Intent {
+        schedule: Some(due.line),
+        short_queue: false,
+        short_source: false,
+        binding: due.binding.clone(),
+        generation: 1,
+        head: (BRANCH.into(), oid('a')),
+        paths: [PATH.into(), OTHER.into()].into(),
+        reference: due.reference,
+        path: due.path,
+        commit: oid('a'),
+        plan: fixture_event(TIMED, event).unwrap(),
+        revision: None,
+        full_name: NAME.into(),
+    };
+    let reserved = Reserve::execute(ctx, intent)?;
+    assert!(matches!(
+        reserved,
+        MutationResult::Success(Decision::Reserved(_))
+    ));
+    assert!(skips::List::execute(ctx, 1)?.is_empty());
+    assert!(!schedules::settle(ctx, due.binding.submission, None)?);
+    captures::age(ctx, due.binding.submission, 60_000)?;
+    assert!(check_due(ctx)?.scheduled);
+    assert!(settle(ctx, &due.binding, true)?);
+    let entry = Lookup::execute(ctx, due.binding.submission)?.unwrap();
+    assert_eq!(entry.run.trigger(), "schedule");
+    assert!(entry.run.enrollment.is_some());
+    assert!(entry.check.is_none());
+    Ok(())
+}
+
 fn request(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<Binding> {
     let binding = Binding {
         repository,
@@ -1563,6 +1636,7 @@ fn request(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<Binding> {
         fingerprint: "f".repeat(64),
     };
     let intent = Intent {
+        schedule: None,
         short_queue: false,
         short_source: false,
         binding: binding.clone(),
@@ -2007,6 +2081,7 @@ pub(in crate::cells::repository) enum Case {
     Deleted,
     Unregistered,
     Approved,
+    Scheduled,
     Renewed,
     Overflow,
     Unapproved,
@@ -2077,6 +2152,7 @@ impl Mutation for Exercise {
             Case::Deleted => deleted(ctx, repository)?,
             Case::Unregistered => unregistered(ctx, repository)?,
             Case::Approved => approved(ctx)?,
+            Case::Scheduled => scheduled(ctx)?,
             Case::Renewed => renewed(ctx)?,
             Case::Overflow => overflow(ctx, repository)?,
             Case::Unapproved => unapproved(ctx, repository)?,
@@ -2151,6 +2227,16 @@ async fn exercise(case: Case) {
     };
     // Two slots prove that a run waits for its group and not for capacity.
     let policies = paths.into_iter().map(|path| {
+        if matches!(case, Case::Scheduled) {
+            let plan = fixture_event(TIMED, Event::Schedule { cron: None }).unwrap();
+            return json!({
+                "repository":repository,"owner_epoch":1,"plan_digest":plan.digest().unwrap(),"slots":2,
+                "trusted_branch":{"reference":BRANCH,"path":path,"schedule":plan.times},
+                "image":format!("sha256:{}","5".repeat(64)),
+                "fence_image":format!("sha256:{}","6".repeat(64)),
+                "expires_ms":unix_now_ms().unwrap()+900_000
+            });
+        }
         json!({
             "repository":repository,"owner_epoch":1,"plan_digest":digest(on_pull(source)),"slots":2,
             "trusted_branch":{"reference":BRANCH,"path":path,"on_push":true,"on_pull_request":true,
@@ -2347,4 +2433,9 @@ async fn a_shared_decision_hands_over_the_event_of_each_branch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_serialized_leg_starts_after_the_previous_sandbox_is_gone() {
     exercise(Case::Legs).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schedule_retries_once_per_event_and_recovers_without_a_check() {
+    exercise(Case::Scheduled).await;
 }

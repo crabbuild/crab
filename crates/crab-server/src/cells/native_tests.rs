@@ -306,6 +306,7 @@ async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_a
     let source =
         "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo hi}]}}";
     let intent = || Intent {
+        schedule: None,
         short_queue: true,
         short_source: false,
         binding: binding.clone(),
@@ -470,6 +471,7 @@ async fn submit(
     use crate::cells::repository::actions::{Admit, Binding, Decision, Intent, Lookup};
     use std::time::Duration;
     let intent = Intent {
+        schedule: None,
         short_queue: false,
         short_source: false,
         binding: Binding {

@@ -725,6 +725,7 @@ Runtime outputs remain unknown until their producer settles.
 | --- | --- |
 | All | `event_name`, `ref`, `ref_name`, `ref_type`, `repository`, `repository_owner`, `run_attempt`, `run_id`, `sha`, `workflow`, `workspace`, and `full_name`, `name` and `owner.login` of `event.repository` |
 | Push | `event.ref`, `event.after`, and `event.before`, which is all zeros for a new branch |
+| Schedule | `event.schedule`, the exact UTC cron line that started this run |
 | Manual run | `event.ref`, and each input as text in `event.inputs` |
 | Pull request | `base_ref`, `head_ref`, `event.action`, `event.number`, and `number`, `base.ref`, `base.sha`, `base.repo.full_name`, `head.ref`, `head.sha`, `head.repo.full_name` and `head.repo.fork` of `event.pull_request` |
 | Merge group | `event.action`, and `base_ref`, `base_sha`, `head_ref` and `head_sha` of `event.merge_group` |
@@ -798,6 +799,37 @@ enables `pipefail` and skips startup profiles. Explicit `shell: sh` uses
 `if: runner.os == 'Windows'` can skip the step. The step fails if it does start.
 Changing directories leaves `GITHUB_WORKSPACE` unchanged.
 Artifact paths and `hashFiles` patterns still start at that root.
+
+### Scheduled runs
+
+Use five cron fields in UTC. This workflow runs at 05:30 Monday to Friday.
+
+```yaml
+on:
+  schedule:
+    - cron: '30 5 * * 1-5'
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ github.event.schedule }}"
+```
+
+1. Push the file to `.github/workflows/`. Choose **Schedule preview** under
+   **Workflow event**, then **Preview jobs**. The plan endpoint accepts
+   `{"event":"schedule"}` and returns the cron lines in `times`.
+2. Have an operator [sign the selected lines and plan](../CELLAR.md#actions-executor-enrollment).
+   Each line must match the file exactly. Weekdays run from Sunday (0) to
+   Saturday (6). Month and weekday names such as `JAN` and `MON` also work.
+3. At the next selected minute, open **Actions** and filter by **Schedule**.
+   Check the branch, commit and cron line in the run. A scheduled run uses
+   the tip of the approved branch and shares the cache of pushes under the
+   same approval. It publishes no commit check.
+
+Crab starts at most one event per line in five minutes. After downtime,
+one event covers missed times for that line. The repository alarm retries
+a pending event every 30 seconds for up to an hour, then logs a warning.
+See [skipped events](#find-out-why-no-run-started) for a rejected plan.
 
 ### Trusted branch pushes
 
@@ -1032,7 +1064,7 @@ retirement receipt, which can follow the job detail update.
 
 ### Find out why no run started
 
-Crab records a reason when a push or pull request covered by the signed
+Crab records a reason when a push, pull request or schedule covered by the signed
 approval starts no run. **Actions** shows recent ones above the run list to
 everyone who can read the repository. If the workflow is required, the pull
 request's merge panel also shows the reason.
@@ -1055,7 +1087,7 @@ the text can change.
 | `conflict` | The pull request conflicts with its base | Resolve the conflict and push |
 | `comparison` | The changed paths have no proven base or exceed the limits | Change fewer files at once or remove the path filters |
 | `merge_limit` | The test merge exceeds the read limits | Update the head branch from its base, or split the pull request |
-| `missing` | The pushed commit has no workflow at the approved path | Restore the file |
+| `missing` | The selected revision has no workflow at the approved path | Restore the file |
 | `queue_full` | The repository queue was full | Cancel or wait for queued runs, then update the branch or pull request |
 | `archived` | The repository is archived | Unarchive it, then push or reopen the pull request |
 
@@ -1066,7 +1098,8 @@ could not read, unless the branch has moved since. A push that replaced commits
 of the branch is not repeated. Push again to start its run.
 
 Crab keeps the last 50 pushes and the latest reason for up to 50 pull
-requests. The list leaves out events that a newer one replaced, forks, and
+requests. For schedules it keeps the latest refusal per workflow until the
+next capture. The list leaves out events that a newer one replaced, forks, and
 events without a signed approval. It also leaves out a push or file edit
 that Crab refused because the queue was full.
 
