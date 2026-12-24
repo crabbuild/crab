@@ -3631,7 +3631,7 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
     let run: crate::cells::actions::Run = serde_json::from_value(run).unwrap();
     let host = h.executor.clone().unwrap();
     assert!(host.installed(&run));
-    let policy = host.automatic_policy().unwrap();
+    let policy = &host.policies[&id];
     let approved = crate::cells::actions::Run {
         push: Some(crate::cells::repository::actions::push::Origin {
             plan: "e".repeat(64),

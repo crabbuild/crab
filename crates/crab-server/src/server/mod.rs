@@ -113,7 +113,9 @@ pub(crate) struct Server {
     pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
     pub(crate) oci_token_key: [u8; 32],
     pub(crate) pipelines: crate::api::Pipelines,
-    pub(crate) actions_policy: Option<crate::cells::repository::actions::push::Policy>,
+    /// What starts Actions runs of a repository without a request.
+    pub(crate) actions_policies:
+        std::collections::BTreeMap<uuid::Uuid, crate::cells::repository::actions::push::Policy>,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
     pub(crate) billing: Option<Arc<crate::billing::Billing>>,
@@ -188,7 +190,7 @@ impl Server {
             package_storage,
             oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
             pipelines: Default::default(),
-            actions_policy: None,
+            actions_policies: Default::default(),
             webhook_sender: None,
             email: None,
             billing: None,
@@ -788,10 +790,11 @@ async fn run(config: Config, role: Role) -> Result<()> {
         package_storage,
         oci_token_key,
         pipelines,
-        actions_policy: started
+        actions_policies: started
             .executor
             .as_ref()
-            .and_then(|host| host.automatic_policy()),
+            .map(|host| host.policies.clone())
+            .unwrap_or_default(),
         webhook_sender,
         email,
         billing,

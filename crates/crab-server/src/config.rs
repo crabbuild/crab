@@ -359,8 +359,7 @@ pub(crate) fn default_actions_slots() -> u8 {
 }
 
 impl ActionsExecutorConfig {
-    // One event charges a queue place for each workflow that it starts.
-    const MAX_APPROVALS: usize = 16;
+    const MAX_APPROVALS: usize = 64;
 
     pub(crate) fn valid_slots(&self) -> bool {
         (1..=crate::cells::actions::JOB_LIMIT).contains(&usize::from(self.slots))
@@ -854,7 +853,7 @@ fn validate_cells(
         }
         if !(1..=ActionsExecutorConfig::MAX_APPROVALS).contains(&executor.approvals.len()) {
             return Err(Error::Config(
-                "cells.actions_executor.approvals needs 1 to 16 signed approvals",
+                "cells.actions_executor.approvals needs 1 to 64 signed approvals",
             ));
         }
         // service_metadata emits lowercase hex (40 or 64 digits) or "unknown".

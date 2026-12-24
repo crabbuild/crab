@@ -1317,6 +1317,95 @@ jobs:
     stop(node.node).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_of_two_repositories_use_the_sandbox_of_a_server_in_turn() {
+    use super::repository::actions::{CancelRun, Entry, Lookup};
+    use ed25519_dalek::SigningKey;
+    use std::time::Duration;
+
+    let local = tempfile::tempdir().unwrap();
+    let repositories = [Uuid::now_v7(), Uuid::now_v7()];
+    let source = r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps: [{run: echo hi}]
+"#;
+    let plan = crate::actions::plan::fixture(source).unwrap();
+    let expires = unix_now_ms().unwrap() + 120_000;
+    let options = crate::tests::actions::signed(
+        local.path(),
+        &SigningKey::from_bytes(&[11; 32]),
+        &SigningKey::from_bytes(&[13; 32]),
+        repositories.map(|repository| {
+            serde_json::json!({
+                "repository":repository,"owner_epoch":1,"commit":"a".repeat(40),
+                "plan_digest":plan.digest().unwrap(),"image":format!("sha256:{}","5".repeat(64)),
+                "fence_image":format!("sha256:{}","6".repeat(64)),"expires_ms":expires
+            })
+        }),
+    );
+    let executor = Arc::new(enrollment::Enrollment::load(&options).await.unwrap());
+    let (observed, _witness) = tokio::sync::mpsc::channel(256);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node_with_application(
+        local.path(),
+        listener.local_addr().unwrap(),
+        watch_opens(executor.clone(), observed),
+    )
+    .await;
+    let client = &node.client;
+    let until = async |run: &super::actions::Run, ready: fn(&Entry) -> bool| {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let row = client
+                    .query::<Lookup>(run.key.repository, None, run.key.run)
+                    .await
+                    .unwrap()
+                    .output
+                    .unwrap();
+                if ready(&row) {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let claimed = |row: &Entry| !row.executing.is_empty();
+    let [first, second] = repositories;
+    client.initialize(first).await.unwrap();
+    let running = submit(client, first, source).await.run;
+    until(&running, claimed).await;
+    // The second repository knows only its own jobs, so it grants one too.
+    client.initialize(second).await.unwrap();
+    let waiting = submit(client, second, source).await.run;
+    let granted = until(&waiting, |row| row.grant_at.is_none()).await;
+    assert_eq!(granted.permitted, [0].into());
+
+    let cancel = CancelRun {
+        attempt: 1,
+        repository: first,
+        owner_epoch: 1,
+        run: running.key.run,
+    };
+    client
+        .command::<CancelRun>(first, identity(), cancel)
+        .await
+        .unwrap();
+    // The end of the first run wakes the second long before its own alarm.
+    let next = until(&waiting, claimed).await;
+    let ended = until(&running, |row| row.finished()).await;
+    let time = |row: &Entry, field: &str| {
+        let timing = serde_json::to_value(&row.timings[&0]).unwrap();
+        timing[field].as_i64().unwrap()
+    };
+    assert!(time(&next, "started_ms") >= time(&ended, "finished_ms"));
+    executor.closing.cancel();
+    stop(node.node).await;
+}
+
 #[tokio::test]
 async fn approvals_of_one_server_name_different_workflows_of_one_branch() {
     use crate::tests::actions::{approve, signed};
@@ -1339,7 +1428,7 @@ async fn approvals_of_one_server_name_different_workflows_of_one_branch() {
     let key = SigningKey::from_bytes(&[13; 32]);
     let options = signed(local.path(), &issuer, &key, policies);
     let host = enrollment::Enrollment::load(&options).await.unwrap();
-    let workflows = host.automatic_policy().unwrap().workflows;
+    let workflows = &host.policies[&repository].workflows;
     let paths: Vec<_> = workflows.iter().map(|w| w.path.as_str()).collect();
     assert_eq!(
         paths,
@@ -1347,13 +1436,12 @@ async fn approvals_of_one_server_name_different_workflows_of_one_branch() {
     );
     assert_ne!(workflows[0].enrollment, workflows[1].enrollment);
 
-    // Any other second approval could leave an event without a single answer.
+    // These could leave an event of the repository without a single answer.
     let second = &options.approvals[1];
     let original: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&second.policy).unwrap()).unwrap();
     for (pointer, value) in [
-        ("/repository", serde_json::json!(Uuid::now_v7())),
-        ("/owner_epoch", 2.into()),
+        ("/owner_epoch", serde_json::json!(2)),
         ("/trusted_branch/reference", "refs/heads/next".into()),
         ("/trusted_branch/path", ".github/workflows/ci.yml".into()),
     ] {
@@ -1363,13 +1451,27 @@ async fn approvals_of_one_server_name_different_workflows_of_one_branch() {
         let loaded = enrollment::Enrollment::load(&options).await;
         assert!(loaded.is_err(), "{pointer}");
     }
+    // Another repository has its own owner and trusted branch.
+    let other = Uuid::now_v7();
+    let mut elsewhere = original.clone();
+    elsewhere["repository"] = serde_json::json!(other);
+    elsewhere["owner_epoch"] = 2.into();
+    elsewhere["trusted_branch"]["reference"] = "refs/heads/next".into();
+    elsewhere["trusted_branch"]["path"] = ".github/workflows/ci.yml".into();
+    approve(second, &issuer, &elsewhere);
+    let host = enrollment::Enrollment::load(&options).await.unwrap();
+    let branch = |id| host.policies[&id].reference.as_str();
+    assert_eq!(
+        [branch(repository), branch(other)],
+        ["refs/heads/main", "refs/heads/next"]
+    );
     // Manual runs need a request, so they do not depend on the other approvals.
     let mut manual = original.clone();
     manual["trusted_branch"]["on_push"] = false.into();
     manual["trusted_branch"]["path"] = ".github/workflows/ci.yml".into();
     approve(second, &issuer, &manual);
     let host = enrollment::Enrollment::load(&options).await.unwrap();
-    assert_eq!(host.automatic_policy().unwrap().workflows.len(), 1);
+    assert_eq!(host.policies[&repository].workflows.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1503,7 +1605,7 @@ jobs:
     policy["trusted_branch"]["on_pull_request"] = true.into();
     let pull = load(&policy).await.unwrap();
     assert!(pull.approve(&row.run, now).is_none());
-    let updates = |host: enrollment::Enrollment| host.automatic_policy().unwrap().updates();
+    let updates = |host: enrollment::Enrollment| host.policies[&repository].updates();
     assert!(updates(pull).is_none());
     policy["trusted_branch"]["include_updates"] = true.into();
     assert!(updates(load(&policy).await.unwrap()).is_some());
@@ -1524,7 +1626,7 @@ jobs:
     assert!(load(&policy).await.is_err());
     policy["trusted_branch"]["merge_group_plan_digest"] = "8".repeat(64).into();
     let combined = load(&policy).await.unwrap();
-    let events = combined.automatic_policy().unwrap().workflows.remove(0);
+    let events = &combined.policies[&repository].workflows[0];
     assert!(
         events.on_push && events.on_pull_request && events.include_updates && events.merge_group
     );

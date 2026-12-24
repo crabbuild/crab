@@ -45,13 +45,10 @@ pub(super) async fn capture(
     updates: &[RefUpdate],
     plan: &str,
 ) -> Result<Option<Box<Push>>> {
-    let Some(policy) = &server.actions_policy else {
+    let Some(policy) = server.actions_policies.get(&repo.id) else {
         return Ok(None);
     };
-    if repo.id != policy.repository
-        || repo.ownership_epoch != policy.epoch
-        || principal.import_grant().is_some()
-    {
+    if repo.ownership_epoch != policy.epoch || principal.import_grant().is_some() {
         return Ok(None);
     }
     let Some(update) = updates
@@ -158,11 +155,10 @@ pub(super) fn changes(
     view: &CapsuleRepositoryView,
     updates: &[RefUpdate],
 ) -> Option<Changes> {
-    let branch = server.actions_policy.as_ref().filter(|policy| {
-        policy.repository == repo.id
-            && policy.epoch == repo.ownership_epoch
-            && policy.reference == view.head()
-    })?;
+    let branch = server
+        .actions_policies
+        .get(&repo.id)
+        .filter(|policy| policy.epoch == repo.ownership_epoch && policy.reference == view.head())?;
     let enrollment = branch.updates()?;
     let mut heads = BTreeMap::new();
     for update in updates
@@ -215,10 +211,8 @@ pub(super) fn relied_on<'a>(
     held: &[String],
     updates: &'a [RefUpdate],
 ) -> Vec<&'a RefUpdate> {
-    let trusted = server.actions_policy.as_ref();
-    let trusted = trusted.filter(|policy| {
-        policy.repository == repo.id && policy.workflows.iter().any(|w| w.on_push)
-    });
+    let trusted = server.actions_policies.get(&repo.id);
+    let trusted = trusted.filter(|policy| policy.workflows.iter().any(|w| w.on_push));
     updates
         .iter()
         .filter(|update| {

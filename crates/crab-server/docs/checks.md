@@ -2413,7 +2413,7 @@ for a protected branch.
 ## Require a Crab Actions workflow
 
 This development profile supports up to 16 signed workflows on the
-default branch. Enable [PR updates](#pull-request-openings) only when
+default branch of a repository. Enable [PR updates](#pull-request-openings) only when
 every same-repository branch writer is trusted. Forks, other target
 branches and manually prepared candidates cannot satisfy this requirement.
 For a merge queue, also [enroll the queue plan](#test-a-merge-queue-candidate-with-crab-actions).

@@ -16,15 +16,21 @@ use crate::{
 };
 use crab_remote_git::{OperationKind, RepositoryOptions};
 use futures_util::{StreamExt, stream};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub(crate) async fn run(
     server: Arc<Server>,
     mut work: tokio::sync::mpsc::Receiver<Work>,
 ) -> crate::Result<()> {
-    let policy = server.actions_policy.as_ref();
-    let mut unreported = policy.and_then(|p| Some((p.repository, p.updates()?)));
+    let policies = server.actions_policies.values();
+    let mut unreported: VecDeque<_> = policies
+        .filter_map(|p| Some((p.repository, p.updates()?)))
+        .collect();
     let mut retry = tokio::time::interval(Duration::from_secs(30));
     // This loop has one event at a time, so events take no maintenance permit.
     // The indexing that follows their own push can hold every permit.
@@ -32,13 +38,17 @@ pub(crate) async fn run(
         let item = tokio::select! {
             biased;
             _ = server.cancellation.cancelled() => return Ok(()),
-            _ = retry.tick(), if unreported.is_some() => {
-                if let Some((repository, approvals)) = &unreported {
-                    match approve(&server, *repository, approvals.clone()).await {
-                        Ok(true) => unreported = None,
+            _ = retry.tick(), if !unreported.is_empty() => {
+                if let Some((repository, approvals)) = unreported.pop_front() {
+                    match approve(&server, repository, approvals.clone()).await {
+                        Ok(true) => {
+                            retry.reset_immediately();
+                            continue;
+                        }
                         Ok(false) => tracing::warn!(%repository, "another server still uses other Actions approvals"),
                         Err(error) => tracing::warn!(%repository, ?error, "Actions approval report pending"),
                     }
+                    unreported.push_back((repository, approvals));
                 }
                 continue;
             }

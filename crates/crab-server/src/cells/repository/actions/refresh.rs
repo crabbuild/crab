@@ -195,8 +195,8 @@ impl Mutation for Approved {
     type Output = bool;
 
     fn execute(ctx: &mut Transaction<'_>, enrollment: String) -> Result<MutationResult<bool>> {
-        let host = ctx.executor.and_then(|h| h.automatic_policy());
-        let same = host.and_then(|p| p.updates()).as_ref() == Some(&enrollment);
+        let updates = pull::configured(ctx)?.and_then(|p| p.updates());
+        let same = updates.as_ref() == Some(&enrollment);
         if same && ctx.document::<String>(APPROVAL)?.as_ref() != Some(&enrollment) {
             sweep(ctx, Uuid::now_v7())?;
         }

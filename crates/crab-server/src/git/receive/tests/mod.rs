@@ -147,12 +147,13 @@ async fn a_push_publishes_while_a_full_server_makes_room_for_other_cells() {
     let state = Arc::get_mut(&mut server).unwrap();
     state.route_test_repository_owners(owner.node);
     // The Repository Cell decides the pushes of a server that has approvals.
-    state.actions_policy = Some(Policy {
+    let policy = Policy {
         repository: Uuid::nil(),
         epoch: 0,
         reference: String::new(),
         workflows: Vec::new(),
-    });
+    };
+    state.actions_policies = [(policy.repository, policy)].into();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/team/repo.git", listener.local_addr().unwrap());
     let http = tokio::spawn(axum::serve(listener, router(server.clone())).into_future());

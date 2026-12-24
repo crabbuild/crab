@@ -9,7 +9,10 @@ use super::{
 use crate::actions::plan::{Admission, Change, Instruction, Job, Outcome, Plan, conclusion};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 use uuid::Uuid;
 
 pub(in crate::cells) const CLASS: &str = "ActionRun";
@@ -330,6 +333,23 @@ pub(super) fn revoked_opening(ctx: &Transaction<'_>, job: usize) -> Result<Optio
     ctx.document(&opening_key(job))
 }
 
+/// Another run has given up a sandbox, so this one looks for its turn.
+pub(super) struct Wake;
+
+impl Mutation for Wake {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 4;
+    type Input = Key;
+    type Output = ();
+
+    fn execute(ctx: &mut Transaction<'_>, _: Key) -> Result<MutationResult<()>> {
+        if ctx.document::<Terminal>(RESULT)?.is_none() {
+            ctx.set_alarm(Some(ctx.now_ms()))?;
+        }
+        Ok(MutationResult::Success(()))
+    }
+}
+
 impl Mutation for Grant {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 3;
@@ -524,6 +544,7 @@ pub(super) fn write(
         Start::ID if input["run"]["key"] == target => invoke_mutation::<Start>(ctx, input),
         Apply::ID if input["run"]["key"] == target => invoke_mutation::<Apply>(ctx, input),
         Grant::ID if input["run"]["key"] == target => invoke_mutation::<Grant>(ctx, input),
+        Wake::ID if input == target => invoke_mutation::<Wake>(ctx, input),
         _ => Err(Error::Invalid("Invalid ActionRun target")),
     }
 }
@@ -710,6 +731,27 @@ pub(super) enum Work {
     Finish(Run, String),
 }
 
+// The held jobs that have a sandbox or can start one now. A job that waits has
+// claimed nothing, so its time limit has not started either.
+fn in_turn(
+    ctx: &Transaction<'_>,
+    run: &Run,
+    held: &BTreeSet<usize>,
+    retiring: Option<&BTreeSet<usize>>,
+) -> Result<BTreeSet<usize>> {
+    // Dispatch ends a run that no approval covers any more, so it needs no turn.
+    let host = ctx.executor.filter(|h| !h.revoked(run, ctx.now_ms()));
+    let Some(host) = host else {
+        return Ok(held.clone());
+    };
+    let mut jobs = BTreeMap::new();
+    for &job in held.iter().chain(retiring.into_iter().flatten()) {
+        let opened = ctx.document::<String>(&opening_key(job))?.is_some();
+        jobs.insert(job, opened);
+    }
+    Ok(&host.turns.ask(run.key, &jobs, Instant::now()) & held)
+}
+
 // All outcomes retain their retry until the Repository releases the slot.
 pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
     let run = ctx.document::<Run>(STATE)?.ok_or(Error::NotInitialized)?;
@@ -734,25 +776,31 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
             if held.len() > JOB_LIMIT {
                 return Err(Error::RequestConflict);
             }
+            let ready = in_turn(ctx, &run, &held, retiring.as_ref())?;
             // Alternate retirement with the whole dispatch batch. Persist the
             // turn before I/O so a failed retirement cannot starve renewals.
-            let dispatch = if !held.is_empty() && retiring.is_some() {
+            let dispatch = if !ready.is_empty() && retiring.is_some() {
                 let turn = ctx.document::<usize>(DISPATCH_CURSOR)?.unwrap_or(0) % 2;
                 ctx.put_document(DISPATCH_CURSOR, &(1 - turn))?;
                 turn == 0
             } else {
-                !held.is_empty()
+                !ready.is_empty()
             };
             if dispatch {
                 ctx.set_alarm(Some(expires.min(ctx.now_ms() + TURN_MS)))?;
-                return Ok(Some(Work::Dispatch(run, held)));
+                return Ok(Some(Work::Dispatch(run, ready)));
             }
             if let Some(jobs) = retiring {
-                let retry = if held.is_empty() { 30_000 } else { TURN_MS };
+                let retry = if ready.is_empty() { 30_000 } else { TURN_MS };
                 ctx.set_alarm(Some(expires.min(ctx.now_ms() + retry)))?;
                 return Ok(Some(Work::Retire(run, jobs)));
             }
-            ctx.set_alarm(Some(expires))?;
+            let wait = if held.is_empty() {
+                expires
+            } else {
+                expires.min(ctx.now_ms() + super::turns::WAIT_MS)
+            };
+            ctx.set_alarm(Some(wait))?;
             return Ok(None);
         }
         None => {

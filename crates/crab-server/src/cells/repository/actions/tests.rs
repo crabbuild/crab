@@ -228,7 +228,8 @@ fn publish(
 }
 
 fn approval(ctx: &Transaction<'_>) -> push::Policy {
-    ctx.executor.unwrap().automatic_policy().unwrap()
+    let mut policies = ctx.executor.unwrap().policies.values();
+    policies.next().unwrap().clone()
 }
 
 fn updated(ctx: &Transaction<'_>, repository: Uuid, commit: String) -> push::Push {

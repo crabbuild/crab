@@ -11,7 +11,15 @@ use cellar::sdk::{Application, DeploymentGraph, ExternalNodeServices};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use uuid::Uuid;
+
+/// One event charges a queue place for each workflow that it starts, and a
+/// branch rule can require as many of them.
+const MAX_WORKFLOWS: usize = 16;
 
 // The scheduler and the local Cellar resource profile share this bound.
 // Retained output keeps a slot occupied through confirmed retirement.
@@ -38,7 +46,7 @@ struct Approval {
     log_lines: Vec<String>,
     #[serde(default)]
     log_text: bool,
-    repository: uuid::Uuid,
+    repository: Uuid,
     owner_epoch: u32,
     commit: Option<String>,
     trusted_branch: Option<TrustedBranch>,
@@ -229,16 +237,51 @@ async fn signed(
     Ok((bytes, key))
 }
 
-// Publications match one trusted branch. Each of its events must find a single
-// approval for a workflow, so that a run has only one plan to match.
+// Publications match one trusted branch of a repository. Each of its events must
+// find a single approval for a workflow, so that a run has only one plan to match.
 fn compatible(approvals: &[Approval]) -> bool {
-    let owner = |a: &Approval| (a.repository, a.owner_epoch);
-    let automatic: Vec<_> = approvals.iter().filter_map(Approval::automatic).collect();
-    let paths: BTreeSet<_> = automatic.iter().map(|branch| &branch.path).collect();
-    let references: BTreeSet<_> = automatic.iter().map(|branch| &branch.reference).collect();
-    approvals.windows(2).all(|a| owner(&a[0]) == owner(&a[1]))
-        && references.len() <= 1
-        && paths.len() == automatic.len()
+    let mut repositories: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for approval in approvals {
+        let group = repositories.entry(approval.repository);
+        group.or_default().push(approval);
+    }
+    repositories.values().all(|approvals| {
+        let owners: BTreeSet<_> = approvals.iter().map(|a| a.owner_epoch).collect();
+        let automatic: Vec<_> = approvals.iter().filter_map(|a| a.automatic()).collect();
+        let paths: BTreeSet<_> = automatic.iter().map(|branch| &branch.path).collect();
+        let references: BTreeSet<_> = automatic.iter().map(|branch| &branch.reference).collect();
+        approvals.len() <= MAX_WORKFLOWS
+            && owners.len() == 1
+            && references.len() <= 1
+            && paths.len() == automatic.len()
+    })
+}
+
+fn policies(approvals: &[Approval]) -> BTreeMap<Uuid, Policy> {
+    let mut policies = BTreeMap::new();
+    for approval in approvals {
+        let Some(branch) = approval.automatic() else {
+            continue;
+        };
+        let policy = policies
+            .entry(approval.repository)
+            .or_insert_with(|| Policy {
+                repository: approval.repository,
+                epoch: approval.owner_epoch,
+                reference: branch.reference.clone(),
+                workflows: Vec::new(),
+            });
+        policy.workflows.push(Workflow {
+            path: branch.path.clone(),
+            enrollment: approval.digest.clone(),
+            on_push: branch.on_push,
+            on_pull_request: branch.on_pull_request,
+            include_updates: branch.include_updates,
+            merge_group: branch.merge_group_plan_digest.is_some(),
+            expires_ms: approval.expires_ms,
+        });
+    }
+    policies
 }
 
 pub(crate) struct Enrollment {
@@ -246,7 +289,11 @@ pub(crate) struct Enrollment {
     // both alive during shutdown. Until installation checkout fails closed.
     pub server: std::sync::OnceLock<std::sync::Weak<crate::server::Server>>,
     approvals: Vec<Approval>,
+    /// What starts runs of a repository without a request.
+    pub policies: BTreeMap<Uuid, Policy>,
     slots: u8,
+    /// Every repository can use all slots, so their runs take turns.
+    pub turns: super::turns::Turns,
     executor: String,
     image: String,
     fence_image: String,
@@ -329,41 +376,20 @@ impl Enrollment {
         }
         if approvals.is_empty() || !compatible(&approvals) {
             return Err(Error::Invalid(
-                "Actions approvals must name one repository and owner, one trusted branch, and each automatic workflow once",
+                "Actions approvals of a repository must name one owner and trusted branch, at most 16 workflows, and each automatic workflow once",
             ));
         }
         Ok(Self {
             server: Default::default(),
+            policies: policies(&approvals),
             approvals,
             slots: config.slots,
+            turns: super::turns::Turns::new(config.slots),
             executor,
             image: catalog.image,
             fence_image: catalog.fence_image,
             key,
             closing: Default::default(),
-        })
-    }
-
-    pub fn automatic_policy(&self) -> Option<Policy> {
-        let mut approvals = self.approvals.iter();
-        let (approval, branch) = approvals.find_map(|a| Some((a, a.automatic()?)))?;
-        let workflows = self.approvals.iter().filter_map(|approval| {
-            let branch = approval.automatic()?;
-            Some(Workflow {
-                path: branch.path.clone(),
-                enrollment: approval.digest.clone(),
-                on_push: branch.on_push,
-                on_pull_request: branch.on_pull_request,
-                include_updates: branch.include_updates,
-                merge_group: branch.merge_group_plan_digest.is_some(),
-                expires_ms: approval.expires_ms,
-            })
-        });
-        Some(Policy {
-            repository: approval.repository,
-            epoch: approval.owner_epoch,
-            reference: branch.reference.clone(),
-            workflows: workflows.collect(),
         })
     }
 

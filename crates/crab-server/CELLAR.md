@@ -239,9 +239,9 @@ Keep the engine socket off the remote API host and out of every job.
 ### Actions executor enrollment
 
 Omit `cells.actions_executor` to disable execution. The first profile is
-for operator-reviewed, non-secret jobs on dedicated Linux hosts. A server
-runs up to 16 approved workflows of one repository. Each workflow needs a
-signed approval of its own.
+for operator-reviewed, non-secret jobs on dedicated Linux hosts. Each
+workflow needs a signed approval of its own. A server accepts up to 64
+approvals, at most 16 of them for the same repository.
 
 Build every participating server and runner from the same trusted
 revision. After [building the UI](README.md#from-source), run from a
@@ -431,6 +431,15 @@ Enrollment rejects a mismatch. Each slot reserves one `compute-2` sandbox.
 | --- | --- | --- | --- | --- |
 | 1 | 2 | 4 GiB | 6,400 MiB | 25 |
 | 2 | 4 | 8 GiB | 11,520 MiB | 27 |
+
+All repositories of a server share its slots. A job that finds none free
+waits, and its time limit starts only when it gets one. The next free slot
+goes to the job that has waited longest. A run still ends if it cannot start
+within an hour.
+
+With remote placement, each API peer runs at most `slots` jobs at a time and
+knows only its own. If two API peers share one runner, a job can fail because
+the runner has no capacity.
 
 A run and its job each take one resident Cell and keep it until the job
 ends. Repositories that receive a push keep up to a quarter of all Cells

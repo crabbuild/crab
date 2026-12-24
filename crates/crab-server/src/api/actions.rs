@@ -149,9 +149,9 @@ async fn inspect(
         let pull_request_workflows = if selected.is_none()
             && principal.can_admin(repo.id)
             && server
-                .actions_policy
-                .as_ref()
-                .is_some_and(|p| p.repository == repo.id && p.updates().is_some())
+                .actions_policies
+                .get(&repo.id)
+                .is_some_and(|policy| policy.updates().is_some())
             && let (Some(head), Some(oid)) = (git.refs().head.as_ref(), &commit)
         {
             let cell = app::repository_cell(server, &repo)?;

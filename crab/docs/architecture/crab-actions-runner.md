@@ -2435,9 +2435,18 @@ For each workflow the operator pins one repository, ownership epoch, expanded
 plan and executor identity to two immutable image IDs using a signed policy.
 The source scope selects one commit or one exact trusted branch and workflow
 path. The latter trusts scripts and other source changes across commits.
-A server accepts up to 16 of these policies for one repository and at most one
-trusted branch. Each run and its sandboxes name the digest of their policy, so
-replacing one policy leaves the runs of the others alone.
+A server accepts up to 64 of these policies, at most 16 of them for the same
+repository. All policies of a repository name the same trusted branch. Each run
+and its sandboxes name the digest of their policy, so replacing one policy
+leaves the runs of the others alone.
+
+A Repository Cell grants as many jobs as the server has slots and knows nothing
+of the other repositories. The server therefore keeps the granted jobs of all
+its repositories in one queue in memory. Only a job at its turn claims a
+sandbox. A waiting job has no claim, lease or time limit. When a sandbox is
+gone, the server wakes the next run. If that fails or the server restarts, a
+waiting run asks again within a minute.
+
 Each run still uses the immutable commit captured at admission. A manual
 preview on the default branch returns the plan digest without queueing work.
 A grant wakes the parent. The Repository acknowledges the claim before the

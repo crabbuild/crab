@@ -795,8 +795,11 @@ impl Harness {
             .unwrap();
         // Match the deployed catalog boundary before exposing the ready repository.
         catalog.mark_cell_ready(repository.id).await.unwrap();
-        let actions_policy = executor.as_ref().and_then(|host| host.automatic_policy());
-        let owner_node = if billing.is_some() || actions_policy.is_some() {
+        let actions_policies = executor
+            .as_ref()
+            .map(|host| host.policies.clone())
+            .unwrap_or_default();
+        let owner_node = if billing.is_some() || !actions_policies.is_empty() {
             Some(client.repository_owner(repository.id).await.unwrap().node)
         } else {
             None
@@ -847,7 +850,7 @@ impl Harness {
             server.auth = auth;
             server.s3 = s3;
             server.billing = billing;
-            server.actions_policy = actions_policy;
+            server.actions_policies = actions_policies;
             if let Some(node) = owner_node {
                 // The billing fixture must take the same owner admission and
                 // publication fence as a managed write in a deployed server.

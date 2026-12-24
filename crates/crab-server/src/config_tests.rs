@@ -54,11 +54,11 @@ fn actions_slots_stay_within_repository_capacity() {
 }
 
 #[test]
-fn a_server_needs_one_to_sixteen_approvals() {
+fn a_server_needs_one_to_sixty_four_approvals() {
     let mut config = local_config("s3://bucket/repositories");
     let listen = config.management_listen;
     let executor: ActionsExecutorConfig = toml::from_str(ENROLLMENT).unwrap();
-    for (count, valid) in [(0, false), (1, true), (16, true), (17, false)] {
+    for (count, valid) in [(0, false), (1, true), (64, true), (65, false)] {
         config.cells.actions_executor = Some(ActionsExecutorConfig {
             approvals: vec![executor.approvals[0].clone(); count],
             ..executor.clone()

@@ -107,20 +107,29 @@ fn wake(at: i64, id: Uuid) -> String {
     format!("{WAKE}{at:016x}/{id}")
 }
 
-pub(super) fn policy(ctx: &Transaction<'_>) -> Result<Option<Policy>> {
-    let Some(policy) = ctx.executor.and_then(|h| h.automatic_policy()) else {
+/// What the approvals of this server start in this repository.
+pub(super) fn configured(ctx: &Transaction<'_>) -> Result<Option<Policy>> {
+    let Some(host) = ctx.executor.filter(|host| !host.policies.is_empty()) else {
         return Ok(None);
     };
-    let local = ctx
-        .query(
-            "SELECT repository_uuid FROM repository_identity WHERE singleton=1",
-            &[],
-        )?
-        .rows
-        == [vec![SqlValue::Blob(policy.repository.as_bytes().to_vec())]];
+    let identity = ctx.query(
+        "SELECT repository_uuid FROM repository_identity WHERE singleton=1",
+        &[],
+    )?;
+    let Some([SqlValue::Blob(id)]) = identity.rows.first().map(Vec::as_slice) else {
+        return Err(Error::NotInitialized);
+    };
+    let repository = Uuid::from_slice(id).map_err(Error::sdk)?;
+    Ok(host.policies.get(&repository).cloned())
+}
+
+pub(super) fn policy(ctx: &Transaction<'_>) -> Result<Option<Policy>> {
+    let Some(policy) = configured(ctx)? else {
+        return Ok(None);
+    };
     // An approval names one owner. It reserves nothing for the next one.
     let owned = state(ctx)?.is_none_or(|ledger| ledger.epoch() <= policy.epoch);
-    Ok((local && owned).then_some(policy))
+    Ok(owned.then_some(policy))
 }
 
 pub(in crate::cells::repository) fn changed(

@@ -58,7 +58,7 @@ impl Push {
     }
 }
 
-/// What the approvals of a server start without a request.
+/// What the approvals of a repository start without a request.
 #[derive(Clone)]
 pub(crate) struct Policy {
     pub repository: Uuid,
@@ -100,11 +100,11 @@ impl Policy {
 /// The workflows of an event that the owner of this Cell may start now. An
 /// approval names its repository, owner and branch, so its digest is enough.
 pub(super) fn approved(ctx: &Transaction<'_>, workflows: &Workflows) -> Workflows {
-    let policy = ctx.executor.and_then(|host| host.automatic_policy());
+    let policies = ctx.executor.into_iter().flat_map(|h| h.policies.values());
     let current = |w: &Workflow| workflows.get(&w.path) == Some(&w.enrollment);
-    policy
-        .map(|policy| policy.select(ctx.now_ms(), current))
-        .unwrap_or_default()
+    policies
+        .flat_map(|policy| policy.select(ctx.now_ms(), current))
+        .collect()
 }
 
 pub(super) fn key(id: Uuid) -> String {

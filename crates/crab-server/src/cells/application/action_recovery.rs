@@ -137,10 +137,15 @@ fn stay_loaded(context: &Context, cell: &ApplicationCell, running: bool) -> Resu
 
 pub(super) async fn run(context: &Context, cell: &ApplicationCell) -> Result<()> {
     let (opening, host) = (&cell.opening[..], cell.owner.as_deref());
+    let executor = host.and_then(|h| h.executor.as_deref());
     let storage = context.storage().map_err(Error::sdk)?;
     let now = unix_now_ms()?;
     let work = storage
-        .transaction_sync(|s| Ok(actions::due(&Transaction::alarm(s, now))?))
+        .transaction_sync(|s| {
+            let mut ctx = Transaction::alarm(s, now);
+            ctx.executor = executor;
+            Ok(actions::due(&ctx)?)
+        })
         .map_err(Error::sdk)?;
     // Siblings of a retiring job can still run.
     if !matches!(work, Some(actions::Work::Retire(..))) {
@@ -182,7 +187,7 @@ pub(super) async fn run(context: &Context, cell: &ApplicationCell) -> Result<()>
         }
         actions::Work::Dispatch(run, jobs) => {
             storage.sync().await.map_err(Error::sdk)?;
-            if let Some(executor) = host.and_then(|h| h.executor.as_deref()) {
+            if let Some(executor) = executor {
                 if executor.revoked(run, now) {
                     // Its granted jobs would keep their slots until the run
                     // deadline. The next alarm retires what is running.
@@ -215,6 +220,11 @@ pub(super) async fn run(context: &Context, cell: &ApplicationCell) -> Result<()>
         tracing::warn!(run=%run.key.run, ?error, "Actions executor retirement pending");
         return Ok(());
     }
+    if let Some(executor) = executor {
+        for next in executor.turns.leave(run.key, jobs) {
+            wake(context, next).await;
+        }
+    }
     if let Some(jobs) = jobs {
         return storage
             .transaction_sync(|s| Ok(actions::retired(&Transaction::alarm(s, now), jobs, run)?))
@@ -237,6 +247,19 @@ pub(super) async fn run(context: &Context, cell: &ApplicationCell) -> Result<()>
     storage
         .transaction_sync(|s| Ok(actions::delivered(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)
+}
+
+// The run can belong to any repository and its server can be gone. It looks for
+// its turn on its own later, so do not keep the siblings of this job waiting.
+async fn wake(context: &Context, run: actions::Key) {
+    let target = Address::ActionRun(run);
+    let woken = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        command_from_alarm::<actions::Wake>(context, target, run),
+    );
+    if !matches!(woken.await, Ok(Ok(()))) {
+        tracing::warn!(run=%run.run, "Actions run waits for its next alarm");
+    }
 }
 
 // Only the original ActionRun has provider authority over its catalog.
