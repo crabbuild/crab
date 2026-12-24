@@ -60,10 +60,13 @@ export class GitWorkspace {
       GIT_COMMITTER_NAME: "Crab Desktop", GIT_COMMITTER_EMAIL: "desktop@crab.invalid" });
     for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete env[name];
     if (index) env.GIT_INDEX_FILE = index;
+    const started = Date.now();
+    console.error(`DIAG git start ${args.slice(0, 3).join(" ")}`);
     return new Promise((resolve, reject) => {
       const child = execFile("git", ["--literal-pathspecs", ...args], {
         cwd: this.cwd, env, encoding: "buffer", timeout: 60_000, maxBuffer: 16 * 1024 ** 2, windowsHide: true,
       }, (error, stdout, stderr) => {
+        console.error(`DIAG git end ${args.slice(0, 3).join(" ")} ${Date.now() - started}ms ${error ? "failed " + stderr.toString().slice(0, 200) : "ok"}`);
         if (error) reject(Object.assign(new Error(stderr.toString().trim() || error.message), { code: error.code }));
         else resolve(stdout);
       });

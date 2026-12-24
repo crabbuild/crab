@@ -48,6 +48,7 @@ export class LocalProvider extends BaseProvider {
 
   async request(method: string, params: Record<string, unknown>): Promise<unknown> {
     const started = Date.now();
+    if (/^(workspace_|git_|conflict_|open_local)/.test(method)) console.error(`DIAG service ${method} start`);
     try {
       const value = await this.requestLogged(method, params);
       if (method.startsWith("workspace_") || method.startsWith("git_")) console.error(`DIAG service ${method} ok ${Date.now() - started}ms`);

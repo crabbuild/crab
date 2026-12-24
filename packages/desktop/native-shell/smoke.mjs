@@ -445,6 +445,7 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
     console.log("DIAG dialog=" + (await page.getByRole("dialog").allInnerTexts()).join(" | ").replaceAll("\n", " ").slice(0, 1500));
     console.log("DIAG head=" + git("log", "--oneline", "-3").replaceAll("\n", " / "));
     console.log("DIAG status=" + git("status", "--short", "--branch").replaceAll("\n", " / "));
+    for (const line of execFileSync("ps", ["-eo", "pid,ppid,etime,stat,args"], { encoding: "utf8" }).split("\n").filter(line => /git|crab|agent|filter/.test(line)).slice(0, 40)) console.log("DIAG ps " + line.slice(0, 220));
     console.log("DIAG body=" + (await page.locator("body").innerText()).replaceAll("\n", " ").slice(0, 1500));
     throw error;
   }
