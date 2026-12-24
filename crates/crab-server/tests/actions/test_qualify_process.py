@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 import qualify_api
 import qualify_renewal
 from qualify_process import (
-    check_rerun, idle_networks, ingress_failures, interrupted_children, main, object_status, options,
+    check_rerun, ended, idle_networks, ingress_failures, interrupted_children, main, object_status, options,
     partition_jobs, peer_config, qualify, running_jobs, runsc_available, terminal, verified_starts,
     wait_for_exit, wait_stopped,
 )
@@ -160,6 +160,21 @@ class ProcessEvidence(unittest.TestCase):
             self.assertEqual(terminal(lambda _: next(views), "run", 120), released)
         with self.assertRaises(KeyError):
             terminal(lambda _: {"status": "cancelled"}, "run", 120)
+
+    def test_a_lost_job_must_give_its_reason_and_a_cancellation_stays_cancelled(self):
+        def view(status, reason=""):
+            page = {"eof": True, "step": {"stderr": {"lines": ["redacted", reason]}}}
+            detail = {"status": status, "executor_jobs": [], "artifacts": [],
+                      "jobs": [{"id": "build[0]", "state": status}, {"id": "check[0]", "state": "skipped"}]}
+            return lambda path: page if "/jobs/build%5B0%5D/logs?cursor=0" in path else detail
+        with patch("sys.stdout", io.StringIO()):
+            ended(view("failure", "Error: The sandbox stopped before this step finished."), "run")
+            ended(view("cancelled"), "run")
+            ended(view("cancelled"), "run", cancelled=True)
+            for request, cancelled in ((view("failure", "no reason"), False), (view("success"), False),
+                                       (view("failure", "Error: lost"), True)):
+                with self.assertRaises(AssertionError):
+                    ended(request, "run", cancelled)
 
     def test_timeout_reports_only_the_outstanding_claim_count(self):
         view = {"status": "queued", "executor_jobs": ["private"]}

@@ -2602,6 +2602,16 @@ The selected trees must be installed once. Later replacements and
 [whiteouts](https://github.com/opencontainers/image-spec/blob/v1.1.0/layer.md#whiteouts)
 that hide them fail verification.
 
+Export each image as one OCI manifest. The tool refuses Docker media types,
+and attestations would add an index. Run this in the build context of the
+image on a daemon with BuildKit.
+
+```sh
+docker build --pull=false --network=none --provenance=false --sbom=false \
+  --output type=image,name=crab-actions-runner,oci-mediatypes=true,unpack=true .
+docker save crab-actions-runner -o "$media/runner.tar"
+```
+
 On an offline release host, select reviewed manifest digests and an
 expiry in Unix seconds. Set both IDs from the release host's immutable
 image records. Docker can use the platform manifest digest or the config
@@ -2903,7 +2913,8 @@ verifies the downloaded artifact. Expect three distinct sandbox starts
 and eight log pages, with no extra starts on replay.
 Combine `--parallel --worker-loss` to kill the server while both commands
 are active. Both children must stop within the same ten-second window
-before restart. Replay must return the original cancelled attempt.
+before restart. Replay must return the original attempt, which has
+[ended](#runtime-outage-and-worker-loss) without artifacts.
 The fresh run must exercise both slots again, for five distinct starts
 across the two attempts.
 
@@ -3583,8 +3594,14 @@ trial. Changing the runtime registration affects every job on the VM.
 | --- | --- |
 | `--runtime-outage recover` | One claim stays queued across dispatch alarms. Restoration lets the same attempt complete. |
 | `--runtime-outage cancel` | HTTP cancellation releases the claim during the outage. A fresh submission uses the slot after restoration. |
-| `--runtime-outage expire` | With no renewal the original 60-second lease expires. The cancelled run leaves no artifact and a fresh submission succeeds. |
+| `--runtime-outage expire` | The server does not renew the original 60-second lease. The job fails shortly before it ends, and its log says that there was no capacity. A fresh submission succeeds. |
 | `--worker-loss` | The probe kills its own serving process during a persistent sandbox command. Its guard stops the child before restart. Replay returns the same interrupted run and a new submission completes. |
+
+A job that loses its sandbox ends in one of two ways. A server that is
+back before the lease of the job ends fails it, and the last line of the
+job's log gives the reason. Otherwise the lease ends first and the job is
+cancelled. The probe accepts both and prints the reason. Results from
+before 2026-12-23 show only cancelled runs.
 
 The host uses three local Docker reads per start attempt for daemon
 capacity and the two signed image IDs. These add no object-store requests
@@ -3664,7 +3681,7 @@ PID under that same parent after reconnect. The probe never starts a
 replacement itself during this recovery.
 
 In all trials, expect the original submission to replay as the same
-run, now cancelled without artifacts or a claim. A new run must launch
+run, now ended without artifacts or a claim. A new run must launch
 two jobs (three with `--parallel`) and replay the same ZIP after restart.
 Destroy the VM and bucket after inspection. The reboot trial retains
 private state even on success.
@@ -3725,7 +3742,7 @@ signed request in memory until takeover.
    different generation to acquire the same lease object with the same
    `If-Match` value. It then delivers the original request. Only HTTP 412
    proves that RustFS refused the old renewal.
-3. The interrupted submission must replay as cancelled. During the next
+3. The interrupted submission must replay as ended. During the next
    run the proxy drops one successful lease PUT response. Require a GET
    of the exact committed bytes, followed by a successful renewal using
    that version's ETag in the same generation. The child PID must stay
@@ -3785,7 +3802,7 @@ the same logical node identity could run work concurrently.
    under a different logical peer. Both modes require a new boot and
    daemon, disjoint network IDs, no containers or volumes and a previously
    absent Cellar directory.
-5. Expect the original cancelled run without an artifact or a claim.
+5. Expect the original run to have ended without an artifact or a claim.
    Require zero sandbox starts before the fresh dispatch. A fresh
    submission must complete two jobs (three with `--parallel`) and replay
    the ZIP after restart. Dispose of both private trial directories and
@@ -3933,7 +3950,7 @@ power loss and disk disposal independently of SSH.
    HTTP while neither runner is available.
 3. On `Attach external API`, reconnect the replacement to the **existing**
    API and send a newly measured digest. A changed identity fails the
-   trial. Require the cancelled submission to release every claim before
+   trial. Require the interrupted submission to release every claim before
    fresh work starts.
 4. On each `Stop external API`, close the helper's stdin and confirm a
    clean exit before replying `stopped` on its own line. Expect this

@@ -286,6 +286,23 @@ def terminal(request, detail, timeout):
     raise TimeoutError(f"workflow execution, last observation: {summary}")
 
 
+def ended(request, detail, cancelled=False):
+    # A job that loses its sandbox, runner or capacity fails and says why. It is
+    # cancelled on request, or if no host was left to report before its lease ended.
+    view = terminal(request, detail, 120)
+    assert view["status"] in (["cancelled"] if cancelled else ["cancelled", "failure"]), view["status"]
+    assert not view["artifacts"]
+    for job in (job["id"] for job in view["jobs"] if job["state"] == "failure"):
+        for cursor in range(64):
+            page = request(f"{detail}/jobs/{urllib.parse.quote(job, safe='')}/logs?cursor={cursor}")
+            if page["eof"]:
+                break
+        reason, = page["step"]["stderr"]["lines"][-1:]
+        assert reason.startswith("Error: "), reason
+        print("Reported", job, reason, flush=True)
+    return view
+
+
 def check_rerun(original, rerun):
     assert original["key"]["attempt"] == 1
     # Only the attempt number and scheduling window advance. In particular,
@@ -782,8 +799,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             # reads, replacement run and completed-run replay.
             recovery_offset = os.fstat(log.fileno()).st_size
             assert request(WORKFLOW + "/dispatch", repo, lost_body) == lost
-            stopped = terminal(request, previous, 120)
-            assert stopped["status"] == "cancelled" and not stopped["artifacts"]
+            ended(request, previous)
             idle_networks(volumes)
             if resuming:
                 assert not verified_starts(since), "a sandbox started before the fresh dispatch"
@@ -827,19 +843,19 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                     wait_stopped(lost_children)
                     time.sleep(12)  # Let the lost node's ten-second serving lease expire.
                     start_runner(peers)
-                stopped = terminal(request, detail, 120)
-                assert stopped["status"] == "cancelled" and not stopped["artifacts"]
+                ended(request, detail, cancelled=args.split != "restart")
                 idle_networks(volumes)
                 print("Split claim released", args.split, flush=True)
         if args.runtime_outage:
             if args.runtime_outage != "recover":
                 if args.runtime_outage == "cancel":
                     assert request(detail + "/cancel", repo, {}) == 202
-                stopped = terminal(request, detail, 120)
-                assert stopped["status"] == "cancelled" and not stopped["artifacts"]
+                ended(request, detail, cancelled=args.runtime_outage == "cancel")
                 idle_networks(volumes)
                 if args.runtime_outage == "expire":
-                    assert time.monotonic() - start >= 60
+                    # The server reports missing capacity ten seconds before
+                    # the lease of the job runs out.
+                    assert time.monotonic() - start >= 45
                 print("Claim released during outage", args.runtime_outage, flush=True)
             wait_runtime(True)
         if args.runtime_outage in ("expire", "cancel") or args.split in ("cancel", "restart", "partition"):
