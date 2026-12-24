@@ -473,23 +473,35 @@ looks for [all others](#actions-of-other-repositories) on this server.
 
 | Action | Tags | Inputs |
 | --- | --- | --- |
-| `actions/checkout` | `v4` to `v7` | `path`, `persist-credentials`, [`fetch-depth`](#checkout-and-history) |
-| `actions/setup-node` | `v4` to `v7` | `node-version: 22` or `22.x`, `package-manager-cache: false` |
+| `actions/checkout` | `v4` to `v7` | `path`, `persist-credentials`, [`fetch-depth` and `ref`](#checkout-and-history) |
+| `actions/setup-node` | `v4` to `v7` | [Those of `v4`](#nodejs-versions) |
 | `actions/cache`, `actions/cache/restore`, `actions/cache/save` | `v4` to `v6` | See [dependency caches](#dependency-caches) |
 | `actions/upload-artifact` | `v4` to `v7` | See [workflow artifacts](#workflow-artifacts) |
 | `actions/download-artifact` | `v4` to `v8` | See [workflow artifacts](#workflow-artifacts) |
 
 All tags of an action behave alike. The releases since `v4` changed the
-JavaScript runtime and inputs that Crab refuses. An exact release such as
-`v4.2.2` returns 422. A full commit SHA works only for the checkout and
-setup-node revisions in the [qualification inventory](../tests/actions/inputs.sha256).
-
-Every matrix leg must request Node 22. Crab never caches packages on its own,
-as newer setup-node releases do.
+JavaScript runtime and inputs that Crab refuses or does not need. An exact
+release such as `v4.2.2` returns 422. A full commit SHA works only for the
+checkout and setup-node revisions in the
+[qualification inventory](../tests/actions/inputs.sha256).
 
 The qualified job image has Bash, Git, Python 3, Perl, `curl`, `jq`, `tar`
 and `unzip`, but no compiler and no `make`. Unlike on GitHub, `node` and
 `npm` exist only after `actions/setup-node`.
+
+### Node.js versions
+
+`actions/setup-node` runs the original program of release `v4.4.0`, which the
+job image contains. Set `node-version` or `node-version-file`.
+
+| Request | Result |
+| --- | --- |
+| Node.js 22, or a range that includes it such as `>=20` | Version 22 from the image, without a network |
+| Another version | A download from `nodejs.org`, or from the server in `mirror`. The jobs need an [approval for this server](#network-access) and about 400 MB of [disk](../CELLAR.md#disk-space-for-jobs) |
+| An alias such as `lts/*` | A failure, because only GitHub's API can resolve it |
+| `cache` | A warning in the log. Use [`actions/cache`](#dependency-caches) instead |
+
+Newer releases also cache packages without being asked. Crab never does.
 
 ### Checkout and history
 
@@ -514,6 +526,10 @@ without a branch. The remote `origin` names the address of the repository if
 Crab knows its public address. A job has no credentials for it, and it reaches
 the server only as an [approved server](#network-access).
 
+A job always gets the commit of its run, even if the branch has moved since. The
+input `ref` can only repeat that, as `${{ github.ref }}` or `${{ github.sha }}`.
+The latter checks out the commit without a branch.
+
 ### Local actions
 
 A step can use an action of the same repository, either a composite or a
@@ -535,7 +551,7 @@ These rules apply to the steps of a composite action:
 
 | Topic | Rule |
 | --- | --- |
-| Log and limits | Each step of an action has its own place in the log, such as `setup / Install`. It counts toward the 32 steps of the job |
+| Log and limits | Each step of an action has its own place in the log, such as `setup / Install`. It counts toward the 48 steps of the job |
 | `run` | Needs its own `shell`, `bash` or `sh`. The `defaults.run` of the workflow do not apply |
 | `uses` | The [supported actions](#supported-actions) other than checkout, and more actions. Workflows and actions can use each other up to ten levels deep |
 | Expressions | `inputs`, `steps` and `success()` or `failure()` belong to the action. `job.status` stays that of the job. `needs` is not available |
@@ -588,7 +604,7 @@ example with `actions/setup-python` or `actions/setup-go` after you
 | --- | --- |
 | Programs | Built files that the repository contains, such as `dist/index.js`. A `pre` program returns 422 |
 | Node.js | `node24` runs with version 24. `node20` and older ones run with version 20 |
-| `post` | Runs if `main` started, also after a failure unless `post-if` excludes it, but not in a cancelled run. The last action cleans up first. It counts toward the 32 steps |
+| `post` | Runs if `main` started, also after a failure unless `post-if` excludes it, but not in a cancelled run. The last action cleans up first. It counts toward the 48 steps |
 | Downloads | Without a network, an action only finds tools that the [runner image](../CELLAR.md#tools-for-jobs) has in `RUNNER_TOOL_CACHE`. Else its servers need an [approval](#network-access) |
 | GitHub | There is no token, API or cache service. An input default of `${{ github.token }}` or `${{ github.server_url }}` is empty |
 | Results | Only from the [step command files](#step-command-files). An old action that prints `::set-output` or `::save-state` sets nothing |
@@ -616,13 +632,17 @@ treat an empty property as an empty string.
 Expressions are limited to 16 KiB, 256 evaluation nodes per template and 24 levels of nesting.
 Unsupported functions and unknown names return 422.
 
-Use `fromJSON` to parse null, a boolean, number, string or an array of up to
-256 ASCII strings from at most 16 KiB. For example,
-`contains(fromJSON('["push","pull_request"]'), github.event_name)`
-checks membership by whole string, ignoring case. Arrays evaluate
-as true, including empty arrays. `join(fromJSON('["a","b"]'), '-')` yields
-`a-b`. The separator defaults to a comma. A single string passes through
-unchanged. Use ASCII strings and separators, with a 16 KiB result limit.
+Use `fromJSON` to parse a single value, or a list or mapping of up to 256
+values, from at most 16 KiB. A mapping can contain lists. Use ASCII strings in
+a list. A name or an index selects one part, as in
+`fromJSON('{"arm": "ubuntu-24.04"}')[matrix.target]`. A missing part is empty.
+
+`contains(fromJSON('["push","pull_request"]'), github.event_name)` compares
+whole strings, ignoring case. Arrays evaluate as true, including empty arrays.
+`join(fromJSON('["a","b"]'), '-')` yields `a-b`. The separator defaults to a
+comma. A single string passes through unchanged. Use ASCII strings and
+separators, with a 16 KiB result limit.
+
 A single expression preserves its type. Interpolation converts primitive
 values to text. Only `toJSON` can use `inputs`, `matrix`, `strategy` or `needs`
 as a whole. Use `format('ubuntu-{0}', matrix.os)`, `toJSON(inputs.build)`,
@@ -656,8 +676,9 @@ Runtime outputs remain unknown until their producer settles.
 
 - Conditions, concurrency groups, environment values, steps and job outputs
   can use [the values of their run](#values-of-a-run), such as its commit or
-  pull request number. Planning checks their names and types. A matrix, a
-  runner or a step timeout needs a value that planning already knows.
+  pull request number. Planning checks their names and types. The `strategy`
+  of a job, its `runs-on` and step timeouts need values that planning already
+  knows, such as `${{ fromJSON(inputs.versions) }}` for a list in a matrix.
 - `runner.temp` and `RUNNER_TEMP` point to a fresh directory shared by
   steps in one job. Checkout and `hashFiles` use the workspace.
 - Job conditions can use typed inputs and direct dependencies.
@@ -676,28 +697,29 @@ Runtime outputs remain unknown until their producer settles.
   still blocks the report. When a replacement cancels the last remaining
   leg, its group contributes `cancelled`. The same rules apply again to
   all downstream jobs, including cleanup with `always()`.
-- Step timeouts, `continue-on-error` and the qualified setup-node input
-  can use expressions over known values. Every leg must resolve
-  to a supported value. Node 22 is the only qualified tool version.
+- Step timeouts and `continue-on-error` can use expressions over known
+  values. Every leg must resolve to a supported value.
 - For the `persist-credentials` input of `actions/checkout` use a boolean
   or the string `true` or `false`. It defaults to `true`. For `path` use a
   relative Linux workspace path such as `packages/web`. Planning rejects
   parent traversal, empty path components, `.git`, backslashes, colons,
   control characters and surrounding whitespace. One invalid matrix value
   rejects the workflow.
-  Source, ref and token overrides remain unsupported.
+  Another `repository`, `token` or [`ref`](#checkout-and-history) remains
+  unsupported.
 
 #### Values of a run
 
 | Event | Properties of `github` |
 | --- | --- |
-| All | `event_name`, `ref`, `ref_name`, `ref_type`, `repository`, `repository_owner`, `run_attempt`, `run_id`, `sha`, `workflow`, `workspace` |
-| Pull request | `base_ref`, `head_ref`, `event.action`, `event.number`, and `number`, `base.ref`, `base.sha`, `head.ref` and `head.sha` of `event.pull_request` |
+| All | `event_name`, `ref`, `ref_name`, `ref_type`, `repository`, `repository_owner`, `run_attempt`, `run_id`, `sha`, `workflow`, `workspace`, and `full_name`, `name` and `owner.login` of `event.repository` |
+| Push | `event.ref`, `event.after`, and `event.before`, which is all zeros for a new branch |
+| Manual run | `event.ref`, and each input as text in `event.inputs` |
+| Pull request | `base_ref`, `head_ref`, `event.action`, `event.number`, and `number`, `base.ref`, `base.sha`, `base.repo.full_name`, `head.ref`, `head.sha`, `head.repo.full_name` and `head.repo.fork` of `event.pull_request` |
 | Merge group | `event.action`, and `base_ref`, `base_sha`, `head_ref` and `head_sha` of `event.merge_group` |
 
-Manual runs also have their inputs as text in `event.inputs`. A property of
-another event is empty, as on GitHub, and so is an input that only another
-trigger of the workflow declares. Any other name returns 422, for example
+A property of another event is empty, as on GitHub, and so is an input that only
+another trigger of the workflow declares. Any other name returns 422, for example
 `github.actor` or `github.run_number`.
 
 Jobs have no secrets, configuration variables or token yet. `secrets.NAME`,
@@ -1016,7 +1038,7 @@ the text can change.
 | --- | --- | --- |
 | `filtered` | The event, branch, activity or path filters do not match | Check the filters under `on` |
 | `unsupported` | Crab cannot run part of the workflow. `source` has its `path` and `line` | Follow `remediation` |
-| `executor` | A job has steps that the executor cannot run | Use at most 32 steps, with those of composite actions and `post` programs. Put `actions/checkout` first and allow `contents: read` |
+| `executor` | A job has steps that the executor cannot run | Use at most 48 steps, with those of composite actions and `post` programs. Put `actions/checkout` first and allow `contents: read` |
 | `unapproved` | No current signed approval covers the plan | Ask the administrator to sign it again |
 | `definition` | The pull request changes the workflow, or a workflow or local action that it uses | Merge that change first |
 | `conflict` | The pull request conflicts with its base | Resolve the conflict and push |
@@ -1122,7 +1144,7 @@ scans idle repositories. Git GC still applies its normal grace period.
 starts within an hour, or six hours after admission once one has started.
 The signed approval's expiry ends it earlier. No merge check is issued.
 [Executor enrollment](../CELLAR.md#actions-executor-enrollment) lets an
-operator authorize a specific commit and expanded plan for up to 32
+operator authorize a specific commit and expanded plan for up to 48
 steps per job. An authorized submission returns `execution_enabled: true`.
 Each job starts with an empty workspace. A first `actions/checkout`
 step can populate it from Crab, with [history](#checkout-and-history) on
@@ -1131,7 +1153,7 @@ request. The commit can have 100,000 files and folders, 64 MiB per file and
 files must fit on the [disk of the job](#step-results-and-time-limits).
 Symbolic links stay links. Submodules are left out. See the
 [evidence limits](../CELLAR.md#step-execution) for `hashFiles`.
-`actions/setup-node` can select Node 22 from the enrolled image.
+`actions/setup-node` selects [Node.js](#nodejs-versions).
 Steps share files, environment updates and outputs. Jobs receive no Git
 credentials and reach only [approved servers](#network-access). The enrolled
 executor can renew a running
@@ -1364,7 +1386,7 @@ names the upload with its run ID and attempt and passes that name to
 the next job through a job output. Crab checks names and paths again
 after expanding expressions.
 
-An upload accepts up to 16 pattern lines and 4 KiB of input under one
+An upload accepts up to 64 pattern lines and 4 KiB of input under one
 root. Use `*` within a path component, `**` as a complete component and
 `!` to exclude a match. Later matches take precedence. For example,
 `dist/**` followed by `!dist/private/**` keeps the paths relative to
@@ -1373,8 +1395,9 @@ Downloads take one destination directory.
 
 Uploads skip hidden files unless `include-hidden-files` is true. An empty
 selection defaults to `if-no-files-found: warn`. Use `error` to fail or
-`ignore` to skip the warning. Set `retention-days` to 1–30. Omitting it
-or setting it to 0 selects 30 days. A step expression may supply the number
+`ignore` to skip the warning. `retention-days` sets how long the server keeps
+an artifact. More than 30 count as 30, and so does 0 or no value. A step
+expression may supply the number
 as an integer or decimal digits. Crab rejects invalid literals during planning
 and fails an invalid expanded value before reading files.
 

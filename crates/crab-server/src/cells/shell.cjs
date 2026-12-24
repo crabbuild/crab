@@ -614,23 +614,6 @@ async function execute(step, index, output, environment, artifact) {
         env[name] = join(root, name + "-" + index);
         fs.writeFileSync(env[name], "", {flag: "wx"});
     }
-    if (action === "actions/setup-node") {
-        requireValid(["22", "22.x"].includes(String(step.with["node-version"])));
-        const status = await run("/probe/runtime/bin/node", ["/probe/setup-node/dist/setup/index.js"], {
-            ...env,
-            "INPUT_NODE-VERSION": "22", INPUT_ARCHITECTURE: process.arch,
-        });
-        if (status === 0) {
-            const tool = "/probe/cache/tool_cache/node/22.24.0/" + process.arch + "/bin";
-            requireValid(read(path, 512).toString().trim() === tool);
-            const value = read(output, 2048).toString();
-            const version = /^node-version<<(ghadelimiter_[a-f0-9-]+)\n(v22\.24\.0)\n\1\n$/.exec(value);
-            requireValid(version);
-            addPaths([tool]);
-            fs.writeFileSync(output, "node-version=" + version[2] + "\n");
-        }
-        return status;
-    }
     if (step.program) {
         const { node, file } = step.program;
         allow(fs.existsSync(file), "program");
@@ -640,6 +623,8 @@ async function execute(step, index, output, environment, artifact) {
         for (const [name, value] of Object.entries(step.state)) env["STATE_" + name] = value;
         // The image has Node.js 24 beside the version that runs this file.
         log.exit = await run(node === 24 ? "/home/runner/externals/node24/bin/node" : process.execPath, [file], env);
+        // Most logs hide which version it could not get.
+        if (log.exit && file.startsWith("/probe/setup-node/")) log.notice = "node";
     } else {
         const shell = step.shell || "bash";
         requireValid(typeof step.run === "string" && (shell === "bash" || shell === "sh"));
@@ -665,7 +650,7 @@ async function collect() {
     // The host reserves room for the outcomes of later named steps.
     const fits = (env, reserve) => reserve +
         Buffer.byteLength(JSON.stringify({ ...state, env, runner, files: null })) <= STATE_BYTES;
-    requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 32);
+    requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 48);
     for (let index = 0; index < first.count; index++) {
         const { step: sent, id, file_scope, artifact, error, reserve = 0, state: turned = state } =
             index === 0 ? first : await receive(index);

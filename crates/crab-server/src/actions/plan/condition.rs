@@ -53,16 +53,25 @@ const OTHER_EVENTS: [&str; 12] = [
 /// Planning cannot know them. It checks a definition against these instead, so
 /// that a wrong type is refused before anyone approves the workflow.
 pub(super) fn samples(event: &str) -> Fields {
-    let sha = "0".repeat(40);
+    let (sha, other) = ("0".repeat(40), "1".repeat(40));
     let mut values = vec![
         ("repository", "owner/name".into()),
         ("repository_owner", "owner".into()),
+        ("event.repository.full_name", "owner/name".into()),
+        ("event.repository.name", "name".into()),
+        ("event.repository.owner.login", "owner".into()),
         ("sha", sha.as_str().into()),
         ("workspace", super::runtime::WORKSPACE.into()),
         ("run_id", "1".into()),
         ("run_attempt", "1".into()),
     ];
     match event {
+        "push" => values.extend([
+            ("event.ref", "refs/heads/main".into()),
+            ("event.before", other.as_str().into()),
+            ("event.after", sha.as_str().into()),
+        ]),
+        "workflow_dispatch" => values.push(("event.ref", "refs/heads/main".into())),
         "pull_request" => values.extend([
             ("ref", "refs/pull/1/merge".into()),
             ("ref_name", "1/merge".into()),
@@ -71,9 +80,18 @@ pub(super) fn samples(event: &str) -> Fields {
             ("event.number", 1.into()),
             ("event.pull_request.number", 1.into()),
             ("event.pull_request.head.ref", "feature".into()),
-            ("event.pull_request.head.sha", sha.as_str().into()),
+            ("event.pull_request.head.sha", other.as_str().into()),
             ("event.pull_request.base.ref", "main".into()),
-            ("event.pull_request.base.sha", sha.as_str().into()),
+            ("event.pull_request.base.sha", other.as_str().into()),
+            (
+                "event.pull_request.base.repo.full_name",
+                "owner/name".into(),
+            ),
+            (
+                "event.pull_request.head.repo.full_name",
+                "owner/name".into(),
+            ),
+            ("event.pull_request.head.repo.fork", false.into()),
         ]),
         "merge_group" => values.extend([
             ("ref", "refs/crab/merge-queue/1".into()),
@@ -84,7 +102,7 @@ pub(super) fn samples(event: &str) -> Fields {
                 "refs/crab/merge-queue/1".into(),
             ),
             ("event.merge_group.head_sha", sha.as_str().into()),
-            ("event.merge_group.base_sha", sha.as_str().into()),
+            ("event.merge_group.base_sha", other.as_str().into()),
         ]),
         _ => {}
     }
@@ -97,7 +115,9 @@ pub(super) fn samples(event: &str) -> Fields {
 pub(super) fn unset(value: &Value, names: &mut BTreeSet<String>) {
     fn visit(node: &SpannedExpr<'_>, names: &mut BTreeSet<String>) {
         match &node.inner {
+            Expr::Index(key) => visit(key, names),
             Expr::Context(context) => {
+                context.parts.iter().for_each(|part| visit(part, names));
                 let name = context_name(context).unwrap_or_default();
                 if name == "github.token"
                     || name.starts_with("secrets.")
@@ -159,7 +179,7 @@ fn github(values: &Fields, name: &str) -> Check<Operand> {
     if samples(event.unwrap_or_default()).contains_key(name) {
         return Ok(None);
     }
-    let other = ["pull_request", "merge_group"]
+    let other = ["push", "pull_request", "merge_group"]
         .iter()
         .any(|event| samples(event).contains_key(name));
     let input = name.strip_prefix(EVENT_INPUTS).is_some_and(identifier);
@@ -174,6 +194,22 @@ fn github(values: &Fields, name: &str) -> Check<Operand> {
 }
 
 impl Context<'_> {
+    /// Whether a value names the commit or the reference of the run itself.
+    pub(super) fn is_run(&self, value: &Value) -> Check<bool> {
+        let event = self.github.get("event_name").and_then(Value::as_str);
+        let mut github = samples(event.unwrap_or_default());
+        github.extend(self.github.clone());
+        let sample = Context {
+            github: &github,
+            ..*self
+        };
+        let named = sample.template(value)?.map(|v| text(&v)).transpose()?;
+        Ok(named.is_some_and(|name| {
+            let own = |key| github.get(key).is_some_and(|v| *v == name);
+            name.is_empty() || own("sha") || own("ref")
+        }))
+    }
+
     pub fn condition(&self, condition: Option<&Value>) -> Check<Option<bool>> {
         // Job conditions imply success() unless the expression contains a
         // status call. A quoted function name must not change that default.
@@ -531,7 +567,8 @@ pub(super) fn hash_scopes<'a>(
                 visit(&binary.lhs, out)?;
                 visit(&binary.rhs, out)?;
             }
-            Expr::Context(_) | Expr::Literal(_) => {}
+            Expr::Context(context) if !is_call(context) => {}
+            Expr::Literal(_) => {}
             _ => return None,
         }
         Some(())
@@ -619,6 +656,7 @@ impl<'a> Evaluation<'a> {
                 Literal::Null => Value::Null,
                 _ => return Err("invalid condition number"),
             })),
+            Expr::Context(context) if is_call(context) => self.members(&context.parts, depth),
             Expr::Context(context) => {
                 let token = context_name(context)?;
                 if self.context.step.is_some() && token == "runner.temp" {
@@ -721,6 +759,44 @@ impl<'a> Evaluation<'a> {
             _ => Err("unsupported expression"),
         }
     }
+
+    // Selects a part of what a function returned. As on GitHub, a missing one
+    // is null.
+    fn members(&mut self, parts: &[SpannedExpr<'_>], depth: usize) -> Check<Operand> {
+        let mut parts = parts.iter();
+        let call = parts.next().ok_or("unsupported context expression")?;
+        let mut value = self.eval(call, depth + 1)?;
+        for part in parts {
+            let key = match &part.inner {
+                Expr::Identifier(name) => Some(name.as_str().into()),
+                Expr::Index(key) => self.eval(key, depth + 1)?,
+                _ => return Err("unsupported context expression"),
+            };
+            let (Some(from), Some(key)) = (value, key) else {
+                return Ok(None);
+            };
+            let key = text(&key)?;
+            let found = match &from {
+                Value::Object(map) => {
+                    let mut entries = map.iter();
+                    let entry = entries.find(|(name, _)| name.eq_ignore_ascii_case(&key));
+                    entry.map(|(_, value)| value)
+                }
+                Value::Array(items) => key.parse().ok().and_then(|i: usize| items.get(i)),
+                _ => None,
+            };
+            value = Some(found.cloned().unwrap_or_default());
+        }
+        Ok(value)
+    }
+}
+
+// Whether this is a part of what a function returned, such as fromJSON(x).y.
+fn is_call(context: &context::Context<'_>) -> bool {
+    matches!(
+        context.parts.first().map(|part| &part.inner),
+        Some(Expr::Call(_))
+    )
 }
 
 // Names have no case.
@@ -768,7 +844,7 @@ fn join(items: Operand, separator: Operand) -> Check<Operand> {
         Some(Value::Array(values)) => Some(values.as_slice()),
         Some(value @ Value::String(_)) => Some(std::slice::from_ref(value)),
         None => None,
-        _ => return Err("join requires a string or array of strings"),
+        _ => return Err("join requires a string or an array"),
     };
     let separator = match &separator {
         Some(Value::String(s)) if s.is_ascii() => s.as_str(),
@@ -780,16 +856,16 @@ fn join(items: Operand, separator: Operand) -> Check<Operand> {
     // Check before appending. Repeated separators can amplify a short
     // expression, especially when one join feeds another.
     for (index, value) in items.iter().enumerate() {
-        let text = value
-            .as_str()
-            .filter(|s| s.is_ascii())
-            .ok_or("expected an ASCII string")?;
+        let text = text(value)?;
+        if !text.is_ascii() {
+            return Err("expected an ASCII string");
+        }
         let between = if index == 0 { "" } else { separator };
         if result.len() + between.len() + text.len() > 16 * 1024 {
             return Err("join result exceeds 16 KiB");
         }
         result.push_str(between);
-        result.push_str(text);
+        result.push_str(&text);
     }
     Ok(Some(Value::String(result)))
 }
@@ -799,15 +875,13 @@ fn predicate(name: Function, left: Operand, right: Operand) -> Check<Operand> {
         if name != Function::Contains {
             return Err("only contains accepts an array");
         }
-        return match right {
-            Some(Value::String(item)) => {
-                let item = item.to_uppercase();
-                let mut items = items.iter().filter_map(Value::as_str);
-                Ok(Some(Value::Bool(items.any(|v| v.to_uppercase() == item))))
+        let mut found = Some(Value::Bool(false));
+        for item in items {
+            if found == Some(Value::Bool(false)) {
+                found = compare(&BinOp::Eq, Some(item.clone()), right.clone())?;
             }
-            None => Ok(None),
-            _ => Err("expected a string for array membership"),
-        };
+        }
+        return Ok(right.and(found));
     }
     let text = |v: Value| match v {
         Value::String(s) => Ok(s.to_uppercase()),
@@ -838,12 +912,17 @@ fn from_json(arg: Operand) -> Check<Operand> {
         .filter(|s| s.len() <= 16 * 1024)
         .ok_or("fromJSON requires a string up to 16 KiB")?;
     let value: Value = serde_json::from_str(json).map_err(|_| "invalid fromJSON value")?;
-    match &value {
-        Value::Null | Value::Bool(_) | Value::String(_) | Value::Number(_) => {}
-        Value::Array(items)
-            if items.len() <= 256
-                && items.iter().all(|v| v.as_str().is_some_and(str::is_ascii)) => {}
-        _ => return Err("expected a scalar or up to 256 ASCII strings"),
+    let list = |value: &Value| {
+        value.as_array().is_some_and(|items| {
+            let mut items = items.iter();
+            items.len() <= 256
+                && items.all(|v| super::scalar(v) && v.as_str().is_none_or(str::is_ascii))
+        })
+    };
+    let simple = |value: &Value| value.is_null() || super::scalar(value) || list(value);
+    let map = value.as_object();
+    if !simple(&value) && !map.is_some_and(|map| map.len() <= 256 && map.values().all(simple)) {
+        return Err("expected a value, or a list or mapping of up to 256 values");
     }
     Ok(Some(value))
 }
@@ -989,6 +1068,17 @@ fn json_membership_matches_whole_strings_and_defers_job_outputs() {
             Some(true),
         ),
         (r#"contains(fromJSON('["push"]'), 'us')"#, Some(false)),
+        ("contains(fromJSON('[20, 22]'), '22')", Some(true)),
+        (r#"fromJSON('{"Linux": "a"}')['linux'] == 'a'"#, Some(true)),
+        (r#"fromJSON('{"a": [1, 2]}').a[1] == 2"#, Some(true)),
+        (r#"fromJSON('{"a": 1}').b == null"#, Some(true)),
+        ("fromJSON('[1]')[1] == null", Some(true)),
+        ("fromJSON(needs.build.outputs.map).a == 'x'", None),
+        ("contains(fromJSON('[20, true]'), 2)", Some(false)),
+        (
+            r#"join(fromJSON('[1,true,"a"]'), '-') == '1-true-a'"#,
+            Some(true),
+        ),
         ("fromJSON('3') > 2 && !fromJSON('false')", Some(true)),
         ("fromJSON('[]') && true", Some(true)),
         (r#"join(fromJSON('["a","B"]')) == 'a,b'"#, Some(true)),
@@ -1015,7 +1105,8 @@ fn json_membership_matches_whole_strings_and_defers_job_outputs() {
     for invalid in [
         "fromJSON('invalid')",
         "fromJSON('[[1]]')",
-        "fromJSON('{}')",
+        r#"fromJSON('{"a": {"b": 1}}')"#,
+        "fromJSON('[1]').*",
         "startsWith(fromJSON('[]'), 's')",
         "fromJSON('true', 'false')",
         "contains(needs.*.results, 'success')",

@@ -58,6 +58,7 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
             let implementation = concat!(
                 include_str!("artifact.rs"),
                 include_str!("cache.rs"),
+                include_str!("setup-node.yml"),
                 include_str!("../../cells/repository/actions/cache.rs"),
                 include_str!("../../cells/checkout.rs"),
                 include_str!("../../cells/application/artifact_transfer.rs"),

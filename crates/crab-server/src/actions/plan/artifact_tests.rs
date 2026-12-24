@@ -80,7 +80,7 @@ fn expanded_paths_cannot_select_runner_controls_or_cross_roots() {
     ] {
         assert!(Upload::parse(path).is_err(), "{path}");
     }
-    assert!(Upload::parse(&"x\n".repeat(17)).is_err());
+    assert!(Upload::parse(&"x\n".repeat(65)).is_err());
     assert!(destination("**").is_err());
     assert!(!valid_name("../name"));
 }

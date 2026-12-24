@@ -591,8 +591,8 @@ fn a_job_counts_the_steps_of_its_actions() {
         let steps = workflow(&["- uses: ./five"; 13][..calls].join("\n"));
         planned(&[(CI, &steps), ("five/action.yml", &five)])
     };
-    assert!(plan(6).unwrap().supports_executor());
-    assert!(!plan(7).unwrap().supports_executor());
+    assert!(plan(9).unwrap().supports_executor());
+    assert!(!plan(10).unwrap().supports_executor());
     assert_eq!(plan(13).err().unwrap().reason, "invalid step count");
 }
 

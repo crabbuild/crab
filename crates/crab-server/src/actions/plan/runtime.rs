@@ -17,7 +17,7 @@ pub(super) const RUNNER_TEMP: &str = "/tmp/job/temp";
 /// Holds the repositories of shared actions, each commit in its own folder.
 pub(crate) const ACTIONS: &str = "/tmp/job/actions";
 /// The most steps of a job. The runner checks the same number.
-pub(crate) const MAX_STEPS: usize = 32;
+pub(crate) const MAX_STEPS: usize = 48;
 
 // Match a whole directory component before resolving a sandbox path.
 pub(super) fn relative_to<'a>(path: &'a str, root: &str) -> Option<&'a str> {

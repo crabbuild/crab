@@ -6,11 +6,13 @@ use super::{
 
 const INVALID: &str = "invalid artifact path";
 
+/// As on GitHub, the server's maximum shortens a longer time.
 pub(crate) fn retention_days(value: &Value) -> Check<i64> {
     value
         .as_i64()
         .or_else(|| value.as_str()?.parse().ok())
-        .filter(|days| (0..=30).contains(days))
+        .filter(|days| *days >= 0)
+        .map(|days| days.min(30))
         .ok_or("invalid artifact retention")
 }
 
@@ -80,7 +82,7 @@ impl<'a> Upload<'a> {
                 .strip_suffix('/')
                 .unwrap_or(path)
                 .trim_start_matches("./");
-            if rules.len() >= 16
+            if rules.len() >= 64
                 || root.replace(kind).is_some_and(|r| r != kind)
                 || (kind == Root::Home && path == ".")
                 || !artifact_path(&path.replace('*', "x"))

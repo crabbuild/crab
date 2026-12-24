@@ -94,7 +94,8 @@ fn checks(source: &str, event: &str) -> Result<Plan, Diagnostic> {
             activity: "opened".into(),
             changed_paths: None,
         },
-        _ => Event::MergeGroup { base },
+        "merge_group" => Event::MergeGroup { base },
+        _ => return fixture(source),
     };
     fixture_event(source, event)
 }
@@ -116,10 +117,14 @@ fn admitted(event: &str, head: &str) -> crate::cells::actions::Run {
         "base_ref": "refs/heads/main", "base_oid": oid,
         "head_ref": format!("refs/heads/{head}"), "head_oid": oid,
     });
+    let push = json!({"plan": "", "previous": null, "comparison": null});
+    let of_pull = matches!(event, "pull_request" | "merge_group");
     serde_json::from_value(json!({
         "key": {"repository": id, "run": id, "attempt": 1},
         "workflow": id, "event": id, "source_transaction": "t",
-        "pull": (event != "push").then_some(pull), "full_name": "team/private",
+        "push": (event == "push").then_some(push),
+        "pull": of_pull.then_some(pull),
+        "full_name": "team/private",
         "path": ".github/workflows/ci.yml", "reference": "refs/heads/main",
         "commit": oid, "owner_epoch": 1, "plan_digest": "",
         "queued_ms": 0, "source_expires_ms": 0, "queue_deadline_ms": 0, "deadline_ms": 0,
@@ -129,8 +134,9 @@ fn admitted(event: &str, head: &str) -> crate::cells::actions::Run {
 
 #[test]
 fn a_run_supplies_exactly_the_values_that_planning_defers() {
-    for event in ["push", "pull_request", "merge_group"] {
-        let mut plan = checks(CHECKS, event).unwrap();
+    for event in ["push", "pull_request", "merge_group", "workflow_dispatch"] {
+        let source = CHECKS.replace("[push,", "[push, workflow_dispatch,");
+        let mut plan = checks(&source, event).unwrap();
         let known = plan.github.clone();
         plan.bind(&admitted(event, "topic"));
         plan.github.retain(|name, _| !known.contains_key(name));
@@ -146,6 +152,52 @@ fn a_run_supplies_exactly_the_values_that_planning_defers() {
             kinds(&condition::samples(event)),
             "{event}"
         );
+    }
+}
+
+#[test]
+fn only_the_commit_of_the_run_itself_can_be_checked_out() {
+    let source = |name: &str| {
+        CHECKS.replace(
+            "jobs:\n",
+            &format!("jobs:\n  own:\n    runs-on: ubuntu-latest\n    steps: [{{uses: actions/checkout@v4, with: {{ref: '${{{{ {name} }}}}'}}}}]\n"),
+        )
+    };
+    for (event, own, other) in [
+        ("push", "github.event.after", "github.event.before"),
+        (
+            "pull_request",
+            "github.sha",
+            "github.event.pull_request.head.sha",
+        ),
+        (
+            "merge_group",
+            "github.ref",
+            "github.event.merge_group.base_sha",
+        ),
+    ] {
+        assert!(checks(&source(own), event).is_ok(), "{event}");
+        let issue = checks(&source(other), event).err().unwrap();
+        assert_eq!(issue.reason, "unsupported checkout input", "{event}");
+    }
+}
+
+#[test]
+fn a_push_names_its_repository_and_the_commit_that_it_replaces() {
+    let mut run = admitted("push", "topic");
+    for (previous, before) in [
+        (None, "0".repeat(40)),
+        (Some("d".repeat(40)), "d".repeat(40)),
+    ] {
+        run.push.as_mut().unwrap().previous = previous;
+        let mut plan = checks(CHECKS, "push").unwrap();
+        plan.bind(&run);
+        let value = |name: &str| plan.github[name].as_str().unwrap();
+        assert_eq!(value("event.before"), before);
+        assert_eq!(value("event.after"), run.commit);
+        assert_eq!(value("event.ref"), "refs/heads/main");
+        assert_eq!(value("event.repository.name"), "private");
+        assert_eq!(value("event.repository.owner.login"), "team");
     }
 }
 
@@ -294,9 +346,9 @@ fn artifact_retention_follows_the_admitted_attempt_and_rejects_invalid_expansion
             .step
             .unwrap();
         let days = artifact::retention_days(&upload["with"]["retention-days"]);
-        assert_eq!(days.ok(), (attempt <= 30).then_some(i64::from(attempt)));
+        assert_eq!(days, Ok(i64::from(attempt.min(30))));
     }
-    for bad in ["-1", "31", "true", "1.5", "'bad'", "''"] {
+    for bad in ["-1", "true", "1.5", "'bad'", "''"] {
         let problem = fixture(&source.replace(
             "retention-days: ${{ github.run_attempt }}",
             &format!("retention-days: {bad}"),
@@ -1394,8 +1446,8 @@ fn executor_requires_initial_checkout_and_supported_directories() {
     let many = |count| format!("[{}]", vec!["{run: echo ok}"; count].join(", "));
     for (steps, supported) in [
         ("[{run: echo ok}]", true),
-        (many(32).as_str(), true),
-        (many(33).as_str(), false),
+        (many(runtime::MAX_STEPS).as_str(), true),
+        (many(runtime::MAX_STEPS + 1).as_str(), false),
         ("[{uses: actions/checkout@v4}]", true),
         ("[{run: echo first}, {uses: actions/checkout@v4}]", false),
         ("[{uses: actions/checkout@v4, with: {path: nested}}]", true),

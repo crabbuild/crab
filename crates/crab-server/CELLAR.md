@@ -417,7 +417,7 @@ excludes an in-flight open for the same job. A confirmed reservation can
 proceed to open and submission in the same alarm. Each launch rechecks
 the Repository grant, owner, signed policy, allocation and lease after
 open and before submission.
-The `crab-steps-v6` profile runs up to 32 steps in a shared workspace.
+The `crab-steps-v6` profile runs up to 48 steps in a shared workspace.
 Use fresh development Cells. Drain peers and sign a new approval before
 enabling v6. It increases checkout limits and allows bounded renewal
 during staging. Earlier approvals cannot enable these changes.

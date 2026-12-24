@@ -37,6 +37,8 @@ const SHARED_GROUP: &str = "a job cannot share its own workflow group";
 /// The longest time that a workflow can give a job or step. As on GitHub, it
 /// can ask for more, but it gets no more.
 pub(crate) const MAX_MINUTES: u64 = 60;
+/// The labels of the runner image.
+const LABELS: [&str; 2] = ["ubuntu-latest", "ubuntu-24.04"];
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Plan {
@@ -86,14 +88,44 @@ impl Plan {
     /// Adds the values that only an admitted run has. Never write them back,
     /// because the operator approved the digest of the plan without them.
     pub(crate) fn bind(&mut self, run: &crate::cells::actions::Run) {
-        let owner = run.full_name.split('/').next();
+        let full_name = Value::from(run.full_name.as_str());
+        let (owner, name) = run.full_name.split_once('/').unwrap_or_default();
         self.github.extend([
-            ("repository".into(), Value::from(run.full_name.as_str())),
-            ("repository_owner".into(), Value::from(owner)),
+            ("repository".into(), full_name.clone()),
+            ("repository_owner".into(), owner.into()),
+            ("event.repository.full_name".into(), full_name.clone()),
+            ("event.repository.name".into(), name.into()),
+            ("event.repository.owner.login".into(), owner.into()),
         ]);
         self.bind_identity(run.key, &run.commit);
+        if run.pull.is_none() {
+            let reference = run.reference.as_str();
+            self.github.insert("event.ref".into(), reference.into());
+        }
+        if let Some(push) = &run.push {
+            // As on GitHub, zeros stand for the missing commit of a new branch.
+            let before = push.previous.clone();
+            self.github.extend([
+                (
+                    "event.before".into(),
+                    before.unwrap_or_else(|| "0".repeat(40)).into(),
+                ),
+                ("event.after".into(), run.commit.as_str().into()),
+            ]);
+        }
         if let Some(pull) = &run.pull {
             self.bind_pull(pull, &run.commit);
+            if pull.group().is_none() {
+                // Crab runs only pull requests within one repository.
+                self.github.extend([
+                    (
+                        "event.pull_request.base.repo.full_name".into(),
+                        full_name.clone(),
+                    ),
+                    ("event.pull_request.head.repo.full_name".into(), full_name),
+                    ("event.pull_request.head.repo.fork".into(), false.into()),
+                ]);
+            }
         }
     }
 
@@ -523,8 +555,10 @@ fn native(
     if name == "download-artifact" && !args.contains_key("name") {
         return Err("missing artifact name");
     }
-    if name == "setup-node" && args.is_empty() {
-        return Err("missing node-version");
+    if name == "setup-node" {
+        let versions = ["node-version", "node-version-file"];
+        let version = versions.iter().any(|input| args.contains_key(*input));
+        return version.then_some(archive).ok_or("missing node-version");
     }
     for (key, raw) in args {
         *line = Some(inputs.at(&key).line);
@@ -538,6 +572,12 @@ fn native(
             ("upload-artifact", "retention-days") => {
                 if let Some(value) = scope.template(&raw)? {
                     artifact::retention_days(&value)?;
+                }
+                continue;
+            }
+            ("checkout", "ref") => {
+                if !scope.is_run(&raw)? {
+                    return Err("unsupported checkout input");
                 }
                 continue;
             }
@@ -584,18 +624,19 @@ fn native(
             ("checkout", "fetch-depth") => {
                 fetch_depth(&value).ok_or("invalid fetch-depth")?;
             }
-            ("checkout", _) => return Err("unsupported checkout input"),
-            ("setup-node", "node-version") => {
-                if value != 22 && value != "22" && value != "22.x" {
-                    return Err("unsupported node-version");
-                }
-            }
-            // Later majors cache packages unless a workflow opts out.
-            ("setup-node", "package-manager-cache") if value == false || value == "false" => {}
-            _ => return Err("unsupported setup-node input"),
+            _ => return Err("unsupported checkout input"),
         }
     }
     Ok(archive)
+}
+
+// The label of `runs-on`. A list has to name just one.
+fn runner(labels: &Value) -> Option<String> {
+    let label = match labels {
+        Value::Array(labels) if labels.len() == 1 => labels[0].as_str()?,
+        label => label.as_str()?,
+    };
+    LABELS.contains(&label).then(|| label.to_owned())
 }
 
 struct Builder<'a> {
@@ -800,24 +841,22 @@ fn build(
                     "Use one artifact name of up to 128 bytes. Downloads require a name from this run."
                 }
                 "invalid artifact path" | "missing artifact path" => {
-                    "Use a workspace or runner.temp path without .. or .git. Uploads allow up to 16 lines with *, ** and ! exclusions under one root. Downloads require a single directory."
+                    "Use a workspace or runner.temp path without .. or .git. Uploads allow up to 64 lines with *, ** and ! exclusions under one root. Downloads require a single directory."
                 }
                 "invalid artifact retention" => {
-                    "Use a whole number of days from 1 to 30, or 0 for the 30-day default."
+                    "Use a whole number of days. The server keeps artifacts for at most 30, which is also the default."
                 }
                 "unsupported artifact input" => {
-                    "Use name and path. Uploads also accept if-no-files-found, include-hidden-files and retention-days (0 to 30)."
+                    "Use name and path. Uploads also accept if-no-files-found, include-hidden-files and retention-days."
                 }
                 "invalid fetch-depth" => {
                     "Set fetch-depth to a number of commits, or to 0 for the history of all branches and tags."
                 }
                 "unsupported checkout input" => {
-                    "The checkout planner accepts only path, persist-credentials and fetch-depth. A job gets the commit under test."
+                    "Use only path, persist-credentials and fetch-depth. A job gets the commit under test, so ref can only name github.sha or github.ref."
                 }
-                "missing node-version"
-                | "unsupported node-version"
-                | "unsupported setup-node input" => {
-                    "Use node-version 22 for every matrix leg. The setup-node planner accepts no other inputs, except package-manager-cache false."
+                "missing node-version" => {
+                    "Set node-version or node-version-file. The runner image has no default version."
                 }
                 "empty concurrency group" => {
                     "Add a fallback for events without this property, such as ${{ github.head_ref || github.run_id }}."
@@ -980,14 +1019,17 @@ impl<'a> Builder<'a> {
                 if !step.contains_key("shell") && !step.contains_key("working-directory") =>
             {
                 self.line = Some(loc.at("uses").line);
-                if composite::from_repository(action) {
-                    return self.action(step, action, inherited, scope, loc);
-                }
                 if composite && action.starts_with("actions/checkout@") {
                     return Err("unsupported checkout in a composite action");
                 }
-                let pin = native(action, step, scope, loc, &mut self.line)?;
-                self.plan.pins.insert(action.clone(), pin);
+                let defined = composite::has_definition(action);
+                if !defined || catalog::implements(action.split('@').next().unwrap_or_default()) {
+                    let pin = native(action, step, scope, loc, &mut self.line)?;
+                    self.plan.pins.insert(action.clone(), pin);
+                }
+                if defined {
+                    return self.action(step, action, inherited, scope, loc);
+                }
             }
             _ => return Err("invalid run or uses step"),
         }
@@ -1205,14 +1247,17 @@ impl<'a> Builder<'a> {
                     ..context
                 }
                 .condition(job.get("if"))?;
-                let strategy = job.get("strategy");
                 self.line = Some(location.at("strategy").line);
-                let legs = matrix::expand(strategy)?;
+                let strategy = job.get("strategy");
+                let strategy = strategy.map(|v| matrix::known(v, &context)).transpose()?;
+                let legs = matrix::expand(strategy.as_ref())?;
                 let max_parallel = strategy
+                    .as_ref()
                     .and_then(|s| s.get("max-parallel"))
                     .and_then(Value::as_u64)
                     .unwrap_or(legs.len() as u64);
                 let fail_fast = strategy
+                    .as_ref()
                     .and_then(|s| s.get("fail-fast"))
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
@@ -1285,11 +1330,9 @@ impl<'a> Builder<'a> {
                         return Err("unexpected job inputs");
                     }
                     self.line = Some(location.at("runs-on").line);
-                    let label = scope.resolve(job.get("runs-on").ok_or("missing runs-on")?)?;
-                    let runner = label
-                        .as_str()
-                        .filter(|s| matches!(*s, "ubuntu-latest" | "ubuntu-24.04"))
-                        .ok_or("unsupported runner label")?;
+                    let labels = job.get("runs-on").ok_or("missing runs-on")?;
+                    let labels = matrix::known(labels, &scope)?;
+                    let runner = runner(&labels).ok_or("unsupported runner label")?;
                     self.line = Some(location.at("timeout-minutes").line);
                     let timeout_minutes = match job.get("timeout-minutes") {
                         Some(v) => scope
@@ -1331,7 +1374,7 @@ impl<'a> Builder<'a> {
                         definition_line: location.line,
                         id,
                         workflow: path.into(),
-                        runner: runner.into(),
+                        runner,
                         contents_read,
                         continue_on_error,
                         needs: dependencies.clone(),
@@ -1437,7 +1480,7 @@ mod tests {
             ("path: dist,", "path: 'dist/?',"),
             ("name: bundle, path: out", "path: out"),
             ("name: bundle, path: out", "name: bundle, run-id: 1"),
-            ("retention-days: 1", "retention-days: 31"),
+            ("retention-days: 1", "retention-days: -1"),
             (
                 "upload-artifact@v4",
                 "upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
@@ -1469,6 +1512,68 @@ mod tests {
         ] {
             assert!(source.contains(from), "missing fixture input {from}");
             assert!(fixture(&source.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn a_matrix_and_the_runner_can_come_from_known_expressions() {
+        let source = r#"on:
+  workflow_dispatch:
+    inputs: {all: {type: boolean, default: false}}
+jobs:
+  test:
+    runs-on:
+      - >-
+        ${{ fromJSON('{"arm": "ubuntu-24.04", "mac": "macos-15"}')[matrix.target] }}
+    strategy:
+      fail-fast: ${{ !inputs.all }}
+      max-parallel: ${{ fromJSON('2') }}
+      matrix:
+        target: ${{ fromJSON(inputs.all && '["arm", "mac"]' || '["arm"]') }}
+        node: [20, "${{ fromJSON('22') }}"]
+        include:
+          - {target: arm, os: "${{ github.ref_name }}"}
+    steps:
+      - run: echo ok
+"#;
+        let plan = fixture(source).unwrap();
+        let matrix = |job: &Job| job.matrix.values().cloned().collect::<Vec<_>>();
+        let legs: Vec<_> = plan.jobs.iter().map(matrix).collect();
+        let leg = |node: u8| vec![node.into(), "main".into(), Value::from("arm")];
+        assert_eq!(legs, [leg(20), leg(22)]);
+        assert_eq!(plan.jobs[0].runner, "ubuntu-24.04");
+        for (from, to, reason) in [
+            // A second leg selects a runner that Crab lacks.
+            (
+                "default: false",
+                "default: true",
+                "unsupported runner label",
+            ),
+            (
+                "runs-on:",
+                "runs-on:\n      - Windows",
+                "unsupported runner label",
+            ),
+            (
+                "runs-on:",
+                "runs-on:\n      - a, b",
+                "unsupported runner label",
+            ),
+            (
+                "runs-on:",
+                "runs-on:\n      - {group: a}",
+                "unsupported runner label",
+            ),
+            (
+                "matrix:\n        target: ${{ fromJSON(inputs.all",
+                "matrix:\n        target: ${{ fromJSON(github.sha",
+                "expected a known planning value",
+            ),
+            ("node: [20,", "node: [[20],", "invalid or oversized matrix"),
+        ] {
+            assert!(source.contains(from), "{from}");
+            let issue = fixture(&source.replace(from, to)).err().unwrap();
+            assert_eq!(issue.reason, reason, "{to}");
         }
     }
 
@@ -1512,17 +1617,21 @@ jobs:
             "false, fetch-depth: 1",
             "false, fetch-depth: 0",
             "false, fetch-depth: '50'",
+            // Later attempts and commits do not change what a job checks out.
+            "false, ref: '${{ inputs.none || github.sha }}'",
+            "false, ref: '${{ github.ref }}'",
             "maybe",
             "false, ref: main",
+            "false, ref: '${{ github.sha }}^'",
             "false, fetch-depth: -1",
             "false, fetch-depth: all",
             "false, fetch-depth: 1.5",
         ] {
             let yaml = format!(
-                "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with: {{persist-credentials: {value}}}"
+                "on: {{workflow_dispatch: {{inputs: {{none: {{}}}}}}}}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with: {{persist-credentials: {value}}}"
             );
             let refused = value == "maybe"
-                || ["main", "-1", "all", "1.5"]
+                || ["main", "^'", "-1", "all", "1.5"]
                     .iter()
                     .any(|end| value.ends_with(end));
             assert_eq!(fixture(&yaml).is_err(), refused, "{value}");
@@ -1530,30 +1639,22 @@ jobs:
     }
 
     #[test]
-    fn setup_node_points_to_the_input_that_prevents_admission() {
+    fn setup_node_needs_a_version_or_a_file_that_names_one() {
         let job = "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4";
-        for args in ["22", "'22'", "22.x", "22, package-manager-cache: false"] {
-            let source = format!("{job}\n        with: {{node-version: {args}}}");
-            assert!(fixture(&source).is_ok(), "{args}");
-        }
-        for (args, line, reason) in [
-            ("", 6, "missing node-version"),
-            ("\n        with: {}", 7, "missing node-version"),
-            (
-                "\n        with:\n          node-version: 24",
-                8,
-                "unsupported node-version",
-            ),
-            (
-                "\n        with:\n          node-version: 22\n          cache: npm",
-                9,
-                "unsupported setup-node input",
-            ),
+        for args in [
+            "node-version: 22",
+            "node-version: '>=20', cache: npm, registry-url: 'https://npm.example.com'",
+            "node-version-file: .nvmrc, cache-dependency-path: a/package-lock.json",
+            // Later majors have more inputs. The program ignores them.
+            "node-version: 22.x, package-manager-cache: false",
         ] {
+            let plan = fixture(&format!("{job}\n        with: {{{args}}}")).unwrap();
+            assert!(plan.supports_executor(), "{args}");
+        }
+        for (args, line) in [("", 6), ("\n        with: {cache: npm}", 7)] {
             let issue = fixture(&format!("{job}{args}")).err().unwrap();
             assert_eq!(issue.line, Some(line));
-            assert_eq!(issue.reason, reason);
-            assert!(issue.remediation.contains("node-version 22"));
+            assert_eq!(issue.reason, "missing node-version");
         }
     }
 
@@ -1757,8 +1858,6 @@ jobs:
         assert_eq!(state("dependent[0]"), "blocked");
         assert_eq!(state("other[0]"), "skipped");
         for (from, to) in [
-            ("[22, '22']", "[22, 24]"),
-            ("matrix.node", "matrix.absent"),
             ("needs.build.result", "needs.other.result"),
             ("needs.build.result", "needs.build.unrecognized"),
             ("steps.setup.outcome", "steps.future.outcome"),

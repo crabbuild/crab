@@ -162,17 +162,25 @@ fn shared_root(commit: &str) -> String {
 enum Origin<'a> {
     Local(String),
     Shared(Shared<'a>),
+    // The runner image has its programs.
+    SetupNode,
 }
+
+// Where the image has them, and their interface.
+const SETUP_NODE: (&str, &str) = ("/probe/setup-node", include_str!("setup-node.yml"));
 
 impl<'a> Origin<'a> {
     fn parse(uses: &'a str) -> Option<Self> {
+        if uses.starts_with("actions/setup-node@") {
+            return Some(Self::SetupNode);
+        }
         let shared = || Shared::parse(uses).map(Self::Shared);
         target(uses).map(Self::Local).or_else(shared)
     }
 }
 
-/// Whether this server takes an action from a repository.
-pub(super) fn from_repository(uses: &str) -> bool {
+/// Whether an action has a definition, unlike those that Crab implements.
+pub(super) fn has_definition(uses: &str) -> bool {
     Origin::parse(uses).is_some()
 }
 
@@ -313,6 +321,12 @@ impl<'a> Builder<'a> {
                     source: &import.source,
                 })
             }
+            Origin::SetupNode => Ok(Located {
+                folder: String::new(),
+                path: SETUP_NODE.0.into(),
+                file: uses.into(),
+                source: SETUP_NODE.1,
+            }),
         }
     }
 
@@ -434,6 +448,7 @@ struct Source {
 enum Definer {
     File(String),
     Commit(String, Uuid),
+    Image,
 }
 
 impl Plan {
@@ -475,13 +490,17 @@ impl Layout {
                         .find_map(|file| plan.sources.get_key_value(file))
                         .ok_or("missing action")?;
                     let file = Definer::File(file.clone());
-                    (WORKSPACE.to_owned(), folder, file, text)
+                    (WORKSPACE.to_owned(), folder, file, text.as_str())
                 }
                 Origin::Shared(shared) => {
                     let import = plan.imports.get(uses).ok_or("missing action")?;
                     let commit = Definer::Commit(import.commit.clone(), import.repository);
                     let root = shared_root(&import.commit);
-                    (root, shared.folder, commit, &import.source)
+                    (root, shared.folder, commit, import.source.as_str())
+                }
+                Origin::SetupNode => {
+                    let (root, text) = SETUP_NODE;
+                    (root.to_owned(), String::new(), Definer::Image, text)
                 }
             };
             let digest = Sha256::digest(text).into();
@@ -541,7 +560,7 @@ impl Layout {
     pub(super) fn shared(&self) -> BTreeMap<String, Uuid> {
         let commits = self.sources().filter_map(|source| match &source.origin {
             Definer::Commit(commit, repository) => Some((commit.clone(), *repository)),
-            Definer::File(_) => None,
+            Definer::File(_) | Definer::Image => None,
         });
         commits.collect()
     }
@@ -655,7 +674,7 @@ impl Layout {
         // A local action must still be the planned one when it starts.
         scopes.extend(starting().filter_map(|source| match &source.origin {
             Definer::File(file) => Some((file.clone(), String::new())),
-            Definer::Commit(..) => None,
+            Definer::Commit(..) | Definer::Image => None,
         }));
         Some(scopes)
     }

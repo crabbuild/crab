@@ -1,0 +1,23 @@
+# The interface of actions/setup-node v4.4.0. The runner image has its programs.
+# Crab has no cache service for them, so the one that saves a cache never runs.
+inputs:
+  always-auth:
+    default: 'false'
+  architecture:
+  cache:
+  cache-dependency-path:
+  check-latest:
+    default: false
+  mirror:
+  mirror-token:
+  node-version:
+  node-version-file:
+  registry-url:
+  scope:
+  token:
+outputs:
+  cache-hit:
+  node-version:
+runs:
+  using: node20
+  main: dist/setup/index.js

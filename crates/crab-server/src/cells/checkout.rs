@@ -77,7 +77,8 @@ pub(super) struct Source {
     /// change hands, because the approval names it by its ID.
     owner_epoch: Option<u32>,
     commit: String,
-    /// The branch or pull request of the run, and nothing for a shared action.
+    /// The branch, pull request or commit that a run checks out, and nothing
+    /// for a shared action.
     reference: Option<String>,
     // As in `fetch-depth`. Zero also brings all branches and tags.
     depth: u32,
@@ -100,13 +101,20 @@ impl Source {
             uses.is_some_and(|uses| uses.starts_with("actions/checkout@"))
         });
         if let Some(step) = checkout.next() {
-            let depth = step.get("with").and_then(|with| with.get("fetch-depth"));
-            let depth = depth.map_or(Some(1), fetch_depth);
+            let input = |name| step.get("with").and_then(|with| with.get(name));
+            let depth = input("fetch-depth").map_or(Some(1), fetch_depth);
+            // As with `actions/checkout`, asking for a commit selects no branch.
+            let detached = input("ref").is_some_and(|name| *name == run.commit);
+            let reference = if detached {
+                &run.commit
+            } else {
+                &run.reference
+            };
             sources.push(Self {
                 repository: run.key.repository,
                 owner_epoch: Some(run.owner_epoch),
                 commit: run.commit.clone(),
-                reference: Some(run.reference.clone()),
+                reference: Some(reference.clone()),
                 depth: depth.ok_or(Error::Invalid("Invalid fetch-depth"))?,
             });
         }

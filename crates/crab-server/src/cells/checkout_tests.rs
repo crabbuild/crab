@@ -36,6 +36,32 @@ fn a_ticket_admits_its_commits_to_one_sandbox() {
     assert_eq!(verify(&ticket, "ActionSandbox:1", &stranger), None);
 }
 
+#[test]
+fn a_checkout_selects_the_branch_unless_it_asks_for_the_commit() {
+    let (id, commit) = (Uuid::now_v7(), "c".repeat(40));
+    let run: Run = serde_json::from_value(json!({
+        "key": {"repository": id, "run": id, "attempt": 1},
+        "workflow": id, "event": id, "source_transaction": "t",
+        "full_name": "team/private", "path": ".github/workflows/ci.yml",
+        "reference": "refs/heads/main", "commit": commit, "owner_epoch": 1,
+        "plan_digest": "", "queued_ms": 0, "source_expires_ms": 0,
+        "queue_deadline_ms": 0, "deadline_ms": 0,
+    }))
+    .unwrap();
+    for (name, selected) in [
+        ("", "refs/heads/main"),
+        ("refs/heads/main", "refs/heads/main"),
+        (commit.as_str(), commit.as_str()),
+    ] {
+        let step = json!({"uses": "actions/checkout@v4", "with": {"ref": name}});
+        let mut first = Instruction::default();
+        first.step = step.as_object().cloned();
+        let sources = Source::all(&run, &first).unwrap();
+        assert_eq!(sources[0].reference.as_deref(), Some(selected));
+        assert_eq!(sources[0].commit, commit);
+    }
+}
+
 async fn pushed(h: &Harness, path: &std::path::Path, refs: &[&str]) {
     let alice = h.login().await;
     let body = json!({"owner":"team","repository":"private","access":"write"});

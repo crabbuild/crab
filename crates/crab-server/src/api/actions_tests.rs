@@ -171,6 +171,7 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let plan: Value = preview.json().await.unwrap();
     assert_eq!(plan["matched"], true);
     assert_eq!(plan["jobs"][0]["runner"], "ubuntu-latest");
+    assert_eq!(plan["unset"], json!([]));
     assert_eq!(plan["commit"], commit);
     assert_eq!(plan["plan_digest"].as_str().unwrap().len(), 64);
     assert_eq!(result["workflows"].as_array().unwrap().len(), 2);
@@ -3735,23 +3736,28 @@ async fn an_operator_lets_a_repository_use_private_actions() {
     let commit = checkout.commit(CI, &source).await;
     checkout.push("main").await;
     let skipped = "/api/repos/team/private/actions/skipped";
-    let refused = async {
-        loop {
-            let skips = h.json(skipped, &alice).await;
-            if let Some(event) = skips["events"].get(0) {
-                return event.clone();
+    let refused = async |code: &str| {
+        let event = async {
+            loop {
+                let skips = h.json(skipped, &alice).await;
+                let event = &skips["events"][0];
+                if event["code"] == code {
+                    return event["reason"].clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+        };
+        let event = tokio::time::timeout(std::time::Duration::from_secs(60), event);
+        event.await.unwrap()
     };
-    let refused = tokio::time::timeout(std::time::Duration::from_secs(60), refused).await;
-    assert_eq!(refused.unwrap()["reason"], "unavailable action repository");
+    let reason = refused("unsupported").await;
+    assert_eq!(reason, "unavailable action repository");
 
     let approvals = keys.path().join("approvals");
     let current = std::fs::read(approvals.join("policy-0.json")).unwrap();
     let mut next: Value = serde_json::from_slice(&current).unwrap();
-    next["actions"] = json!([id]);
     let issuer = SigningKey::from_bytes(&ISSUER);
+    next["actions"] = json!([id]);
     crate::tests::actions::approve(&approvals, "policy-0", &issuer, &next);
     h.executor.clone().unwrap().approvals.reload().await;
     let pushed = ended(&h, &alice, 1).await;

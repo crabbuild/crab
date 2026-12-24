@@ -318,8 +318,8 @@ another implementation under a commit identity.
    caching, `actions/cache@v4` and `actions/upload-artifact@v4` /
    `actions/download-artifact@v4` first. Exercise both tags and full SHAs.
    Later major tags share this implementation while their releases differ
-   only in the JavaScript runtime and in inputs that planning refuses.
-   Check the release notes before accepting another one.
+   only in the JavaScript runtime and in inputs that planning refuses or that
+   Crab does not need. Check the release notes before accepting another one.
    A copy of the action source alone is insufficient. For example,
    [setup-node v4](https://github.com/actions/setup-node/blob/v4/README.md)
    can fetch Node from GitHub on a tool-cache miss. Supply the tool locally
@@ -1271,6 +1271,25 @@ across all revisions. These groups overlap. Only `rust.yml` declares
 `merge_group`. Its first checkout requests full history with
 `fetch-depth: 0`. The bounded queue trial below uses a different workflow
 and does not qualify Crab's own CI.
+
+On 2026-12-24 the planner itself read the 21 workflows of Crab `df108e4bdb2`. It
+treated the public actions that they use as imported:
+
+| Result | Workflows |
+| --- | --- |
+| Planned | `cache-service`, `gc-qualification`, `http-server-release`, `replica-enterprise`, `rust`. For a push and a pull request also `workflow-native` |
+| Planned with approved runner labels | `sdk` for a push and a pull request |
+| Refused for macOS or Windows | `dataset-scale-rustfs`, `git-protocol-v2-partial-clone`, `large-repository-rustfs`, `nfs-mount`, `desktop`. For a manual run also `sdk` and `workflow-native` |
+| Refused for a commit of a native action | `architecture`, `http-server-container` |
+| Refused for their size | `release`, `s3-gateway` |
+| Refused for an environment | `pb-provider-qualification`, `replica-live-evidence` |
+| Refused for write permissions | `container-images` |
+| Only called by others | `provider-cdn-qualification`, `provider-cdn-transport` |
+
+`workflow-native` selects two more systems for a manual run and is the negative
+fixture for them. Of the planned workflows only `rust` names a GitHub host in a
+command, to build a linter. None has run on Crab. Their jobs also need a
+compiler in the runner image, package registries and a larger disk.
 
 #### Cellar qualification
 
@@ -2478,7 +2497,7 @@ Each run still uses the immutable commit captured at admission. A manual
 preview on the default branch returns the plan digest without queueing work.
 A grant wakes the parent. The Repository acknowledges the claim before the
 parent opens an isolated child. A fresh authority read gates submission.
-One managed command runs up to 32 steps in a shared workspace.
+One managed command runs up to 48 steps in a shared workspace.
 The alarm checkpoints and acknowledges bounded observations, evaluates
 the next step and rechecks the Repository lease before sending it.
 A fixed in-sandbox helper publishes each numbered instruction by rename.
@@ -4680,6 +4699,11 @@ inputs that only another trigger declares. Secrets, variables and the token are
 empty, like names that nobody has set. The preview lists them, so that a
 reviewer sees what a workflow expects. Write permissions stay refused.
 
+A `strategy` and `runs-on` can contain any expression over values that are known
+before the run. `actions/setup-node` starts the original program in the image
+like any JavaScript action, so it takes all inputs. Without a network it finds
+only Node 22.
+
 A survey on 2026-12-24 planned the 312 workflow files of 61 public projects for
 a push, a pull request and a manual run with the inputs that it requires. It
 treated the definitions of those 68 actions as imported:
@@ -4689,12 +4713,13 @@ treated the definitions of those 68 actions as imported:
 | Native and local actions | 276 | 0 |
 | With composite actions of other repositories | 276 | 5 |
 | With JavaScript actions | 276 | 27 |
-| With these rules | 265 | 39 |
+| With the rules of GitHub above | 265 | 39 |
+| With all of setup-node and these expressions | 265 | 44 |
 
 Workflows for pushed tags alone no longer count. The most frequent first reasons
-for a refusal are now commits of native actions (78 files), write permissions
-(48) and other runner labels (33). A planned workflow can still fail in a job,
-for example without a server that it downloads from.
+for a refusal are now commits of native actions (96 files) and write permissions
+(48). A planned workflow can still fail in a job, for example without a server
+that it downloads from.
 
 An action of another repository on the server runs the same way. While
 [planning](../../../crates/crab-server/src/actions/imports.rs) an event, the

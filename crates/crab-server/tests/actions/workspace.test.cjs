@@ -998,6 +998,16 @@ test("an action selects its version of Node.js", () => {
     assert.equal(end.steps.main.outputs.node, "/home/runner/externals/node24/bin/node");
 });
 
+test("setting up Node.js explains a failure that the log can hide", () => {
+    const step = { env: {}, with: {}, program: { node: 20, file: "/probe/setup-node/dist/setup/index.js", env: [] } };
+    // Only the runner image has this program.
+    const prelude = 'const child = require("node:child_process"), files = require("node:fs"), real = child.spawn;' +
+        "files.existsSync = () => true;" +
+        "child.spawn = (command, args, options) => real(command, ['-e', 'process.exit(1)'], options);";
+    const { log } = last(collect({ run: "true" }, 60000, [{ step }], undefined, undefined, prelude));
+    assert.deepEqual([log.exit, log.notice], [1, "node"]);
+});
+
 test("an action without its program or with an invalid state says so", () => {
     const { source, main } = javascript(["set('STATE', 'no assignment');"], []);
     const missing = structuredClone(main);

@@ -1,4 +1,23 @@
-use super::{Check, Fields, Value, fields, scalar};
+use super::{Check, Fields, Value, condition::Context, fields, scalar};
+
+/// Evaluates every expression in a definition that must be known before the
+/// run, such as a matrix.
+pub(super) fn known(value: &Value, scope: &Context<'_>) -> Check<Value> {
+    Ok(match value {
+        Value::Array(items) => {
+            let items = items.iter().map(|item| known(item, scope));
+            items.collect::<Check<Vec<_>>>()?.into()
+        }
+        Value::Object(map) => {
+            let entries = map.iter();
+            let entries = entries.map(|(key, value)| Ok((key.clone(), known(value, scope)?)));
+            entries.collect::<Check<Fields>>()?.into()
+        }
+        _ => scope
+            .template(value)?
+            .ok_or("expected a known planning value")?,
+    })
+}
 
 pub(super) fn expand(strategy: Option<&Value>) -> Check<Vec<Fields>> {
     let Some(strategy) = strategy else {

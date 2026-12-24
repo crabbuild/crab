@@ -140,6 +140,7 @@ pub(super) enum Notice {
     State,
     Directory,
     Program,
+    Node,
     Spawn,
     Disk,
     Checkout,
@@ -165,6 +166,9 @@ impl Notice {
             Self::Directory => "The working directory does not exist in the workspace.",
             Self::Program => {
                 "The program of this action does not exist. Commit the built files of a JavaScript action."
+            }
+            Self::Node => {
+                "Node.js could not be set up. The runner image has version 22. Others need a connection that the approval of this workflow allows, for example to nodejs.org."
             }
             Self::Spawn => {
                 "The command could not start. The job may have reached its limit of 400 processes."
