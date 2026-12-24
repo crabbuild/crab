@@ -1031,16 +1031,84 @@ p.notice.error {
   margin: --spacing(1) 0 0;
   font-size: var(--text-xs);
 }
+/* The bottom margin separates the commit overview from the sticky diff workspace. */
 .commit-summary {
-  padding: --spacing(6);
+  display: grid;
+  gap: --spacing(3);
+  margin: --spacing(4) 0 --spacing(6);
 }
-.commit-summary h2 {
-  margin-bottom: --spacing(2);
+.commit-summary-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: --spacing(2) --spacing(4);
+}
+.commit-summary-header h2 {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: 600;
+}
+.commit-summary-header h2 code {
+  font-family: var(--font-mono);
+  font-size: inherit;
+  font-weight: 500;
+}
+.commit-summary-byline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: --spacing(1.5);
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: var(--text-sm);
+}
+.commit-summary-byline strong {
+  color: var(--foreground);
+  font-weight: 600;
+}
+.commit-summary-box {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--background);
+}
+.commit-summary-message {
+  padding: --spacing(3) --spacing(4);
+}
+.commit-summary-message h3 {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 .commit-message {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  margin: --spacing(4) 0;
+  margin: --spacing(2) 0 0;
+  color: var(--muted-foreground);
+  font-size: var(--text-sm);
+}
+.commit-summary-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: --spacing(1) --spacing(4);
+  padding: --spacing(2) --spacing(4);
+  border-top: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+}
+.commit-summary-meta code {
+  color: var(--foreground);
+  font-family: var(--font-mono);
+}
+.commit-summary-oid {
+  display: inline-flex;
+  align-items: center;
+  gap: --spacing(1);
 }
 .change-workspace-heading {
   display: flex;
