@@ -1369,28 +1369,6 @@ fn index_order(
     Ok(evidence_order(&links.collect::<Result<Vec<_>>>()?))
 }
 
-/// List the tips whose closures the evidence of one control borrows.
-///
-/// `store` reads the evidence of a paged control.
-pub async fn control_borrowed_tips(
-    control: &CapsuleControl,
-    store: &Store,
-) -> Result<Vec<GitVisibilityOid>> {
-    if control.paged_visibility().is_none() {
-        return borrowed_tips(control.transaction(), control.visibility_delta()?);
-    }
-    let headers = control.paged_visibility_headers(store).await?;
-    let headers = headers.map(|(_, headers)| headers).unwrap_or_default();
-    let edits = control.transaction().edits().iter();
-    edits
-        .zip(&headers)
-        .filter_map(|(edit, header)| {
-            let tip = header.as_ref()?.borrowed_base(edit.expected_old())?;
-            Some(decode_oid(tip))
-        })
-        .collect()
-}
-
 /// List the tips whose closures the evidence of one transaction borrows.
 pub fn borrowed_tips(
     transaction: &CapsuleTransaction,

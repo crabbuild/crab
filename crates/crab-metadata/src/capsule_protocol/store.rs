@@ -782,13 +782,17 @@ impl RefHeadSnapshot {
         router: &StoreLayout<Store>,
         root: &super::RepositoryRoot,
     ) -> Result<Self> {
+        let active = &self.active;
+        let mut incomplete = Vec::new();
         for head in &mut self.heads {
-            if head.lacks_history(root, &self.active)? {
-                Arc::make_mut(head)
-                    .resolve_history(router, root, &self.active)
-                    .await?;
+            if head.lacks_history(root, active)? {
+                incomplete.push(Arc::make_mut(head));
             }
         }
+        // Each page of a ref names the one before it. Other refs need not wait for them.
+        futures_util::stream::iter(incomplete.into_iter().map(Ok))
+            .try_for_each_concurrent(32, |head| head.resolve_history(router, root, active))
+            .await?;
         Ok(self)
     }
 

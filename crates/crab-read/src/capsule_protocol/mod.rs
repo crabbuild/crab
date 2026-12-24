@@ -9,7 +9,7 @@ use crab_metadata::capsule_protocol::{
     PackSourceDescriptor, PackSourceKind, PointerCatalog, PointerCatalogAssembly, RefHeadCache,
     RefHeadSnapshot, RootRecord, RootSnapshot, VisibilityReconciliation, VisibleRefHeads,
     apply_transaction_visibility_index, borrowed_tips, capture_ref_head_snapshot, capture_ref_tips,
-    control_borrowed_tips, load_root, resolve_referenced_activations, visibility_is_ready,
+    load_root, resolve_referenced_activations, visibility_is_ready,
 };
 use crab_metadata::capsule_protocol::{
     materialize_visible_ref_heads, order_ref_controls, refs_before, select_ref_control_frontiers,
@@ -734,10 +734,19 @@ impl OpenedRun {
     }
 
     async fn load_for_git(router: &StoreLayout<Store>, pointer: CapsulePointer) -> Result<Self> {
-        let (mut control, capsules) =
+        let (mut control, mut capsules) =
             crab_metadata::capsule_protocol::load_capsule_run_fetch_control(router, &pointer)
                 .await
                 .map_err(metadata_control_error)?;
+        // Ordering the pending transactions needs the evidence of each. Runs load at
+        // once, so that pass would otherwise make these requests one after another.
+        if let [capsule] = capsules.as_mut_slice() {
+            capsule.coalesce_transition(&mut pointer.size());
+        }
+        for capsule in &capsules {
+            let headers = capsule.paged_visibility_headers(router.store());
+            headers.await.map_err(metadata_control_error)?;
+        }
         // Decoded admission takes several times the space of the lists.
         let admission = control.take_admission();
         let maximum = capsules.len().saturating_mul(MAX_LISTED_OBJECTS);
@@ -2072,27 +2081,35 @@ impl CapsuleRepositoryView {
                 )?);
                 transactions.push(transaction);
             }
-            for control in &self.capsule_controls {
-                borrowed.extend(match &self.metadata_layout {
-                    Some(layout) => control_borrowed_tips(control, layout.store()).await?,
-                    None => borrowed_tips(control.transaction(), control.visibility_delta()?)?,
-                });
+            let controls = match &self.metadata_layout {
+                // A control keeps the evidence that it read, so reading all of it
+                // before any use holds no more memory.
+                Some(layout) => {
+                    let controls = self.capsule_controls.iter().cloned();
+                    futures_util::stream::iter(controls.map(|control| async move {
+                        control.materialize_visibility(layout.store()).await
+                    }))
+                    .buffered(CAPSULE_FRONTIER_READ_CONCURRENCY)
+                    .try_collect::<Vec<_>>()
+                    .await?
+                }
+                None => self.capsule_controls.clone(),
+            };
+            for control in &controls {
+                borrowed.extend(borrowed_tips(
+                    control.transaction(),
+                    control.visibility_delta()?,
+                )?);
             }
-            let transactions = transactions.iter().chain(
-                self.capsule_controls
-                    .iter()
-                    .map(CapsuleControl::transaction),
-            );
+            let transactions = transactions
+                .iter()
+                .chain(controls.iter().map(CapsuleControl::transaction));
             index.keep_bases(borrowed, &refs_before(&self.refs, transactions))?;
             for capsule in &self.capsules {
                 apply_capsule_visibility_index(capsule, &mut index)?;
             }
-            for capsule in &self.capsule_controls {
-                let complete = match &self.metadata_layout {
-                    Some(layout) => capsule.materialize_visibility(layout.store()).await?,
-                    None => capsule.clone(),
-                };
-                apply_capsule_control_visibility_index(&complete, &mut index)?;
+            for control in &controls {
+                apply_capsule_control_visibility_index(control, &mut index)?;
             }
             index.drop_bases();
         }

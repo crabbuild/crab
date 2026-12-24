@@ -282,6 +282,7 @@ async fn large_ref_frontiers_bound_active_reads_without_dropping_refs() {
     };
     for mode in ["complete", "metadata", "git", "fetch", "tip-bound"] {
         reads.peak.store(0, Ordering::SeqCst);
+        reads.total.store(0, Ordering::SeqCst);
         let view = match mode {
             "complete" => send(open_view_from_root(&layout, root.clone(), limits)).await,
             "metadata" => {
@@ -316,8 +317,11 @@ async fn large_ref_frontiers_bound_active_reads_without_dropping_refs() {
         let peak = reads.peak.load(Ordering::SeqCst);
         assert!((2..=32).contains(&peak), "{mode}: {peak} concurrent reads");
         assert_eq!(reads.active.load(Ordering::SeqCst), 0, "{mode}");
+        let opened = reads.total.swap(0, Ordering::SeqCst);
+        assert!(opened <= 3 * expected.len(), "{mode}: {opened} reads");
         if matches!(mode, "git" | "tip-bound") {
-            reads.total.store(0, Ordering::SeqCst);
+            // A Git view opens with the evidence of the pending pushes.
+            let reads_later = mode == "tip-bound";
             let selected = vec!["refs/heads/developer-042".to_owned()];
             let transitions = send(view.tip_bound_transitions(&selected)).await.unwrap();
             assert_eq!(
@@ -325,7 +329,7 @@ async fn large_ref_frontiers_bound_active_reads_without_dropping_refs() {
                     transitions.keys().cloned().collect::<Vec<_>>(),
                     reads.total.load(Ordering::SeqCst)
                 ),
-                (selected, 1),
+                (selected, usize::from(reads_later)),
                 "one requested ref must not expand every developer's history"
             );
             reads.peak.store(0, Ordering::SeqCst);
@@ -333,10 +337,8 @@ async fn large_ref_frontiers_bound_active_reads_without_dropping_refs() {
             let transitions = send(view.tip_bound_transitions(&names)).await.unwrap();
             assert_eq!(transitions.len(), expected.len());
             let peak = reads.peak.load(Ordering::SeqCst);
-            assert!(
-                (2..=32).contains(&peak),
-                "transitions: {peak} concurrent reads"
-            );
+            assert_eq!(peak >= 2, reads_later, "{mode}");
+            assert!(peak <= 32, "transitions: {peak} concurrent reads");
             assert_eq!(reads.active.load(Ordering::SeqCst), 0);
         }
     }

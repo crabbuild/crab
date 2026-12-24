@@ -35,6 +35,10 @@ use crab_storage::{
 use crab_write::capsule_protocol::{InstalledHeads, LogEntry, LoggedPublication, install_logged};
 use futures_util::FutureExt;
 use gix_hash::ObjectId;
+use object_store::{
+    ObjectStore,
+    throttle::{ThrottleConfig, ThrottledStore},
+};
 use tokio_util::sync::CancellationToken;
 
 const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
@@ -1262,6 +1266,98 @@ async fn a_busy_branch_costs_the_origin_two_writes_for_many_pushes() {
     assert!(run.size() <= 1024 * 1024 && run.size() < leaves * 5 / 4);
     session.checkpoint().await;
     assert_origin(&session, "checkpoint").await;
+    session.runtime.shutdown().await;
+}
+
+/// Counts how often its client waits, however many requests it sends at once.
+#[derive(Default)]
+struct Rounds {
+    running: AtomicUsize,
+    waits: AtomicUsize,
+}
+
+impl StorageObserver for Rounds {
+    fn started(&self, _operation: StorageOperation) {
+        if self.running.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn finished(&self, _observation: StorageObservation) {
+        self.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Open the origin as a new process does, for which every read takes a while.
+async fn open_remotely(
+    session: &mut Session,
+    bucket: Arc<dyn ObjectStore>,
+) -> (CapsuleRepositoryView, Arc<Rounds>) {
+    let delay = Duration::from_millis(20);
+    let config = ThrottleConfig {
+        wait_get_per_call: delay,
+        wait_list_per_call: delay,
+        ..ThrottleConfig::default()
+    };
+    let rounds = Arc::new(Rounds::default());
+    let store = Store::new(Arc::new(ThrottledStore::new(bucket, config)))
+        .with_storage_observer(rounds.clone());
+    session.layout = StoreLayout::new(store, session.layout.repo_prefix().to_owned());
+    (open_origin(session).await, rounds)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_process_waits_only_for_the_history_of_one_branch() {
+    const PUSHES: usize = 24;
+    let directory = tempfile::tempdir().unwrap();
+    let (base, commits) = history(directory.path(), 200, 1, PUSHES);
+    let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut session = Session::new(Store::new(Arc::clone(&bucket))).await;
+    let mut old = None;
+    for new in std::iter::once(base).chain(commits) {
+        let new = Some(new);
+        let updates = [MAIN, "refs/heads/release"].map(|name| RefUpdate {
+            name: name.to_owned(),
+            old,
+            new,
+        });
+        session.push(directory.path(), updates.to_vec()).await;
+        // Each push gets a stored run of its own.
+        session.install().await;
+        old = new;
+    }
+    let (_, rounds) = open_remotely(&mut session, bucket).await;
+    let rounds = rounds.waits.load(Ordering::SeqCst);
+    println!("{PUSHES} pushes to two branches take {rounds} rounds to open");
+    // A branch names its runs in pages of three, and each page leads to the next.
+    assert!(rounds <= PUSHES / 3 + 8);
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_complete_index_reads_the_evidence_of_all_pushes_at_once() {
+    const PUSHES: usize = 12;
+    let directory = tempfile::tempdir().unwrap();
+    let (_, commits) = history(directory.path(), 1_000, 1, PUSHES);
+    let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut session = Session::new(Store::new(Arc::clone(&bucket))).await;
+    // Each branch then lists its whole history, too much to read when a view opens.
+    session.borrows = false;
+    for (push, new) in commits.into_iter().enumerate() {
+        let create = RefUpdate {
+            name: format!("refs/heads/b{push}"),
+            old: None,
+            new: Some(new),
+        };
+        session.push(directory.path(), vec![create]).await;
+        session.install().await;
+    }
+    let (origin, rounds) = open_remotely(&mut session, bucket).await;
+    rounds.waits.store(0, Ordering::SeqCst);
+    origin.git_visibility_index().await.unwrap();
+    let rounds = rounds.waits.load(Ordering::SeqCst);
+    println!("{PUSHES} new branches take {rounds} rounds to list");
+    assert!((1..=4).contains(&rounds));
     session.runtime.shutdown().await;
 }
 

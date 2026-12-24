@@ -53,7 +53,7 @@ pub use capsule::{
 #[cfg(feature = "storage")]
 pub use captured_visibility::{
     CapturedVisibility, Closure, VisibilityReconciliation, apply_transaction_visibility_index,
-    borrowed_tips, control_borrowed_tips, visibility_is_ready,
+    borrowed_tips, visibility_is_ready,
 };
 #[cfg(feature = "storage")]
 pub use catalog_capture::{

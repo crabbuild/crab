@@ -958,7 +958,8 @@ impl CapsuleControl {
     }
 
     #[cfg(feature = "storage")]
-    /// Share a bounded visibility read between header validation and a selected transition.
+    /// Read small evidence whole with its first page. Use this where every edit of the
+    /// transaction is needed.
     pub fn coalesce_transition(&mut self, remaining: &mut u64) {
         if let Some(ControlVisibility::Paged(reader)) = &mut self.visibility
             && let Some(reader) = Arc::get_mut(reader)

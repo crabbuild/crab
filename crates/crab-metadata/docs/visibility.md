@@ -139,9 +139,12 @@ no automatic migration is provided.
 `load_capsule_run_git_control` preserves complete reference controls and
 verifies counts against the pack directory. Publication-leaf control suffixes up
 to 64 KiB share one read with their small admission region. Admission trees
-remain undecoded; larger regions and compacted histories keep paged opening. Git
-views keep leaf visibility sections cold until selected transitions or
-membership are requested.
+remain undecoded; larger regions and compacted histories keep paged opening.
+
+Runs load concurrently, and a Git view reads the edit headers of each run with
+it, because ordering the pending transactions needs them. A run of one
+publication supplies a section of up to 16 KiB whole. Larger sections stay cold
+until selected transitions or membership are requested.
 
 Its paged admission reader returns authenticated misses and preserves request
 order and duplicates; cached and fetched pages share one encoded-work budget.
@@ -213,7 +216,8 @@ shared results.
 
 Metadata owns shared lazy closure reconciliation for catalog and Git captures. A
 many-ref Git control reads its tips' edit evidence concurrently, at most 16 at
-once, and checks closures in edit order, so errors keep sequential precedence.
+once, and checks closures in edit order, so errors keep sequential precedence. A
+complete index loads up to 32 sections at once and applies them in order.
 Complete metadata capture remains available for maintenance and publication.
 
 Native Xet preparation captures catalog roots directly; shared/protected
