@@ -8,7 +8,7 @@ use crate::CellsConfig;
 pub(crate) struct IdentityFiles {
     _directory: TempDir,
     pub(crate) certificate: std::path::PathBuf,
-    private_key: std::path::PathBuf,
+    pub(crate) private_key: std::path::PathBuf,
     pub(crate) other_key: std::path::PathBuf,
     pub(crate) ca: std::path::PathBuf,
 }

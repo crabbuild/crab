@@ -15,7 +15,7 @@ const collector = strict("shell.cjs");
 // The host delivers files under this prefix, and nothing under another one.
 const inbox = "$TMPDIR/in-";
 // The prelude replaces parts of Node before the runner uses them.
-function collect(step, ttl = 60000, following = [], source, file_scope, prelude = "", visible = { lines: ["approved"] }) {
+function collect(step, ttl = 60000, following = [], source, file_scope, prelude = "", visible = { lines: ["approved"] }, proxy) {
     const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
     const slot = name => inbox.replace("$TMPDIR", dir) + name;
     try {
@@ -34,7 +34,7 @@ function collect(step, ttl = 60000, following = [], source, file_scope, prelude 
         const first = { step, file_scope, id: step?.id, count: following.length + 1,
             github_env: { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
                 GITHUB_REF: "refs/heads/topic", GITHUB_EVENT_NAME: "push", GITHUB_JOB: "build" },
-            source, visible };
+            source, visible, proxy };
         const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" }, inbox: slot("") });
         return spawnSync(process.execPath, ["-e", prelude + collector, input], {
             env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir },
@@ -467,6 +467,19 @@ test("the first instruction binds job defaults even when its step is skipped", (
 test("a workflow can replace CI but no other default variable", () => {
     for (const [env, ci] of [[{}, "true"], [{ CI: "", GITHUB_ACTIONS: "false" }, ""]]) {
         const result = collect({ env, run: 'test "$CI" = "' + ci + '" && test "$GITHUB_ACTIONS" = true' });
+        assert.equal(last(result).failed, false);
+    }
+});
+
+test("a job finds the proxy for its approved servers unless it names another one", () => {
+    const proxy = "http://127.0.0.1:3128";
+    for (const [offered, env, expected] of [
+        [undefined, {}, " "],
+        [proxy, {}, proxy + " " + proxy],
+        [proxy, { HTTPS_PROXY: "", https_proxy: "" }, " "],
+    ]) {
+        const run = 'test "$HTTPS_PROXY $https_proxy" = "' + expected + '"';
+        const result = collect({ env, run }, 60000, [], undefined, undefined, "", undefined, offered);
         assert.equal(last(result).failed, false);
     }
 });

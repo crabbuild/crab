@@ -55,7 +55,7 @@ fs4 = "0.13.1"
 jsonwebtoken.workspace = true
 flate2 = { workspace = true }
 http-body = "1"
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 crab-remote-git = { workspace = true }
 crab-s3-gateway = { workspace = true }
@@ -107,7 +107,7 @@ tree-sitter-rust = "=0.24.0"
 tree-sitter-typescript = "=0.23.2"
 tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = "0.26"
-tokio-util = { workspace = true, features = ["io", "rt"] }
+tokio-util = { workspace = true, features = ["codec", "io", "rt"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

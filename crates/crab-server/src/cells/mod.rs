@@ -15,6 +15,7 @@ pub(crate) use enrollment::{executor_memory_bytes, has_executor_memory};
 mod executor;
 mod initializer;
 pub(crate) mod loaded;
+mod network;
 pub(crate) mod organization;
 pub(crate) mod package_registry;
 pub(crate) mod package_registry_catalog;

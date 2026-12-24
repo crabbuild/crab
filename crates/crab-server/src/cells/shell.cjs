@@ -199,6 +199,11 @@ function emit(value) {
 // which approved line a line equals, and no other text leaves the sandbox.
 const readable = first.visible === "text";
 const approved = (first.visible?.lines ?? []).map(line => Buffer.from(line));
+// The host opens the approved servers to a proxy beside the job.
+const network = first.proxy ? {
+    HTTPS_PROXY: first.proxy, https_proxy: first.proxy,
+    NO_PROXY: "localhost,127.0.0.1", no_proxy: "localhost,127.0.0.1",
+} : {};
 // A readable line shows this many characters. The collector keeps at least
 // twice as many, so it finds every value to hide that starts among them.
 const LINE = 4096;
@@ -559,7 +564,7 @@ async function execute(step, index, output, environment, artifact) {
         return 0;
     }
     // As on GitHub, a workflow can replace CI but none of the other defaults.
-    const env = { ...process.env, CI: "true", ...step.env, ...first.github_env,
+    const env = { ...process.env, CI: "true", ...network, ...step.env, ...first.github_env,
         GITHUB_ACTIONS: "true", GITHUB_WORKSPACE: workspace,
         RUNNER_OS: runner.os, RUNNER_ARCH: runner.arch, RUNNER_ENVIRONMENT: runner.environment,
         RUNNER_TEMP: runnerTemp, RUNNER_TOOL_CACHE: "/probe/cache/tool_cache",

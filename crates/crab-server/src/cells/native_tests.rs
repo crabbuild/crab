@@ -1566,6 +1566,16 @@ jobs:
     for field in ["log_text", "log_lines"] {
         policy.as_object_mut().unwrap().remove(field);
     }
+    let mirror = serde_json::json!({"host":"npm.example.com"});
+    for (network, valid) in [
+        (vec![mirror.clone(); 16], true),
+        (vec![mirror.clone(); 17], false),
+        (vec![mirror, serde_json::json!({"host":"github.com"})], false),
+    ] {
+        policy["network"] = network.into();
+        assert_eq!(load(&policy).await.is_ok(), valid);
+    }
+    policy.as_object_mut().unwrap().remove("network");
     for slots in [0, 2, 3] {
         policy["slots"] = serde_json::json!(slots);
         assert!(load(&policy).await.is_err());

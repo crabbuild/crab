@@ -102,6 +102,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/runtime.rs` | Native runtime. |
 | `src/cells/client.rs` | Authority-checked `CellClient` and target-bound read receipts. `src/cells/timing.rs` measures local SQL command phases outside durable receipts. |
 | `src/cells/loaded.rs` | Keeps a Cell loaded on a server at its Cell limit: sandboxes, runs with active jobs, and repositories that this server publishes to. |
+| `src/cells/network.rs`, `src/cells/network.cjs` | Carries connections of Actions jobs to the servers named in their approval, over a container exec. The host checks the name and opens every connection. |
 | `src/cells/turns.rs` | Shares the sandboxes of a server between the Actions runs of all its repositories, in the order of their requests. |
 | `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |

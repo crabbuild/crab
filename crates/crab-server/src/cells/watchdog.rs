@@ -1,5 +1,10 @@
 //! The container owner enforces the committed lease even if the guest stops responding.
-use super::{Error, Result, loaded, sandbox::CLASS, unix_now_ms};
+use super::{
+    Error, Result, loaded,
+    network::{self, Endpoint},
+    sandbox::CLASS,
+    unix_now_ms,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cellar::sdk::{
     Context, HandlerFuture,
@@ -7,11 +12,7 @@ use cellar::sdk::{
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
@@ -19,7 +20,7 @@ use tokio::{
     task::{AbortHandle, Id, JoinHandle},
     time::Instant,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 fn engine() -> Result<reqwest::Client> {
     let client = reqwest::Client::builder()
@@ -134,11 +135,14 @@ struct Timer {
     monitor: AbortHandle,
     until: i64,
     deadline: Instant,
+    // The connections of a job end with its lease.
+    _network: Option<AbortOnDropHandle<()>>,
 }
 
 pub(super) struct Watchdog {
     inner: Arc<dyn SandboxExecutor>,
-    approvals: BTreeSet<String>,
+    // What the sandboxes of each approval can reach.
+    approvals: BTreeMap<String, Arc<[Endpoint]>>,
     docker: reqwest::Client,
     key: VerifyingKey,
     image: String,
@@ -192,7 +196,7 @@ fn check_host(info: &Value, slots: u8) -> Result<()> {
 
 impl Watchdog {
     pub(super) async fn install(
-        approvals: BTreeSet<String>,
+        approvals: BTreeMap<String, Arc<[Endpoint]>>,
         key: VerifyingKey,
         image: &str,
         fence: &str,
@@ -281,7 +285,11 @@ impl Watchdog {
             return Err(Error::Expired);
         }
         let deadline = now + Duration::from_millis(remaining as u64);
-        let id = target(&self.containers(scope, false).await?, scope, &self.image)?;
+        let rows = self.containers(scope, false).await?;
+        let id = target(&rows, scope, &self.image)?;
+        let approval = rows[0]["Labels"]["cellar.user.approval"].as_str();
+        let endpoints = approval.and_then(|approval| self.approvals.get(approval));
+        let endpoints = endpoints.ok_or(Error::RequestConflict)?;
         let mut timers = self.timers.lock().await;
         if Instant::now() >= deadline {
             return Err(Error::Expired);
@@ -303,6 +311,12 @@ impl Watchdog {
             }
             return Ok(());
         }
+        // The workflow starts after the first lease, so its proxy must listen.
+        let network = if endpoints.is_empty() {
+            None
+        } else {
+            Some(network::relay(&self.docker, &id, endpoints.clone()).await?)
+        };
         // Demand a live crash guard before acknowledging the first lease.
         let (pipe, monitor) = guard(&id).await?;
         if Instant::now() >= deadline {
@@ -316,6 +330,7 @@ impl Watchdog {
                 id,
                 until,
                 deadline,
+                _network: network,
             },
         );
         let owner = self.clone();
@@ -391,7 +406,7 @@ impl Watchdog {
     }
 }
 
-async fn inspect(request: reqwest::RequestBuilder) -> Result<Value> {
+pub(super) async fn inspect(request: reqwest::RequestBuilder) -> Result<Value> {
     let response = request
         .send()
         .await
@@ -448,7 +463,7 @@ impl SandboxExecutor for Watchdog {
             let start = operation == "container.start";
             // Peers can hold different approvals while one replaces the other.
             let labels = &input["options"]["labels"];
-            if start && !self.approvals.iter().any(|a| *labels == approved(a)) {
+            if start && !self.approvals.keys().any(|a| *labels == approved(a)) {
                 return Err(SandboxFailure {
                     kind: SandboxFailureKind::Refused,
                 }

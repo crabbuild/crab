@@ -993,7 +993,8 @@ are left out. See the [evidence limits](../CELLAR.md#step-execution) for
 `hashFiles`.
 `actions/setup-node` can select Node 22 from the enrolled image.
 Steps share files, environment updates and outputs. Jobs receive no Git
-credentials or Internet access. The enrolled executor can renew a running
+credentials and reach only [approved servers](#network-access). The enrolled
+executor can renew a running
 job beyond its initial minute within the approved deadlines. On loss of
 renewal the collector stops every process of the job. At lease expiry
 the live worker independently signals the bound container through Docker. A manual submission
@@ -1036,6 +1037,17 @@ All steps of a job share these limits.
 
 A job that ends early runs no further step, not even with `if: always()`.
 The last line of its log gives the reason.
+
+#### Network access
+
+A job reaches no server unless the operator
+[approved it for the workflow](../CELLAR.md#network-access-for-jobs). If there
+are any, each step finds an HTTPS proxy for them in `HTTPS_PROXY`. Curl, Git,
+npm and Python use it without changes. For `fetch` and `https` in Node 22, set
+`NODE_USE_ENV_PROXY: 1`.
+
+The proxy refuses other servers with status 403. Plain HTTP and tools that
+ignore the proxy fail as on a computer without a network.
 
 #### Step command files
 

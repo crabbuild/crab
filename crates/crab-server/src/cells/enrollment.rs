@@ -3,6 +3,7 @@ use super::{
     Error, Result,
     action_logs::Visible,
     actions::Run,
+    network::Endpoint,
     repository::actions::push::{Policy, Workflow},
     unix_now_ms,
 };
@@ -46,6 +47,8 @@ struct Approval {
     log_lines: Vec<String>,
     #[serde(default)]
     log_text: bool,
+    #[serde(default)]
+    network: Vec<Endpoint>,
     repository: Uuid,
     owner_epoch: u32,
     commit: Option<String>,
@@ -365,6 +368,11 @@ impl Enrollment {
             {
                 return Err(Error::Invalid("Invalid Actions executor approval"));
             }
+            if approval.network.len() > 16 || !approval.network.iter().all(Endpoint::valid) {
+                return Err(Error::Invalid(
+                    "An Actions approval can name up to 16 HTTPS servers by their full host names, none of them of GitHub",
+                ));
+            }
             // An approval can expire while the server runs, so every use of it
             // checks the time. Refusing it here would also stop Git after a restart
             // and leave the sandboxes of the last process without cleanup.
@@ -452,6 +460,12 @@ impl Enrollment {
         }
     }
 
+    /// The proxy for the jobs of this run, if its approval opens any server.
+    pub(super) fn proxy(&self, run: &Run) -> Option<&'static str> {
+        let network = &self.approval(run)?.network;
+        (!network.is_empty()).then_some(super::network::PROXY)
+    }
+
     pub async fn install(
         &self,
         services: &mut ExternalNodeServices,
@@ -485,7 +499,10 @@ impl Enrollment {
             .map_err(Error::sdk)?,
         );
         let executor = super::watchdog::Watchdog::install(
-            self.approvals.iter().map(|a| a.digest.clone()).collect(),
+            self.approvals
+                .iter()
+                .map(|a| (a.digest.clone(), a.network.clone().into()))
+                .collect(),
             self.key.verifying_key(),
             &self.image,
             &self.fence_image,

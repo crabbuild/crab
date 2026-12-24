@@ -331,7 +331,7 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap, now: SystemTime) -
         .or(Some(u64::MAX))
 }
 
-fn is_global_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_global_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_global_v4(v4),
         IpAddr::V6(v6) => is_global_v6(v6),

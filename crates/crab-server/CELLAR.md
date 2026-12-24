@@ -299,6 +299,7 @@ give a job the Docker socket or host keys.
    | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
    | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Logs redact all others. Defaults to empty. |
    | `log_text` | Optional boolean. `true` shows [all output](docs/checks.md#execution-logs) to everyone who can write to the repository. Cannot be combined with `log_lines`. Defaults to `false`. |
+   | `network` | Optional list of up to 16 [servers that the jobs can reach](#network-access-for-jobs). Defaults to none. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
    | `plan_digest` | Reviewed 64-digit plan digest |
    | `commit` or `trusted_branch` | Exactly one source scope. Use the reviewed 40-digit lowercase Git ID for a single commit. |
@@ -419,6 +420,33 @@ The `crab-steps-v6` profile runs up to eight steps in a shared workspace.
 Use fresh development Cells. Drain peers and sign a new approval before
 enabling v6. It increases checkout limits and allows bounded renewal
 during staging. Earlier approvals cannot enable these changes.
+
+#### Network access for jobs
+
+A sandbox has no network. To let the jobs of a workflow download their
+dependencies, name each server in the approval of the workflow.
+
+```json
+"network": [
+  {"host": "registry.npmjs.org"},
+  {"host": "npm.example.com", "port": 8443, "address": "10.1.2.3"}
+]
+```
+
+| Field | Value |
+| --- | --- |
+| `host` | Full host name in lowercase, without wildcards. GitHub's hosts are refused. |
+| `port` | Defaults to 443. The server must use TLS. |
+| `address` | IP address of a private server. Without it, `host` must resolve to a public address. |
+
+Jobs use an HTTPS proxy in their sandbox. It passes each request to
+`crab-server`, which opens the connection from the Docker host. The firewall
+and resolver of that host apply. Crab compares the host, the port and the
+server name in the TLS handshake with the approval. It cannot see what a
+connection carries, so every approved server can receive whatever the job can
+read. Approve a mirror only if it does not fetch from GitHub on demand.
+
+The server log names the first 16 refused or failed connections of each job.
 
 #### Concurrent jobs
 

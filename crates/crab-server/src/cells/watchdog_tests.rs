@@ -66,8 +66,23 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
     } else {
         "amd64"
     };
+    let files = crate::tests::tls::IdentityFiles::generate();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = port.local_addr().unwrap().port();
+    let _server = Command::new("openssl")
+        .args(["s_server", "-quiet", "-www", "-accept", &port.to_string()])
+        .arg("-cert")
+        .arg(&files.certificate)
+        .arg("-key")
+        .arg(&files.private_key)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let approval = "a".repeat(64);
+    let mirror = json!([{"host":"npm.example.com","port":port,"address":"127.0.0.1"}]);
+    let mirror: Vec<Endpoint> = serde_json::from_value(mirror).unwrap();
     let guard = Watchdog::install(
-        BTreeSet::from(["a".repeat(64)]),
+        BTreeMap::from([(approval.clone(), mirror.into())]),
         key.verifying_key(),
         &runner,
         &fence,
@@ -92,6 +107,8 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
             "cellar.class=ActionSandbox",
             "--label",
             &format!("cellar.cell={scope}"),
+            "--label",
+            &format!("cellar.user.approval={approval}"),
             "--entrypoint",
             "/bin/sleep",
             &runner,
@@ -108,6 +125,18 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
     let wrong = guard.arm(&scope, &sign("another", until)).await;
     let armed = guard.arm(&scope, &sign(&scope, until)).await;
     let renewal = guard.arm(&scope, &sign(&scope, until + 4000)).await;
+    let [approved, refused] = [port, port ^ 1].map(|port| {
+        docker(&[
+            "exec",
+            &id,
+            "sh",
+            "-c",
+            &format!(
+                "curl -sko /dev/null -w '%{{http_connect}} %{{http_code}}' \
+                 -x http://127.0.0.1:3128 https://npm.example.com:{port}/ || true"
+            ),
+        ])
+    });
     tokio::time::sleep(Duration::from_secs(5)).await;
     let running = docker(&["inspect", "--format", "{{.State.Running}}", &id]);
     tokio::time::sleep(Duration::from_secs(6)).await;
@@ -179,6 +208,7 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
     assert!(wrong.is_err());
     armed.unwrap();
     renewal.unwrap();
+    assert_eq!([approved.as_str(), &refused], ["200 200", "403 000"]);
     assert_eq!(running, "true");
     assert_eq!(status, "false 137");
 }

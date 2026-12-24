@@ -761,6 +761,15 @@ Cellar's HTTP/HTTPS interception has profile-specific prerequisites.
 Do not assume its `runc` helper works under `runsc`. Prove the selected runtime
 and network combination in Phase 0.
 
+Cellar 0.3.0 starts `runsc` sandboxes without a network, and its helper needs
+`runc`. Crab therefore opens a path of its own for the servers that
+[an approval names](../../../crates/crab-server/CELLAR.md#network-access-for-jobs).
+A small proxy runs in the sandbox under another user than the job. It passes
+each HTTPS request over the streams of a container exec to `crab-server`, which
+checks the host, port and TLS server name and opens the connection. A sandbox
+gets no route, address or resolver, so metadata services and private networks
+stay out of reach.
+
 The fleet operator owns the engine socket; jobs never receive it. Docker actions,
 service containers and container builds remain outside first-release scope.
 Adding them requires a qualified orchestration/build mechanism that preserves
