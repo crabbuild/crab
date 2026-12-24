@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::{
     Address, Error, Result,
     application::{self, Mutation, MutationIdentity, Read},
+    loaded::{Publications, Publishing},
     timing::{self, CommandTiming},
 };
 pub(super) const REQUEST_BUDGET: Duration = Duration::from_secs(30);
@@ -20,6 +21,7 @@ pub(crate) struct CellClient {
     // Keep the SDK's recursive runtime graph inside this transport boundary;
     // HTTP handlers only need its bounded admission and cancellation contract.
     ingress: Arc<dyn Ingress>,
+    publications: Arc<Publications>,
     #[cfg(test)]
     commands: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -81,9 +83,10 @@ enum Delivery {
 }
 
 impl CellClient {
-    pub(crate) fn new(ingress: IngressHandle) -> Self {
+    pub(crate) fn new(ingress: IngressHandle, publications: Arc<Publications>) -> Self {
         Self {
             ingress: Arc::new(ingress),
+            publications,
             #[cfg(test)]
             commands: Arc::default(),
         }
@@ -97,6 +100,12 @@ impl CellClient {
             target: repository,
             client: self.clone(),
         })
+    }
+
+    /// Keeps the Cell of a repository loaded from its next request until the
+    /// returned guard is dropped, unless too many others are kept already.
+    pub(crate) fn publishing(&self, repository: Uuid) -> Option<Publishing> {
+        self.publications.enter(repository)
     }
 
     pub(crate) async fn verify_repositories(&self, repositories: Vec<Uuid>) -> crate::Result<()> {

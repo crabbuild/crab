@@ -432,9 +432,10 @@ Enrollment rejects a mismatch. Each slot reserves one `compute-2` sandbox.
 | 1 | 2 | 4 GiB | 6,400 MiB | 25 |
 | 2 | 4 | 8 GiB | 11,520 MiB | 27 |
 
-A run and its job each take one resident Cell, and a running sandbox keeps
-its own. At the minimum only a few remain for repositories, so the server
-loads their Cells again and again. Give a server with several active
+A run and its job each take one resident Cell and keep it until the job
+ends. Repositories that receive a push keep up to a quarter of all Cells
+until it is complete. At the minimum only a few remain for other work, so the
+server loads those Cells again and again. Give a server with several active
 repositories more memory. With 10 GiB and one slot it keeps 72 Cells.
 
 Run `cells capacity --json` and check `admission.actions_slots` and

@@ -40,6 +40,7 @@ pub(crate) struct Fence {
     pub(super) kept: BTreeMap<String, crate::cells::repository::actions::lines::Root>,
     attempt: Uuid,
     pub(super) ticket: Option<super::batch::Ticket>,
+    _publishing: Option<crate::cells::loaded::Publishing>,
 }
 
 impl Fence {
@@ -67,28 +68,33 @@ impl Fence {
             return Ok(None);
         }
         let client = server.cells().ok_or_else(unavailable)?;
-        let epoch = match principal
+        // The Cell stays loaded from the first request below.
+        let publishing = client.publishing(repo.id);
+        let admission = if native {
+            let admission = client.query::<git_publication::Admit>(repo.id, None, ());
+            Some(admission.await.map_err(authority)?.output)
+        } else {
+            None
+        };
+        let admitted = admission.as_ref().map(|admission| admission.epoch);
+        let routed = principal
             .and_then(Principal::repository_owner)
-            .and_then(|proof| proof.epoch_for(repo.id))
-        {
-            Some(epoch) => epoch,
-            None => {
+            .and_then(|proof| proof.epoch_for(repo.id));
+        let epoch = match admitted {
+            Some(epoch) if routed == admitted => epoch,
+            // A full server can have reloaded the Cell since it routed this
+            // request. Nothing relies on the earlier epoch yet.
+            _ => {
                 let proof = client.repository_owner(repo.id).await.map_err(authority)?;
-                if !server.owns_repository(&proof) {
+                if !server.owns_repository(&proof)
+                    || admitted.is_some_and(|epoch| epoch != proof.epoch)
+                {
                     return Err(unavailable());
                 }
                 proof.epoch
             }
         };
-        let (preflight, held) = if native {
-            let admission = client
-                .query::<git_publication::Admit>(repo.id, None, ())
-                .await
-                .map_err(authority)?
-                .output;
-            if admission.epoch != epoch {
-                return Err(unavailable());
-            }
+        let (preflight, held) = if let Some(admission) = admission {
             if let Some(cleanup) = admission.cleanup {
                 retire_completed(repo, cleanup).await?;
             }
@@ -125,6 +131,7 @@ impl Fence {
             kept: BTreeMap::new(),
             attempt: Uuid::now_v7(),
             ticket: None,
+            _publishing: publishing,
         }))
     }
 
@@ -334,6 +341,8 @@ pub(crate) async fn retarget(
         kept: BTreeMap::new(),
         attempt: Uuid::now_v7(),
         ticket: None,
+        // The parent keeps the Cell loaded.
+        _publishing: None,
     });
     if let Some(fence) = &fence
         && !fence

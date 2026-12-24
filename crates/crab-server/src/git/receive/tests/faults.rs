@@ -34,7 +34,7 @@ enum Fault {
     CancelAfterHead,
     CancelAfterMarker,
     ReadinessAfterMarker,
-    HoldPolicyLease,
+    HoldLease,
     HoldActivationCommit,
 }
 
@@ -169,13 +169,18 @@ impl Drop for HeldProviderWrite {
 
 pub(crate) fn hold_policy_lease(prefix: &str) -> (Store, HeldProviderWrite) {
     hold_provider_write(
-        Fault::HoldPolicyLease,
+        Fault::HoldLease,
         crab_coordination::push_lock::internal_lock_path(
             prefix,
             crate::storage_root::POLICY_LEASE_RESOURCE,
         )
         .unwrap(),
     )
+}
+
+pub(super) fn hold_ref_lease(prefix: &str, name: &str) -> (Store, HeldProviderWrite) {
+    let path = crab_coordination::push_lock::push_lock_path(prefix, name).unwrap();
+    hold_provider_write(Fault::HoldLease, path)
 }
 
 pub(crate) fn hold_activation_commit() -> (Store, HeldProviderWrite) {
@@ -204,12 +209,12 @@ impl ObjectStore for FaultStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        if matches!(self.fault, Fault::HoldPolicyLease)
+        if matches!(self.fault, Fault::HoldLease)
             && location.as_ref() == self.root_path
             && self.fail_plan_io.swap(false, Ordering::SeqCst)
         {
-            // Stop this attempt before it acquires the shared policy lease.
-            // The policy writer can acquire and release the same lease meanwhile.
+            // Stop this attempt before it acquires the shared lease.
+            // Another writer can acquire and release the same lease meanwhile.
             self.committed.store(true, Ordering::SeqCst);
             self.cancel.cancelled().await;
         }
@@ -255,7 +260,7 @@ impl ObjectStore for FaultStore {
             self.committed.store(true, Ordering::SeqCst);
             return Err(disconnected());
         }
-        if marker && !matches!(self.fault, Fault::HoldPolicyLease) {
+        if marker && !matches!(self.fault, Fault::HoldLease) {
             self.committed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }

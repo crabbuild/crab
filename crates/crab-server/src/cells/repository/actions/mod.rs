@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
-const RUN_MS: i64 = 21_600_000;
+pub(crate) const RUN_MS: i64 = 21_600_000;
 const SOURCE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 const STATE: &str = "actions/v1/state";

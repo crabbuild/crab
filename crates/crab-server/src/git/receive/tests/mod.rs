@@ -131,6 +131,55 @@ async fn action_source_serializes_with_git_before_taking_the_policy_lease() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_push_publishes_while_a_full_server_makes_room_for_other_cells() {
+    use crate::cells::{repository::actions::push::Policy, runtime::TestRuntime};
+    use uuid::Uuid;
+
+    let (store, gate) = faults::hold_ref_lease("full/team/repo", "refs/heads/main");
+    let root = StorageRoot::memory(store, "full");
+    let mut server = catalogued_server_on(root, TestRuntime::start_full(2).await).await;
+    let repo = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    let client = server.cells().unwrap().clone();
+    let owner = client.repository_owner(repo.id).await.unwrap();
+    let state = Arc::get_mut(&mut server).unwrap();
+    state.route_test_repository_owners(owner.node);
+    // The Repository Cell decides the pushes of a server that has approvals.
+    state.actions_policy = Some(Policy {
+        repository: Uuid::nil(),
+        epoch: 0,
+        reference: String::new(),
+        workflows: Vec::new(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/team/repo.git", listener.local_addr().unwrap());
+    let http = tokio::spawn(axum::serve(listener, router(server.clone())).into_future());
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path();
+    success(path, &["init", "-b", "main", "--object-format=sha1", "."]).await;
+    success(path, &["commit", "--allow-empty", "-m", "base"]).await;
+
+    gate.arm();
+    let make_room = async {
+        gate.reached().await;
+        for _ in 0..4 {
+            client.initialize(Uuid::now_v7()).await.unwrap();
+        }
+        gate.resume();
+    };
+    let push = ["push", &url, "main"];
+    tokio::join!(success(path, &push), make_room);
+    let tip = success(path, &["rev-parse", "HEAD"]).await;
+    let published = success(path, &["ls-remote", &url, "refs/heads/main"]).await;
+    assert!(published.starts_with(&tip));
+    http.abort();
+    let _ = http.await;
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn disjoint_pushes_publish_while_a_reader_fetches_the_previous_tip() {
     let (store, gate) = hold_policy_lease("concurrent/team/repo");
     let server = catalogued_server(StorageRoot::memory(store, "concurrent")).await;
@@ -361,6 +410,14 @@ async fn rustfs_server() -> Arc<Server> {
 }
 
 async fn catalogued_server(root: StorageRoot) -> Arc<Server> {
+    let cells = crate::cells::runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
+    catalogued_server_on(root, cells).await
+}
+
+async fn catalogued_server_on(
+    root: StorageRoot,
+    cells: Arc<crate::cells::runtime::TestRuntime>,
+) -> Arc<Server> {
     fixtures::init_test_tracing();
     let admission = crate::transfer_admission::TransferAdmission::new(
         root.store.clone(),
@@ -379,7 +436,6 @@ async fn catalogued_server(root: StorageRoot) -> Arc<Server> {
         )
         .await
         .unwrap();
-    let cells = crate::cells::runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
     cells
         .client
         .repository(record.id)

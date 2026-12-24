@@ -438,6 +438,7 @@ async fn request_bytes(
 
 pub(crate) struct RepositoryHost {
     pub(super) executor: Option<Arc<super::enrollment::Enrollment>>,
+    pub(super) publications: Arc<super::loaded::Publications>,
     pub node: OwnerNode,
     pub source_work: tokio::sync::mpsc::Sender<crate::cells::repository::actions::push::Work>,
 }
@@ -447,6 +448,8 @@ struct ApplicationCell {
     // Retirement must exclude an in-flight open for the same job, even
     // after its slot is reassigned. Independent jobs can open together.
     opening: Vec<tokio::sync::Mutex<()>>,
+    // Keeps an ActionRun loaded while its jobs run.
+    running: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     class: &'static str,
     owner: Option<Arc<RepositoryHost>>,
     database_budget: Option<u64>,
@@ -483,7 +486,7 @@ impl Cell for ApplicationCell {
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == actions::CLASS => {
-                    action_recovery::run(&context, &self.opening, self.owner.as_deref()).await?;
+                    action_recovery::run(&context, &self).await?;
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == catalog::CLASS => {
@@ -493,7 +496,18 @@ impl Cell for ApplicationCell {
                 _ => return Ok(Output::Done),
             };
             let body = request_bytes(&context, request.body).await?;
+            if body.is_empty() {
+                // This call only kept the Cell loaded until now.
+                let response = cellar::sdk::http::Response::new(204, Vec::new(), Vec::new());
+                return Ok(Output::Http(response.into_http(&context)?));
+            }
             let request: Request = serde_json::from_slice(&body)?;
+            if let (Address::Repository(id), Some(owner), Some(identity)) =
+                (request.target, &self.owner, context.identity())
+                && let Err(error) = owner.publications.keep(id, identity)
+            {
+                tracing::warn!(repository = %id, %error, "Repository Cell can be unloaded during a publication");
+            }
             if request.operation == REPOSITORY_OWNER {
                 let owner = self.owner.as_ref().ok_or(Error::Unavailable)?;
                 let identity = context.identity().ok_or(Error::Unavailable)?;

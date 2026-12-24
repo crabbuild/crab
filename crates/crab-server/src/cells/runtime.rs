@@ -304,6 +304,7 @@ pub(crate) async fn start_with_buckets(
         metrics: None,
     };
     let (sender, source_work) = tokio::sync::mpsc::channel(32);
+    let publications = Arc::new(super::loaded::Publications::new(max_resident));
     let executor = match &config.cells.actions_executor {
         Some(options) => Some(Arc::new(
             super::enrollment::Enrollment::load(options).await?,
@@ -317,6 +318,7 @@ pub(crate) async fn start_with_buckets(
             node: owner.clone(),
             source_work: sender,
             executor: executor.clone(),
+            publications: publications.clone(),
         })))?,
     };
     if let Some(enrollment) = &executor {
@@ -342,7 +344,7 @@ pub(crate) async fn start_with_buckets(
         source_work,
         fleet,
         node,
-        client: Arc::new(CellClient::new(ingress)),
+        client: Arc::new(CellClient::new(ingress, publications)),
         owner,
     })
 }
@@ -420,17 +422,6 @@ pub(crate) async fn test_node_with_application(
     application: Arc<dyn cellar::sdk::Application>,
 ) -> RunningCells {
     start_test_node(directory, public_address, Some(application), None, None).await
-}
-
-#[cfg(test)]
-pub(super) async fn full_test_node(
-    directory: &std::path::Path,
-    public_address: SocketAddr,
-    application: Arc<dyn cellar::sdk::Application>,
-    max_active_cells: usize,
-) -> RunningCells {
-    let limit = Some(max_active_cells);
-    start_test_node(directory, public_address, Some(application), None, limit).await
 }
 
 #[cfg(test)]
@@ -522,9 +513,28 @@ impl TestRuntime {
         Self::start_with_source_work(public_address, None).await.0
     }
 
+    /// Starts a node that has to unload Cells to load others.
+    pub(crate) async fn start_full(max_active_cells: usize) -> Arc<Self> {
+        let address = "127.0.0.1:8788".parse().unwrap();
+        Self::start_limited(address, None, Some(max_active_cells))
+            .await
+            .0
+    }
+
     pub(crate) async fn start_with_source_work(
         public_address: SocketAddr,
         executor: Option<crate::ActionsExecutorConfig>,
+    ) -> (
+        Arc<Self>,
+        tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
+    ) {
+        Self::start_limited(public_address, executor, None).await
+    }
+
+    async fn start_limited(
+        public_address: SocketAddr,
+        executor: Option<crate::ActionsExecutorConfig>,
+        max_active_cells: Option<usize>,
     ) -> (
         Arc<Self>,
         tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
@@ -534,7 +544,14 @@ impl TestRuntime {
         let engine = executor
             .as_ref()
             .is_some_and(|executor| executor.placement == crate::ActionsPlacement::Local);
-        let started = start_test_node(directory.path(), public_address, None, executor, None).await;
+        let started = start_test_node(
+            directory.path(),
+            public_address,
+            None,
+            executor,
+            max_active_cells,
+        )
+        .await;
         (
             Arc::new(Self {
                 #[cfg(target_os = "linux")]

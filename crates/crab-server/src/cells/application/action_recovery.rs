@@ -1,6 +1,6 @@
 use super::*;
 use crate::cells::repository::actions as queue;
-use crate::cells::unix_now_ms;
+use crate::cells::{loaded, unix_now_ms};
 
 pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>) -> Result<()> {
     let storage = context.storage().map_err(Error::sdk)?;
@@ -114,16 +114,41 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
         .map_err(Error::sdk)
 }
 
-pub(super) async fn run(
-    context: &Context,
-    opening: &[tokio::sync::Mutex<()>],
-    host: Option<&RepositoryHost>,
-) -> Result<()> {
+// Running jobs need an alarm every few seconds. Loading the run again for each
+// of them costs more than keeping it, and can outlast the lease of a job.
+fn stay_loaded(context: &Context, cell: &ApplicationCell, running: bool) -> Result<()> {
+    let executor = cell.owner.as_ref().and_then(|h| h.executor.as_ref());
+    let mut hold = cell
+        .running
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match executor {
+        Some(executor) if running => {
+            if hold.is_none() {
+                let scope = &context.identity().ok_or(Error::Unavailable)?.scope;
+                let limit = std::time::Duration::from_millis(queue::RUN_MS.unsigned_abs());
+                *hold = Some(loaded::hold(scope, executor.closing.clone(), limit)?);
+            }
+        }
+        _ => *hold = None,
+    }
+    Ok(())
+}
+
+pub(super) async fn run(context: &Context, cell: &ApplicationCell) -> Result<()> {
+    let (opening, host) = (&cell.opening[..], cell.owner.as_deref());
     let storage = context.storage().map_err(Error::sdk)?;
     let now = unix_now_ms()?;
     let work = storage
         .transaction_sync(|s| Ok(actions::due(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)?;
+    // Siblings of a retiring job can still run.
+    if !matches!(work, Some(actions::Work::Retire(..))) {
+        let running = matches!(work, Some(actions::Work::Dispatch(..)));
+        if let Err(error) = stay_loaded(context, cell, running) {
+            tracing::warn!(%error, "Actions run can be unloaded while its jobs run");
+        }
+    }
     let Some(work) = work else { return Ok(()) };
     let (run, jobs) = match &work {
         actions::Work::Purge(key, targets) => {

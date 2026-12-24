@@ -52,65 +52,6 @@ fn host_stop_rejects_ambiguous_targets_and_changed_identity() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_waiting_call_keeps_its_cell_loaded_on_a_full_server() {
-    use crate::cells::{application, runtime};
-    use cellar::sdk::{Cell, Invocation, Output, Registry, ShutdownMode};
-    use std::sync::{Mutex, OnceLock};
-    use uuid::Uuid;
-
-    struct Probe {
-        cell: Arc<dyn Cell>,
-        scope: String,
-        waiting: Arc<OnceLock<Mutex<Option<CallOrder>>>>,
-    }
-    impl Cell for Probe {
-        fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
-            // Only the first Cell of the test keeps itself loaded.
-            self.waiting
-                .get_or_init(|| Mutex::new(Some(occupy(&self.scope).unwrap())));
-            self.cell.clone().invoke(context, event)
-        }
-    }
-    let app = application::compiled(None).unwrap();
-    let router = app.clone();
-    let mut registry = Registry::new(move |ctx, event| router.clone().invoke(ctx, event));
-    let loads = Arc::new(Mutex::new(Vec::new()));
-    let waiting = Arc::new(OnceLock::new());
-    for &(_, class) in runtime::CELL_BINDINGS {
-        let (app, loads, waiting) = (app.clone(), loads.clone(), waiting.clone());
-        registry = registry
-            .cell(class, move |ctx, id| {
-                loads.lock().unwrap().push(id.scope.clone());
-                Ok(Arc::new(Probe {
-                    cell: app.create_cell(ctx, id)?,
-                    scope: id.scope.clone(),
-                    waiting: waiting.clone(),
-                }))
-            })
-            .unwrap();
-    }
-    let local = tempfile::tempdir().unwrap();
-    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = public.local_addr().unwrap();
-    let node = runtime::full_test_node(local.path(), address, Arc::new(registry), 2).await;
-    let first = Uuid::now_v7();
-    node.client.initialize(first).await.unwrap();
-    let loads_of_first = async || {
-        for _ in 0..4 {
-            node.client.initialize(Uuid::now_v7()).await.unwrap();
-        }
-        node.client.initialize(first).await.unwrap();
-        let loads = loads.lock().unwrap();
-        loads.iter().filter(|scope| **scope == loads[0]).count()
-    };
-    assert_eq!(loads_of_first().await, 1);
-    drop(waiting.get().unwrap().lock().unwrap().take());
-    assert_eq!(loads_of_first().await, 2);
-    let stopped = node.node.shutdown(ShutdownMode::Preserve).await.unwrap();
-    runtime::finish_shutdown(stopped).unwrap();
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the isolated Linux runsc qualification daemon"]

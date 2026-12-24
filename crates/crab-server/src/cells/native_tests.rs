@@ -1165,6 +1165,7 @@ fn watch_opens(
 ) -> Arc<dyn cellar::sdk::Application> {
     let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
     let host = application::RepositoryHost {
+        publications: Default::default(),
         executor: Some(executor),
         node: application::OwnerNode {
             name: "runner".into(),
@@ -1601,6 +1602,8 @@ jobs:
         .unwrap()
         .unwrap();
     assert_eq!(opened, (vec![name.clone()], None));
+    // A server releases the Cells of its running jobs before it stops.
+    executor.closing.cancel();
     stop(node.node).await;
     let restarted = runtime::test_node_with_application(
         local.path(),

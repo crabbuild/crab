@@ -1,14 +1,9 @@
 //! The container owner enforces the committed lease even if the guest stops responding.
-use super::{Error, Result, sandbox::CLASS, unix_now_ms};
+use super::{Error, Result, loaded, sandbox::CLASS, unix_now_ms};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cellar::{
-    engine_api::RequestBody,
-    host_channels::{CallChains, CallOrder, DoCallReq, submit_do_call},
-    http_streams::RequestBodyGuard,
-    sdk::{
-        Context, HandlerFuture,
-        containers::{SandboxExecutor, SandboxFailure, SandboxFailureKind},
-    },
+use cellar::sdk::{
+    Context, HandlerFuture,
+    containers::{SandboxExecutor, SandboxFailure, SandboxFailureKind},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Value, json};
@@ -133,32 +128,6 @@ pub fn actions_guard() -> std::process::ExitCode {
     }
 }
 
-// Cellar unloads idle Cells to make room for others and destroys the container
-// of each one. It keeps a Cell whose call still waits for an earlier one, which
-// is the returned turn. Work passed to `Context::wait_until` does not count.
-fn occupy(scope: &str) -> Result<CallOrder> {
-    let calls = CallChains::default();
-    let turn = calls.enter(scope);
-    let body = RequestBody::from(Vec::new());
-    let accepted = submit_do_call(DoCallReq {
-        request_id: None,
-        cancel: None,
-        deliver_abort_to_handler: false,
-        scope: scope.to_owned(),
-        name: None,
-        url: "http://sandbox/".to_owned(),
-        method: "GET".to_owned(),
-        body_guard: RequestBodyGuard::of(&body),
-        body,
-        headers: Vec::new(),
-        // Nobody needs the answer. A sandbox Cell refuses such calls.
-        reply: oneshot::channel().0,
-        order: Some(calls.enter(scope)),
-        parent: None,
-    });
-    accepted.then_some(turn).ok_or(Error::Unavailable)
-}
-
 struct Timer {
     id: String,
     pipe: ChildStdin,
@@ -272,21 +241,11 @@ impl Watchdog {
         Ok(())
     }
 
-    // Keep the Cell until its sandbox is destroyed, the server stops, or no
-    // job can still use it.
+    // Unloading the Cell would destroy its container. Keep the Cell until its
+    // sandbox is destroyed, the server stops, or no job can still use it.
     async fn hold(&self, context: &Context) -> Result<()> {
         let scope = &context.identity().ok_or(Error::RequestConflict)?.scope;
-        let turn = occupy(scope)?;
-        let (release, released) = oneshot::channel::<()>();
-        let closing = self.closing.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = released => {}
-                () = closing.cancelled() => {}
-                () = tokio::time::sleep(super::executor::SANDBOX_LIFE) => {}
-            }
-            drop(turn);
-        });
+        let release = loaded::hold(scope, self.closing.clone(), super::executor::SANDBOX_LIFE)?;
         self.held.lock().await.insert(scope.clone(), release);
         Ok(())
     }
