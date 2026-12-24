@@ -3504,6 +3504,9 @@ async fn one_event_runs_every_approved_workflow() {
     let number = propose(&h, &alice, "topic").await;
     let tested = &runs(4).await[..2];
     assert_eq!(paths(tested), [CI, LINT]);
+    // The title of the pull request, not that of its test merge.
+    let listed = h.json(RUNS, &alice).await;
+    assert_eq!(listed["runs"][0]["revision"]["title"], "topic");
     assert_eq!(tested[0]["commit"], tested[1]["commit"]);
     let kept = kept_commits(&h.server.repositories.values()[0]).await;
     assert_eq!(json!(kept), json!([tested[0]["commit"]]));

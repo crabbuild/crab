@@ -480,6 +480,15 @@ impl Mutation for Resolve {
                 if identities.is_none() {
                     plans.retain(|_, plan| plan.is_err());
                 }
+                // The message of a test merge says nothing about the change.
+                if pending.origin.group().is_none()
+                    && let Some(pull) = load_pull(ctx, pending.origin.number)?
+                {
+                    let planned = plans.values_mut().flatten();
+                    for revision in planned.filter_map(|p| p.revision.as_mut()) {
+                        revision.title.clone_from(&pull.title);
+                    }
+                }
                 // Every run of the event tests this merge. Its ref goes with
                 // the last of them, and at once if there is none.
                 let root = lines::Root::source(&pending.binding, &commit);
