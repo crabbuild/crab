@@ -11,7 +11,7 @@ const version = "2.56.1";
 const gitSource = [`https://www.kernel.org/pub/software/scm/git/git-${version}.tar.xz`, "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f"];
 const busybox = "5f09fb446adf81d005f0aad9dc47eca19ac3b74c";
 const windowsSources = [
-  ["https://zlib.net/fossils/zlib-1.4.tar.gz", "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"],
+  ["https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz", "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"],
   ["https://curl.se/download/curl-8.24.0.tar.xz", "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"],
   [`https://github.com/rmyorston/busybox-w32/archive/${busybox}.tar.gz`, "5fe1444e4a15aa6b5f96590016df1ac994803eaf2d4042a5ec856289ad924839", "busybox-w32.tar.gz"],
 ];
