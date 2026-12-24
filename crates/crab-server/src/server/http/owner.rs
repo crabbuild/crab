@@ -247,15 +247,15 @@ impl Routing {
 
     /// Send a request to an owner that did not confirm its proof for it. The request
     /// comes back if that peer did not take it.
-    async fn send(&self, binding: Binding, request: Request) -> Result<Response, Request> {
+    async fn send(&self, binding: Binding, request: Request) -> Dispatch {
         let size = http_body::Body::size_hint(request.body()).exact();
         if size.is_none_or(|size| size > MAX_KEPT_BODY as u64) {
-            return Err(request);
+            return Dispatch::Local(request);
         }
         let (parts, body) = request.into_parts();
         let body = axum::body::to_bytes(body, MAX_KEPT_BODY);
         let Ok(Ok(body)) = tokio::time::timeout(BODY_BUDGET, body).await else {
-            return Ok(StatusCode::REQUEST_TIMEOUT.into_response());
+            return Dispatch::Response(StatusCode::REQUEST_TIMEOUT.into_response());
         };
         let copy = || Request::from_parts(parts.clone(), Body::from(body.clone()));
         let repository = binding.repository;
@@ -266,19 +266,19 @@ impl Routing {
                 {
                     known.at = Instant::now();
                 }
-                return Ok(response);
+                return Dispatch::Response(response);
             }
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%repository, %error, "Repository owner transport failed");
                 // The peer may have run the request, and only a read can run again.
                 if !is_read(&parts) {
-                    return Ok(unavailable());
+                    return Dispatch::Response(unavailable());
                 }
             }
         }
         self.known().remove(&repository);
-        Err(copy())
+        Dispatch::Local(copy())
     }
 
     /// Wait until a peer answers nothing for `limit`. A request can take longer, so this
@@ -399,8 +399,8 @@ pub(crate) async fn dispatch(
             surface,
         };
         request = match routing.send(binding, request).await {
-            Ok(response) => return Dispatch::Response(response),
-            Err(request) => request,
+            Dispatch::Local(request) => request,
+            response => return response,
         };
     }
     // The commit of a push proves the owner in the Cell. A push that fails asks then.
