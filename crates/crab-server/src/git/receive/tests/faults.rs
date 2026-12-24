@@ -1,6 +1,8 @@
+use crate::git::shallow_fetch_tests::eventually;
 use crate::server::Server;
 use crate::server::http::router;
 use crate::tests::server as fixtures;
+use crate::transfer_admission::INTERACTIVE_WAIT;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -451,6 +453,7 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
                             crab_remote::prepare::Options {
                                 inspect_visible_tip: None,
                                 subtree: None,
+                                borrow_closures: false,
                                 layout: leased_repo.layout.clone(),
                                 graph: crab_git::receive_plan::GraphLimits {
                                     max_ref_updates: 16,
@@ -564,38 +567,90 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
     server.shutdown_runtimes().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn receive_waits_for_fetch_capacity_before_staging_and_publishes_once_admitted() {
-    let (body, oid) = body().await;
-    let server = fixtures::fixture().await;
-    let mut fetches = Vec::new();
-    for _ in 0..server.transfer_admission.local_capacity() {
-        fetches.push(
-            server
-                .transfer_admission
-                .wait_for_capacity(&server.cancellation)
-                .await
-                .unwrap(),
-        );
-    }
-    let request = Request::builder()
+fn push(body: Body) -> Request {
+    Request::builder()
         .method("POST")
         .uri("/team/repo.git/git-receive-pack")
         .header("host", "localhost:8788")
         .header("content-type", "application/x-git-receive-pack-request")
-        .body(Body::from(body))
-        .unwrap();
-    let receive = router(Arc::clone(&server)).oneshot(request);
-    tokio::pin!(receive);
-    assert!(futures_util::poll!(&mut receive).is_pending());
-    assert!(server.receives.is_empty());
-    drop(fetches.pop().unwrap());
-    let response = receive.await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .body(body)
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unfinished_pushes_do_not_keep_others_from_pushing() {
+    let (body, oid) = body().await;
+    let server = fixtures::fixture().await;
+    let places = server.spool_admission.local_capacity();
+    let unfinished: Vec<_> = (0..2 * places)
+        .map(|_| {
+            let body = futures_util::stream::pending::<std::io::Result<axum::body::Bytes>>();
+            let request = push(Body::from_stream(body));
+            tokio::spawn(router(Arc::clone(&server)).oneshot(request))
+        })
+        .collect();
+    // Those without a place wait before they take any disk space.
+    let free = 8 * 1024 - 16 * places as u64;
+    eventually(|| server.local_staging.available_mebibytes() == free).await;
+    let request = router(Arc::clone(&server)).oneshot(push(Body::from(body)));
+    assert_eq!(request.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(server.local_staging.available_mebibytes(), free);
     let repo = server
         .repositories
         .get(&("team".into(), "repo".into()))
         .unwrap();
+    assert_eq!(repo.ref_oid("refs/heads/main").await.unwrap(), Some(oid));
+    for request in unfinished {
+        request.abort();
+    }
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_waits_for_disk_space() {
+    let (body, _) = body().await;
+    let server = fixtures::fixture().await;
+    let staging = &server.local_staging;
+    let held = staging
+        .reserve(staging.available_bytes(), &server.cancellation)
+        .unwrap();
+    let receive = router(Arc::clone(&server)).oneshot(push(Body::from(body)));
+    tokio::pin!(receive);
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut receive).await;
+    assert!(early.is_err());
+    drop(held);
+    assert_eq!(receive.await.unwrap().status(), StatusCode::OK);
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_waits_for_the_slot_of_another_one_but_not_for_fetches() {
+    let (body, oid) = body().await;
+    let server = fixtures::fixture().await;
+    let mut pushes = Vec::new();
+    let mut fetches = Vec::new();
+    for _ in 0..server.receive_admission.local_capacity() {
+        pushes.push(server.acquire_receive(&server.cancellation).await.unwrap());
+        fetches.push(
+            server
+                .acquire_git_transfer(&server.cancellation)
+                .await
+                .unwrap(),
+        );
+    }
+    let repo = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    let receive = router(Arc::clone(&server)).oneshot(push(Body::from(body)));
+    tokio::pin!(receive);
+    // Git reports a refusal at once, so a push outwaits the requests of a browser.
+    let patience = INTERACTIVE_WAIT + Duration::from_millis(500);
+    assert!(tokio::time::timeout(patience, &mut receive).await.is_err());
+    assert_eq!(repo.ref_oid("refs/heads/main").await.unwrap(), None);
+    drop(pushes.pop().unwrap());
+    let response = receive.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(repo.ref_oid("refs/heads/main").await.unwrap(), Some(oid));
     for permit in fetches {
         permit.release().await;

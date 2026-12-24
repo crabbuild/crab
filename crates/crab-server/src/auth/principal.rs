@@ -435,6 +435,34 @@ impl Principal {
         self.user_session()?.github_login.as_deref()
     }
 
+    /// Whether a new request could still present this credential.
+    ///
+    /// A push can outlast the check that admitted it, so it asks again before it
+    /// commits. Automation, deploy and import credentials and the accounts of
+    /// background jobs are absent here, because every membership read checks them.
+    pub(crate) async fn is_admitted(&self, server: &crate::server::Server) -> bool {
+        let Some(auth) = &server.auth else {
+            return true;
+        };
+        match &self.credential {
+            Credential::User(session) => auth.verified_account_revision(session).await.is_some(),
+            Credential::Git(token) => auth.load_git_token(token.key).await.is_some(),
+            Credential::Token(token) => auth.is_personal_token_live(token).await,
+            Credential::S3(key) => {
+                let id = key.access_key_id();
+                key.is_fresh() || matches!(auth.s3_credential(id).await, Ok(Some(_)))
+            }
+            Credential::Anonymous
+            | Credential::Local
+            | Credential::Automation(_)
+            | Credential::Deploy(_)
+            | Credential::Import(_)
+            | Credential::AutoMerge(_)
+            | Credential::TableMaintenance(_)
+            | Credential::TableQuery(_) => true,
+        }
+    }
+
     pub(crate) fn authenticated(&self) -> bool {
         match &self.credential {
             Credential::Anonymous => false,

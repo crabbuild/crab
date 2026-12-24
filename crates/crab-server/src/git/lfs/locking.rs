@@ -144,7 +144,12 @@ async fn operation<T>(
     }
 }
 
-async fn mutation<T, F, Fut>(server: &Server, repository: &Repository, action: F) -> Result<T>
+async fn mutation<T, F, Fut>(
+    server: &Server,
+    principal: &Principal,
+    repository: &Repository,
+    action: F,
+) -> Result<T>
 where
     F: FnOnce(CancellationToken) -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -166,10 +171,12 @@ where
             }
         },
     );
+    // A push that the owner logs holds this guard instead of the lease.
+    let work = repository.push_log.change_lfs_locks(work);
     tokio::pin!(work);
     let timeout = tokio::time::sleep(BUDGET);
     tokio::pin!(timeout);
-    tokio::select! {
+    let changed = tokio::select! {
         result = &mut work => result,
         () = server.cancellation.cancelled() => {
             cancel.cancel();
@@ -179,7 +186,13 @@ where
             cancel.cancel();
             work.await
         }
+    }?;
+    // A newer owner may already log pushes against the locks it read before this.
+    if let Some(owner) = principal.repository_owner() {
+        let verified = owner.verify(server).await;
+        verified.map_err(|error| Error::Settings(Box::new(crate::app::Error::Cell(error))))?;
     }
+    Ok(changed)
 }
 
 async fn page(
@@ -215,7 +228,7 @@ pub(crate) async fn create_lock(
     let manager = LfsLockManager::lfs(entry.store.clone(), &entry.config.prefix);
     let path = input.path;
     let subject = identity.subject;
-    let result = mutation(&server, &entry, move |_cancel| async move {
+    let result = mutation(&server, &principal, &entry, move |_cancel| async move {
         match manager.lock(&path, &subject).await {
             Ok(record) => Ok(Ok(record)),
             Err(LfsLockError::Conflict { .. }) => match manager.find_by_path(&path).await {
@@ -337,7 +350,7 @@ pub(crate) async fn unlock_lock(
     let manager = LfsLockManager::lfs(entry.store.clone(), &entry.config.prefix);
     let subject = identity.subject;
     let force = input.force;
-    let record = mutation(&server, &entry, move |_cancel| async move {
+    let record = mutation(&server, &principal, &entry, move |_cancel| async move {
         let current = manager.find_by_id_including_released(&id).await?;
         if !force && current.owner != subject {
             return Err(Error::LockOwner);

@@ -43,6 +43,7 @@ pub(super) fn candidate(
         intent: Intent {
             plan: plan.to_owned(),
             branches,
+            transaction: None,
         },
     })
 }

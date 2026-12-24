@@ -418,8 +418,12 @@ exact closing commit for readers with access to the source repository.
 Commit messages alone create no pull request relationship in either sidebar.
 
 Crab verifies the committed ref receipt before applying closures and recovers
-pending closures after an interruption. A ref publication can contain up to
-100 distinct commit-message closing references across its new commits.
+pending closures after an interruption.
+
+One push or merge closes up to 100 issues through commit messages. Crab
+follows history back from the new branch tip and ignores the references after
+the first 100, so you can push a project whose history names thousands of
+issues.
 
 Before serving existing repositories, deploy all peers and run
 `cells rebuild-search --owner OWNER --name REPO` to prepare discussion index

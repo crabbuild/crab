@@ -37,11 +37,8 @@ pub(crate) async fn fixture_with_store(store: Store) -> Arc<Server> {
                 ),
             )])
             .into(),
-            crate::transfer_admission::TransferAdmission::new(
-                admission_store,
-                "test/.crab/http-server/v1/admission".into(),
-                4,
-            ),
+            admission_store,
+            4,
         )
     })
 }

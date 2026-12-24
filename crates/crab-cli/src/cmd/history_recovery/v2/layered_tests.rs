@@ -212,10 +212,10 @@ async fn historical_thin_member_is_repaired_against_its_retained_base() {
         .unwrap();
     assert_eq!(thin.external_delta_bases(), &[base_oid]);
     let pack = CapsuleGitPack::new_with_external_delta_bases(
-        Bytes::from(std::fs::read(thin.pack_path()).unwrap()),
-        Bytes::from(std::fs::read(thin.index_path()).unwrap()),
-        Bytes::from(std::fs::read(thin.reverse_path()).unwrap()),
-        Bytes::from(std::fs::read(thin.kinds_path()).unwrap()),
+        thin.body().read().unwrap(),
+        thin.index().clone(),
+        thin.reverse_index().clone(),
+        thin.kinds().clone(),
         thin.git_sha1().to_string(),
         u64::from(thin.object_count()),
         vec![base_oid.to_string()],

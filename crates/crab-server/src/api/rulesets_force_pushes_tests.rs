@@ -1,9 +1,12 @@
 use super::*;
-use crate::git::receive::hold_policy_lease;
+use std::sync::Arc;
+
+use crate::tests::requests::Requests;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn force_pushes_recheck_rules_and_locked_paths_before_publication() {
-    let (store, gate) = hold_policy_lease("test");
+    let requests = Arc::new(Requests::default());
+    let store = crab_storage::Store::new(requests.clone());
     let h = Harness::new_with_store(false, false, store).await;
     let alice = h.login().await;
     let (work, remote, base) = seed(&h, &alice).await;
@@ -52,22 +55,26 @@ async fn force_pushes_recheck_rules_and_locked_paths_before_publication() {
         .get(&("team".into(), "private".into()))
         .unwrap();
     let locks = crab_lfs::LfsLockManager::lfs(repo.store.clone(), &repo.config.prefix);
-    locks.lock("locked.bin", "bob-id").await.unwrap();
+    let lock = locks.lock("locked.bin", "bob-id");
+    repo.push_log.change_lfs_locks(lock).await.unwrap();
     let denied = git::git(path, &undo).await;
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("path is locked by another user"));
     assert_eq!(current_head().await, latest);
-    locks.force_unlock("locked.bin").await.unwrap();
+    let unlock = locks.force_unlock("locked.bin");
+    repo.push_log.change_lfs_locks(unlock).await.unwrap();
 
-    gate.arm();
+    // A push reads the locks after it checked the rules and before it commits.
+    requests.hold_reads("lfs/locks");
+    requests.take();
     let push = git::git(path, &undo);
     tokio::pin!(push);
     tokio::select! {
-        _ = gate.reached() => (),
+        _ = requests.arrival("LIST", "lfs/locks") => (),
         output = &mut push => panic!("push finished before the policy change: {:?}", output.status),
     }
     save(1, vec![allow.clone(), block.clone()]).await;
-    gate.resume();
+    requests.release();
     let denied = push.await;
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("ruleset blocks force pushes"));

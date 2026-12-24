@@ -28,6 +28,9 @@ use syntax::{
 
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 const MAX_RESOLVED_OBJECTS: usize = 25_000;
+/// Most memory that variables may take in all arguments of a request together. One
+/// that names each of its variables once stays far below it.
+const MAX_ARGUMENT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ERRORS: usize = 50;
 
 /// A resolver failure, reported with GitHub's error `type` when it has one.
@@ -182,6 +185,147 @@ pub(crate) struct Request {
     pub(crate) variables: Map<String, Value>,
 }
 
+/// A root field of a request.
+pub(crate) struct RootField<'a> {
+    pub(crate) name: &'a str,
+    arguments: &'a [(String, Literal)],
+    scope: Scope<'a>,
+}
+
+impl<'a> RootField<'a> {
+    pub(crate) fn argument(&self, name: &str) -> Option<Argument<'a>> {
+        let (_, value) = self.arguments.iter().rfind(|(key, _)| key == name)?;
+        Argument::new(value, Some(self.scope))
+    }
+}
+
+/// Where a document's variables have their values.
+#[derive(Clone, Copy)]
+pub(crate) struct Scope<'a> {
+    operation: &'a Operation,
+    provided: &'a Map<String, Value>,
+}
+
+/// An argument of a root field, or a part of one, read where the client put it.
+///
+/// A short document can name a long variable many times, so this copies nothing.
+#[derive(Clone, Copy)]
+pub(crate) enum Argument<'a> {
+    /// The default value of a variable is a constant and has no scope.
+    Literal(&'a Literal, Option<Scope<'a>>),
+    Variable(&'a Value),
+}
+
+impl<'a> Argument<'a> {
+    fn new(value: &'a Literal, scope: Option<Scope<'a>>) -> Option<Self> {
+        let Literal::Variable(name) = value else {
+            return Some(Self::Literal(value, scope));
+        };
+        let Scope {
+            operation,
+            provided,
+        } = scope?;
+        if let Some(value) = provided.get(name) {
+            return Some(Self::Variable(value));
+        }
+        let mut variables = operation.variables.iter();
+        let definition = variables.find(|variable| variable.name == *name)?;
+        Self::new(definition.default.as_ref()?, None)
+    }
+
+    pub(crate) fn text(self) -> Option<&'a str> {
+        match self {
+            Self::Literal(Literal::String(text) | Literal::Enum(text), _) => Some(text),
+            Self::Literal(..) => None,
+            Self::Variable(value) => value.as_str(),
+        }
+    }
+
+    pub(crate) fn field(self, name: &str) -> Option<Self> {
+        match self {
+            Self::Literal(Literal::Object(fields), scope) => {
+                let (_, value) = fields.iter().rfind(|(key, _)| key == name)?;
+                Self::new(value, scope)
+            }
+            Self::Literal(..) => None,
+            Self::Variable(value) => value.get(name).map(Self::Variable),
+        }
+    }
+
+    /// The first items of a list. One value can stand for a list of itself.
+    pub(crate) fn items(self, limit: usize) -> Vec<Self> {
+        match self {
+            Self::Literal(Literal::List(items), scope) => {
+                let items = items.iter().take(limit);
+                items.filter_map(|item| Self::new(item, scope)).collect()
+            }
+            Self::Variable(Value::Array(items)) => {
+                items.iter().take(limit).map(Self::Variable).collect()
+            }
+            value => vec![value],
+        }
+    }
+}
+
+/// Search the root fields that a request resolves.
+///
+/// A document that does not parse has none.
+pub(crate) fn find_root<T>(
+    request: &Request,
+    mut find: impl FnMut(RootField<'_>) -> Option<T>,
+) -> Option<T> {
+    if request.query.len() > MAX_DOCUMENT_BYTES {
+        return None;
+    }
+    let document = syntax::parse_document(&request.query).ok()?;
+    let operation = operation(&document, request.operation_name.as_deref())?;
+    let scope = Scope {
+        operation,
+        provided: &request.variables,
+    };
+    let mut pending = vec![&operation.selections];
+    let mut visited = HashSet::new();
+    while let Some(selections) = pending.pop() {
+        for selection in selections {
+            match selection {
+                Selection::Field(field) => {
+                    let field = RootField {
+                        name: &field.name,
+                        arguments: &field.arguments,
+                        scope,
+                    };
+                    if let Some(found) = find(field) {
+                        return Some(found);
+                    }
+                }
+                Selection::InlineFragment { selections, .. } => pending.push(selections),
+                Selection::FragmentSpread { name, .. } => {
+                    if visited.insert(name) {
+                        let mut fragments = document.fragments.iter();
+                        let fragment = fragments.find(|fragment| fragment.name == *name);
+                        pending.extend(fragment.map(|fragment| &fragment.selections));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The requested operation. Its name is optional when the document has only one.
+fn operation<'a>(document: &'a syntax::Document, name: Option<&str>) -> Option<&'a Operation> {
+    match name {
+        Some(_) => document
+            .operations
+            .iter()
+            .find(|operation| operation.name.as_deref() == name),
+        None => document
+            .operations
+            .first()
+            .filter(|_| document.operations.len() == 1),
+    }
+}
+
 /// Executes `request` and returns the complete GraphQL response document.
 pub(crate) async fn execute<C: Sync>(
     schema: &'static Schema,
@@ -202,18 +346,14 @@ pub(crate) async fn execute<C: Sync>(
             }]});
         }
     };
-    let operation = match request.operation_name.as_deref() {
-        Some(name) => document
-            .operations
-            .iter()
-            .find(|operation| operation.name.as_deref() == Some(name)),
-        None if document.operations.len() == 1 => document.operations.first(),
-        None => {
-            return json!({"errors":[{"message":"An operation name is required"}]});
-        }
-    };
-    let Some(operation) = operation else {
-        return json!({"errors":[{"message":"No operation named the requested operation"}]});
+    let name = request.operation_name.as_deref();
+    let Some(operation) = operation(&document, name) else {
+        let message = if name.is_some() {
+            "No operation named the requested operation"
+        } else {
+            "An operation name is required"
+        };
+        return json!({"errors":[{"message": message}]});
     };
     let (root, root_type) = match operation.kind {
         OperationKind::Query => (query, "Query"),
@@ -250,13 +390,17 @@ pub(crate) async fn execute<C: Sync>(
         Ok(variables) => variables,
         Err(errors) => return json!({"errors": errors}),
     };
+    let sizes = variables.iter();
+    let sizes = sizes.map(|(name, value)| (name.clone(), footprint(value)));
     let execution = Execution {
         schema,
         context,
         fragments: &fragments,
+        sizes: sizes.collect(),
         variables,
         errors: Mutex::new(Vec::new()),
         resolved: AtomicUsize::new(0),
+        argued: AtomicUsize::new(0),
     };
     let data = execution
         .selection_set(root, &[operation.selections.as_slice()], &Path::Root)
@@ -493,6 +637,10 @@ fn coerce_variables(
     let mut variables = Map::new();
     let mut errors = Vec::new();
     for definition in &operation.variables {
+        // Declaring a name again must not copy its value again.
+        if variables.contains_key(&definition.name) {
+            continue;
+        }
         let value = match provided.get(&definition.name) {
             Some(value) => Some(value.clone()),
             None => definition.default.as_ref().and_then(constant),
@@ -585,6 +733,22 @@ fn convert(value: &Literal, variables: &Map<String, Value>) -> Option<Value> {
     })
 }
 
+/// Approximate memory of a JSON value.
+fn footprint(value: &Value) -> usize {
+    let content = match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(footprint).sum(),
+        Value::Object(fields) => {
+            let fields = fields.iter();
+            let sizes =
+                fields.map(|(name, value)| size_of::<String>() + name.len() + footprint(value));
+            sizes.sum()
+        }
+        _ => 0,
+    };
+    size_of::<Value>() + content
+}
+
 enum Path<'p> {
     Root,
     Key(&'p Path<'p>, &'p str),
@@ -618,8 +782,11 @@ struct Execution<'a, C> {
     context: &'a C,
     fragments: &'a HashMap<&'a str, &'a Fragment>,
     variables: Map<String, Value>,
+    /// Memory that each variable takes.
+    sizes: HashMap<String, usize>,
     errors: Mutex<Vec<Value>>,
     resolved: AtomicUsize,
+    argued: AtomicUsize,
 }
 
 impl<'a, C: Sync> Execution<'a, C> {
@@ -642,14 +809,30 @@ impl<'a, C: Sync> Execution<'a, C> {
         errors.push(value);
     }
 
+    /// Memory that the variables in a literal take once [`convert`] copies them.
+    fn argument_bytes(&self, value: &Literal) -> usize {
+        match value {
+            Literal::Variable(name) => self.sizes.get(name).copied().unwrap_or_default(),
+            Literal::List(items) => items.iter().map(|item| self.argument_bytes(item)).sum(),
+            Literal::Object(fields) => {
+                let values = fields.iter().map(|(_, value)| self.argument_bytes(value));
+                values.sum()
+            }
+            _ => 0,
+        }
+    }
+
     fn included(&self, directives: &[syntax::Directive]) -> bool {
         directives.iter().all(|directive| {
             let condition = directive
                 .arguments
                 .iter()
                 .find(|(name, _)| name == "if")
-                .and_then(|(_, value)| convert(value, &self.variables))
-                .and_then(|value| value.as_bool());
+                .and_then(|(_, value)| match value {
+                    Literal::Variable(name) => self.variables.get(name)?.as_bool(),
+                    Literal::Boolean(value) => Some(*value),
+                    _ => None,
+                });
             match directive.name.as_str() {
                 "skip" => condition != Some(true),
                 "include" => condition != Some(false),
@@ -752,6 +935,13 @@ impl<'a, C: Sync> Execution<'a, C> {
     ) -> (Option<Value>, bool) {
         let first = fields[0];
         let definition = self.schema.field(object_type, &first.name);
+        let arguments = first.arguments.iter();
+        let bytes: usize = arguments.map(|(_, value)| self.argument_bytes(value)).sum();
+        if self.argued.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_ARGUMENT_BYTES {
+            let error = FieldError::new("The arguments of this request are too large");
+            self.record(error, path, first.position);
+            return (None, definition.is_some_and(|field| field.ty.is_non_null()));
+        }
         let arguments: Map<String, Value> = first
             .arguments
             .iter()

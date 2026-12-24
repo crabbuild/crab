@@ -162,7 +162,8 @@ pub struct Store {
     // Like CdnTransport, keep the HTTP pool out of downstream Send + Sync proofs.
     pub(crate) checksum_head:
         Option<Arc<dyn Fn(url::Url) -> reqwest::RequestBuilder + Send + Sync>>,
-    read_wrapped: bool,
+    pub(crate) read_wrapped: bool,
+    pub(crate) pending: Option<crate::PendingObjects>,
     /// Low-level provider handle with stable explicit upload IDs.
     ///
     /// Present for S3 and GCS, including refreshing wrappers. Azure and
@@ -240,6 +241,7 @@ impl Store {
             signer: None,
             checksum_head: None,
             read_wrapped: false,
+            pending: None,
             multipart: None,
             multipart_identity: None,
             storage_scope: None,
@@ -295,6 +297,7 @@ impl Store {
             signer: None,
             checksum_head: None,
             read_wrapped: false,
+            pending: None,
             multipart: None,
             multipart_identity: None,
             storage_scope: None,
@@ -477,14 +480,20 @@ impl Store {
     /// Writes retain their original behavior.
     #[must_use]
     pub fn with_read_admission(mut self, admission: Arc<dyn crate::ReadAdmission>) -> Self {
-        self.read_wrapped = true;
         self.direct_read_admissions.push(Arc::clone(&admission));
-        let wrap = |inner: Arc<dyn ObjectStore>| -> Arc<dyn ObjectStore> {
+        self.wrap_reads(|inner| {
             Arc::new(crate::read_admission::AdmittedStore {
                 inner,
                 admission: Arc::clone(&admission),
             })
-        };
+        })
+    }
+
+    pub(crate) fn wrap_reads(
+        mut self,
+        wrap: impl Fn(Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>,
+    ) -> Self {
+        self.read_wrapped = true;
         self.inner = wrap(self.inner);
         self.read_routes = self.read_routes.map(|routes| {
             Arc::new(
@@ -508,25 +517,13 @@ impl Store {
     /// credentials never cross this boundary.
     #[must_use]
     pub fn with_storage_observer(mut self, observer: Arc<dyn crate::StorageObserver>) -> Self {
-        self.read_wrapped = true;
         let wrap = |inner: Arc<dyn ObjectStore>| -> Arc<dyn ObjectStore> {
             Arc::new(crate::observation::ObservedObjectStore::new(
                 inner,
                 Arc::clone(&observer),
             ))
         };
-        self.inner = wrap(self.inner);
-        self.read_routes = self.read_routes.map(|routes| {
-            Arc::new(
-                routes
-                    .iter()
-                    .map(|route| ReadRoute {
-                        prefix: route.prefix.clone(),
-                        inner: wrap(Arc::clone(&route.inner)),
-                    })
-                    .collect(),
-            )
-        });
+        self = self.wrap_reads(wrap);
         self.staging_writes = self.staging_writes.map(|state| {
             Arc::new(StagingWriteState {
                 prefix: state.prefix.clone(),
@@ -1817,14 +1814,17 @@ impl Store {
         .await
     }
 
-    fn can_read_signed(&self) -> bool {
+    fn can_read_signed(&self, path: &Path) -> bool {
         // Direct HTTP skips `inner`. Keep its routing, admission/cancellation,
         // and lifecycle observers authoritative even when a signer is attached later.
-        self.signer.is_some() && self.read_routes.is_none() && !self.read_wrapped
+        self.signer.is_some()
+            && self.read_routes.is_none()
+            && !self.read_wrapped
+            && self.pending.as_ref().is_none_or(|p| !p.may_hold(path))
     }
 
     async fn try_signed_range_get(&self, path: &Path, range: Range<u64>) -> Result<Option<Bytes>> {
-        if !self.can_read_signed() {
+        if !self.can_read_signed(path) {
             return Ok(None);
         }
         let url = self.signed_url(path, Duration::from_secs(300)).await?;
@@ -3143,7 +3143,7 @@ impl Store {
         capture_range: std::ops::Range<u64>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<(Bytes, blake3::Hash)>> {
-        if !self.can_read_signed() {
+        if !self.can_read_signed(path) {
             return Ok(None);
         }
         let _expected_source_hash =

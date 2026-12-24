@@ -29,8 +29,24 @@ additional compressed-pack buffer; HTTP still owns in-memory input objects.
 explicit resource bounds, a cancellation probe and a thin-base lookup. Invoke it
 on a blocking worker. Input reads and base lookups need caller-owned deadlines;
 base lookup must authorize access before returning bounded object bytes. The
-returned `IncomingPack` retains decoded objects in a private spool, exposes exact
-object IDs/kinds/bytes, and removes its files when dropped.
+returned `IncomingPack` exposes exact object IDs, kinds and bytes, and removes its
+private files when dropped.
+
+### Decode a pack without storing its objects
+
+A long history is small as deltas and large in full. The 60 MB pack of yt-dlp stands
+for 2 GB of objects. So quarantine stores what the pack's entries inflate to, and not
+the objects that the deltas build, unless these take 1 MiB or less together.
+
+| Step | What memory holds |
+| --- | --- |
+| Decode | One chain of deltas at a time. An object leaves when its last delta is applied. Beyond 8 MiB the oldest one waits on the scratch volume |
+| Check the graph | Parsed commits and tags up to 64 MiB, and trees up to 16 MiB. A large tree is read again instead, so that it doesn't displace many small ones |
+| Read an object | The last 8 MiB of objects, because one read builds what the next ones need |
+
+Every object that a read builds is compared with its ID. An unlucky order of reads
+could build the same objects over and over, so reads that have built twice the size of
+all objects start to store what they build.
 
 ### Scratch admission and generated objects
 
@@ -48,9 +64,11 @@ bounded collector.
 
 Both check count,
 individual size, aggregate decoded bytes, and cancellation without writing and
-rereading an object spool. Preparation retains a shared immutable buffer binding
-for each verified object and rejects replaced or resized buffers before encoding,
-without repeating its collision-checked hash.
+rereading an object spool. Neither parses an object: validation does when it is
+asked, and a caller that only packs its objects never pays for it. Preparation
+retains a shared immutable buffer binding for each verified object and rejects
+replaced or resized buffers before encoding, without repeating its
+collision-checked hash.
 
 Raw generated objects and quarantined
 input retain their preparation-time hash checks. `prepare`
@@ -61,6 +79,25 @@ file-backed quarantine.
 Canonical preparation uses fast zlib compression for trees, whose object IDs
 compress poorly, while other kinds retain default compression. Full entries and
 OFS/REF deltas retain the same Git format, identity checks, and output byte limits.
+
+### Keep the client's pack for a large push
+
+Up to 1 MiB of decoded objects is stored as full entries, so any of them is one
+read away. A larger push keeps the client's pack byte for byte, because its deltas
+hold a long history in a tenth of the room. Bases that a thin pack left out are
+appended in full.
+
+Other packs and readers have to work with a kept pack. If one breaks a rule,
+quarantine stores all of its objects and preparation writes a new pack from them:
+
+| Received pack | Problem |
+| --- | --- |
+| Repeats an object, or also asked the repository for it as a base | Two entries can be deltas of each other |
+| Chains over 64 deltas, or more data than eight of the largest objects | A read builds every object of the chain |
+| Pads an entry far beyond the size of its data | Reads limit the length of an entry |
+| Uses pack version 3 | Pack joins expect version 2 |
+
+### Generated deltas
 
 `prepare_with_delta_bases` additionally accepts caller-proven generated-object
 relationships. It writes only self-contained OFS deltas, caps chain depth and
@@ -125,6 +162,11 @@ This requires each overlapping source to be self-contained; mixing independently
 representations could introduce a delta cycle. Disjoint sources retain the
 whole-body copy path, including proven cross-pack REF dependencies.
 
+The first source of an object supplies its entry unless that makes a chain of more
+than eight deltas. The union then takes the shortest chain that its sources offer.
+Otherwise every push of a large file would add a step to the chain that a reader
+of its newest version follows.
+
 The caller still proves that the source OID union equals the authorized response set, and
 native Git validates the received response before making its objects visible.
 
@@ -153,10 +195,22 @@ reporting a ref rejection.
 Shallow pushes, certificates, sidebands and push options
 are not advertised. Framing alone does not enable HTTP push.
 
-`receive_plan::GraphSource` supplies committed objects and an optional trusted
-kind. A trusted kind must come from a generation-bound proof of the object's
+`receive_plan::GraphSource` supplies committed objects and says which of them are
+proven. A trusted kind must come from a generation-bound proof of the object's
 complete closure; pack/locator presence alone does not suffice. Without that proof,
-validation traverses the object.
+validation traverses the object. Quarantine's base lookup needs the same proof,
+because validation treats every returned base as proven.
+
+`receive_plan::ReceivedGraph` keeps each parsed object and each answer for one
+received pack. Pass the same value to `validate` and then to the visibility
+planners. Its answers hold only for the pinned source that gave them.
+
+| How the work stays proportional to the push | Effect |
+| --- | --- |
+| A received tree is compared with the tree it replaces | Only changed entries need a check |
+| The source answers questions in batches | One level of the graph needs one lookup |
+| Connectivity is checked last | A push that breaks several rules may name another rule first |
+| A walk through old history reads the trees of one level together and keeps none of them | A branch from an old commit needs few round trips and little memory |
 
 The planner checks every incoming object, supports
 raw-byte tree names and external gitlinks, and rejects malformed/sortedness/mode

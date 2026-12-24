@@ -43,7 +43,8 @@ pub const GIT_VISIBILITY_EDIT_VERSION: u32 = 1;
 pub struct GitVisibilityEdit {
     /// Schema version of this object.
     pub version: u32,
-    /// Ref tip used as the prior closure, if one exists.
+    /// Tip whose closure this evidence extends, if one exists. Another ref can
+    /// supply it, see [`Self::borrows`].
     pub old_oid: Option<String>,
     /// Ref tip made visible by the update.
     pub new_oid: String,
@@ -53,9 +54,36 @@ pub struct GitVisibilityEdit {
     pub added: GitVisibilityObjects,
     /// Objects removed from the prior closure. Empty for replacement evidence.
     pub removed: GitVisibilityObjects,
+    /// Whether `old_oid` is exactly the tip of another ref, not the old tip of its
+    /// own: a new branch then records only how it differs from the branch it starts
+    /// from. A closure belongs to its tip, so it stays valid when that ref moves on.
+    ///
+    /// Release v2.0.0-alpha.2 takes any closure that contains `old_oid` as the base
+    /// of a new branch. This field makes it refuse the evidence instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub borrows: bool,
+}
+
+/// Whether evidence that starts at `old_oid` fits an edit of `expected_old`.
+///
+/// It extends the closure of its own ref, or else it has to say that it borrows.
+pub(crate) fn extends(expected_old: Option<&str>, old_oid: Option<&str>, borrows: bool) -> bool {
+    borrows != (old_oid == expected_old)
 }
 
 impl GitVisibilityEdit {
+    /// Return the tip of another ref whose closure this evidence extends.
+    #[must_use]
+    pub fn borrowed_base(&self) -> Option<&str> {
+        self.old_oid.as_deref().filter(|_| self.borrows)
+    }
+
+    /// Whether this evidence names a closure that an edit of `expected_old` can extend.
+    #[must_use]
+    pub fn extends(&self, expected_old: Option<&str>) -> bool {
+        extends(expected_old, self.old_oid.as_deref(), self.borrows)
+    }
+
     /// Build normalized evidence from complete old and new closures.
     #[must_use]
     pub fn delta(
@@ -71,6 +99,7 @@ impl GitVisibilityEdit {
             replaces: false,
             added: new.difference(old).cloned().collect::<Vec<_>>().into(),
             removed: old.difference(new).cloned().collect::<Vec<_>>().into(),
+            borrows: false,
         }
     }
 
@@ -93,6 +122,7 @@ impl GitVisibilityEdit {
             replaces: false,
             added: added.into(),
             removed: removed.into(),
+            borrows: false,
         }
     }
 
@@ -118,6 +148,7 @@ impl GitVisibilityEdit {
             replaces: true,
             added: added.into(),
             removed: Vec::new().into(),
+            borrows: false,
         }
     }
 
@@ -130,6 +161,9 @@ impl GitVisibilityEdit {
             validate_oid(old_oid)?;
         }
         validate_oid(&self.new_oid)?;
+        if self.borrows && (self.replaces || self.old_oid.is_none()) {
+            return Err(corrupt("visibility edit borrows no closure"));
+        }
         if self.replaces && !self.removed.is_empty() {
             return Err(corrupt(
                 "replacement visibility edit cannot contain removed objects",
@@ -510,6 +544,9 @@ pub struct GitVisibilityIndex {
     refs: BTreeMap<String, GitVisibilityClosure>,
     transitions: BTreeMap<String, Vec<GitVisibilityTransition>>,
     incremental_history: BTreeMap<String, Vec<GitVisibilityTransition>>,
+    /// Closures of the exact tips that evidence for other refs borrows. One
+    /// reconciliation keeps and drops them. Stored proofs never have them.
+    bases: BTreeMap<GitVisibilityOid, Option<GitVisibilityClosure>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1075,6 +1112,7 @@ impl GitVisibilityIndex {
             refs,
             transitions: BTreeMap::new(),
             incremental_history: BTreeMap::new(),
+            bases: BTreeMap::new(),
         };
         index.validate()?;
         Ok(index)
@@ -1101,6 +1139,7 @@ impl GitVisibilityIndex {
             refs,
             transitions,
             incremental_history: BTreeMap::new(),
+            bases: BTreeMap::new(),
         };
         index.validate()?;
         Ok(index)
@@ -1613,6 +1652,7 @@ impl GitVisibilityIndex {
             refs,
             transitions,
             incremental_history,
+            bases: BTreeMap::new(),
         };
         index.validate()?;
         Ok(index)
@@ -1625,9 +1665,46 @@ impl GitVisibilityIndex {
         self.incremental_history.remove(name);
     }
 
-    #[cfg(any(feature = "storage", test))]
-    fn apply_edit(&mut self, name: String, edit: &GitVisibilityEdit) -> Result<()> {
-        self.apply_edit_with_base(name, edit, None)
+    /// Forget the recorded steps between ref tips. Every closure stays complete.
+    pub fn forget_history(&mut self) {
+        self.transitions.clear();
+        self.incremental_history.clear();
+    }
+
+    /// Keep the closures of `tips` for evidence that borrows them, also after
+    /// their refs move on. `refs` names the tips that this proof describes.
+    ///
+    /// Call [`Self::drop_bases`] once the borrowing evidence is applied.
+    pub fn keep_bases(
+        &mut self,
+        tips: BTreeSet<GitVisibilityOid>,
+        refs: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.bases = tips.into_iter().map(|tip| (tip, None)).collect();
+        if !self.bases.is_empty() {
+            for (name, tip) in refs {
+                self.keep_base(&decode_oid(tip)?, name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Release the closures of [`Self::keep_bases`].
+    pub fn drop_bases(&mut self) {
+        self.bases.clear();
+    }
+
+    /// Whether evidence can borrow the closure of exactly this tip.
+    pub(crate) fn has_base(&self, tip: &GitVisibilityOid) -> bool {
+        self.bases.get(tip).is_some_and(Option::is_some)
+    }
+
+    fn keep_base(&mut self, tip: &GitVisibilityOid, name: &str) {
+        if let Some(base) = self.bases.get_mut(tip)
+            && base.is_none()
+        {
+            *base = self.refs.get(name).cloned();
+        }
     }
 
     /// Admit an initial shared transaction without expanding repeated memberships.
@@ -1726,55 +1803,54 @@ impl GitVisibilityIndex {
             refs,
             transitions: BTreeMap::new(),
             incremental_history: BTreeMap::new(),
+            bases: std::mem::take(&mut self.bases),
         };
         // Captures use an empty pack-index identity until the final manifest
         // is known. Preserve that state while validating every membership;
         // bind_identity still performs complete validation before authorization.
         index.validate_memberships()?;
         *self = index;
+        for (name, edit) in edits {
+            self.keep_base(&decode_oid(&edit.new_oid)?, name);
+        }
         Ok(true)
     }
 
-    /// Apply one authenticated ref visibility edit while retaining incremental history.
+    /// Apply one authenticated edit over the ref's own closure while retaining
+    /// incremental history.
     pub fn apply_ref_edit(&mut self, name: String, edit: &GitVisibilityEdit) -> Result<()> {
-        let base_ref = if self.refs.contains_key(&name) || edit.replaces {
-            None
-        } else {
-            edit.old_oid
-                .as_deref()
-                .map(decode_oid)
-                .transpose()?
-                .and_then(|old_oid| {
-                    self.positions.get(&old_oid).and_then(|position| {
-                        self.refs.iter().find_map(|(name, closure)| {
-                            closure.contains(*position).then(|| name.clone())
-                        })
-                    })
-                })
-        };
-        self.apply_edit_with_base(name, edit, base_ref.as_deref())
+        let own = self.refs.get(&name).cloned();
+        self.apply_edit(
+            name,
+            edit,
+            own.unwrap_or(GitVisibilityClosure::Sparse(Vec::new())),
+        )
     }
 
-    fn apply_edit_with_base(
+    /// Apply one authenticated edit over the kept closure of the tip it names.
+    pub(crate) fn apply_borrowed_ref_edit(
         &mut self,
         name: String,
         edit: &GitVisibilityEdit,
-        base_ref: Option<&str>,
+    ) -> Result<()> {
+        let tip = edit.old_oid.as_deref().map(decode_oid).transpose()?;
+        let base = tip
+            .and_then(|tip| self.bases.get(&tip)?.clone())
+            .ok_or_else(|| corrupt("visibility base tip is absent from its prior proof"))?;
+        // The ref's own recorded steps do not lead to the borrowed tip.
+        self.transitions.remove(&name);
+        self.incremental_history.remove(&name);
+        self.apply_edit(name, edit, base)
+    }
+
+    fn apply_edit(
+        &mut self,
+        name: String,
+        edit: &GitVisibilityEdit,
+        mut closure: GitVisibilityClosure,
     ) -> Result<()> {
         edit.validate()?;
 
-        let mut closure = match base_ref {
-            Some(base_ref) => self
-                .refs
-                .get(base_ref)
-                .cloned()
-                .ok_or_else(|| corrupt("visibility base ref is absent from its prior proof"))?,
-            None => self
-                .refs
-                .get(&name)
-                .cloned()
-                .unwrap_or(GitVisibilityClosure::Sparse(Vec::new())),
-        };
         let old_position =
             edit.old_oid
                 .as_deref()
@@ -1875,9 +1951,9 @@ impl GitVisibilityIndex {
         }
         closure.remove_positions(&removed)?;
         // A pack can repeat older objects, for example when a file reverts.
-        // Only the same ref's authenticated prior closure proves a fast-forward
-        // client already has them. A shared dictionary or another ref cannot.
-        if base_ref.is_none() && old_position.is_some() && !edit.replaces && removed.is_empty() {
+        // Only the closure of the exact old tip proves that a client with this
+        // tip already has them. The shared dictionary cannot.
+        if old_position.is_some() && !edit.replaces && removed.is_empty() {
             added.retain(|position| !closure.contains(*position));
         }
         closure.add_positions(&added, self.objects.len())?;
@@ -1897,7 +1973,10 @@ impl GitVisibilityIndex {
             ));
         }
         self.refs.insert(name.clone(), closure);
+        self.keep_base(&to_oid, &name);
         let from_oid = edit.old_oid.as_deref().map(decode_oid).transpose()?;
+        // A ref that starts at another ref's exact tip has no step of its own.
+        let from_oid = from_oid.filter(|from| *from != to_oid);
         if edit.replaces || !edit.removed.is_empty() {
             self.transitions.remove(&name);
             self.incremental_history.remove(&name);

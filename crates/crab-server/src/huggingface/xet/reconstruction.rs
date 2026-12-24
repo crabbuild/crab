@@ -331,7 +331,7 @@ impl FetchSigner<'_> {
 
 struct ReconstructionCatalog {
     capture: Capture,
-    view: CapsuleRepositoryView,
+    view: Arc<CapsuleRepositoryView>,
     lookup: PointerCatalogLookup,
     entries: PointerCatalog,
 }

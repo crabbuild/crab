@@ -54,7 +54,7 @@ crab-cache = { workspace = true, features = ["local-cache"] }
 crab-cache-store = { workspace = true }
 object_store = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [[example]]
 name = "qualify_remote"

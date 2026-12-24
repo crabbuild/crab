@@ -45,6 +45,9 @@ pub struct VisibilityEditHeader {
     inline_added_root: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inline_removed_root: Option<Vec<u8>>,
+    /// See [`GitVisibilityEdit::borrows`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    borrows: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +104,7 @@ pub(super) fn encode(delta: &CapsuleVisibilityDelta) -> Result<Bytes> {
             shared: None,
             inline_added_root,
             inline_removed_root,
+            borrows: edit.borrows,
         };
         let key = blake3::hash(name.as_bytes()).as_bytes().to_vec();
         let value = serde_json::to_vec(&row)
@@ -145,6 +149,7 @@ fn encode_shared(delta: &CapsuleVisibilityDelta, mut writer: Writer) -> Result<B
             }),
             inline_added_root: None,
             inline_removed_root: None,
+            borrows: edit.borrows,
         };
         let key = blake3::hash(name.as_bytes()).as_bytes().to_vec();
         let value = serde_json::to_vec(&row)
@@ -225,6 +230,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<CapsuleVisibilityDelta> {
                 replaces: row.replaces,
                 added,
                 removed,
+                borrows: row.borrows,
             };
             if edits.insert(row.name, edit).is_some() {
                 return Err(corrupt("visibility ref repeats"));
@@ -269,6 +275,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<CapsuleVisibilityDelta> {
             replaces: row.replaces,
             added: added.into(),
             removed: removed.into(),
+            borrows: row.borrows,
         };
         if edits.insert(row.name, edit).is_some() {
             return Err(corrupt("visibility ref repeats"));
@@ -379,9 +386,23 @@ impl Descriptor {
 
 #[cfg(feature = "storage")]
 impl VisibilityEditHeader {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Return the prior tip used by the edit.
     pub fn old_oid(&self) -> Option<&str> {
         self.old_oid.as_deref()
+    }
+
+    /// Return the tip of another ref whose closure this evidence extends.
+    pub(crate) fn borrowed_base(&self) -> Option<&str> {
+        self.old_oid().filter(|_| self.borrows)
+    }
+
+    /// Whether this evidence names a closure that an edit of `expected_old` can extend.
+    pub(crate) fn extends(&self, expected_old: Option<&str>) -> bool {
+        crate::git_visibility::extends(expected_old, self.old_oid(), self.borrows)
     }
 
     /// Return the edit's new tip.
@@ -392,6 +413,14 @@ impl VisibilityEditHeader {
     /// Whether the added set replaces the prior closure.
     pub fn replaces(&self) -> bool {
         self.replaces
+    }
+
+    /// Return the exact authenticated added-set count.
+    pub fn added_count(&self) -> u32 {
+        self.shared.as_ref().map_or_else(
+            || self.added.as_ref().map_or(0, |root| root.count),
+            |sets| sets.added.as_ref().map_or(0, |root| root.count),
+        )
     }
 
     /// Return the exact authenticated removed-set count.
@@ -424,6 +453,9 @@ impl VisibilityEditHeader {
             decode_oid(old)?;
         }
         decode_oid(&row.new_oid)?;
+        if row.borrows && (row.replaces || row.old_oid.is_none()) {
+            return Err(corrupt("visibility edit borrows no closure"));
+        }
         if let Some(shared_descriptor) = &descriptor.shared {
             let sets = row
                 .shared

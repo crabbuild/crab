@@ -131,10 +131,11 @@ long Git, LFS, archive, or release stream remains visible after its handler has
 returned.
 
 Body errors and client aborts have separate counters.
-The `git_transfer` available-permit gauge describes the current process's
-fast-path guard. The `crab_server_transfer_admission_rejections_total`
-counter distinguishes deployment-wide `capacity` rejection from
-`coordination` failure.
+The `git_transfer` and `git_receive` available-permit gauges show the current
+process's free slots for transfers and for pushes. The
+`crab_server_transfer_admission_rejections_total` counter separates requests
+that found no slot in time (`capacity`) from failed storage leases for dataset
+projections (`coordination`).
 
 ## Choose an orchestrator
 

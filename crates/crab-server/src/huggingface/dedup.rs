@@ -324,7 +324,7 @@ impl Index {
         self: &Arc<Self>,
         server: &Server,
         layout: StoreLayout<Store>,
-        view: CapsuleRepositoryView,
+        view: Arc<CapsuleRepositoryView>,
     ) {
         let index = Arc::clone(self);
         let cancel = server.cancellation.clone();
@@ -363,10 +363,11 @@ impl Index {
             return Ok(());
         };
         let started = Instant::now();
-        let pending_members = after.as_ref().map_or_else(
-            || self.position.members.len(),
-            |previous| self.position.members.difference(&previous.members).count(),
-        );
+        let pending_members = after
+            .as_ref()
+            .map_or(self.position.members.len(), |previous| {
+                self.position.members.difference(&previous.members).count()
+            });
         tracing::debug!(repository = %self.repository, pending_members, "Hub candidate projection started");
         let pin = self.retained.pin().map_err(index_error)?;
         let (send, rows) = mpsc::channel(16);

@@ -1,4 +1,7 @@
+pub(crate) mod clones;
+mod keepalive;
 pub(crate) mod objects;
+mod stall_limit;
 pub(crate) mod templates;
 
 pub(crate) mod go_import;
@@ -10,26 +13,40 @@ use std::{io::Read, sync::Arc, time::Duration};
 use axum::{
     Extension,
     body::{Body, Bytes},
-    extract::{FromRequest, Path, Query, Request, State, rejection::BytesRejection},
-    http::{HeaderMap, StatusCode},
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use bytes::BytesMut;
+use crab_metadata::capsule_protocol::VisibilityReconciliation;
 use crab_read::{
-    PackPlan, UploadPackRequest, native_fetch, plan_upload_pack, upload_pack_repository_options,
-    upload_pack_wire as wire,
+    FetchNegotiation, FetchSelection, UploadPackRequest, capsule_protocol::CapsuleRepositoryView,
+    native_fetch, plan_upload_pack, upload_pack_repository_options, upload_pack_wire as wire,
 };
-use crab_remote_git::RepositoryRefs;
+use crab_remote_git::{GeneratedPack, RemoteGitRepository, RepositoryRefs};
 use futures_util::StreamExt;
 use serde::Deserialize;
-use tokio::io::AsyncWrite;
-use tokio_util::{io::ReaderStream, sync::CancellationToken};
+use tokio::{
+    io::AsyncWrite,
+    sync::{Semaphore, SemaphorePermit},
+};
+use tokio_util::{
+    io::ReaderStream,
+    sync::{CancellationToken, DropGuard},
+};
 
-use crate::{auth::Principal, server::Server};
+use crate::{
+    auth::Principal,
+    server::{Server, http::owner::Admission},
+};
+use stall_limit::{LEAST, StallLimit, give_way};
 
 // HTTP response EOF delimits commands: Git's remote-curl rejects an on-wire 0002.
 // The stdio helper separately emits response-end packets for stateless-connect.
 
 pub(crate) const MAX_BODY_BYTES: usize = wire::MAX_REQUEST_BYTES + 4 * 65_536;
+/// Largest request body that may arrive without a slot. Few are larger.
+const SMALL_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GitError {
@@ -46,7 +63,7 @@ pub(crate) enum GitError {
     #[error("Git request body exceeded its deadline")]
     BodyTimeout,
     #[error("Git request body could not be read")]
-    Body(#[from] BytesRejection),
+    Body(#[source] axum::Error),
     #[error("Unsupported Git request content encoding")]
     Encoding,
     #[error("Git request body exceeds its decoded size limit")]
@@ -65,6 +82,10 @@ pub(crate) enum GitError {
     Read(#[from] crab_read::ReadError),
     #[error("Git transfer admission failed")]
     Coordination(#[from] crab_coordination::CoordinationError),
+    #[error("the pack for several identical clones failed")]
+    Shared(#[source] Arc<GitError>),
+    #[error("a slow download gave its disk space to another one")]
+    GaveWay,
 }
 
 impl From<crate::transfer_admission::Error> for GitError {
@@ -88,9 +109,6 @@ impl IntoResponse for GitError {
         if let Self::Service(crate::Error::Worker(error)) = &self {
             tracing::error!(error = %error, "Git repository maintenance task failed");
         }
-        if let Self::Body(error) = self {
-            return error.into_response();
-        }
         if matches!(
             self,
             Self::Remote(_) | Self::Read(_) | Self::Coordination(_)
@@ -104,11 +122,16 @@ impl IntoResponse for GitError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Git transfers are busy; retry shortly",
             ),
-            Self::Cancelled => (
+            // A server that stops drops requests that are fine, so clients may repeat them.
+            Self::Cancelled | Self::Wire(wire::WireError::Cancelled) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Git transfer was cancelled",
             ),
             Self::BodyTimeout => (StatusCode::REQUEST_TIMEOUT, "Git request body timed out"),
+            Self::Body(_) => (
+                StatusCode::BAD_REQUEST,
+                "Git request body could not be read",
+            ),
             Self::Encoding => (
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "Use identity or gzip content encoding",
@@ -130,6 +153,10 @@ impl IntoResponse for GitError {
             Self::Coordination(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Git transfer admission is unavailable; retry or check storage coordination",
+            ),
+            Self::Service(crate::Error::RepositoryOwner(_)) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The latest pushes are being recovered; retry shortly",
             ),
             Self::Read(crab_read::ReadError::UnauthorizedObject) => (
                 StatusCode::FORBIDDEN,
@@ -209,7 +236,7 @@ pub(crate) async fn advertise_read(
         "version 2\n",
         "agent=crab-http\n",
         "ls-refs=unborn\n",
-        "fetch=shallow filter wait-for-done\n",
+        "fetch=shallow filter wait-for-done sideband-all\n",
     ] {
         wire::write_packet(&mut bytes, line.as_bytes(), None, &cancel).await?;
     }
@@ -243,19 +270,45 @@ pub(crate) async fn upload_pack(
     upload_pack_read(server, entry, headers, request, None).await
 }
 
-async fn acquire_discovery(
+/// Wait for one of `slots`, since a burst of clones can fill them all.
+async fn acquire_slot<'a>(
     server: &Server,
-) -> Result<tokio::sync::SemaphorePermit<'_>, crate::transfer_admission::Error> {
-    use crate::transfer_admission::{Error, INTERACTIVE_WAIT};
-    // A burst of clones can fill discovery before any pack is requested.
-    // Queue before buffering the body, keeping the same bound on active parsers.
+    slots: &'a Semaphore,
+) -> Result<SemaphorePermit<'a>, crate::transfer_admission::Error> {
+    use crate::transfer_admission::{Error, GIT_WAIT};
     tokio::select! {
         biased;
         () = server.cancellation.cancelled() => Err(Error::Cancelled),
-        permit = tokio::time::timeout(INTERACTIVE_WAIT, server.git_discovery.acquire()) => {
+        permit = tokio::time::timeout(GIT_WAIT, slots.acquire()) => {
             permit.map_err(|_| Error::Busy)?.map_err(|_| Error::Cancelled)
         }
     }
+}
+
+/// Read a request body, and hold a slot for a large one until the caller drops it.
+///
+/// Anyone who can read a repository can open a request and send nothing. Such a client
+/// must not keep others from listing refs, so a request takes its discovery slot only
+/// after its body arrived. The slots for large bodies bound their memory until then.
+async fn read_body(
+    server: &Server,
+    body: Body,
+) -> Result<(Bytes, Option<SemaphorePermit<'_>>), GitError> {
+    let mut chunks = body.into_data_stream();
+    let mut received = BytesMut::new();
+    let mut slot = None;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(GitError::Body)?;
+        let size = received.len() + chunk.len();
+        if size > MAX_BODY_BYTES {
+            return Err(GitError::BodyTooLarge);
+        }
+        if size > SMALL_BODY_BYTES && slot.is_none() {
+            slot = Some(acquire_slot(server, &server.git_bodies).await?);
+        }
+        received.extend_from_slice(&chunk);
+    }
+    Ok((received.freeze(), slot))
 }
 
 pub(crate) async fn upload_pack_read(
@@ -276,9 +329,10 @@ pub(crate) async fn upload_pack_read(
     }
     let cancel = server.cancellation.child_token();
     let guard = cancel.clone().drop_guard();
-    // Bound body buffering and decompression even before the command is known.
-    // Only fetch needs a deployment-wide transfer lease.
-    let discovery = acquire_discovery(&server).await?;
+    let epoch = request
+        .extensions()
+        .get::<Arc<Admission>>()
+        .and_then(|owner| owner.epoch_for(entry.id));
     let pinned_import = server
         .git_import
         .as_ref()
@@ -287,12 +341,17 @@ pub(crate) async fn upload_pack_read(
             crate::git_import::InternalGit::Fetch(grant) => Some(grant.capture()),
             crate::git_import::InternalGit::Receive(_) => None,
         });
-    let body = tokio::select! {
+    let body = read_body(&server, request.into_body());
+    let (body, slot) = tokio::select! {
         () = cancel.cancelled() => return Err(wire::WireError::Cancelled.into()),
-        result = tokio::time::timeout(Duration::from_secs(30), Bytes::from_request(request, &server)) => {
+        result = tokio::time::timeout(Duration::from_secs(30), body) => {
             result.map_err(|_| GitError::BodyTimeout)??
         }
     };
+    // Bound decompression and parsing before the command is known. Only a fetch
+    // needs a transfer slot.
+    let discovery = acquire_slot(&server, &server.git_discovery).await?;
+    drop(slot);
     let body = decode_body(&headers, body).await?;
     // remote-curl probes authorization before a chunked POST, omitting Git-Protocol.
     // Authenticate and check membership above, then acknowledge without opening storage.
@@ -305,7 +364,7 @@ pub(crate) async fn upload_pack_read(
     }
     require_v2(&headers)?;
     let mut input = body.as_ref();
-    let request = wire::read_command_request(&mut input, &cancel)
+    let mut request = wire::read_command_request(&mut input, &cancel)
         .await?
         .ok_or(GitError::Request("Expected one Git command"))?;
     if !input.is_empty() {
@@ -314,20 +373,11 @@ pub(crate) async fn upload_pack_read(
         ));
     }
     drop(body);
-    let scoped = |refs: &RepositoryRefs| -> Result<Option<RepositoryRefs>, GitError> {
-        let Some((name, target)) = &scope else {
-            return Ok(None);
-        };
-        let reference = refs
-            .find(name)
-            .filter(|reference| reference.target == *target)
-            .ok_or(GitError::NotFound)?;
-        Ok(Some(RepositoryRefs {
-            entries: vec![reference.clone()],
-            ..RepositoryRefs::default()
-        }))
-    };
-    let mut response = Vec::new();
+    if pinned_import.is_none()
+        && let Some(epoch) = epoch
+    {
+        entry.push_log.read(&server, &entry, epoch);
+    }
     match request.command.as_str() {
         "ls-refs" => {
             let request = wire::parse_ls_refs(&request.args)?;
@@ -336,11 +386,12 @@ pub(crate) async fn upload_pack_read(
             let refs = match &pinned_import {
                 Some((_, repository)) => repository.refs(),
                 None => {
-                    current = entry.advertised_refs().await?;
+                    current = entry.advertised_refs(&server).await?;
                     &current
                 }
             };
-            let scoped_refs = scoped(refs)?;
+            let scoped_refs = scoped(scope.as_ref(), refs)?;
+            let mut response = Vec::new();
             write_refs(
                 &mut response,
                 scoped_refs.as_ref().unwrap_or(refs),
@@ -355,224 +406,402 @@ pub(crate) async fn upload_pack_read(
                 .into_response())
         }
         "fetch" => {
+            // The shared parser also serves transports that do not offer this feature.
+            let arguments = request.args.len();
+            request.args.retain(|argument| argument != "sideband-all");
+            let band = (request.args.len() < arguments).then_some(1);
             let request = wire::parse_fetch(&request.args)?;
             drop(discovery);
-            let permit = server.acquire_git_transfer(&cancel).await?;
-            let (view, repository) = match pinned_import {
-                Some(capture) => capture,
-                None => {
-                    entry
-                        .open_capsule_read_repository(
-                            &server,
-                            upload_pack_repository_options()?,
-                            &cancel,
-                        )
-                        .await?
-                }
+            let headers = pack_headers(&server, scope.is_some());
+            let work = fetch(server, entry, request, band, pinned_import, scope, guard);
+            let work = async { work.await.unwrap_or_else(IntoResponse::into_response) };
+            let waiting = std::future::ready(band.is_some());
+            Ok(keepalive::reply(work, waiting, keepalive::PROGRESS, headers).await)
+        }
+        _ => Err(GitError::Request("Unsupported Git protocol-v2 command")),
+    }
+}
+
+/// Plan one fetch and stream its pack. A `band` multiplexes the whole reply.
+async fn fetch(
+    server: Arc<Server>,
+    entry: Arc<crate::repository::Repository>,
+    request: wire::FetchRequest,
+    band: Option<u8>,
+    pinned_import: Option<(Arc<CapsuleRepositoryView>, RemoteGitRepository)>,
+    scope: Option<(String, gix_hash::ObjectId)>,
+    guard: DropGuard,
+) -> Result<Response, GitError> {
+    let cancel = guard.disarm();
+    let guard = cancel.clone().drop_guard();
+    let mut response = Vec::new();
+    let permit = server.acquire_git_transfer(&cancel).await?;
+    let (view, repository) = match pinned_import {
+        Some(capture) => capture,
+        None => {
+            // A scope names the only commit that its request may see.
+            let wants = if scope.is_none() {
+                &*request.wants
+            } else {
+                &[]
             };
-            let classify_billing_payload = server.billing.is_some() && scope.is_none();
-            let scoped_refs = scoped(repository.refs())?;
-            let advertised = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
-            if let Some(scoped_refs) = &scoped_refs
-                && request
-                    .deepen_not
-                    .iter()
-                    .any(|name| scoped_refs.find(name).is_none())
-            {
-                return Err(crab_read::ReadError::UnauthorizedObject.into());
-            }
-            let visibility = view.git_visibility_index().await?;
-            let refs = advertised
-                .entries
-                .iter()
-                .map(|reference| reference.name.clone())
-                .collect::<Vec<_>>();
-            // A negotiation-only push has no wants to plan. Use the same
-            // scoped snapshot as fetch, never physical pack membership.
-            if request.wants.is_empty() {
-                let common = request.visible_haves(&visibility, &refs);
-                wire::write_acknowledgments(&mut response, &common, &cancel).await?;
+            let options = upload_pack_repository_options()?;
+            entry
+                .open_listed_repository(&server, wants, options, &cancel)
+                .await?
+        }
+    };
+    let headers = pack_headers(&server, scope.is_some());
+    let scoped_refs = scoped(scope.as_ref(), repository.refs())?;
+    let advertised = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
+    if let Some(scoped_refs) = &scoped_refs
+        && request
+            .deepen_not
+            .iter()
+            .any(|name| scoped_refs.find(name).is_none())
+    {
+        return Err(crab_read::ReadError::UnauthorizedObject.into());
+    }
+    let clone = match band {
+        // Only a reply that is multiplexed throughout can carry empty packets while
+        // its client waits for others.
+        Some(_) => join_clones(&server, &view, &repository, advertised, &request, &cancel).await?,
+        None => None,
+    };
+    let source = match clone {
+        Some(clone) => Source::Shared(clone),
+        None => match select(&view, &repository, advertised, &request, &cancel).await? {
+            Reply::Pack(selection) => Source::Own(selection),
+            Reply::Acknowledgments(common) => {
+                wire::write_acknowledgments(&mut response, &common, band, &cancel).await?;
                 return Ok((
                     [("content-type", "application/x-git-upload-pack-result")],
                     response,
                 )
                     .into_response());
             }
-            let semantic = UploadPackRequest {
-                wants: request.wants.clone(),
-                haves: request.haves.clone(),
-                shallow: request.shallow.clone(),
-                deepen: request.deepen,
-                deepen_since: request.deepen_since,
-                deepen_not: request.deepen_not.clone(),
-                deepen_relative: request.deepen_relative,
-                include_tags: request.include_tags,
-                filter: request.filter.clone(),
-            };
-            let source = match native_fetch(&repository, &visibility, &refs, &semantic, &cancel)
-                .await?
-            {
-                Some(selection) => FetchSource::Native(selection),
-                None => FetchSource::Planned(
-                    plan_upload_pack(&repository, &visibility, &refs, &semantic, &cancel).await?,
-                ),
-            };
-            if !request.done {
-                if request.wait_for_done || source.common_haves().is_empty() {
-                    wire::write_acknowledgments(&mut response, source.common_haves(), &cancel)
-                        .await?;
-                    return Ok((
-                        [("content-type", "application/x-git-upload-pack-result")],
-                        response,
-                    )
-                        .into_response());
-                }
-                wire::write_packet(&mut response, b"acknowledgments\n", None, &cancel).await?;
-                for oid in source.common_haves() {
-                    wire::write_packet(
-                        &mut response,
-                        format!("ACK {oid}\n").as_bytes(),
-                        None,
-                        &cancel,
-                    )
-                    .await?;
-                }
-                wire::write_packet(&mut response, b"ready\n", None, &cancel).await?;
-                wire::write_delimiter(&mut response, &cancel).await?;
+        },
+    };
+    if let Source::Own(selection) = &source
+        && !request.done
+    {
+        wire::write_packet(&mut response, b"acknowledgments\n", band, &cancel).await?;
+        for oid in selection.common_haves() {
+            wire::write_packet(
+                &mut response,
+                format!("ACK {oid}\n").as_bytes(),
+                band,
+                &cancel,
+            )
+            .await?;
+        }
+        wire::write_packet(&mut response, b"ready\n", band, &cancel).await?;
+        wire::write_delimiter(&mut response, &cancel).await?;
+    }
+    if let Source::Own(FetchSelection::Planned(plan)) = &source
+        && (!plan.shallow.is_empty() || !plan.unshallow.is_empty())
+    {
+        wire::write_packet(&mut response, b"shallow-info\n", band, &cancel).await?;
+        for (name, oids) in [("shallow", &plan.shallow), ("unshallow", &plan.unshallow)] {
+            for oid in oids {
+                wire::write_packet(
+                    &mut response,
+                    format!("{name} {oid}\n").as_bytes(),
+                    band,
+                    &cancel,
+                )
+                .await?;
             }
-            if let FetchSource::Planned(plan) = &source
-                && (!plan.shallow.is_empty() || !plan.unshallow.is_empty())
-            {
-                wire::write_packet(&mut response, b"shallow-info\n", None, &cancel).await?;
-                for (name, oids) in [("shallow", &plan.shallow), ("unshallow", &plan.unshallow)] {
-                    for oid in oids {
+        }
+        wire::write_delimiter(&mut response, &cancel).await?;
+    }
+    // The boundary of a native or shared response is known once its pack is there,
+    // so its shallow-info and packfile lines follow generation.
+    let planned = matches!(source, Source::Own(FetchSelection::Planned(_)));
+    if planned {
+        wire::write_packet(&mut response, b"packfile\n", band, &cancel).await?;
+    }
+    let mut permit = Some(permit);
+    if let Source::Shared(clone) = &source
+        && !clone.is_first
+    {
+        // Waiting for another client's pack uses nothing up.
+        permit = None;
+    }
+    let (writer, reader) = tokio::io::duplex(128 * 1024);
+    let mut writer = StallLimit::new(writer);
+    let transfer_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let mut packfile_started = planned;
+        let result = async {
+            wire::write_all_cancellable(&mut writer, &response, &transfer_cancel).await?;
+            // A planned reply has opened its packfile section. Other replies can
+            // carry an empty packet only when they are multiplexed throughout.
+            let quiet = if planned {
+                Some(keepalive::DATA)
+            } else {
+                band.map(|_| keepalive::PROGRESS)
+            };
+            let generated = async {
+                let clone = match &source {
+                    Source::Own(selection) => {
+                        return generate(&repository, selection, &request, &transfer_cancel).await;
+                    }
+                    Source::Shared(clone) => clone,
+                };
+                let build = async {
+                    let _permit = match permit.take() {
+                        Some(permit) => permit,
+                        None => server.acquire_git_transfer(&transfer_cancel).await?,
+                    };
+                    let cancel = &transfer_cancel;
+                    let refs = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
+                    let selection = plan(&view, &repository, refs, &request, cancel).await?;
+                    let pack = generate(&repository, &selection, &request, cancel).await?;
+                    Ok(match selection {
+                        FetchSelection::Planned(plan) => pack.with_shallow_boundary(plan.shallow),
+                        FetchSelection::Native(_) => pack,
+                    })
+                };
+                clone.pack(&transfer_cancel, build).await
+            };
+            let pack = keepalive::during(&mut writer, quiet, &transfer_cancel, generated).await??;
+            if !packfile_started {
+                let mut lines = Vec::new();
+                if !pack.shallow_boundary().is_empty() {
+                    wire::write_packet(&mut lines, b"shallow-info\n", band, &transfer_cancel)
+                        .await?;
+                    for oid in pack.shallow_boundary() {
                         wire::write_packet(
-                            &mut response,
-                            format!("{name} {oid}\n").as_bytes(),
-                            None,
-                            &cancel,
+                            &mut lines,
+                            format!("shallow {oid}\n").as_bytes(),
+                            band,
+                            &transfer_cancel,
                         )
                         .await?;
                     }
+                    wire::write_delimiter(&mut lines, &transfer_cancel).await?;
                 }
-                wire::write_delimiter(&mut response, &cancel).await?;
+                wire::write_packet(&mut lines, b"packfile\n", band, &transfer_cancel).await?;
+                wire::write_all_cancellable(&mut writer, &lines, &transfer_cancel).await?;
+                packfile_started = true;
             }
-            // Git derives a native response's boundary while generating it, so
-            // its shallow-info and packfile lines follow generation.
-            let planned = matches!(source, FetchSource::Planned(_));
-            if planned {
-                wire::write_packet(&mut response, b"packfile\n", None, &cancel).await?;
-            }
-            let (mut writer, reader) = tokio::io::duplex(128 * 1024);
-            let transfer_cancel = cancel.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let mut packfile_started = planned;
-                let result = async {
-                    wire::write_all_cancellable(&mut writer, &response, &transfer_cancel).await?;
-                    let pack = match &source {
-                        FetchSource::Planned(plan) => {
-                            let bases = if request.thin_pack {
-                                plan.common_haves.as_slice()
-                            } else {
-                                &[]
-                            };
-                            repository
-                                .generate_pack_with_bases(&plan.object_ids, bases, &transfer_cancel)
-                                .await?
-                        }
-                        FetchSource::Native(selection) => {
-                            let pack = repository
-                                .generate_native_fetch_pack(selection, &transfer_cancel)
-                                .await?;
-                            let mut lines = Vec::new();
-                            if !pack.shallow_boundary().is_empty() {
-                                wire::write_packet(
-                                    &mut lines,
-                                    b"shallow-info\n",
-                                    None,
-                                    &transfer_cancel,
-                                )
-                                .await?;
-                                for oid in pack.shallow_boundary() {
-                                    wire::write_packet(
-                                        &mut lines,
-                                        format!("shallow {oid}\n").as_bytes(),
-                                        None,
-                                        &transfer_cancel,
-                                    )
-                                    .await?;
-                                }
-                                wire::write_delimiter(&mut lines, &transfer_cancel).await?;
-                            }
-                            wire::write_packet(&mut lines, b"packfile\n", None, &transfer_cancel)
-                                .await?;
-                            wire::write_all_cancellable(&mut writer, &lines, &transfer_cancel)
-                                .await?;
-                            packfile_started = true;
-                            pack
-                        }
-                    };
-                    pack.write_sideband(&mut writer, &transfer_cancel).await?;
-                    wire::write_flush(&mut writer, &transfer_cancel).await?;
-                    Ok::<(), GitError>(())
+            drop((source, repository, view, scoped_refs));
+            // A finished pack uses only disk, which it holds itself. Let the next
+            // transfer start while a slow client downloads this one.
+            drop(permit);
+            let taken = writer.taken();
+            tokio::select! {
+                sent = pack.write_sideband(&mut writer, &transfer_cancel) => sent?,
+                // A small pack holds little that others could use.
+                () = give_way(taken, &server.local_staging), if pack.size() >= LEAST => {
+                    return Err(GitError::GaveWay);
                 }
-                .await;
-                if result.is_err() && !transfer_cancel.is_cancelled() {
-                    // The failure sideband belongs to the packfile section.
-                    if !packfile_started {
-                        let _ =
-                            wire::write_packet(&mut writer, b"packfile\n", None, &transfer_cancel)
-                                .await;
-                    }
-                    let _ = wire::write_packet(
-                        &mut writer,
-                        b"Repository transfer failed; retry or check storage/index health\n",
-                        Some(3),
-                        &transfer_cancel,
-                    )
-                    .await;
-                    let _ = wire::write_flush(&mut writer, &transfer_cancel).await;
-                }
-            });
-            // Dropping the HTTP body cancels pack production, including while it is awaiting storage.
-            let stream = futures_util::stream::unfold(
-                (ReaderStream::new(reader), guard),
-                |(mut stream, guard)| async move {
-                    stream.next().await.map(|chunk| (chunk, (stream, guard)))
-                },
-            );
-            let mut response = (
-                [("content-type", "application/x-git-upload-pack-result")],
-                Body::from_stream(stream),
-            )
-                .into_response();
-            if classify_billing_payload {
-                response.headers_mut().insert(
-                    crate::billing::delivery::GIT_PACK_RESPONSE,
-                    axum::http::HeaderValue::from_static("1"),
-                );
             }
-            Ok(response)
+            wire::write_flush(&mut writer, &transfer_cancel).await?;
+            Ok::<(), GitError>(())
         }
-        _ => Err(GitError::Request("Unsupported Git protocol-v2 command")),
+        .await;
+        if let Err(error) = result
+            && !transfer_cancel.is_cancelled()
+        {
+            tracing::warn!(error = ?error, "Git fetch ended without its complete pack");
+            // Unless the whole reply is multiplexed, a failure sideband
+            // belongs to the packfile section.
+            if !packfile_started && band.is_none() {
+                let _ =
+                    wire::write_packet(&mut writer, b"packfile\n", None, &transfer_cancel).await;
+            }
+            let message = transfer_failure(&error).as_bytes();
+            let _ = wire::write_packet(&mut writer, message, Some(3), &transfer_cancel).await;
+            let _ = wire::write_flush(&mut writer, &transfer_cancel).await;
+        }
+    });
+    // Dropping the HTTP body cancels pack production, including while it is awaiting storage.
+    let stream = futures_util::stream::unfold(
+        (ReaderStream::new(reader), guard),
+        |(mut stream, guard)| async move { stream.next().await.map(|chunk| (chunk, (stream, guard))) },
+    );
+    Ok((headers, Body::from_stream(stream)).into_response())
+}
+
+/// What a client reads when its pack fails after the reply has started.
+fn transfer_failure(error: &GitError) -> &'static str {
+    use crab_remote_git::Error::{LimitExceeded, ResponseSpaceBusy};
+    match error {
+        GitError::Shared(error) => transfer_failure(error),
+        GitError::Remote(ResponseSpaceBusy) => {
+            "The server's disk is full of other downloads; retry shortly\n"
+        }
+        GitError::Remote(LimitExceeded { .. }) => {
+            "This download exceeds a limit of the server; its log names the limit\n"
+        }
+        _ => "Repository transfer failed; retry or check storage/index health\n",
     }
 }
 
-/// How a fetch response's pack is produced.
-enum FetchSource {
-    Planned(PackPlan),
-    /// Git negotiates the response over local pinned packs.
-    Native(crab_git::repack::NativeFetch),
+fn scoped(
+    scope: Option<&(String, gix_hash::ObjectId)>,
+    refs: &RepositoryRefs,
+) -> Result<Option<RepositoryRefs>, GitError> {
+    let Some((name, target)) = scope else {
+        return Ok(None);
+    };
+    let reference = refs
+        .find(name)
+        .filter(|reference| reference.target == *target)
+        .ok_or(GitError::NotFound)?;
+    Ok(Some(RepositoryRefs {
+        entries: vec![reference.clone()],
+        ..RepositoryRefs::default()
+    }))
 }
 
-impl FetchSource {
-    fn common_haves(&self) -> &[gix_hash::ObjectId] {
-        match self {
-            Self::Planned(plan) => &plan.common_haves,
-            Self::Native(selection) => &selection.common_haves,
+/// Headers of a reply that carries a pack, the only fetch reply that billing counts.
+fn pack_headers(server: &Server, scoped: bool) -> HeaderMap {
+    let mut headers = HeaderMap::from_iter([(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-git-upload-pack-result"),
+    )]);
+    if server.billing.is_some() && !scoped {
+        headers.insert(
+            crate::billing::delivery::GIT_PACK_RESPONSE,
+            HeaderValue::from_static("1"),
+        );
+    }
+    headers
+}
+
+/// Where the pack of one reply comes from.
+enum Source {
+    Own(FetchSelection),
+    /// One of the clients that clone the same objects builds it for all.
+    Shared(clones::Joined),
+}
+
+/// Join the clients that clone the same objects, if this request is such a clone.
+async fn join_clones(
+    server: &Server,
+    view: &CapsuleRepositoryView,
+    repository: &RemoteGitRepository,
+    refs: &RepositoryRefs,
+    request: &wire::FetchRequest,
+    cancel: &CancellationToken,
+) -> Result<Option<clones::Joined>, GitError> {
+    let Some(key) = clones::Key::new(repository, refs, request) else {
+        return Ok(None);
+    };
+    let VisibilityReconciliation::Paged(closures) = view.git_visibility().await? else {
+        return Ok(None);
+    };
+    // The pack may exist already. This client must see its wants all the same.
+    FetchNegotiation::open(&closures, refs, &request.wants, &[], cancel).await?;
+    Ok(Some(server.clones.join(key, &server.metrics)))
+}
+
+/// What one round of a fetch answers.
+enum Reply {
+    /// The client names more history first, or it only asked for common history.
+    Acknowledgments(Vec<gix_hash::ObjectId>),
+    Pack(FetchSelection),
+}
+
+/// Negotiate one fetch, and select its pack once the client named enough history.
+async fn select(
+    view: &CapsuleRepositoryView,
+    repository: &RemoteGitRepository,
+    refs: &RepositoryRefs,
+    request: &wire::FetchRequest,
+    cancel: &CancellationToken,
+) -> Result<Reply, GitError> {
+    let is_pending = request.wants.is_empty() || (request.wait_for_done && !request.done);
+    // A client that continues complete history needs only the difference. The
+    // view's closures answer that without reading all of its objects.
+    let is_continued = request.is_ordinary() && !request.haves.is_empty();
+    if (is_continued || request.wants.is_empty())
+        && let VisibilityReconciliation::Paged(closures) = view.git_visibility().await?
+    {
+        let (wants, haves) = (&request.wants, &request.haves);
+        let mut negotiation = FetchNegotiation::open(&closures, refs, wants, haves, cancel).await?;
+        if is_pending || (!request.done && !negotiation.is_ready().await?) {
+            let common = negotiation.common_haves().await?;
+            return Ok(Reply::Acknowledgments(common));
+        }
+        let selection = negotiation.plan(repository, request.include_tags).await?;
+        if let Some(selection) = selection {
+            return Ok(Reply::Pack(selection));
         }
     }
+    if request.wants.is_empty() {
+        let visibility = view.git_visibility_index().await?;
+        let common = request.visible_haves(&visibility, &names(refs));
+        return Ok(Reply::Acknowledgments(common));
+    }
+    let selection = plan(view, repository, refs, request, cancel).await?;
+    if is_pending || (!request.done && selection.common_haves().is_empty()) {
+        return Ok(Reply::Acknowledgments(selection.common_haves().to_vec()));
+    }
+    Ok(Reply::Pack(selection))
+}
+
+fn names(refs: &RepositoryRefs) -> Vec<String> {
+    let names = refs.entries.iter().map(|reference| reference.name.clone());
+    names.collect()
+}
+
+/// Select a pack from the complete closures of the visible refs.
+async fn plan(
+    view: &CapsuleRepositoryView,
+    repository: &RemoteGitRepository,
+    refs: &RepositoryRefs,
+    request: &wire::FetchRequest,
+    cancel: &CancellationToken,
+) -> Result<FetchSelection, GitError> {
+    let visibility = view.git_visibility_index().await?;
+    let names = names(refs);
+    let semantic = UploadPackRequest {
+        wants: request.wants.clone(),
+        haves: request.haves.clone(),
+        shallow: request.shallow.clone(),
+        deepen: request.deepen,
+        deepen_since: request.deepen_since,
+        deepen_not: request.deepen_not.clone(),
+        deepen_relative: request.deepen_relative,
+        include_tags: request.include_tags,
+        filter: request.filter.clone(),
+    };
+    let native = native_fetch(repository, &visibility, &names, &semantic, cancel).await?;
+    Ok(match native {
+        Some(selection) => FetchSelection::Native(selection),
+        None => FetchSelection::Planned(
+            plan_upload_pack(repository, &visibility, &names, &semantic, cancel).await?,
+        ),
+    })
+}
+
+/// Build the pack that a plan selected.
+async fn generate(
+    repository: &RemoteGitRepository,
+    selection: &FetchSelection,
+    request: &wire::FetchRequest,
+    cancel: &CancellationToken,
+) -> Result<GeneratedPack, GitError> {
+    let pack = match selection {
+        FetchSelection::Planned(plan) => {
+            let bases = if request.thin_pack {
+                plan.common_haves.as_slice()
+            } else {
+                &[]
+            };
+            let pack = repository.generate_pack_with_bases(&plan.object_ids, bases, cancel);
+            pack.await?
+        }
+        FetchSelection::Native(selection) => {
+            let pack = repository.generate_native_fetch_pack(selection, cancel);
+            pack.await?
+        }
+    };
+    Ok(pack)
 }
 
 async fn decode_body(headers: &HeaderMap, body: Bytes) -> Result<Bytes, GitError> {
@@ -826,5 +1055,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response, b"0000");
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_ends_because_the_server_stops_is_no_bad_request() {
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let refs = RepositoryRefs::default();
+        let error = write_refs(&mut Vec::new(), &refs, &Default::default(), &stopped)
+            .await
+            .unwrap_err();
+        let status = error.into_response().status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 }

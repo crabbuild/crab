@@ -46,8 +46,9 @@ dependencies, neighbouring entries and batches inside one embedded pack reuse
 encoded bytes an earlier read fetched instead of issuing one range request per
 entry.
 
-Their identity includes repository placement and immutable pack content;
-captured member bounds, caller byte admission, CRCs and reconstructed object
+Their identity includes repository placement and immutable pack content, so
+later views of the repository reuse them. Parsed pack indexes follow the same
+rule. Captured member bounds, caller byte admission, CRCs and reconstructed object
 hashes still apply. Cached bytes are raw input, not an object or visibility
 proof. Corrupt entry bytes discard the windows and fail the current read
 without retrying origin.

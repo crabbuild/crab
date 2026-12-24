@@ -77,10 +77,14 @@ revokes them.
 
 ### Linked history in root format 2
 
-`crab init` creates a linked repository. Each ref head fits within 4 KiB.
-Crab moves Git packing of historical runs and catalog checkpointing to maintenance.
-It needs no background service. Readers follow one history page per three
-older updates until the last checkpoint.
+`crab init` creates a linked repository. Each ref head that the CLI writes fits
+within 4 KiB. Crab moves Git packing of historical runs and catalog
+checkpointing to maintenance. It needs no background service. Readers follow one
+history page per three older updates until the last checkpoint.
+
+Crab Server stores up to 64 successive pushes of a branch as one run. Its ref
+heads list all of them and can take up to 64 KiB. Readers follow one page per
+three of these runs.
 
 In an existing checkout, protocol v2 can list tips and finish an unchanged
 fetch without reading these pages. A fetch or pull that needs objects uses

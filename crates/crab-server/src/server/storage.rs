@@ -1,7 +1,6 @@
 //! Probe the configured catalog and coordinated storage boundary.
 
-use super::GIT_ADMISSION_CAPACITY;
-use crate::{Config, Result, catalog::CatalogStore, transfer_admission::TransferAdmission};
+use crate::{Config, Result, catalog::CatalogStore, transfer_admission::ProjectionAdmission};
 use bytes::Bytes;
 use crab_storage::StorageError;
 use uuid::Uuid;
@@ -32,26 +31,24 @@ pub(crate) async fn repository_read_layout(
     Ok(None)
 }
 
-pub(super) fn transfer_admission(catalog: &CatalogStore) -> TransferAdmission {
-    TransferAdmission::new(
-        catalog.root().store.clone(),
-        catalog
-            .root()
-            .path(".crab/http-server/v1/admission")
-            .to_string(),
-        GIT_ADMISSION_CAPACITY,
+pub(super) fn dataset_projections(catalog: &CatalogStore, slots: usize) -> ProjectionAdmission {
+    let root = catalog.root();
+    ProjectionAdmission::new(
+        root.store.clone(),
+        root.path(".crab/http-server/v1/admission").to_string(),
+        slots,
     )
 }
 
 pub(super) async fn probe_storage_contract(
     catalog: &CatalogStore,
-    transfer_admission: &TransferAdmission,
+    dataset_projections: &ProjectionAdmission,
 ) -> Result<()> {
     let root = catalog.root();
     root.store
         .list_prefix_bounded(&root.path(".crab/http-server/v1"), 1)
         .await?;
-    transfer_admission.probe().await?;
+    dataset_projections.probe().await?;
 
     // A unique object avoids cross-pod interference. Provider lifecycle rules
     // bound residue if a pod dies between creation and deletion.
@@ -81,7 +78,7 @@ pub(super) async fn probe_storage_contract(
 pub async fn probe_storage(config: &Config) -> Result<()> {
     CatalogStore::with_config(config, async |catalog| {
         catalog.load().await?;
-        probe_storage_contract(&catalog, &transfer_admission(&catalog)).await
+        probe_storage_contract(&catalog, &dataset_projections(&catalog, 1)).await
     })
     .await
 }

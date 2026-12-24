@@ -142,8 +142,10 @@ async fn squash_and_delete(h: &Harness, alice: &str) -> (Vec<String>, Value) {
     .error_for_status()
     .unwrap();
     git::success(path, &["push", remote.as_str(), "--delete", "feature"]).await;
-    // Pushes schedule browse indexing. Join the fixture's writer before
-    // taking the same sweep lease that protects production history pruning.
+    // The origin gets accepted pushes later, and they schedule browse indexing.
+    // Wait for both before taking the same sweep lease that protects production
+    // history pruning.
+    repository.push_log.flushed().await;
     repository.finish_maintenance().await.unwrap();
     repack_and_prune(h, layout, head).await;
     git::success(path, &["fetch", remote.as_str(), "main"]).await;

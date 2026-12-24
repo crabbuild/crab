@@ -117,7 +117,7 @@ impl Default for RuntimeOptions {
             max_pack_index_flights: 32,
             max_object_cache_entries: 16_384,
             max_object_cache_bytes: 128 * 1024 * 1024,
-            max_pack_index_cache_entries: 256,
+            max_pack_index_cache_entries: 4_096,
             max_pack_index_cache_bytes: 64 * 1024 * 1024,
             max_parsed_cache_entries: 16_384,
             max_parsed_cache_bytes: 64 * 1024 * 1024,
@@ -223,7 +223,7 @@ impl PackIndexBatchFlightKey {
         max_source_bytes: u64,
     ) -> Self {
         Self {
-            identity: identity.clone(),
+            identity: identity.placement(),
             source_ranges,
             max_source_bytes,
         }
@@ -239,9 +239,11 @@ struct GeneratedPackFlightKey {
 }
 
 impl PackIndexCacheKey {
+    /// Key what one immutable pack determines. Every push captures a new view,
+    /// so a key that named the view would discard all of it with each push.
     pub(crate) fn new(identity: &RepositoryIdentity, pack_id: MerkleHash) -> Self {
         Self {
-            identity: identity.clone(),
+            identity: identity.placement(),
             pack_id,
         }
     }
@@ -323,6 +325,7 @@ fn lock<T>(cache: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct RemoteGitRuntime {
     options: RuntimeOptions,
     metrics: Arc<dyn RemoteGitMetrics>,
+    pack_space: Option<Arc<dyn crate::PackSpace>>,
     origin: Arc<Semaphore>,
     decode: Arc<Semaphore>,
     object_flight_admission: Arc<Semaphore>,
@@ -341,6 +344,10 @@ pub struct RemoteGitRuntime {
     tasks: TaskTracker,
     shutdown: CancellationToken,
     pub(crate) resident: Arc<crate::resident::ResidentBudget>,
+    /// Room for the packed bytes of generated packs, and for objects expanded from
+    /// them. A part takes them in this order.
+    pub(crate) packed_room: crate::resident::Room,
+    pub(crate) expanded_room: crate::resident::Room,
     blame_flights: Arc<ReadFlights<BlameCacheKey, SharedBlame>>,
     blame_flight_admission: Arc<Semaphore>,
 }
@@ -398,6 +405,19 @@ impl RemoteGitRuntime {
         Ok(Self::from_validated(options.validate()?, metrics))
     }
 
+    /// Admit the local files of response packs through `space`.
+    ///
+    /// Without it, only the operation limits bound what concurrent responses write.
+    #[must_use]
+    pub fn with_pack_space(mut self, space: Arc<dyn crate::PackSpace>) -> Self {
+        self.pack_space = Some(space);
+        self
+    }
+
+    pub(crate) fn pack_space(&self) -> Option<&Arc<dyn crate::PackSpace>> {
+        self.pack_space.as_ref()
+    }
+
     fn from_validated(options: RuntimeOptions, metrics: Arc<dyn RemoteGitMetrics>) -> Self {
         let cached = [
             options.max_object_cache_bytes,
@@ -444,6 +464,7 @@ impl RemoteGitRuntime {
         Self {
             options,
             metrics,
+            pack_space: None,
             origin: Arc::new(Semaphore::new(options.max_origin_concurrency)),
             decode: Arc::new(Semaphore::new(options.max_decode_concurrency)),
             object_flight_admission: Arc::new(Semaphore::new(options.max_object_flights)),
@@ -469,10 +490,25 @@ impl RemoteGitRuntime {
             )),
             tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
+            packed_room: crate::resident::Room::new(resident.maximum()),
+            expanded_room: crate::resident::Room::new(resident.maximum()),
             resident,
             blame_flights: ReadFlights::new(CacheAccess::Blame),
             blame_flight_admission: Arc::new(Semaphore::new(options.max_decode_concurrency)),
         }
+    }
+
+    /// A runtime whose reads have this many bytes together.
+    #[cfg(test)]
+    pub(crate) fn with_memory(bytes: usize) -> Self {
+        let runtime = Self {
+            resident: crate::resident::ResidentBudget::new(bytes, Arc::new(crate::NoopMetrics)),
+            packed_room: crate::resident::Room::new(bytes),
+            expanded_room: crate::resident::Room::new(bytes),
+            ..Self::default()
+        };
+        runtime.resident.reclaim_from(&runtime.caches);
+        runtime
     }
 
     /// Return the validated runtime configuration.

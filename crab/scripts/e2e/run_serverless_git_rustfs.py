@@ -1,10 +1,11 @@
 """Run a real serverless Git round trip using a private local RustFS instance.
 
-Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication | --direct-lfs | --discussions | --discovery | --planning | --releases | --team | --interop | --failover]]
+Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication | --direct-lfs | --discussions | --discovery | --planning | --releases | --team | --interop | --failover | --node-loss]]
 With the second binary, run the hosted HTTPS scenario (also requires Caddy and OpenSSL).
 Requires git, rustfs (or moto_server with --moto) and aws on PATH. Set TMPDIR to the test volume.
 """
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -315,6 +316,8 @@ if __name__ == "__main__":
                           help="Measure catalog writes and concurrent fetches and pulls after narrow pushes")
     scenario.add_argument("--failover", dest="scenario", action="store_const", const="failover",
                           help="Kill the repository owner and verify Git transfers on a surviving server")
+    scenario.add_argument("--node-loss", dest="scenario", action="store_const", const="node-loss",
+                          help="Kill, stop and freeze each of three servers under pushes and verify every commit")
     scenario.add_argument("--all-hosted", dest="scenario", action="store_const", const="all",
                           help="Run every hosted scenario and require every public command to succeed")
     args = parser.parse_args()
@@ -332,11 +335,17 @@ if __name__ == "__main__":
         suite(main, args.crab.resolve(strict=True), server, args.moto, scenarios)
         raise SystemExit(0)
     with tempfile.TemporaryDirectory() as directory:
-        main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.scenario)
+        hosted = None
+        if args.scenario == "node-loss":
+            from hosted_git import hosted_round_trip
+            hosted = partial(hosted_round_trip, nodes=3)
+        main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.scenario, hosted=hosted)
     if args.scenario == "interop":
         print("Direct and hosted recovery of Git, native Xet and LFS history passed")
     elif args.scenario == "failover":
         print("Hosted Git owner loss and recovery passed")
+    elif args.scenario == "node-loss":
+        print("Every acknowledged commit survived the loss of each node and of all nodes")
     elif args.scenario == "team":
         print("Hosted team Git transfers passed")
     elif args.scenario == "releases":

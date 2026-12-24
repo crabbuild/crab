@@ -90,6 +90,13 @@ Stored packs must first exceed about 32 times the merge limit. That is 32 GiB
 for a 2 GiB `maximum_bytes` with enough scratch, or about 3 GiB on an empty
 512 MiB gateway scratch disk.
 
+## Keep the place of objects that no ref shows
+
+A checkpoint records which pack has each object that any ref ever showed. Do not
+drop the entry of an object when its last ref moves on. A push can start while a
+branch shows an object, reuse it without packing it again, and commit after a
+checkpoint that saw it in no ref. The next checkpoint then needs that entry.
+
 ## Pin the published checkpoint
 
 Background owners then pin the published checkpoint and merge its packs without folding

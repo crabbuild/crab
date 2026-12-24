@@ -59,13 +59,13 @@ spec:
             runbook_url: {{ . | quote }}
             {{- end }}
         - alert: CrabServerGitAdmissionExhausted
-          expr: max_over_time(crab_server_admission_available_permits{namespace={{ $namespace | quote }},pod=~{{ $podPattern | quote }},class="git_transfer"}[5m]) == 0
+          expr: max_over_time(crab_server_admission_available_permits{namespace={{ $namespace | quote }},pod=~{{ $podPattern | quote }},class=~"git_transfer|git_receive"}[5m]) == 0
           for: 5m
           labels:
             severity: warning
           annotations:
             summary: Crab Git transfer admission is exhausted
-            description: A server replica has had no free Git transfer permits continuously for at least five minutes.
+            description: A server replica has had no free slots for pushes or for transfers continuously for at least five minutes.
             {{- with .Values.metrics.prometheusRule.runbookUrl }}
             runbook_url: {{ . | quote }}
             {{- end }}
@@ -75,8 +75,8 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: Crab deployment-wide transfer admission is rejecting work
-            description: Shared transfer capacity rejected more than five requests in ten minutes; inspect transfer latency and object-storage saturation before scaling.
+            summary: Crab transfer admission is rejecting work
+            description: Server replicas rejected more than five transfers in ten minutes because they had no free slot; inspect transfer latency, memory and local disk before scaling.
             {{- with .Values.metrics.prometheusRule.runbookUrl }}
             runbook_url: {{ . | quote }}
             {{- end }}
@@ -86,8 +86,8 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: Crab transfer admission coordination is failing
-            description: Storage-backed transfer admission failed more than three times in fifteen minutes; inspect workload identity and conditional object-store operations.
+            summary: Crab dataset projection admission is failing
+            description: Storage-backed dataset projection admission failed more than three times in fifteen minutes; inspect workload identity and conditional object-store operations.
             {{- with .Values.metrics.prometheusRule.runbookUrl }}
             runbook_url: {{ . | quote }}
             {{- end }}

@@ -531,13 +531,13 @@ These reservations never contribute to invoice quantities.
 
 | Operation | Reservation |
 | --- | --- |
-| Git receive | The node's initial body reservation (2 GiB for a normal push), then growth before writing and shrinkage at end of input. Git pack expansion reserves scratch before growing files. |
+| Git receive | The declared body size, or 16 MiB for a push that streams its body. Then growth before writing and shrinkage at end of input. Git pack expansion reserves scratch before growing files. |
 | Git LFS | Declared object size. The worker keeps its reservation through storage completion or abort. |
 | Release asset or discussion attachment | Content length or the route maximum for unknown lengths. Completed release replays skip intake. |
 | Catalog S3 | PUT, cross-repository copy, part upload and part copy reserve the body size or the operation maximum. Multipart completion reserves the assembled size. Xet preparation adds its scratch allocation. |
 
 Size the budget for the largest supported operation and its temporary
-copies. Local disk and service-wide transfer admission still apply.
+copies. Local disk and transfer slots still apply.
 Each multipart part consumes an active slot during upload. Its bytes stay
 reserved while the part sits in storage. An identical retry needs temporary
 headroom, then shares the original reservation.

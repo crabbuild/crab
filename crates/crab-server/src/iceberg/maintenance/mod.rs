@@ -157,8 +157,8 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
             () = tokio::time::sleep(POLL) => {}
         }
         let repositories = server
-            .repositories
-            .next_batch(&mut cursor, REPOSITORIES_PER_POLL);
+            .owned_repositories(&mut cursor, REPOSITORIES_PER_POLL)
+            .await;
         let batch = stream::iter(repositories).for_each_concurrent(CONCURRENT_REPOSITORIES, |repository| {
             let server = &server;
             async move {

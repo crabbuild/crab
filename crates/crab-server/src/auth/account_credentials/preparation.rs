@@ -110,6 +110,9 @@ impl Authentication {
         {
             return Err(AuthError::CredentialPreparation);
         }
+        self.state
+            .credentials_prepared
+            .store(true, Ordering::Release);
         Ok(())
     }
 

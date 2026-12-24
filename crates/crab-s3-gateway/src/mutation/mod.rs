@@ -2144,16 +2144,10 @@ async fn upload_built_batch(
                 visible_objects,
             ),
         };
-        let read = |path: &std::path::Path| {
-            let path = path.to_owned();
-            async move { tokio::fs::read(path).await.map_err(Error::from) }
+        let body = match pack.body() {
+            crab_git::incoming_pack::ScratchBody::Memory(bytes) => bytes.clone(),
+            crab_git::incoming_pack::ScratchBody::File(path) => tokio::fs::read(path).await?.into(),
         };
-        let (pack_bytes, index, reverse_index, locator) = tokio::try_join!(
-            read(pack.pack_path()),
-            read(pack.index_path()),
-            read(pack.reverse_path()),
-            read(pack.kinds_path()),
-        )?;
         // Match native Git publication: readers and checkpoints resolve
         // declared cross-pack bases from the pinned repository view.
         let external_delta_bases = pack
@@ -2164,10 +2158,10 @@ async fn upload_built_batch(
         let artifacts = Box::new(CapsuleMutationArtifacts {
             base: *base,
             pack: crab_metadata::capsule_protocol::CapsuleGitPack::new_with_external_delta_bases(
-                Bytes::from(pack_bytes),
-                Bytes::from(index),
-                Bytes::from(reverse_index),
-                Bytes::from(locator),
+                body,
+                pack.index().clone(),
+                pack.reverse_index().clone(),
+                pack.kinds().clone(),
                 pack.git_sha1().to_string(),
                 u64::from(pack.object_count()),
                 external_delta_bases,

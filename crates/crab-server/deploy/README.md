@@ -1,6 +1,6 @@
 # Deployment profiles
 
-The server embeds Cellar 0.2.6. Provider, fault, restore, scale, and upgrade
+The server embeds Cellar 0.4.0. Provider, fault, restore, scale, and upgrade
 qualification remain required before release. See [the runtime contract](../CELLAR.md)
 for version-specific verification.
 
@@ -149,6 +149,10 @@ schemas; existing deployments still require their documented explicit preparatio
 | Staging admission limit | 32 GiB, further bounded by filesystem capacity |
 | Native mutation durability | Object-storage proof before acknowledgement |
 
+Each push therefore waits for one object-storage write. For faster pushes, run
+two or more nodes with [`fleet` durability](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell),
+the default. A push then waits for a disk sync on the other nodes instead.
+
 Keep `crab-server-data` across container replacement. It preserves the peer
 identity and bucket binding; a different bucket requires a separate volume.
 The generated peer identity lasts ten years and is never silently replaced;
@@ -271,7 +275,7 @@ therefore creates a new, empty Cell fleet. The defaults need no
 | Variable | Default | Purpose |
 |---|---|---|
 | `CRAB_SERVER_PORT` | `8788` | Localhost port published by Docker |
-| `CRAB_TMP_SIZE` | `2g` | Bounded receive-pack and index scratch space |
+| `CRAB_TMP_SIZE` | `2g` | Bounded scratch space for maintenance and archives. Pushes and clones stage their packs in the data directory |
 | `CRAB_SERVER_IMAGE` | `crab-server:local` | Server image name or prebuilt image reference |
 
 The local Compose stack and native process qualification pin RustFS `1.0.0-glibc` GA by its multi-platform image digest.

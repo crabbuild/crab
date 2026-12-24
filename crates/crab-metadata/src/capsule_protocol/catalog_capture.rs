@@ -3,10 +3,9 @@ use super::pointer::paged::MAX_CATALOG_BYTES;
 use super::{
     CapsuleControl, CapsuleRunControl, CapturedVisibility, LayeredCheckpoint, PointerCatalog,
     PointerCatalogAssembly, PointerCatalogInspection, PointerCatalogLookup, RootSnapshot,
-    RunCatalogSource, VisibilityReconciliation, VisibleRefHeads, apply_control_refs,
-    capture_ref_heads, load_layered_checkpoint, load_layered_checkpoint_control,
-    materialize_visible_ref_heads, order_ref_controls, select_ref_control_frontiers,
-    select_ref_journal_controls,
+    RunCatalogSource, VisibilityReconciliation, VisibleRefHeads, capture_ref_heads,
+    load_layered_checkpoint, load_layered_checkpoint_control, materialize_visible_ref_heads,
+    order_ref_controls, refs_before, select_ref_control_frontiers, select_ref_journal_controls,
 };
 use crate::error::{MetadataError, Result};
 use crate::git_visibility::{GitVisibilityIndex, decode_oid};
@@ -401,8 +400,12 @@ async fn reconcile(
         visible,
         runs,
     } = captured;
-    let selected = select_ref_control_frontiers(root, &visible.frontiers, runs)?;
-    let pending = select_ref_journal_controls(root, &selected.required, runs)?;
+    let runs = runs
+        .iter()
+        .map(|(hash, (_, controls))| (hash.as_str(), controls.as_slice()))
+        .collect();
+    let selected = select_ref_control_frontiers(root, &visible.frontiers, &runs)?;
+    let pending = select_ref_journal_controls(root, &selected.required, &runs)?;
     // Reconciliation must check every selected new tip. Fetch those immutable
     // point proofs in bounded waves; serial closure ordering still validates
     // prior tips, removals and final membership before accepting the catalog.
@@ -432,51 +435,51 @@ async fn reconcile(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "catalog new tip proofs opened"
     );
+    // The checkpoint's closures precede the root's own controls.
+    let tips = refs_before(
+        root.refs(),
+        selected
+            .root_controls
+            .iter()
+            .map(CapsuleControl::transaction),
+    );
+    let store = layout.store().clone();
     let initial = match checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.visibility_reader(layout, MAX_CATALOG_BYTES))
         .transpose()?
         .flatten()
     {
-        Some(reader) => {
-            CapturedVisibility::from_checkpoint(
-                layout.store().clone(),
-                Arc::new(reader),
-                root.refs().keys().cloned(),
-            )
-            .await?
-        }
+        Some(reader) => CapturedVisibility::from_checkpoint(store, Arc::new(reader), &tips).await?,
         None => CapturedVisibility::new(
-            layout.store().clone(),
+            store,
             GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new())?,
-            root.refs().keys().cloned(),
-        ),
+            &tips,
+        )?,
     };
     tracing::debug!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "catalog checkpoint visibility opened"
     );
-    let mut visibility = VisibilityReconciliation::Paged(Box::new(initial));
+    let mut visibility = VisibilityReconciliation::Paged(Arc::new(initial));
     let mut controls = selected.root_controls;
     for control in &controls {
         visibility.apply(control).await?;
     }
-    let ordered = order_ref_controls(
-        root.refs(),
-        root.peeled_refs(),
-        &mut visibility,
-        &selected.predecessors,
-        pending,
-    )
-    .await?;
-    let mut refs = root.refs().clone();
-    let mut peeled = root.peeled_refs().clone();
     // Root-owned controls are already reflected in the root's ref values.
     // Only journal controls advance them during this captured reconciliation.
-    for control in &ordered {
-        apply_control_refs(control, &mut refs, &mut peeled)?;
-    }
-    controls.extend(ordered);
+    let mut refs = root.refs().clone();
+    let mut peeled = root.peeled_refs().clone();
+    controls.extend(
+        order_ref_controls(
+            &mut refs,
+            &mut peeled,
+            &mut visibility,
+            &selected.predecessors,
+            pending,
+        )
+        .await?,
+    );
     if refs != visible.refs || peeled != visible.peeled_refs {
         return Err(corrupt(
             "materialized controls differ from the captured ref-head state",

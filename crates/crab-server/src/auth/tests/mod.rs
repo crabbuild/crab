@@ -40,6 +40,7 @@ async fn expired_sessions_are_rejected_and_https_cookies_cannot_be_shadowed() {
         .await
         .insert(key("test-token"), Arc::clone(&session));
     let principal = Principal::git(Arc::new(GitToken {
+        key: key("test-git-token"),
         repository_id: uuid::Uuid::from_u128(1),
         session,
         owner: "team".into(),
@@ -101,7 +102,7 @@ pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
         })),
         sessions: Mutex::new(HashMap::new()),
         git_tokens: Mutex::default(),
-        pending_personal: Mutex::default(),
+        personal_checks: Mutex::default(),
         state: AuthState {
             store,
             prefix: "root/.crab/http-server/v1/auth".into(),
@@ -112,6 +113,8 @@ pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
             account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
             credential_preparation_scan: Arc::default(),
+            credentials_prepared: Arc::default(),
+            known_credentials: Arc::default(),
             flow_preparation_scan: Arc::default(),
         },
         cursor_key: [7; 32],
@@ -282,18 +285,16 @@ async fn shared_state_crosses_replica_boundaries_and_consumes_flows_once() {
 
     let git_key = key("git-token");
     first
-        .store_git_token(
-            git_key,
-            Arc::new(GitToken {
-                repository_id: uuid::Uuid::from_u128(1),
-                session,
-                owner: "team".into(),
-                repository: "private".into(),
-                access: RepositoryAccess::Write,
-                close_related_issues: false,
-                revoked: AtomicBool::new(false),
-            }),
-        )
+        .store_git_token(Arc::new(GitToken {
+            key: git_key,
+            repository_id: uuid::Uuid::from_u128(1),
+            session,
+            owner: "team".into(),
+            repository: "private".into(),
+            access: RepositoryAccess::Write,
+            close_related_issues: false,
+            revoked: AtomicBool::new(false),
+        }))
         .await
         .unwrap();
     assert!(second.load_git_token(git_key).await.unwrap().active());
@@ -335,18 +336,16 @@ async fn detached_git_token_stays_revoked_across_replicas_when_cleanup_is_interr
     issuer.store_session(session.clone()).await.unwrap();
     drain_account_audit(&issuer).await;
     issuer
-        .store_git_token(
-            token_key,
-            Arc::new(GitToken {
-                repository_id: uuid::Uuid::from_u128(1),
-                session,
-                owner: "team".into(),
-                repository: "private".into(),
-                access: RepositoryAccess::Read,
-                close_related_issues: false,
-                revoked: AtomicBool::new(false),
-            }),
-        )
+        .store_git_token(Arc::new(GitToken {
+            key: token_key,
+            repository_id: uuid::Uuid::from_u128(1),
+            session,
+            owner: "team".into(),
+            repository: "private".into(),
+            access: RepositoryAccess::Read,
+            close_related_issues: false,
+            revoked: AtomicBool::new(false),
+        }))
         .await
         .unwrap();
     assert!(replica.load_git_token(token_key).await.is_some());
@@ -360,6 +359,61 @@ async fn detached_git_token_stays_revoked_across_replicas_when_cleanup_is_interr
     assert!(session.active());
     assert!(replica.load_git_token(token_key).await.is_none());
     assert!(restarted.load_git_token(token_key).await.is_none());
+}
+
+#[tokio::test]
+async fn a_checked_git_token_is_reused_until_a_revocation_is_reported() {
+    enum Revocation {
+        Tokens,
+        Session,
+        Account,
+    }
+    let case = |revocation| async move {
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let issuer = shared_auth(store.clone()).await;
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&reads);
+        let replica = shared_auth(store.with_read_request_observer(Arc::new(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        })))
+        .await;
+        let session = active_session(key("browser-session"));
+        let token_key = key("git-token");
+        issuer.store_session(session.clone()).await.unwrap();
+        drain_account_audit(&issuer).await;
+        let token = GitToken {
+            key: token_key,
+            repository_id: uuid::Uuid::from_u128(1),
+            session: session.clone(),
+            owner: "team".into(),
+            repository: "private".into(),
+            access: RepositoryAccess::Write,
+            close_related_issues: false,
+            revoked: AtomicBool::new(false),
+        };
+        issuer.store_git_token(Arc::new(token)).await.unwrap();
+        assert!(replica.load_git_token(token_key).await.is_some());
+        reads.store(0, Ordering::Relaxed);
+        assert!(replica.load_git_token(token_key).await.is_some());
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        match revocation {
+            Revocation::Tokens => issuer.remove_git_tokens(&session).await.unwrap(),
+            Revocation::Session => issuer.remove_session(session.session_key).await.unwrap(),
+            Revocation::Account => {
+                issuer
+                    .set_account_suspended([1; 32], "alice", 0, true)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(replica.load_git_token(token_key).await.is_none());
+    };
+    tokio::join!(
+        case(Revocation::Tokens),
+        case(Revocation::Session),
+        case(Revocation::Account),
+    );
 }
 
 #[tokio::test]
@@ -523,6 +577,7 @@ async fn token_attachment_racing_revocation_cannot_leave_a_usable_credential() {
         drain_account_audit(&auth).await;
         let token_key = key(&format!("race-token-{index}"));
         let token = Arc::new(GitToken {
+            key: token_key,
             repository_id: uuid::Uuid::from_u128(1),
             session: Arc::clone(&session),
             owner: "team".into(),
@@ -532,7 +587,7 @@ async fn token_attachment_racing_revocation_cannot_leave_a_usable_credential() {
             revoked: AtomicBool::new(false),
         });
         let (_, removed) = tokio::join!(
-            auth.store_git_token(token_key, token),
+            auth.store_git_token(token),
             auth.remove_session(session.session_key)
         );
         removed.unwrap();

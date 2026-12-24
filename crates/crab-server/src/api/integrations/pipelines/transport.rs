@@ -208,6 +208,7 @@ async fn checkout(
         .as_deref()
         .and_then(|value| value.strip_prefix("crab-ci:"));
     let (repo, run, _) = authorized(server, repository, id, token, b"ci").await?;
+    server.catch_up(&repo).await?;
     let target = &run.target;
     let oid = statuses::parse_oid(&target.oid)?;
     if let Some(expected_base) = &target.base {
@@ -347,6 +348,7 @@ async fn review(
     }
     let input: ReviewReport =
         serde_json::from_slice(&body).map_err(|_| Error::Invalid("Invalid review report"))?;
+    server.catch_up(&repo).await?;
     let live = live_head(&server, &repo, run.target.pull)
         .await?
         .ok_or(Error::NotFound)?;

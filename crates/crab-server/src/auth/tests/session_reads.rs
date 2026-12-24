@@ -132,6 +132,24 @@ async fn a_check_arriving_after_dispatch_observes_current_revocation() {
     assert_eq!((late.is_none(), first.await.is_none()), (true, true));
 }
 
+/// Its other reads can precede a revocation that has been reported by now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_took_too_long_reads_everything_again() {
+    let Fixture {
+        auth,
+        session,
+        reads,
+        ..
+    } = fixture(1).await;
+    let resume = async {
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        reads.release.add_permits(1);
+    };
+    let (checked, ()) = tokio::join!(auth.load_session(session.session_key), resume);
+    let requests = reads.requests.load(Ordering::SeqCst);
+    assert_eq!((checked.is_some(), requests), (true, 6));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_one_enrolled_check_preserves_its_peer() {
     let Fixture {

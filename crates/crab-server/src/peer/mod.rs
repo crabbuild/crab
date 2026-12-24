@@ -1,8 +1,11 @@
 pub(crate) mod tls;
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::SetOnce,
+};
 
 use axum::{
     Router,
@@ -16,8 +19,20 @@ use tokio_util::{
     sync::CancellationToken,
     task::{AbortOnDropHandle, TaskTracker},
 };
+use tower::ServiceExt;
 
 use crate::{Error, Result};
+
+/// How long a peer may take to accept a request.
+const CONNECT_LIMIT: Duration = Duration::from_secs(5);
+
+/// Send small writes at once. Otherwise the end of a message waits for the reader's
+/// delayed acknowledgement, which takes 40 ms on Linux.
+pub(crate) fn send_promptly(stream: &mut tokio::net::TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "TCP_NODELAY was not set");
+    }
+}
 
 pub(crate) struct PeerTransport {
     pub http: reqwest::Client,
@@ -104,7 +119,7 @@ fn proxy_client(proxy: &str, timeout: Option<std::time::Duration>) -> Result<req
             context: "Cellar transport proxy is invalid",
             source: Box::new(source),
         })?)
-        .connect_timeout(std::time::Duration::from_secs(5))
+        .connect_timeout(CONNECT_LIMIT)
         .redirect(reqwest::redirect::Policy::none());
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
@@ -122,6 +137,7 @@ async fn bridge(
     mut stream: tokio::net::TcpStream,
     identity: crate::peer::tls::PeerTlsClient,
 ) -> io::Result<()> {
+    send_promptly(&mut stream);
     let connect = async {
         let version = stream.read_u8().await?;
         let count = stream.read_u8().await?;
@@ -169,7 +185,7 @@ async fn bridge(
             }
         }
     };
-    let mut peer = tokio::time::timeout(Duration::from_secs(5), connect).await??;
+    let mut peer = tokio::time::timeout(CONNECT_LIMIT, connect).await??;
     tokio::io::copy_bidirectional(&mut stream, &mut peer).await?;
     Ok(())
 }
@@ -196,6 +212,25 @@ pub(crate) fn incoming(
         work,
         cancellation,
     }))
+}
+
+/// Answer Cellar's peers at once, and other requests once `open` holds their router.
+///
+/// Nodes that crash together need each other to recover their logs. If a node answered
+/// only after its own recovery, all of them would wait forever.
+pub(crate) fn while_opening(peers: Router, open: Arc<SetOnce<Router>>) -> Router {
+    Router::new().fallback(move |request: Request| async move {
+        let is_peer = request.uri().path().starts_with("/peer/");
+        let router = match open.get() {
+            Some(router) => router.clone(),
+            None if is_peer => peers,
+            None => match tokio::time::timeout(CONNECT_LIMIT, open.wait()).await {
+                Ok(router) => router.clone(),
+                Err(_) => return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+            },
+        };
+        router.oneshot(request).await
+    })
 }
 
 async fn forward(State(state): State<Forwarder>, mut request: Request) -> Response {
@@ -266,9 +301,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn peers_get_answers_before_the_server_is_open() {
+        let answer = |text: &'static str| Router::new().fallback(move || async move { text });
+        let open = Arc::new(SetOnce::new());
+        let router = while_opening(answer("peer"), open.clone());
+        let get = async |path: &str| {
+            let request = Request::get(path).body(Body::empty()).unwrap();
+            let body = router.clone().oneshot(request).await.unwrap().into_body();
+            axum::body::to_bytes(body, 1024).await.unwrap()
+        };
+
+        assert_eq!(get("/peer/log/seal").await, "peer");
+        let mut waiting = std::pin::pin!(get("/readyz"));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        open.set(answer("server")).unwrap();
+        assert_eq!(waiting.await, "server");
+        assert_eq!(get("/peer/log/seal").await, "server");
+    }
+
+    #[tokio::test]
     async fn local_transport_retires_idle_connections_before_cellar_header_timeout() {
         use tokio::time::{advance, pause, resume, timeout};
-        use tower::ServiceExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let router = incoming(

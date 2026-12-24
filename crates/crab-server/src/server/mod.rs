@@ -1,11 +1,24 @@
 //! Process composition and lifecycle for the repository application.
 
 use crate::{
-    Config, Result, auth::Authentication, catalog::CatalogStore, git_import,
-    repository::catalog::RepositorySet, transfer_admission::TransferAdmission,
+    Config, Result,
+    auth::Authentication,
+    catalog::CatalogStore,
+    git::{clones::Clones, receive::push_log::LeafMemory},
+    git_import,
+    repository::{
+        LISTED_REFS, Repository,
+        catalog::{RepositoryIndex, RepositorySet},
+    },
+    transfer_admission::{
+        GIT_WAIT, INTERACTIVE_WAIT, PUSHES_PER_SLOT, ProjectionAdmission, SPOOLED_PER_SLOT,
+        TransferAdmission, TransferPermit,
+    },
 };
+use axum::serve::ListenerExt as _;
 use capacity::CellCapacityReport;
 use crab_remote_git::{ObjectLimits, OperationLimits, RemoteGitRuntime, RepositoryOptions};
+use futures_util::StreamExt as _;
 use std::{
     sync::{
         Arc,
@@ -33,12 +46,18 @@ pub(crate) const MAX_RELEASE_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const READ_ADMISSION_CAPACITY: usize = 16;
 const BULK_READ_CAPACITY: usize = 12;
-const GIT_ADMISSION_CAPACITY: usize = 4;
-const DATASET_READ_CAPACITY: usize = BULK_READ_CAPACITY - GIT_ADMISSION_CAPACITY;
+const DATASET_READ_CAPACITY: usize = BULK_READ_CAPACITY - 4;
 const DATASET_REQUEST_CAPACITY: usize = DATASET_READ_CAPACITY + 32;
 const APP_ADMISSION_CAPACITY: usize = 8;
 const MAINTENANCE_ADMISSION_CAPACITY: usize = 2;
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(110);
+/// How long a start waits for Cells whose owner ended without handing them over. Other
+/// nodes take them once its lease has expired and its log is recovered.
+const TAKEOVER_PATIENCE: Duration =
+    Duration::from_secs(3 * crate::cells::runtime::SERVING_LEASE.as_secs());
+/// Catalog pages that one background pass may search for repositories of this node.
+const OWNER_PAGES: usize = 4;
+const OWNER_LOOKUPS: usize = 8;
 
 // Keep the captured SDK graph behind this observation-only boundary so every
 // HTTP future need not recursively prove its concrete host services Send/Sync.
@@ -68,6 +87,12 @@ impl NativeDomain for cellar::sdk::HostServices {
     }
 }
 
+/// Counts a push among those in progress until it drops.
+pub(crate) struct PushPlace {
+    _push: TransferPermit,
+    _spool: Option<TransferPermit>,
+}
+
 pub(crate) struct Server {
     pub(crate) repositories: RepositorySet,
     pub(crate) runtime: Arc<RemoteGitRuntime>,
@@ -88,11 +113,23 @@ pub(crate) struct Server {
     pub(crate) dataset_reads: Arc<Semaphore>,
     pub(crate) dataset_requests: Semaphore,
     pub(crate) git_discovery: Semaphore,
+    /// Bounds the large fetch requests that are still arriving.
+    pub(crate) git_bodies: Semaphore,
+    /// Refs that stay in memory for the fetches after their listings.
+    pub(crate) listed_refs: Arc<Semaphore>,
     pub(crate) transfer_admission: TransferAdmission,
-    pub(crate) dataset_projections: TransferAdmission,
+    /// Bounds the pushes from their first byte to their report.
+    pub(crate) push_admission: TransferAdmission,
+    /// Bounds those whose pack is on disk.
+    pub(crate) spool_admission: TransferAdmission,
+    /// Bounds those that prepare a pack, and the publications of other requests.
+    pub(crate) receive_admission: TransferAdmission,
+    pub(crate) leaf_memory: LeafMemory,
+    pub(crate) dataset_projections: ProjectionAdmission,
     /// Memory budget for buffered Hub writes and package registry uploads.
     pub(crate) hub_writes: crate::huggingface::WriteAdmission,
     pub(crate) local_staging: crate::local_disk::LocalStaging,
+    pub(crate) clones: Arc<Clones>,
     #[cfg(feature = "provider-cdn")]
     pub(crate) lfs_read_cache: Option<crab_cache_store::lfs::LfsPayloadCache>,
     pub(crate) content_retention: crab_coordination::read_retention_runtime::ReadRetentionSession,
@@ -128,15 +165,19 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn for_test(
         repositories: RepositorySet,
-        transfer_admission: TransferAdmission,
+        store: crab_storage::Store,
+        transfers: usize,
     ) -> Self {
         let metrics = crate::metrics::Metrics::new().unwrap();
-        let runtime = RemoteGitRuntime::new(Default::default(), Arc::new(metrics.clone())).unwrap();
         let package_storage = Some(crate::packages::PackageStorageRoot::new(
-            transfer_admission.store().clone(),
+            store.clone(),
             "test".into(),
         ));
-        let local_staging = crate::local_disk::LocalStaging::for_test();
+        let clones = Arc::new(Clones::default());
+        let local_staging = crate::local_disk::LocalStaging::for_test().with_clones(&clones);
+        let runtime = RemoteGitRuntime::new(Default::default(), Arc::new(metrics.clone()))
+            .unwrap()
+            .with_pack_space(Arc::new(local_staging.clone()));
         let iceberg =
             crate::iceberg::State::new(local_staging.test_cache_root(), &capacity::for_test());
         #[cfg(feature = "provider-cdn")]
@@ -165,11 +206,21 @@ impl Server {
             hub_writes: crate::huggingface::WriteAdmission::new(
                 capacity::for_test().hub_write_budget_mib(),
             ),
-            dataset_projections: transfer_admission
-                .dataset_projections(crate::transfer_admission::DATASET_PROJECTION_CAPACITY),
-            git_discovery: Semaphore::new(GIT_ADMISSION_CAPACITY),
-            transfer_admission,
+            dataset_projections: ProjectionAdmission::new(
+                store,
+                "test/.crab/http-server/v1/admission".into(),
+                crate::transfer_admission::DATASET_PROJECTION_CAPACITY,
+            ),
+            git_discovery: Semaphore::new(transfers),
+            git_bodies: Semaphore::new(transfers),
+            listed_refs: Arc::new(Semaphore::new(LISTED_REFS)),
+            transfer_admission: TransferAdmission::new(transfers),
+            push_admission: TransferAdmission::new(transfers * PUSHES_PER_SLOT),
+            spool_admission: TransferAdmission::new(transfers * SPOOLED_PER_SLOT),
+            receive_admission: TransferAdmission::new(transfers),
+            leaf_memory: LeafMemory::new(capacity::for_test().leaf_memory_bytes()),
             local_staging,
+            clones,
             #[cfg(feature = "provider-cdn")]
             lfs_read_cache,
             content_retention: Default::default(),
@@ -227,15 +278,66 @@ impl Server {
             .is_some_and(|routing| routing.is_local(proof))
     }
 
-    pub(crate) async fn local_repository_owner(&self, id: Uuid) -> Result<bool> {
+    /// Whether this node owns a repository. The owner reads every push accepted before
+    /// this call. Another node must [`Self::catch_up`] before it acts on refs.
+    pub(crate) async fn local_repository_owner(&self, repo: &Repository) -> Result<bool> {
         let Some(routing) = &self.owner_routing else {
             return Ok(true);
         };
-        let cells = self
-            .cells
-            .as_ref()
-            .ok_or(crate::Error::Config("missing repository owner client"))?;
-        Ok(routing.is_local(&cells.repository_owner(id).await?))
+        let proof = routing.locate(self, repo).await?;
+        Ok(routing.is_local(&proof))
+    }
+
+    /// Let later reads of a repository on this node see every push accepted before this call.
+    ///
+    /// Only the owner shows a push before the origin has it.
+    pub(crate) async fn catch_up(&self, repo: &Repository) -> Result<()> {
+        let Some(routing) = &self.owner_routing else {
+            return Ok(());
+        };
+        let proof = routing.locate(self, repo).await?;
+        if routing.is_local(&proof) {
+            return Ok(());
+        }
+        routing.flush(&proof.node, repo.id).await?;
+        repo.push_log.caught_up(proof.epoch);
+        Ok(())
+    }
+
+    /// Next repositories of a background pass that this node owns.
+    ///
+    /// The other nodes cover the rest. A repository without a confirmed owner waits for
+    /// a later pass.
+    pub(crate) async fn owned_repositories(
+        &self,
+        cursor: &mut Option<(String, String)>,
+        limit: usize,
+    ) -> Vec<Arc<Repository>> {
+        let mut owned = Vec::new();
+        // Other nodes own most repositories of a page, so read several pages.
+        for _ in 0..OWNER_PAGES {
+            let page = self.repositories.next_batch(cursor, limit);
+            let lookups = page.into_iter().map(|repo| async move {
+                match self.local_repository_owner(&repo).await {
+                    Ok(local) => local.then_some(repo),
+                    Err(error) => {
+                        tracing::debug!(repository = %repo.id, ?error, "repository owner lookup deferred");
+                        None
+                    }
+                }
+            });
+            let found = futures_util::stream::iter(lookups.collect::<Vec<_>>())
+                .buffered(OWNER_LOOKUPS)
+                .collect::<Vec<_>>();
+            tokio::select! {
+                () = self.cancellation.cancelled() => return Vec::new(),
+                found = found => owned.extend(found.into_iter().flatten()),
+            }
+            if owned.len() >= limit || cursor.is_none() {
+                break;
+            }
+        }
+        owned
     }
 
     #[cfg(test)]
@@ -244,6 +346,11 @@ impl Server {
         node: crate::cells::application::OwnerNode,
     ) {
         self.owner_routing = Some(http::owner::Routing::new(node, reqwest::Client::new()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn routes_test_repository_owners(&self) -> bool {
+        self.owner_routing.is_some()
     }
 
     pub(crate) fn catalog(&self) -> Option<CatalogStore> {
@@ -366,7 +473,7 @@ impl Server {
         crate::transfer_admission::TransferPermit,
         crate::transfer_admission::Error,
     > {
-        let result = self.transfer_admission.try_acquire(cancellation).await;
+        let result = self.transfer_admission.try_acquire(cancellation);
         self.observe_transfer_admission(&result);
         result
     }
@@ -378,11 +485,71 @@ impl Server {
         crate::transfer_admission::TransferPermit,
         crate::transfer_admission::Error,
     > {
-        // Pushes queue alongside fetches and can take a ticket handed off
-        // between negotiation rounds. Both count against the same limit.
         let result = self
             .transfer_admission
-            .wait_for_capacity(cancellation)
+            .wait_for_capacity(GIT_WAIT, cancellation)
+            .await;
+        self.observe_transfer_admission(&result);
+        result
+    }
+
+    /// Admit a push before its pack arrives. It takes a slot once it can use one.
+    /// A `spooled` pack is too large for memory.
+    pub(crate) async fn admit_push(
+        &self,
+        spooled: bool,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<PushPlace, crate::transfer_admission::Error> {
+        let deadline = tokio::time::Instant::now() + GIT_WAIT;
+        let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        let result = async {
+            // This wait must not take a place from pushes that fit into memory.
+            let spool = if spooled {
+                let spool = self.spool_admission.wait_for_capacity(left(), cancellation);
+                Some(spool.await?)
+            } else {
+                None
+            };
+            let push = self.push_admission.wait_for_capacity(left(), cancellation);
+            Ok(PushPlace {
+                _push: push.await?,
+                _spool: spool,
+            })
+        }
+        .await;
+        self.observe_transfer_admission(&result);
+        result
+    }
+
+    /// Take a slot for a push whose pack has arrived.
+    ///
+    /// This has no limit of its own. The client would have to send its pack again, and
+    /// it hears from the server while it waits.
+    pub(crate) async fn acquire_push_slot(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        crate::transfer_admission::TransferPermit,
+        crate::transfer_admission::Error,
+    > {
+        let result = self.receive_admission.wait_in_line(cancellation).await;
+        self.observe_transfer_admission(&result);
+        result
+    }
+
+    /// Pushes have their own slots, so that a burst of clones cannot reject them.
+    ///
+    /// Take one before any lock or lease that a publication holds.
+    pub(crate) async fn acquire_receive(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        crate::transfer_admission::TransferPermit,
+        crate::transfer_admission::Error,
+    > {
+        let result = self
+            .receive_admission
+            .wait_for_capacity(INTERACTIVE_WAIT, cancellation)
             .await;
         self.observe_transfer_admission(&result);
         result
@@ -403,12 +570,9 @@ impl Server {
         result
     }
 
-    fn observe_transfer_admission(
+    fn observe_transfer_admission<T>(
         &self,
-        result: &std::result::Result<
-            crate::transfer_admission::TransferPermit,
-            crate::transfer_admission::Error,
-        >,
+        result: &std::result::Result<T, crate::transfer_admission::Error>,
     ) {
         match result {
             Err(crate::transfer_admission::Error::Busy) => {
@@ -532,6 +696,7 @@ pub async fn serve(config: Config) -> Result<()> {
         .data_dir
         .join("sessions")
         .join(Uuid::now_v7().to_string());
+    let clones = Arc::new(Clones::default());
     let local_staging = crate::local_disk::LocalStaging::new_with_restart_inventory(
         session_dir.join("transfers"),
         budget.local_disk(),
@@ -541,7 +706,8 @@ pub async fn serve(config: Config) -> Result<()> {
     )
     .map_err(|source| crate::Error::LocalStaging {
         source: Box::new(source),
-    })?;
+    })?
+    .with_clones(&clones);
     if let Some((bytes, sessions)) = local_staging.restart_inventory_usage() {
         tracing::info!(
             retained_bytes = bytes,
@@ -550,12 +716,7 @@ pub async fn serve(config: Config) -> Result<()> {
         );
     }
     let options = RepositoryOptions::new(
-        ObjectLimits {
-            max_packed_entry_bytes: MAX_BLOB_BYTES,
-            max_inflated_entry_bytes: MAX_BLOB_BYTES,
-            max_object_bytes: MAX_BLOB_BYTES,
-            ..Default::default()
-        },
+        ObjectLimits::for_objects_of(MAX_BLOB_BYTES),
         OperationLimits {
             max_duration: Duration::from_secs(5 * 60),
             max_logical_objects: 5_000_000,
@@ -578,10 +739,10 @@ pub async fn serve(config: Config) -> Result<()> {
         None => None,
     };
     let metrics = crate::metrics::Metrics::new()?;
-    let runtime = Arc::new(RemoteGitRuntime::new(
-        capacity.read_runtime(),
-        Arc::new(metrics.clone()),
-    )?);
+    let runtime = Arc::new(
+        RemoteGitRuntime::new(capacity.read_runtime(), Arc::new(metrics.clone()))?
+            .with_pack_space(Arc::new(local_staging.clone())),
+    );
     let tls = crate::peer::tls::LoadedPeerTls::load(&config.cells)?;
     let node_name = config.cell_node_name();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
@@ -607,6 +768,18 @@ pub async fn serve(config: Config) -> Result<()> {
         management_shutdown.clone(),
     )?;
     let transport = crate::peer::PeerTransport::start(&tls).await?;
+    // Other nodes need this one before it is open, see `while_opening`.
+    let management_open = Arc::new(tokio::sync::SetOnce::new());
+    let management = crate::peer::while_opening(incoming.clone(), management_open.clone());
+    let stopped = management_shutdown.clone();
+    let mut management_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(
+            tls.listener(management_listener),
+            management.into_make_service_with_connect_info::<crate::peer::tls::PeerTlsIdentity>(),
+        )
+        .with_graceful_shutdown(stopped.cancelled_owned())
+        .await
+    }));
     let started = crate::cells::runtime::start(
         &config,
         public_address,
@@ -625,13 +798,7 @@ pub async fn serve(config: Config) -> Result<()> {
         }
     };
     let catalog = CatalogStore::with_cells(root, started.client.clone());
-    let repositories = async {
-        catalog.flush_membership_audit().await?;
-        let (document, _) = catalog.load().await?;
-        crate::repository::catalog::materialize(&catalog, document).await
-    }
-    .await;
-    let repositories = match repositories {
+    let repositories = match load_repositories(&catalog).await {
         Ok(repositories) => repositories,
         Err(error) => {
             let stopped = started
@@ -665,9 +832,9 @@ pub async fn serve(config: Config) -> Result<()> {
         .or(webhook_signing_key)
         .map(|secret| blake3::derive_key("crab/oci-bearer-token/v1", &secret))
         .unwrap_or_else(rand::random);
-    let transfer_admission = storage::transfer_admission(&catalog);
+    let transfers = capacity.transfer_slots();
     let dataset_projections =
-        transfer_admission.dataset_projections(capacity.dataset_projection_slots());
+        storage::dataset_projections(&catalog, capacity.dataset_projection_slots());
     let iceberg = crate::iceberg::State::new(&config.cells.data_dir, &capacity);
     let iceberg = {
         let mut iceberg = iceberg;
@@ -710,11 +877,18 @@ pub async fn serve(config: Config) -> Result<()> {
         bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
         dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
         dataset_requests: Semaphore::new(DATASET_REQUEST_CAPACITY),
-        git_discovery: Semaphore::new(GIT_ADMISSION_CAPACITY),
-        transfer_admission,
+        git_discovery: Semaphore::new(transfers),
+        git_bodies: Semaphore::new(transfers),
+        listed_refs: Arc::new(Semaphore::new(LISTED_REFS)),
+        transfer_admission: TransferAdmission::new(transfers),
+        push_admission: TransferAdmission::new(transfers * PUSHES_PER_SLOT),
+        spool_admission: TransferAdmission::new(transfers * SPOOLED_PER_SLOT),
+        receive_admission: TransferAdmission::new(transfers),
+        leaf_memory: LeafMemory::new(capacity.leaf_memory_bytes()),
         dataset_projections,
         hub_writes: crate::huggingface::WriteAdmission::new(capacity.hub_write_budget_mib()),
         local_staging,
+        clones,
         #[cfg(feature = "provider-cdn")]
         lfs_read_cache,
         content_retention: Default::default(),
@@ -752,20 +926,15 @@ pub async fn serve(config: Config) -> Result<()> {
         .as_ref()
         .map(|_| crate::huggingface::router(server.clone(), public_app.clone()));
     let management = management::router(server.clone(), incoming).merge(http::owner::router(
+        server.clone(),
         public_app.clone(),
         s3_app,
         huggingface_app.clone(),
     ));
     let management = management.merge(crate::iceberg::scheduler::router(server.clone()));
-    let stopped = management_shutdown.clone();
-    let mut management_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        axum::serve(
-            tls.listener(management_listener),
-            management.into_make_service_with_connect_info::<crate::peer::tls::PeerTlsIdentity>(),
-        )
-        .with_graceful_shutdown(stopped.cancelled_owned())
-        .await
-    }));
+    management_open
+        .set(management)
+        .map_err(|_| crate::Error::Config("management listener was opened twice"))?;
     // The hosted gateway owns its listeners, limits, and drain. This
     // lifecycle starts it, stops when it fails, and awaits its drain.
     let mut s3_gateway = s3_gateway.map(|gateway| {
@@ -782,7 +951,7 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut background = tokio::task::JoinSet::new();
     let stop = cancellation.clone();
     let public = async move {
-        axum::serve(listener, public_app)
+        axum::serve(listener.tap_io(crate::peer::send_promptly), public_app)
             .with_graceful_shutdown(stop.cancelled_owned())
             .await
     };
@@ -800,6 +969,7 @@ pub async fn serve(config: Config) -> Result<()> {
                 .iter()
                 .map(|repository| repository.id)
                 .collect(),
+            TAKEOVER_PATIENCE,
         );
         let shutdown = shutdown_signal();
         tokio::pin!(recovery, shutdown);
@@ -997,10 +1167,10 @@ pub async fn serve(config: Config) -> Result<()> {
         };
         server.receives.close();
         server.receives.wait().await;
-        server.transfer_admission.close();
         server.dataset_projections.close();
         tokio::join!(
-            server.transfer_admission.wait(),
+            server.transfer_admission.drain(),
+            server.receive_admission.drain(),
             server.dataset_projections.wait()
         );
         let retention = server
@@ -1057,6 +1227,27 @@ pub async fn serve(config: Config) -> Result<()> {
         .await
         .map_err(|_| crate::Error::ShutdownTimeout)?;
     primary.and(cleaned)
+}
+
+/// Read the repositories, and wait for the catalog if its owner has just ended.
+async fn load_repositories(catalog: &CatalogStore) -> Result<RepositoryIndex> {
+    let read = async || {
+        catalog.flush_membership_audit().await?;
+        let (document, _) = catalog.load().await?;
+        crate::repository::catalog::materialize(catalog, document).await
+    };
+    let deadline = tokio::time::Instant::now() + TAKEOVER_PATIENCE;
+    loop {
+        match read().await {
+            Err(crate::Error::Catalog(crate::catalog::CatalogError::Cell(
+                crate::cells::Error::Unavailable,
+            ))) if tokio::time::Instant::now() < deadline => {
+                tracing::info!("the repository catalog has no reachable owner yet");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            repositories => return repositories,
+        }
+    }
 }
 
 /// A hosted listener task's completion, or never while it is not running.

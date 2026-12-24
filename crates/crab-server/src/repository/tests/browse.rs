@@ -146,7 +146,6 @@ async fn projected_attribution_survives_force_push_rewind_with_retained_graph_re
         let result = crate::repository::maintenance::run(
             repo.layout.clone(),
             Arc::clone(&server.maintenance_admission),
-            None,
             server.cancellation.clone(),
             crate::repository::maintenance::Pass::BackgroundMaintenance,
             None,
@@ -271,7 +270,6 @@ async fn push_projects_only_the_path_state_layer_it_appended() {
         let result = crate::repository::maintenance::run(
             repo.layout.clone(),
             Arc::clone(&server.maintenance_admission),
-            None,
             server.cancellation.clone(),
             crate::repository::maintenance::Pass::BackgroundMaintenance,
             None,

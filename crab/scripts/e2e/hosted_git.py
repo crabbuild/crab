@@ -176,7 +176,7 @@ class Browser:
 
 
 def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run,
-                      benchmark=None, observe=None, server_stderr=subprocess.DEVNULL):
+                      benchmark=None, observe=None, server_stderr=subprocess.DEVNULL, nodes=1):
     with contextlib.ExitStack() as stack:
         def run(*args, cwd=root, data=None):
             runner = run_client if args[0] == "crab" else subprocess.run
@@ -286,7 +286,7 @@ management_listen = "127.0.0.1:{management}"
 url = "s3://crab-test/repositories"
 {transfer_setting}
 [cells]
-durability = "object"
+durability = "{"fleet" if nodes > 1 else "object"}"
 data_dir = "{data}"
 local_disk_limit_bytes = 34359738368
 peer_advertise = "https://127.0.0.1:{management}"
@@ -302,6 +302,10 @@ state_key_file = "{root}/state"
 ''')
 
         configure(root / "server.toml", public, private, root / "cells")
+        # A restarted node keeps its addresses, because they are its identity.
+        peers = [(root / f"node-{number}.toml", port()) for number in range(1, nodes)]
+        for config, api in peers:
+            configure(config, api, port(), config.with_suffix(""))
         # Lose the success response after the real server publishes each
         # organization repository. The CLI must verify its receipt before cloning.
         drop_created = ""
@@ -321,6 +325,12 @@ state_key_file = "{root}/state"
   fail_duration 3s
   lb_try_duration 2s
  }}"""
+        elif peers:
+            # Requests reach any node, as behind a Service. Nodes route them to owners.
+            upstream += "".join(f" 127.0.0.1:{api}" for _, api in peers) + """ {
+  fail_duration 3s
+  lb_try_duration 5s
+ }"""
         recovery_proxy = ""
         if scenario == "interop":
             import hosted_interop
@@ -382,27 +392,41 @@ state_key_file = "{root}/state"
         run(*server, "accounts", "prepare-security-audit")
         run(*server, "accounts", "prepare-credentials")
 
-        def failover():
-            # Start a distinct Cellar node only after the first node owns the
-            # repository. Both serve the same public URL and isolated bucket.
-            peer = root / "secondary.toml"
-            configure(peer, secondary, port(), root / "secondary")
-            standby = start(binary, "--config", peer, "serve")
+        def join(config, api, executable=binary):
+            """Add a distinct Cellar node with the same public URL and isolated bucket."""
+            peer = start(executable, "--config", config, "serve", stderr=server_stderr)
             deadline = time.monotonic() + 60
-            while standby.poll() is None and time.monotonic() < deadline:
+            while peer.poll() is None and time.monotonic() < deadline:
                 try:
-                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", secondary, timeout=5)) as c:
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", api, timeout=5)) as c:
                         c.request("GET", "/api/session", headers={"Host": host})
                         if c.getresponse().status == 200:
-                            if app.poll() is not None:
-                                raise RuntimeError("Repository owner exited before the failover probe")
-                            app.kill()
-                            app.wait(timeout=10)
-                            return
+                            return peer
                 except OSError:
                     pass
                 time.sleep(0.3)
-            raise RuntimeError("Second Crab Server did not become ready")
+            raise RuntimeError("Another Crab Server did not become ready")
+
+        fleet = [join(*peer) for peer in peers]
+
+        def node(number):
+            return (app, *fleet)[number]
+
+        def rejoin(number):
+            nonlocal app
+            if number:
+                fleet[number - 1] = join(*peers[number - 1])
+            else:
+                app = join(root / "server.toml", public)
+
+        def failover():
+            # The first node has to own the repository before the second one starts.
+            configure(root / "secondary.toml", secondary, port(), root / "secondary")
+            join(root / "secondary.toml", secondary)
+            if app.poll() is not None:
+                raise RuntimeError("Repository owner exited before the failover probe")
+            app.kill()
+            app.wait(timeout=10)
 
         if scenario == "web-login":
             home, client = isolated_client(root, env)
@@ -427,11 +451,14 @@ state_key_file = "{root}/state"
             return
         if benchmark:
             def restart(executable):
-                nonlocal app
-                app.terminate()
-                app.wait(timeout=120)
+                nonlocal app, fleet
+                for node in (app, *fleet):
+                    node.terminate()
+                for node in (app, *fleet):
+                    node.wait(timeout=120)
                 started = time.perf_counter()
                 app = serve(executable)
+                fleet = [join(*peer, executable) for peer in peers]
                 return round((time.perf_counter() - started) * 1000, 3)
 
             credential = browser.sign_in(issuer, origin)
@@ -465,7 +492,7 @@ state_key_file = "{root}/state"
             collaborate(root, env, browser, credential, bob, second, scenario=scenario, run_client=run_client)
         else:
             exercise(root, env, browser, credential, scenario=scenario, run_client=run_client,
-                     failover=failover if scenario == "failover" else None)
+                     failover=failover if scenario == "failover" else None, fleet=(nodes, node, rejoin))
             if scenario == "direct-lfs":
                 model_size = 129 * 1024 * 1024
                 # Only Git receive should GET bytes. Staging, copy and the
@@ -497,7 +524,8 @@ def isolated_client(root, env):
     return home, client
 
 
-def exercise(root, env, browser, credential, *, scenario, run_client, failover=None, restore=None, migration=None):
+def exercise(root, env, browser, credential, *, scenario, run_client, failover=None, restore=None, migration=None,
+             fleet=None):
     token = credential["token"]
     credentials = [token.encode(), b"X-Amz-Signature="]
     home, client = isolated_client(root, env)
@@ -538,6 +566,9 @@ def exercise(root, env, browser, credential, *, scenario, run_client, failover=N
     if scenario == "interop":
         from hosted_interop import exercise_interop
         return exercise_interop(home, run, cli, browser, restore, *migration)
+    if scenario == "node-loss":
+        from hosted_node_loss import survive_node_loss
+        return survive_node_loss(home, client, cli, *fleet)
     if scenario in ("team", "failover"):
         from hosted_team import exercise_team
 

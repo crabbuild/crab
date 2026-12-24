@@ -37,6 +37,121 @@ pub(super) fn visit_index_matches<T: Ord>(
     Ok(())
 }
 
+/// Locations of one batch of objects, filled index by index.
+pub(super) struct BatchLookup {
+    sorted: Vec<(gix_hash::ObjectId, usize)>,
+    lookups: Vec<GitObjectLookup>,
+    remaining: usize,
+}
+
+impl BatchLookup {
+    pub(super) fn new(requested: &[[u8; 20]]) -> Result<Self> {
+        let mut sorted = Vec::new();
+        sorted
+            .try_reserve_exact(requested.len())
+            .map_err(|source| Error::Allocation {
+                requested: requested
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(gix_hash::ObjectId, usize)>()),
+                source,
+            })?;
+        sorted.extend(
+            requested
+                .iter()
+                .enumerate()
+                .map(|(position, oid)| (gix_hash::ObjectId::from(*oid), position)),
+        );
+        sorted.sort_unstable();
+        Ok(Self {
+            sorted,
+            lookups: vec![GitObjectLookup::Miss; requested.len()],
+            remaining: requested.len(),
+        })
+    }
+
+    /// Whether every object has a location that needs no other pack.
+    pub(super) fn is_complete(&self) -> bool {
+        self.remaining == 0
+    }
+
+    pub(super) fn into_lookups(self) -> Vec<GitObjectLookup> {
+        self.lookups
+    }
+
+    /// Take the locations that this index has for objects still open.
+    ///
+    /// The outcome does not depend on the order of the indexes, except for which
+    /// of several self-contained copies it names.
+    pub(super) fn visit(
+        &mut self,
+        pack_id: MerkleHash,
+        index: &PackIndex,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let Self {
+            sorted,
+            lookups,
+            remaining,
+        } = self;
+        // A large index after small frontier members should probe only
+        // unresolved requests. Compact lazily so small members do not each
+        // rescan the complete batch just to discard resolved positions.
+        if *remaining < sorted.len() && index.object_ids.len() >= *remaining {
+            sorted.retain(|(_, position)| !is_self_contained(&lookups[*position]));
+        }
+        visit_index_matches(
+            sorted,
+            &index.object_ids,
+            cancellation,
+            |position, index_position| {
+                if is_self_contained(&lookups[position]) {
+                    return Ok(());
+                }
+                let object_id = index.object_ids[index_position];
+                let location = index.location_at(index_position)?;
+                let delta_base_oid = index
+                    .external_delta_base(&object_id)
+                    .map(|base| base.as_bytes().try_into())
+                    .transpose()
+                    .map_err(|_| Error::UnsupportedObjectFormat)?;
+                let candidate = GitObjectLocator {
+                    // Pack indexes provide a complete immutable location but
+                    // not the catalog's dense ordinal. Batch object reads use
+                    // only the location; catalog APIs continue to use the
+                    // authoritative locator session.
+                    ordinal: 0,
+                    pack_id,
+                    location,
+                    metadata: crab_metadata::git_object_locator::GitObjectMetadata {
+                        delta_base_oid,
+                        ..Default::default()
+                    },
+                };
+                let replace = match lookups[position] {
+                    GitObjectLookup::Miss => true,
+                    GitObjectLookup::Hit(existing) => {
+                        delta_base_oid.is_none()
+                            || (existing.metadata.delta_base_oid.is_some()
+                                && pack_id < existing.pack_id)
+                    }
+                    GitObjectLookup::Corrupt => false,
+                };
+                if replace {
+                    if delta_base_oid.is_none() {
+                        *remaining = remaining.saturating_sub(1);
+                    }
+                    lookups[position] = GitObjectLookup::Hit(candidate);
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+fn is_self_contained(lookup: &GitObjectLookup) -> bool {
+    matches!(lookup, GitObjectLookup::Hit(locator) if locator.metadata.delta_base_oid.is_none())
+}
+
 pub(super) enum PackIndexRead {
     Individual(MerkleHash),
     Window(IndexWindow),
@@ -51,27 +166,17 @@ pub(super) struct IndexWindow {
 }
 
 impl RemoteGitReader {
-    pub(super) async fn plan_pack_index_reads(
+    /// Join the reads of indexes that lie next to each other in one object.
+    pub(super) fn plan_pack_index_reads(
         &self,
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        packs: Vec<GitPackInventoryEntry>,
         cancellation: &CancellationToken,
     ) -> Result<Vec<PackIndexRead>> {
         let mut reads = Vec::new();
         let mut by_source = std::collections::BTreeMap::<ObjectPath, Vec<_>>::new();
-        let mut pack_ids = inventory.keys().copied().collect::<Vec<_>>();
-        pack_ids.sort_unstable();
-        for pack_id in pack_ids {
+        for pack in packs {
             check_cancelled(cancellation)?;
-            let key = PackIndexCacheKey::new(&self.identity, pack_id);
-            if self
-                .runtime
-                .cached_pack_index(&key, self.limits.max_pack_index_bytes)
-                .await
-                .is_some()
-            {
-                reads.push(PackIndexRead::Individual(pack_id));
-                continue;
-            }
+            let pack_id = pack.pack_id;
             let Some(source) = self.pack_source(&pack_id) else {
                 reads.push(PackIndexRead::Individual(pack_id));
                 continue;
@@ -85,11 +190,8 @@ impl RemoteGitReader {
                 lazy.index.length,
                 self.limits.max_pack_index_bytes,
             )?;
-            by_source.entry(path.clone()).or_default().push((
-                inventory[&pack_id],
-                lazy.index.clone(),
-                lazy.source_size,
-            ));
+            let member = (pack, lazy.index.clone(), lazy.source_size);
+            by_source.entry(path.clone()).or_default().push(member);
         }
         for (path, mut members) in by_source {
             members.sort_unstable_by_key(|(entry, index, _)| (index.offset, entry.pack_id));

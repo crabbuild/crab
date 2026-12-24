@@ -254,6 +254,8 @@ async fn prepare_target(
     due: &DuePreparation,
     _permit: OwnedSemaphorePermit,
 ) -> Result<bool, Problem> {
+    // Every replica prepares datasets. A job can name a commit that only the owner shows.
+    server.catch_up(repo).await?;
     if let Some(id) = due.export {
         return exports::run(server, repo, id).await;
     }

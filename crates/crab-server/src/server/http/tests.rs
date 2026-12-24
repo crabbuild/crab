@@ -1,11 +1,8 @@
 use super::*;
 
-use crate::{
-    repository::{
-        Repository,
-        catalog::{RepositoryIndex, RepositorySet},
-    },
-    transfer_admission::TransferAdmission,
+use crate::repository::{
+    Repository,
+    catalog::{RepositoryIndex, RepositorySet},
 };
 
 use axum::{body::Body, extract::Request, http::StatusCode};
@@ -287,11 +284,8 @@ async fn transport_enforces_host_and_preserves_asset_cache_policy() {
     let server = Arc::new({
         let mut server = Server::for_test(
             RepositorySet::from(BTreeMap::<(String, String), Repository>::new()),
-            TransferAdmission::new(
-                Store::new(Arc::new(object_store::memory::InMemory::new())),
-                "test/.crab/http-server/v1/admission".into(),
-                1,
-            ),
+            Store::new(Arc::new(object_store::memory::InMemory::new())),
+            1,
         );
         server.runtime = Arc::clone(&runtime);
         server.admission = Arc::new(Semaphore::new(1));
@@ -456,11 +450,8 @@ async fn transport_enforces_host_and_preserves_asset_cache_policy() {
 async fn go_get_names_the_repository_that_serves_an_import_path() {
     let server = Arc::new(Server::for_test(
         RepositorySet::from(BTreeMap::<(String, String), Repository>::new()),
-        TransferAdmission::new(
-            Store::new(Arc::new(object_store::memory::InMemory::new())),
-            "test/.crab/http-server/v1/admission".into(),
-            1,
-        ),
+        Store::new(Arc::new(object_store::memory::InMemory::new())),
+        1,
     ));
     let app = router(Arc::clone(&server));
     let tools = "127.0.0.1/acme/tools git http://127.0.0.1/acme/tools.git";

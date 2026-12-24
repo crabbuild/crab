@@ -1,4 +1,5 @@
 use super::*;
+use crab_metadata::git_visibility::GitVisibilityIndex;
 
 impl Prepared {
     /// Upload artifacts for one captured capsule-protocol repository view.
@@ -122,6 +123,28 @@ impl Prepared {
             .await?;
             base_catalog.apply(&shared_catalog)?;
         }
+        let edits = self
+            .updates
+            .iter()
+            .map(|update| {
+                crab_metadata::capsule_protocol::CapsuleRefEdit::new(
+                    update.name.clone(),
+                    update.old.map(|oid| oid.to_string()),
+                    update.new.map(|oid| oid.to_string()),
+                    self.plan
+                        .peeled()
+                        .get(&update.name)
+                        .map(ToString::to_string),
+                )
+            })
+            .collect::<Vec<_>>();
+        let visibility = (!self.visibility.is_empty())
+            .then(|| {
+                crab_metadata::capsule_protocol::CapsuleVisibilityDelta::new(
+                    self.visibility.clone(),
+                )
+            })
+            .transpose()?;
         if let Some((source_prefix, source_view)) = source {
             let missing: Vec<_> = hashes
                 .into_iter()
@@ -138,15 +161,13 @@ impl Prepared {
             .await?;
             // A trusted leaf can be omitted from the incoming pointer list. Select
             // source intent by final authenticated visibility, never by pack presence.
-            let mut final_visibility = match &self.captured_visibility {
-                Some(index) => index.clone(),
-                None => {
-                    GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new())?
-                }
-            };
-            for (name, edit) in &self.visibility {
-                final_visibility.apply_ref_edit(name.clone(), edit)?;
-            }
+            let captured_visibility = view.git_visibility_index().await?;
+            let mut final_visibility = captured_visibility.clone();
+            let transaction = crab_metadata::capsule_protocol::CapsuleTransaction::new(
+                view.root().digest(),
+                edits.clone(),
+            )?;
+            view.extend_git_visibility(&mut final_visibility, &transaction, visibility.as_ref())?;
             let selected_destination_literals = self
                 .captured_literals
                 .iter()
@@ -175,11 +196,7 @@ impl Prepared {
                 .collect::<BTreeMap<_, _>>();
             let destination_visible = rows
                 .keys()
-                .filter(|oid| {
-                    self.captured_visibility
-                        .as_ref()
-                        .is_some_and(|index| index.contains_hex_in_any_ref(oid))
-                })
+                .filter(|oid| captured_visibility.contains_hex_in_any_ref(oid))
                 .map(|oid| {
                     ObjectId::from_hex(oid.as_bytes())
                         .map_err(|_| Error::Request("source literal identity is invalid"))
@@ -277,12 +294,10 @@ impl Prepared {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let (pack_bytes, index, reverse_index, locator) = tokio::try_join!(
-                tokio::fs::read(pack.pack_path()),
-                tokio::fs::read(pack.index_path()),
-                tokio::fs::read(pack.reverse_path()),
-                tokio::fs::read(pack.kinds_path()),
-            )?;
+            let body = match pack.body() {
+                ScratchBody::Memory(bytes) => bytes.clone(),
+                ScratchBody::File(path) => tokio::fs::read(path).await?.into(),
+            };
             let external_delta_bases = pack
                 .external_delta_bases()
                 .iter()
@@ -290,10 +305,10 @@ impl Prepared {
                 .collect();
             packs.push(
                 crab_metadata::capsule_protocol::CapsuleGitPack::new_with_external_delta_bases(
-                    Bytes::from(pack_bytes),
-                    Bytes::from(index),
-                    Bytes::from(reverse_index),
-                    Bytes::from(locator),
+                    body,
+                    pack.index().clone(),
+                    pack.reverse_index().clone(),
+                    pack.kinds().clone(),
                     pack.git_sha1().to_string(),
                     u64::from(pack.object_count()),
                     external_delta_bases,
@@ -301,30 +316,12 @@ impl Prepared {
             );
         }
         let mut sections = Vec::with_capacity(1);
-        if !self.visibility.is_empty() {
-            let visibility = crab_metadata::capsule_protocol::CapsuleVisibilityDelta::new(
-                self.visibility.clone(),
-            )?;
+        if let Some(visibility) = visibility {
             sections.push(crab_metadata::capsule_protocol::CapsuleSection::new(
                 crab_metadata::capsule_protocol::CapsuleSectionKind::VisibilityDelta,
                 visibility.encode()?,
             ));
         }
-        let edits = self
-            .updates
-            .iter()
-            .map(|update| {
-                crab_metadata::capsule_protocol::CapsuleRefEdit::new(
-                    update.name.clone(),
-                    update.old.map(|oid| oid.to_string()),
-                    update.new.map(|oid| oid.to_string()),
-                    self.plan
-                        .peeled()
-                        .get(&update.name)
-                        .map(ToString::to_string),
-                )
-            })
-            .collect::<Vec<_>>();
         let changes_namespace = edits
             .iter()
             .any(|edit| edit.expected_old().is_none() != edit.new_oid().is_none());
@@ -344,6 +341,7 @@ impl Prepared {
             pointer_delta,
             origins,
             changes_namespace,
+            lenders: self.lenders.clone(),
         })
     }
 }
@@ -474,6 +472,22 @@ async fn verify_shared_objects(
 }
 
 impl CapsuleArtifacts {
+    /// The refs whose current tips the evidence of other refs builds on.
+    pub fn lenders(&self) -> impl Iterator<Item = (&str, &str)> {
+        let lenders = self.lenders.iter();
+        lenders.map(|(name, lender)| (name.as_str(), lender.as_str()))
+    }
+
+    /// Nothing but a log keeps another ref's tip while a publication builds on it.
+    fn require_own_evidence(&self) -> Result<()> {
+        if self.lenders.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Request(
+            "evidence that builds on another ref requires a publication log",
+        ))
+    }
+
     /// Bind these artifacts to a fresh attempt at a stable publication plan.
     ///
     /// The caller may reserve evidence for this exact attempt before commit.
@@ -558,6 +572,7 @@ impl CapsuleArtifacts {
         ref_updates: Vec<crab_auth::PushRefUpdate>,
         cancel: &CancellationToken,
     ) -> Result<crate::protected::ProtectedCapsulePushPlan> {
+        self.require_own_evidence()?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -638,6 +653,7 @@ impl CapsuleArtifacts {
         cancel: &CancellationToken,
         authority: Option<crab_write::capsule_protocol::PublicationAuthority<'_>>,
     ) -> Result<CapsuleCommitOutcome> {
+        self.require_own_evidence()?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -725,6 +741,7 @@ impl CapsuleArtifacts {
     where
         Fut: Future<Output = crab_write::Result<()>>,
     {
+        self.require_own_evidence()?;
         if self.changes_namespace || cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -742,6 +759,45 @@ impl CapsuleArtifacts {
             return Err(Error::Cancelled);
         }
         let result = publish(prepared).await;
+        self.finish_publication(transaction_id, result, cancel)
+            .await
+    }
+
+    /// Commit ref edits through the caller's durable log, before any origin write.
+    ///
+    /// `current` holds the committed heads that the log owner shows for the edited
+    /// refs. `append` makes the publication durable or rejects it, and keeps the leaf
+    /// bytes readable until they are installed. It must reject a new ref whose name
+    /// conflicts with one that the log shows by then. The caller retains its GC
+    /// protection until the origin has the publication.
+    pub async fn commit_logged<Fut>(
+        mut self,
+        plan_id: &str,
+        current: &BTreeMap<String, crab_metadata::capsule_protocol::CapsuleRefHead>,
+        cancel: &CancellationToken,
+        append: impl FnOnce(
+            crab_metadata::capsule_protocol::CapsuleTransaction,
+            crab_write::capsule_protocol::LoggedPublication,
+        ) -> Fut,
+    ) -> Result<CapsuleCommitOutcome>
+    where
+        Fut: Future<Output = crab_write::Result<()>>,
+    {
+        let (transaction, capsule) = self.encode(Some(plan_id)).await?;
+        let transaction_id = transaction.id()?;
+        let logged = crab_write::capsule_protocol::prepare_logged(
+            &self.layout,
+            &self.base,
+            &transaction,
+            capsule,
+            current,
+            &self.lenders,
+        )
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let result = append(transaction, logged).await;
         self.finish_publication(transaction_id, result, cancel)
             .await
     }

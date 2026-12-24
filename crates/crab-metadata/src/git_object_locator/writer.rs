@@ -339,8 +339,8 @@ impl GitObjectLocatorWriter {
                 ));
             }
         };
-        let catalog_dirty = metadata.identity.map_or_else(
-            || metadata.next_object_ordinal != 0 || !bindings.is_empty(),
+        let catalog_dirty = metadata.identity.map_or(
+            metadata.next_object_ordinal != 0 || !bindings.is_empty(),
             |identity| {
                 identity.object_count != metadata.next_object_ordinal
                     || bindings

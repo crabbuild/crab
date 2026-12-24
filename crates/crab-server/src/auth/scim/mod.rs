@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         DefaultBodyLimit, Path, Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
@@ -81,11 +81,20 @@ async fn authenticate(State(server): State<Arc<Server>>, request: Request, next:
         )
             .into_response();
     }
-    let Ok(_permit) = auth.scim_admission.try_acquire() else {
+    let Ok(permit) = auth.scim_admission.try_acquire() else {
         return Error::busy().into_response();
     };
-    next.run(request).await
+    let response = next.run(request).await;
+    drop(permit);
+    if response.extensions().get::<Deactivated>().is_some() {
+        super::state::revocation_settled().await;
+    }
+    response
 }
+
+/// Marks a reply that reports the end of a user's access.
+#[derive(Clone)]
+struct Deactivated;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{2}")]
@@ -403,7 +412,7 @@ async fn create(
             Ok(id)
         })
         .await?;
-    Ok(user_response(StatusCode::CREATED, directory.auth, &user))
+    Ok(changed(StatusCode::CREATED, &directory, &user))
 }
 
 fn next_version(user: &User) -> Result<u64> {
@@ -470,7 +479,7 @@ async fn replace(
         input.profile(user.profile.active).map(Some)
     })
     .await?;
-    Ok(user_response(StatusCode::OK, directory.auth, &user))
+    Ok(changed(StatusCode::OK, &directory, &user))
 }
 
 async fn patch(
@@ -485,7 +494,15 @@ async fn patch(
         input.apply(user).map(Some)
     })
     .await?;
-    Ok(user_response(StatusCode::OK, directory.auth, &user))
+    Ok(changed(StatusCode::OK, &directory, &user))
+}
+
+fn changed(status: StatusCode, directory: &Issuer<'_>, user: &User) -> Response {
+    let mut response = user_response(status, directory.auth, user);
+    if !user.profile.active {
+        response.extensions_mut().insert(Deactivated);
+    }
+    response
 }
 
 async fn delete(
@@ -497,6 +514,7 @@ async fn delete(
     Ok((
         StatusCode::NO_CONTENT,
         [(header::CACHE_CONTROL, "no-store")],
+        Extension(Deactivated),
     )
         .into_response())
 }

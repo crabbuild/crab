@@ -702,6 +702,28 @@ async fn expired_handoff_cannot_commit_after_another_owner_takes_over() {
     );
 }
 
+#[tokio::test]
+async fn a_sweep_waits_for_a_publication_that_retires_its_pin() {
+    let store = memory_store();
+    let pin = PublicationPin {
+        repository: uuid::Uuid::now_v7(),
+        epoch: 1,
+        attempt: uuid::Uuid::now_v7(),
+    };
+    pin.admit_upload(&store, "global", "repo").await.unwrap();
+    let blocks = || PublicationPin::blocks_gate(&store, "global", "repo");
+    assert!(!blocks().await.unwrap());
+    let publisher = async {
+        while !blocks().await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        pin.retire_pair(&store, "global", "repo").await.unwrap();
+    };
+    let (sweep, ()) = tokio::join!(GcFenceLease::acquire_sweep(&store, "repo", TTL), publisher);
+    sweep.unwrap().release().await.unwrap();
+    assert!(!blocks().await.unwrap());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_git_pins_exclude_sweeps_and_handoffs_until_the_last_release() {
     let store = memory_store();

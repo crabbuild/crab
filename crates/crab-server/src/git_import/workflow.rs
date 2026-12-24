@@ -307,6 +307,7 @@ pub(super) async fn import_repository(
                 Some(fork) => {
                     account.check(server).await?;
                     let (source, _) = fork.current(server).await?;
+                    server.catch_up(&source).await.map_err(ImportError::Setup)?;
                     let capture = source
                         .open_capsule_repository(
                             server,
@@ -384,7 +385,7 @@ pub(super) async fn import_repository(
                 })?;
             server
                 .local_staging
-                .resize(&directory, mirror_reservation)
+                .resize(directory.reservation(), mirror_reservation)
                 .map_err(ImportError::Staging)?;
 
             job.update(jobs::State::Running, "Validating Git history")
@@ -982,9 +983,7 @@ impl ImportRules {
         })
     }
 
-    fn active(
-        &self,
-    ) -> Result<crate::cells::repository::rulesets::ActiveRulesets<'_>, ImportError> {
+    fn active(&self) -> Result<crate::cells::repository::rulesets::ActiveRulesets, ImportError> {
         crate::cells::repository::rulesets::ActiveRulesets::new(&self.inherited)
             .map_err(|error| ImportError::organization(crate::app::Error::Cell(error)))
     }

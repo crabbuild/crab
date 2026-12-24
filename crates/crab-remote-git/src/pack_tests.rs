@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::PackInventory;
 use bytes::Bytes;
 use crab_xet::hash::MerkleHash;
 
@@ -82,37 +83,42 @@ async fn generated_pack_lease_drains_work_on_cancellation_and_lease_loss() {
     }
 }
 
-#[test]
-fn generated_pack_key_binds_repository_identity_and_manifest_digest() {
-    let identity =
-        crate::RepositoryIdentity::new("memory", "org/repo", 1).expect("repository identity");
-    let moved_identity =
-        crate::RepositoryIdentity::new("memory", "org/repo", 2).expect("moved repository identity");
-    let objects = [ObjectId::from([1; 20])];
-    let key = |identity, validation_digest| {
-        generated_pack_cache_key(identity, validation_digest, [2; 32], &objects, false)
-    };
+/// Local disk space for a writer that nothing else competes with.
+fn unlimited() -> ResponseSpace {
+    ResponseSpace::new(None)
+}
 
-    let base = key(&identity, "validation-a");
-    assert_ne!(base, key(&moved_identity, "validation-a"));
-    assert_ne!(base, key(&identity, "validation-b"));
+fn captured_identity(placement: u64, state: &str) -> crate::RepositoryIdentity {
+    crate::RepositoryIdentity::new("memory", "org/repo", placement)
+        .expect("repository identity")
+        .captured(state)
 }
 
 #[test]
-fn preplanned_pack_key_binds_request_authorization_and_repository_generation() {
-    let identity =
-        crate::RepositoryIdentity::new("memory", "org/repo", 1).expect("repository identity");
-    let moved_identity =
-        crate::RepositoryIdentity::new("memory", "org/repo", 2).expect("moved repository identity");
-    let key = |identity, validation, authorization, request| {
-        generated_pack_request_cache_key(identity, validation, authorization, request)
+fn generated_pack_key_binds_repository_placement_and_captured_state() {
+    let objects = [ObjectId::from([1; 20])];
+    let key = |placement, state| {
+        let identity = captured_identity(placement, state);
+        generated_pack_cache_key(&identity, [2; 32], &objects, false)
     };
 
-    let base = key(&identity, "validation-a", [2; 32], [3; 32]);
-    assert_ne!(base, key(&moved_identity, "validation-a", [2; 32], [3; 32]));
-    assert_ne!(base, key(&identity, "validation-b", [2; 32], [3; 32]));
-    assert_ne!(base, key(&identity, "validation-a", [4; 32], [3; 32]));
-    assert_ne!(base, key(&identity, "validation-a", [2; 32], [5; 32]));
+    let base = key(1, "state-a");
+    assert_ne!(base, key(2, "state-a"));
+    assert_ne!(base, key(1, "state-b"));
+}
+
+#[test]
+fn preplanned_pack_key_binds_request_authorization_and_captured_state() {
+    let key = |placement, state, authorization, request| {
+        let identity = captured_identity(placement, state);
+        generated_pack_request_cache_key(&identity, authorization, request)
+    };
+
+    let base = key(1, "state-a", [2; 32], [3; 32]);
+    assert_ne!(base, key(2, "state-a", [2; 32], [3; 32]));
+    assert_ne!(base, key(1, "state-b", [2; 32], [3; 32]));
+    assert_ne!(base, key(1, "state-a", [4; 32], [3; 32]));
+    assert_ne!(base, key(1, "state-a", [2; 32], [5; 32]));
 }
 
 #[test]
@@ -120,14 +126,13 @@ fn generated_pack_cache_key_separates_descriptor_versions() {
     let identity =
         crate::RepositoryIdentity::new("memory", "org/repo", 1).expect("repository identity");
     let objects = [ObjectId::from([1; 20])];
-    let current = generated_pack_cache_key(&identity, "validation", [2; 32], &objects, false);
+    let current = generated_pack_cache_key(&identity, [2; 32], &objects, false);
 
     let selection_digest = selected_object_digest(&objects);
     let mut previous_hash = blake3::Hasher::new();
     previous_hash.update(b"crab.generated-pack.request\0");
     previous_hash.update(&GENERATED_PACK_CACHE_VERSION.to_be_bytes());
     identity.hash_cache_identity(&mut previous_hash);
-    previous_hash.update(b"validation");
     previous_hash.update(&[2; 32]);
     previous_hash.update(&[3; 32]);
     previous_hash.update(&[0]);
@@ -174,9 +179,7 @@ fn generated_pack_selection_digest_is_order_independent() {
         crate::RepositoryIdentity::new("memory", "org/repo", 1).expect("repository identity");
     let first = ObjectId::from([1; 20]);
     let second = ObjectId::from([2; 20]);
-    let key = |objects: &[ObjectId]| {
-        generated_pack_cache_key(&identity, "validation", [2; 32], objects, false)
-    };
+    let key = |objects: &[ObjectId]| generated_pack_cache_key(&identity, [2; 32], objects, false);
 
     assert_eq!(key(&[first, second]), key(&[second, first]));
 }
@@ -491,12 +494,288 @@ fn selected_pack_repack_admits_large_branches_below_half_the_inventory() {
     ));
 }
 
+fn index_pack(pack_path: &Path, index_path: &Path) {
+    let output = std::process::Command::new("git")
+        .args(["index-pack", "--strict", "-o"])
+        .arg(index_path)
+        .arg(pack_path)
+        .current_dir(index_path.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// One pack, and where its entries are.
+struct SourcePack {
+    bytes: Vec<u8>,
+    inventory: GitPackInventoryEntry,
+    locators: HashMap<[u8; 20], GitObjectLocator>,
+}
+
+impl SourcePack {
+    fn new(entries: Vec<crate::reader::RemoteGitPackedEntry>) -> Self {
+        let mut bytes = b"PACK\0\0\0\x02".to_vec();
+        bytes.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        let mut locations = Vec::new();
+        for entry in entries {
+            locations.push((
+                entry.oid,
+                crab_metadata::git_object_locator::GitObjectLocation {
+                    pack_offset: bytes.len() as u64,
+                    entry_len: entry.bytes.len() as u64,
+                    crc32: gix_features::hash::crc32(&entry.bytes),
+                },
+            ));
+            bytes.extend_from_slice(&entry.bytes);
+        }
+        bytes.extend_from_slice(&Sha1::digest(&bytes));
+        let pack_id = MerkleHash::from_hex(blake3::hash(&bytes).to_hex().as_str()).unwrap();
+        let inventory = GitPackInventoryEntry {
+            pack_id,
+            pack_size: bytes.len() as u64,
+            object_count: locations.len() as u64,
+        };
+        let locators = locations.into_iter().zip(0..);
+        let locators = locators.map(|((oid, location), ordinal)| {
+            let locator = GitObjectLocator {
+                ordinal,
+                pack_id,
+                location,
+                metadata: Default::default(),
+            };
+            (oid.as_bytes().try_into().unwrap(), locator)
+        });
+        Self {
+            bytes,
+            inventory,
+            locators: locators.collect(),
+        }
+    }
+
+    /// The index that Git makes for this pack, and its reverse index.
+    fn indexes(&self) -> [Bytes; 2] {
+        let workspace = tempfile::tempdir().unwrap();
+        let [pack, index, reverse] =
+            ["pack", "idx", "rev"].map(|kind| workspace.path().join("source").with_extension(kind));
+        std::fs::write(&pack, &self.bytes).unwrap();
+        index_pack(&pack, &index);
+        crab_git::pack_locator::write_pack_reverse_index(&index, &reverse).unwrap();
+        [index, reverse].map(|path| std::fs::read(path).unwrap().into())
+    }
+
+    /// A repository that has only this pack.
+    fn repository(
+        &self,
+        store: crab_storage::Store,
+        sources: HashMap<MerkleHash, crate::reader::RemoteGitPackSource>,
+        runtime: Arc<crate::RemoteGitRuntime>,
+        limits: crate::OperationLimits,
+    ) -> RemoteGitRepository {
+        let identity = crate::RepositoryIdentity::new("memory", "repository", 1).unwrap();
+        let lookup = crate::reader::SnapshotLookupSources::default()
+            .with_inline_locators(self.locators.clone());
+        let reader = crate::reader::RemoteGitReader::new(
+            store.clone(),
+            "repository",
+            PackInventory::of([self.inventory], sources),
+            lookup,
+            crate::reader::ReaderLimits::default(),
+            runtime.clone(),
+            identity.clone(),
+            1,
+        )
+        .unwrap();
+        RemoteGitRepository {
+            generated_pack_lease_provider: None,
+            state: Arc::new(crate::state::RepositoryState {
+                pointer_catalog: None,
+                pointer_intent_unavailable: false,
+                layout: crab_storage::StoreLayout::new(store.clone(), "repository".to_owned()),
+                store,
+                runtime,
+                pack_space: None,
+                identity,
+                options: crate::RepositoryOptions::new(crate::ObjectLimits::default(), limits)
+                    .unwrap(),
+                generation: 1,
+                manifest: Default::default(),
+                manifest_etag: "etag".to_owned(),
+                catalog_identity: None,
+                lookup_catalog_identity: None,
+                inventory: PackInventory::of([self.inventory], HashMap::new()),
+                refs: crate::RepositoryRefs::default(),
+                reader: Some(Arc::new(reader)),
+                commit_graph: None,
+                path_state_hash: None,
+                path_state: tokio::sync::OnceCell::new(),
+                shallow_closure: None,
+            }),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_native_response_holds_the_disk_space_that_git_fills() {
+    use crate::pack_space::{PackSpace, tests::Disk};
+
+    const BLOCK: usize = 64 * 1024;
+    const COPIES: usize = 64;
+    // The wanted blob repeats its base, which the response has to do without.
+    let mut base = vec![0; BLOCK];
+    blake3::Hasher::new().finalize_xof().fill(&mut base);
+    let wanted = base.repeat(COPIES);
+    let (base_id, wanted_id) = (blob_oid(&base), blob_oid(&wanted));
+    // Both sizes, then copies of 64 KiB from the start of the base.
+    let mut delta = vec![0x80, 0x80, 0x04, 0x80, 0x80, 0x80, 0x02];
+    delta.extend([0x80; COPIES]);
+    let pack = SourcePack::new(vec![
+        valid_packed_entry(base_id, Header::Blob, &base, None),
+        valid_packed_entry(
+            wanted_id,
+            Header::RefDelta { base_id },
+            &delta,
+            Some(base_id),
+        ),
+    ]);
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let layout = crab_storage::StoreLayout::new(store.clone(), "repository".to_owned());
+    let id = pack.inventory.pack_id;
+    let [index, reverse] = pack.indexes();
+    for (path, bytes) in [
+        (layout.pack_path(&id), pack.bytes.clone().into()),
+        (layout.pack_index_path(&id), index),
+        (layout.pack_reverse_index_path(&id), reverse),
+    ] {
+        store.put(&path, bytes).await.unwrap();
+    }
+    let fetch = crab_git::repack::NativeFetch {
+        wants: vec![wanted_id],
+        ..Default::default()
+    };
+    let generate = async |disk: &Arc<Disk>| {
+        let runtime = Arc::new(crate::RemoteGitRuntime::default());
+        let limits = crate::OperationLimits::default();
+        let repository = pack
+            .repository(store.clone(), HashMap::new(), runtime.clone(), limits)
+            .with_pack_space(Arc::clone(disk) as Arc<dyn PackSpace>);
+        let cancel = CancellationToken::new();
+        let generated = repository.generate_native_fetch_pack(&fetch, &cancel).await;
+        runtime.shutdown().await;
+        generated
+    };
+
+    let size = wanted.len() as u64;
+    let disk = Disk::new(2 * size);
+    let generated = generate(&disk).await.unwrap();
+    assert!(generated.size() > size);
+    assert_eq!(disk.used(), generated.size());
+    // The first response leaves room for the sources of another, but not for all of it.
+    let busy = generate(&disk).await;
+    assert!(matches!(busy, Err(Error::ResponseSpaceBusy)));
+    assert_eq!(disk.used(), generated.size());
+    drop(generated);
+
+    let small = Disk::new(size / 2);
+    let refused = generate(&small).await;
+    assert!(matches!(refused, Err(Error::LimitExceeded { .. })));
+    for disk in [disk, small] {
+        assert_eq!(disk.used(), 0);
+        assert_eq!(std::fs::read_dir(disk.directory()).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_native_build_ends_with_its_caller() {
+    let sources = Arc::new(SourcePacks {
+        packs: Vec::new(),
+        directory: tempfile::tempdir().unwrap(),
+        download_ms: 0,
+        bytes: 0,
+        cancellation: CancellationToken::new(),
+        space: unlimited(),
+    });
+    let (ended, end) = tokio::sync::oneshot::channel();
+    let mut building = Box::pin(sources.build(move |_, workplace| {
+        while (workplace.admit)(0) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        ended.send(()).unwrap();
+        Ok(())
+    }));
+    assert!(futures_util::poll!(&mut building).is_pending());
+    drop(building);
+    end.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn packs_that_are_generated_together_wait_for_their_share_of_memory() {
+    const BLOB: u16 = 48 * 1024;
+    let mut random = blake3::Hasher::new().finalize_xof();
+    let mut blob = || {
+        let mut data = vec![0; usize::from(BLOB)];
+        random.fill(&mut data);
+        (blob_oid(&data), data)
+    };
+    // Each selection fills one part, and has a delta whose base stays outside of it.
+    let mut entries = Vec::new();
+    let mut selections = Vec::new();
+    for _ in 0..16 {
+        let (base, mut data) = blob();
+        entries.push(valid_packed_entry(base, Header::Blob, &data, None));
+        data[0] ^= 1;
+        let target = blob_oid(&data);
+        let delta = crate::reader::deep_delta_tests::first_byte_delta(BLOB, data[0]);
+        let header = Header::RefDelta { base_id: base };
+        entries.push(valid_packed_entry(target, header, &delta, Some(base)));
+        let mut selection = vec![target];
+        for _ in 0..10 {
+            let (oid, data) = blob();
+            entries.push(valid_packed_entry(oid, Header::Blob, &data, None));
+            selection.push(oid);
+        }
+        selections.push(selection);
+    }
+    let pack = SourcePack::new(entries);
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let layout = crab_storage::StoreLayout::new(store.clone(), "repository".to_owned());
+    let path = layout.pack_path(&pack.inventory.pack_id);
+    store.put(&path, pack.bytes.clone().into()).await.unwrap();
+    // The selections are twice as large as the memory.
+    let runtime = Arc::new(crate::RemoteGitRuntime::with_memory(4 << 20));
+    let limits = crate::OperationLimits::default();
+    let repository = pack.repository(store, HashMap::new(), runtime.clone(), limits);
+
+    let generate = async |selection: Vec<ObjectId>| {
+        let cancellation = CancellationToken::new();
+        let operation = repository.operation(OperationKind::UploadPack, &cancellation);
+        let operation = operation.await.unwrap();
+        let selected = selection.iter().copied().collect::<HashSet<_>>();
+        let pack = generate_pack_with_operation(
+            &operation,
+            &selection,
+            &[],
+            Some(&selected),
+            false,
+            "test",
+            &cancellation,
+        );
+        let pack = pack.await;
+        operation.finish(pack).await
+    };
+    let packs = futures_util::future::join_all(selections.into_iter().map(generate)).await;
+    runtime.shutdown().await;
+    for pack in packs {
+        assert_strict_pack(&pack.unwrap());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dense_selected_pack_reads_each_source_window_once_across_batches() {
-    use crate::reader::{
-        ReaderLimits, RemoteGitPackSource, RemoteGitReader, SnapshotLookupSources,
-    };
-    use crab_metadata::git_object_locator::GitObjectLocation;
+    use crate::reader::RemoteGitPackSource;
 
     let base_oid = blob_oid(b"hello world");
     let target_oid = blob_oid(b"hello world!");
@@ -524,43 +803,15 @@ async fn dense_selected_pack_reads_each_source_window_once_across_batches() {
         b"hello world",
         None,
     ));
-    let mut source = b"PACK\0\0\0\x02".to_vec();
-    source.extend_from_slice(&(entries.len() as u32).to_be_bytes());
-    let mut locations = Vec::new();
-    for entry in entries {
-        locations.push((
-            entry.oid,
-            GitObjectLocation {
-                pack_offset: source.len() as u64,
-                entry_len: entry.bytes.len() as u64,
-                crc32: gix_features::hash::crc32(&entry.bytes),
-            },
-        ));
-        source.extend_from_slice(&entry.bytes);
-    }
-    source.extend_from_slice(&Sha1::digest(&source));
-    let pack_size = source.len() as u64;
-    let pack_id = MerkleHash::from_hex(blake3::hash(&source).to_hex().as_str()).unwrap();
-    let inventory = GitPackInventoryEntry {
-        pack_id,
-        pack_size,
-        object_count: locations.len() as u64,
-    };
-    let locators = locations
-        .into_iter()
-        .enumerate()
-        .map(|(ordinal, (oid, location))| {
-            (
-                oid.as_bytes().try_into().unwrap(),
-                GitObjectLocator {
-                    ordinal: ordinal as u32,
-                    pack_id,
-                    location,
-                    metadata: Default::default(),
-                },
-            )
-        })
-        .collect::<HashMap<_, _>>();
+    let pack = SourcePack::new(entries);
+    let SourcePack {
+        bytes: source,
+        inventory,
+        locators,
+    } = &pack;
+    let GitPackInventoryEntry {
+        pack_id, pack_size, ..
+    } = *inventory;
     let mut selected = locators
         .keys()
         .copied()
@@ -569,99 +820,42 @@ async fn dense_selected_pack_reads_each_source_window_once_across_batches() {
         .collect::<Vec<_>>();
     selected.sort_unstable();
     let workspace = tempfile::tempdir().unwrap();
-    let index_pack = |pack_path: &Path, index_path: &Path| {
-        let output = std::process::Command::new("git")
-            .args(["index-pack", "--strict", "-o"])
-            .arg(index_path)
-            .arg(pack_path)
-            .current_dir(workspace.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    let source_path = workspace.path().join("source.pack");
-    let source_index = workspace.path().join("source.idx");
-    let source_reverse = workspace.path().join("source.rev");
-    std::fs::write(&source_path, &source).unwrap();
-    index_pack(&source_path, &source_index);
-    crab_git::pack_locator::write_pack_reverse_index(&source_index, &source_reverse).unwrap();
+    let [index, reverse] = pack.indexes();
 
     for embedded in [false, true] {
         let runtime = Arc::new(crate::RemoteGitRuntime::default());
         let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
         let layout = crab_storage::StoreLayout::new(store.clone(), "repository".to_owned());
-        let identity = crate::RepositoryIdentity::new("memory", "repository", 1).unwrap();
-        let mut lookup = SnapshotLookupSources::default().with_inline_locators(locators.clone());
+        let mut sources = HashMap::new();
         if embedded {
             let path = object_store::path::Path::from("repository/embedded");
             let mut bytes = vec![0; 17];
-            bytes.extend_from_slice(&source);
+            bytes.extend_from_slice(source);
             store.put(&path, Bytes::from(bytes)).await.unwrap();
-            lookup = lookup.with_pack_sources(HashMap::from([(
+            sources = HashMap::from([(
                 pack_id,
                 RemoteGitPackSource::embedded(
                     path,
                     17,
                     pack_size,
-                    Bytes::from(std::fs::read(&source_index).unwrap()),
-                    Bytes::from(std::fs::read(&source_reverse).unwrap()),
+                    index.clone(),
+                    reverse.clone(),
                     None,
                 )
                 .unwrap(),
-            )]));
+            )]);
         } else {
             store
-                .put(&layout.pack_path(&pack_id), Bytes::copy_from_slice(&source))
+                .put(&layout.pack_path(&pack_id), Bytes::copy_from_slice(source))
                 .await
                 .unwrap();
         }
-        let reader = RemoteGitReader::from_pinned_with_preferred_pack_indexes(
-            store.clone(),
-            "repository",
-            [inventory],
-            lookup,
-            ReaderLimits::default(),
-            runtime.clone(),
-            identity.clone(),
-            1,
-        )
-        .unwrap();
         let limits = crate::OperationLimits {
             max_logical_objects: selected.len() as u64,
             max_fetched_bytes: pack_size,
             ..crate::OperationLimits::default()
         };
-        let repository = RemoteGitRepository {
-            generated_pack_lease_provider: None,
-            state: Arc::new(crate::state::RepositoryState {
-                pointer_catalog: None,
-                pointer_intent_unavailable: false,
-                store,
-                layout,
-                runtime: runtime.clone(),
-                identity,
-                options: crate::RepositoryOptions::new(crate::ObjectLimits::default(), limits)
-                    .unwrap(),
-                generation: 1,
-                pack_index_hash: Arc::from("index"),
-                git_validation_digest: Arc::from("validation"),
-                manifest_etag: "etag".to_owned(),
-                shard_index_hash: Arc::from("shards"),
-                catalog_identity: None,
-                lookup_catalog_identity: None,
-                inventory: HashMap::from([(pack_id, inventory)]),
-                refs: crate::RepositoryRefs::default(),
-                reader: Some(Arc::new(reader)),
-                commit_graph: None,
-                path_state_hash: None,
-                path_state: tokio::sync::OnceCell::new(),
-                shallow_closure: None,
-            }),
-        };
+        let repository = pack.repository(store, sources, runtime.clone(), limits);
         let cancellation = CancellationToken::new();
         let operation = repository
             .operation(OperationKind::UploadPack, &cancellation)
@@ -751,6 +945,7 @@ async fn source_download_failure_finishes_pack_generation_with_its_error() {
             layout: crab_storage::StoreLayout::new(store.clone(), "repository".to_owned()),
             store,
             runtime: runtime.clone(),
+            pack_space: None,
             identity,
             options: crate::RepositoryOptions::new(
                 crate::ObjectLimits::default(),
@@ -761,13 +956,11 @@ async fn source_download_failure_finishes_pack_generation_with_its_error() {
             )
             .unwrap(),
             generation: 1,
-            pack_index_hash: Arc::from("index"),
-            git_validation_digest: Arc::from("validation"),
+            manifest: Default::default(),
             manifest_etag: "etag".to_owned(),
-            shard_index_hash: Arc::from("shards"),
             catalog_identity: None,
             lookup_catalog_identity: None,
-            inventory,
+            inventory: Arc::new(PackInventory::from_entries(inventory)),
             refs: crate::RepositoryRefs::default(),
             reader: Some(Arc::new(reader)),
             commit_graph: None,
@@ -1020,7 +1213,7 @@ fn buffered_pack_slices_share_one_response_limit() {
     let second = entry(b"second");
     let maximum = 12 + first.bytes.len() as u64 + second.bytes.len() as u64 + 20 - 1;
     let cancel = CancellationToken::new();
-    let (writer, _) = PackWriter::new(2, maximum)
+    let (writer, _) = PackWriter::new(2, maximum, unlimited())
         .unwrap()
         .write_entries(vec![first], HashMap::new(), &cancel)
         .unwrap();
@@ -1045,7 +1238,7 @@ fn pack_writer_accepts_a_ref_delta_before_its_base() {
     );
     let base = valid_packed_entry(base_oid, Header::Blob, base_data, None);
     let cancellation = CancellationToken::new();
-    let writer = PackWriter::new(2, 1024).expect("pack header fits response bound");
+    let writer = PackWriter::new(2, 1024, unlimited()).expect("pack header fits response bound");
     let (writer, stats) = writer
         .write_entries(vec![target, base], HashMap::new(), &cancellation)
         .expect("forward REF delta is writable");
@@ -1071,7 +1264,7 @@ fn pack_writer_rewrites_an_ofs_delta_before_its_base() {
     );
     let base = valid_packed_entry(base_oid, Header::Blob, base_data, None);
     let cancellation = CancellationToken::new();
-    let writer = PackWriter::new(2, 1024).expect("pack header fits response bound");
+    let writer = PackWriter::new(2, 1024, unlimited()).expect("pack header fits response bound");
     let (writer, stats) = writer
         .write_entries(vec![target, base], HashMap::new(), &cancellation)
         .expect("forward OFS delta is writable");
@@ -1088,7 +1281,7 @@ fn pack_writer_finish_returns_the_checksums_streamed_during_writes() {
     let oid = blob_oid(data);
     let entry = valid_packed_entry(oid, Header::Blob, data, None);
     let cancellation = CancellationToken::new();
-    let writer = PackWriter::new(1, 1024).expect("pack header fits response bound");
+    let writer = PackWriter::new(1, 1024, unlimited()).expect("pack header fits response bound");
     let (writer, _) = writer
         .write_entries(vec![entry], HashMap::new(), &cancellation)
         .expect("write pack entry");
@@ -1134,9 +1327,10 @@ async fn generated_pack_sideband_batches_small_wire_writes() {
         .await
         .expect("stream sideband pack");
 
+    let (last, full) = output.writes.split_last().expect("the pack was written");
     assert!(
-        output.writes.len() <= 3 && output.writes.iter().all(|size| *size <= 1024 * 1024),
-        "bounded transfer batches expected, got {:?}",
+        full.iter().all(|size| *size == SIDEBAND_BATCH) && *last <= SIDEBAND_BATCH,
+        "full transfer batches expected, got {:?}",
         output.writes
     );
 }
@@ -1185,7 +1379,7 @@ fn sideband_test_pack() -> GeneratedPack {
         .collect();
     let entry = valid_packed_entry(blob_oid(&data), Header::Blob, &data, None);
     let cancellation = CancellationToken::new();
-    let (writer, _) = PackWriter::new(1, data.len() as u64 + 1024)
+    let (writer, _) = PackWriter::new(1, data.len() as u64 + 1024, unlimited())
         .expect("pack fits response bound")
         .write_entries(vec![entry], HashMap::new(), &cancellation)
         .expect("write generated pack");
@@ -1280,6 +1474,17 @@ fn assert_strict_pack(pack: &GeneratedPack) {
         "strict index-pack failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn limits_for_a_size_admit_an_object_that_zlib_makes_longer() {
+    const SIZE: u64 = 1 << 20;
+    let mut data = vec![0; SIZE as usize];
+    blake3::Hasher::new().finalize_xof().fill(&mut data);
+    let entry = valid_packed_entry(blob_oid(&data), Header::Blob, &data, None);
+    let packed = entry.bytes.len() as u64;
+    assert!(packed > SIZE);
+    assert!(packed <= crate::ObjectLimits::for_objects_of(SIZE).max_packed_entry_bytes);
 }
 
 fn blob_oid(data: &[u8]) -> ObjectId {
@@ -1419,7 +1624,8 @@ fn pack_header_uses_seven_bit_continuation_groups() {
 
 #[test]
 fn pack_writer_rejects_response_limit_before_writing_an_unbounded_temp_pack() {
-    let mut writer = PackWriter::new(1, 32).expect("pack header fits the response bound");
+    let mut writer =
+        PackWriter::new(1, 32, unlimited()).expect("pack header fits the response bound");
     let object = RemoteGitObject {
         oid: ObjectId::from_hex(b"0000000000000000000000000000000000000000").expect("object ID"),
         kind: gix_object::Kind::Blob,
@@ -1497,12 +1703,17 @@ fn materialization_slices_bound_expanded_bytes_and_admit_one_oversized_object() 
         .map(|entry| entry.base_oid.is_some())
         .collect::<Vec<_>>();
     let oid = |index: u8| ObjectId::from([index; 20]);
+    let slice = |end, objects: &[u8], bytes| Slice {
+        end,
+        oids: objects.iter().copied().map(oid).collect(),
+        bytes,
+    };
     for (slice_bytes, expected) in [
-        (100, vec![(5, vec![oid(1), oid(2), oid(4)])]),
-        (40, vec![(4, vec![oid(1), oid(2)]), (5, vec![oid(4)])]),
+        (100, vec![slice(5, &[1, 2, 4], 70)]),
+        (40, vec![slice(4, &[1, 2], 40), slice(5, &[4], 30)]),
         (
             25,
-            vec![(2, vec![oid(1)]), (4, vec![oid(2)]), (5, vec![oid(4)])],
+            vec![slice(2, &[1], 20), slice(4, &[2], 20), slice(5, &[4], 30)],
         ),
     ] {
         let slices = materialization_slices(&entries, &materialize, slice_bytes)
@@ -1511,7 +1722,7 @@ fn materialization_slices_bound_expanded_bytes_and_admit_one_oversized_object() 
     }
     assert_eq!(
         materialization_slices(&entries, &[false; 5], 1).expect("nothing to size"),
-        vec![(5, Vec::new())]
+        vec![slice(5, &[], 0)]
     );
 }
 

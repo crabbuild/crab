@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::auth_state::{DelayedAuth, PausedPut};
+use crate::tests::auth_state::{DelayedAuth, PausedGet, PausedPut};
 use tokio::sync::oneshot;
 
 fn gate(
@@ -14,6 +14,21 @@ fn gate(
         release: wait,
     });
     (observed, release)
+}
+
+/// Stop the next read of `path` before it reaches the store.
+fn pause_read(
+    store: &DelayedAuth,
+    path: ObjectPath,
+) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (entered, observed) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    *store.next_get.lock().unwrap() = Some(PausedGet {
+        path,
+        entered,
+        release,
+    });
+    (observed, resume)
 }
 
 async fn entered(observed: oneshot::Receiver<()>) {
@@ -315,6 +330,9 @@ async fn index_revision_prevents_empty_aba_and_recreated_generation_denies_old_g
     else {
         panic!("not issued");
     };
+    // The process now remembers this credential.
+    let check = || auth.live_credential(Family::PersonalToken, active.summary.id);
+    assert!(check().await.unwrap().is_some());
     auth.state
         .store
         .delete(&auth.state.index_path(&target, Family::PersonalToken))
@@ -330,12 +348,157 @@ async fn index_revision_prevents_empty_aba_and_recreated_generation_denies_old_g
         .await
         .unwrap();
     assert_ne!(generation, empty.generation);
-    assert!(matches!(
+    assert!(matches!(check().await, Err(AuthError::CredentialIntegrity)));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_check_makes_all_its_reads_at_once() {
+    let store = Arc::new(DelayedAuth::default());
+    let (reads, mut count) = tokio::sync::watch::channel(0);
+    let observed = crab_storage::Store::new(store.clone())
+        .with_read_request_observer(Arc::new(move |_| reads.send_modify(|reads| *reads += 1)));
+    let h = Harness::with_ci_key_store("credential-reads", observed).await;
+    let session = actor(&h, &h.login().await).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let authority::Creation::Issued(issued) = auth
+        .issue_credential(&session.identity, &session, input(&session), material)
+        .await
+        .unwrap()
+    else {
+        panic!("not issued")
+    };
+    let id = issued.summary.id;
+    let check = || auth.live_credential(Family::PersonalToken, id);
+    assert!(check().await.unwrap().is_some());
+    let before = *count.borrow();
+    let path = auth.state.primary_path(Family::PersonalToken, id);
+    let (primary, resume) = pause_read(&store, path);
+    let (credential, ()) = tokio::join!(check(), async {
+        entered(primary).await;
+        // Preparation, inventory and account do not wait for the primary.
+        let started = count.wait_for(|reads| *reads == before + 4);
+        tokio::time::timeout(std::time::Duration::from_secs(10), started)
+            .await
+            .unwrap()
+            .unwrap();
+        resume.send(()).unwrap();
+    });
+    assert!(credential.unwrap().is_some());
+    // The first check has read the material.
+    assert_eq!(*count.borrow(), before + 4);
+    h.close().await;
+}
+
+/// A slow read must not let a check pass that missed the revocation with its others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_does_not_pass_after_the_report_of_a_revocation() {
+    let store = Arc::new(DelayedAuth::default());
+    let shared = crab_storage::Store::new(store.clone());
+    let h = Harness::with_ci_key_store("credential-slow-check", shared).await;
+    let session = actor(&h, &h.login().await).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let authority::Creation::Issued(issued) = auth
+        .issue_credential(&session.identity, &session, input(&session), material)
+        .await
+        .unwrap()
+    else {
+        panic!("not issued")
+    };
+    let id = issued.summary.id;
+    let check = || auth.live_credential(Family::PersonalToken, id);
+    assert!(check().await.unwrap().is_some());
+    let (preparation, resume) = pause_read(&store, auth.credential_preparation_path());
+    let (credential, ()) = tokio::join!(check(), async {
+        entered(preparation).await;
         auth.state
-            .live_credential(auth.issuer(), Family::PersonalToken, active.summary.id)
-            .await,
-        Err(AuthError::CredentialIntegrity)
-    ));
+            .revoke_credential(
+                &authority::identity_key(&session.identity),
+                Family::PersonalToken,
+                id,
+                Initiator::CredentialMaintenance,
+                audit::CredentialRevocation::AccountChanged,
+            )
+            .await
+            .unwrap();
+        revocation_settled().await;
+        resume.send(()).unwrap();
+    });
+    assert!(credential.unwrap().is_none());
+    h.close().await;
+}
+
+/// Its client may keep on trying.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_credential_costs_two_reads_once_the_process_knows_that() {
+    let (reads, count) = tokio::sync::watch::channel(0);
+    let store = crab_storage::Store::new(Arc::new(DelayedAuth::default()))
+        .with_read_request_observer(Arc::new(move |_| reads.send_modify(|reads| *reads += 1)));
+    let h = Harness::with_ci_key_store("credential-revoked-reads", store).await;
+    let session = actor(&h, &h.login().await).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let authority::Creation::Issued(issued) = auth
+        .issue_credential(&session.identity, &session, input(&session), material)
+        .await
+        .unwrap()
+    else {
+        panic!("not issued")
+    };
+    let id = issued.summary.id;
+    let check = || auth.live_credential(Family::PersonalToken, id);
+    assert!(check().await.unwrap().is_some());
+    auth.state
+        .revoke_credential(
+            &authority::identity_key(&session.identity),
+            Family::PersonalToken,
+            id,
+            Initiator::CredentialMaintenance,
+            audit::CredentialRevocation::AccountChanged,
+        )
+        .await
+        .unwrap();
+    assert!(check().await.unwrap().is_none());
+    let before = *count.borrow();
+    assert!(check().await.unwrap().is_none());
+    // Preparation and primary.
+    assert_eq!(*count.borrow(), before + 2);
+    h.close().await;
+}
+
+/// Preparation after an upgrade can still end a credential.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_process_reads_a_credential_only_after_its_preparation() {
+    let store = Arc::new(DelayedAuth::default());
+    let shared = crab_storage::Store::new(store.clone());
+    let h = Harness::with_ci_key_store("credential-prepared", shared).await;
+    let session = actor(&h, &h.login().await).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let authority::Creation::Issued(issued) = auth
+        .issue_credential(&session.identity, &session, input(&session), material)
+        .await
+        .unwrap()
+    else {
+        panic!("not issued")
+    };
+    let id = issued.summary.id;
+    let process = h.replica_auth();
+    let (preparation, resume) = pause_read(&store, auth.credential_preparation_path());
+    let check = process.live_credential(Family::PersonalToken, id);
+    let (credential, ()) = tokio::join!(check, async {
+        entered(preparation).await;
+        auth.state
+            .revoke_credential(
+                &authority::identity_key(&session.identity),
+                Family::PersonalToken,
+                id,
+                Initiator::CredentialMaintenance,
+                audit::CredentialRevocation::AccountChanged,
+            )
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    });
+    assert!(credential.unwrap().is_none());
     h.close().await;
 }
 
@@ -364,11 +527,8 @@ async fn s3_recovery_and_revocation_remain_available_without_the_listener() {
     let mut server = Server::for_test(
         crate::repository::catalog::RepositoryIndex::new(0, std::collections::BTreeMap::new())
             .into(),
-        crate::transfer_admission::TransferAdmission::new(
-            original.state.store.clone(),
-            format!("{}/listener-recovery-admission", original.state.prefix),
-            4,
-        ),
+        original.state.store.clone(),
+        4,
     );
     server.auth =
         Some(Authentication::new(config, h.server.catalog.as_ref().unwrap().root()).unwrap());
@@ -537,13 +697,8 @@ async fn lookup_after_revocation_cannot_join_a_delayed_material_read() {
         panic!("not issued")
     };
     let id = issued.summary.id;
-    let (seen, observed) = oneshot::channel();
-    let (resume, release) = oneshot::channel();
-    *store.next_get.lock().unwrap() = Some(crate::tests::auth_state::PausedGet {
-        path: auth.state.material_path(Family::PersonalToken, id),
-        entered: seen,
-        release,
-    });
+    let path = auth.state.material_path(Family::PersonalToken, id);
+    let (observed, resume) = pause_read(&store, path);
     let (_, ()) = tokio::join!(auth.verify_personal_token(&issued.secret), async {
         entered(observed).await;
         auth.delete_credential(&session.identity, &session, Family::PersonalToken, id)

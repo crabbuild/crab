@@ -284,15 +284,17 @@ impl AuthState {
         Ok((marker, etag))
     }
 
+    /// Revoke one session and return whether it had Git tokens.
     pub(super) async fn revoke_marker(
         &self,
         path: &ObjectPath,
         initiator: Initiator,
-    ) -> Result<(), AuthError> {
+    ) -> Result<bool, AuthError> {
         for _ in 0..STATE_CAS_ATTEMPTS {
             let (mut marker, etag) = self.marker(path).await?;
+            let tokens = !marker.children.is_empty();
             if marker.phase == Phase::Revoked {
-                return Ok(());
+                return Ok(tokens);
             }
             let active = marker.phase == Phase::Active;
             marker.phase = Phase::Revoked;
@@ -315,7 +317,7 @@ impl AuthState {
             }
             match self.store.update(path, marker.bytes()?, etag).await {
                 Err(StorageError::StateConflict { .. }) => continue,
-                value => return value.map(drop).map_err(Into::into),
+                value => return value.map(|_| tokens).map_err(Into::into),
             }
         }
         Err(AuthError::Busy)
@@ -442,7 +444,7 @@ impl Authentication {
             &parent.identity.subject,
             &key,
         );
-        match self
+        let git_tokens = match self
             .state
             .revoke_marker(
                 &marker_path,
@@ -452,22 +454,28 @@ impl Authentication {
             )
             .await
         {
-            Ok(()) | Err(AuthError::Storage(StorageError::NotFound { .. })) => (),
+            Ok(git_tokens) => git_tokens,
+            Err(AuthError::Storage(StorageError::NotFound { .. })) => false,
             Err(e) => return Err(e),
-        }
+        };
         if let Some(session) = self.sessions.lock().await.remove(&key) {
             session.revoked.store(true, Ordering::Release);
         }
-        let mut tokens = self.git_tokens.lock().await;
-        tokens.capture = Arc::new(());
-        tokens.entries.retain(|_, token| {
-            if token.session.session_key == key {
-                token.revoked.store(true, Ordering::Release);
-                false
-            } else {
-                true
-            }
-        });
+        {
+            let mut tokens = self.git_tokens.lock().await;
+            tokens.capture = Arc::new(());
+            tokens.entries.retain(|_, entry| {
+                if entry.value.session.session_key == key {
+                    entry.value.revoked.store(true, Ordering::Release);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if git_tokens {
+            state::revocation_settled().await;
+        }
         Ok(())
     }
 
@@ -540,6 +548,14 @@ impl Authentication {
     }
 
     pub(super) async fn remove_git_tokens(&self, session: &Arc<Session>) -> Result<(), AuthError> {
+        if self.fence_git_tokens(session).await? {
+            state::revocation_settled().await;
+        }
+        Ok(())
+    }
+
+    /// Revoke the session's Git tokens and return whether it had any.
+    async fn fence_git_tokens(&self, session: &Arc<Session>) -> Result<bool, AuthError> {
         let cached = self.begin_git_fence(session).await;
         let path = self.state.identity_session_path(
             &session.identity.issuer,
@@ -563,7 +579,7 @@ impl Authentication {
                     .map(|child| child.key)
                     .collect();
                 self.finish_git_fence(session, &cached, &fenced).await;
-                return Ok(());
+                return Ok(!fenced.is_empty());
             }
             if marker.phase == Phase::Revoked
                 || marker
@@ -578,7 +594,7 @@ impl Authentication {
                     .map(|child| child.key)
                     .collect();
                 self.finish_git_fence(session, &cached, &fenced).await;
-                return Ok(());
+                return Ok(!fenced.is_empty());
             }
             let ids = marker
                 .children
@@ -603,7 +619,7 @@ impl Authentication {
                 Ok(_) => {
                     let fenced: Vec<_> = marker.children.iter().map(|child| child.key).collect();
                     self.finish_git_fence(session, &cached, &fenced).await;
-                    return Ok(());
+                    return Ok(!fenced.is_empty());
                 }
                 Err(error) => return Err(error.into()),
             }

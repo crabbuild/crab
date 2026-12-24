@@ -79,7 +79,6 @@ fn members(fixture: &Fixture) -> Vec<LayeredPayloadMemberRead> {
                     member: LayeredMemberRead {
                         source_path: fixture.router.capsule_path(source.object_hash()),
                         source_size: source.object_size(),
-                        source_bytes: None,
                         pack_id: crab_xet::hash::MerkleHash::from_hex(member.pack().blake3())
                             .unwrap(),
                         member: member.clone(),
@@ -184,6 +183,71 @@ async fn coalesced_staging_is_send_and_preserves_exact_transport_and_git_bytes()
                 .all(|entry| entry.unwrap().file_type().unwrap().is_file())
         );
     }
+}
+
+#[tokio::test]
+async fn maintenance_joins_the_packs_of_retained_runs() {
+    let fixture = fixture(3, 2).await;
+    let store = fixture
+        .router
+        .store()
+        .clone()
+        .with_target_identity([1; 32])
+        .with_capsule_read_ahead();
+    let router = StoreLayout::new(store, fixture.router.repo_prefix().to_owned());
+    // The last run stays in storage, so its packs pass through files.
+    for source in &fixture.checkpoint.sources()[..2] {
+        router
+            .retain_capsule(source.object_hash(), source.object_size())
+            .await
+            .unwrap();
+    }
+    let destination = tempfile::tempdir().unwrap();
+    crab_git::initialize_bare_git_dir(destination.path()).unwrap();
+    let installed = install_layered_git_packs_from_store_sources_selected(
+        fixture.checkpoint.sources(),
+        &[],
+        &[],
+        &router,
+        destination.path(),
+        0,
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let packs = installed
+        .iter()
+        .map(|path| {
+            let locations = crab_git::pack_locator::PackLocationIter::open(
+                &path.with_extension("idx"),
+                &path.with_extension("rev"),
+                std::fs::metadata(path).unwrap().len(),
+            )
+            .unwrap();
+            let kinds = std::fs::read(path.with_extension("kinds")).unwrap();
+            crab_git::pack_locator::decode_pack_kind_metadata(&kinds, locations).unwrap()
+        })
+        .collect::<Vec<_>>();
+    // Each pack of the fixture holds a blob, a tree and a commit.
+    assert_eq!(packs.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3, 12]);
+    let mut objects = packs
+        .into_iter()
+        .flatten()
+        .map(|(oid, kind)| format!("{oid} {kind}"))
+        .collect::<Vec<_>>();
+    objects.sort_unstable();
+    let listed = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(destination.path())
+        .args(["cat-file", "--batch-all-objects"])
+        .arg("--batch-check=%(objectname) %(objecttype)")
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    assert_eq!(objects, listed.lines().collect::<Vec<_>>());
 }
 
 #[tokio::test]

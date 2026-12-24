@@ -25,11 +25,8 @@ async fn only_the_owner_builds_a_missing_index_and_followers_reuse_it() {
     peer.generation.push_str("-other");
     let mut server = crate::server::Server::for_test(
         std::collections::BTreeMap::from([(key, repo.clone())]).into(),
-        crate::transfer_admission::TransferAdmission::new(
-            repo.store.clone(),
-            "test/index".into(),
-            1,
-        ),
+        repo.store.clone(),
+        1,
     );
     server.cells = Some(client);
     let cancel = &h.server.cancellation;

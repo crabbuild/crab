@@ -365,6 +365,31 @@ async fn only_overlapping_writers_on_one_owner_share_gc_claims() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_log_pin_outlives_the_publications_that_borrow_it() {
+    let (store, layout) = fixture(&Arc::new(Requests::default()));
+    let pin = LogPin::acquire(&layout, upload_pin(1)).await.unwrap();
+    drop(pin.writers());
+    let gate = Duration::from_millis(500);
+    for domain in [layout.global_prefix(), layout.repo_prefix()] {
+        let blocked = GcFenceLease::acquire_sweep(store.inner(), domain, gate).await;
+        assert!(blocked.is_err());
+    }
+    // A later owner finds the log through this pin.
+    let global = layout.global_prefix();
+    let repository = upload_pin(1).repository;
+    let displaced = PublicationPin::displaced(store.inner(), global, repository, 2);
+    assert_eq!(displaced.await.unwrap().len(), 1);
+    pin.release().await;
+    for domain in [layout.global_prefix(), layout.repo_prefix()] {
+        let sweep = GcFenceLease::acquire_sweep(store.inner(), domain, TTL).await;
+        // The gate that waits here is what the owner has to notice.
+        assert!(pin.blocks_gate().await.unwrap());
+        sweep.unwrap().release().await.unwrap();
+    }
+    assert!(!pin.blocks_gate().await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn admission_isolates_epoch_changes_and_borrower_cancellation() {
     let (_, layout) = fixture(&Arc::new(Requests::default()));
     let owner = OwnerAdmission::default();

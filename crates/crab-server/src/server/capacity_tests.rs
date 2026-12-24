@@ -33,6 +33,15 @@ async fn minimum_profile_bounds_read_retention_and_cpu_from_process_resources() 
 }
 
 #[test]
+fn transfer_slots_follow_local_memory() {
+    for (memory, expected) in [(1, 4), (4, 8), (16, 32), (256, 64)] {
+        let resources = local_resources(memory * GIB, 32 * GIB, 1024);
+        let report = CellCapacityReport::from_resources(resources).unwrap();
+        assert_eq!(report.transfer_slots(), expected);
+    }
+}
+
+#[test]
 fn dataset_projection_slots_follow_local_memory_and_cpu() {
     for (memory, jobs, expected) in [(1, 16, 1), (4, 16, 4), (4, 2, 2), (32, 16, 8)] {
         let mut resources = local_resources(memory * GIB, 32 * GIB, 1024);
@@ -76,7 +85,7 @@ fn cell_runtime_budget_admits_small_volumes_with_headroom() {
     for free_disk in [3 * GIB, 20_000_000_000] {
         let budget =
             CellRuntimeBudget::from_resources(local_resources(3 * GIB, free_disk, 10_000)).unwrap();
-        assert!(budget.local_disk().capacity() >= crate::git::receive::INITIAL_RECEIVE_RESERVATION);
+        assert!(budget.local_disk().capacity() >= MIN_LOCAL_DISK_BYTES);
         assert!(budget.disk_reserve_bytes >= GIB);
         assert_eq!(
             budget.local_disk().capacity() + budget.lfs_cache_bytes() + budget.disk_reserve_bytes,

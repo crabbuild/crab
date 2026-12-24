@@ -1,12 +1,15 @@
 use std::{
+    collections::BTreeSet,
+    io::{BufReader, BufWriter, Seek},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use axum::{
     Extension,
+    body::{BodyDataStream, Bytes},
     extract::{Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use crab_git::receive_wire;
@@ -16,8 +19,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::{
-    auth::Principal, cells::repository::suggestions::SuggestionVersion, repository::Repository,
-    server::Server,
+    auth::Principal,
+    cells::repository::suggestions::SuggestionVersion,
+    repository::Repository,
+    server::{Server, webhooks},
+    transfer_admission::GIT_WAIT,
 };
 
 pub(crate) mod batch;
@@ -27,6 +33,7 @@ mod fork_merge;
 mod fork_sync;
 mod publish;
 mod push_attribution;
+pub(crate) mod push_log;
 mod recent_pushes;
 pub(crate) use fork_sync::{merge_fork_head, synchronize_fork};
 pub(crate) use publish::file_command_committed;
@@ -34,16 +41,23 @@ pub(crate) use publish::repository_options;
 mod validate;
 
 const MAX_BODY: u64 = 8 * 1024 * 1024 * 1024;
+/// Git declares the length of pushes up to its own buffer of this size. They
+/// stay in memory, so an ordinary push creates no file.
+const MAX_BUFFERED_BODY: u64 = 1024 * 1024;
 /// Pack framing and per-object headers above a generated pack's object bytes.
 const GENERATED_PACK_OVERHEAD: u64 = 1024 * 1024;
-pub(crate) const INITIAL_RECEIVE_RESERVATION: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) const IMPORT_RECEIVE_INITIAL_RESERVATION: u64 = 64 * 1024 * 1024;
+/// First disk reservation of a push that does not declare its size. It doubles while the
+/// body arrives, so that many unfinished uploads cannot use up the disk budget.
+const STREAMED_RESERVATION: u64 = 16 * 1024 * 1024;
 pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(30 * 60);
+/// Longest pause within the body of a push. A client that stopped sending must not
+/// keep the place and the disk space that other pushes need.
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const MAX_POINTER_DEPENDENCIES: usize = 1024;
 pub(crate) const READ_ONLY_MIRROR: &str =
     "This repository is a read-only mirror; its branches and tags follow the upstream";
 const REF_UPDATE_BUDGET: Duration = Duration::from_secs(30);
-const CONTENT_TYPE: &str = "application/x-git-receive-pack-result";
 
 type Result<T> = std::result::Result<T, ReceiveError>;
 
@@ -73,6 +87,8 @@ pub(crate) enum ReceiveError {
     Staging(#[source] crate::local_disk::Error),
     #[error("receive body failed")]
     Body(#[from] axum::Error),
+    #[error("receive body stopped arriving")]
+    Stalled,
     #[error("receive temporary I/O failed")]
     Io(#[from] std::io::Error),
     #[error("receive worker failed")]
@@ -99,6 +115,10 @@ pub(crate) enum ReceiveError {
     BranchChanged,
     #[error("native push has a new predecessor for a previously committed request")]
     NativeRepeat(Box<publish::NativeRepeat>),
+    #[error("only a direct publication can decide this push")]
+    Direct,
+    #[error("refs moved that this push builds on")]
+    Moved(Option<BTreeSet<String>>),
     #[error("receive metadata failed")]
     Metadata(#[from] crab_metadata::error::MetadataError),
     #[error("receive storage failed")]
@@ -185,6 +205,9 @@ impl ReceiveError {
             if matches!(
                 error.downcast_ref::<crate::local_disk::Error>(),
                 Some(crate::local_disk::Error::Busy(_))
+            ) || matches!(
+                error.downcast_ref::<crab_remote_git::Error>(),
+                Some(crab_remote_git::Error::ResponseSpaceBusy)
             ) {
                 return Some((
                     StatusCode::TOO_MANY_REQUESTS,
@@ -381,7 +404,7 @@ async fn publish_generated_objects(
     content: Option<crab_remote::prepare::PreparedContent>,
 ) -> Result<()> {
     let cancel = publication.cancellation(&server.cancellation).child_token();
-    let permit = server.acquire_transfer(&cancel).await?;
+    let permit = server.acquire_receive(&cancel).await?;
     let worker_cancel = cancel.clone();
     let worker_server = Arc::clone(&server);
     let (send, result) = tokio::sync::oneshot::channel();
@@ -496,21 +519,18 @@ async fn publish_generated_objects(
                 let reserved = raw
                     .saturating_add(raw / 64)
                     .saturating_add(GENERATED_PACK_OVERHEAD);
-                let directory = worker_server
-                    .local_staging
-                    .create(reserved, &worker_cancel)
-                    .await?;
-                let path = directory.path().join("generated.pack");
-                let pack_path = path.clone();
+                let staging = &worker_server.local_staging;
+                let reservation = staging.reserve(reserved, &worker_cancel)?;
+                let file = staging.file().await?;
                 let packing_cancel = worker_cancel.clone();
-                tokio::task::spawn_blocking(move || {
-                    let output = std::io::BufWriter::new(std::fs::File::create(pack_path)?);
+                let (pack, size) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let output = BufWriter::new(file.as_file());
                     let inputs = objects
                         .iter()
                         .map(|(kind, data)| Ok((*kind, data.len() as u64, data.as_slice())));
                     let cancelled = || packing_cancel.is_cancelled();
                     if let Some(pack) = base_pack {
-                        let mut input = std::io::BufReader::new(std::fs::File::open(pack.path())?);
+                        let mut input = BufReader::new(std::fs::File::open(pack.path())?);
                         crab_git::pack_writer::append_objects(
                             output,
                             &mut input,
@@ -518,19 +538,23 @@ async fn publish_generated_objects(
                             inputs,
                             MAX_BODY,
                             cancelled,
-                        )
+                        )?;
                     } else {
-                        crab_git::pack_writer::write_pack(output, inputs, MAX_BODY, cancelled)
+                        crab_git::pack_writer::write_pack(output, inputs, MAX_BODY, cancelled)?;
                     }
+                    let mut pack = file.into_file();
+                    let size = pack.stream_position()?;
+                    pack.rewind()?;
+                    Ok((BufReader::new(pack), size))
                 })
                 .await??;
-                let file = tokio::task::spawn_blocking(move || std::fs::File::open(path)).await??;
+                staging.resize(&reservation, size)?;
                 publish::publish_pack(
                     &worker_server,
                     &principal,
                     &key,
-                    directory,
-                    std::io::BufReader::new(file),
+                    reservation,
+                    Box::new(pack),
                     update,
                     publish::PackPublication {
                         source_view,
@@ -605,18 +629,21 @@ impl IntoResponse for ReceiveError {
                 "Git transfers are busy; retry shortly",
             ),
             Self::Request(message) => (StatusCode::BAD_REQUEST, message),
-            Self::DefaultBranchChanged | Self::BranchChanged | Self::NativeRepeat(_) => {
-                (StatusCode::CONFLICT, "Repository changed; retry")
-            }
-            Self::PackWrite(crab_git::pack_writer::Error::Limit) => {
-                (StatusCode::PAYLOAD_TOO_LARGE, "Receive body exceeds 2 GiB")
-            }
+            Self::DefaultBranchChanged
+            | Self::BranchChanged
+            | Self::NativeRepeat(_)
+            | Self::Direct
+            | Self::Moved(_) => (StatusCode::CONFLICT, "Repository changed; retry"),
             Self::PackWrite(crab_git::pack_writer::Error::Cancelled) => (
                 StatusCode::REQUEST_TIMEOUT,
                 "Receive cancelled or timed out",
             ),
-            Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "Receive body exceeds 8 GiB"),
-            Self::Cancelled | Self::Staging(crate::local_disk::Error::Cancelled) => (
+            Self::TooLarge | Self::PackWrite(crab_git::pack_writer::Error::Limit) => {
+                (StatusCode::PAYLOAD_TOO_LARGE, "Receive body exceeds 8 GiB")
+            }
+            Self::Cancelled
+            | Self::Stalled
+            | Self::Staging(crate::local_disk::Error::Cancelled) => (
                 StatusCode::REQUEST_TIMEOUT,
                 "Receive cancelled or timed out",
             ),
@@ -654,7 +681,7 @@ fn target(
 }
 
 pub(crate) async fn advertise(
-    server: &Server,
+    server: &Arc<Server>,
     principal: &Principal,
     owner: &str,
     name: &str,
@@ -669,13 +696,19 @@ pub(crate) async fn advertise(
     if entry.mirror.is_some() {
         return Err(ReceiveError::RefRule(READ_ONLY_MIRROR));
     }
-    let _permit = super::acquire_discovery(server).await?;
+    let _permit = super::acquire_slot(server, &server.git_discovery).await?;
     if let Some(grant) = principal.import_grant()
         && !grant.active(server).await
     {
         return Err(ReceiveError::NotFound);
     }
-    let advertised = entry.advertised_refs().await?;
+    if publish::may_use_log(server, principal, &entry)
+        && let Some(owner) = principal.repository_owner()
+        && let Some(epoch) = owner.epoch_for(entry.id)
+    {
+        entry.push_log.expect_push(server, &entry, epoch);
+    }
+    let advertised = entry.advertised_refs(server).await?;
     let refs = Arc::unwrap_or_clone(advertised)
         .entries
         .into_iter()
@@ -733,12 +766,16 @@ pub(crate) async fn receive(
     }
     check_cancelled(&server.cancellation)?;
     let internal_import = principal.import_grant().is_some();
+    // Git declares the length of a small push. A streamed one can be any size.
+    let declared = http_body::Body::size_hint(request.body()).exact();
+    let spooled = declared.is_none_or(|size| size > MAX_BUFFERED_BODY);
     let cancel = server.cancellation.child_token();
-    let permit = server.acquire_git_transfer(&cancel).await?;
-    let _guard = cancel.clone().drop_guard();
+    let place = server.admit_push(spooled, &cancel).await?;
+    let guard = cancel.clone().drop_guard();
     let worker_cancel = cancel.clone();
     let worker_server = Arc::clone(&server);
     let (send, result) = tokio::sync::oneshot::channel();
+    let (waiting, received) = tokio::sync::oneshot::channel();
     let span = tracing::info_span!(
         "git_receive",
         receive_id = %uuid::Uuid::now_v7(),
@@ -747,47 +784,56 @@ pub(crate) async fn receive(
     // The tracker owns the worker even if the HTTP response future disappears.
     // Shutdown cancels and drains it before closing remote readers.
     let worker = async move {
-        let permit = permit;
+        let place = place;
         let work = async {
-            let mut reserved = if internal_import {
-                IMPORT_RECEIVE_INITIAL_RESERVATION
-            } else {
-                INITIAL_RECEIVE_RESERVATION
+            let mut reserved = match declared {
+                Some(size) if size > MAX_BODY => return Err(ReceiveError::TooLarge),
+                Some(size) => size,
+                None if internal_import => IMPORT_RECEIVE_INITIAL_RESERVATION,
+                None => STREAMED_RESERVATION,
             };
-            let directory = worker_server
-                .stage_upload(&entry, reserved, &worker_cancel)
+            let reservation = worker_server
+                .reserve_staging(&entry, reserved, GIT_WAIT, &worker_cancel)
                 .await?;
-            let path = directory.path().join("receive");
-            let mut file = tokio::fs::File::create(&path).await?;
+            let mut buffer = Vec::new();
+            let mut file = None;
+            if spooled {
+                let (created, path) = worker_server.local_staging.file().await?.into_parts();
+                file = Some((tokio::fs::File::from_std(created), path));
+            }
             let mut stream = request.into_body().into_data_stream();
             let mut body_hasher = blake3::Hasher::new_derive_key("crab http receive body v1");
             let started = Instant::now();
             let mut size = 0_u64;
-            loop {
-                let chunk = tokio::select! {
-                    () = worker_cancel.cancelled() => return Err(ReceiveError::Cancelled),
-                    chunk = stream.next() => chunk,
-                };
-                let Some(chunk) = chunk else {
-                    break;
-                };
-                let chunk = chunk?;
+            while let Some(chunk) = next_chunk(&mut stream, &worker_cancel).await? {
                 size = size
                     .checked_add(chunk.len() as u64)
                     .filter(|size| *size <= MAX_BODY)
                     .ok_or(ReceiveError::TooLarge)?;
                 if size > reserved {
                     reserved = size
-                        .saturating_add(crate::local_disk::RESERVATION_GROWTH)
+                        .saturating_add(size.min(crate::local_disk::RESERVATION_GROWTH))
                         .min(MAX_BODY);
-                    worker_server.resize_upload(&directory, reserved).await?;
+                    worker_server
+                        .resize_upload(&reservation, reserved, &worker_cancel)
+                        .await?;
                 }
                 body_hasher.update(&chunk);
-                file.write_all(&chunk).await?;
+                match &mut file {
+                    Some((file, _)) => file.write_all(&chunk).await?,
+                    None => buffer.extend_from_slice(&chunk),
+                }
             }
-            file.flush().await?;
-            drop(file);
-            worker_server.resize_upload(&directory, size).await?;
+            let body = match file {
+                Some((mut file, path)) => {
+                    file.flush().await?;
+                    publish::Body::File(path)
+                }
+                None => publish::Body::Memory(buffer.into()),
+            };
+            worker_server
+                .resize_upload(&reservation, size, &worker_cancel)
+                .await?;
             tracing::info!(
                 phase = "body",
                 bytes = size,
@@ -798,9 +844,10 @@ pub(crate) async fn receive(
                 &worker_server,
                 &principal,
                 &(owner, name),
-                directory,
-                *body_hasher.finalize().as_bytes(),
+                reservation,
+                (body, *body_hasher.finalize().as_bytes()),
                 internal_import,
+                waiting,
                 &worker_cancel,
             )
             .await
@@ -813,22 +860,54 @@ pub(crate) async fn receive(
                 work.await
             }
         };
-        let reusable = completed.is_ok() && !worker_cancel.is_cancelled();
-        let sent = send.send(completed);
-        if reusable && sent.is_ok() {
-            permit.finish_receive();
-        } else {
-            if let Err(Err(error)) = sent {
-                tracing::error!(error = ?error, "disconnected Git receive failed");
+        let completed = match completed {
+            Err(error) => {
+                let confirmed = fence::confirm_owner(&worker_server, &principal).await;
+                Err(confirmed.err().unwrap_or(error))
             }
-            permit.release().await;
+            report => report,
+        };
+        // Free the place before the client can send its next push.
+        drop(place);
+        // The reply may have started before this push committed, or its client
+        // may be gone, so no response can wake the webhook sender for it.
+        if completed.is_ok() {
+            webhooks::wake(&worker_server, &entry);
+        }
+        if let Err(Err(error)) = send.send(completed) {
+            tracing::error!(error = ?error, "disconnected Git receive failed");
         }
     };
     server.receives.spawn(worker.instrument(span));
-    let bytes = result
-        .await
-        .map_err(|_| ReceiveError::Request("Receive worker stopped"))??;
-    Ok(([("content-type", CONTENT_TYPE)], bytes).into_response())
+    let headers = HeaderMap::from_iter([(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-git-receive-pack-result"),
+    )]);
+    let completed = headers.clone();
+    let work = async move {
+        // Dropping an unfinished reply cancels its push.
+        let _guard = guard;
+        match result.await {
+            Ok(Ok(report)) => (completed, report).into_response(),
+            Ok(Err(error)) => error.into_response(),
+            Err(_) => ReceiveError::Request("Receive worker stopped").into_response(),
+        }
+    };
+    let waiting = async { received.await.is_ok() };
+    Ok(super::keepalive::reply(work, waiting, super::keepalive::DATA, headers).await)
+}
+
+async fn next_chunk(
+    body: &mut BodyDataStream,
+    cancel: &CancellationToken,
+) -> Result<Option<Bytes>> {
+    tokio::select! {
+        () = cancel.cancelled() => Err(ReceiveError::Cancelled),
+        chunk = tokio::time::timeout(BODY_IDLE_TIMEOUT, body.next()) => {
+            let chunk = chunk.map_err(|_| ReceiveError::Stalled)?;
+            Ok(chunk.transpose()?)
+        }
+    }
 }
 
 fn check_cancelled(cancel: &CancellationToken) -> Result<()> {
@@ -1117,7 +1196,7 @@ async fn publish_ref(
         RefPublication::DefaultBranch { .. } => &server.cancellation,
     }
     .child_token();
-    let permit = server.acquire_transfer(&cancel).await?;
+    let permit = server.acquire_receive(&cancel).await?;
     let worker_cancel = cancel.clone();
     let worker_server = Arc::clone(&server);
     let (send, result) = tokio::sync::oneshot::channel();

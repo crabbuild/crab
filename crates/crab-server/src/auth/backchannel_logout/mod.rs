@@ -77,11 +77,16 @@ pub(crate) async fn backchannel_logout(
     if auth.config.provider != AuthProvider::Oidc {
         return invalid();
     }
-    let Ok(_permit) = auth.logout_admission.try_acquire() else {
+    let Ok(permit) = auth.logout_admission.try_acquire() else {
         return invalid();
     };
-    match process(auth, &token).await {
-        Ok(()) => StatusCode::OK.into_response(),
+    let result = process(auth, &token).await;
+    drop(permit);
+    match result {
+        Ok(()) => {
+            super::state::revocation_settled().await;
+            StatusCode::OK.into_response()
+        }
         Err(AuthError::LegacyLogoutUncertain) => AuthError::LegacyLogoutUncertain.into_response(),
         Err(error) => {
             let category = match error {

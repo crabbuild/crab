@@ -71,11 +71,8 @@ async fn a_waiting_projection_leaves_payload_capacity_available() {
 async fn cached_projection_slots_expire_without_new_requests() {
     let server = Server::for_test(
         std::collections::BTreeMap::<(String, String), Repository>::new().into(),
-        transfer_admission::TransferAdmission::new(
-            Store::new(Arc::new(object_store::memory::InMemory::new())),
-            "projection-test".into(),
-            1,
-        ),
+        Store::new(Arc::new(object_store::memory::InMemory::new())),
+        1,
     );
     let cache = ProjectionReuse::default();
     let mut key = ProjectionKey {

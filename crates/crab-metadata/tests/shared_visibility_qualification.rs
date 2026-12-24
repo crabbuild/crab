@@ -109,6 +109,7 @@ fn retained_git_repository_shared_codec_round_trip() {
             replaces: true,
             added,
             removed: GitVisibilityObjects::default(),
+            borrows: false,
         };
         assert!(edits.insert(name, edit).is_none());
     }
@@ -320,7 +321,7 @@ async fn retained_git_repository_shared_point_reads_stay_bounded() {
 async fn retained_git_repository_shared_reconciliation_stays_bounded() {
     use crab_metadata::capsule_protocol::{
         CapsulePointer, CapsuleRun, CapturedVisibility, VisibilityReconciliation,
-        apply_control_refs, load_capsule_run_git_control, order_ref_controls,
+        load_capsule_run_git_control, order_ref_controls,
     };
     use crab_metadata::git_visibility::GitVisibilityIndex;
     use crab_storage::{Store, StoreLayout};
@@ -400,11 +401,9 @@ async fn retained_git_repository_shared_reconciliation_stays_bounded() {
     assert_eq!(controls.len(), 1);
     let initial =
         GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new()).unwrap();
-    let mut captured = VisibilityReconciliation::Paged(Box::new(CapturedVisibility::new(
-        layout.store().clone(),
-        initial,
-        std::iter::empty(),
-    )));
+    let captured =
+        CapturedVisibility::new(layout.store().clone(), initial, &BTreeMap::new()).unwrap();
+    let mut captured = VisibilityReconciliation::Paged(Arc::new(captured));
     let pending = controls
         .into_iter()
         .map(|control| (control.transaction_id().to_owned(), control))
@@ -413,9 +412,10 @@ async fn retained_git_repository_shared_reconciliation_stays_bounded() {
     let budget = encoded.len() as u64 * 2;
     limit.store(budget, Ordering::Relaxed);
     let started = Instant::now();
+    let mut refs = BTreeMap::new();
     let ordered = order_ref_controls(
-        &BTreeMap::new(),
-        &BTreeMap::new(),
+        &mut refs,
+        &mut BTreeMap::new(),
         &mut captured,
         &BTreeMap::new(),
         pending,
@@ -423,11 +423,6 @@ async fn retained_git_repository_shared_reconciliation_stays_bounded() {
     .await
     .unwrap();
     assert_eq!(ordered.len(), 1);
-    let mut refs = BTreeMap::new();
-    let mut peeled = BTreeMap::new();
-    for control in ordered {
-        apply_control_refs(&control, &mut refs, &mut peeled).unwrap();
-    }
     assert_eq!(refs, expected);
     let read = observed.load(Ordering::Relaxed);
     assert!(read <= budget);

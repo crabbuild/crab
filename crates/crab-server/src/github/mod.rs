@@ -9,7 +9,7 @@
 mod collaboration;
 mod discovery;
 mod graphql;
-mod ids;
+pub(crate) mod ids;
 mod native;
 mod objects;
 mod planning;
@@ -26,7 +26,7 @@ use axum::{
     Extension, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
@@ -34,13 +34,14 @@ use axum::{
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use ids::NodeId;
 use native::Outcome;
 pub(crate) use native::{Dispatch, Failure, Native};
 
 use crate::{
     auth::Principal,
     cells::{Address, directory::IdentityKey},
-    server::Server,
+    server::{Server, http::owner},
 };
 
 /// The GitHub Enterprise Server release whose API this surface follows.
@@ -50,6 +51,15 @@ pub(crate) const COMPATIBLE_VERSION: &str = "3.17.0";
 
 const DOCUMENTATION: &str = "https://docs.github.com/rest";
 const MAX_GRAPHQL_BODY_BYTES: usize = 512 * 1024;
+/// Inputs that name the repository or discussion of a mutation.
+const MUTATION_TARGETS: [&str; 6] = [
+    "repositoryId",
+    "pullRequestId",
+    "issueId",
+    "subjectId",
+    "labelableId",
+    "id",
+];
 
 static SCHEMA: LazyLock<Result<graphql::Schema, String>> = LazyLock::new(|| {
     graphql::Schema::parse(include_str!("schema.graphql")).map_err(|error| error.to_string())
@@ -266,11 +276,40 @@ struct GraphqlBody {
     variables: Option<Map<String, Value>>,
 }
 
+/// The repository that a GraphQL request reads or changes.
+///
+/// GitHub names it in the request body, so the shared boundary cannot route by it.
+fn target(server: &Server, request: &graphql::Request) -> Option<Uuid> {
+    // Looking for the owner of an ID creates its Cell, so pass on known ones only.
+    let node = |id: graphql::Argument<'_>| {
+        let id = NodeId::decode(id.text()?)?.repository()?;
+        Some(server.repositories.by_id(id)?.id)
+    };
+    graphql::find_root(request, |field| match field.name {
+        "repository" => {
+            let text = |name| Some(field.argument(name)?.text()?.to_owned());
+            let repository = server.repositories.get(&(text("owner")?, text("name")?))?;
+            Some(repository.id)
+        }
+        "node" => node(field.argument("id")?),
+        "nodes" => {
+            let ids = field.argument("ids")?.items(objects::MAX_PAGE);
+            ids.into_iter().find_map(node)
+        }
+        _ => {
+            let input = field.argument("input")?;
+            MUTATION_TARGETS
+                .iter()
+                .find_map(|key| node(input.field(key)?))
+        }
+    })
+}
+
 async fn graphql(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Extension(dispatch): Extension<Dispatch>,
-    headers: HeaderMap,
+    parts: Parts,
     body: Bytes,
 ) -> Response {
     // GitHub's GraphQL API serves authenticated requests only.
@@ -287,19 +326,32 @@ async fn graphql(
             return error(StatusCode::INTERNAL_SERVER_ERROR, "GraphQL is unavailable");
         }
     };
-    let Ok(body) = serde_json::from_slice::<GraphqlBody>(&body) else {
+    let Ok(input) = serde_json::from_slice::<GraphqlBody>(&body) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"errors":[{"message":"Problems parsing JSON"}]})),
         )
             .into_response();
     };
-    let context = Context::new(server, principal, &dispatch, &headers);
     let request = graphql::Request {
-        query: body.query,
-        operation_name: body.operation_name.filter(|name| !name.is_empty()),
-        variables: body.variables.unwrap_or_default(),
+        query: input.query,
+        operation_name: input.operation_name.filter(|name| !name.is_empty()),
+        variables: input.variables.unwrap_or_default(),
     };
+    // Only the owner shows a push at once, and only the owner may publish.
+    let target = target(&server, &request);
+    let http = Request::from_parts(parts, body.into());
+    if target.is_none() && owner::is_forwarded(&http) {
+        // This replica has not loaded the repository yet.
+        return unavailable().into_response();
+    }
+    let http = match owner::dispatch(&server, http, target, owner::Surface::Public).await {
+        owner::Dispatch::Local(http) => http,
+        owner::Dispatch::Response(response) => return response,
+    };
+    let owner = http.extensions().get::<Arc<owner::Admission>>().cloned();
+    let principal = principal.with_repository_owner(owner);
+    let context = Context::new(server, principal, &dispatch, http.headers());
     Json(
         graphql::execute(
             schema,

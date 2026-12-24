@@ -15,6 +15,7 @@ use crate::validation::{validate_content_hash, validate_sha1};
 mod catalog;
 use super::RefHeadCache;
 use super::ref_head::cache::{MAX_CACHE_BYTES, RefHeadCachePointer};
+use super::shared::Shared;
 pub use catalog::CatalogInput;
 pub use catalog::CheckpointCatalog;
 use catalog::PreparedCatalog;
@@ -24,6 +25,8 @@ pub use catalog::{fold_checkpoint_catalog, merge_checkpoint_catalogs};
 mod visibility_pages;
 #[cfg(feature = "storage")]
 pub use visibility_pages::LayeredVisibilityReader;
+#[cfg(feature = "storage")]
+pub(crate) use visibility_pages::RecordedStep;
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"CRBCKP01";
 pub(super) const CHECKPOINT_VERSION: u32 = 1;
@@ -189,6 +192,18 @@ impl LayeredVisibilitySnapshot {
     #[must_use]
     pub fn member_admission(&self) -> Option<&[LayeredObjectMember]> {
         self.member_admission.as_deref()
+    }
+
+    /// List one ref closure in dictionary order, which is ascending.
+    #[cfg(feature = "storage")]
+    fn objects_in_ref(&self, name: &str) -> Option<Vec<GitVisibilityOid>> {
+        self.refs.get(name).map(|closure| {
+            closure
+                .positions()
+                .into_iter()
+                .filter_map(|position| self.objects.get(position as usize).copied())
+                .collect()
+        })
     }
 
     fn retained_bytes(&self) -> usize {
@@ -586,9 +601,16 @@ impl PackRange {
 }
 
 /// Immutable Git pack and sidecar evidence inside one physical source.
+///
+/// Copies share one record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PackMemberDescriptor(Shared<PackMemberRecord>);
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Clone))]
 #[serde(deny_unknown_fields)]
-pub struct PackMemberDescriptor {
+struct PackMemberRecord {
     pack: PackRange,
     index: PackRange,
     reverse_index: PackRange,
@@ -609,7 +631,7 @@ impl PackMemberDescriptor {
         object_count: u64,
         external_delta_bases: Vec<String>,
     ) -> Result<Self> {
-        let descriptor = Self {
+        let descriptor = Self(Shared::new(PackMemberRecord {
             pack,
             index,
             reverse_index,
@@ -617,7 +639,7 @@ impl PackMemberDescriptor {
             git_checksum: git_checksum.into(),
             object_count,
             external_delta_bases,
-        };
+        }));
         descriptor.validate(u64::MAX, 0)?;
         Ok(descriptor)
     }
@@ -643,75 +665,85 @@ impl PackMemberDescriptor {
 
     /// Return the pack body range.
     #[must_use]
-    pub const fn pack(&self) -> &PackRange {
-        &self.pack
+    pub fn pack(&self) -> &PackRange {
+        &self.0.pack
     }
 
     /// Return the index range.
     #[must_use]
-    pub const fn index(&self) -> &PackRange {
-        &self.index
+    pub fn index(&self) -> &PackRange {
+        &self.0.index
     }
 
     /// Return the reverse-index range.
     #[must_use]
-    pub const fn reverse_index(&self) -> &PackRange {
-        &self.reverse_index
+    pub fn reverse_index(&self) -> &PackRange {
+        &self.0.reverse_index
     }
 
     /// Return the object-locator range.
     #[must_use]
-    pub const fn locator(&self) -> &PackRange {
-        &self.locator
+    pub fn locator(&self) -> &PackRange {
+        &self.0.locator
     }
 
     /// Return the Git pack checksum.
     #[must_use]
     pub fn git_checksum(&self) -> &str {
-        &self.git_checksum
+        &self.0.git_checksum
     }
 
     /// Return the number of objects proven by the index.
     #[must_use]
-    pub const fn object_count(&self) -> u64 {
-        self.object_count
+    pub fn object_count(&self) -> u64 {
+        self.0.object_count
     }
 
     /// Return external `REF_DELTA` bases required by this member.
     #[must_use]
     pub fn external_delta_bases(&self) -> &[String] {
-        &self.external_delta_bases
+        &self.0.external_delta_bases
     }
 
     /// Compare all content commitments and Git evidence independently of physical offsets.
     #[must_use]
     pub fn has_same_content(&self, other: &Self) -> bool {
-        self.git_checksum == other.git_checksum
-            && self.object_count == other.object_count
-            && self.external_delta_bases == other.external_delta_bases
-            && [&self.pack, &self.index, &self.reverse_index, &self.locator]
-                .into_iter()
-                .zip([
-                    &other.pack,
-                    &other.index,
-                    &other.reverse_index,
-                    &other.locator,
-                ])
-                .all(|(left, right)| left.length == right.length && left.blake3 == right.blake3)
+        self.0.git_checksum == other.0.git_checksum
+            && self.0.object_count == other.0.object_count
+            && self.0.external_delta_bases == other.0.external_delta_bases
+            && [
+                &self.0.pack,
+                &self.0.index,
+                &self.0.reverse_index,
+                &self.0.locator,
+            ]
+            .into_iter()
+            .zip([
+                &other.0.pack,
+                &other.0.index,
+                &other.0.reverse_index,
+                &other.0.locator,
+            ])
+            .all(|(left, right)| left.length == right.length && left.blake3 == right.blake3)
     }
 
     fn validate(&self, source_size: u64, control_offset: u64) -> Result<()> {
         validate_sha1(
-            &self.git_checksum,
+            &self.0.git_checksum,
             "pack member Git checksum",
             "capsule-protocol layered pack",
         )?;
-        let dependency_count = u64::try_from(self.external_delta_bases.len())
+        let dependency_count = u64::try_from(self.0.external_delta_bases.len())
             .map_err(|_| corrupt("pack member dependency count cannot be represented"))?;
-        if self.object_count == 0 || dependency_count > self.object_count {
+        if self.0.object_count == 0 || dependency_count > self.0.object_count {
             return Err(corrupt("pack member object or dependency count is invalid"));
         }
-        let ranges = [&self.pack, &self.index, &self.reverse_index, &self.locator];
+        let ranges = [
+            &self.0.pack,
+            &self.0.index,
+            &self.0.reverse_index,
+            &self.0.locator,
+        ];
         let mut previous_end = 0_u64;
         for range in ranges {
             validate_content_hash(
@@ -726,7 +758,7 @@ impl PackMemberDescriptor {
             }
             previous_end = end;
         }
-        for base in &self.external_delta_bases {
+        for base in &self.0.external_delta_bases {
             validate_sha1(
                 base,
                 "pack member external delta base",
@@ -737,10 +769,15 @@ impl PackMemberDescriptor {
     }
 }
 
-/// One physical immutable source in a layered checkpoint.
+/// One physical immutable source in a layered checkpoint. Copies share one record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PackSourceDescriptor(Shared<PackSourceRecord>);
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Clone))]
 #[serde(deny_unknown_fields)]
-pub struct PackSourceDescriptor {
+struct PackSourceRecord {
     kind: PackSourceKind,
     object_hash: String,
     object_size: u64,
@@ -761,7 +798,7 @@ impl PackSourceDescriptor {
         control_hash: impl Into<String>,
         members: Vec<PackMemberDescriptor>,
     ) -> Result<Self> {
-        let descriptor = Self {
+        let descriptor = Self(Shared::new(PackSourceRecord {
             kind,
             object_hash: object_hash.into(),
             object_size,
@@ -769,7 +806,7 @@ impl PackSourceDescriptor {
             control_size,
             control_hash: control_hash.into(),
             members,
-        };
+        }));
         descriptor.validate()?;
         Ok(descriptor)
     }
@@ -789,49 +826,49 @@ impl PackSourceDescriptor {
 
     /// Return the source kind.
     #[must_use]
-    pub const fn kind(&self) -> PackSourceKind {
-        self.kind
+    pub fn kind(&self) -> PackSourceKind {
+        self.0.kind
     }
 
     /// Return the immutable source object hash.
     #[must_use]
     pub fn object_hash(&self) -> &str {
-        &self.object_hash
+        &self.0.object_hash
     }
 
     /// Return the immutable source object size.
     #[must_use]
-    pub const fn object_size(&self) -> u64 {
-        self.object_size
+    pub fn object_size(&self) -> u64 {
+        self.0.object_size
     }
 
     /// Return the source control offset.
     #[must_use]
-    pub const fn control_offset(&self) -> u64 {
-        self.control_offset
+    pub fn control_offset(&self) -> u64 {
+        self.0.control_offset
     }
 
     /// Return the source control size.
     #[must_use]
-    pub const fn control_size(&self) -> u64 {
-        self.control_size
+    pub fn control_size(&self) -> u64 {
+        self.0.control_size
     }
 
     /// Return the control suffix commitment.
     #[must_use]
     pub fn control_hash(&self) -> &str {
-        &self.control_hash
+        &self.0.control_hash
     }
 
     /// Return every authenticated pack member in source order.
     #[must_use]
     pub fn members(&self) -> &[PackMemberDescriptor] {
-        &self.members
+        &self.0.members
     }
 
     /// Return the aggregate compressed member bytes.
     pub fn compressed_bytes(&self) -> Result<u64> {
-        self.members.iter().try_fold(0_u64, |total, member| {
+        self.0.members.iter().try_fold(0_u64, |total, member| {
             total
                 .checked_add(member.pack().length())
                 .ok_or_else(|| corrupt("pack source byte count overflowed"))
@@ -840,7 +877,7 @@ impl PackSourceDescriptor {
 
     /// Return the aggregate object count.
     pub fn object_count(&self) -> Result<u64> {
-        self.members.iter().try_fold(0_u64, |total, member| {
+        self.0.members.iter().try_fold(0_u64, |total, member| {
             total
                 .checked_add(member.object_count())
                 .ok_or_else(|| corrupt("pack source object count overflowed"))
@@ -849,28 +886,28 @@ impl PackSourceDescriptor {
 
     fn validate(&self) -> Result<()> {
         validate_content_hash(
-            &self.object_hash,
+            &self.0.object_hash,
             "pack source object hash",
             "capsule-protocol layered pack",
         )?;
         validate_content_hash(
-            &self.control_hash,
+            &self.0.control_hash,
             "pack source control hash",
             "capsule-protocol layered pack",
         )?;
-        if self.object_size == 0
-            || self.control_size == 0
-            || self.members.is_empty()
-            || self.members.len() > MAX_SOURCE_MEMBERS
-            || self.control_offset >= self.object_size
-            || self.control_offset.checked_add(self.control_size) != Some(self.object_size)
+        if self.0.object_size == 0
+            || self.0.control_size == 0
+            || self.0.members.is_empty()
+            || self.0.members.len() > MAX_SOURCE_MEMBERS
+            || self.0.control_offset >= self.0.object_size
+            || self.0.control_offset.checked_add(self.0.control_size) != Some(self.0.object_size)
         {
             return Err(corrupt("pack source bounds or member count are invalid"));
         }
         let mut previous_member_end = 0_u64;
         let mut members_by_hash = BTreeMap::<&str, &PackMemberDescriptor>::new();
-        for member in &self.members {
-            member.validate(self.object_size, 0)?;
+        for member in &self.0.members {
+            member.validate(self.0.object_size, 0)?;
             let ranges = [
                 member.pack(),
                 member.index(),
@@ -882,7 +919,7 @@ impl PackSourceDescriptor {
             }
             if ranges
                 .iter()
-                .any(|range| range.end().is_ok_and(|end| end > self.control_offset))
+                .any(|range| range.end().is_ok_and(|end| end > self.0.control_offset))
             {
                 return Err(corrupt("pack member overlaps its control suffix"));
             }
@@ -913,23 +950,23 @@ pub fn source_catalog_digest(sources: &[PackSourceDescriptor]) -> Result<String>
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"crab.v2.layered-source-catalog.v1\0");
     for source in sources {
-        hasher.update(match source.kind {
+        hasher.update(match source.kind() {
             PackSourceKind::CapsuleRun => b"run\0" as &[u8],
             PackSourceKind::PackLayer => b"layer\0",
         });
         hash_text(&mut hasher, source.object_hash());
-        hasher.update(&source.object_size.to_be_bytes());
-        hasher.update(&source.control_offset.to_be_bytes());
-        hasher.update(&source.control_size.to_be_bytes());
+        hasher.update(&source.object_size().to_be_bytes());
+        hasher.update(&source.control_offset().to_be_bytes());
+        hasher.update(&source.control_size().to_be_bytes());
         hash_text(&mut hasher, source.control_hash());
-        for member in &source.members {
+        for member in source.members() {
             hash_range(&mut hasher, member.pack());
             hash_range(&mut hasher, member.index());
             hash_range(&mut hasher, member.reverse_index());
             hash_range(&mut hasher, member.locator());
             hash_text(&mut hasher, member.git_checksum());
-            hasher.update(&member.object_count.to_be_bytes());
-            for base in &member.external_delta_bases {
+            hasher.update(&member.object_count().to_be_bytes());
+            for base in member.external_delta_bases() {
                 hash_text(&mut hasher, base);
             }
             hasher.update(&[0xff]);
@@ -1588,7 +1625,7 @@ impl LayeredCheckpoint {
         self.footer.sources.iter().try_fold(0_u32, |total, source| {
             total
                 .checked_add(
-                    u32::try_from(source.members.len())
+                    u32::try_from(source.members().len())
                         .map_err(|_| corrupt("layered checkpoint pack member count overflowed"))?,
                 )
                 .ok_or_else(|| corrupt("layered checkpoint pack member count overflowed"))
@@ -1936,7 +1973,7 @@ fn validate_checkpoint_footer(
     validate_source_inventory(&footer.sources)?;
     for source in &footer.sources {
         source.validate()?;
-        if source.object_size == 0 {
+        if source.object_size() == 0 {
             return Err(corrupt("layered checkpoint source size is invalid"));
         }
     }

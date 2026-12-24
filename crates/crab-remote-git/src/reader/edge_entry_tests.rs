@@ -210,26 +210,27 @@ async fn layered_git_reads_verify_final_oid_before_accepting_edge_bytes() {
             .unwrap(),
         );
         let reader = Arc::new(
-            RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+            RemoteGitReader::new(
                 store,
                 layout.repo_prefix(),
-                [GitPackInventoryEntry {
-                    pack_id,
-                    pack_size,
-                    object_count: 2,
-                }],
-                SnapshotLookupSources::default()
-                    .with_inline_locators(HashMap::from([
-                        (
-                            base_oid.as_bytes().try_into().unwrap(),
-                            locate(base_offset, &base_entry),
-                        ),
-                        (
-                            oid.as_bytes().try_into().unwrap(),
-                            locate(entry_offset, &valid),
-                        ),
-                    ]))
-                    .with_pack_sources(HashMap::from([(pack_id, source.clone())])),
+                PackInventory::of(
+                    [GitPackInventoryEntry {
+                        pack_id,
+                        pack_size,
+                        object_count: 2,
+                    }],
+                    HashMap::from([(pack_id, source.clone())]),
+                ),
+                SnapshotLookupSources::default().with_inline_locators(HashMap::from([
+                    (
+                        base_oid.as_bytes().try_into().unwrap(),
+                        locate(base_offset, &base_entry),
+                    ),
+                    (
+                        oid.as_bytes().try_into().unwrap(),
+                        locate(entry_offset, &valid),
+                    ),
+                ])),
                 ReaderLimits::default(),
                 runtime.clone(),
                 RepositoryIdentity::new("provider", "repository", 1).unwrap(),

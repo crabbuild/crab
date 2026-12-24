@@ -1,18 +1,72 @@
 use std::sync::atomic::AtomicBool;
 
+use proptest::prelude::*;
+
 use crate::incoming_pack::{IncomingPack, PreparedPack, ReceiveLimits};
 
 use super::*;
 
-fn source(pack: &PreparedPack) -> RepackSource {
+fn source(pack: &PreparedPack, directory: &Path) -> RepackSource {
+    let path = pack.write_files(directory);
     RepackSource {
         canonical_id: pack.content_hash().to_hex().to_string(),
-        path: pack.pack_path().to_owned(),
-        index_path: pack.index_path().to_owned(),
-        reverse_index_path: pack.reverse_path().to_owned(),
+        index_path: path.with_extension("idx"),
+        reverse_index_path: path.with_extension("rev"),
+        path,
         size: pack.size(),
         object_count: u64::from(pack.object_count()),
         verified_identity: None,
+    }
+}
+
+/// Lists of objects. A delta tells how many places before it its base stands.
+fn closed_sources() -> impl Strategy<Value = Vec<Vec<(u8, Option<usize>)>>> {
+    let base = prop::option::weighted(0.95, 0..3_usize);
+    prop::collection::vec(prop::collection::vec((0..60_u8, base), 1..20), 1..12)
+}
+
+proptest! {
+    #[test]
+    fn a_union_chains_few_deltas_and_every_chain_ends(sources in closed_sources()) {
+        let mut unions = [Union::default(), Union::default()];
+        let mut stored = HashMap::new();
+        // The length of the shortest chain that a single source has for an object.
+        let mut alone = HashMap::new();
+        for (source, objects) in sources.iter().enumerate() {
+            let mut before = Vec::<(ObjectId, u32)>::new();
+            for (object, back) in objects {
+                let oid = ObjectId::from([*object; 20]);
+                if before.iter().any(|(other, _)| *other == oid) {
+                    continue;
+                }
+                let base = back.and_then(|back| before.iter().rev().nth(back)).copied();
+                let depth = base.map_or(0, |(_, depth)| depth + 1);
+                let base = base.map(|(base, _)| base);
+                for union in &mut unions {
+                    union.add(oid, Encoding { source, base });
+                }
+                stored.insert((source, oid), base);
+                let shortest = alone.entry(oid).or_insert(depth);
+                *shortest = depth.min(*shortest);
+                before.push((oid, depth));
+            }
+        }
+        let [union, same] = unions;
+        let later = union.later_sources().expect("closed sources have no cycles");
+        prop_assert_eq!(&later, &same.later_sources().unwrap());
+        for (oid, depth) in alone {
+            let mut chain = 0;
+            let mut current = oid;
+            loop {
+                let source = later.get(&current).unwrap_or(&union.first[&current].source);
+                let Some(base) = stored[&(*source, current)] else {
+                    break;
+                };
+                chain += 1;
+                prop_assert!(chain <= depth.max(UNION_DEPTH), "{oid} has a longer chain");
+                current = base;
+            }
+        }
     }
 }
 
@@ -42,7 +96,7 @@ fn overlapping_union_checks_crc_even_for_discarded_entries() {
         .unwrap()
         .unwrap()
     });
-    let sources = packs.each_ref().map(source);
+    let sources = packs.each_ref().map(|pack| source(pack, root.path()));
     let locations = PackLocationIter::open(
         &sources[1].index_path,
         &sources[1].reverse_index_path,
@@ -60,7 +114,8 @@ fn overlapping_union_checks_crc_even_for_discarded_entries() {
     let checksum = Sha1::digest(&index[..checksum_start]);
     index[checksum_start..].copy_from_slice(&checksum);
     std::fs::write(&sources[1].index_path, index).unwrap();
-    let error = crate::repack::concatenate_complete_pack_inventory(&sources).unwrap_err();
+    let error =
+        crate::repack::concatenate_complete_pack_inventory(&sources, root.path()).unwrap_err();
     assert!(matches!(
         error,
         RepackError::SourceIntegrity { pack_id, reason }

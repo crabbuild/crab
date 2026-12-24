@@ -290,6 +290,7 @@ pub(crate) async fn serve(
         )
             .into_response()
     } else {
+        server.catch_up(&entry).await?;
         stored_content(
             &server,
             &principal,

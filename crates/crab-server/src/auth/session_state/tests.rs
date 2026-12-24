@@ -30,8 +30,9 @@ async fn failed_visits_share_the_session_budget_across_prefixes_and_resume_at_th
     h.close().await;
 }
 
-fn child(session: Arc<Session>) -> Arc<GitToken> {
+fn child(key: Key, session: Arc<Session>) -> Arc<GitToken> {
     Arc::new(GitToken {
+        key,
         repository_id: Uuid::new_v4(),
         session,
         owner: "team".into(),
@@ -70,7 +71,7 @@ async fn empty_git_fence_and_issued_attachment_are_ordered_by_actual_provider_ca
             let (finished, attached) = tokio::sync::oneshot::channel();
             let original = async {
                 let result = auth
-                    .store_git_token(token_key, child(session.clone()))
+                    .store_git_token(child(token_key, session.clone()))
                     .await;
                 if attach_first {
                     finished.send(()).unwrap();
@@ -176,7 +177,7 @@ async fn session_and_git_negative_slots_remain_available_during_audit_outage() {
     let session = active_session(key("audit-outage"));
     auth.store_session(session.clone()).await.unwrap();
     assert!(matches!(
-        auth.store_git_token(key("blocked"), child(session.clone()))
+        auth.store_git_token(child(key("blocked"), session.clone()))
             .await,
         Err(AuthError::AuditPending)
     ));
@@ -270,7 +271,7 @@ async fn legacy_preparation_copies_only_the_old_authorizing_parent_inventory() {
     let marker = auth.state.marker(&path).await.unwrap().0;
     assert!(marker.outbox.is_empty());
     assert_eq!(marker.children.len(), 1);
-    auth.store_git_token(key("new-issue-after-preparation"), child(session))
+    auth.store_git_token(child(key("new-issue-after-preparation"), session))
         .await
         .unwrap();
     let issued = auth.state.marker(&path).await.unwrap().0;
@@ -501,7 +502,7 @@ async fn git_loader_cannot_register_an_old_marker_after_local_batch_revocation()
     auth.store_session(session.clone()).await.unwrap();
     drain_account_audit(&auth).await;
     let token_key = key("late-git-child");
-    auth.store_git_token(token_key, child(session.clone()))
+    auth.store_git_token(child(token_key, session.clone()))
         .await
         .unwrap();
     let marker_path = auth.state.identity_session_path(
@@ -540,16 +541,20 @@ async fn full_git_cache_never_returns_an_untracked_grant_and_reclaims_unused_ent
     auth.store_session(session.clone()).await.unwrap();
     drain_account_audit(&auth).await;
     let token_key = key("bounded-git-child");
-    auth.store_git_token(token_key, child(session.clone()))
+    auth.store_git_token(child(token_key, session.clone()))
         .await
         .unwrap();
-    let retained: Vec<_> = (0..4096).map(|_| child(session.clone())).collect();
+    let retained: Vec<_> = (0..4096).map(|_| child([0; 32], session.clone())).collect();
     {
         let mut cache = auth.git_tokens.lock().await;
         for (index, token) in retained.iter().enumerate() {
+            let checked = crate::auth::state::Checked {
+                value: token.clone(),
+                started: std::time::Instant::now(),
+            };
             cache
                 .entries
-                .insert(key(&format!("pinned-cache-{index}")), token.clone());
+                .insert(key(&format!("pinned-cache-{index}")), checked);
         }
     }
     assert!(auth.load_git_token(token_key).await.is_none());
@@ -564,12 +569,14 @@ async fn full_git_cache_never_returns_an_untracked_grant_and_reclaims_unused_ent
     drop(retained);
     let tracked = auth.load_git_token(token_key).await.unwrap();
     assert!(Arc::ptr_eq(
-        auth.git_tokens
+        &auth
+            .git_tokens
             .lock()
             .await
             .entries
             .get(&token_key)
-            .unwrap(),
+            .unwrap()
+            .value,
         &tracked
     ));
     auth.remove_git_tokens(&session).await.unwrap();
@@ -584,7 +591,7 @@ async fn delayed_local_fence_finish_preserves_a_new_post_delivery_git_grant() {
     auth.store_session(session.clone()).await.unwrap();
     drain_account_audit(&auth).await;
     let old_key = key("old-git-child");
-    auth.store_git_token(old_key, child(session.clone()))
+    auth.store_git_token(child(old_key, session.clone()))
         .await
         .unwrap();
     let old = auth.load_git_token(old_key).await.unwrap();
@@ -592,7 +599,7 @@ async fn delayed_local_fence_finish_preserves_a_new_post_delivery_git_grant() {
     auth.remove_git_tokens(&session).await.unwrap();
     drain_account_audit(&auth).await;
     let new_key = key("new-git-child");
-    auth.store_git_token(new_key, child(session.clone()))
+    auth.store_git_token(child(new_key, session.clone()))
         .await
         .unwrap();
     let new = auth.load_git_token(new_key).await.unwrap();

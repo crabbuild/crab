@@ -92,3 +92,27 @@ fn small_buffers_charge_owner_overhead_and_overflow_is_rejected() {
     drop(held);
     assert_eq!(budget.used(), 0);
 }
+
+#[tokio::test]
+async fn a_large_part_waits_for_room_and_a_small_one_passes() {
+    let room = Room::new(1024 * SMALL_SHARE);
+    let cancellation = CancellationToken::new();
+    // More than the whole room counts as all of it.
+    let held = room.take(u64::MAX, &cancellation).await.unwrap();
+    assert!(held.is_some());
+    assert!(room.take(1024, &cancellation).await.unwrap().is_none());
+    let mut waiting = std::pin::pin!(room.take(1025, &cancellation));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    drop(held);
+    assert!(waiting.await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_cancelled_part_stops_waiting_for_room() {
+    let room = Room::new(1024 * SMALL_SHARE);
+    let cancellation = CancellationToken::new();
+    let _held = room.take(u64::MAX, &cancellation).await.unwrap();
+    cancellation.cancel();
+    let waited = room.take(u64::MAX, &cancellation).await;
+    assert!(matches!(waited, Err(Error::Cancelled)));
+}

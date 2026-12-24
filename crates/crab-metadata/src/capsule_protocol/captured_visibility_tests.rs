@@ -18,6 +18,14 @@ fn object(value: u8) -> [u8; 20] {
     oid
 }
 
+/// Say whether evidence for an edit of `expected` borrows, as a planner does.
+fn planned(expected: Option<&str>, edit: GitVisibilityEdit) -> GitVisibilityEdit {
+    GitVisibilityEdit {
+        borrows: edit.old_oid.is_some() && edit.old_oid.as_deref() != expected,
+        ..edit
+    }
+}
+
 async fn control(
     layout: &StoreLayout<Store>,
     name: &str,
@@ -48,7 +56,7 @@ async fn control_set(
     let delta = CapsuleVisibilityDelta::new(
         edits
             .into_iter()
-            .map(|(name, (_, edit))| (name, edit))
+            .map(|(name, (expected, edit))| (name, planned(expected.map(hex).as_deref(), edit)))
             .collect(),
     )
     .unwrap();
@@ -61,6 +69,10 @@ async fn control_set(
         )],
     )
     .unwrap();
+    store_control(layout, capsule).await
+}
+
+async fn store_control(layout: &StoreLayout<Store>, capsule: Capsule) -> CapsuleControl {
     let run = CapsuleRun::leaf(capsule).unwrap();
     layout
         .store()
@@ -86,6 +98,75 @@ async fn control_set(
 
 fn initial() -> GitVisibilityIndex {
     GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new()).unwrap()
+}
+
+/// Open a capture that holds no ref yet.
+fn empty(store: &Store) -> CapturedVisibility {
+    CapturedVisibility::new(store.clone(), initial(), &BTreeMap::new()).unwrap()
+}
+
+/// Store a checkpoint of `index` and open its paged closures.
+async fn checkpoint(
+    layout: &StoreLayout<Store>,
+    index: &GitVisibilityIndex,
+) -> Arc<LayeredVisibilityReader> {
+    use crate::capsule_protocol::{
+        CapsuleGitPack, LayeredCheckpoint, LayeredObjectMember, LayeredVisibilitySnapshot,
+        PackLayer, PointerCatalog, source_catalog_digest,
+    };
+    use bytes::Bytes;
+    let objects = index.objects().len();
+    let pack = CapsuleGitPack::new(
+        Bytes::from_static(b"pack"),
+        Bytes::from_static(b"index"),
+        Bytes::from_static(b"reverse"),
+        Bytes::from_static(b"locator"),
+        "1".repeat(40),
+        objects as u64,
+    )
+    .unwrap();
+    let source = PackLayer::build(&pack)
+        .unwrap()
+        .source_descriptor()
+        .unwrap();
+    let digest = source_catalog_digest(std::slice::from_ref(&source)).unwrap();
+    let snapshot = LayeredVisibilitySnapshot::from_index_with_member_admission(
+        index,
+        &digest,
+        vec![LayeredObjectMember::new(0, 0); objects],
+    )
+    .unwrap();
+    let checkpoint = LayeredCheckpoint::build(
+        1,
+        &"3".repeat(64),
+        vec![source],
+        PointerCatalog::new(),
+        Some(snapshot),
+    )
+    .unwrap();
+    layout
+        .store()
+        .create_strict(
+            &layout.capsule_checkpoint_path(checkpoint.hash()),
+            checkpoint.bytes().clone(),
+        )
+        .await
+        .unwrap();
+    let control = LayeredCheckpoint::decode_control(
+        checkpoint
+            .bytes()
+            .slice(checkpoint.control_offset() as usize..),
+        checkpoint.bytes().len() as u64,
+        checkpoint.control_offset(),
+        checkpoint.hash(),
+        checkpoint.footer_hash(),
+    )
+    .unwrap();
+    let reader = control
+        .visibility_reader(layout, 128 * 1024 * 1024)
+        .unwrap()
+        .unwrap();
+    Arc::new(reader)
 }
 
 #[tokio::test]
@@ -136,6 +217,7 @@ async fn check_paged_replacement_reads(shared: bool) {
                 )
                 .unwrap(),
                 removed: GitVisibilityObjects::from_shared_ordinals(dictionary, vec![]).unwrap(),
+                borrows: false,
             }
         } else {
             GitVisibilityEdit::from_replacement_objects(None, hex(reference), objects)
@@ -144,11 +226,11 @@ async fn check_paged_replacement_reads(shared: bool) {
         pending.insert(control.transaction_id().to_owned(), control);
     }
     reads.0.store(0, Ordering::Relaxed);
-    let captured = CapturedVisibility::new(layout.store().clone(), initial(), std::iter::empty());
-    let mut visibility = VisibilityReconciliation::Paged(Box::new(captured));
+    let captured = empty(layout.store());
+    let mut visibility = VisibilityReconciliation::Paged(Arc::new(captured));
     let ordered = crate::capsule_protocol::order_ref_controls(
-        &BTreeMap::new(),
-        &BTreeMap::new(),
+        &mut BTreeMap::new(),
+        &mut BTreeMap::new(),
         &mut visibility,
         &BTreeMap::new(),
         pending,
@@ -205,7 +287,7 @@ async fn many_ref_replacements_preserve_captured_membership() {
         Store::new(Arc::new(InMemory::new())),
         "repositories/many-replacements".into(),
     );
-    let mut lazy = CapturedVisibility::new(layout.store().clone(), initial(), std::iter::empty());
+    let mut lazy = empty(layout.store());
     let shared = (1000_u32..33_000)
         .map(|value| format!("{value:040x}"))
         .collect::<Vec<_>>();
@@ -237,9 +319,7 @@ async fn layered_closures_match_complete_edits_and_preserve_captured_bases() {
         Store::new(Arc::new(InMemory::new())),
         "repositories/layers".into(),
     );
-    let mut full = initial();
-    let mut lazy =
-        CapturedVisibility::new(layout.store().clone(), full.clone(), std::iter::empty());
+    let mut lazy = empty(layout.store());
     let edits = [
         (
             "refs/heads/main",
@@ -257,11 +337,27 @@ async fn layered_closures_match_complete_edits_and_preserve_captured_bases() {
             GitVisibilityEdit::from_delta_objects(Some(hex(1)), hex(5), vec![hex(5)], vec![hex(3)]),
         ),
     ];
+    let mut controls = Vec::new();
     for (name, expected, edit) in edits {
-        let control = control(&layout, name, expected, edit.clone()).await;
-        full.apply_ref_edit(name.to_owned(), &edit).unwrap();
+        let control = control(&layout, name, expected, edit).await;
         lazy.apply(&control).await.unwrap();
+        controls.push(
+            control
+                .materialize_visibility(layout.store())
+                .await
+                .unwrap(),
+        );
     }
+    let mut complete = VisibilityReconciliation::Complete(initial());
+    complete
+        .keep_bases(controls.iter(), &BTreeMap::new())
+        .unwrap();
+    for control in &controls {
+        complete.apply(control).await.unwrap();
+    }
+    let VisibilityReconciliation::Complete(full) = &complete else {
+        unreachable!()
+    };
     let requested = (1..7).map(object).collect::<Vec<_>>();
     let mut actual = BTreeMap::new();
     for (name, index) in &lazy.refs {
@@ -284,8 +380,7 @@ async fn layered_closures_match_complete_edits_and_preserve_captured_bases() {
         })
         .collect::<BTreeMap<_, _>>();
     assert_eq!(actual, expected);
-    let complete = VisibilityReconciliation::Complete(full);
-    let paged = VisibilityReconciliation::Paged(Box::new(lazy));
+    let paged = VisibilityReconciliation::Paged(Arc::new(lazy));
     assert_eq!(
         paged.contains_any(&requested).await.unwrap(),
         complete.contains_any(&requested).await.unwrap()
@@ -299,7 +394,7 @@ async fn removed_invisible_objects_do_not_supply_new_ref_bases() {
         Store::new(Arc::new(InMemory::new())),
         "repositories/invisible".into(),
     );
-    let mut lazy = CapturedVisibility::new(layout.store().clone(), initial(), std::iter::empty());
+    let mut lazy = empty(layout.store());
     let create = control(
         &layout,
         "refs/heads/main",
@@ -317,10 +412,10 @@ async fn removed_invisible_objects_do_not_supply_new_ref_bases() {
     .await;
     lazy.apply(&remove).await.unwrap();
     assert_eq!(
-        lazy.contains_any(&[object(1), object(2), object(3)])
+        lazy.find(&[object(1), object(2), object(3)], &[], usize::MAX)
             .await
             .unwrap(),
-        [true, true, false]
+        [true, true, false].map(Some)
     );
     let branch = control(
         &layout,
@@ -341,12 +436,12 @@ async fn removed_invisible_objects_do_not_supply_new_ref_bases() {
 }
 
 #[tokio::test]
-async fn deleted_refs_cannot_supply_captured_new_bases() {
+async fn deleted_refs_supply_only_the_closure_of_their_exact_tip() {
     let layout = StoreLayout::new(
         Store::new(Arc::new(InMemory::new())),
         "repositories/deleted".into(),
     );
-    let mut lazy = CapturedVisibility::new(layout.store().clone(), initial(), std::iter::empty());
+    let mut lazy = empty(layout.store());
     let create = control(
         &layout,
         "refs/heads/main",
@@ -369,14 +464,14 @@ async fn deleted_refs_cannot_supply_captured_new_bases() {
         CapsuleRun::leaf(Capsule::build(&transaction, Vec::new(), Vec::new()).unwrap()).unwrap();
     let (_, mut controls) = run.verified_controls().unwrap();
     lazy.apply(&controls.remove(0)).await.unwrap();
-    let branch = control(
-        &layout,
-        "refs/heads/feature",
-        None,
-        GitVisibilityEdit::from_delta_objects(Some(hex(3)), hex(4), vec![hex(4)], vec![]),
-    )
-    .await;
-    assert!(!lazy.ready(&branch, &BTreeMap::new()).await.unwrap());
+    let mut ready = Vec::new();
+    for base in [1, 3] {
+        let edit =
+            GitVisibilityEdit::from_delta_objects(Some(hex(base)), hex(4), vec![hex(4)], vec![]);
+        let branch = control(&layout, "refs/heads/feature", None, edit).await;
+        ready.push(lazy.ready(&branch, &BTreeMap::new()).await.unwrap());
+    }
+    assert_eq!(ready, [true, false]);
 }
 
 #[tokio::test]
@@ -385,7 +480,7 @@ async fn removal_outside_captured_prior_closure_is_rejected() {
         Store::new(Arc::new(InMemory::new())),
         "repositories/bad-removal".into(),
     );
-    let mut lazy = CapturedVisibility::new(layout.store().clone(), initial(), std::iter::empty());
+    let mut lazy = empty(layout.store());
     let create = control(
         &layout,
         "refs/heads/main",
@@ -438,6 +533,7 @@ fn shared_edit(
         replaces,
         added: set(added),
         removed: set(removed),
+        borrows: false,
     }
 }
 
@@ -447,7 +543,7 @@ async fn shared_captures_preserve_exact_ref_memberships() {
         Store::new(Arc::new(InMemory::new())),
         "repositories/shared-union".into(),
     );
-    let mut lazy = CapturedVisibility::new(layout.store().clone(), initial(), std::iter::empty());
+    let mut lazy = empty(layout.store());
     let both = control_set(
         &layout,
         BTreeMap::from([
@@ -555,7 +651,18 @@ async fn shared_captures_preserve_exact_ref_memberships() {
         shared_edit(Some(2), 8, &[8], &[], false),
     )
     .await;
-    assert!(!lazy.ready(&deleted_base, &BTreeMap::new()).await.unwrap());
+    // A closure belongs to its tip, so it outlives its ref in the capture.
+    assert!(lazy.ready(&deleted_base, &BTreeMap::new()).await.unwrap());
+    lazy.apply(&deleted_base).await.unwrap();
+    assert_eq!(
+        lazy.contains(
+            Some(lazy.refs["refs/heads/deleted-base"]),
+            &[object(2), object(4), object(5), object(8)]
+        )
+        .await
+        .unwrap(),
+        vec![true, true, false, true]
+    );
     let mut complete = initial();
     for control in [&both, &update, &legacy, &overlap] {
         let capsule = control
@@ -592,8 +699,12 @@ async fn shared_removal_cannot_borrow_another_refs_dictionary_entries() {
     let mut lazy = CapturedVisibility::new(
         layout.store().clone(),
         initial,
-        ["refs/heads/main".into(), "refs/heads/other".into()].into_iter(),
-    );
+        &BTreeMap::from([
+            ("refs/heads/main".into(), hex(1)),
+            ("refs/heads/other".into(), hex(9)),
+        ]),
+    )
+    .unwrap();
     let bad = control(
         &layout,
         "refs/heads/main",
@@ -642,8 +753,9 @@ async fn appended_initial_objects_preserve_captured_membership() {
     let mut lazy = CapturedVisibility::new(
         layout.store().clone(),
         initial,
-        std::iter::once("refs/heads/main".into()),
-    );
+        &BTreeMap::from([("refs/heads/main".into(), hex(1))]),
+    )
+    .unwrap();
     let branch = control(
         &layout,
         "refs/heads/new",
@@ -665,12 +777,6 @@ async fn appended_initial_objects_preserve_captured_membership() {
 
 #[tokio::test]
 async fn shared_checkpoint_captures_wait_for_their_visible_parent() {
-    use crate::capsule_protocol::PointerCatalog;
-    use crate::capsule_protocol::{
-        CapsuleGitPack, LayeredCheckpoint, LayeredObjectMember, LayeredVisibilitySnapshot,
-        PackLayer, source_catalog_digest,
-    };
-    use bytes::Bytes;
     let layout = StoreLayout::new(
         Store::new(Arc::new(InMemory::new())),
         "repositories/shared-checkpoint".into(),
@@ -686,60 +792,11 @@ async fn shared_checkpoint_captures_wait_for_their_visible_parent() {
     )
     .unwrap();
     index.remove_ref("refs/heads/deleted");
-    let pack = CapsuleGitPack::new(
-        Bytes::from_static(b"pack"),
-        Bytes::from_static(b"index"),
-        Bytes::from_static(b"reverse"),
-        Bytes::from_static(b"locator"),
-        "1".repeat(40),
-        3,
-    )
-    .unwrap();
-    let source = PackLayer::build(&pack)
-        .unwrap()
-        .source_descriptor()
-        .unwrap();
-    let digest = source_catalog_digest(std::slice::from_ref(&source)).unwrap();
-    let snapshot = LayeredVisibilitySnapshot::from_index_with_member_admission(
-        &index,
-        &digest,
-        vec![LayeredObjectMember::new(0, 0); 3],
-    )
-    .unwrap();
-    let checkpoint = LayeredCheckpoint::build(
-        1,
-        &"3".repeat(64),
-        vec![source],
-        PointerCatalog::new(),
-        Some(snapshot),
-    )
-    .unwrap();
-    layout
-        .store()
-        .create_strict(
-            &layout.capsule_checkpoint_path(checkpoint.hash()),
-            checkpoint.bytes().clone(),
-        )
-        .await
-        .unwrap();
-    let checkpoint_control = LayeredCheckpoint::decode_control(
-        checkpoint
-            .bytes()
-            .slice(checkpoint.control_offset() as usize..),
-        checkpoint.bytes().len() as u64,
-        checkpoint.control_offset(),
-        checkpoint.hash(),
-        checkpoint.footer_hash(),
-    )
-    .unwrap();
-    let reader = checkpoint_control
-        .visibility_reader(&layout, 128 * 1024 * 1024)
-        .unwrap()
-        .unwrap();
+    let reader = checkpoint(&layout, &index).await;
     let mut captured = CapturedVisibility::from_checkpoint(
         layout.store().clone(),
-        Arc::new(reader),
-        std::iter::once("refs/heads/main".into()),
+        reader,
+        &BTreeMap::from([("refs/heads/main".into(), hex(1))]),
     )
     .await
     .unwrap();
@@ -813,8 +870,7 @@ async fn many_ref_controls_read_tips_concurrently_with_exact_closures() {
         .collect();
     let control = control_set(&layout, edits).await;
     let delayed = Arc::new(crate::test_stores::DelayedGetStore::new(inner));
-    let mut lazy =
-        CapturedVisibility::new(Store::new(delayed.clone()), initial(), std::iter::empty());
+    let mut lazy = empty(&Store::new(delayed.clone()));
     lazy.apply(&control).await.unwrap();
     assert!(delayed.max_active_gets() > 1, "tip reads ran serially");
     for reference in 1_u8..=8 {
@@ -858,12 +914,12 @@ async fn dense_shared_tip_scan_reads_one_body_and_keeps_ref_membership_separate(
         })
         .collect();
     let control = control_set(&layout, edits).await;
-    let mut captured = CapturedVisibility::new(store.clone(), initial(), std::iter::empty());
+    let mut captured = empty(&store);
     assert!(captured.ready(&control, &BTreeMap::new()).await.unwrap());
     requests.store(0, Relaxed);
     captured.apply(&control).await.unwrap();
     assert_eq!(requests.load(Relaxed), 1);
-    let mut warm = CapturedVisibility::new(store, initial(), std::iter::empty());
+    let mut warm = empty(&store);
     warm.apply(&control).await.unwrap();
     assert_eq!(
         requests.load(Relaxed),
@@ -880,4 +936,786 @@ async fn dense_shared_tip_scan_reads_one_body_and_keeps_ref_membership_separate(
             [true, true, false]
         );
     }
+}
+
+/// Reference closures for random histories: each ref's tip and all its objects.
+type Closures = BTreeMap<String, (u32, BTreeSet<u32>)>;
+
+/// What every tip reached that some ref ever had. It never changes for a tip.
+type Tips = BTreeMap<u32, BTreeSet<u32>>;
+
+fn number(value: u32) -> String {
+    format!("{value:040x}")
+}
+
+fn numbers(values: impl IntoIterator<Item = u32>) -> Vec<String> {
+    values.into_iter().map(number).collect()
+}
+
+fn oids(values: impl IntoIterator<Item = u32>) -> Vec<[u8; 20]> {
+    let decode = |value| decode_oid(&number(value)).unwrap();
+    values.into_iter().map(decode).collect()
+}
+
+fn ref_tips(closures: &Closures) -> BTreeMap<String, String> {
+    closures
+        .iter()
+        .map(|(name, (tip, _))| (name.clone(), number(*tip)))
+        .collect()
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+
+    fn pick(&mut self, values: &BTreeSet<u32>) -> u32 {
+        *values.iter().nth(self.below(values.len())).unwrap()
+    }
+
+    fn some_of(&mut self, values: &BTreeSet<u32>, limit: usize) -> BTreeSet<u32> {
+        (0..self.below(limit + 1).min(values.len()))
+            .map(|_| self.pick(values))
+            .collect()
+    }
+}
+
+/// Plan one random ref change against the reference closures and advance them.
+///
+/// `tips` holds every tip from before this change. Evidence can borrow any of
+/// them, also when its ref has moved on or disappeared. `latest` is one that the
+/// same transaction brings.
+fn random_change(
+    random: &mut Random,
+    closures: &mut Closures,
+    tips: &Tips,
+    latest: Option<u32>,
+    next: &mut u32,
+    name: &str,
+) -> (Option<String>, Option<GitVisibilityEdit>) {
+    let known = tips.values().flatten().copied().collect::<BTreeSet<_>>();
+    let prior = closures.remove(name);
+    let expected = prior.as_ref().map(|(tip, _)| number(*tip));
+    if prior.is_some() && random.below(6) == 0 {
+        return (expected, None);
+    }
+    // Some closures exceed the size that a layer keeps in memory.
+    let count = if random.below(6) == 0 {
+        1_100
+    } else {
+        1 + random.below(4) as u32
+    };
+    // A new tip is a new object: a tip never reaches anything else later.
+    let mut added = (*next..*next + count).collect::<BTreeSet<_>>();
+    let tip = random.pick(&added);
+    added.extend(random.some_of(&known, 3));
+    let base = match (&prior, latest) {
+        (_, Some(latest)) if random.below(2) == 0 => latest,
+        (Some((tip, _)), _) if random.below(2) == 0 => *tip,
+        _ => random.pick(&tips.keys().copied().collect()),
+    };
+    let own = prior.as_ref().is_some_and(|(tip, _)| *tip == base);
+    let (edit, tip, objects) = match random.below(4) {
+        0 => {
+            added.extend(random.some_of(&known, 20));
+            let objects = numbers(added.iter().copied());
+            let edit =
+                GitVisibilityEdit::from_replacement_objects(expected.clone(), number(tip), objects);
+            (edit, tip, added)
+        }
+        // The ref now names a tip that another ref has or had.
+        1 if !own => {
+            let edit = GitVisibilityEdit::from_delta_objects(
+                Some(number(base)),
+                number(base),
+                Vec::new(),
+                Vec::new(),
+            );
+            (edit, base, tips[&base].clone())
+        }
+        _ => {
+            let mut objects = tips[&base].clone();
+            let mut removed = random.some_of(&objects, 4);
+            removed.retain(|object| !added.contains(object));
+            objects.retain(|object| !removed.contains(object));
+            objects.extend(&added);
+            let edit = GitVisibilityEdit::from_delta_objects(
+                Some(number(base)),
+                number(tip),
+                numbers(added),
+                numbers(removed),
+            );
+            (edit, tip, objects)
+        }
+    };
+    *next += count;
+    closures.insert(name.to_owned(), (tip, objects));
+    (expected, Some(edit))
+}
+
+async fn publish_changes(
+    layout: &StoreLayout<Store>,
+    changes: Vec<(String, Option<String>, Option<GitVisibilityEdit>)>,
+) -> CapsuleControl {
+    let transaction = CapsuleTransaction::new(
+        &"1".repeat(64),
+        changes
+            .iter()
+            .map(|(name, expected, edit)| {
+                CapsuleRefEdit::new(
+                    name,
+                    expected.clone(),
+                    edit.as_ref().map(|edit| edit.new_oid.clone()),
+                    None,
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    let edits = changes
+        .into_iter()
+        .filter_map(|(name, expected, edit)| Some((name, planned(expected.as_deref(), edit?))))
+        .collect::<BTreeMap<_, _>>();
+    let sections = if edits.is_empty() {
+        Vec::new()
+    } else {
+        vec![CapsuleSection::new(
+            CapsuleSectionKind::VisibilityDelta,
+            CapsuleVisibilityDelta::new(edits)
+                .unwrap()
+                .encode()
+                .unwrap(),
+        )]
+    };
+    store_control(
+        layout,
+        Capsule::build(&transaction, Vec::new(), sections).unwrap(),
+    )
+    .await
+}
+
+/// Compare every question a capture answers with the reference closures.
+async fn assert_closures(proof: &VisibilityReconciliation, closures: &Closures, objects: u32) {
+    let captured = match proof {
+        VisibilityReconciliation::Paged(captured) => CapturedVisibility::clone(captured),
+        VisibilityReconciliation::Complete(index) => {
+            // Complete evidence answers without any read.
+            let store = Store::new(Arc::new(InMemory::new()));
+            CapturedVisibility::new(store, index.clone(), &ref_tips(closures)).unwrap()
+        }
+    };
+    let asked = (0..objects)
+        .step_by(1 + objects as usize / 400)
+        .chain(closures.values().map(|(tip, _)| *tip))
+        .collect::<Vec<_>>();
+    let oids = oids(asked.iter().copied());
+    for (name, (_, closure)) in closures {
+        assert!(proof.contains_ref(name));
+        let known = captured.closure(name).unwrap();
+        assert_eq!(
+            captured.contains_in(known, &oids).await.unwrap(),
+            asked
+                .iter()
+                .map(|object| closure.contains(object))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            captured.objects_in(known).await.unwrap(),
+            self::oids(closure.iter().copied()),
+        );
+    }
+    assert_eq!(
+        proof.contains_any(&oids).await.unwrap(),
+        asked
+            .iter()
+            .map(|object| closures.values().any(|(_, held)| held.contains(object)))
+            .collect::<Vec<_>>(),
+    );
+    let absent = "refs/heads/never-existed";
+    assert!(!proof.contains_ref(absent));
+    assert_eq!(captured.closure(absent), None);
+}
+
+/// Check that every recorded step sends exactly what its older tip lacks.
+fn assert_steps(proof: &VisibilityReconciliation, closures: &Closures, tips: &Tips) -> usize {
+    let VisibilityReconciliation::Complete(index) = proof else {
+        unreachable!()
+    };
+    let mut steps = 0;
+    for (name, (tip, closure)) in closures {
+        let to = oids([*tip])[0];
+        for (from, held) in tips {
+            let Some(mut sent) = index.incremental_objects(name, &to, &oids([*from])) else {
+                continue;
+            };
+            sent.sort_unstable();
+            assert_eq!(sent, oids(closure.difference(held).copied()));
+            steps += 1;
+        }
+    }
+    steps
+}
+
+struct RandomHistory {
+    layout: StoreLayout<Store>,
+    index: GitVisibilityIndex,
+    /// Every transaction with the closures that it leaves behind.
+    changes: Vec<(CapsuleControl, Closures)>,
+    initial: Closures,
+    tips: Tips,
+    objects: u32,
+}
+
+impl RandomHistory {
+    async fn new(seed: u64) -> Self {
+        let layout = StoreLayout::new(
+            Store::new(Arc::new(InMemory::new())),
+            format!("repositories/random-{seed}"),
+        );
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let initial = (0..3)
+            .map(|reference| {
+                let tip = 40 + reference;
+                let mut objects = (0..12)
+                    .map(|_| random.below(40) as u32)
+                    .collect::<BTreeSet<_>>();
+                objects.insert(tip);
+                (format!("refs/heads/r{reference}"), (tip, objects))
+            })
+            .collect::<Closures>();
+        let index = GitVisibilityIndex::new(
+            0,
+            "0".repeat(64),
+            "0".repeat(64),
+            initial
+                .iter()
+                .map(|(name, (_, objects))| (name.clone(), numbers(objects.iter().copied())))
+                .collect(),
+        )
+        .unwrap();
+        let mut tips = initial.values().cloned().collect::<Tips>();
+        let mut closures = initial.clone();
+        let mut objects = 43;
+        let mut changes = Vec::new();
+        for _ in 0..24 {
+            let names = (0..1 + random.below(4))
+                .map(|_| format!("refs/heads/r{}", random.below(5)))
+                .collect::<BTreeSet<_>>();
+            // Evidence can build on a ref that comes later by name.
+            let mut names = names.into_iter().collect::<Vec<_>>();
+            for place in (1..names.len()).rev() {
+                names.swap(place, random.below(place + 1));
+            }
+            let mut latest = None;
+            let mut edits = Vec::new();
+            for name in names {
+                let (expected, edit) = random_change(
+                    &mut random,
+                    &mut closures,
+                    &tips,
+                    latest,
+                    &mut objects,
+                    &name,
+                );
+                if let Some((tip, closure)) = closures.get(&name) {
+                    tips.insert(*tip, closure.clone());
+                    latest = Some(*tip);
+                }
+                edits.push((name, expected, edit));
+            }
+            changes.push((publish_changes(&layout, edits).await, closures.clone()));
+        }
+        Self {
+            layout,
+            index,
+            changes,
+            initial,
+            tips,
+            objects,
+        }
+    }
+
+    async fn paged(&self) -> VisibilityReconciliation {
+        let reader = checkpoint(&self.layout, &self.index).await;
+        let store = self.layout.store().clone();
+        let captured =
+            CapturedVisibility::from_checkpoint(store, reader, &ref_tips(&self.initial)).await;
+        VisibilityReconciliation::Paged(Arc::new(captured.unwrap()))
+    }
+
+    async fn complete_controls(&self) -> Vec<CapsuleControl> {
+        let mut controls = Vec::new();
+        for (control, _) in &self.changes {
+            let complete = control.materialize_visibility(self.layout.store()).await;
+            controls.push(complete.unwrap());
+        }
+        controls
+    }
+}
+
+#[tokio::test]
+async fn paged_and_complete_evidence_agree_over_random_histories() {
+    let mut steps = 0;
+    for seed in 1..=8_u64 {
+        let history = RandomHistory::new(seed).await;
+        let materialized = history.complete_controls().await;
+        let mut paged = history.paged().await;
+        let mut complete = VisibilityReconciliation::from(history.index.clone());
+        let mut closures = &history.initial;
+        complete
+            .keep_bases(materialized.iter(), &ref_tips(closures))
+            .unwrap();
+        for ((control, next), materialized) in history.changes.iter().zip(&materialized) {
+            let refs = ref_tips(closures);
+            assert!(complete.ready(materialized, &refs).await.unwrap());
+            assert!(paged.ready(control, &refs).await.unwrap());
+            let before = paged.clone();
+            complete.apply(materialized).await.unwrap();
+            paged.apply(control).await.unwrap();
+            assert_closures(&paged, next, history.objects).await;
+            assert_closures(&complete, next, history.objects).await;
+            steps += assert_steps(&complete, next, &history.tips);
+            // Extending a copy must leave the earlier capture as it was.
+            assert_closures(&before, closures, history.objects).await;
+            closures = next;
+        }
+        let VisibilityReconciliation::Paged(captured) = &mut paged else {
+            unreachable!()
+        };
+        Arc::make_mut(captured).load_checkpoint().await.unwrap();
+        assert_closures(&paged, closures, history.objects).await;
+    }
+    assert!(steps > 500, "only {steps} steps were compared");
+}
+
+/// Compare the difference of two known closures with the reference closures.
+///
+/// An object that both hold may be listed, but no other one, and none may lack.
+async fn assert_missing(
+    captured: &CapturedVisibility,
+    tips: &Tips,
+    want: ([u8; 20], Closure),
+    have: ([u8; 20], Closure),
+) -> bool {
+    let closure = |tip: [u8; 20]| {
+        let tip = u32::from_be_bytes(tip[16..].try_into().unwrap());
+        &tips[&tip]
+    };
+    let (wanted, held) = (closure(want.0), closure(have.0));
+    let missing = captured.missing(want.1, have.1, u64::MAX).await.unwrap();
+    let Some(missing) = missing else {
+        return false;
+    };
+    assert!(missing.is_sorted_by(|left, right| left < right));
+    for oid in oids(wanted.difference(held).copied()) {
+        assert!(missing.binary_search(&oid).is_ok(), "an object is missing");
+    }
+    let wanted = oids(wanted.iter().copied());
+    assert!(missing.iter().all(|oid| wanted.binary_search(oid).is_ok()));
+    true
+}
+
+#[tokio::test]
+async fn recorded_changes_tell_what_one_closure_lacks() {
+    let mut connected = 0;
+    for seed in 1..=8_u64 {
+        let history = RandomHistory::new(seed).await;
+        let VisibilityReconciliation::Paged(mut captured) = history.paged().await else {
+            unreachable!()
+        };
+        for (control, _) in &history.changes {
+            Arc::make_mut(&mut captured).apply(control).await.unwrap();
+        }
+        let known = captured.tips().collect::<Vec<_>>();
+        assert!(known.len() > history.initial.len());
+        for want in &known {
+            let objects = captured.objects_in(want.1).await.unwrap();
+            let tip = u32::from_be_bytes(want.0[16..].try_into().unwrap());
+            assert_eq!(objects, oids(history.tips[&tip].iter().copied()));
+            assert_eq!(
+                captured.contains_in(want.1, &objects).await.unwrap(),
+                vec![true; objects.len()]
+            );
+            for have in &known {
+                let missing = assert_missing(&captured, &history.tips, *want, *have);
+                connected += usize::from(missing.await);
+            }
+            // The nearest ref is one that recorded changes connect.
+            if let Some((name, near)) = captured.nearest_ref(want.1, &[]) {
+                assert_eq!(captured.closure(name), Some(near));
+                let missing = captured.missing(near, want.1, u64::MAX).await.unwrap();
+                let back = captured.missing(want.1, near, u64::MAX).await.unwrap();
+                assert!(missing.is_some() || back.is_some());
+            }
+        }
+    }
+    assert!(connected > 2_000, "only {connected} closures were compared");
+}
+
+#[tokio::test]
+async fn the_nearest_ref_is_the_one_with_the_fewest_changes_between() {
+    let layout = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repositories/nearest".into(),
+    );
+    let mut captured = empty(layout.store());
+    let (main, old, new) = ("refs/heads/main", "refs/heads/old", "refs/heads/new");
+    let grown = |from: u32, to: u32, added: std::ops::Range<u32>| {
+        GitVisibilityEdit::from_delta_objects(
+            Some(number(from)),
+            number(to),
+            numbers(added.chain([to])),
+            Vec::new(),
+        )
+    };
+    let start = GitVisibilityEdit::from_replacement_objects(None, number(1), numbers([1]));
+    let steps = [
+        (main, None, start),
+        (old, None, grown(1, 100, 100..103)),
+        (main, Some(1), grown(1, 200, 200..240)),
+        (main, Some(200), grown(200, 300, 300..302)),
+        (new, None, grown(300, 400, 400..409)),
+    ];
+    for (name, expected, edit) in steps {
+        let change = vec![(name.to_owned(), expected.map(number), Some(edit))];
+        let control = publish_changes(&layout, change).await;
+        captured.apply(&control).await.unwrap();
+    }
+    let nearest = |tip: u32, likely: &[&str]| {
+        let tip = decode_oid(&number(tip)).unwrap();
+        let (_, closure) = captured.tips().find(|(known, _)| *known == tip).unwrap();
+        captured.nearest_ref(closure, likely).unwrap().0.to_owned()
+    };
+    assert_eq!(nearest(1, &[]), old);
+    assert_eq!(nearest(200, &[]), main);
+    assert_eq!(nearest(400, &[]), new);
+    // Another capture without the first branch has only the longer way.
+    let gone = CapsuleRefEdit::new(old, Some(number(100)), None, None);
+    let gone = CapsuleTransaction::new(&"1".repeat(64), vec![gone]).unwrap();
+    let gone = Capsule::build(&gone, Vec::new(), Vec::new()).unwrap();
+    captured
+        .apply(&store_control(&layout, gone).await)
+        .await
+        .unwrap();
+    let first = decode_oid(&number(1)).unwrap();
+    let (_, closure) = captured.tips().find(|(tip, _)| *tip == first).unwrap();
+    assert_eq!(captured.nearest_ref(closure, &[]).unwrap().0, main);
+}
+
+#[tokio::test]
+async fn a_capture_recalls_the_tips_that_a_checkpoint_recorded() {
+    // Many refs with one closure make the checkpoint share their sets.
+    for refs in [1, 40] {
+        check_recalled_tips(refs).await;
+    }
+}
+
+async fn check_recalled_tips(refs: u32) {
+    const STEPS: u32 = 700;
+    let layout = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        format!("repositories/recalled-{refs}"),
+    );
+    let main = "refs/heads/main";
+    let base = numbers((1..3_000).chain([5_000]));
+    let mut index = GitVisibilityIndex::new(
+        0,
+        "0".repeat(64),
+        "0".repeat(64),
+        BTreeMap::from([(main.to_owned(), base)]),
+    )
+    .unwrap();
+    // Each step of the branch adds its tip and up to two more objects.
+    let tip = |step: u32| 5_000 + step * 10;
+    let mut closures = vec![(1..3_000).chain([5_000]).collect::<BTreeSet<_>>()];
+    for step in 1..=STEPS {
+        let added = (tip(step)..=tip(step) + step % 3).collect::<BTreeSet<_>>();
+        let edit = GitVisibilityEdit::from_delta_objects(
+            Some(number(tip(step - 1))),
+            number(tip(step)),
+            numbers(added.iter().copied()),
+            Vec::new(),
+        );
+        index.apply_ref_edit(main.to_owned(), &edit).unwrap();
+        let mut closure = closures.last().unwrap().clone();
+        closure.extend(added);
+        closures.push(closure);
+    }
+    let newest = numbers(closures.last().unwrap().iter().copied());
+    for reference in 1..refs {
+        let copy =
+            GitVisibilityEdit::from_replacement_objects(None, number(tip(STEPS)), newest.clone());
+        let name = format!("refs/heads/copy-{reference}");
+        index.apply_ref_edit(name, &copy).unwrap();
+    }
+    let tips = (1..refs)
+        .map(|reference| format!("refs/heads/copy-{reference}"))
+        .chain([main.to_owned()])
+        .map(|name| (name, number(tip(STEPS))))
+        .collect();
+    let reader = checkpoint(&layout, &index).await;
+    let mut captured =
+        CapturedVisibility::from_checkpoint(layout.store().clone(), reader.clone(), &tips)
+            .await
+            .unwrap();
+    let find = |captured: &CapturedVisibility, tip: u32| {
+        let tip = oids([tip])[0];
+        captured.tips().find(|(known, _)| *known == tip)
+    };
+    assert!(find(&captured, tip(STEPS - 1)).is_none());
+    assert!(captured.recall(main).await.unwrap());
+    assert!(find(&captured, tip(STEPS - 200)).is_some());
+    assert!(find(&captured, tip(0)).is_none());
+    assert!(!captured.is_recalled(main));
+    while captured.recall(main).await.unwrap() {}
+    assert!(!captured.recall("refs/heads/unknown").await.unwrap());
+    assert!(captured.is_recalled(main) && captured.is_recalled("refs/heads/unknown"));
+
+    let now = find(&captured, tip(STEPS)).unwrap();
+    for step in [0, 1, 2, 99, 350, STEPS - 1] {
+        let closure = &closures[step as usize];
+        let known = find(&captured, tip(step)).unwrap();
+        assert_eq!(
+            captured.objects_in(known.1).await.unwrap(),
+            oids(closure.iter().copied())
+        );
+        let gained = closures[STEPS as usize].difference(closure);
+        let missing = captured.missing(now.1, known.1, u64::MAX).await.unwrap();
+        assert_eq!(missing, Some(oids(gained.copied())));
+        let missing = captured.missing(known.1, now.1, u64::MAX).await.unwrap();
+        assert_eq!(missing, Some(Vec::new()));
+    }
+    let first = find(&captured, tip(0)).unwrap();
+    assert_eq!(captured.missing(now.1, first.1, 100).await.unwrap(), None);
+    assert_eq!(captured.nearest_ref(first.1, &[main]).unwrap().0, main);
+
+    // Loading the whole checkpoint must not lose its recorded steps.
+    let mut loaded =
+        CapturedVisibility::from_checkpoint(layout.store().clone(), reader.clone(), &tips)
+            .await
+            .unwrap();
+    loaded.load_checkpoint().await.unwrap();
+    assert!(loaded.recall(main).await.unwrap());
+    let known = find(&loaded, tip(STEPS - 5)).unwrap();
+    assert_eq!(
+        loaded.objects_in(known.1).await.unwrap(),
+        oids(closures[(STEPS - 5) as usize].iter().copied())
+    );
+}
+
+#[tokio::test]
+async fn recorded_steps_end_where_a_ref_was_replaced() {
+    let layout = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repositories/replaced".into(),
+    );
+    let main = "refs/heads/main".to_owned();
+    let mut index = GitVisibilityIndex::new(
+        0,
+        "0".repeat(64),
+        "0".repeat(64),
+        BTreeMap::from([(main.clone(), numbers([1]))]),
+    )
+    .unwrap();
+    let grown = |from: u32, to: u32| {
+        GitVisibilityEdit::from_delta_objects(
+            Some(number(from)),
+            number(to),
+            numbers([to]),
+            Vec::new(),
+        )
+    };
+    index.apply_ref_edit(main.clone(), &grown(1, 2)).unwrap();
+    let replaced =
+        GitVisibilityEdit::from_replacement_objects(Some(number(2)), number(3), numbers([1, 3]));
+    index.apply_ref_edit(main.clone(), &replaced).unwrap();
+    index.apply_ref_edit(main.clone(), &grown(3, 4)).unwrap();
+    let reader = checkpoint(&layout, &index).await;
+    let tips = BTreeMap::from([(main.clone(), number(4))]);
+    let mut captured = CapturedVisibility::from_checkpoint(layout.store().clone(), reader, &tips)
+        .await
+        .unwrap();
+    assert!(captured.recall(&main).await.unwrap());
+    assert!(!captured.recall(&main).await.unwrap());
+    let known = captured.tips().map(|(tip, _)| tip).collect::<Vec<_>>();
+    assert_eq!(known, oids([4, 3]));
+}
+
+#[tokio::test]
+async fn refs_of_one_push_need_a_closure_that_none_of_them_borrows() {
+    let layout = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repositories/circle".into(),
+    );
+    let borrow = |name: &str, base, new| {
+        let edit = GitVisibilityEdit::from_delta_objects(
+            Some(number(base)),
+            number(new),
+            vec![number(new)],
+            Vec::new(),
+        );
+        (name.to_owned(), None, Some(edit))
+    };
+    let circle = vec![borrow("refs/heads/a", 1, 2), borrow("refs/heads/b", 2, 1)];
+    let paged = publish_changes(&layout, circle).await;
+    let complete = paged.materialize_visibility(layout.store()).await.unwrap();
+    let mut index = VisibilityReconciliation::from(initial());
+    index
+        .keep_bases([&complete].into_iter(), &BTreeMap::new())
+        .unwrap();
+    let captured = VisibilityReconciliation::Paged(Arc::new(empty(layout.store())));
+    for (mut proof, control) in [(captured, &paged), (index, &complete)] {
+        assert!(!proof.ready(control, &BTreeMap::new()).await.unwrap());
+        assert!(proof.apply(control).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn paged_and_complete_evidence_choose_one_order() {
+    use crate::capsule_protocol::{order_ref_controls, refs_before};
+    for seed in 1..=8_u64 {
+        let history = RandomHistory::new(seed).await;
+        // Each transaction follows the one that moved the same ref before it.
+        let mut predecessors = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut moved = BTreeMap::new();
+        for (control, _) in &history.changes {
+            let id = control.transaction_id();
+            for edit in control.transaction().edits() {
+                if let Some(earlier) = moved.insert(edit.ref_name().to_owned(), id.to_owned()) {
+                    predecessors
+                        .entry(id.to_owned())
+                        .or_default()
+                        .insert(earlier);
+                }
+            }
+        }
+        let by_id = |controls: Vec<CapsuleControl>| {
+            controls
+                .into_iter()
+                .map(|control| (control.transaction_id().to_owned(), control))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let paged = history.changes.iter().map(|(control, _)| control.clone());
+        let mut orders = Vec::new();
+        for (mut proof, pending) in [
+            (history.paged().await, by_id(paged.collect())),
+            (
+                VisibilityReconciliation::from(history.index.clone()),
+                by_id(history.complete_controls().await),
+            ),
+        ] {
+            let mut refs = ref_tips(&history.initial);
+            let mut peeled = BTreeMap::new();
+            let ordered =
+                order_ref_controls(&mut refs, &mut peeled, &mut proof, &predecessors, pending)
+                    .await
+                    .unwrap();
+            let (_, closures) = history.changes.last().unwrap();
+            assert_closures(&proof, closures, history.objects).await;
+            assert_eq!(
+                refs_before(&refs, ordered.iter().map(CapsuleControl::transaction)),
+                ref_tips(&history.initial)
+            );
+            let ids = ordered.iter().map(CapsuleControl::transaction_id);
+            orders.push(ids.map(str::to_owned).collect::<Vec<_>>());
+        }
+        assert_eq!(orders[0], orders[1]);
+    }
+}
+
+#[tokio::test]
+async fn questions_ask_likely_refs_first_and_stop_before_they_ask_them_all() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const REFS: u32 = 200;
+    let requests = Arc::new(AtomicU64::new(0));
+    let observed = requests.clone();
+    let store =
+        Store::new(Arc::new(InMemory::new())).with_read_request_observer(Arc::new(move |_| {
+            observed.fetch_add(1, Relaxed);
+        }));
+    let layout = StoreLayout::new(store.clone(), "repositories/many-refs".into());
+    let name = |reference: u32| format!("refs/heads/r{reference:03}");
+    let index = GitVisibilityIndex::new(
+        0,
+        "0".repeat(64),
+        "0".repeat(64),
+        (0..REFS)
+            .map(|reference| (name(reference), numbers([reference])))
+            .collect(),
+    )
+    .unwrap();
+    let reader = checkpoint(&layout, &index).await;
+    let tips = (0..REFS)
+        .map(|reference| (name(reference), number(reference)))
+        .collect::<BTreeMap<_, _>>();
+    let open = || async {
+        let captured = CapturedVisibility::from_checkpoint(store.clone(), reader.clone(), &tips);
+        let captured = captured.await.unwrap();
+        requests.store(0, Relaxed);
+        captured
+    };
+    let oid = |object: u32| decode_oid(&number(object)).unwrap();
+
+    // The dictionary alone rules a new object out of every checkpoint closure.
+    let mut proof = open().await;
+    let new = proof.find(&[oid(REFS)], &[], 0).await.unwrap();
+    assert_eq!(new, [Some(false)]);
+    let far = name(REFS - 1);
+    let likely = proof.find(&[oid(REFS - 1)], &[&far], 1).await.unwrap();
+    assert_eq!(likely, [Some(true)]);
+
+    let asked = [oid(REFS), oid(REFS - 1), oid(7)];
+    let found = proof.find(&asked, &[&far], 8).await.unwrap();
+    assert_eq!(found, [None, Some(true), None]);
+    proof.load_checkpoint().await.unwrap();
+    requests.store(0, Relaxed);
+    let found = proof.find(&asked, &[], usize::MAX).await.unwrap();
+    assert_eq!(found, [Some(false), Some(true), Some(true)]);
+    assert_eq!(requests.load(Relaxed), 0);
+}
+
+#[tokio::test]
+async fn ordinary_updates_answer_from_memory_after_they_apply() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    let requests = Arc::new(AtomicU64::new(0));
+    let observed = requests.clone();
+    let store =
+        Store::new(Arc::new(InMemory::new())).with_read_request_observer(Arc::new(move |_| {
+            observed.fetch_add(1, Relaxed);
+        }));
+    let layout = StoreLayout::new(store.clone(), "repositories/loaded".into());
+    let mut captured = VisibilityReconciliation::Paged(Arc::new(empty(&store)));
+    for tip in 1..=20_u8 {
+        let edit = if tip == 1 {
+            GitVisibilityEdit::from_replacement_objects(None, hex(1), vec![hex(1), hex(101)])
+        } else {
+            GitVisibilityEdit::from_delta_objects(
+                Some(hex(tip - 1)),
+                hex(tip),
+                vec![hex(tip), hex(100 + tip)],
+                vec![],
+            )
+        };
+        let expected = (tip > 1).then(|| tip - 1);
+        let control = control(&layout, "refs/heads/main", expected, edit).await;
+        captured.apply(&control).await.unwrap();
+    }
+    requests.store(0, Relaxed);
+    let asked = [object(1), object(20), object(111), object(200)];
+    let answer = [true, true, true, false];
+    assert_eq!(captured.contains_any(&asked).await.unwrap(), answer);
+    let VisibilityReconciliation::Paged(captured) = captured else {
+        unreachable!()
+    };
+    let main = captured.closure("refs/heads/main").unwrap();
+    assert_eq!(captured.contains_in(main, &asked).await.unwrap(), answer);
+    assert_eq!(captured.objects_in(main).await.unwrap().len(), 40);
+    assert_eq!(requests.load(Relaxed), 0);
 }

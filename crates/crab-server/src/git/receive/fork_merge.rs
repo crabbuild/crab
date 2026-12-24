@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use crab_metadata::git_visibility::GitVisibilityIndex;
 use crab_remote_git::{BudgetDimension, GeneratedPack, OperationContext, OperationKind};
@@ -20,7 +23,7 @@ pub(super) async fn select_pack(
 ) -> Result<(
     Vec<(Kind, Vec<u8>)>,
     Option<GeneratedPack>,
-    crab_read::capsule_protocol::CapsuleRepositoryView,
+    Arc<crab_read::capsule_protocol::CapsuleRepositoryView>,
 )> {
     let (upstream_view, (fork_view, git)) = tokio::try_join!(
         async {
@@ -73,6 +76,7 @@ pub(super) async fn select_pack(
     let pack = if selected.is_empty() {
         None
     } else {
+        let git = git.with_pack_space(server.local_staging.for_own_packs());
         Some(git.generate_pack(&selected, cancel).await?)
     };
     Ok((generated, pack, fork_view))

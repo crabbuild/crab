@@ -31,6 +31,7 @@ pub(crate) mod dataset_jobs;
 pub(crate) mod dataset_sql;
 pub(crate) mod deploy_tokens;
 pub(crate) mod file_commands;
+pub(crate) mod git_log;
 pub(crate) mod git_publication;
 pub(crate) mod iceberg_compute;
 pub(crate) mod iceberg_history;

@@ -9,26 +9,33 @@ pub(crate) mod projection;
 pub(crate) mod settings;
 
 use crate::{
-    RepositoryConfig, Result, cells::repository::projection::SourceIdentity, server::Server,
+    RepositoryConfig, Result, cells::repository::projection::SourceIdentity,
+    git::receive::push_log::PushLog, server::Server,
 };
-use crab_remote_git::{RemoteGitRepository, RepositoryIdentity, RepositoryOptions};
+use crab_read::capsule_protocol::{CapsuleRepositoryCapture, CapsuleRepositoryView};
+use crab_remote_git::{RemoteGitRepository, RepositoryIdentity, RepositoryOptions, RepositoryRefs};
 use crab_storage::{Store, StoreLayout};
 use std::{
-    sync::Arc,
+    collections::HashSet,
+    sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, OnceCell, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) mod access;
 pub(crate) mod catalog;
-const GIT_VIEW_LIMITS: crab_read::capsule_protocol::CapsuleReadLimits =
+pub(crate) const GIT_VIEW_LIMITS: crab_read::capsule_protocol::CapsuleReadLimits =
     crab_read::capsule_protocol::CapsuleReadLimits {
         max_capsule_bytes: 2 * 1024 * 1024 * 1024,
         max_frontier_bytes: 2 * 1024 * 1024 * 1024,
     };
 pub(crate) const BROWSE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a fetch can use the refs that a client listed before it.
+const LISTED: Duration = Duration::from_secs(10);
+/// Refs of all repositories that wait for such a fetch. Each takes about 1 KiB.
+pub(crate) const LISTED_REFS: usize = 64 * 1024;
 /// Entries in the browser's first directory request, the only early-attributed page.
 pub(crate) const FIRST_PAGE_ENTRIES: usize = 100;
 
@@ -56,13 +63,23 @@ impl BrowseProbes {
     }
 }
 
+/// The origin's refs as clients have listed them.
+struct Listed {
+    at: Instant,
+    refs: Arc<RepositoryRefs>,
+    capture: CapsuleRepositoryCapture,
+    _room: OwnedSemaphorePermit,
+}
+
+type LastListed = std::sync::Mutex<Option<Listed>>;
+
 struct PendingCapture<T>(Mutex<Option<Arc<OnceCell<Arc<T>>>>>);
 
 impl<T> PendingCapture<T> {
     async fn capture(
         &self,
         wait: Duration,
-        read: impl Future<Output = Result<T>>,
+        read: impl Future<Output = Result<Arc<T>>>,
     ) -> Result<Arc<T>> {
         let group = self.0.lock().await.get_or_insert_with(Arc::default).clone();
         group
@@ -83,7 +100,7 @@ impl<T> PendingCapture<T> {
                         *pending = None;
                     }
                 }
-                read.await.map(Arc::new)
+                read.await
             })
             .await
             .cloned()
@@ -110,13 +127,16 @@ pub(crate) struct Repository {
     pub(crate) layout: StoreLayout<Store>,
     edge_reads: Option<EdgeReads>,
     pub(crate) identity: RepositoryIdentity,
-    pending_advertisement: PendingCapture<crab_remote_git::RepositoryRefs>,
-    pending_push: PendingCapture<crab_read::capsule_protocol::CapsuleRepositoryView>,
+    pending_advertisement: PendingCapture<RepositoryRefs>,
+    listed: Arc<LastListed>,
+    pending_push: PendingCapture<CapsuleRepositoryView>,
     pub(crate) git_publication: Mutex<()>,
     pub(crate) retired_git_pin: tokio::sync::watch::Sender<Option<Uuid>>,
     pub(crate) git_activations: crab_metadata::capsule_protocol::CommittedActivations,
     pub(crate) git_admission: crab_remote::publication::OwnerAdmission,
     pub(crate) git_batches: crate::git::receive::batch::Queue,
+    /// Pushes that this owner accepted. `layout` and `store` also serve their leaves.
+    pub(crate) push_log: Arc<PushLog>,
     pinned: Mutex<Option<PinnedRepository>>,
     pub(crate) browse_probes: BrowseProbes,
     pub(crate) projection_source: Mutex<Option<crate::repository::projection::CachedSource>>,
@@ -148,6 +168,8 @@ pub(crate) enum MaintenanceSchedule {
 
 pub(crate) enum MaintenanceTrigger<'a> {
     BranchMove,
+    /// A branch move whose uncheckpointed history should not wait for the next pass.
+    Checkpoint,
     Poll(&'a SourceIdentity),
     Repair,
 }
@@ -161,7 +183,7 @@ struct PinnedRepository {
     // Captured view retained until its state has path state, the last derived
     // index. Earlier index publications at the same state reuse it instead of
     // repeating capture and visibility validation for every reopen.
-    view: Option<crab_read::capsule_protocol::CapsuleRepositoryView>,
+    view: Option<CapsuleRepositoryView>,
     opened: BrowseRepository,
 }
 
@@ -279,6 +301,7 @@ impl Repository {
         layout: StoreLayout<Store>,
         identity: RepositoryIdentity,
     ) -> Self {
+        let push_log = PushLog::new(layout.clone());
         Self {
             id,
             created_at_ms: None,
@@ -301,10 +324,12 @@ impl Repository {
             layout,
             identity,
             pending_advertisement: PendingCapture(Mutex::new(None)),
+            listed: Default::default(),
             pending_push: PendingCapture(Mutex::new(None)),
             git_publication: Mutex::new(()),
             retired_git_pin: Default::default(),
             git_batches: Default::default(),
+            push_log,
             pinned: Mutex::new(None),
             browse_probes: BrowseProbes::default(),
             projection_source: Mutex::new(None),
@@ -313,6 +338,14 @@ impl Repository {
             maintenance: Mutex::new(MaintenanceState::default()),
             integrity: crate::integrity::Status::default(),
         }
+    }
+
+    /// Continue the log of the object this one replaces after a catalog change.
+    pub(crate) fn continuing(mut self, previous: Option<&Self>) -> Self {
+        if let Some(previous) = previous.filter(|previous| previous.identity == self.identity) {
+            self.push_log = Arc::clone(&previous.push_log);
+        }
+        self
     }
 
     pub(crate) fn with_read_layout(
@@ -371,7 +404,11 @@ impl Repository {
         trigger: MaintenanceTrigger<'_>,
     ) -> Result<MaintenanceSchedule> {
         let mut state = self.maintenance.lock().await;
-        let branch_move = matches!(trigger, MaintenanceTrigger::BranchMove);
+        let checkpoint = matches!(trigger, MaintenanceTrigger::Checkpoint);
+        let branch_move = checkpoint || matches!(trigger, MaintenanceTrigger::BranchMove);
+        if checkpoint {
+            state.wake.take();
+        }
         if matches!(trigger, MaintenanceTrigger::Repair) {
             // A reader waiting for an index or a namespace change takes
             // priority over coalescing optional work after branch moves.
@@ -416,22 +453,21 @@ impl Repository {
         let now = Instant::now();
         // A poll can reap a finished job between pushes. It must respect the
         // same deadline as the next push or it can restart the whole build.
-        let delayed = state.next_move.filter(|at| *at > now);
-        let (permit, wake, wait) = if delayed.is_some() {
+        let delayed = state.next_move.filter(|at| *at > now && !checkpoint);
+        let (wake, wait) = if delayed.is_some() {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            (None, Some(tx), Some(rx))
+            (Some(tx), Some(rx))
+        } else if server.maintenance_admission.available_permits() == 0 {
+            return Ok(MaintenanceSchedule::Deferred);
         } else {
-            let Ok(permit) = server.maintenance_admission.clone().try_acquire_owned() else {
-                return Ok(MaintenanceSchedule::Deferred);
-            };
-            (Some(permit), None, None)
+            (None, None)
         };
         let cancel = server.cancellation.clone();
         let probes = self.browse_probes.clone();
+        let push_log = Arc::clone(&self.push_log);
         let maintenance = maintenance::run(
             self.layout.clone(),
             Arc::clone(&server.maintenance_admission),
-            permit,
             cancel.clone(),
             maintenance::Pass::BackgroundMaintenance,
             crate::billing::root_transitions::observer(server, self)?,
@@ -458,7 +494,15 @@ impl Repository {
                         () = tokio::time::sleep_until(at.into()) => {},
                     }
                 }
+                // This pass reads the origin, so the push that scheduled it must
+                // be there first. One stuck repository would block the others if
+                // it held a permit meanwhile.
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(maintenance::Error::Cancelled),
+                    () = push_log.flushed() => {},
+                }
                 let result = maintenance.await;
+                push_log.rebase().await;
                 // However the build ended, readers re-probe what it left, and
                 // first-page reads waiting on it stop waiting.
                 probes.invalidate();
@@ -476,7 +520,6 @@ impl Repository {
         crate::repository::maintenance::run(
             self.layout.clone(),
             Arc::clone(&server.maintenance_admission),
-            None,
             cancellation.clone(),
             crate::repository::maintenance::Pass::ForegroundCheckpoint,
             crate::billing::root_transitions::observer(server, self)?,
@@ -507,9 +550,7 @@ impl Repository {
     }
 
     #[cfg(test)]
-    pub(crate) async fn open_view(
-        &self,
-    ) -> Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
+    pub(crate) async fn open_view(&self) -> Result<CapsuleRepositoryView> {
         crab_read::capsule_protocol::open_view(
             &self.layout,
             crab_read::capsule_protocol::CapsuleReadLimits {
@@ -537,6 +578,9 @@ impl Repository {
         &self,
         names: &std::collections::BTreeSet<String>,
     ) -> Result<crab_read::capsule_protocol::CapsuleRefView> {
+        if let Some(live) = self.push_log.capture()? {
+            return Ok(live.selected_ref_view(names)?);
+        }
         let root = crab_metadata::capsule_protocol::load_root(&self.layout)
             .await
             .map_err(|source| crate::Error::Settings {
@@ -554,26 +598,76 @@ impl Repository {
         )
     }
 
-    pub(crate) async fn advertised_refs(&self) -> Result<Arc<crab_remote_git::RepositoryRefs>> {
+    pub(crate) async fn advertised_refs(&self, server: &Server) -> Result<Arc<RepositoryRefs>> {
         self.pending_advertisement
             .capture(Duration::ZERO, async {
-                let view = self.open_ref_view().await?;
-                Ok(crab_remote_git::RepositoryRefs::from_maps(
-                    view.head(),
-                    view.refs(),
-                    view.peeled_refs(),
-                )?)
+                let capture = self.capture(&self.layout).await?;
+                let view = capture.ref_view()?;
+                let refs = RepositoryRefs::from_maps(view.head(), view.refs(), view.peeled_refs())?;
+                let refs = Arc::new(refs);
+                self.keep_listed(server, capture, &refs);
+                Ok(refs)
             })
             .await
     }
 
-    pub(crate) async fn push_view(
+    /// Keep these refs for the fetch that usually follows their list.
+    fn keep_listed(
         &self,
-    ) -> Result<Arc<crab_read::capsule_protocol::CapsuleRepositoryView>> {
+        server: &Server,
+        capture: CapsuleRepositoryCapture,
+        refs: &Arc<RepositoryRefs>,
+    ) {
+        if self.push_log.is_open() {
+            // Its view needs no requests and has the latest pushes.
+            return;
+        }
+        let count = u32::try_from(refs.entries.len()).unwrap_or(u32::MAX);
+        let Ok(room) = Arc::clone(&server.listed_refs).try_acquire_many_owned(count) else {
+            // The fetch reads them again.
+            return;
+        };
+        let at = Instant::now();
+        *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Listed {
+            at,
+            refs: Arc::clone(refs),
+            capture,
+            _room: room,
+        });
+        let listed = Arc::downgrade(&self.listed);
+        tokio::spawn(async move {
+            tokio::time::sleep(LISTED).await;
+            if let Some(listed) = listed.upgrade() {
+                let mut listed = listed.lock().unwrap_or_else(PoisonError::into_inner);
+                listed.take_if(|listed| listed.at <= at);
+            }
+        });
+    }
+
+    /// The refs that a client listed within [`LISTED`], if they have each of `wants`.
+    fn listed(&self, wants: &[gix_hash::ObjectId]) -> Option<CapsuleRepositoryCapture> {
+        if wants.is_empty() || self.push_log.is_open() {
+            return None;
+        }
+        let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+        let listed = listed.as_ref()?;
+        let tips = listed.refs.entries.iter().map(|entry| entry.target);
+        let tips = tips.collect::<HashSet<_>>();
+        let complete = wants.iter().all(|want| tips.contains(want));
+        complete.then(|| listed.capture.with_layout(self.read_layout().clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_listed(&self) {
+        *self.listed.lock().unwrap() = None;
+        self.push_log.forget_replaced();
+    }
+
+    pub(crate) async fn push_view(&self) -> Result<Arc<CapsuleRepositoryView>> {
         // Every caller already holds its own ref lease and GC admission.
         // Only wait for siblings while multiple native pushes are preparing.
         if !self.git_batches.has_peers() {
-            return self.open_git_view().await.map(Arc::new);
+            return self.open_git_view().await;
         }
         self.pending_push
             .capture(Duration::from_millis(3), self.open_git_view())
@@ -583,22 +677,28 @@ impl Repository {
     pub(crate) async fn open_ref_view(
         &self,
     ) -> Result<crab_read::capsule_protocol::CapsuleRefView> {
+        Ok(self.capture(&self.layout).await?.ref_view()?)
+    }
+
+    /// Capture current refs. Immutable payloads are read through `layout`.
+    async fn capture(&self, layout: &StoreLayout<Store>) -> Result<CapsuleRepositoryCapture> {
+        if let Some(live) = self.push_log.capture()? {
+            return Ok(live.with_layout(layout.clone()));
+        }
+        // Ref authority comes from origin even when immutable reads use CDN.
         let root = crab_metadata::capsule_protocol::load_root(&self.layout)
             .await
             .map_err(|source| crate::Error::Settings {
                 source: Box::new(source),
             })?;
-        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(
-            self.layout.clone(),
-            root,
-            Some(&self.git_activations),
-        )
-        .await?
-        .ref_view()
-        .map_err(Into::into)
+        let recent = Some(&self.git_activations);
+        Ok(CapsuleRepositoryCapture::capture(layout.clone(), root, recent).await?)
     }
 
     pub(crate) async fn default_ref(&self) -> Result<String> {
+        if let Some(live) = self.push_log.capture()? {
+            return Ok(live.root_snapshot().record().root().head().to_owned());
+        }
         let root = crab_metadata::capsule_protocol::load_root(&self.layout)
             .await
             .map_err(|source| crate::Error::Settings {
@@ -607,31 +707,12 @@ impl Repository {
         Ok(root.record().root().head().to_owned())
     }
 
-    pub(crate) async fn open_git_view(
-        &self,
-    ) -> Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
-        self.open_git_view_in(&self.layout).await
-    }
-
-    async fn open_git_view_in(
-        &self,
-        layout: &StoreLayout<Store>,
-    ) -> Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
-        // Ref authority comes from origin even when immutable reads use CDN.
-        let root = crab_metadata::capsule_protocol::load_root(&self.layout)
-            .await
-            .map_err(|source| crate::Error::Settings {
-                source: Box::new(source),
-            })?;
-        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(
-            layout.clone(),
-            root,
-            Some(&self.git_activations),
-        )
-        .await?
-        .git_view(GIT_VIEW_LIMITS)
-        .await
-        .map_err(Into::into)
+    pub(crate) async fn open_git_view(&self) -> Result<Arc<CapsuleRepositoryView>> {
+        if let Some(view) = self.push_log.git_view().await? {
+            return Ok(view);
+        }
+        let capture = self.capture(&self.layout).await?;
+        Ok(Arc::new(capture.git_view(GIT_VIEW_LIMITS).await?))
     }
 
     pub(crate) async fn open_capsule_repository(
@@ -639,12 +720,13 @@ impl Repository {
         server: &Server,
         options: RepositoryOptions,
         cancellation: &CancellationToken,
-    ) -> Result<(
-        crab_read::capsule_protocol::CapsuleRepositoryView,
-        RemoteGitRepository,
-    )> {
-        self.open_capsule(&self.layout, &self.identity, server, options, cancellation)
-            .await
+    ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
+        let view = self.open_git_view().await?;
+        let (layout, identity) = (&self.layout, &self.identity);
+        let repository =
+            Self::repository_for_view(&view, layout, identity, server, options, cancellation)
+                .await?;
+        Ok((view, repository))
     }
 
     pub(crate) async fn open_capsule_read_repository(
@@ -652,40 +734,69 @@ impl Repository {
         server: &Server,
         options: RepositoryOptions,
         cancellation: &CancellationToken,
-    ) -> Result<(
-        crab_read::capsule_protocol::CapsuleRepositoryView,
-        RemoteGitRepository,
-    )> {
-        let (layout, identity) = self
-            .edge_reads
-            .as_ref()
-            .map_or((&self.layout, &self.identity), |reader| {
-                (&reader.layout, &reader.identity)
-            });
-        self.open_capsule(layout, identity, server, options, cancellation)
-            .await
-    }
-
-    async fn open_capsule(
-        &self,
-        layout: &StoreLayout<Store>,
-        identity: &RepositoryIdentity,
-        server: &Server,
-        options: RepositoryOptions,
-        cancellation: &CancellationToken,
-    ) -> Result<(
-        crab_read::capsule_protocol::CapsuleRepositoryView,
-        RemoteGitRepository,
-    )> {
-        let view = self.open_git_view_in(layout).await?;
+    ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
+        let Some(reader) = &self.edge_reads else {
+            return self
+                .open_capsule_repository(server, options, cancellation)
+                .await;
+        };
+        let (layout, identity) = (&reader.layout, &reader.identity);
+        let capture = self.capture(layout).await?;
+        let view = Arc::new(capture.git_view(GIT_VIEW_LIMITS).await?);
         let repository =
             Self::repository_for_view(&view, layout, identity, server, options, cancellation)
                 .await?;
         Ok((view, repository))
     }
 
+    /// Open the repository for a client that asks for `wants`.
+    ///
+    /// A push can take away what the client listed a moment ago. The view before that
+    /// push then still answers, as stock Git would.
+    pub(crate) async fn open_listed_repository(
+        &self,
+        server: &Server,
+        wants: &[gix_hash::ObjectId],
+        options: RepositoryOptions,
+        cancellation: &CancellationToken,
+    ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
+        if let Some(capture) = self.listed(wants) {
+            let (layout, identity) = match &self.edge_reads {
+                Some(reader) => (&reader.layout, &reader.identity),
+                None => (&self.layout, &self.identity),
+            };
+            let view = Arc::new(capture.git_view(GIT_VIEW_LIMITS).await?);
+            let repository =
+                Self::repository_for_view(&view, layout, identity, server, options, cancellation)
+                    .await?;
+            return Ok((view, repository));
+        }
+        let opened = self
+            .open_capsule_read_repository(server, options, cancellation)
+            .await?;
+        let Some(listed) = self.push_log.listed(wants) else {
+            return Ok(opened);
+        };
+        let wants = wants
+            .iter()
+            .filter_map(|want| want.as_slice().try_into().ok());
+        let visible = opened.0.git_visibility().await?;
+        let visible = visible.contains_any(&wants.collect::<Vec<_>>()).await;
+        if !visible
+            .map_err(crab_read::ReadError::from)?
+            .contains(&false)
+        {
+            return Ok(opened);
+        }
+        let (layout, identity) = (&self.layout, &self.identity);
+        let repository =
+            Self::repository_for_view(&listed, layout, identity, server, options, cancellation)
+                .await?;
+        Ok((listed, repository))
+    }
+
     pub(crate) async fn repository_for_view(
-        view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+        view: &CapsuleRepositoryView,
         layout: &StoreLayout<Store>,
         identity: &RepositoryIdentity,
         server: &Server,
@@ -820,10 +931,18 @@ impl Repository {
             return Ok(cached.opened.clone());
         }
 
+        // The index record names its own state digest, so its GET can overlap
+        // ref capture. Both reader reuse and construction check that digest.
+        let captured = async {
+            tokio::try_join!(
+                self.capture(layout),
+                projection::load_browse_indexes(layout)
+            )
+        };
         let (capture, mut indexes) = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(crab_remote_git::Error::Cancelled.into()),
-            result = projection::capture(layout, Some(&self.git_activations)) => result?,
+            result = captured => result?,
         };
         // A ref can move without changing the root ETag. If it moved, build
         // from the probe's verified heads instead of listing them again.
@@ -879,7 +998,7 @@ impl Repository {
     }
 
     async fn open_browse(
-        view: crab_read::capsule_protocol::CapsuleRepositoryView,
+        view: CapsuleRepositoryView,
         layout: &StoreLayout<Store>,
         identity: &RepositoryIdentity,
         server: &Server,

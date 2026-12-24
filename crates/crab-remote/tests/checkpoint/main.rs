@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
     Capsule, CapsuleGitPack, CapsulePointer, CapsuleRefEdit, CapsuleRefHead, CapsuleRun,
-    CapsuleSection, CapsuleSectionKind, CapsuleTransaction, CapsuleVisibilityDelta, RootRecord,
-    capsule_ref_name_key,
+    CapsuleSection, CapsuleSectionKind, CapsuleTransaction, CapsuleVisibilityDelta,
+    CapturedVisibility, RootRecord, VisibilityReconciliation, capsule_ref_name_key,
 };
 use crab_metadata::git_visibility::GitVisibilityEdit;
 use crab_read::capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryView};
@@ -760,11 +760,14 @@ async fn tagged_repository() -> StoreLayout<Store> {
             )],
         )
         .unwrap();
-        let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
-            name.to_owned(),
-            GitVisibilityEdit::from_replacement_objects(previous, oid.clone(), vec![oid.clone()]),
-        )]))
-        .unwrap();
+        let added = vec![oid.clone()];
+        let evidence = match previous {
+            None => GitVisibilityEdit::from_replacement_objects(None, oid.clone(), added),
+            // From the third edit on, this repeats an object that the ref has.
+            old => GitVisibilityEdit::from_delta_objects(old, oid.clone(), added, Vec::new()),
+        };
+        let visibility =
+            CapsuleVisibilityDelta::new(BTreeMap::from([(name.to_owned(), evidence)])).unwrap();
         let capsule = Capsule::build(
             &transaction,
             vec![pack.clone()],
@@ -938,6 +941,16 @@ async fn tag_capsule(
     previous: Option<String>,
     (oid, pack): (String, CapsuleGitPack),
 ) -> (crab_metadata::capsule_protocol::RootSnapshot, Capsule) {
+    let evidence = GitVisibilityEdit::from_replacement_objects(previous, oid.clone(), vec![oid]);
+    tag_capsule_with(layout, name, evidence, vec![pack]).await
+}
+
+async fn tag_capsule_with(
+    layout: &StoreLayout<Store>,
+    name: &str,
+    evidence: GitVisibilityEdit,
+    packs: Vec<CapsuleGitPack>,
+) -> (crab_metadata::capsule_protocol::RootSnapshot, Capsule) {
     let root = crab_write::capsule_protocol::open_root(layout)
         .await
         .unwrap();
@@ -946,20 +959,16 @@ async fn tag_capsule(
         root.record().digest(),
         vec![CapsuleRefEdit::new(
             &ref_name,
-            previous.clone(),
-            Some(oid.clone()),
+            evidence.old_oid.clone(),
+            Some(evidence.new_oid.clone()),
             None,
         )],
     )
     .unwrap();
-    let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
-        ref_name,
-        GitVisibilityEdit::from_replacement_objects(previous, oid.clone(), vec![oid]),
-    )]))
-    .unwrap();
+    let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(ref_name, evidence)])).unwrap();
     let capsule = Capsule::build(
         &transaction,
-        vec![pack],
+        packs,
         vec![CapsuleSection::new(
             CapsuleSectionKind::VisibilityDelta,
             visibility.encode().unwrap(),
@@ -977,12 +986,18 @@ async fn advance_tag(
     pack: (String, CapsuleGitPack),
 ) -> Option<String> {
     let value = Some(pack.0.clone());
-    let (root, capsule) = tag_capsule(layout, name, previous, pack).await;
+    publish_prepared(layout, tag_capsule(layout, name, previous, pack).await).await;
+    value
+}
+
+async fn publish_prepared(
+    layout: &StoreLayout<Store>,
+    (root, capsule): (crab_metadata::capsule_protocol::RootSnapshot, Capsule),
+) {
     let transaction = capsule.transaction().unwrap();
     crab_write::capsule_protocol::publish(layout, root, &transaction, capsule)
         .await
         .unwrap();
-    value
 }
 
 async fn view(layout: &StoreLayout<Store>) -> CapsuleRepositoryView {
@@ -1604,6 +1619,26 @@ async fn source_limit_merge_between_older_packs_keeps_newer_copies() {
 }
 
 #[tokio::test]
+async fn a_push_can_reuse_objects_that_the_last_checkpoint_saw_in_no_ref() {
+    let (layout, _) = empty_fixture().await;
+    let shared = advance_tag(&layout, "topic", None, blob_pack(b"shared")).await;
+    checkpoint(&layout).await;
+    // This push brings no pack, because another tag shows its object when it starts.
+    let oid = shared.clone().unwrap();
+    let evidence = GitVisibilityEdit::from_replacement_objects(None, oid.clone(), vec![oid]);
+    let prepared = tag_capsule_with(&layout, "production", evidence, Vec::new()).await;
+    advance_tag(&layout, "topic", shared, blob_pack(b"newer")).await;
+    checkpoint(&layout).await;
+    publish_prepared(&layout, prepared).await;
+
+    let blobs: [(&str, &[u8]); 2] = [("topic", b"newer"), ("production", b"shared")];
+    let before = view(&layout).await;
+    verify_git_blobs(&layout, &before, &blobs).await;
+    let after = checkpoint(&layout).await;
+    assert!(verify_git_blobs(&layout, &after, &blobs).await);
+}
+
+#[tokio::test]
 async fn maintenance_checkpoints_without_merging_packs_that_exceed_scratch() {
     let (layout, _) = fixture().await;
     for (scratch, packs) in [(32 * 1024 * 1024, 2), (u64::MAX, 1)] {
@@ -1677,6 +1712,60 @@ async fn format_upgrade_preserves_repeated_pack_positions_and_ref_state() {
     assert_eq!(objects[1].data.as_ref(), b"second");
     runtime.shutdown().await;
     verify_git_blobs(&layout, &after, &[("repeated", b"second")]).await;
+}
+
+#[tokio::test]
+async fn format_upgrade_forgets_the_steps_between_older_tips() {
+    let layout = tagged_repository().await;
+    let names = ["refs/tags/repeated".to_owned()];
+    let steps = async || {
+        let steps = view(&layout).await.tip_bound_transitions(&names).await;
+        let steps = steps.unwrap().into_values().flatten();
+        steps.filter(|step| step.old_oid.is_some()).count()
+    };
+    assert_eq!(steps().await, 31);
+    crab_remote::checkpoint::upgrade_repository_format(&layout, LIMIT, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(steps().await, 0);
+}
+
+/// The tagged format recorded what a push had listed, even what the ref had before.
+#[tokio::test]
+async fn a_checkpoint_of_the_tagged_format_names_no_older_tips() {
+    let (layout, _) = empty_fixture().await;
+    let first = advance_tag(&layout, "topic", None, blob_pack(b"first")).await;
+    let (second, pack) = blob_pack(b"second");
+    let added = vec![second.clone()];
+    let growth = GitVisibilityEdit::from_delta_objects(first, second, added, Vec::new());
+    let prepared = tag_capsule_with(&layout, "topic", growth, vec![pack]).await;
+    publish_prepared(&layout, prepared).await;
+    checkpoint(&layout).await;
+    let finds_older_tips = async || {
+        let root = crab_write::capsule_protocol::open_root(&layout);
+        let root = root.await.unwrap();
+        let view = crab_read::capsule_protocol::open_git_view_from_root(&layout, root, LIMITS);
+        let VisibilityReconciliation::Paged(closures) =
+            view.await.unwrap().git_visibility().await.unwrap()
+        else {
+            panic!("a Git view pages its closures");
+        };
+        let mut closures = CapturedVisibility::clone(&closures);
+        closures.recall("refs/tags/topic").await.unwrap()
+    };
+    assert!(finds_older_tips().await);
+
+    let root = crab_write::capsule_protocol::open_root(&layout);
+    let mut tagged = serde_json::to_value(root.await.unwrap().record().root()).unwrap();
+    tagged["version"] = 1.into();
+    let tagged = RootRecord::encode(serde_json::from_value(tagged).unwrap()).unwrap();
+    let path = layout.capsule_root_path();
+    let written = layout.store().put_overwrite(&path, tagged.bytes().clone());
+    written.await.unwrap();
+    // The checkpoint has every ref. Heads of the current format cannot stay beside it.
+    let heads = layout.capsule_ref_heads_prefix();
+    assert_eq!(layout.store().delete_prefix(&heads).await.unwrap(), 1);
+    assert!(!finds_older_tips().await);
 }
 
 #[tokio::test]

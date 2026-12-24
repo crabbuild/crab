@@ -3,22 +3,24 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
-    fs::File,
     io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
+use bytes::{Buf, Bytes};
 use flate2::{Compression, read::ZlibEncoder};
 use gix_hash::ObjectId;
 use sha1::{Digest, Sha1};
 
-use super::{IncomingPack, object_id, scratch::ScratchDirectory};
+use super::{
+    Decoded, IncomingObject, IncomingPack, IncomingPackError, KeptPack, ScratchBody, object_id,
+    scratch::{ScratchDirectory, ScratchReader},
+};
 use crate::{
-    PackLocationIter, PackLocatorError, encode_pack_kind_metadata_with_external_deltas,
-    pack_locator::{PackIndexEntry, write_pack_index_v2},
-    write_pack_reverse_index,
+    PackLocatorError, encode_pack_kind_metadata_with_external_deltas,
+    pack_locator::{PackIndexEntry, encode_pack_index_v2, encode_pack_reverse_index},
 };
 
 type Result<T> = std::result::Result<T, PreparePackError>;
@@ -42,6 +44,8 @@ pub enum PreparePackError {
     },
     #[error("normalized pack disagrees with quarantine: {0}")]
     Mismatch(&'static str),
+    #[error("received object read failed")]
+    Received(#[from] IncomingPackError),
 }
 
 /// Verified logical base for one generated cross-pack REF_DELTA entry.
@@ -52,7 +56,7 @@ pub enum PreparePackError {
 pub struct ExternalDeltaBase {
     oid: ObjectId,
     kind: gix_object::Kind,
-    data: bytes::Bytes,
+    data: Bytes,
     depth: u32,
     identity_verified: bool,
 }
@@ -85,15 +89,15 @@ impl ExternalDeltaBase {
 
 /// Pack, standard indexes and Crab kind sidecar in private storage.
 ///
-/// Paths remain valid until this owner is dropped. Preparation proves identities
-/// and index consistency, not graph connectivity, pointer payloads or publication.
+/// Preparation proves identities and index consistency, not graph connectivity,
+/// pointer payloads or publication.
 #[derive(Debug)]
 pub struct PreparedPack {
     _directory: ScratchDirectory,
-    pack: PathBuf,
-    index: PathBuf,
-    reverse: PathBuf,
-    kinds: PathBuf,
+    body: ScratchBody,
+    index: Bytes,
+    reverse_index: Bytes,
+    kinds: Bytes,
     size: u64,
     object_count: u32,
     git_sha1: ObjectId,
@@ -104,6 +108,8 @@ pub struct PreparedPack {
 }
 
 struct WrittenPack {
+    directory: ScratchDirectory,
+    body: ScratchBody,
     size: u64,
     git_sha1: ObjectId,
     index_entries: Vec<PackIndexEntry>,
@@ -113,23 +119,27 @@ struct WrittenPack {
 }
 
 impl PreparedPack {
-    /// Returns the prepared pack path.
-    pub fn pack_path(&self) -> &Path {
-        &self.pack
+    /// Returns the complete pack. A file remains until this owner is dropped.
+    #[must_use]
+    pub fn body(&self) -> &ScratchBody {
+        &self.body
     }
 
-    /// Returns the standard Git v2 pack index path.
-    pub fn index_path(&self) -> &Path {
+    /// Returns the standard Git v2 pack index.
+    #[must_use]
+    pub fn index(&self) -> &Bytes {
         &self.index
     }
 
-    /// Returns the standard Git reverse index path.
-    pub fn reverse_path(&self) -> &Path {
-        &self.reverse
+    /// Returns the standard Git reverse index.
+    #[must_use]
+    pub fn reverse_index(&self) -> &Bytes {
+        &self.reverse_index
     }
 
-    /// Returns the checksummed Crab object-kind sidecar path.
-    pub fn kinds_path(&self) -> &Path {
+    /// Returns the checksummed Crab object-kind sidecar.
+    #[must_use]
+    pub fn kinds(&self) -> &Bytes {
         &self.kinds
     }
 
@@ -176,17 +186,34 @@ impl PreparedPack {
     }
 }
 
+#[cfg(test)]
+impl PreparedPack {
+    /// Writes the pack and its sidecars as Git names them. Returns the pack's path.
+    pub(crate) fn write_files(&self, directory: &Path) -> std::path::PathBuf {
+        let pack = directory.join(format!("pack-{}.pack", self.git_sha1));
+        for (extension, bytes) in [
+            ("pack", &self.body.read().unwrap()),
+            ("idx", &self.index),
+            ("rev", &self.reverse_index),
+            ("kinds", &self.kinds),
+        ] {
+            std::fs::write(pack.with_extension(extension), bytes).unwrap();
+        }
+        pack
+    }
+}
+
 impl IncomingPack {
     /// Prepares self-contained artifacts without Git, an object database or storage writes.
     ///
-    /// Empty quarantines return `None`. Each unique object, including thin bases,
-    /// becomes a full zlib entry in OID order; this trades delta compression for
-    /// independent readability. `max_pack_bytes` bounds the output, not the input.
+    /// Empty quarantines return `None`. Each unique object of a small pack, including
+    /// thin bases, becomes a full zlib entry in OID order; this trades delta compression
+    /// for independent readability. A large received pack keeps its entries, and missing
+    /// thin bases follow them in full. `max_pack_bytes` bounds the output, not the input.
     /// Use a blocking worker and an existing temporary volume directory. Peak
-    /// additional disk is two bounded packs plus O(object count) index sidecars.
-    /// Indexing uses one worker and allocations bounded by quarantine's object
-    /// count and maximum object size. Cancellation is checked during streaming
-    /// and indexing, and between the bounded sidecar operations.
+    /// additional disk is two bounded packs; the sidecars stay in memory. Indexing
+    /// uses one worker and allocations bounded by quarantine's object count and
+    /// maximum object size. Cancellation is checked during streaming.
     pub fn prepare(
         &self,
         directory: &Path,
@@ -279,29 +306,34 @@ impl IncomingPack {
         let directory = self
             .directory
             .space()
-            .directory(directory, "crab-prepared-")?;
-        let staging_pack = directory.path().join("normalized.pack");
+            .directory(directory, "crab-prepared-");
         let started = Instant::now();
         let WrittenPack {
+            directory,
+            body,
             size,
             git_sha1,
             mut index_entries,
             delta_depths,
             external_delta_count,
             external_delta_bases: external_delta_map,
-        } = self.write_normalized(
-            &directory,
-            max_pack_bytes,
-            cancelled,
-            delta_bases,
-            external_delta_bases,
-            max_delta_depth,
-            max_delta_object_bytes,
-        )?;
+        } = match &self.decoded {
+            Decoded::Kept(kept) => self.complete(kept, directory, max_pack_bytes, cancelled)?,
+            _ => self.write_normalized(
+                directory,
+                max_pack_bytes,
+                cancelled,
+                delta_bases,
+                external_delta_bases,
+                max_delta_depth,
+                max_delta_object_bytes,
+            )?,
+        };
         tracing::info!(
             phase = "encode",
             objects = object_count,
             bytes = size,
+            kept = matches!(self.decoded, Decoded::Kept(_)),
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "Git preparation phase completed"
         );
@@ -314,44 +346,30 @@ impl IncomingPack {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let pack = directory.path().join(format!("pack-{git_sha1}.pack"));
-        std::fs::rename(staging_pack, &pack)?;
-        let index = pack.with_extension("idx");
-        // Sidecar writers may rename a temporary file. Their format bounds cover
-        // all writes once, including large index offsets, before creation.
-        let index_bytes =
-            crate::max_pack_index_size(u64::from(object_count)).ok_or(PreparePackError::Limit)?;
-        directory.reserve(index_bytes)?;
-        write_pack_index_v2(&mut index_entries, &index, git_sha1)?;
-        let reverse = pack.with_extension("rev");
-        let reverse_bytes = crate::pack_reverse_index_size(u64::from(object_count))
-            .ok_or(PreparePackError::Limit)?;
-        directory.reserve(reverse_bytes)?;
-        write_pack_reverse_index(&index, &reverse)?;
-        check(cancelled)?;
-        let locations = PackLocationIter::open(&index, &reverse, size)?;
-        if locations.pack_checksum() != git_sha1
-            || !locations
-                .sorted_object_ids()
-                .eq(self.objects.keys().copied())
+        // Entries still stand in pack order, as the kind sidecar needs them.
+        let mut metadata = Vec::with_capacity(index_entries.len());
+        for entry in &index_entries {
+            let object = self
+                .objects
+                .get(&entry.oid)
+                .ok_or(PreparePackError::Mismatch("unknown indexed object"))?;
+            metadata.push((object.kind, external_delta_map.get(&entry.oid).copied()));
+        }
+        let kinds = encode_pack_kind_metadata_with_external_deltas(git_sha1, &metadata)?;
+        let label = Path::new("prepared pack index");
+        let index = encode_pack_index_v2(&mut index_entries, label, git_sha1)?;
+        if !index_entries
+            .iter()
+            .map(|entry| &entry.oid)
+            .eq(self.objects.keys())
         {
             return Err(PreparePackError::Mismatch("indexed object identities"));
         }
-        let mut metadata = Vec::with_capacity(self.objects.len());
-        for location in locations {
-            check(cancelled)?;
-            let location = location?;
-            let kind = self
-                .objects
-                .get(&location.oid)
-                .ok_or(PreparePackError::Mismatch("unknown indexed object"))?
-                .kind;
-            metadata.push((kind, external_delta_map.get(&location.oid).copied()));
-        }
-        let kinds_path = pack.with_extension("kinds");
-        let kinds = encode_pack_kind_metadata_with_external_deltas(git_sha1, &metadata)?;
-        directory.reserve(kinds.len() as u64)?;
-        std::fs::write(&kinds_path, kinds)?;
+        let offsets = index_entries
+            .iter()
+            .map(|entry| entry.offset)
+            .collect::<Vec<_>>();
+        let reverse_index = encode_pack_reverse_index(&offsets, label, git_sha1)?;
         tracing::info!(
             phase = "sidecars",
             objects = object_count,
@@ -360,7 +378,7 @@ impl IncomingPack {
         );
         let started = Instant::now();
         let mut content_hash = blake3::Hasher::new();
-        let mut file = File::open(&pack)?;
+        let mut file = body.open()?;
         let mut buffer = [0; 64 * 1024];
         loop {
             check(cancelled)?;
@@ -378,10 +396,10 @@ impl IncomingPack {
         );
         Ok(Some(PreparedPack {
             _directory: directory,
-            pack,
-            index,
-            reverse,
-            kinds: kinds_path,
+            body,
+            index: index.into(),
+            reverse_index: reverse_index.into(),
+            kinds: kinds.into(),
             size,
             object_count,
             git_sha1,
@@ -392,9 +410,143 @@ impl IncomingPack {
         }))
     }
 
+    /// Makes a client's pack self-contained. Its entries stay as they came.
+    fn complete(
+        &self,
+        kept: &KeptPack,
+        directory: ScratchDirectory,
+        max_pack_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<WrittenPack> {
+        let mut index_entries = kept
+            .received()
+            .iter()
+            .map(|entry| PackIndexEntry {
+                oid: entry.oid,
+                crc32: entry.crc32,
+                offset: entry.offset,
+            })
+            .collect::<Vec<_>>();
+        let mut delta_depths = kept
+            .received()
+            .iter()
+            .map(|entry| (entry.oid, entry.depth))
+            .collect::<BTreeMap<_, _>>();
+        let pack = &kept.pack;
+        if kept.missing().is_empty() {
+            if pack.size > max_pack_bytes {
+                return Err(PreparePackError::Limit);
+            }
+            return Ok(WrittenPack {
+                directory: pack.directory.clone(),
+                body: pack.body.clone(),
+                size: pack.size,
+                git_sha1: pack.checksum,
+                index_entries,
+                delta_depths,
+                external_delta_count: 0,
+                external_delta_bases: HashMap::new(),
+            });
+        }
+        let max_body = max_pack_bytes
+            .checked_sub(20)
+            .ok_or(PreparePackError::Limit)?;
+        let mut out = BufWriter::new(directory.create("completed.pack"));
+        let mut checksum = Sha1::new();
+        let mut size = 0;
+        let mut header = self.pack_header()?;
+        write_chunk(&mut out, &mut checksum, &mut size, max_body, &header)?;
+        let mut body = pack.body.open()?;
+        body.seek(SeekFrom::Start(size))?;
+        let mut body = body.take(pack.size - size - 20);
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            check(cancelled)?;
+            let count = body.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            write_chunk(
+                &mut out,
+                &mut checksum,
+                &mut size,
+                max_body,
+                &buffer[..count],
+            )?;
+        }
+        if body.limit() != 0 {
+            return Err(PreparePackError::Mismatch("truncated received pack"));
+        }
+        let mut decoded = self.decoded_objects()?;
+        for oid in kept.missing().iter().map(|entry| entry.oid) {
+            check(cancelled)?;
+            let object = self
+                .objects
+                .get(&oid)
+                .ok_or(PreparePackError::Mismatch("thin base disappeared"))?;
+            let offset = size;
+            header.clear();
+            full_header(object.kind).write_to(object.size as u64, &mut header)?;
+            let mut entry_crc = crc32fast::Hasher::new();
+            write_entry_chunk(
+                &mut out,
+                &mut checksum,
+                &mut entry_crc,
+                &mut size,
+                max_body,
+                &header,
+            )?;
+            write_object(
+                &mut decoded,
+                object,
+                cancelled,
+                &mut out,
+                &mut checksum,
+                &mut entry_crc,
+                &mut size,
+                max_body,
+            )?;
+            index_entries.push(PackIndexEntry {
+                oid,
+                crc32: entry_crc.finalize(),
+                offset,
+            });
+            delta_depths.insert(oid, 0);
+        }
+        let git_sha1 = ObjectId::from(<[u8; 20]>::from(checksum.finalize()));
+        out.write_all(git_sha1.as_bytes())?;
+        let out = out.into_inner().map_err(io::IntoInnerError::into_error)?;
+        Ok(WrittenPack {
+            directory,
+            body: out.finish()?,
+            size: size + 20,
+            git_sha1,
+            index_entries,
+            delta_depths,
+            external_delta_count: 0,
+            external_delta_bases: HashMap::new(),
+        })
+    }
+
+    fn pack_header(&self) -> Result<Vec<u8>> {
+        let count = u32::try_from(self.objects.len())
+            .map_err(|_| PreparePackError::Mismatch("object count"))?;
+        let mut header = b"PACK\0\0\0\x02".to_vec();
+        header.extend_from_slice(&count.to_be_bytes());
+        Ok(header)
+    }
+
+    fn decoded_objects(&self) -> Result<DecodedObjects<'_>> {
+        Ok(match &self.decoded {
+            Decoded::Generated(objects) => DecodedObjects::Generated(objects),
+            Decoded::Received(body) => DecodedObjects::Spool(body.open()?),
+            Decoded::Kept(pack) => DecodedObjects::Kept(pack),
+        })
+    }
+
     fn write_normalized(
         &self,
-        directory: &ScratchDirectory,
+        directory: ScratchDirectory,
         max_pack_bytes: u64,
         cancelled: &AtomicBool,
         delta_bases: &BTreeMap<ObjectId, ObjectId>,
@@ -405,18 +557,12 @@ impl IncomingPack {
         let max_body = max_pack_bytes
             .checked_sub(20)
             .ok_or(PreparePackError::Limit)?;
-        let mut out = BufWriter::new(directory.create("normalized.pack")?);
+        let mut out = BufWriter::new(directory.create("normalized.pack"));
         let mut checksum = Sha1::new();
         let mut size = 0;
-        let mut header = b"PACK\0\0\0\x02".to_vec();
-        let count = u32::try_from(self.objects.len())
-            .map_err(|_| PreparePackError::Mismatch("object count"))?;
-        header.extend_from_slice(&count.to_be_bytes());
+        let mut header = self.pack_header()?;
         write_chunk(&mut out, &mut checksum, &mut size, max_body, &header)?;
-        let mut decoded = match &self.generated {
-            Some(objects) => DecodedObjects::Generated(objects),
-            None => DecodedObjects::Spool(File::open(self.directory.path().join("objects"))?),
-        };
+        let mut decoded = self.decoded_objects()?;
         let mut written = HashMap::<ObjectId, (u64, u32)>::with_capacity(self.objects.len());
         let mut index_entries = Vec::with_capacity(self.objects.len());
         let mut external_delta_count = 0_u32;
@@ -470,18 +616,11 @@ impl IncomingPack {
                 max_body,
                 &header,
             )?;
-            // Tree object IDs compress poorly. Favor bounded encoding latency
-            // for growing directories; blob compression retains its size policy.
-            let compression = if object.kind == gix_object::Kind::Tree {
-                Compression::fast()
-            } else {
-                Compression::default()
-            };
             match delta {
                 Some(delta) => {
                     write_compressed(
                         Cursor::new(delta.bytes),
-                        compression,
+                        compression(object.kind),
                         cancelled,
                         &mut out,
                         &mut checksum,
@@ -490,26 +629,16 @@ impl IncomingPack {
                         max_body,
                     )?;
                 }
-                None => {
-                    // The reader checks a verified buffer binding before hash elision.
-                    let source = ObjectHashReader::new(decoded.reader(object)?, object);
-                    let source = write_compressed(
-                        source,
-                        compression,
-                        cancelled,
-                        &mut out,
-                        &mut checksum,
-                        &mut entry_crc,
-                        &mut size,
-                        max_body,
-                    )?;
-                    if source.inner.remaining() != 0 {
-                        return Err(PreparePackError::Mismatch("truncated object spool"));
-                    }
-                    if source.object_id().is_some_and(|oid| oid != object.oid) {
-                        return Err(PreparePackError::Mismatch("indexed object identities"));
-                    }
-                }
+                None => write_object(
+                    &mut decoded,
+                    object,
+                    cancelled,
+                    &mut out,
+                    &mut checksum,
+                    &mut entry_crc,
+                    &mut size,
+                    max_body,
+                )?,
             }
             index_entries.push(PackIndexEntry {
                 oid,
@@ -520,8 +649,10 @@ impl IncomingPack {
         }
         let git_sha1 = ObjectId::from(<[u8; 20]>::from(checksum.finalize()));
         out.write_all(git_sha1.as_bytes())?;
-        out.flush()?;
+        let out = out.into_inner().map_err(io::IntoInnerError::into_error)?;
         Ok(WrittenPack {
+            directory,
+            body: out.finish()?,
             size: size + 20,
             git_sha1,
             index_entries,
@@ -536,8 +667,9 @@ impl IncomingPack {
 }
 
 enum DecodedObjects<'a> {
-    Spool(File),
-    Generated(&'a BTreeMap<ObjectId, bytes::Bytes>),
+    Spool(Box<dyn ScratchReader>),
+    Kept(&'a KeptPack),
+    Generated(&'a BTreeMap<ObjectId, Bytes>),
 }
 
 impl DecodedObjects<'_> {
@@ -547,6 +679,10 @@ impl DecodedObjects<'_> {
                 file.seek(SeekFrom::Start(object.offset))?;
                 Ok(ObjectReader::Spool(file.take(object.size as u64)))
             }
+            Self::Kept(pack) => {
+                let data = pack.read(object.offset as usize, object.kind)?;
+                Ok(ObjectReader::Kept(data.reader()))
+            }
             Self::Generated(objects) => {
                 Ok(ObjectReader::Generated(generated_bytes(objects, object)?))
             }
@@ -555,7 +691,8 @@ impl DecodedObjects<'_> {
 }
 
 enum ObjectReader<'a> {
-    Spool(io::Take<&'a mut File>),
+    Spool(io::Take<&'a mut Box<dyn ScratchReader>>),
+    Kept(bytes::buf::Reader<Bytes>),
     Generated(&'a [u8]),
 }
 
@@ -563,6 +700,7 @@ impl ObjectReader<'_> {
     fn remaining(&self) -> u64 {
         match self {
             Self::Spool(reader) => reader.limit(),
+            Self::Kept(reader) => reader.get_ref().len() as u64,
             Self::Generated(bytes) => bytes.len() as u64,
         }
     }
@@ -572,13 +710,14 @@ impl Read for ObjectReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Spool(reader) => reader.read(buffer),
+            Self::Kept(reader) => reader.read(buffer),
             Self::Generated(bytes) => bytes.read(buffer),
         }
     }
 }
 
 fn generated_bytes<'a>(
-    objects: &'a BTreeMap<ObjectId, bytes::Bytes>,
+    objects: &'a BTreeMap<ObjectId, Bytes>,
     object: &super::IncomingObject,
 ) -> Result<&'a [u8]> {
     let bytes = objects
@@ -734,6 +873,11 @@ fn read_object_bytes<'a>(
                 return Ok(Cow::Borrowed(bytes));
             }
             Cow::Borrowed(bytes)
+        }
+        DecodedObjects::Kept(pack) => {
+            return Ok(Cow::Owned(
+                pack.read(object.offset as usize, object.kind)?.into(),
+            ));
         }
         DecodedObjects::Spool(file) => {
             let mut bytes = Vec::new();
@@ -925,6 +1069,48 @@ fn append_delta_copy(mut offset: usize, mut size: usize, output: &mut Vec<u8>) -
         output.extend_from_slice(&arguments);
         size -= count;
         offset = offset.checked_add(count).ok_or(PreparePackError::Limit)?;
+    }
+    Ok(())
+}
+
+/// Tree object IDs compress poorly. Favor bounded encoding latency for growing
+/// directories; blob compression retains its size policy.
+fn compression(kind: gix_object::Kind) -> Compression {
+    if kind == gix_object::Kind::Tree {
+        Compression::fast()
+    } else {
+        Compression::default()
+    }
+}
+
+/// Writes the complete data of one object and checks its identity again.
+fn write_object(
+    decoded: &mut DecodedObjects<'_>,
+    object: &IncomingObject,
+    cancelled: &AtomicBool,
+    out: &mut impl Write,
+    checksum: &mut Sha1,
+    entry_crc: &mut crc32fast::Hasher,
+    size: &mut u64,
+    limit: u64,
+) -> Result<()> {
+    // The reader checks a verified buffer binding before hash elision.
+    let source = ObjectHashReader::new(decoded.reader(object)?, object);
+    let source = write_compressed(
+        source,
+        compression(object.kind),
+        cancelled,
+        out,
+        checksum,
+        entry_crc,
+        size,
+        limit,
+    )?;
+    if source.inner.remaining() != 0 {
+        return Err(PreparePackError::Mismatch("truncated object spool"));
+    }
+    if source.object_id().is_some_and(|oid| oid != object.oid) {
+        return Err(PreparePackError::Mismatch("indexed object identities"));
     }
     Ok(())
 }

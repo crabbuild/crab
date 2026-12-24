@@ -9,12 +9,15 @@ use futures_util::{StreamExt, TryStreamExt};
 use object_store::ObjectMeta;
 
 use crate::capsule_protocol::{
-    CapsuleControl, CapsuleRefHead, CapsuleRun, CapsuleRunControl, CapsuleSectionKind,
-    HistorySegment, HistorySegmentPointer, LayeredCheckpoint, MAX_CAPSULE_REF_HEADS,
-    MAX_HISTORY_SEGMENT_BYTES, MAX_ROOT_BYTES, PointerCatalog, RootRecord, capsule_ref_name_key,
+    AcceptedPublication, CapsuleControl, CapsuleRefHead, CapsuleRun, CapsuleRunControl,
+    CapsuleSectionKind, HistorySegment, HistorySegmentPointer, LayeredCheckpoint,
+    MAX_CAPSULE_REF_HEADS, MAX_HISTORY_SEGMENT_BYTES, MAX_ROOT_BYTES, PointerCatalog, RootRecord,
+    capsule_ref_name_key,
 };
 use crate::error::MetadataError;
 use crate::error::Result;
+
+use super::ref_head::HistoryPages;
 
 #[cfg(test)]
 #[path = "store_tests.rs"]
@@ -31,20 +34,24 @@ mod catalog_order_tests;
 /// A verified stored root and the provider token protecting its next update.
 #[derive(Debug, Clone)]
 pub struct RootSnapshot {
-    record: RootRecord,
+    record: Arc<RootRecord>,
     etag: ETag,
 }
 
 impl RootSnapshot {
+    fn new(record: RootRecord, etag: ETag) -> Self {
+        Self {
+            record: Arc::new(record),
+            etag,
+        }
+    }
+
     /// Decode a root together with the provider token observed for those exact bytes.
     ///
     /// The caller supplies bytes and the token from the same authenticated read
     /// or committed CAS receipt. A historical token confers no current write authority.
     pub fn from_provider_observation(bytes: Bytes, etag: ETag) -> Result<Self> {
-        Ok(Self {
-            record: RootRecord::decode(bytes)?,
-            etag,
-        })
+        Ok(Self::new(RootRecord::decode(bytes)?, etag))
     }
 
     /// Return the immutable generation and ref state captured by this snapshot.
@@ -77,7 +84,7 @@ impl RootSnapshot {
                 "committed root does not directly extend its CAS snapshot",
             ));
         }
-        Ok(Self { record, etag })
+        Ok(Self::new(record, etag))
     }
 
     /// Bind a checkpoint-only root replacement to its exact CAS predecessor.
@@ -98,7 +105,7 @@ impl RootSnapshot {
                 "committed checkpoint root does not replace its exact CAS snapshot",
             ));
         }
-        Ok(Self { record, etag })
+        Ok(Self::new(record, etag))
     }
 
     /// Bind a checkpoint that folds visible per-ref heads into a new root generation.
@@ -123,7 +130,7 @@ impl RootSnapshot {
                 "committed ref checkpoint does not extend its exact CAS snapshot",
             ));
         }
-        Ok(Self { record, etag })
+        Ok(Self::new(record, etag))
     }
 
     /// Bind an explicit epoch-rotating format upgrade to its exact CAS predecessor.
@@ -151,7 +158,7 @@ impl RootSnapshot {
                 "committed format upgrade does not replace its exact legacy snapshot",
             ));
         }
-        Ok(Self { record, etag })
+        Ok(Self::new(record, etag))
     }
 
     /// Bind a HEAD-only root replacement to its exact CAS predecessor.
@@ -175,7 +182,7 @@ impl RootSnapshot {
                 "committed HEAD root changed published repository state",
             ));
         }
-        Ok(Self { record, etag })
+        Ok(Self::new(record, etag))
     }
 
     /// Bind a GC fence transition that preserves all logical repository state.
@@ -199,7 +206,7 @@ impl RootSnapshot {
                 "committed maintenance root changed logical repository state",
             ));
         }
-        Ok(Self { record, etag })
+        Ok(Self::new(record, etag))
     }
 
     /// Bind a fenced history-frontier replacement to its exact CAS predecessor.
@@ -225,7 +232,7 @@ impl RootSnapshot {
                 "committed history root changed non-history repository state",
             ));
         }
-        Ok(Self { record, etag })
+        Ok(Self::new(record, etag))
     }
 
     /// Bind a restore fence that preserves state while retiring old ref heads.
@@ -249,7 +256,7 @@ impl RootSnapshot {
                 "committed restore fence changed repository state",
             ));
         }
-        Ok(Self { record, etag })
+        Ok(Self::new(record, etag))
     }
 
     /// Bind an atomic historical restore to its fenced CAS predecessor.
@@ -277,7 +284,7 @@ impl RootSnapshot {
                 "committed restore does not replace its exact fenced snapshot",
             ));
         }
-        Ok(Self { record, etag })
+        Ok(Self::new(record, etag))
     }
 }
 
@@ -293,7 +300,7 @@ pub async fn create_root(router: &StoreLayout<Store>, record: RootRecord) -> Res
         .store()
         .create_strict_with_etag(&router.capsule_root_path(), record.bytes().clone())
         .await?;
-    Ok(RootSnapshot { record, etag })
+    Ok(RootSnapshot::new(record, etag))
 }
 
 /// Load and verify the single root used by readers and publication CAS.
@@ -725,7 +732,7 @@ pub async fn capture_ref_heads(
     // Read-only callers need heads and activations without retaining provider
     // receipts. Both APIs share capture and authority validation.
     let snapshot = capture_ref_head_snapshot(router, root).await?;
-    Ok((snapshot.heads, snapshot.active))
+    Ok(snapshot.into_heads())
 }
 
 /// Load individually observed ref heads for push discovery.
@@ -750,9 +757,11 @@ pub async fn load_ref_heads_for_push(
 }
 
 /// Stable ref-head bodies and provider tokens; activation outcomes are never persisted.
+///
+/// Snapshots that follow each other share every head that did not move.
 pub struct RefHeadSnapshot {
-    heads: Vec<CapsuleRefHead>,
-    active: BTreeSet<String>,
+    heads: Vec<Arc<CapsuleRefHead>>,
+    active: Arc<BTreeSet<String>>,
     identities: Vec<ETag>,
     repository_id: String,
     ref_epoch: String,
@@ -775,16 +784,125 @@ impl RefHeadSnapshot {
         router: &StoreLayout<Store>,
         root: &super::RepositoryRoot,
     ) -> Result<Self> {
+        let active = &self.active;
+        let mut incomplete = Vec::new();
         for head in &mut self.heads {
-            head.resolve_history(router, root, &self.active).await?;
+            if head.lacks_history(root, active)? {
+                incomplete.push(Arc::make_mut(head));
+            }
         }
+        // Each page of a ref names the one before it. Other refs need not wait for them.
+        let pages = HistoryPages::default();
+        futures_util::stream::iter(incomplete.into_iter().map(Ok))
+            .try_for_each_concurrent(32, |head| {
+                head.resolve_history_through(&pages, router, root, active)
+            })
+            .await?;
         Ok(self)
+    }
+
+    fn into_heads(self) -> (Vec<CapsuleRefHead>, BTreeSet<String>) {
+        let heads = self.heads.into_iter().map(Arc::unwrap_or_clone);
+        (heads.collect(), Arc::unwrap_or_clone(self.active))
+    }
+
+    /// Layer publications that a durable log accepted before the origin shows them.
+    ///
+    /// Supply `accepted` in log order. Each ref joins its chain at the transaction
+    /// this capture shows, which skips entries the origin already holds. Fails if
+    /// a ref shows a transaction outside its chain: something else moved it.
+    pub fn with_accepted<'a>(
+        &self,
+        root: &super::RepositoryRoot,
+        accepted: impl IntoIterator<Item = &'a AcceptedPublication>,
+    ) -> Result<Self> {
+        let mut heads = self.heads.clone();
+        let mut unjoined = BTreeSet::new();
+        for publication in accepted {
+            if publication.ref_epoch != self.ref_epoch {
+                return Err(contract_error(
+                    "accepted publication belongs to another ref epoch",
+                ));
+            }
+            let transaction = publication.transaction_id()?;
+            for moved in &publication.refs {
+                let name = moved.name.as_str();
+                let position = heads.binary_search_by(|head| head.ref_name().cmp(name));
+                let previous = position
+                    .ok()
+                    .map(|index| heads[index].visible(&self.active));
+                let shown = previous.and_then(|state| state.transaction_id());
+                if shown == Some(transaction) {
+                    unjoined.remove(name);
+                } else if shown == moved.predecessor.as_deref() {
+                    let next = CapsuleRefHead::accepted(root, previous, publication, moved)?;
+                    unjoined.remove(name);
+                    match position {
+                        Ok(index) => heads[index] = Arc::new(next),
+                        Err(index) => heads.insert(index, Arc::new(next)),
+                    }
+                } else {
+                    unjoined.insert(name);
+                }
+            }
+        }
+        if let Some(name) = unjoined.first() {
+            return Err(contract_error(format!(
+                "origin moved {name} outside its accepted publications"
+            )));
+        }
+        Ok(Self {
+            heads,
+            active: Arc::clone(&self.active),
+            repository_id: self.repository_id.clone(),
+            ref_epoch: self.ref_epoch.clone(),
+            // Accepted heads have no provider identity to bind a body cache.
+            identities: Vec::new(),
+            origin: None,
+        })
     }
 
     /// Return the validated current-epoch heads in canonical ref-name order.
     #[must_use]
-    pub fn heads(&self) -> &[CapsuleRefHead] {
+    pub fn heads(&self) -> &[Arc<CapsuleRefHead>] {
         &self.heads
+    }
+
+    /// Refs that moved since `earlier`, a capture of the same root.
+    ///
+    /// `None` unless every ref only extended the history that `earlier` shows.
+    /// Read the whole capture then, which also names what is wrong with it.
+    #[must_use]
+    pub fn extended_since<'a>(
+        &'a self,
+        earlier: &Self,
+        root: &super::RepositoryRoot,
+    ) -> Option<Vec<super::ExtendedRef<'a>>> {
+        if self.active != earlier.active || self.ref_epoch != earlier.ref_epoch {
+            return None;
+        }
+        let mut shown = earlier.heads.iter().peekable();
+        let mut extended = Vec::new();
+        for head in &self.heads {
+            let previous = shown.next_if(|previous| {
+                Arc::ptr_eq(previous, head) || previous.ref_name() == head.ref_name()
+            });
+            if previous.is_some_and(|previous| Arc::ptr_eq(previous, head)) {
+                continue;
+            }
+            let state = head.visible(&self.active);
+            let previous = previous.map(|head| head.visible(&self.active));
+            if previous != Some(state) {
+                extended.push(super::ExtendedRef::new(
+                    root,
+                    head.ref_name(),
+                    previous,
+                    state,
+                )?);
+            }
+        }
+        // Both lists are in name order, so a head that vanished is still waiting here.
+        shown.next().is_none().then_some(extended)
     }
 
     /// Return freshly resolved committed activations for this capture only.
@@ -806,7 +924,11 @@ impl RefHeadSnapshot {
                 .iter()
                 .zip(&self.identities)
                 .map(|(head, identity)| {
-                    (head, identity.e_tag.as_deref(), identity.version.as_deref())
+                    (
+                        head.as_ref(),
+                        identity.e_tag.as_deref(),
+                        identity.version.as_deref(),
+                    )
                 }),
         )
     }
@@ -949,7 +1071,7 @@ pub async fn capture_ref_heads_bounded(
         remaining: std::sync::atomic::AtomicU64::new(max_body_bytes),
     };
     let snapshot = capture_ref_head_snapshot_inner(router, root, Some(&budget), None).await?;
-    Ok((snapshot.heads, snapshot.active))
+    Ok(snapshot.into_heads())
 }
 
 struct RefCaptureBudget {
@@ -1058,8 +1180,8 @@ async fn capture_ref_head_snapshot_inner(
             })
             .collect::<Result<Vec<_>>>()?;
         return Ok(RefHeadSnapshot {
-            heads,
-            active,
+            heads: heads.into_iter().map(Arc::new).collect(),
+            active: Arc::new(active),
             identities,
             repository_id: root.repository_id().to_owned(),
             ref_epoch: root.ref_epoch().to_owned(),

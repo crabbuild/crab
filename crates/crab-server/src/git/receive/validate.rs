@@ -20,6 +20,7 @@ pub(super) fn options(
     crab_remote::prepare::Options {
         inspect_visible_tip,
         subtree: None,
+        borrow_closures: false,
         layout,
         graph: GraphLimits {
             max_ref_updates,

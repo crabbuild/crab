@@ -1,7 +1,7 @@
 //! Private management routes, health checks, and runtime metrics.
 
 use super::{
-    APP_ADMISSION_CAPACITY, BULK_READ_CAPACITY, DATASET_READ_CAPACITY, GIT_ADMISSION_CAPACITY,
+    APP_ADMISSION_CAPACITY, BULK_READ_CAPACITY, DATASET_READ_CAPACITY,
     MAINTENANCE_ADMISSION_CAPACITY, READ_ADMISSION_CAPACITY, Server,
 };
 use crate::Result;
@@ -569,16 +569,18 @@ async fn render_metrics(State(server): State<Arc<Server>>) -> Response {
             server.dataset_reads.available_permits(),
             server.dataset_projections.available_permits(),
             server.git_discovery.available_permits(),
+            server.receive_admission.available_permits(),
         ],
         admission_capacity: [
             READ_ADMISSION_CAPACITY,
-            GIT_ADMISSION_CAPACITY,
+            server.transfer_admission.local_capacity(),
             APP_ADMISSION_CAPACITY,
             MAINTENANCE_ADMISSION_CAPACITY,
             BULK_READ_CAPACITY,
             DATASET_READ_CAPACITY,
             server.dataset_projections.local_capacity(),
-            GIT_ADMISSION_CAPACITY,
+            server.transfer_admission.local_capacity(),
+            server.receive_admission.local_capacity(),
         ],
     });
     if server.huggingface.is_some() {

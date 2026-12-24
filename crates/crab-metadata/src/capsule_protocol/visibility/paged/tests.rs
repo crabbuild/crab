@@ -83,6 +83,7 @@ fn re_signed_visibility_cannot_add_and_remove_the_same_oid() {
         shared: None,
         inline_added_root: None,
         inline_removed_root: None,
+        borrows: false,
     };
     let refs = writer
         .tree(
@@ -101,6 +102,68 @@ fn re_signed_visibility_cannot_add_and_remove_the_same_oid() {
         shared: None,
     };
     assert!(decode(&wire(writer.bytes, descriptor)).is_err());
+}
+
+/// The row of one edit as release v2.0.0-alpha.2 reads it.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "only the names of the fields matter")]
+struct ReleasedRow {
+    name: String,
+    old_oid: Option<String>,
+    new_oid: String,
+    replaces: bool,
+    added: serde_json::Value,
+    removed: serde_json::Value,
+    shared: Option<serde_json::Value>,
+    inline_added_root: Option<serde_json::Value>,
+    inline_removed_root: Option<serde_json::Value>,
+}
+
+#[test]
+fn the_tagged_release_refuses_only_evidence_that_borrows() {
+    use crate::git_visibility::{GitVisibilityDictionary, GitVisibilityObjects};
+    let (main, topic) = ("refs/heads/main", "refs/heads/topic");
+    let tip = |digit: char| digit.to_string().repeat(40);
+    let dictionary = GitVisibilityDictionary::new(vec![tip('3')]).unwrap();
+    let shared = GitVisibilityObjects::from_shared_ordinals(dictionary, vec![0]).unwrap();
+    for added in [vec![tip('3')].into(), shared] {
+        let edit = |borrows| GitVisibilityEdit {
+            version: GIT_VISIBILITY_EDIT_VERSION,
+            old_oid: Some(tip('1')),
+            new_oid: tip('3'),
+            replaces: false,
+            added: added.clone(),
+            removed: GitVisibilityObjects::default(),
+            borrows,
+        };
+        let edits = [(main, edit(false)), (topic, edit(true))];
+        let delta = CapsuleVisibilityDelta::new(
+            edits
+                .map(|(name, edit)| (name.to_owned(), edit))
+                .into_iter()
+                .collect(),
+        );
+        let bytes = encode(&delta.unwrap()).unwrap();
+        let descriptor = Descriptor::decode(&bytes).unwrap();
+        let rows = crate::pages::scan(
+            &bytes[..descriptor.body_bytes as usize],
+            &descriptor.refs,
+            Kind::VisibilityRefs,
+            "capsule visibility refs",
+            &mut BTreeMap::new(),
+        );
+        for (_, row) in rows.unwrap() {
+            let name = serde_json::from_slice::<serde_json::Value>(&row).unwrap()["name"].take();
+            match serde_json::from_slice::<ReleasedRow>(&row) {
+                Ok(released) => assert_eq!((name, released.name.as_str()), (main.into(), main)),
+                Err(error) => {
+                    assert_eq!(name, topic);
+                    assert!(error.to_string().contains("unknown field `borrows`"));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -160,6 +223,7 @@ fn shared_fixture(first: u8) -> CapsuleVisibilityDelta {
                         replaces: true,
                         added: objects.clone(),
                         removed: GitVisibilityObjects::default(),
+                        borrows: false,
                     },
                 )
             })

@@ -6,8 +6,11 @@
 //! account revision: suspension or a provisioning change revokes the token for
 //! good, exactly like the browser sessions issued before that change.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Weak},
+    time::Instant,
+};
 
 use axum::{
     Extension, Json, Router,
@@ -24,6 +27,7 @@ use super::{
         self as credentials, AccountCredentialRequestStatus, Family, Input, SecretMaterial, manager,
     },
     key, now_epoch,
+    state::Checked,
 };
 use crate::{RepositoryAccess, server::Server};
 
@@ -223,28 +227,47 @@ fn parse(token: &str) -> Option<Uuid> {
 }
 
 type Check = tokio::sync::OnceCell<Option<credentials::LiveCredential>>;
-pub(super) type PendingChecks = std::collections::HashMap<Uuid, std::sync::Weak<Check>>;
+
+#[derive(Default)]
+pub(super) struct Checks {
+    /// Checks that have not read storage yet.
+    pending: HashMap<Uuid, Weak<Check>>,
+    /// Successful checks that later requests may still rely on.
+    passed: HashMap<Uuid, Checked<Arc<Check>>>,
+}
 
 impl Authentication {
-    async fn live_personal_token(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<credentials::LiveCredential>, AuthError> {
-        self.require_credential_preparation().await?;
-        self.state
-            .live_credential(self.issuer(), Family::PersonalToken, id)
-            .await
-    }
-
     pub(super) async fn verify_personal_token(&self, token: &str) -> Option<Principal> {
         let id = parse(token)?;
         // Only the public credential ID indexes enrollment. A caller knowing
         // that ID must still prove the secret independently of every peer.
+        let check = self.check_personal_token(id).await;
+        let record = check.get()?.as_ref()?;
+        let SecretMaterial::PersonalToken { digest } = record.material else {
+            return None;
+        };
+        if blake3::Hash::from_bytes(digest) != blake3::Hash::from_bytes(key(token)) {
+            return None;
+        }
+        personal_principal(id, record)
+    }
+
+    /// Whether a token that a request has already proven is still in force.
+    pub(super) async fn is_personal_token_live(&self, token: &PersonalToken) -> bool {
+        let check = self.check_personal_token(token.id).await;
+        check.get().is_some_and(Option::is_some)
+    }
+
+    async fn check_personal_token(&self, id: Uuid) -> Arc<Check> {
         let group = {
-            let mut pending = self.pending_personal.lock().await;
-            if let Some(group) = pending.get(&id).and_then(std::sync::Weak::upgrade) {
+            let mut checks = self.personal_checks.lock().await;
+            let passed = checks.passed.get(&id).filter(|check| check.is_current());
+            if let Some(passed) = passed {
+                Arc::clone(&passed.value)
+            } else if let Some(group) = checks.pending.get(&id).and_then(Weak::upgrade) {
                 group
             } else {
+                let pending = &mut checks.pending;
                 let group = Arc::new(Check::new());
                 if pending.len() >= 4096 {
                     pending.retain(|_, check| check.strong_count() != 0);
@@ -255,13 +278,13 @@ impl Authentication {
                 group
             }
         };
-        let record = group
+        group
             .get_or_init(|| async {
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 // Close before the first authority read. Cancellation may elect
                 // a replacement after another group has already registered.
                 {
-                    let mut pending = self.pending_personal.lock().await;
+                    let pending = &mut self.personal_checks.lock().await.pending;
                     if pending
                         .get(&id)
                         .is_some_and(|entry| entry.as_ptr() == Arc::as_ptr(&group))
@@ -269,17 +292,19 @@ impl Authentication {
                         pending.remove(&id);
                     }
                 }
-                self.live_personal_token(id).await.ok().flatten()
+                let started = Instant::now();
+                let check = self.live_credential(Family::PersonalToken, id);
+                let record = check.await.ok().flatten()?;
+                let passed = &mut self.personal_checks.lock().await.passed;
+                passed.retain(|_, check| check.is_current());
+                if passed.len() < 4096 {
+                    let value = Arc::clone(&group);
+                    passed.insert(id, Checked { value, started });
+                }
+                Some(record)
             })
-            .await
-            .as_ref()?;
-        let SecretMaterial::PersonalToken { digest } = record.material else {
-            return None;
-        };
-        if blake3::Hash::from_bytes(digest) != blake3::Hash::from_bytes(key(token)) {
-            return None;
-        }
-        personal_principal(id, record)
+            .await;
+        group
     }
 
     /// LFS clients PUT to the advertised URL without sending their PAT.
@@ -333,7 +358,7 @@ impl Authentication {
         id: Uuid,
     ) -> Result<Option<Principal>, AuthError> {
         Ok(self
-            .live_personal_token(id)
+            .live_credential(Family::PersonalToken, id)
             .await?
             .and_then(|record| personal_principal(id, &record)))
     }

@@ -16,7 +16,11 @@ use super::{
     publish::{TTL, active_locks, publication_turn},
 };
 use crate::{
-    cells::repository::git_publication::{DecideBatch, MAX_BATCH, Member},
+    auth::Principal,
+    cells::repository::{
+        git_log::Authority,
+        git_publication::{DecideBatch, MAX_BATCH, Member},
+    },
     repository::{Repository, settings},
     server::Server,
 };
@@ -72,7 +76,8 @@ struct Proposal {
     writers: GcWriters,
     member: Member,
     prepared: PreparedCapsulePublication,
-    reply: oneshot::Sender<bool>,
+    pusher: Option<Principal>,
+    reply: oneshot::Sender<crab_write::Result<bool>>,
     cancel: CancellationToken,
 }
 
@@ -87,6 +92,7 @@ impl Ticket {
         member: Member,
         prepared: PreparedCapsulePublication,
         writers: GcWriters,
+        pusher: Option<Principal>,
     ) -> crab_write::Result<bool> {
         let unavailable = || super::fence::authority(crate::cells::Error::Unavailable);
         let (reply, result) = oneshot::channel();
@@ -96,19 +102,19 @@ impl Ticket {
                 writers,
                 member,
                 prepared,
+                pusher,
                 reply,
                 cancel: self.cancel.clone(),
             })
             .map_err(|_| unavailable())?;
         // A lost command response is indeterminate. Only an explicit rejection
         // allows the caller to retire the publication pin.
-        result.await.map_err(|_| unavailable())
+        result.await.map_err(|_| unavailable())?
     }
 }
 
 async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>) -> Result<()> {
     let client = server.cells().ok_or(ReceiveError::Cancelled)?;
-    let identity = crate::app::mutation_identity()?;
     // A decision owns exactly one pair, named by its first attempt. A
     // cancelled writer must never retire pins that surviving members need.
     let reject_cancelled = |proposals: Vec<Proposal>| {
@@ -116,7 +122,7 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
             .into_iter()
             .filter_map(|p| {
                 if p.cancel.is_cancelled() {
-                    let _ = p.reply.send(false);
+                    let _ = p.reply.send(Ok(false));
                     None
                 } else {
                     Some(p)
@@ -136,13 +142,12 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
         };
         let claims = proposals.iter().map(|p| &p.writers).collect::<Vec<_>>();
         if let Some(owned) = repo.git_admission.take_group_pin(&claims, pin) {
-            proposals[0].member.decision.attempt = owned.attempt;
             break owned;
         }
         if let Err(error) = GcWriters::pin_group(&claims, pin).await {
             super::fence::retire_fenced_pin(repo, pin).await;
             for proposal in proposals {
-                let _ = proposal.reply.send(false);
+                let _ = proposal.reply.send(Ok(false));
             }
             return Err(error.into());
         }
@@ -155,24 +160,51 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
         }
         super::fence::retire_fenced_pin(repo, pin).await;
     };
-    let mut members = Vec::new();
+    let mut accepted = false;
+    for _ in 0..super::fence::DECISION_ATTEMPTS {
+        let access = proposals.iter().map(|p| p.pusher.as_ref());
+        let access = access.map(|pusher| super::fence::admit(server, repo, pusher));
+        let access = join_all(access).await;
+        let mut granted: Option<Authority> = None;
+        let mut admitted = Vec::with_capacity(proposals.len());
+        for (proposal, access) in proposals.into_iter().zip(access) {
+            match access {
+                Ok(until) => {
+                    granted = [granted, until].into_iter().flatten().min();
+                    admitted.push(proposal);
+                }
+                Err(error) => {
+                    let _ = proposal.reply.send(Err(super::fence::authority(error)));
+                }
+            }
+        }
+        proposals = admitted;
+        let Some(first) = proposals.first_mut() else {
+            super::fence::retire_fenced_pin(repo, pin).await;
+            return Ok(());
+        };
+        // The pin passes on to the next writer if the one that named it has left.
+        first.member.decision.attempt = pin.attempt;
+        let members = proposals.iter().map(|p| p.member.clone()).collect();
+        let identity = crate::app::mutation_identity()?;
+        accepted = client
+            .command::<DecideBatch>(repo.id, identity, (granted, members))
+            .await
+            .map_err(super::fence::authority)?
+            .output;
+        if accepted || granted.is_none_or(Authority::is_current) {
+            break;
+        }
+    }
+    let mut decisions = Vec::new();
     let mut publications = Vec::new();
     let mut replies = Vec::new();
     for proposal in proposals {
         publications.push(proposal.prepared);
-        members.push(proposal.member);
+        decisions.push(proposal.member.decision);
         replies.push(proposal.reply);
     }
-    let decisions = members
-        .iter()
-        .map(|m| m.decision.clone())
-        .collect::<Vec<_>>();
-    let count = members.len();
-    let accepted = client
-        .command::<DecideBatch>(repo.id, identity, members)
-        .await
-        .map_err(super::fence::authority)?
-        .output;
+    let count = decisions.len();
     if count > 1 {
         tracing::info!(repository = %repo.id, count, accepted, "Git publication group decision");
     }
@@ -192,7 +224,7 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
         super::fence::retire_fenced_pin(repo, pin).await;
     }
     for reply in replies {
-        let _ = reply.send(accepted);
+        let _ = reply.send(Ok(accepted));
     }
     Ok(())
 }

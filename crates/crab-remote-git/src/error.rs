@@ -455,6 +455,10 @@ pub enum Error {
         source: crate::GeneratedPackLeaseError,
     },
 
+    /// Other files used the local disk space of a response pack for too long.
+    #[error("local disk space for Git response packs is in use")]
+    ResponseSpaceBusy,
+
     /// A complete multi-pack response could not be consolidated.
     #[error("failed to consolidate complete Git response pack")]
     ResponsePackConsolidation {
@@ -482,6 +486,16 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// Whether active reads left too little memory. Fewer objects at once can fit.
+    #[must_use]
+    pub fn is_short_of_memory(&self) -> bool {
+        match self {
+            Self::LimitExceeded { limit, .. } => *limit == crate::resident::LIMIT,
+            Self::SharedRead { source } => source.is_short_of_memory(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn from_shared(source: std::sync::Arc<Self>) -> Self {
         match std::sync::Arc::try_unwrap(source) {
             Ok(error) => error,
@@ -609,6 +623,7 @@ impl Error {
             Self::Metadata(_) | Self::Manifest { .. } | Self::Inventory { .. } => "metadata",
             Self::Storage(_) => "storage",
             Self::GeneratedPackLease { .. } => "coordination",
+            Self::ResponseSpaceBusy => "limit",
             Self::ResponsePackConsolidation { .. } => "integrity",
             Self::CloseAfterFailure { .. } => "close",
             Self::Consumer { .. } => "consumer",

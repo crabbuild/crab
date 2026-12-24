@@ -224,6 +224,8 @@ impl Session {
 }
 
 pub(crate) struct GitToken {
+    /// Names its stored record.
+    key: Key,
     repository_id: uuid::Uuid,
     session: Arc<Session>,
     owner: String,
@@ -276,6 +278,8 @@ struct AuthState {
     account_audit_scan: Arc<Mutex<accounts::AccountAuditScan>>,
     account_audit_preparation_scan: Arc<Mutex<accounts::AccountAuditScan>>,
     credential_preparation_scan: Arc<Mutex<account_credentials::preparation::Scan>>,
+    credentials_prepared: Arc<AtomicBool>,
+    known_credentials: Arc<Mutex<account_credentials::KnownCredentials>>,
     flow_preparation_scan: Arc<Mutex<flows::Scan>>,
     pending_checks: Arc<Mutex<HashMap<Key, futures_util::future::WeakShared<SessionCheck>>>>,
 }
@@ -328,7 +332,7 @@ struct StoredGitToken {
 
 #[derive(Default)]
 struct GitTokenCache {
-    entries: HashMap<Key, Arc<GitToken>>,
+    entries: HashMap<Key, state::Checked<Arc<GitToken>>>,
     capture: Arc<()>,
 }
 
@@ -339,7 +343,7 @@ pub(crate) struct Authentication {
     oidc: OnceCell<DiscoveredOidc>,
     sessions: Mutex<HashMap<Key, Arc<Session>>>,
     git_tokens: Mutex<GitTokenCache>,
-    pending_personal: Mutex<personal_tokens::PendingChecks>,
+    personal_checks: Mutex<personal_tokens::Checks>,
     state: AuthState,
     cursor_key: [u8; 32],
     webhook_key: Option<[u8; 32]>,
@@ -387,6 +391,8 @@ impl Authentication {
             account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
             credential_preparation_scan: Arc::default(),
+            credentials_prepared: Arc::default(),
+            known_credentials: Arc::default(),
             flow_preparation_scan: Arc::default(),
         };
         let secret = config
@@ -446,7 +452,7 @@ impl Authentication {
             oidc: OnceCell::new(),
             sessions: Mutex::new(HashMap::new()),
             git_tokens: Mutex::default(),
-            pending_personal: Mutex::default(),
+            personal_checks: Mutex::default(),
             state,
             cursor_key,
             webhook_key,

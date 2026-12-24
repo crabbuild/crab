@@ -15,7 +15,7 @@ pub(crate) mod visibility;
 pub(crate) use rename::Rename;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
 #[cfg(test)]
@@ -1066,6 +1066,7 @@ pub struct CatalogStore {
     root: StorageRoot,
     backend: CatalogBackend,
     cellar_latest: Arc<RwLock<Option<cellar::Loaded>>>,
+    names: Arc<Mutex<cellar::Names>>,
     #[cfg(test)]
     path: object_store::path::Path,
     #[cfg(test)]
@@ -1140,6 +1141,7 @@ impl CatalogStore {
             root,
             backend: CatalogBackend::Fixture,
             cellar_latest: Default::default(),
+            names: Default::default(),
             path,
             latest: Arc::new(RwLock::new(None)),
         }
@@ -1154,6 +1156,7 @@ impl CatalogStore {
             root,
             backend: CatalogBackend::Cellar(client),
             cellar_latest: Default::default(),
+            names: Default::default(),
         }
     }
 
@@ -1720,7 +1723,7 @@ impl CatalogStore {
         let snapshot = self.membership(owner, name).await?;
         // set-members edits people only. Keep groups under the same revision
         // so this command cannot erase an independently updated SSO access list.
-        self.replace_access(
+        let update = self.replace_access(
             owner,
             name,
             AccessUpdate {
@@ -1733,8 +1736,11 @@ impl CatalogStore {
                 subject: "operator".into(),
             },
             require_administrator,
-        )
-        .await
+        );
+        let record = update.await?;
+        // Running servers can still commit pushes that read the previous access.
+        crate::repository::settings::Authority::settled().await;
+        Ok(record)
     }
 
     pub async fn replace_access(
@@ -1945,6 +1951,27 @@ impl CatalogStore {
         self.commit_document(&document, etag, WriteScope::AuditAcknowledgement)
             .await?;
         Ok(())
+    }
+
+    /// Record `fork` as a public fork of `source`. Both must have ready Cells.
+    #[cfg(test)]
+    pub(crate) async fn link_public_fork(&self, source: Uuid, fork: Uuid) {
+        let (mut document, etag) = self.load().await.unwrap();
+        for record in &mut document.repositories {
+            if record.id == source || record.id == fork {
+                record.creation_visibility = visibility::Visibility::Public;
+                record.visibility = visibility::Setting {
+                    version: 1,
+                    value: visibility::Visibility::Public,
+                };
+            }
+            if record.id == fork {
+                record.forked_from = Some(source);
+            }
+        }
+        document.version += 1;
+        document.validate(&self.root).unwrap();
+        assert!(self.write_document(&document, etag).await.unwrap());
     }
 
     #[cfg(test)]

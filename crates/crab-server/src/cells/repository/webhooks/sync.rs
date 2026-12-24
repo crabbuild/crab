@@ -29,6 +29,10 @@ pub(crate) struct Reservation {
     pub plan: String,
     pub source: Option<Uuid>,
     pub destinations: Vec<String>,
+    /// Branch heads that commit in this transaction. Without them, the sender
+    /// has to prove the plan from its receipt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub heads: BTreeMap<String, HeadChange>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -42,6 +46,8 @@ struct Job {
     route_revision: u64,
     cursor: u64,
     last_pull: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    committed: BTreeMap<String, HeadChange>,
 }
 
 impl Job {
@@ -107,6 +113,7 @@ impl Mutation for Reserve {
                 route_revision,
                 cursor: 0,
                 last_pull,
+                committed: input.heads.clone(),
             };
             context.put_document(&job.key(), &job)?;
         }
@@ -166,6 +173,8 @@ pub(crate) struct Pending {
     #[serde(default)]
     pub managed: bool,
     pub heads: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub committed: BTreeMap<String, HeadChange>,
 }
 
 pub(crate) struct Next;
@@ -199,6 +208,7 @@ impl Read for Next {
             destination: job.subscription.destination,
             managed,
             heads,
+            committed: job.committed,
         }))
     }
 }

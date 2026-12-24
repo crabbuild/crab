@@ -323,6 +323,9 @@ impl Authentication {
             });
             self.state.write_record(&path, &current, etag).await?;
         }
+        if suspended {
+            super::state::revocation_settled().await;
+        }
         Ok(self.state.effective(&current))
     }
 

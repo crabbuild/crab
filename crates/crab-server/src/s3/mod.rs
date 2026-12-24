@@ -14,6 +14,7 @@ use std::{borrow::Cow, convert::Infallible, sync::Arc};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
+    serve::ListenerExt as _,
 };
 use s3s::{
     S3, S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
@@ -90,7 +91,7 @@ pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    axum::serve(listener, router(server))
+    axum::serve(listener.tap_io(crate::peer::send_promptly), router(server))
         .with_graceful_shutdown(shutdown)
         .await
 }

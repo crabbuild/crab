@@ -100,6 +100,16 @@ impl Intent {
             persist(current).await
         };
         let ttl = Duration::from_secs(300);
+        // Only the owner of a repository can hold its branches. A push that another
+        // node accepts after this call counts as later than the switch.
+        let _direct = if server.local_repository_owner(upstream).await? {
+            crate::git::receive::fence::hold_refs(server, upstream)
+                .await
+                .map_err(super::super::merge::map_receive)?
+        } else {
+            server.catch_up(upstream).await?;
+            None
+        };
         // Fork merges, branch updates and this switch all lock upstream first.
         let mut upstream_refs = vec![pull.base_ref.clone()];
         if destination.upstream.is_none() {

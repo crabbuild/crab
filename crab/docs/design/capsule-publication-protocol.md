@@ -5,7 +5,7 @@ receipts, paged catalogs and authenticated visibility. The [root and catalog rul
 default to format 2 and retain reads of tagged format 1.
 
 The [linked ref history](../../../crates/crab-metadata/docs/roots.md#capture-linked-ref-history)
-keeps new heads within 4 KiB. Run `crab repack` independently. Other
+keeps the new heads of direct pushes within 4 KiB. Run `crab repack` independently. Other
 experimental layouts require republishing to fresh storage with a matching
 client. The recorded results do not qualify a newer build. Git wire and
 Xet/LFS formats have independent versions.
@@ -102,7 +102,8 @@ The hard-cutover implementation is wired to the user-facing ordinary Git path:
   a v1 fallback;
 - capsule and checkpoint records persist ref-keyed Git visibility closures;
   upload-pack authenticates those closures before reading embedded packs and
-  uses embedded locator metadata for exact filtered-object selection;
+  uses embedded locator metadata for exact filtered-object selection. A capsule
+  can store a closure as the difference to that of another ref's current tip;
 - foreground per-ref publication appends one leaf capsule and folds 32-run
   equal-level suffixes in a bounded read wave. At 500 capsules it rolls only
   that newest window into one CRBRUN01 run, preserving prior run identities;

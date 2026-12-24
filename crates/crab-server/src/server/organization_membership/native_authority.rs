@@ -17,7 +17,7 @@ pub(crate) async fn edit_authority(
     command: NativeAuthorityCommand,
 ) -> Result<NativeOutcome> {
     let worker = Arc::clone(server);
-    with_policy(server, organization, move |cancel| async move {
+    let outcome = with_policy(server, organization, move |cancel| async move {
         app::account(&principal)?;
         let catalog = worker.catalog().ok_or(Error::NotFound)?;
         // Captures before native admission fence edits that invalidate an Owner
@@ -29,7 +29,9 @@ pub(crate) async fn edit_authority(
         };
         admit_locked(&worker, document.version, edit, &cancel).await
     })
-    .await
+    .await?;
+    Authority::settled().await;
+    Ok(outcome)
 }
 
 pub(super) async fn admit_locked(

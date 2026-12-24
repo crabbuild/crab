@@ -1,6 +1,9 @@
 //! Exact Git ref planning and bounded incoming graph validation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 use bstr::ByteSlice;
 use gix_hash::ObjectId;
@@ -8,20 +11,25 @@ use gix_object::Kind;
 
 use crate::{
     incoming_pack::{BaseObject, IncomingPack, IncomingPackError},
+    object_check::Node,
     pointer_detect::PointerKind,
 };
-
-mod received;
-pub use received::{Received, ReceivedObject, VerifiedObjects};
 
 type Result<T> = std::result::Result<T, ReceivePlanError>;
 type SourceError = Box<dyn std::error::Error + Send + Sync>;
 
 mod changed_paths;
+mod graph;
+mod received;
 mod visibility;
-pub use visibility::{
-    CommitObserver, RefVisibility, VisibilitySource, plan_visibility, plan_visibility_with_commits,
-    received_frontier,
+use graph::{Cover, Validator, is_history, parents, same_kind};
+pub use {
+    graph::{Peeled, ReceivedGraph},
+    received::{Received, ReceivedEntry, ReceivedObject, VerifiedObjects},
+    visibility::{
+        CommitObserver, RefVisibility, VisibilitySource, beyond_priors, plan_visibility,
+        plan_visibility_with_commits,
+    },
 };
 
 /// One exact ref comparison and replacement; `None` represents absence/deletion.
@@ -51,14 +59,48 @@ pub struct GraphLimits {
 
 /// Generation-pinned, authorized access to the committed repository.
 ///
-/// `trusted_kind` may return a kind only when a committed visibility proof covers
+/// `trusted_kinds` may return a kind only when a committed visibility proof covers
 /// that object's complete Git closure. Mere presence in a pack or locator is not
 /// sufficient. Return `None` when no such proof exists; validation then reads and
-/// traverses the object. Both methods must bound allocations and I/O deadlines.
+/// traverses the object. Every method must bound allocations and I/O deadlines.
 pub trait GraphSource {
-    fn trusted_kind(&mut self, oid: &ObjectId) -> std::result::Result<Option<Kind>, SourceError>;
+    /// Answer for each object, in order.
+    fn trusted_kinds(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<Kind>>, SourceError>;
 
     fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError>;
+
+    /// Read an object that a proven object links to, so its proof is known.
+    fn read_proven(
+        &mut self,
+        oid: &ObjectId,
+    ) -> std::result::Result<Option<BaseObject>, SourceError> {
+        self.read(oid)
+    }
+
+    /// Read the first few of `oids`, which proven objects link to, in order.
+    ///
+    /// Returns at least one. A distant source should read many of them at once.
+    fn read_proven_together(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<BaseObject>>, SourceError> {
+        let first = oids.iter().take(1);
+        first.map(|oid| self.read_proven(oid)).collect()
+    }
+
+    /// Whether the committed commit or tag `from` reaches `to`, if a proven closure tells.
+    ///
+    /// `None` makes validation read the history of `from`.
+    fn reaches(
+        &mut self,
+        _from: &ObjectId,
+        _to: &ObjectId,
+    ) -> std::result::Result<Option<bool>, SourceError> {
+        Ok(None)
+    }
 
     /// Include changes in this visible commit when collecting paths for publication policy.
     fn inspect_visible_tip(&self, _oid: &ObjectId) -> bool {
@@ -207,7 +249,7 @@ pub enum ReceivePlanError {
 /// own fsck severities differ. Returns a blob's pointer classification and
 /// `NotAPointer` for other kinds.
 pub fn check_object(oid: ObjectId, kind: Kind, data: &[u8]) -> Result<PointerKind> {
-    crate::object_check::inspect(kind, data, false)
+    crate::object_check::inspect(kind, data)
         .map(|structure| structure.pointer)
         .map_err(|violation| ReceivePlanError::violation(oid, violation))
 }
@@ -224,32 +266,6 @@ impl ReceivePlanError {
     }
 }
 
-#[derive(Clone)]
-struct Node {
-    kind: Kind,
-    links: Vec<(ObjectId, Kind)>,
-    tree: Vec<TreeEntry>,
-}
-
-#[derive(Clone)]
-struct TreeEntry {
-    name: Vec<u8>,
-    oid: ObjectId,
-    mode: u16,
-}
-
-struct Validator<'a, R, S, C> {
-    incoming: &'a R,
-    source: &'a mut S,
-    nodes: HashMap<ObjectId, Node>,
-    trusted: HashMap<ObjectId, Option<Kind>>,
-    pointers: BTreeMap<ObjectId, (PointerKind, u64)>,
-    limits: GraphLimits,
-    steps: usize,
-    bytes: u64,
-    cancelled: C,
-}
-
 /// Validates an atomic ref batch without rewriting objects or publishing any data.
 ///
 /// The caller must recheck the same base refs under its writer locks before
@@ -257,7 +273,7 @@ struct Validator<'a, R, S, C> {
 /// the same pinned generation. Quarantine integrity alone is insufficient.
 /// Object sources execute synchronously; run this operation on a blocking worker.
 pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
-    incoming: &R,
+    graph: &mut ReceivedGraph<'_, R>,
     base: &BTreeMap<String, ObjectId>,
     updates: &[RefUpdate],
     policy: impl Fn(&str) -> RefPolicy,
@@ -321,26 +337,9 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
     // Git cannot store a ref and another ref nested beneath its name. Evaluate
     // the final map so an atomic delete-and-create can replace that namespace.
     crate::refname::validate_ref_namespace(refs.keys().map(String::as_str))?;
-    let mut validator = Validator::new(incoming, source, limits, cancelled);
-    // Validate all received objects, including unreachable objects. Otherwise a
-    // syntactically corrupt object could be published for a later ref update.
-    for (oid, _) in incoming.objects() {
-        validator.load(oid)?;
-    }
-    let mut roots = incoming
-        .objects()
-        .map(|(oid, kind)| (oid, Some(kind)))
-        .collect::<Vec<_>>();
-    for update in updates {
-        if let Some(oid) = update.new {
-            let required = update
-                .name
-                .starts_with("refs/heads/")
-                .then_some(Kind::Commit);
-            roots.push((oid, required));
-        }
-    }
-    validator.connected(roots)?;
+    let mut validator = Validator::new(graph, source, limits, cancelled);
+    validator.check_received()?;
+    let mut roots = Vec::new();
     let mut peeled = BTreeMap::new();
     let mut linear_history = BTreeMap::new();
     let mut rewritten_refs = BTreeSet::new();
@@ -358,9 +357,12 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
             }
             rewritten_refs.insert(update.name.clone());
         }
+        let kind = validator.kind(new)?;
+        let is_branch = update.name.starts_with("refs/heads/");
+        roots.push((new, if is_branch { Kind::Commit } else { kind }));
         let mut current = new;
         let mut seen = HashSet::new();
-        loop {
+        while validator.kind(current)? == Kind::Tag {
             validator.step()?;
             if !seen.insert(current) {
                 return Err(ReceivePlanError::Invalid {
@@ -368,23 +370,12 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
                     reason: "tag cycle",
                 });
             }
-            let node = validator.load(current)?;
-            if node.kind != Kind::Tag {
-                break;
-            }
-            current = node
-                .links
-                .first()
-                .ok_or(ReceivePlanError::Invalid {
-                    oid: current,
-                    reason: "tag has no target",
-                })?
-                .0;
+            current = validator.target(current)?;
         }
         if current != new {
             peeled.insert(update.name.clone(), current);
         }
-        if validator.source.subtree().is_some() && validator.load(current)?.kind == Kind::Commit {
+        if validator.source.subtree().is_some() && validator.kind(current)? == Kind::Commit {
             let tree = validator.commit_tree(current)?;
             validator.inspect_subtree(tree, &mut inspected_trees)?;
         }
@@ -397,6 +388,8 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
     }
     let changed_path_hashes =
         validator.changed_path_hashes(updates, &rewritten_refs, &mut inspected_trees)?;
+    // Comparing trees shows which of their entries a checked tree already holds.
+    validator.connected(roots)?;
     Ok(ValidatedRefUpdates {
         refs,
         peeled,
@@ -413,239 +406,6 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
         linear_history,
         rewritten_refs,
     })
-}
-
-impl<'a, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, R, S, C> {
-    fn new(incoming: &'a R, source: &'a mut S, limits: GraphLimits, cancelled: C) -> Self {
-        Self {
-            incoming,
-            source,
-            limits,
-            cancelled,
-            nodes: HashMap::new(),
-            trusted: HashMap::new(),
-            pointers: BTreeMap::new(),
-            steps: 0,
-            bytes: 0,
-        }
-    }
-
-    fn trusted_kind(&mut self, oid: ObjectId) -> Result<Option<Kind>> {
-        if let Some(kind) = self.trusted.get(&oid) {
-            return Ok(*kind);
-        }
-        let kind = self
-            .source
-            .trusted_kind(&oid)
-            .map_err(|source| ReceivePlanError::Source { oid, source })?;
-        self.trusted.insert(oid, kind);
-        Ok(kind)
-    }
-
-    fn step(&mut self) -> Result<()> {
-        if (self.cancelled)() {
-            return Err(ReceivePlanError::Cancelled);
-        }
-        self.steps = self
-            .steps
-            .checked_add(1)
-            .filter(|steps| *steps <= self.limits.max_graph_steps)
-            .ok_or(ReceivePlanError::Limit("graph steps"))?;
-        Ok(())
-    }
-
-    fn load(&mut self, oid: ObjectId) -> Result<Node> {
-        self.load_observing(oid, None)
-    }
-
-    fn load_observing(
-        &mut self,
-        oid: ObjectId,
-        observe: Option<&mut CommitObserver<'_>>,
-    ) -> Result<Node> {
-        if let Some(node) = self.nodes.get(&oid) {
-            return Ok(node.clone());
-        }
-        self.step()?;
-        if let Some(size) = self.incoming.size(&oid) {
-            if size > self.limits.max_object_bytes {
-                return Err(ReceivePlanError::Limit("object bytes"));
-            }
-            if (size as u64) > self.limits.max_read_bytes.saturating_sub(self.bytes) {
-                return Err(ReceivePlanError::Limit("total object bytes"));
-            }
-        }
-        let object = match self.incoming.load(&oid)?.map(ReceivedObject::into_inner) {
-            Some(received::Inner::Verified {
-                node,
-                size,
-                pointer,
-            }) => {
-                // The receiver computed this identity from the bytes it parsed
-                // with the same rules; account for the work it stands in for.
-                if observe.is_some() && node.kind == Kind::Commit {
-                    return Err(ReceivePlanError::Invalid {
-                        oid,
-                        reason: "verified commits carry no message to observe",
-                    });
-                }
-                for _ in 0..node.tree.len() {
-                    self.step()?;
-                }
-                self.bytes = self
-                    .bytes
-                    .checked_add(size as u64)
-                    .filter(|bytes| *bytes <= self.limits.max_read_bytes)
-                    .ok_or(ReceivePlanError::Limit("total object bytes"))?;
-                if !matches!(pointer, PointerKind::NotAPointer) {
-                    self.pointers.insert(oid, (pointer, size as u64));
-                }
-                self.nodes.insert(oid, node.clone());
-                return Ok(node);
-            }
-            Some(received::Inner::Bytes(object)) => object,
-            None => self
-                .source
-                .read(&oid)
-                .map_err(|source| ReceivePlanError::Source { oid, source })?
-                .ok_or(ReceivePlanError::Missing { oid })?,
-        };
-        if object.data.len() > self.limits.max_object_bytes {
-            return Err(ReceivePlanError::Limit("object bytes"));
-        }
-        self.bytes = self
-            .bytes
-            .checked_add(object.data.len() as u64)
-            .filter(|bytes| *bytes <= self.limits.max_read_bytes)
-            .ok_or(ReceivePlanError::Limit("total object bytes"))?;
-        if crate::incoming_pack::object_id(object.kind, &object.data) != oid {
-            return Err(ReceivePlanError::Invalid {
-                oid,
-                reason: "object identity mismatch",
-            });
-        }
-        let node = self.parse(oid, object, observe)?;
-        self.nodes.insert(oid, node.clone());
-        Ok(node)
-    }
-
-    fn parse(
-        &mut self,
-        oid: ObjectId,
-        object: BaseObject,
-        observe: Option<&mut CommitObserver<'_>>,
-    ) -> Result<Node> {
-        let structure = crate::object_check::inspect(object.kind, &object.data, true)
-            .map_err(|violation| ReceivePlanError::violation(oid, violation))?;
-        for _ in 0..structure.entry_count {
-            self.step()?;
-        }
-        if let (Some(message), Some(observe)) = (structure.message, observe) {
-            observe(oid, message)?;
-        }
-        if !matches!(structure.pointer, PointerKind::NotAPointer) {
-            self.pointers
-                .insert(oid, (structure.pointer, object.data.len() as u64));
-        }
-        Ok(Node {
-            kind: object.kind,
-            links: structure.links,
-            tree: structure
-                .entries
-                .into_iter()
-                .map(|entry| TreeEntry {
-                    name: entry.name.to_vec(),
-                    oid: entry.oid,
-                    mode: entry.mode,
-                })
-                .collect(),
-        })
-    }
-
-    fn connected(&mut self, mut pending: Vec<(ObjectId, Option<Kind>)>) -> Result<()> {
-        let mut visited = HashMap::new();
-        while let Some((oid, expected)) = pending.pop() {
-            self.step()?;
-            let (kind, links) = if let Some(kind) = visited.get(&oid) {
-                (*kind, None)
-            } else {
-                let trusted = self.trusted_kind(oid)?;
-                match trusted {
-                    Some(kind) => (kind, None),
-                    None => {
-                        let node = self.load(oid)?;
-                        (node.kind, Some(node.links))
-                    }
-                }
-            };
-            if let Some(expected) = expected
-                && expected != kind
-            {
-                return Err(ReceivePlanError::Kind {
-                    oid,
-                    expected,
-                    actual: kind,
-                });
-            }
-            visited.insert(oid, kind);
-            if let Some(links) = links {
-                pending.extend(links.into_iter().map(|(oid, kind)| (oid, Some(kind))));
-            }
-        }
-        Ok(())
-    }
-
-    fn is_ancestor(&mut self, old: ObjectId, new: ObjectId) -> Result<bool> {
-        let mut pending = vec![new];
-        let mut seen = HashSet::new();
-        while let Some(oid) = pending.pop() {
-            self.step()?;
-            if oid == old {
-                return Ok(true);
-            }
-            if !seen.insert(oid) {
-                continue;
-            }
-            let node = self.load(oid)?;
-            if node.kind != Kind::Commit {
-                return Err(ReceivePlanError::Kind {
-                    oid,
-                    expected: Kind::Commit,
-                    actual: node.kind,
-                });
-            }
-            pending.extend(
-                node.links
-                    .into_iter()
-                    .filter_map(|(oid, kind)| (kind == Kind::Commit).then_some(oid)),
-            );
-        }
-        Ok(false)
-    }
-
-    fn is_linear(&mut self, old: Option<ObjectId>, mut tip: ObjectId) -> Result<bool> {
-        while Some(tip) != old {
-            self.step()?;
-            let node = self.load(tip)?;
-            if node.kind != Kind::Commit {
-                return Ok(true);
-            }
-            let mut parents = node
-                .links
-                .into_iter()
-                .filter_map(|(oid, kind)| (kind == Kind::Commit).then_some(oid));
-            let Some(parent) = parents.next() else {
-                return Ok(true);
-            };
-            if parents.next().is_some() {
-                // If the old ref already reaches this merge, every commit
-                // beneath it was already part of the ref's history.
-                return old.map_or(Ok(false), |old| self.is_ancestor(tip, old));
-            }
-            tip = parent;
-        }
-        Ok(true)
-    }
 }
 
 #[cfg(test)]

@@ -35,7 +35,7 @@ async fn closed_domain_is_unhealthy_before_held_blocking_work_joins_even_after_g
             .unwrap();
         assert_eq!(probe(&server, "/healthz").await, StatusCode::OK);
         domain.close();
-        let mut joining = Box::pin(domain.shutdown());
+        let mut joining = std::pin::pin!(domain.shutdown());
         assert!(futures_util::poll!(joining.as_mut()).is_pending());
         assert_eq!(
             probe(&server, "/healthz").await,

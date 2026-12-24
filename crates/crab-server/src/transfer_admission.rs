@@ -13,19 +13,28 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-const RESOURCE_PREFIX: &str = "http-transfer-admission";
-const DATASET_PROJECTION_RESOURCE_PREFIX: &str = "http-dataset-projection-admission";
+const RESOURCE_PREFIX: &str = "http-dataset-projection-admission";
 pub(crate) const DATASET_PROJECTION_CAPACITY: usize = 8;
 const PROBE_RESOURCE_PREFIX: &str = "http-transfer-admission-probe";
 const PROBE_CAPACITY: usize = 16;
 const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long a browser or an API client waits for a slot. Its handler has a deadline.
 pub(crate) const INTERACTIVE_WAIT: Duration = Duration::from_secs(2);
+/// How long a Git client waits for one. Git reports a refusal and does not try again.
+/// Proxies commonly allow a minute of silence.
+pub(crate) const GIT_WAIT: Duration = Duration::from_secs(30);
+/// Pushes in progress for each push slot. All but those that prepare a pack only wait
+/// for their client, a slot or the push log, with at most a few MiB in memory.
+pub(crate) const PUSHES_PER_SLOT: usize = 8;
+/// Those of them whose pack is too large for memory. More would leave none of them
+/// enough disk space.
+pub(crate) const SPOOLED_PER_SLOT: usize = 2;
 const HANDOFF_WINDOW: Duration = Duration::from_secs(2);
 const HANDOFF_IDLE_GRACE: Duration = Duration::from_millis(150);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
-    #[error("deployment-wide transfer capacity is busy")]
+    #[error("transfer capacity is busy")]
     Busy,
     #[error("transfer admission was cancelled")]
     Cancelled,
@@ -33,10 +42,93 @@ pub(crate) enum Error {
     Coordination(#[from] CoordinationError),
 }
 
+/// Bounds the transfers that share one server's memory, CPU and disk.
 pub(crate) struct TransferAdmission {
+    pub(crate) local: Arc<Semaphore>,
+    capacity: usize,
+    /// Held by the first of the transfers that [wait in line](Self::wait_in_line).
+    line: AsyncMutex<()>,
+}
+
+impl TransferAdmission {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            local: Arc::new(Semaphore::new(capacity)),
+            capacity,
+            line: AsyncMutex::default(),
+        }
+    }
+
+    pub(crate) fn try_acquire(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<TransferPermit, Error> {
+        if cancellation.is_cancelled() || self.local.is_closed() {
+            return Err(Error::Cancelled);
+        }
+        let permit = Arc::clone(&self.local)
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
+        Ok(TransferPermit::local(permit))
+    }
+
+    pub(crate) async fn wait_for_capacity(
+        &self,
+        patience: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<TransferPermit, Error> {
+        let permit = Arc::clone(&self.local).acquire_owned();
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(Error::Cancelled),
+            permit = tokio::time::timeout(patience, permit) => permit
+                .map_err(|_| Error::Busy)?
+                .map(TransferPermit::local)
+                .map_err(|_| Error::Cancelled),
+        }
+    }
+
+    /// Wait for a slot however long that takes, behind the others that do so.
+    ///
+    /// Slots go to transfers in the order in which they ask. Only the first in this
+    /// line asks, so a long line does not hold up one that can wait only briefly.
+    pub(crate) async fn wait_in_line(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<TransferPermit, Error> {
+        let permit = async {
+            let _first = self.line.lock().await;
+            Arc::clone(&self.local).acquire_owned().await
+        };
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(Error::Cancelled),
+            permit = permit => permit
+                .map(TransferPermit::local)
+                .map_err(|_| Error::Cancelled),
+        }
+    }
+
+    pub(crate) fn available_permits(&self) -> usize {
+        self.local.available_permits()
+    }
+
+    pub(crate) fn local_capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Wait until every transfer has ended, then refuse new ones.
+    pub(crate) async fn drain(&self) {
+        let capacity = u32::try_from(self.capacity).unwrap_or(u32::MAX);
+        let _all = self.local.acquire_many(capacity).await;
+        self.local.close();
+    }
+}
+
+/// Bounds dataset projections across every replica of a deployment.
+pub(crate) struct ProjectionAdmission {
     store: Store,
     prefix: String,
-    resource_prefix: &'static str,
     slots: Vec<Arc<AsyncMutex<()>>>,
     local_capacity: usize,
     lease_ttl: Duration,
@@ -50,43 +142,23 @@ enum AvailableTransfer {
     HandedOff(TransferPermit),
 }
 
-impl TransferAdmission {
-    pub(crate) fn new(store: Store, prefix: String, capacity: usize) -> Self {
-        Self::with_ttl(store, prefix, capacity, LEASE_TTL)
+impl ProjectionAdmission {
+    /// Replica budgets vary. Only the local semaphore can vary because all
+    /// replicas must contend for the same fixed deployment slot inventory.
+    pub(crate) fn new(store: Store, prefix: String, local_capacity: usize) -> Self {
+        let local_capacity = local_capacity.clamp(1, DATASET_PROJECTION_CAPACITY);
+        Self::with_ttl(store, prefix, local_capacity, LEASE_TTL)
     }
 
-    #[cfg(test)]
-    pub(crate) fn store(&self) -> &Store {
-        &self.store
-    }
-
-    fn with_ttl(store: Store, prefix: String, capacity: usize, lease_ttl: Duration) -> Self {
+    fn with_ttl(store: Store, prefix: String, local_capacity: usize, lease_ttl: Duration) -> Self {
         Self {
             store,
             prefix,
-            resource_prefix: RESOURCE_PREFIX,
-            slots: (0..capacity).map(|_| Arc::default()).collect(),
-            local_capacity: capacity,
-            lease_ttl,
-            local: Arc::new(Semaphore::new(capacity)),
-            handoff: Arc::new(TicketHandoff::default()),
-            workers: TaskTracker::new(),
-        }
-    }
-
-    pub(crate) fn dataset_projections(&self, local_capacity: usize) -> Self {
-        let local_capacity = local_capacity.clamp(1, DATASET_PROJECTION_CAPACITY);
-        // Replica budgets vary. Only the local semaphore can vary because all
-        // replicas must contend for the same fixed deployment slot inventory.
-        Self {
-            store: self.store.clone(),
-            prefix: self.prefix.clone(),
-            resource_prefix: DATASET_PROJECTION_RESOURCE_PREFIX,
             slots: (0..DATASET_PROJECTION_CAPACITY)
                 .map(|_| Arc::default())
                 .collect(),
             local_capacity,
-            lease_ttl: self.lease_ttl,
+            lease_ttl,
             local: Arc::new(Semaphore::new(local_capacity)),
             handoff: Arc::new(TicketHandoff::default()),
             workers: TaskTracker::new(),
@@ -112,24 +184,6 @@ impl TransferAdmission {
         })
     }
 
-    pub(crate) async fn try_acquire(
-        &self,
-        cancellation: &CancellationToken,
-    ) -> Result<TransferPermit, Error> {
-        let turn = self.handoff.turn.try_lock().map_err(|_| Error::Busy)?;
-        // A non-queued transfer can consume a parked Git slot but keeps its
-        // original synchronous local release on drop.
-        let recycle = self.resource_prefix == DATASET_PROJECTION_RESOURCE_PREFIX;
-        if let Some(permit) = self.take_handoff(cancellation, recycle)? {
-            return Ok(permit);
-        }
-        let local = Arc::clone(&self.local)
-            .try_acquire_owned()
-            .map_err(|_| Error::Busy)?;
-        drop(turn);
-        self.claim(local, cancellation, recycle).await
-    }
-
     pub(crate) async fn wait_for_capacity(
         &self,
         cancellation: &CancellationToken,
@@ -148,7 +202,7 @@ impl TransferAdmission {
                 AvailableTransfer::Local(local) => local,
                 AvailableTransfer::HandedOff(permit) => return Ok(permit),
             };
-            match self.claim(local, cancellation, true).await {
+            match self.claim(local, cancellation).await {
                 Err(Error::Busy) => {}
                 result => return result,
             }
@@ -186,7 +240,7 @@ impl TransferAdmission {
             // Register first so a ticket parked before the first poll can
             // still wake this reader after it has looked at the pool.
             let ready = pool.ready.notified();
-            if let Some(permit) = self.take_handoff(cancellation, true)? {
+            if let Some(permit) = self.take_handoff(cancellation)? {
                 return Ok(AvailableTransfer::HandedOff(permit));
             }
             tokio::select! {
@@ -200,7 +254,6 @@ impl TransferAdmission {
     fn take_handoff(
         &self,
         cancellation: &CancellationToken,
-        recycle: bool,
     ) -> Result<Option<TransferPermit>, Error> {
         if cancellation.is_cancelled() || self.local.is_closed() {
             return Err(Error::Cancelled);
@@ -208,14 +261,13 @@ impl TransferAdmission {
         Ok(self
             .handoff
             .take()
-            .map(|(lease, local)| TransferPermit::start(local, lease, cancellation, self, recycle)))
+            .map(|(lease, local)| TransferPermit::start(local, lease, cancellation, self)))
     }
 
     async fn claim(
         &self,
         local: OwnedSemaphorePermit,
         cancellation: &CancellationToken,
-        recycle: bool,
     ) -> Result<TransferPermit, Error> {
         if cancellation.is_cancelled() || self.local.is_closed() {
             return Err(Error::Cancelled);
@@ -223,7 +275,7 @@ impl TransferAdmission {
         let mut ticket = FixedSlotAdmissionTicket::new(
             self.store.inner(),
             &self.prefix,
-            self.resource_prefix,
+            RESOURCE_PREFIX,
             self.slots.len(),
             self.lease_ttl,
         )?;
@@ -245,15 +297,8 @@ impl TransferAdmission {
                     ticket,
                     issued,
                     _reservation: reservation,
-                    after_receive: false,
                 };
-                return Ok(TransferPermit::start(
-                    local,
-                    lease,
-                    cancellation,
-                    self,
-                    recycle,
-                ));
+                return Ok(TransferPermit::start(local, lease, cancellation, self));
             }
         }
         Err(Error::Busy)
@@ -282,7 +327,6 @@ struct Lease {
     _reservation: OwnedMutexGuard<()>,
     ticket: FixedSlotAdmissionTicket,
     issued: Instant,
-    after_receive: bool,
 }
 
 struct IdleTicket {
@@ -331,27 +375,12 @@ impl TicketHandoff {
 
     async fn park(
         &self,
-        mut lease: Lease,
+        lease: Lease,
         local: OwnedSemaphorePermit,
-        receive: bool,
     ) -> Option<(Lease, OwnedSemaphorePermit)> {
-        // A completed receive can outlast the negotiation window. Offer one
-        // final handoff before the original renewal deadline, then return
-        // the slot to the deployment even under continuous local traffic.
-        if lease.after_receive {
-            return Some((lease, local));
-        }
-        lease.after_receive = receive;
         let now = Instant::now();
-        let renewal = lease.ticket.ttl() / 3;
-        // A new push also negotiates refs. Bound idle retention to a quarter
-        // of the interactive admission wait, including across replicas.
-        let (idle, window) = if receive {
-            (INTERACTIVE_WAIT / 4, renewal)
-        } else {
-            (HANDOFF_IDLE_GRACE, HANDOFF_WINDOW.min(renewal))
-        };
-        let until = (now + idle).min(lease.issued + window);
+        let window = HANDOFF_WINDOW.min(lease.ticket.ttl() / 3);
+        let until = (now + HANDOFF_IDLE_GRACE).min(lease.issued + window);
         if until <= now || self.closed.is_cancelled() {
             return Some((lease, local));
         }
@@ -385,91 +414,76 @@ impl TicketHandoff {
     }
 }
 
-enum Finish {
-    Release,
-    Receive,
-}
-
 pub(crate) struct TransferPermit {
-    finished: Option<oneshot::Sender<Finish>>,
-    local: Option<OwnedSemaphorePermit>,
-    _worker: Option<tokio::task::JoinHandle<()>>,
+    /// Asks the worker to return its deployment slot without a handoff.
+    released: Option<oneshot::Sender<()>>,
+    _local: Option<OwnedSemaphorePermit>,
+    worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TransferPermit {
+    fn local(permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            released: None,
+            _local: Some(permit),
+            worker: None,
+        }
+    }
+
     fn start(
         local: OwnedSemaphorePermit,
         mut lease: Lease,
         cancellation: &CancellationToken,
-        admission: &TransferAdmission,
-        recycle: bool,
+        admission: &ProjectionAdmission,
     ) -> Self {
-        let (finished, mut stopped) = oneshot::channel();
+        let (released, mut stopped) = oneshot::channel();
         let operation = cancellation.clone();
-        let (local, handoff) = if recycle {
-            (None, Some((Arc::clone(&admission.handoff), local)))
-        } else {
-            (Some(local), None)
-        };
+        let handoff = Arc::clone(&admission.handoff);
         let worker = admission.workers.spawn(async move {
             let interval = (lease.ticket.ttl() / 3).max(Duration::from_secs(1));
             let mut ticker = tokio::time::interval_at(lease.issued + interval, interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let finish = loop {
+            let reusable = loop {
                 tokio::select! {
                     biased;
-                    signal = &mut stopped => break signal.ok(),
+                    signal = &mut stopped => break signal.is_err(),
                     _ = ticker.tick() => {
                         if let Err(error) = lease.ticket.renew().await {
                             operation.cancel();
-                            tracing::warn!(error = %error, "deployment-wide transfer admission lease was lost");
-                            // A queued transfer still owns its node slot until cancelled
+                            tracing::warn!(error = %error, "deployment-wide projection admission lease was lost");
+                            // The projection still owns its node slot until cancelled
                             // workers have drained, even after the global lease is lost.
-                            if handoff.is_some() {
-                                let _ = stopped.await;
-                            }
-                            break Some(Finish::Release);
+                            let _ = stopped.await;
+                            break false;
                         }
                     }
                 }
             };
-            let (lease, _local) = match handoff {
-                Some((handoff, local)) if !matches!(finish, Some(Finish::Release)) => {
-                    let receive = matches!(finish, Some(Finish::Receive));
-                    let Some((lease, local)) = handoff.park(lease, local, receive).await else {
-                        return;
-                    };
-                    (lease, Some(local))
-                }
-                Some((_, local)) => (lease, Some(local)),
-                None => (lease, None),
+            let (lease, _local) = if reusable {
+                let Some(parked) = handoff.park(lease, local).await else {
+                    return;
+                };
+                parked
+            } else {
+                (lease, local)
             };
             if let Err(error) = lease.ticket.release().await {
-                tracing::warn!(error = %error, "deployment-wide transfer admission release failed");
+                tracing::warn!(error = %error, "deployment-wide projection admission release failed");
             }
         });
         Self {
-            finished: Some(finished),
-            local,
-            _worker: Some(worker),
-        }
-    }
-
-    pub(crate) fn finish_receive(mut self) {
-        // The tracked worker retains both permits until handoff or release.
-        if let Some(finished) = self.finished.take() {
-            let _ = finished.send(Finish::Receive);
+            released: Some(released),
+            _local: None,
+            worker: Some(worker),
         }
     }
 
     pub(crate) async fn release(mut self) {
-        if let Some(finished) = self.finished.take() {
-            let _ = finished.send(Finish::Release);
+        if let Some(released) = self.released.take() {
+            let _ = released.send(());
         }
-        // Ordinary transfers release their local slot independently. A
-        // queued transfer's worker owns its local slot through lease retirement.
-        self.local.take();
-        if let Some(worker) = self._worker.take() {
+        // A projection's worker owns its local slot through lease retirement.
+        if let Some(worker) = self.worker.take() {
             let _ = worker.await;
         }
     }

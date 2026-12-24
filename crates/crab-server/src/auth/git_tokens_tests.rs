@@ -353,10 +353,10 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
     }
     {
         use tower::ServiceExt as _;
-        // Discovery gates the body read. Transfer permits only apply once a
-        // complete command has been decoded as a fetch.
+        // Discovery gates decoding. Transfer permits only apply once a complete
+        // command has been decoded as a fetch.
         let discovery = &h.server.git_discovery;
-        let _busy = discovery
+        let busy = discovery
             .try_acquire_many(discovery.available_permits() as u32)
             .unwrap();
         let authorization = base64::Engine::encode(
@@ -373,20 +373,14 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
                 "application/x-git-upload-pack-request",
             )
             .header("git-protocol", "version=2")
-            .body(axum::body::Body::from_stream(
-                futures_util::stream::pending::<
-                    std::result::Result<axum::body::Bytes, std::io::Error>,
-                >(),
-            ))
+            .body(axum::body::Body::from("0000"))
             .unwrap();
-        let response = tokio::time::timeout(
-            crate::transfer_admission::INTERACTIVE_WAIT + Duration::from_secs(1),
-            router(Arc::clone(&h.server)).oneshot(request),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let response = router(Arc::clone(&h.server)).oneshot(request);
+        tokio::pin!(response);
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut response).await;
+        assert!(early.is_err());
+        drop(busy);
+        assert_eq!(response.await.unwrap().status(), StatusCode::OK);
     }
     let response = h
         .http
@@ -658,6 +652,8 @@ async fn tokens_without_current_repository_identity_are_rejected_and_remain_revo
     let valid: Value = serde_json::from_slice(&bytes).unwrap();
     let session_key = serde_json::from_value(valid["session_key"].clone()).unwrap();
     assert!(principal(&h, &token).await.authenticated());
+    // Requests may rely on that check until its reuse ends.
+    auth::state::revocation_settled().await;
     for invalid in ["missing-id", "nil-id", "old-format"] {
         let mut record = valid.clone();
         match invalid {

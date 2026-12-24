@@ -9,6 +9,10 @@ const FILE_DESCRIPTOR_RESERVE_MINIMUM: usize = 128;
 // A projection may hold hydration buffers, verified chunks, selected
 // Parquet data and decoded values until its reader and decoder finish.
 const DATASET_PROJECTION_MEMORY_BYTES: u64 = 512 * MIB;
+// Room to receive one large push and prepare its pack.
+const MIN_LOCAL_DISK_BYTES: u64 = 2 * GIB;
+// A transfer may hold an object plan, pack indexes and decoded objects.
+const TRANSFER_MEMORY_BYTES: u64 = 256 * MIB;
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub(crate) struct CellRuntimeBudget {
@@ -36,7 +40,7 @@ impl CellRuntimeBudget {
         // transfers on small volumes. Per-transfer reservations enforce capacity.
         let disk_reserve_bytes = (resources.free_disk_bytes / 5).max(GIB);
         let local_disk_bytes = resources.free_disk_bytes.saturating_sub(disk_reserve_bytes);
-        if local_disk_bytes < crate::git::receive::INITIAL_RECEIVE_RESERVATION {
+        if local_disk_bytes < MIN_LOCAL_DISK_BYTES {
             return Err(crate::Error::Config(
                 "local staging requires capacity for one Git receive",
             ));
@@ -70,7 +74,7 @@ impl CellRuntimeBudget {
             return 0;
         }
         // Preserve admission for one Git receive on small volumes.
-        let spare = self.local_disk_bytes - crate::git::receive::INITIAL_RECEIVE_RESERVATION;
+        let spare = self.local_disk_bytes - MIN_LOCAL_DISK_BYTES;
         (spare / 16).min(512 * MIB)
     }
 
@@ -104,6 +108,19 @@ impl CellCapacityReport {
 
     pub(super) fn hub_write_budget_mib(&self) -> usize {
         (self.resources.memory_bytes / 3 / MIB).min(4096) as usize
+    }
+
+    /// Git, LFS, archive and release transfers that run at a time.
+    pub(super) fn transfer_slots(&self) -> usize {
+        let by_memory = self.resources.memory_bytes / 2 / TRANSFER_MEMORY_BYTES;
+        usize::try_from(by_memory)
+            .unwrap_or(usize::MAX)
+            .clamp(4, 64)
+    }
+
+    /// Memory for pushes that the owner accepted and keeps for its readers.
+    pub(super) fn leaf_memory_bytes(&self) -> u64 {
+        self.resources.memory_bytes / 8
     }
 
     pub(super) fn dataset_projection_slots(&self) -> usize {

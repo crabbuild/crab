@@ -391,6 +391,7 @@ async fn shared_visibility_preserves_directions_absent_refs_empty_edits_and_head
         replaces: false,
         added: make((0..2051).filter(|index| index % 2 == 0).collect()),
         removed: make(vec![1, 3]),
+        borrows: false,
     };
     let replacement = GitVisibilityEdit {
         version: GIT_VISIBILITY_EDIT_VERSION,
@@ -399,6 +400,7 @@ async fn shared_visibility_preserves_directions_absent_refs_empty_edits_and_head
         replaces: true,
         added: make((0..2051).filter(|index| index % 2 == 1).collect()),
         removed: GitVisibilityObjects::default(),
+        borrows: false,
     };
     let empty = GitVisibilityEdit::from_delta_objects(
         Some(format!("{:040x}", 2)),
