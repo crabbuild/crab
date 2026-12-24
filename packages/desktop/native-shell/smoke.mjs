@@ -136,6 +136,28 @@ async function launch(t) {
 
 test("packaged WebKit renderer uses local Git, media and the terminal", { timeout: 90_000 }, async t => {
   const { page, root, repo, git, identity, profile, resources, extension, remote, incoming, env } = await launch(t);
+  await page.evaluate(() => {
+    window.rpcLog = [];
+    const original = window.crab.rpc;
+    window.crab.rpc = async (method, params) => {
+      const started = Date.now();
+      const entry = [method, "pending", 0];
+      window.rpcLog.push(entry);
+      try {
+        const value = await original.call(window.crab, method, params);
+        entry[1] = "ok";
+        return value;
+      } catch (error) {
+        entry[1] = "error " + String(error?.message ?? error).slice(0, 300);
+        throw error;
+      } finally {
+        entry[2] = Date.now() - started;
+      }
+    };
+    window.rpcWrapped = window.crab.rpc !== original;
+  });
+  console.log("DIAG wrapped=" + await page.evaluate(() => window.rpcWrapped));
+  try {
   const platform = process.platform === "win32" ? "win" : process.platform;
   assert.equal(await page.evaluate(() => localStorage.getItem("crab.termScrollbar")), "native");
   assert.deepEqual(await page.evaluate(async () => (await window.crab.ssh.listProfiles()).map(p => p.id)), ["work"]);
@@ -416,6 +438,15 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   await expect.poll(async () => local("worktree", "list").includes("-preview-") || await page.getByRole("dialog").innerText(), { timeout: 10000 }).toBe(true);
   await expect(page.getByRole("banner")).toContainText("offline-preview-");
   assert.equal(readFileSync(tracked, "utf8"), "checkpointed");
+  } catch (error) {
+    const dialog = page.getByRole("alertdialog");
+    console.log("DIAG dialogs=" + await dialog.count() + " " + (await dialog.allInnerTexts()).join(" | ").slice(0, 600));
+    for (const entry of (await page.evaluate(() => window.rpcLog ?? [])).slice(-45)) console.log("DIAG rpc " + JSON.stringify(entry));
+    console.log("DIAG head=" + git("log", "--oneline", "-3").replaceAll("\n", " / "));
+    console.log("DIAG status=" + git("status", "--short", "--branch").replaceAll("\n", " / "));
+    console.log("DIAG body=" + (await page.locator("body").innerText()).replaceAll("\n", " ").slice(0, 1500));
+    throw error;
+  }
 });
 
 async function openTestRepo(page, repo) {
