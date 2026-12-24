@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "crab-auth-server"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "blake3",
  "bytes",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "crab-cache-server"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -3121,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "crab-cli"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "apache-avro",
  "async-trait",
@@ -3296,7 +3296,7 @@ dependencies = [
 
 [[package]]
 name = "crab-desktop-agent"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "arrow 55.2.0",
  "async-trait",
