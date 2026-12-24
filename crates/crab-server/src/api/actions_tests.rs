@@ -1635,19 +1635,11 @@ jobs:
     assert_eq!(end["eof"], true);
     assert_eq!(view["jobs"][0]["state"], "success");
     assert_eq!(view["run"]["commit"], commit);
-    if large {
-        assert!(costs.gets + costs.heads <= 2048 && costs.lists <= 96);
-        assert!(costs.puts <= 384 && costs.deletes <= 96);
-        assert!(costs.read_bytes <= 96 * 1024 * 1024 && costs.written_bytes <= 4 * 1024 * 1024);
-        return;
-    }
-    assert!(
-        costs.gets + costs.heads <= 1024
-            && costs.lists <= 64
-            && costs.puts <= 256
-            && costs.deletes <= 96
-    );
-    assert!(costs.read_bytes <= 16 * 1024 * 1024 && costs.written_bytes <= 4 * 1024 * 1024);
+    // The host builds one pack, so more files add bytes but no requests.
+    let read = if large { 24 } else { 4 } * 1024 * 1024;
+    assert!(costs.gets + costs.heads <= 768 && costs.lists <= 64);
+    assert!(costs.puts <= 192 && costs.deletes <= 32);
+    assert!(costs.read_bytes <= read && costs.written_bytes <= 1024 * 1024);
 }
 
 #[cfg(target_os = "linux")]

@@ -4299,6 +4299,16 @@ again in 162.41 seconds. It used 512 GETs (155 ranges), 108 HEADs,
 24 LISTs, 102 PUTs and 7 DELETEs. It read 23,034,887 bytes and wrote
 304,187 bytes. The projection warning did not recur in that run.
 
+The host of a sandbox has since built the commit of a job as one Git
+pack. More files now add bytes but no requests:
+
+| Commit | Files | GET (ranges) | HEAD | LIST | PUT | DELETE | Bytes read | Bytes written |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `0b72066cc3c` | 324 | 437 (90) | 106 | 36 | 114 | 7 | 1,604,308 | 127,541 |
+| `0b72066cc3c` | 2,500 | 429 (104) | 108 | 32 | 107 | 7 | 12,162,482 | 464,091 |
+| `2436c91f158` | 324 | 434 (89) | 104 | 36 | 114 | 7 | 1,599,688 | 127,641 |
+| `2436c91f158` | 2,500 | 356 (79) | 104 | 24 | 89 | 7 | 11,359,662 | 315,215 |
+
 The following ceilings include branch movement, replay and polling.
 Ranges count toward GETs. These trials use local Cell buckets and
 measure in-memory repository requests, including stored log pages.
@@ -4307,8 +4317,8 @@ or unattended recovery after a node fence.
 
 | Files | GET + HEAD | LIST | PUT | DELETE | Read | Written |
 | --- | --- | --- | --- | --- | --- | --- |
-| 324 | 1,024 | 64 | 256 | 96 | 16 MiB | 4 MiB |
-| 2,500 | 2,048 | 96 | 384 | 96 | 96 MiB | 4 MiB |
+| 324 | 768 | 64 | 192 | 32 | 4 MiB | 1 MiB |
+| 2,500 | 768 | 64 | 192 | 32 | 24 MiB | 1 MiB |
 
 For standalone node recovery, follow the
 [Unix supervisor guide](../../../crates/crab-server/deploy/operations.md#recover-a-standalone-unix-server-after-lease-fencing).
