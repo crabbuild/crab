@@ -16,7 +16,7 @@ import tomllib
 
 
 TLS = ("ca.crt", "peer.crt", "peer.key")
-GRANT = ("executor.der", "policy.json", "policy.sig")
+GRANT = ("executor.der", "approvals/policy.json", "approvals/policy.sig")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 
 
@@ -152,11 +152,12 @@ def serve(request):
     with tempfile.TemporaryDirectory(dir=root) as stage:
         stage = Path(stage)
         files = request["files"]
+        (stage / "approvals").mkdir()
         for name in (*TLS, *GRANT):
             if name in files:
                 (stage / name).write_bytes(base64.b64decode(files[name], validate=True))
         config = base64.b64decode(files["server.toml"], validate=True).decode()
-        for name in (*TLS, *GRANT):
+        for name in (*TLS, "executor.der", "approvals"):
             config = config.replace(json.dumps(str(root / name)), json.dumps(str(stage / name)))
         path = stage / "server.toml"
         path.write_text(config)

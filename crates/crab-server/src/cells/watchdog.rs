@@ -1,6 +1,7 @@
 //! The container owner enforces the committed lease even if the guest stops responding.
 use super::{
     Error, Result,
+    approvals::Directory,
     checkout::{self, Delivery, Source},
     loaded,
     network::{self, Endpoint},
@@ -166,8 +167,7 @@ struct Timer {
 
 pub(super) struct Watchdog {
     inner: Arc<dyn SandboxExecutor>,
-    // What the sandboxes of each approval can reach.
-    approvals: BTreeMap<String, Arc<[Endpoint]>>,
+    approvals: Arc<Directory>,
     docker: reqwest::Client,
     key: VerifyingKey,
     image: String,
@@ -238,7 +238,7 @@ fn check_image(info: &Value) -> Result<()> {
 
 impl Watchdog {
     pub(super) async fn install(
-        approvals: BTreeMap<String, Arc<[Endpoint]>>,
+        approvals: Arc<Directory>,
         key: VerifyingKey,
         image: &str,
         fence: &str,
@@ -267,6 +267,18 @@ impl Watchdog {
         });
         host.check_capacity().await?;
         Ok(host)
+    }
+
+    // Each server reads its approvals on its own. This one can still miss a new
+    // approval that another one has used already.
+    async fn check_start(&self, labels: &Value) -> Result<()> {
+        let approvals = self.approvals.current();
+        if !approvals.ids().any(|id| *labels == approved(id)) {
+            return Err(Error::Invalid(
+                "This server does not have the approval of the run",
+            ));
+        }
+        self.check_capacity().await
     }
 
     async fn check_capacity(&self) -> Result<()> {
@@ -380,8 +392,9 @@ impl Watchdog {
         let rows = self.containers(scope, false).await?;
         let id = target(&rows, scope, &self.image)?;
         let approval = rows[0]["Labels"]["cellar.user.approval"].as_str();
-        let endpoints = approval.and_then(|approval| self.approvals.get(approval));
-        let endpoints = endpoints.ok_or(Error::RequestConflict)?;
+        let approvals = self.approvals.current();
+        let endpoints = approval.and_then(|approval| approvals.network(approval));
+        let endpoints: Arc<[Endpoint]> = endpoints.ok_or(Error::RequestConflict)?.into();
         let mut timers = self.timers.lock().await;
         if Instant::now() >= deadline {
             return Err(Error::Expired);
@@ -407,7 +420,7 @@ impl Watchdog {
         let network = if endpoints.is_empty() {
             None
         } else {
-            Some(network::relay(&self.docker, &id, endpoints.clone()).await?)
+            Some(network::relay(&self.docker, &id, endpoints).await?)
         };
         // Demand a live crash guard before acknowledging the first lease.
         let (pipe, monitor) = guard(&id).await?;
@@ -595,17 +608,9 @@ impl SandboxExecutor for Watchdog {
     ) -> HandlerFuture<Value> {
         Box::pin(async move {
             let start = operation == "container.start";
-            // Peers can hold different approvals while one replaces the other.
-            let labels = &input["options"]["labels"];
-            if start && !self.approvals.keys().any(|a| *labels == approved(a)) {
-                return Err(SandboxFailure {
-                    kind: SandboxFailureKind::Refused,
-                }
-                .into());
-            }
             // Only a refusal before entering the provider permits a retry.
             // A degraded host must still accept cancellation and destruction.
-            if start && let Err(error) = self.check_capacity().await {
+            if start && let Err(error) = self.check_start(&input["options"]["labels"]).await {
                 tracing::warn!(%error, "Actions host unavailable before sandbox start");
                 return Err(SandboxFailure {
                     kind: SandboxFailureKind::Capacity,

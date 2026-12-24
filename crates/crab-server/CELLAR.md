@@ -165,8 +165,8 @@ on Cellar fencing retired activations and persisting the reservation
 before any provider request. Sibling jobs retain catalog access.
 
 A run ends as `cancelled` as soon as no host can continue it. That
-happens when the signed approval changes, or when the repository has a
-newer owner. The ActionRun alarm ends a run that holds a permit. The
+happens when its approval is [replaced or removed](#change-approvals), or
+when the repository has a newer owner. The ActionRun alarm ends a run that holds a permit. The
 Repository ends the others when their lease expires or when they would
 get the next free slot.
 
@@ -177,7 +177,7 @@ or concurrent reservation keeps the claim pending.
 
 A run that opens no claim within an hour ends as `timed_out`. After its
 first claim only the run deadline counts, six hours after admission.
-Neither outlives the signed approval.
+Neither outlives the signed approval, and a later renewal does not move them.
 Opening a claim starts a 60-second lease capped by the job timeout and
 the run deadline. The trusted assignment contains a hex Ed25519
 public key. Each heartbeat or completion signs the domain, bound permit
@@ -240,8 +240,9 @@ Keep the engine socket off the remote API host and out of every job.
 
 Omit `cells.actions_executor` to disable execution. The first profile is
 for operator-reviewed, non-secret jobs on dedicated Linux hosts. Each
-workflow needs a signed approval of its own. A server accepts up to 64
-approvals, at most 16 of them for the same repository.
+workflow needs a signed approval of its own. A server reads up to 256
+approvals from one directory and [follows its changes](#change-approvals)
+while it runs. Events can start up to 16 workflows of a repository.
 
 Build every participating server and runner from the same trusted
 revision. After [building the UI](README.md#from-source), run from a
@@ -276,12 +277,9 @@ runs `/bin/sleep` to keep the sandbox for the longest job, and an entrypoint
 would replace it. Checkout needs `/usr/bin/git`. For Node jobs install
 the pinned setup-node distribution and Node 22.24.0 cache as in
 [`install_inputs.sh`](tests/actions/install_inputs.sh) under `/probe`.
-Use identical policies, credentials, architecture
-and image IDs on every participating peer. Replacing or removing an approval
-cancels its unfinished runs and removes their sandboxes. The runs of other
-workflows stay. A new approval that includes pull request updates tests the
-open pull requests again. Drain claims before removing the profile. Never
-give a job the Docker socket or host keys.
+Use identical approvals, credentials, architecture
+and image IDs on every participating peer. Drain claims before removing the
+profile. Never give a job the Docker socket or host keys.
 
 1. [Preview the manual workflow](docs/checks.md#preview-a-push-or-pull-request)
    on the default branch. Review the exact YAML, local calls, commit,
@@ -303,10 +301,10 @@ give a job the Docker socket or host keys.
    | `log_text` | Optional boolean. `true` shows [all output](docs/checks.md#execution-logs) to everyone who can write to the repository. Cannot be combined with `log_lines`. Defaults to `false`. |
    | `network` | Optional list of up to 16 [servers that the jobs can reach](#network-access-for-jobs). Defaults to none. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
-   | `plan_digest` | Reviewed 64-digit plan digest |
+   | `plan_digest` | Reviewed 64-digit plan digest. For a trusted branch also [`any`](#approve-every-version-of-a-workflow). |
    | `commit` or `trusted_branch` | Exactly one source scope. Use the reviewed 40-digit lowercase Git ID for a single commit. |
    | `executor` | Lowercase hex Ed25519 public key for the runner, distinct from the issuer |
-   | `image` | Immutable Docker ID of the runner image, `sha256:` plus 64 hex digits. Either the image of the catalog or [an own image](#tools-for-jobs), and the same in all approvals of a server. |
+   | `image` | Immutable Docker ID of the runner image, `sha256:` plus 64 hex digits. The image that the server uses: the one of the catalog or [an own image](#tools-for-jobs). |
    | `fence_image` | Immutable Docker ID of the fence image in the catalog |
    | `expires_ms` | Absolute expiry in Unix milliseconds, no later than the catalog expiry |
 
@@ -374,21 +372,18 @@ give a job the Docker socket or host keys.
    admission and renewal. A PR-only approval cannot launch a candidate.
    See [queue checks](docs/checks.md#test-a-merge-queue-candidate-with-crab-actions).
 
-   Sign one document per workflow to run several. All of them must name the
-   same `repository`, `owner_epoch` and `slots`. Those with an automatic
-   trigger must also name the same branch, and each of them another workflow.
-   An event starts one run for each approved workflow that it matches. The
-   runs share the executor slots and the repository queue.
+   Sign one document per workflow to run several. The automatic ones of a
+   repository must name its current `owner_epoch` and the same branch. An event
+   starts one run for each approved workflow that it matches. The runs share
+   the executor slots and the repository queue.
 
-3. In `[cells.actions_executor]` set `issuer` to the trusted issuer's
-   64-digit hex public key and `approvals` to the file paths of each JSON
-   document and its detached 64-byte signature.
+3. Put each document into one directory as `NAME.json` and its detached
+   64-byte signature beside it as `NAME.sig`. In `[cells.actions_executor]`
+   name this directory and the trusted issuer's 64-digit hex public key.
 
    ```toml
-   approvals = [
-     { policy = "/etc/crab/ci.json", signature = "/etc/crab/ci.sig" },
-     { policy = "/etc/crab/lint.json", signature = "/etc/crab/lint.sig" },
-   ]
+   approvals = "/etc/crab/approvals"
+   issuer = "..."
    ```
 
    Set `signing_key` to the private executor key path (PKCS#8 DER).
@@ -396,17 +391,17 @@ give a job the Docker socket or host keys.
    to the release JSON and raw 64-byte signature paths. Pin `release_key`
    to the independent 64-digit hex public key and `server_source` to the
    deployed build's 40-digit lowercase Git commit from trusted build records.
-   Keep the release and issuer private keys offline. Startup checks every
-   signature, three distinct keys and the approval and catalog bindings.
+   Keep the release and issuer private keys offline. Startup checks the
+   catalog, its signature and that the three keys differ. A document that the
+   server cannot use approves nothing, and the server log names the reason.
    Both placements reject an unknown or mismatched build revision
    before opening storage. Local executors also check Docker image IDs,
    OS and architecture. If the revisions differ, drain the deployment
-   and install the matching binary, catalog and policy together.
-   A server with an expired approval starts and logs a warning. Its
-   workflow cannot run until you renew the approval.
+   and install the matching binary, catalog and approvals together.
 4. Push a new commit to the approved branch or, for manual execution,
-   submit with a new submission ID. Check `run.enrollment` for the SHA-256
-   of the signed document and `executor_jobs` for active claims. Approval
+   submit with a new submission ID. Check `run.enrollment` for the name of
+   its approval and `executor_jobs` for active claims. The name is a SHA-256
+   of all fields except `expires_ms`. Approval
    applies to every matching submission until expiry. A changed plan or
    ownership epoch requires fresh review. Commit-scoped approvals also
    require a new signature for each new commit. Replaying a submission
@@ -423,6 +418,53 @@ The `crab-steps-v6` profile runs up to 32 steps in a shared workspace.
 Use fresh development Cells. Drain peers and sign a new approval before
 enabling v6. It increases checkout limits and allows bounded renewal
 during staging. Earlier approvals cannot enable these changes.
+
+#### Change approvals
+
+A server looks at its approvals every five seconds. It uses a change once two
+looks in a row agree, without a restart. Make the same change on every peer.
+
+| Change | Effect |
+| --- | --- |
+| A new approval | Its runs can start. If it includes pull request updates, the open pull requests are tested again. |
+| The same document with another `expires_ms` | Unfinished runs and results stay valid. |
+| Any other change of a document, or its removal | Unfinished runs of the old approval end as `cancelled` and lose their sandboxes. The runs of other approvals stay. |
+
+To change a workflow without a gap:
+
+1. Push the new version to another branch and
+   [preview it there](docs/checks.md#preview-a-push-or-pull-request) for the
+   events of the trusted branch.
+2. Sign an approval for these plans and add it beside the current one. Both can
+   name the same workflow.
+3. Merge the change. Its push already runs under the new approval.
+4. Remove the old approval.
+
+A push without an approval of its plan starts no run, also not once an operator
+approves it later. Crab [lists it](docs/checks.md#find-out-why-no-run-started)
+as `unapproved`. The server log warns about an approval that has expired when
+the server reads it.
+
+A Kubernetes ConfigMap can hold the directory. Mount it without `subPath`,
+because Kubernetes does not update such a mount.
+
+#### Approve every version of a workflow
+
+A plan digest covers one version of a workflow, so each edit of the file needs a
+new signature. For a workflow that changes often, a trusted branch can approve
+all versions of one file instead. Use `any` in place of a digest:
+
+| Field | Approves with `any` |
+| --- | --- |
+| `plan_digest` | The only event of the approval, or its pull requests |
+| `trusted_branch.push_plan_digest` | Its pushes, if it also covers pull requests |
+| `trusted_branch.merge_group_plan_digest` | Its merge queue candidates |
+
+**Whoever can change this file on the trusted branch then decides which jobs run
+and which steps they have.** A manual run can also use any inputs. The approval
+still fixes the file, the branch, the events, the servers that jobs can reach,
+the runner image and the visible log text. A pull request still runs the version
+of its base branch, not its own.
 
 #### Tools for jobs
 
@@ -447,8 +489,8 @@ USER 65534:65534
 
 2. Copy it to each peer with sandboxes, for example with `docker save` and
    `docker load`, and check that the ID is the same there.
-3. Name this ID as `image` in every approval, sign them again and restart the
-   peers.
+3. Set `image` in `[cells.actions_executor]` to this ID on every peer. Name it
+   in every approval, sign them again and restart the peers.
 
 Jobs cannot install packages, so install every tool while you build the image.
 Steps start with the variables that its `ENV` instructions set, for example a
@@ -508,7 +550,8 @@ all of its jobs and containers fail.
 One slot is the default. To allow two independent jobs to overlap,
 drain the deployment, include `"slots":2` in every approval before signing
 and set `slots = 2` in `[cells.actions_executor]` on every peer.
-Enrollment rejects a mismatch. Each slot reserves one `compute-2` sandbox.
+A server ignores an approval with another number. Each slot reserves one
+`compute-2` sandbox.
 
 | Slots | Docker CPUs | Reserved memory | Minimum effective memory | Minimum resident Cells |
 | --- | --- | --- | --- | --- |

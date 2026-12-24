@@ -279,11 +279,12 @@ class ProcessEvidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "remote placement"):
                 qualify_api.deployment(root)
             (root / "server.toml").write_text('[cells.actions_executor]\nplacement = "remote"\n')
-            (root / "policy.json").touch()
+            (root / "approvals").mkdir()
+            (root / "approvals/policy.json").touch()
             with self.assertRaises(FileNotFoundError):
                 qualify_api.deployment(root)
-            (root / "policy.sig").touch()
-            self.assertEqual(set(qualify_api.deployment(root)), initial | {"executor.der", "policy.json", "policy.sig"})
+            (root / "approvals/policy.sig").touch()
+            self.assertEqual(set(qualify_api.deployment(root)), initial | set(qualify_api.GRANT))
 
     def test_remote_api_rejects_same_boot_or_engine_socket_before_staging(self):
         with patch.object(qualify_api, "BOOT") as boot:

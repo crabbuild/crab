@@ -74,7 +74,10 @@ fn host_stop_rejects_ambiguous_targets_and_changed_identity() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the isolated Linux runsc qualification daemon"]
 async fn host_stops_sandbox_without_guest_or_parent_progress() {
-    use crate::tests::actions::{docker, image};
+    use crate::{
+        cells::approvals::Terms,
+        tests::actions::{approve, docker, image},
+    };
     use ed25519_dalek::{Signer, SigningKey};
     let key = SigningKey::from_bytes(&rand::random());
     let runner = image("crab-runsc-probe");
@@ -97,11 +100,32 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let approval = "a".repeat(64);
-    let mirror = json!([{"host":"npm.example.com","port":port,"address":"127.0.0.1"}]);
-    let mirror: Vec<Endpoint> = serde_json::from_value(mirror).unwrap();
+    // No approval can name the loopback address. This sends no packet.
+    let route = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    route.connect("192.0.2.1:9").unwrap();
+    let digest = "a".repeat(64);
+    let policy = json!({
+        "profile":"crab-steps-v6","catalog_sha256":digest,"executor":digest,
+        "image":runner,"fence_image":fence,"repository":uuid::Uuid::now_v7(),"owner_epoch":1,
+        "commit":"b".repeat(40),"plan_digest":digest,"expires_ms":i64::MAX,
+        "network":[{"host":"npm.example.com","port":port,
+            "address":route.local_addr().unwrap().ip()}]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    approve(dir.path(), "policy", &key, &policy);
+    let terms = Terms {
+        issuer: key.verifying_key(),
+        catalog_sha256: digest.clone(),
+        executor: digest,
+        image: runner.clone(),
+        fence_image: fence.clone(),
+        slots: 1,
+        expires_ms: i64::MAX,
+    };
+    let approvals = Directory::open(dir.path().into(), terms).await.unwrap();
+    let approval = approvals.current().ids().next().unwrap().clone();
     let guard = Watchdog::install(
-        BTreeMap::from([(approval.clone(), mirror.into())]),
+        Arc::new(approvals),
         key.verifying_key(),
         &runner,
         &fence,

@@ -45,7 +45,7 @@ pub(super) async fn capture(
     updates: &[RefUpdate],
     plan: &str,
 ) -> Result<Option<Box<Push>>> {
-    let Some(policy) = server.actions_policies.get(&repo.id) else {
+    let Some(policy) = server.actions_policy(repo.id) else {
         return Ok(None);
     };
     if repo.ownership_epoch != policy.epoch || principal.import_grant().is_some() {
@@ -82,7 +82,7 @@ pub(super) async fn capture(
                 subject: actor.subject,
             },
             submission: event(repo.id, plan, &update.name),
-            fingerprint: push::digest(workflows.values()),
+            fingerprint: push::digest(&workflows),
         },
         origin: Origin {
             plan: plan.into(),
@@ -155,11 +155,11 @@ pub(super) fn changes(
     view: &CapsuleRepositoryView,
     updates: &[RefUpdate],
 ) -> Option<Changes> {
-    let branch = server
-        .actions_policies
-        .get(&repo.id)
-        .filter(|policy| policy.epoch == repo.ownership_epoch && policy.reference == view.head())?;
-    let enrollment = branch.updates()?;
+    let branch = server.actions_policy(repo.id).filter(|policy| {
+        policy.epoch == repo.ownership_epoch
+            && policy.reference == view.head()
+            && policy.workflows.iter().any(|w| w.include_updates)
+    })?;
     let mut heads = BTreeMap::new();
     for update in updates
         .iter()
@@ -169,7 +169,7 @@ pub(super) fn changes(
         // the approved base leaves no comparison eligible for execution.
         if update.name == branch.reference {
             return Some(Changes {
-                enrollment,
+                reference: update.name.clone(),
                 base: update.new?.to_string(),
                 heads: Default::default(),
             });
@@ -179,8 +179,9 @@ pub(super) fn changes(
         }
     }
     let base = view.refs().get(&branch.reference)?.clone();
+    let reference = branch.reference.clone();
     (!heads.is_empty()).then_some(Changes {
-        enrollment,
+        reference,
         base,
         heads,
     })
@@ -211,7 +212,7 @@ pub(super) fn relied_on<'a>(
     held: &[String],
     updates: &'a [RefUpdate],
 ) -> Vec<&'a RefUpdate> {
-    let trusted = server.actions_policies.get(&repo.id);
+    let trusted = server.actions_policy(repo.id);
     let trusted = trusted.filter(|policy| policy.workflows.iter().any(|w| w.on_push));
     updates
         .iter()
@@ -219,7 +220,7 @@ pub(super) fn relied_on<'a>(
             update.old.is_some()
                 && update.old != update.new
                 && (held.contains(&update.name)
-                    || trusted.is_some_and(|policy| policy.reference == update.name))
+                    || trusted.as_ref().is_some_and(|p| p.reference == update.name))
         })
         .collect()
 }

@@ -132,7 +132,9 @@ async fn action_source_serializes_with_git_before_taking_the_policy_lease() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_publishes_while_a_full_server_makes_room_for_other_cells() {
-    use crate::cells::{repository::actions::push::Policy, runtime::TestRuntime};
+    use crate::cells::{
+        approvals::Approvals, repository::actions::push::Policy, runtime::TestRuntime,
+    };
     use uuid::Uuid;
 
     let (store, gate) = faults::hold_ref_lease("full/team/repo", "refs/heads/main");
@@ -147,13 +149,12 @@ async fn a_push_publishes_while_a_full_server_makes_room_for_other_cells() {
     let state = Arc::get_mut(&mut server).unwrap();
     state.route_test_repository_owners(owner.node);
     // The Repository Cell decides the pushes of a server that has approvals.
-    let policy = Policy {
+    state.actions_approvals = Approvals::of(Policy {
         repository: Uuid::nil(),
         epoch: 0,
         reference: String::new(),
         workflows: Vec::new(),
-    };
-    state.actions_policies = [(policy.repository, policy)].into();
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/team/repo.git", listener.local_addr().unwrap());
     let http = tokio::spawn(axum::serve(listener, router(server.clone())).into_future());
@@ -1765,7 +1766,7 @@ async fn exercise_group(recover: bool) {
             },
             reference: format!("refs/heads/topic-{branch}"),
             commit: format!("{commit:040x}"),
-            workflows: BTreeMap::new(),
+            workflows: Default::default(),
             refusable: false,
         }));
         assert!(refused(second).await);

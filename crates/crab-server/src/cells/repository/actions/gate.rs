@@ -35,16 +35,16 @@ impl Read for Available {
         }) else {
             return Ok(Vec::new());
         };
-        let approved = policy.select(ctx.now_ms(), |w| w.include_updates);
-        let workflows = policy.workflows.into_iter();
-        Ok(workflows
-            .filter(|workflow| approved.contains_key(&workflow.path))
-            .filter_map(|workflow| {
+        let updates = policy.select(ctx.now_ms(), |w| w.include_updates);
+        let queued = policy.select(ctx.now_ms(), |w| w.merge_group);
+        Ok(updates
+            .into_iter()
+            .filter_map(|path| {
                 Some(Self {
-                    id: *registry.workflows.get(&workflow.path)?,
-                    path: workflow.path,
-                    reference: policy.reference.clone(),
-                    merge_group: workflow.merge_group,
+                    id: *registry.workflows.get(&path)?,
+                    merge_group: queued.contains(&path),
+                    reference: reference.clone(),
+                    path,
                 })
             })
             .collect())
@@ -124,9 +124,9 @@ pub(in crate::cells::repository) fn select(
         return blocked("The required workflow identity is unavailable on the approved branch.");
     };
     let updates = policy.select(ctx.now_ms(), |w| w.include_updates);
-    let Some(enrollment) = updates.get(&path) else {
+    if !updates.contains(&path) {
         return blocked("No active signed approval covers updates of this workflow.");
-    };
+    }
     let (event, target) = if candidate {
         let Some(publication) = comparison
             .queue
@@ -136,7 +136,7 @@ pub(in crate::cells::repository) fn select(
             return blocked("A published queue candidate is required.");
         };
         let queued = policy.select(ctx.now_ms(), |w| w.merge_group);
-        if !queued.contains_key(&path) {
+        if !queued.contains(&path) {
             return blocked("The signed approval does not include a merge group plan.");
         }
         match queue::select(
@@ -195,7 +195,6 @@ pub(in crate::cells::repository) fn select(
         || run.event != event
         || run.owner_epoch != comparison.epoch
         || saved.binding.submission != event
-        || saved.binding.fingerprint != *enrollment
     {
         return blocked("Waiting for a run on the current comparison and workflow policy.");
     }
@@ -205,8 +204,8 @@ pub(in crate::cells::repository) fn select(
     let Some(number) = entry.check else {
         return blocked("The commit check limit prevented execution.");
     };
-    // The signed plan covers the exact workflow and local call bytes,
-    // resolved catalog and executor. Recheck its expiry at publication.
+    // The approval that admitted the run covers its plan, the catalog and the
+    // executor. It must still count when the merge is published.
     if !ctx
         .executor
         .is_some_and(|host| host.authorizes(&run, ctx.now_ms()))

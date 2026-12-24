@@ -227,20 +227,21 @@ fn publish(
     Ok(event)
 }
 
-fn approval(ctx: &Transaction<'_>) -> push::Policy {
-    let mut policies = ctx.executor.unwrap().policies.values();
-    policies.next().unwrap().clone()
+fn approved_by(ctx: &Transaction<'_>) -> Arc<push::Policy> {
+    let approvals = ctx.executor.unwrap().approvals.current();
+    let repository = approvals.policies().next().unwrap().repository;
+    approvals.policy(repository).unwrap()
 }
 
 fn updated(ctx: &Transaction<'_>, repository: Uuid, commit: String) -> push::Push {
-    let workflows = approval(ctx).select(ctx.now_ms(), |w| w.on_push);
+    let workflows = approved_by(ctx).select(ctx.now_ms(), |w| w.on_push);
     push::Push {
         binding: Binding {
             repository,
             owner_epoch: 1,
             actor: identity("pusher"),
             submission: Uuid::now_v7(),
-            fingerprint: push::digest(workflows.values()),
+            fingerprint: push::digest(&workflows),
         },
         origin: push::Origin {
             plan: "e".repeat(64),
@@ -600,7 +601,7 @@ fn latest(ctx: &Transaction<'_>, pull: &PullRecord) -> Result<Uuid> {
 fn capture(ctx: &Transaction<'_>, base: char, head: Option<char>) -> Result<Uuid> {
     let push = Uuid::now_v7();
     let changes = refresh::Changes {
-        enrollment: approval(ctx).updates().unwrap(),
+        reference: BRANCH.into(),
         base: oid(base),
         heads: head
             .map(|head| (TOPIC.into(), oid(head)))
@@ -1230,27 +1231,32 @@ fn approved(ctx: &mut Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-// Every server reports its approval when it starts. Only a new one invalidates
-// the results of open pull requests.
+// Whether this server uses the approvals that another one names, and whether it
+// tests the open pull requests again.
+fn named(ctx: &mut Transaction<'_>, updates: &Option<String>) -> Result<(bool, bool)> {
+    let answer = refresh::Approved::execute(ctx, updates.clone())?;
+    let MutationResult::Success(same) = answer else {
+        panic!("the report was rejected");
+    };
+    Ok((same, refresh::active(ctx)?.is_some()))
+}
+
+// Every server names its approvals when it starts and when they change. Only
+// other ones invalidate the results of open pull requests.
 fn renewed(ctx: &mut Transaction<'_>) -> Result<()> {
     let pull = open(ctx)?;
     let opened = latest(ctx, &pull)?;
-    let approval = approval(ctx).updates().unwrap();
-    let report = |ctx: &mut Transaction<'_>, approval: String| {
-        let answer = refresh::Approved::execute(ctx, approval)?;
-        let MutationResult::Success(same) = answer else {
-            panic!("the report was rejected");
-        };
-        Ok::<_, Error>((same, refresh::active(ctx)?.is_some()))
-    };
-    // This server does not use the reported approval yet.
-    assert_eq!(report(ctx, "f".repeat(64))?, (false, false));
-    assert_eq!(report(ctx, approval.clone())?, (true, true));
+    let current = approved_by(ctx).updates(ctx.now_ms());
+    assert!(current.is_some());
+    for unknown in [Some("f".repeat(64)), None] {
+        assert_eq!(named(ctx, &unknown)?, (false, false));
+    }
+    assert_eq!(named(ctx, &current)?, (true, true));
     let page = page(ctx)?;
     advance(ctx, page, 'e')?;
     assert_ne!(latest(ctx, &pull)?, opened);
     assert_eq!(waiting(ctx, &pull)?, (oid('a'), oid('e')));
-    assert_eq!(report(ctx, approval)?, (true, false));
+    assert_eq!(named(ctx, &current)?, (true, false));
     Ok(())
 }
 
@@ -1276,16 +1282,11 @@ fn overflow(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     Ok(())
 }
 
-// The approval can change between the merge and its publication decision.
+// Only planning can tell whether an approval covers a new version of the
+// workflow. The push itself completes.
 fn unapproved(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
-    let mut merge = updated(ctx, repository, oid('a'));
-    merge.workflows.insert(PATH.into(), "f".repeat(64));
-    assert!(!push::reserve(ctx, &merge)?);
-    merge.refusable = false;
-    let event = merge.binding.submission;
-    assert!(push::reserve(ctx, &merge)?);
-    push::published(ctx, merge, transaction(), &BTreeMap::new())?;
-    start(ctx, event, push_plan())?;
+    let event = announce(ctx, repository, oid('a'))?;
+    start(ctx, event, on_push(GROUPED))?;
     let runs = ctx.documents_after::<Saved>(&event_runs(event), None, 1)?;
     assert!(runs.is_empty());
     let skips = skips::List::execute(ctx, 1)?;
@@ -1308,15 +1309,12 @@ fn several(ctx: &mut Transaction<'_>, repository: Uuid, workflow: Uuid) -> Resul
     };
     let queued = |ctx: &Transaction<'_>| Ok::<_, Error>(state(ctx)?.unwrap().queued);
 
-    // Replacing one approval must not stop the run of the other workflow.
-    let mut merge = updated(ctx, repository, oid('a'));
-    merge.workflows.insert(OTHER.into(), "f".repeat(64));
-    merge.refusable = false;
-    let event = merge.binding.submission;
-    assert!(push::reserve(ctx, &merge)?);
-    push::published(ctx, merge, transaction(), &BTreeMap::new())?;
+    // A new version of one workflow must not stop the run of the other one.
+    let event = announce(ctx, repository, oid('a'))?;
     assert_eq!(queued(ctx)?, 2);
-    resolve(ctx, event, both(push_plan))?;
+    let mut plans = both(push_plan);
+    plans.insert(OTHER.into(), planned(on_push(GROUPED)));
+    resolve(ctx, event, plans)?;
     assert_eq!(receipt(ctx, event)?.run.path, PATH);
     let skips = skips::List::execute(ctx, 1)?;
     let refused: Vec<_> = skips[0].reasons.iter().collect();
@@ -1824,7 +1822,6 @@ fn shared(ctx: &mut Transaction<'_>, repository: Uuid, workflow: Uuid) -> Result
     use publication::Continuity;
 
     let pull = open(ctx)?;
-    let approval = approval(ctx).updates().unwrap();
     let mut tips = ['a', 'b'];
     // The publisher completes a group in one command, a later owner in two.
     for (recovered, next) in [(false, ['c', 'd']), (true, ['e', 'f'])] {
@@ -1865,7 +1862,7 @@ fn shared(ctx: &mut Transaction<'_>, repository: Uuid, workflow: Uuid) -> Result
                 decision,
                 observed: Observed {
                     pulls: Some(refresh::Changes {
-                        enrollment: approval.clone(),
+                        reference: BRANCH.into(),
                         base: after.clone(),
                         heads: heads.into_iter().collect(),
                     }),

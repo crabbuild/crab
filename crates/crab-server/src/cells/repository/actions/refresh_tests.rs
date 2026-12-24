@@ -58,7 +58,6 @@ impl Mutation for Exercise {
             id: Uuid::now_v7(),
             repository,
             epoch: 1,
-            enrollment: "test".into(),
             reference,
             base: "c".repeat(40),
             transaction: Some("d".repeat(64)),
@@ -89,20 +88,6 @@ impl Mutation for Exercise {
             return Err(Error::RequestConflict);
         }
         Ok(MutationResult::Success((queued, seen)))
-    }
-}
-
-/// As if every refresh had used an earlier approval.
-pub(crate) struct ForgetApproval;
-
-impl Mutation for ForgetApproval {
-    const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_510;
-    type Input = ();
-    type Output = bool;
-
-    fn execute(ctx: &mut Transaction<'_>, (): ()) -> Result<MutationResult<bool>> {
-        Ok(MutationResult::Success(ctx.delete_document(APPROVAL)?))
     }
 }
 

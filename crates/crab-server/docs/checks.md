@@ -425,7 +425,9 @@ contacts no external workflow service and creates no required checks.
 
 POST to `/api/repos/{owner}/{name}/actions/workflows/{filename}/plan` with
 the usual browser mutation headers. The preview reads the default-branch
-definition. Supplied event facts have no authority to enqueue a run or set a
+definition. Add `?ref=refs%2Fheads%2Fnext` to read the one on the branch `next`,
+for example to approve a new version before you merge it. Supplied event facts
+have no authority to enqueue a run or set a
 check. For example, a pull request preview can send
 
 ```json
@@ -529,9 +531,9 @@ Crab reads `action.yml`, or else `action.yaml`, from this folder of the commit.
 | Expressions | `inputs`, `steps` and `success()` or `failure()` belong to the action. `job.status` stays that of the job. `needs` is not available |
 | Files | `${{ github.action_path }}` and `GITHUB_ACTION_PATH` name the folder of the action |
 
-The signed approval covers the file of each local action. A changed action
-needs a new approval, and a pull request that changes one starts no run. An
-action does not start if an earlier step changed its file in the workspace.
+The signed approval covers the files of local actions like the workflow file. A
+pull request that changes one starts no run. An action does not start if an
+earlier step changed its file in the workspace.
 
 Local JavaScript and Docker actions return 422, and so does `timeout-minutes` on
 a step that uses a local action.
@@ -769,9 +771,9 @@ The workflow's existing branch, activity and path filters still apply.
   or when that branch advances. This extension tests the new merge even
   if the proposal itself is unchanged. Target-only edits do not count
   toward the workflow's path filter.
-- A server that starts with a new approval tests every open pull request
-  again, also with `synchronize`. Results of the former approval no longer
-  count for a required workflow.
+- A [new or changed approval](../CELLAR.md#change-approvals) tests every open
+  pull request again, also with `synchronize`. Results of the former approval
+  no longer count for a required workflow.
 
 Crab records both tips for each comparison. A worker
 builds a private two-parent merge and checks the current PR and branch
@@ -950,7 +952,7 @@ the text can change.
 | `queue_full` | The repository queue was full | Cancel or wait for queued runs, then update the branch or pull request |
 | `archived` | The repository is archived | Unarchive it, then push or reopen the pull request |
 
-Once the administrator installs a new approval, Crab tests the open pull
+Once the administrator adds a new approval, Crab tests the open pull
 requests again if it [includes updates](#pull-request-openings). It does not
 repeat a skipped push. The next push to the branch starts a run.
 
@@ -1352,7 +1354,8 @@ than 16 MiB. The step then succeeds with a warning in its log.
 
 Crab isolates entries by repository, ownership epoch, workflow, event,
 ref, signed executor approval, runner architecture, path input and archive
-format. Changing approvals can cause a miss. Pull request and merge group
+format. A renewed approval keeps its entries. Any other change of it causes a
+miss. Pull request and merge group
 jobs cannot save entries. There is no default-branch fallback.
 
 Cache only disposable regular files. Hidden files are included. Never

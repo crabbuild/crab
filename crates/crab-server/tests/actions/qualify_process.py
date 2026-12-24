@@ -573,15 +573,16 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
                         expires_ms=int(time.time() + 900) * 1000)
         if args.parallel:
             approval["slots"] = 2
-        (root / "policy.json").write_text(json.dumps(approval))
+        (root / "approvals").mkdir()
+        (root / "approvals/policy.json").write_text(json.dumps(approval))
         execute("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "authority.pem",
-                "-in", "policy.json", "-out", "policy.sig")
+                "-in", "approvals/policy.json", "-out", "approvals/policy.sig")
         if args.wait_for_expiry:
             controller = config.read_text()
         with config.open("a") as file:
             file.write(f"""[cells.actions_executor]
 issuer = "{issuer}"
-approvals = [{{ policy = {json.dumps(str(root / 'policy.json'))}, signature = {json.dumps(str(root / 'policy.sig'))} }}]
+approvals = {json.dumps(str(root / 'approvals'))}
 signing_key = {json.dumps(str(root / 'executor.der'))}
 release_key = "{receipt['release_key']}"
 server_source = "{args.source}"

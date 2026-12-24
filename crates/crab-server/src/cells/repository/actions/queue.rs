@@ -172,7 +172,7 @@ impl Mutation for Request {
         if origin.group().is_some()
             || origin.number != input.number
             || origin.policy_revision != gate::revision(ctx)?
-            || workflows.get(&saved.run.path) != Some(&saved.binding.fingerprint)
+            || !workflows.contains(&saved.run.path)
             || !target.live(ctx, input.number, &origin.head_oid)?
             || ctx
                 .document::<Slot>(&key(input.number))?

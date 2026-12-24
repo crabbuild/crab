@@ -24,20 +24,22 @@ pub(crate) struct Push {
     pub reference: String,
     pub commit: String,
     pub workflows: Workflows,
-    /// A missing approval or a full queue refuses this publication. Any other
-    /// one completes and only loses its runs.
+    /// A full queue refuses this publication. Any other one completes and only
+    /// loses its runs.
     pub refusable: bool,
 }
 
-/// The workflows of one event with their approvals, by path. All of them share
-/// what the event keeps in Git, and each charges a queue place.
-pub(crate) type Workflows = BTreeMap<String, String>;
+/// The paths of the workflows of one event. All of them share what the event
+/// keeps in Git, and each charges a queue place. Planning finds the approval of
+/// each run, because an operator can replace approvals at any time.
+pub(crate) type Workflows = BTreeSet<String>;
 
-/// Names a set of approvals.
-pub(crate) fn digest<'a>(approvals: impl IntoIterator<Item = &'a String>) -> String {
+/// Names a set of workflows or approvals.
+pub(crate) fn digest<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
     let mut digest = blake3::Hasher::new();
-    for approval in approvals {
-        digest.update(approval.as_bytes());
+    for name in names {
+        digest.update(name.as_bytes());
+        digest.update(b"\n");
     }
     digest.finalize().to_string()
 }
@@ -59,15 +61,14 @@ impl Push {
 }
 
 /// What the approvals of a repository start without a request.
-#[derive(Clone)]
 pub(crate) struct Policy {
     pub repository: Uuid,
     pub epoch: u32,
     pub reference: String,
+    /// One for each approval, so a path can occur more than once.
     pub workflows: Vec<Workflow>,
 }
 
-#[derive(Clone)]
 pub(crate) struct Workflow {
     pub path: String,
     pub enrollment: String,
@@ -84,27 +85,18 @@ impl Policy {
         let selected = self.workflows.iter();
         selected
             .filter(|workflow| workflow.expires_ms > now && event(workflow))
-            .map(|workflow| (workflow.path.clone(), workflow.enrollment.clone()))
+            .map(|workflow| workflow.path.clone())
             .collect()
     }
 
-    /// Names the approvals that test every update of an open pull request.
-    /// Their expiry does not change it, so only a new approval does.
-    pub(crate) fn updates(&self) -> Option<String> {
-        let updates = self.workflows.iter().filter(|w| w.include_updates);
-        let approvals: Vec<_> = updates.map(|w| &w.enrollment).collect();
+    /// Names the current approvals that test every update of a pull request.
+    /// A renewal keeps the name unless the approval has expired meanwhile.
+    pub(crate) fn updates(&self, now: i64) -> Option<String> {
+        let updates = self.workflows.iter();
+        let updates = updates.filter(|w| w.include_updates && w.expires_ms > now);
+        let approvals: BTreeSet<_> = updates.map(|w| &w.enrollment).collect();
         (!approvals.is_empty()).then(|| digest(approvals))
     }
-}
-
-/// The workflows of an event that the owner of this Cell may start now. An
-/// approval names its repository, owner and branch, so its digest is enough.
-pub(super) fn approved(ctx: &Transaction<'_>, workflows: &Workflows) -> Workflows {
-    let policies = ctx.executor.into_iter().flat_map(|h| h.policies.values());
-    let current = |w: &Workflow| workflows.get(&w.path) == Some(&w.enrollment);
-    policies
-        .flat_map(|policy| policy.select(ctx.now_ms(), current))
-        .collect()
 }
 
 pub(super) fn key(id: Uuid) -> String {
@@ -140,9 +132,7 @@ pub(in crate::cells::repository) fn reserve(
 ) -> Result<bool> {
     let binding = &push.binding;
     let runs = push.workflows.len();
-    // Planning checks the approvals again before it admits a run.
-    let current = approved(ctx, &push.workflows) == push.workflows;
-    if (push.refusable && (!current || QueueFull::execute(ctx, runs)?))
+    if (push.refusable && QueueFull::execute(ctx, runs)?)
         || Submission::execute(ctx, binding.clone())?.is_some()
     {
         return Ok(false);
@@ -185,7 +175,7 @@ pub(in crate::cells::repository) fn published(
     // Publications complete one at a time, so a count over the limit includes
     // this event. It ends here and gives its places back.
     if ledger.full(0) {
-        let paths = push.workflows.keys().cloned();
+        let paths = push.workflows.iter().cloned();
         let reasons = paths.map(|path| (path, skips::Reason::QueueFull));
         push.skip(ctx, reasons.collect())?;
         return give_back(ctx, push.workflows.len());
@@ -200,7 +190,7 @@ pub(in crate::cells::repository) fn published(
         .registry
         .filter(|r| r.epoch == push.binding.owner_epoch);
     let mut workflows = registry.map(|r| r.workflows).unwrap_or_default();
-    workflows.retain(|path, _| push.workflows.contains_key(path));
+    workflows.retain(|path, _| push.workflows.contains(path));
     let id = push.binding.submission;
     let at = ctx.now_ms();
     ctx.put_document(

@@ -1,8 +1,13 @@
 //! Process composition and lifecycle for the repository application.
 
 use crate::{
-    Config, Result, auth::Authentication, catalog::CatalogStore, git_import,
-    repository::catalog::RepositorySet, transfer_admission::TransferAdmission,
+    Config, Result,
+    auth::Authentication,
+    catalog::CatalogStore,
+    cells::{approvals::Approvals, repository::actions::push::Policy},
+    git_import,
+    repository::catalog::RepositorySet,
+    transfer_admission::TransferAdmission,
 };
 use capacity::CellCapacityReport;
 use cellar::sdk::NodeOutcome;
@@ -113,9 +118,8 @@ pub(crate) struct Server {
     pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
     pub(crate) oci_token_key: [u8; 32],
     pub(crate) pipelines: crate::api::Pipelines,
-    /// What starts Actions runs of a repository without a request.
-    pub(crate) actions_policies:
-        std::collections::BTreeMap<uuid::Uuid, crate::cells::repository::actions::push::Policy>,
+    /// Changes when an operator replaces an approval.
+    pub(crate) actions_approvals: tokio::sync::watch::Receiver<Arc<Approvals>>,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
     pub(crate) billing: Option<Arc<crate::billing::Billing>>,
@@ -190,7 +194,7 @@ impl Server {
             package_storage,
             oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
             pipelines: Default::default(),
-            actions_policies: Default::default(),
+            actions_approvals: tokio::sync::watch::channel(Default::default()).1,
             webhook_sender: None,
             email: None,
             billing: None,
@@ -215,6 +219,11 @@ impl Server {
 
     pub(crate) fn cells(&self) -> Option<Arc<crate::cells::CellClient>> {
         self.cells.clone()
+    }
+
+    /// What starts Actions runs of this repository without a request.
+    pub(crate) fn actions_policy(&self, repository: Uuid) -> Option<Arc<Policy>> {
+        self.actions_approvals.borrow().policy(repository)
     }
 
     /// The origin of URLs handed to clients: the configured sign-in origin,
@@ -790,11 +799,10 @@ async fn run(config: Config, role: Role) -> Result<()> {
         package_storage,
         oci_token_key,
         pipelines,
-        actions_policies: started
-            .executor
-            .as_ref()
-            .map(|host| host.policies.clone())
-            .unwrap_or_default(),
+        actions_approvals: match &started.executor {
+            Some(executor) => executor.approvals.subscribe(),
+            None => tokio::sync::watch::channel(Default::default()).1,
+        },
         webhook_sender,
         email,
         billing,
@@ -900,6 +908,12 @@ async fn run(config: Config, role: Role) -> Result<()> {
                   background.spawn(async move { background::refresh_catalog(refresh, updates).await; Ok(()) });
                   if let Some(work) = source_work.take() {
                       background.spawn(management::action_sources::run(server.clone(), work));
+                  }
+                  if let Some(executor) = &started.executor {
+                      let approvals = executor.approvals.clone();
+                      let stop = cancellation.clone();
+                      background.spawn(async move { approvals.watch(&stop).await; Ok(()) });
+                      background.spawn(management::action_sources::report(server.clone()));
                   }
                   if role == Role::Runner {
                       continue;

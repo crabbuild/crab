@@ -1,5 +1,5 @@
 use crate::cells::repository::actions::{
-    refresh::ForgetApproval,
+    refresh::Approved,
     tests::{Rely, SetQueue, Settle},
 };
 use crate::tests::{git, http::Harness};
@@ -1146,12 +1146,13 @@ async fn cache_saves_after_success_and_restores_across_jobs_and_attempts() {
 }
 
 // The HTTP harness leaves the receiver available for lost-delivery tests.
-// Ordinary execution needs the same output deletion worker as a serving node.
+// Ordinary execution needs the same workers as a serving node.
 fn start_output_worker(h: &mut Harness) -> tokio::task::JoinHandle<crate::Result<()>> {
-    tokio::spawn(crate::server::management::action_sources::run(
-        h.server.clone(),
-        h.source_work.take().unwrap(),
-    ))
+    use crate::server::management::action_sources::{report, run};
+
+    let server = h.server.clone();
+    let work = run(server.clone(), h.source_work.take().unwrap());
+    tokio::spawn(async move { tokio::try_join!(work, report(server)).map(|_| ()) })
 }
 
 async fn close_with_worker(h: Harness, worker: tokio::task::JoinHandle<crate::Result<()>>) {
@@ -3200,6 +3201,9 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
 
 const CI: &str = ".github/workflows/ci.yml";
 
+// Signs the approvals of `approving_host`.
+const ISSUER: [u8; 32] = [11; 32];
+
 // A remote host admits approved runs but cannot open a sandbox.
 async fn remote_host(
     store: crab_storage::Store,
@@ -3224,7 +3228,7 @@ async fn approving_host(
         placement: crate::ActionsPlacement::Remote,
         ..signed(
             &dir,
-            &SigningKey::from_bytes(&rand::random()),
+            &SigningKey::from_bytes(&ISSUER),
             &SigningKey::from_bytes(&rand::random()),
             plans.iter().map(|(path, push, pull)| {
                 // An approval of pushes alone has no second plan.
@@ -3368,8 +3372,13 @@ async fn skipping_host(store: crab_storage::Store, keys: &std::path::Path) -> Ha
 }
 
 fn skipped_plans(path: &str) -> (String, String) {
+    planned_at(path, SKIPPED)
+}
+
+// What an approval of this workflow names for its pushes and pull requests.
+fn planned_at(path: &str, source: &str) -> (String, String) {
     use crate::actions::plan::{Event, fixture_at};
-    let plan = |event| fixture_at(path, SKIPPED, event).unwrap();
+    let plan = |event| fixture_at(path, source, event).unwrap();
     let digest = |event| plan(event).digest().unwrap();
     let push = digest(Event::Push {
         branch: "main".into(),
@@ -3525,14 +3534,35 @@ async fn one_event_runs_every_approved_workflow() {
     close_with_worker(h, worker).await;
 }
 
-// A result counts only under the approval of its run. The next update of the
-// pull request can be far away, so the start of the server asks for a new one.
+// The run that tests a pull request again without a change of its own.
+async fn refreshed(h: &Harness, alice: &str) -> Value {
+    let wait = async {
+        loop {
+            let runs = h.json(RUNS, alice).await["runs"].take();
+            for run in runs.as_array().unwrap() {
+                let detail = format!("{RUNS}/{}", run["id"].as_str().unwrap());
+                let run = h.json(&detail, alice).await["run"].take();
+                if run["pull"]["activity"] == "base_refresh" {
+                    return run;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), wait)
+        .await
+        .unwrap()
+}
+
+// No approval covers the new version of a workflow that the base branch gets.
+// Once an operator approves it, the open pull request needs no further push.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_server_that_starts_with_a_new_approval_tests_open_pull_requests() {
+async fn an_operator_approves_a_new_workflow_version_without_a_restart() {
+    use ed25519_dalek::SigningKey;
+
     let keys = tempfile::tempdir().unwrap();
-    let store =
-        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
-    let mut h = skipping_host(store, keys.path()).await;
+    let mut h = skipping_host(memory(), keys.path()).await;
+    let worker = start_output_worker(&mut h);
     let alice = h.login().await;
     let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
     checkout.commit(CI, SKIPPED).await;
@@ -3541,29 +3571,78 @@ async fn a_server_that_starts_with_a_new_approval_tests_open_pull_requests() {
     checkout.commit("topic", "first").await;
     checkout.push("topic").await;
     propose(&h, &alice, "topic").await;
+    let opened = ended(&h, &alice, 2).await["run"].take();
+    checkout.git(&["switch", "main"]).await;
+    let changed = SKIPPED.replace("exit", "exit 0");
+    let moved = checkout.commit(CI, &changed).await;
+    checkout.push("main").await;
+    let skipped = async {
+        loop {
+            let events = h
+                .json("/api/repos/team/private/actions/skipped", &alice)
+                .await;
+            let events = events["events"].as_array().unwrap().clone();
+            if events.len() == 2 {
+                return events;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    let skipped = tokio::time::timeout(std::time::Duration::from_secs(60), skipped).await;
+    for event in skipped.unwrap() {
+        assert_eq!(event["code"], "unapproved", "{event}");
+    }
+
+    let approvals = keys.path().join("approvals");
+    let current = std::fs::read(approvals.join("policy-0.json")).unwrap();
+    let mut next: Value = serde_json::from_slice(&current).unwrap();
+    let (push, pull) = planned_at(CI, &changed);
+    next["plan_digest"] = pull.into();
+    next["trusted_branch"]["push_plan_digest"] = push.into();
+    let issuer = SigningKey::from_bytes(&ISSUER);
+    crate::tests::actions::approve(&approvals, "next", &issuer, &next);
+    let host = h.executor.clone().unwrap();
+    host.approvals.reload().await;
+    let run = refreshed(&h, &alice).await;
+    assert_eq!(run["pull"]["base_oid"], moved);
+    assert_ne!(run["enrollment"], opened["enrollment"]);
+    checkout.commit("base", "again").await;
+    checkout.push("main").await;
+    // The push has a run, and the pull request gets one for its new base.
+    ended(&h, &alice, 5).await;
+    close_with_worker(h, worker).await;
+}
+
+// A result counts only under the approval of its run. The next update of the
+// pull request can be far away, so the server asks for a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_pull_requests_are_tested_again_once_their_approval_returns() {
+    let keys = tempfile::tempdir().unwrap();
+    let mut h = skipping_host(memory(), keys.path()).await;
+    let alice = h.login().await;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    checkout.commit(CI, SKIPPED).await;
+    checkout.push("main").await;
+    checkout.git(&["switch", "-c", "topic"]).await;
+    checkout.commit("topic", "first").await;
+    checkout.push("topic").await;
+    propose(&h, &alice, "topic").await;
+    let host = h.executor.clone().unwrap();
+    let [approval, away] =
+        ["approvals/policy-0.json", "policy-0.json"].map(|p| keys.path().join(p));
+    std::fs::rename(&approval, &away).unwrap();
+    host.approvals.reload().await;
+    // As the server reports it, which no reply shows.
     let cells = h.server.cells().unwrap();
     let repo = h.server.repositories.values()[0].id;
     let request = crate::app::mutation_identity().unwrap();
-    let forgotten = cells.command::<ForgetApproval>(repo, request, ()).await;
-    assert!(forgotten.unwrap().output);
+    let ended = cells.command::<Approved>(repo, request, None).await;
+    assert!(ended.unwrap().output);
+    std::fs::rename(&away, &approval).unwrap();
+    host.approvals.reload().await;
 
     let worker = start_output_worker(&mut h);
-    let refreshed = async {
-        loop {
-            let runs = h.json(RUNS, &alice).await["runs"].take();
-            for run in runs.as_array().unwrap() {
-                let detail = format!("{RUNS}/{}", run["id"].as_str().unwrap());
-                let view = h.json(&detail, &alice).await;
-                if view["run"]["pull"]["activity"] == "base_refresh" {
-                    return;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(60), refreshed)
-        .await
-        .unwrap();
+    refreshed(&h, &alice).await;
     close_with_worker(h, worker).await;
 }
 
@@ -3686,7 +3765,7 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
     let run: crate::cells::actions::Run = serde_json::from_value(run).unwrap();
     let host = h.executor.clone().unwrap();
     assert!(host.installed(&run));
-    let policy = &host.policies[&id];
+    let policy = host.approvals.current().policy(id).unwrap();
     let approved = crate::cells::actions::Run {
         push: Some(crate::cells::repository::actions::push::Origin {
             plan: "e".repeat(64),

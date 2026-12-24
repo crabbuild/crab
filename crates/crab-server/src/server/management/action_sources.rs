@@ -27,31 +27,12 @@ pub(crate) async fn run(
     server: Arc<Server>,
     mut work: tokio::sync::mpsc::Receiver<Work>,
 ) -> crate::Result<()> {
-    let policies = server.actions_policies.values();
-    let mut unreported: VecDeque<_> = policies
-        .filter_map(|p| Some((p.repository, p.updates()?)))
-        .collect();
-    let mut retry = tokio::time::interval(Duration::from_secs(30));
     // This loop has one event at a time, so events take no maintenance permit.
     // The indexing that follows their own push can hold every permit.
     loop {
         let item = tokio::select! {
             biased;
             _ = server.cancellation.cancelled() => return Ok(()),
-            _ = retry.tick(), if !unreported.is_empty() => {
-                if let Some((repository, approvals)) = unreported.pop_front() {
-                    match approve(&server, repository, approvals.clone()).await {
-                        Ok(true) => {
-                            retry.reset_immediately();
-                            continue;
-                        }
-                        Ok(false) => tracing::warn!(%repository, "another server still uses other Actions approvals"),
-                        Err(error) => tracing::warn!(%repository, ?error, "Actions approval report pending"),
-                    }
-                    unreported.push_back((repository, approvals));
-                }
-                continue;
-            }
             item = work.recv() => match item {
                 Some(key) => key,
                 None => return Ok(()),
@@ -127,17 +108,60 @@ pub(crate) async fn run(
     }
 }
 
-// Whether the Repository Cell knows these approvals. A restored repository has
-// a new owner epoch, so the approvals of a deleted one have nothing to report.
-async fn approve(server: &Server, repository: Uuid, approvals: String) -> Result<bool> {
-    let Some(repo) = server.repositories.by_id(repository) else {
-        return Ok(true);
+/// Tells each repository which approvals test the updates of its pull requests,
+/// at the start of the server and after every change. An expiry is a change too.
+pub(crate) async fn report(server: Arc<Server>) -> crate::Result<()> {
+    let mut approvals = server.actions_approvals.clone();
+    let mut reported = BTreeMap::new();
+    let mut waiting = VecDeque::new();
+    let reports = async {
+        loop {
+            let now = crate::cells::unix_now_ms()?;
+            if waiting.is_empty() {
+                let approvals = approvals.borrow_and_update();
+                let policies = approvals.policies();
+                let mut current: BTreeMap<_, _> = reported.keys().map(|id| (*id, None)).collect();
+                current.extend(policies.map(|p| (p.repository, p.updates(now))));
+                // A deleted repository has no open pull request to test.
+                current.retain(|id, names| {
+                    reported.get(id) != Some(names) && server.repositories.by_id(*id).is_some()
+                });
+                waiting.extend(current);
+            }
+            // One failure waits for the next turn, so that a server with other
+            // approvals costs a single request every 30 seconds.
+            while let Some((repository, names)) = waiting.pop_front() {
+                match approve(&server, repository, names.clone()).await {
+                    Ok(true) => {
+                        reported.insert(repository, names);
+                        continue;
+                    }
+                    Ok(false) => {
+                        tracing::warn!(%repository, "another server still uses other Actions approvals");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%repository, ?error, "Actions approval report pending");
+                    }
+                }
+                break;
+            }
+            tokio::select! {
+                Ok(()) = approvals.changed() => waiting.clear(),
+                () = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+        }
     };
+    let stopped = server.cancellation.run_until_cancelled(reports).await;
+    stopped.unwrap_or(Ok(()))
+}
+
+// Whether the owner of the Repository Cell uses the same approvals.
+async fn approve(server: &Server, repository: Uuid, names: Option<String>) -> Result<bool> {
+    let repo = server.repositories.by_id(repository);
+    let repo = repo.ok_or(Error::NotFound)?;
     let cell = app::repository_cell(server, &repo)?;
     let identity = app::mutation_identity()?;
-    let reported = cell
-        .client
-        .command::<Approved>(repo.id, identity, approvals);
+    let reported = cell.client.command::<Approved>(repo.id, identity, names);
     app::command_output(reported.await)
 }
 
@@ -309,7 +333,7 @@ async fn plan_push(server: &Server, repo: &Repository, pending: &Pending) -> Res
             .map(|path| (path, Err(Some(reason.clone()))))
             .collect()
     };
-    let paths = push.workflows.keys().cloned();
+    let paths = push.workflows.iter().cloned();
     let (paths, missing) = paths.partition(|path| pending.workflows.contains_key(path));
     let mut plans = refuse(missing, Reason::Missing);
     if paths.is_empty() {

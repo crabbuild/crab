@@ -8,10 +8,16 @@ pub(crate) fn public(key: &SigningKey) -> String {
 }
 
 /// Signs one approval as an operator does.
-pub(crate) fn approve(files: &crate::ActionsApproval, issuer: &SigningKey, policy: &Value) {
+pub(crate) fn approve(
+    directory: &std::path::Path,
+    name: &str,
+    issuer: &SigningKey,
+    policy: &Value,
+) {
     let document = serde_json::to_vec(policy).unwrap();
-    std::fs::write(&files.policy, &document).unwrap();
-    std::fs::write(&files.signature, issuer.sign(&document).to_bytes()).unwrap();
+    let path = |suffix| directory.join(format!("{name}.{suffix}"));
+    std::fs::write(path("json"), &document).unwrap();
+    std::fs::write(path("sig"), issuer.sign(&document).to_bytes()).unwrap();
 }
 
 /// All policies share the images and the expiry of the first one's catalog.
@@ -23,10 +29,6 @@ pub(crate) fn signed(
 ) -> crate::ActionsExecutorConfig {
     let release = SigningKey::from_bytes(&rand::random());
     let mut policies: Vec<_> = policies.into_iter().collect();
-    let approvals = (0..policies.len()).map(|i| crate::ActionsApproval {
-        policy: dir.join(format!("policy-{i}.json")),
-        signature: dir.join(format!("policy-{i}.sig")),
-    });
     let config = crate::ActionsExecutorConfig {
         placement: crate::ActionsPlacement::Local,
         slots: 1,
@@ -35,7 +37,8 @@ pub(crate) fn signed(
         catalog: dir.join("catalog.json"),
         catalog_signature: dir.join("catalog.sig"),
         issuer: public(issuer),
-        approvals: approvals.collect(),
+        approvals: dir.join("approvals"),
+        image: None,
         signing_key: dir.join("key.der"),
     };
     let catalog = serde_json::to_vec(&json!({
@@ -50,11 +53,12 @@ pub(crate) fn signed(
         "fence_manifest":{"digest":format!("sha256:{}","4".repeat(64)),"size":101}
     }))
     .unwrap();
-    for (files, policy) in config.approvals.iter().zip(&mut policies) {
+    std::fs::create_dir(&config.approvals).unwrap();
+    for (i, policy) in policies.iter_mut().enumerate() {
         policy["catalog_sha256"] = json!(format!("{:x}", Sha256::digest(&catalog)));
         policy["profile"] = json!("crab-steps-v6");
         policy["executor"] = json!(public(key));
-        approve(files, issuer, policy);
+        approve(&config.approvals, &format!("policy-{i}"), issuer, policy);
     }
     std::fs::write(&config.catalog, &catalog).unwrap();
     std::fs::write(&config.catalog_signature, release.sign(&catalog).to_bytes()).unwrap();

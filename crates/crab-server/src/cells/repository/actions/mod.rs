@@ -759,7 +759,7 @@ impl Admit {
             && let Some((enrollment, expires_ms)) = host.approve(&run, now)
             && plan.supports_executor()
         {
-            run.enrollment = Some(enrollment.to_owned());
+            run.enrollment = Some(enrollment);
             run.limit(expires_ms);
         }
         if run.automatic() && run.enrollment.is_none() {
@@ -884,7 +884,7 @@ struct Event<'a> {
 }
 
 impl Event<'_> {
-    // Starts the run of each workflow with a plan and a current approval.
+    // Starts the run of each workflow whose plan has a current approval.
     // Returns the others with the reason, and gives their queue places back.
     fn start(
         &self,
@@ -893,20 +893,14 @@ impl Event<'_> {
         identities: &BTreeMap<String, Uuid>,
         mut plans: skips::Plans,
     ) -> Result<BTreeMap<String, Option<skips::Reason>>> {
-        let approved = push::approved(ctx, workflows);
         let mut refused = BTreeMap::new();
-        for (path, enrollment) in workflows {
+        for path in workflows {
             let reason = match plans.remove(path).unwrap_or(Err(None)) {
                 Err(reason) => reason,
                 Ok(plan) => {
-                    if approved.contains_key(path)
-                        && let Some(&workflow) = identities.get(path)
-                    {
+                    if let Some(&workflow) = identities.get(path) {
                         let proof = Admit {
-                            binding: Binding {
-                                fingerprint: enrollment.clone(),
-                                ..self.binding.clone()
-                            },
+                            binding: self.binding.clone(),
                             commit: self.commit.to_owned(),
                             transaction: self.transaction.to_owned(),
                         };

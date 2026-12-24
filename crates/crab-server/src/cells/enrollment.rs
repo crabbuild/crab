@@ -3,24 +3,14 @@ use super::{
     Error, Result,
     action_logs::Visible,
     actions::Run,
-    network::Endpoint,
-    repository::actions::push::{Policy, Workflow},
-    unix_now_ms,
+    approvals::{Directory, Terms, hex},
 };
 use crate::ActionsExecutorConfig;
 use cellar::sdk::{Application, DeploymentGraph, ExternalNodeServices};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
-use uuid::Uuid;
-
-/// One event charges a queue place for each workflow that it starts, and a
-/// branch rule can require as many of them.
-const MAX_WORKFLOWS: usize = 16;
+use std::sync::Arc;
 
 // The scheduler and the local Cellar resource profile share this bound.
 // Retained output keeps a slot occupied through confirmed retirement.
@@ -34,135 +24,6 @@ pub(crate) fn has_executor_memory(memory: u64, slots: u8) -> bool {
     cellar::sdk::PressureConfig::from_limits(Some(memory), None)
         .high_bytes
         .is_some_and(|high| high >= executor_memory_bytes(slots) + (1 << 30))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Approval {
-    #[serde(default = "crate::config::default_actions_slots")]
-    slots: u8,
-    profile: String,
-    catalog_sha256: String,
-    #[serde(default)]
-    log_lines: Vec<String>,
-    #[serde(default)]
-    log_text: bool,
-    #[serde(default)]
-    network: Vec<Endpoint>,
-    repository: Uuid,
-    owner_epoch: u32,
-    commit: Option<String>,
-    trusted_branch: Option<TrustedBranch>,
-    plan_digest: String,
-    executor: String,
-    image: String,
-    fence_image: String,
-    expires_ms: i64,
-    /// SHA-256 of the signed document. Runs and sandboxes name it.
-    #[serde(skip)]
-    digest: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrustedBranch {
-    reference: String,
-    path: String,
-    #[serde(default)]
-    on_push: bool,
-    #[serde(default)]
-    on_pull_request: bool,
-    #[serde(default)]
-    include_updates: bool,
-    push_plan_digest: Option<String>,
-    merge_group_plan_digest: Option<String>,
-}
-
-impl Approval {
-    /// The trusted branch, if its events start runs without a request.
-    fn automatic(&self) -> Option<&TrustedBranch> {
-        let branch = self.trusted_branch.as_ref()?;
-        (branch.on_push || branch.on_pull_request).then_some(branch)
-    }
-
-    fn covers(&self, run: &Run, now: i64) -> bool {
-        run.key.repository == self.repository
-            && run.owner_epoch == self.owner_epoch
-            && self.plan_for(run) == Some(run.plan_digest.as_str())
-            && self.expires_ms > now
-    }
-
-    fn valid_source(&self) -> bool {
-        match (&self.commit, &self.trusted_branch) {
-            (Some(commit), None) => hex(commit, 40),
-            (None, Some(branch)) => {
-                // Keep the primary digest on the PR whenever it is enabled.
-                // Each additional event must have its own reviewed plan.
-                let combined = branch.on_push && branch.on_pull_request;
-                let distinct = |digest: &String| hex(digest, 64) && digest != &self.plan_digest;
-                branch.push_plan_digest.is_some() == combined
-                    && branch.push_plan_digest.as_ref().is_none_or(distinct)
-                    && (!branch.include_updates || branch.on_pull_request)
-                    && branch
-                        .merge_group_plan_digest
-                        .as_ref()
-                        .is_none_or(|digest| {
-                            branch.include_updates
-                                && distinct(digest)
-                                && Some(digest) != branch.push_plan_digest.as_ref()
-                        })
-                    && branch.reference.starts_with("refs/heads/")
-                    && crab_git::validate_push_refname(&branch.reference).is_ok()
-                    && branch
-                        .path
-                        .strip_prefix(".github/workflows/")
-                        .is_some_and(crate::actions::workflow_filename)
-            }
-            _ => false,
-        }
-    }
-
-    fn plan_for(&self, run: &Run) -> Option<&str> {
-        let Some(branch) = &self.trusted_branch else {
-            return (!run.automatic() && self.commit.as_ref() == Some(&run.commit))
-                .then_some(&self.plan_digest);
-        };
-        if run.path != branch.path || !hex(&run.commit, 40) {
-            return None;
-        }
-        // Match the captured full ref, never a prefix or a live branch lookup.
-        // Reject mixed provenance even when both events have signed plans.
-        match (&run.push, &run.pull) {
-            (Some(_), None) if branch.on_push && run.reference == branch.reference => {
-                if branch.on_pull_request {
-                    branch.push_plan_digest.as_deref()
-                } else {
-                    Some(&self.plan_digest)
-                }
-            }
-            (None, Some(pull))
-                if branch.on_pull_request
-                    && pull.base_ref == branch.reference
-                    && run.reference == pull.reference()
-                    && (branch.include_updates
-                        || pull.activity == super::repository::actions::pull::Activity::Opened) =>
-            {
-                if pull.group().is_some() {
-                    branch.merge_group_plan_digest.as_deref()
-                } else {
-                    Some(&self.plan_digest)
-                }
-            }
-            (None, None)
-                if !branch.on_push
-                    && !branch.on_pull_request
-                    && run.reference == branch.reference =>
-            {
-                Some(&self.plan_digest)
-            }
-            _ => None,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -197,13 +58,6 @@ fn architecture() -> Result<&'static str> {
     }
 }
 
-fn hex(value: &str, n: usize) -> bool {
-    value.len() == n
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
-
 fn image(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|s| hex(s, 64))
 }
@@ -214,11 +68,16 @@ impl Descriptor {
     }
 }
 
+fn public(key: &str) -> Result<VerifyingKey> {
+    let key = blake3::Hash::from_hex(key).map_err(Error::sdk)?;
+    VerifyingKey::from_bytes(key.as_bytes()).map_err(Error::sdk)
+}
+
 async fn signed(
     path: &std::path::Path,
     signature: &std::path::Path,
-    signer: &str,
-) -> Result<(Vec<u8>, VerifyingKey)> {
+    signer: &VerifyingKey,
+) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let file = tokio::fs::File::open(path).await.map_err(Error::sdk)?;
     let mut bytes = Vec::new();
@@ -230,70 +89,19 @@ async fn signed(
         return Err(Error::Invalid("Oversized Actions document"));
     }
     let signature = tokio::fs::read(signature).await.map_err(Error::sdk)?;
-    let key = blake3::Hash::from_hex(signer).map_err(Error::sdk)?;
-    let key = VerifyingKey::from_bytes(key.as_bytes()).map_err(Error::sdk)?;
-    key.verify_strict(
-        &bytes,
-        &Signature::from_slice(&signature).map_err(Error::sdk)?,
-    )
-    .map_err(Error::sdk)?;
-    Ok((bytes, key))
-}
-
-// Publications match one trusted branch of a repository. Each of its events must
-// find a single approval for a workflow, so that a run has only one plan to match.
-fn compatible(approvals: &[Approval]) -> bool {
-    let mut repositories: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for approval in approvals {
-        let group = repositories.entry(approval.repository);
-        group.or_default().push(approval);
-    }
-    repositories.values().all(|approvals| {
-        let owners: BTreeSet<_> = approvals.iter().map(|a| a.owner_epoch).collect();
-        let automatic: Vec<_> = approvals.iter().filter_map(|a| a.automatic()).collect();
-        let paths: BTreeSet<_> = automatic.iter().map(|branch| &branch.path).collect();
-        let references: BTreeSet<_> = automatic.iter().map(|branch| &branch.reference).collect();
-        approvals.len() <= MAX_WORKFLOWS
-            && owners.len() == 1
-            && references.len() <= 1
-            && paths.len() == automatic.len()
-    })
-}
-
-fn policies(approvals: &[Approval]) -> BTreeMap<Uuid, Policy> {
-    let mut policies = BTreeMap::new();
-    for approval in approvals {
-        let Some(branch) = approval.automatic() else {
-            continue;
-        };
-        let policy = policies
-            .entry(approval.repository)
-            .or_insert_with(|| Policy {
-                repository: approval.repository,
-                epoch: approval.owner_epoch,
-                reference: branch.reference.clone(),
-                workflows: Vec::new(),
-            });
-        policy.workflows.push(Workflow {
-            path: branch.path.clone(),
-            enrollment: approval.digest.clone(),
-            on_push: branch.on_push,
-            on_pull_request: branch.on_pull_request,
-            include_updates: branch.include_updates,
-            merge_group: branch.merge_group_plan_digest.is_some(),
-            expires_ms: approval.expires_ms,
-        });
-    }
-    policies
+    let signature = Signature::from_slice(&signature).map_err(Error::sdk)?;
+    signer
+        .verify_strict(&bytes, &signature)
+        .map_err(Error::sdk)?;
+    Ok(bytes)
 }
 
 pub(crate) struct Enrollment {
     // The server owns the Cell node. A strong reference here would keep
     // both alive during shutdown. Until installation checkout fails closed.
     pub server: Arc<std::sync::OnceLock<std::sync::Weak<crate::server::Server>>>,
-    approvals: Vec<Approval>,
-    /// What starts runs of a repository without a request.
-    pub policies: BTreeMap<Uuid, Policy>,
+    /// Operators can change these while the server runs.
+    pub approvals: Arc<Directory>,
     slots: u8,
     /// Every repository can use all slots, so their runs take turns.
     pub turns: super::turns::Turns,
@@ -308,19 +116,15 @@ pub(crate) struct Enrollment {
 
 impl Enrollment {
     pub async fn load(config: &ActionsExecutorConfig) -> Result<Self> {
-        let (release, signer) = signed(
-            &config.catalog,
-            &config.catalog_signature,
-            &config.release_key,
-        )
-        .await?;
+        let signer = public(&config.release_key)?;
+        let release = signed(&config.catalog, &config.catalog_signature, &signer).await?;
         let secret = tokio::fs::read(&config.signing_key)
             .await
             .map_err(Error::sdk)?;
         let key = SigningKey::from_pkcs8_der(&secret).map_err(Error::sdk)?;
         let executor = blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string();
         let catalog: Catalog = serde_json::from_slice(&release)?;
-        let expiry = catalog.expires.checked_mul(1000).ok_or(Error::Expired)?;
+        let expires_ms = catalog.expires.checked_mul(1000).ok_or(Error::Expired)?;
         if key.verifying_key() == signer
             || catalog.schema != "crab.actions.v2"
             || !hex(&catalog.source, 40)
@@ -338,72 +142,38 @@ impl Enrollment {
         {
             return Err(Error::Invalid("Invalid Actions release catalog"));
         }
-        let mut approvals = Vec::new();
-        for files in &config.approvals {
-            let (document, issuer) =
-                signed(&files.policy, &files.signature, &config.issuer).await?;
-            let mut approval: Approval = serde_json::from_slice(&document)?;
-            if !config.valid_slots() || approval.slots != config.slots {
-                return Err(Error::Invalid(
-                    "Actions slot count must match every signed approval and be 1 or 2",
-                ));
-            }
-            if issuer == signer
-                || issuer == key.verifying_key()
-                || approval.catalog_sha256 != format!("{:x}", Sha256::digest(&release))
-                // The deployment authority can approve an image with more tools
-                // than the released one, and then vouches for it.
-                || !image(&approval.image)
-                || approval.image == catalog.fence_image
-                || approval.fence_image != catalog.fence_image
-                || approval.expires_ms > expiry
-                || approval.profile != "crab-steps-v6"
-                || approval.log_lines.len() > 16
-                || approval
-                    .log_lines
-                    .iter()
-                    .any(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
-                || (approval.log_text && !approval.log_lines.is_empty())
-                || approval.repository.is_nil()
-                || approval.executor != executor
-                || blake3::Hash::from_hex(&approval.plan_digest).is_err()
-                || !approval.valid_source()
-            {
-                return Err(Error::Invalid("Invalid Actions executor approval"));
-            }
-            if approval.network.len() > 16 || !approval.network.iter().all(Endpoint::valid) {
-                return Err(Error::Invalid(
-                    "An Actions approval can name up to 16 HTTPS servers by their full host names, none of them of GitHub",
-                ));
-            }
-            // An approval can expire while the server runs, so every use of it
-            // checks the time. Refusing it here would also stop Git after a restart
-            // and leave the sandboxes of the last process without cleanup.
-            if approval.expires_ms <= unix_now_ms()? {
-                tracing::warn!(policy = %files.policy.display(), "the Actions approval has expired; its workflow cannot run until an operator renews it");
-            }
-            approval.digest = format!("{:x}", Sha256::digest(document));
-            approvals.push(approval);
-        }
-        if approvals.is_empty() || !compatible(&approvals) {
+        let issuer = public(&config.issuer)?;
+        if issuer == signer || issuer == key.verifying_key() {
             return Err(Error::Invalid(
-                "Actions approvals of a repository must name one owner and trusted branch, at most 16 workflows, and each automatic workflow once",
+                "The issuer of Actions approvals needs a key of its own",
             ));
         }
-        // A Cell class has one image, and it serves the jobs of all workflows.
-        let image = approvals[0].image.clone();
-        if approvals.iter().any(|a| a.image != image) {
-            return Err(Error::Invalid(
-                "Every Actions approval of a server must name the same runner image",
-            ));
+        if !config.valid_slots() {
+            return Err(Error::Invalid("Actions slots must be 1 or 2"));
         }
+        // The deployment authority can approve an image with more tools than
+        // the released one, and then vouches for it. A Cell class has a single
+        // image, so all approvals must name the one that this server starts with.
+        let own = config.image.as_ref();
+        if own.is_some_and(|own| !image(own) || *own == catalog.fence_image) {
+            return Err(Error::Invalid("Invalid Actions runner image"));
+        }
+        let image = own.unwrap_or(&catalog.image).clone();
         if image != catalog.image {
             tracing::info!(%image, "Actions jobs run in an approved image that is not part of the release");
         }
+        let terms = Terms {
+            issuer,
+            catalog_sha256: format!("{:x}", Sha256::digest(&release)),
+            executor: executor.clone(),
+            image: image.clone(),
+            fence_image: catalog.fence_image.clone(),
+            slots: config.slots,
+            expires_ms,
+        };
         Ok(Self {
             server: Default::default(),
-            policies: policies(&approvals),
-            approvals,
+            approvals: Arc::new(Directory::open(config.approvals.clone(), terms).await?),
             slots: config.slots,
             turns: super::turns::Turns::new(config.slots),
             executor,
@@ -415,22 +185,13 @@ impl Enrollment {
     }
 
     /// The approval that covers this run for the longest time, and its end.
-    pub fn approve(&self, run: &Run, now: i64) -> Option<(&str, i64)> {
-        let covering = self.approvals.iter().filter(|a| a.covers(run, now));
-        let approval = covering.max_by_key(|a| a.expires_ms)?;
-        Some((&approval.digest, approval.expires_ms))
-    }
-
-    // The approval that admitted this run, unless the server has another now.
-    fn approval(&self, run: &Run) -> Option<&Approval> {
-        let digest = run.enrollment.as_ref()?;
-        self.approvals.iter().find(|a| a.digest == *digest)
+    pub fn approve(&self, run: &Run, now: i64) -> Option<(String, i64)> {
+        self.approvals.current().approve(run, now)
     }
 
     /// When the approval of this run ends, if it still covers the run.
     pub fn authorized_until(&self, run: &Run, now: i64) -> Option<i64> {
-        let approval = self.approval(run).filter(|a| a.covers(run, now))?;
-        Some(approval.expires_ms)
+        self.approvals.current().authorized_until(run, now)
     }
 
     pub fn authorizes(&self, run: &Run, now: i64) -> bool {
@@ -448,8 +209,8 @@ impl Enrollment {
         repo.is_some_and(|repo| repo.ownership_epoch == run.owner_epoch)
     }
 
-    /// Whether this run can never start another job: its approval was replaced
-    /// or its repository has a newer owner. A deleted one has no owner yet.
+    /// Whether this run must end, because its approval has expired or is gone or
+    /// its repository has a newer owner. A deleted repository has none yet.
     pub fn revoked(&self, run: &Run, now: i64) -> bool {
         let server = self.server.get().and_then(std::sync::Weak::upgrade);
         let repo = server.and_then(|server| server.repositories.by_id(run.key.repository));
@@ -464,18 +225,14 @@ impl Enrollment {
         &self.executor
     }
 
-    // Without its approval nothing says which text of a run may be shown.
     pub(super) fn visible(&self, run: &Run) -> Visible {
-        match self.approval(run) {
-            Some(approval) if approval.log_text => Visible::Text,
-            Some(approval) => Visible::Lines(approval.log_lines.clone()),
-            None => Visible::Lines(Vec::new()),
-        }
+        self.approvals.current().visible(run)
     }
 
     /// The proxy for the jobs of this run, if its approval opens any server.
     pub(super) fn proxy(&self, run: &Run) -> Option<&'static str> {
-        let network = &self.approval(run)?.network;
+        let approvals = self.approvals.current();
+        let network = approvals.network(run.enrollment.as_ref()?)?;
         (!network.is_empty()).then_some(super::network::PROXY)
     }
 
@@ -512,10 +269,7 @@ impl Enrollment {
             .map_err(Error::sdk)?,
         );
         let executor = super::watchdog::Watchdog::install(
-            self.approvals
-                .iter()
-                .map(|a| (a.digest.clone(), a.network.clone().into()))
-                .collect(),
+            self.approvals.clone(),
             self.key.verifying_key(),
             &self.image,
             &self.fence_image,

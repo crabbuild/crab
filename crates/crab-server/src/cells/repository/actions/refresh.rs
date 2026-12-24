@@ -5,10 +5,11 @@ use super::*;
 use crate::cells::repository::{
     PullRecord, integer, pulls::storage::head_repository, result_text, result_u64_from_row,
 };
+use std::sync::Arc;
 
 const INDEXES: &str = "actions/v1/pull-indexes";
 const SWEEP: &str = "actions/v1/pull-refresh";
-// The approval of the last refresh that covered every open pull request.
+// The approvals of the last refresh that covered every open pull request.
 const APPROVAL: &str = "actions/v1/pull-approval";
 
 pub(super) fn install(ctx: &Transaction<'_>) -> Result<()> {
@@ -23,8 +24,8 @@ pub(super) fn installed(ctx: &Transaction<'_>) -> Result<bool> {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Changes {
-    /// Names the approvals that the publisher knew, as `Policy::updates` does.
-    pub enrollment: String,
+    /// The trusted branch that the publisher knew.
+    pub reference: String,
     pub base: String,
     // Empty when the approved base moved, including atomic multi-ref updates.
     pub heads: BTreeMap<String, String>,
@@ -39,7 +40,7 @@ struct Candidate {
 
 #[derive(Serialize, Deserialize)]
 struct Captured {
-    enrollment: String,
+    reference: String,
     base: String,
     targets: Targets,
 }
@@ -55,12 +56,12 @@ fn captured(attempt: Uuid) -> String {
     format!("actions/v1/pull-changes/{attempt}")
 }
 
-// The approvals under this name, unless none of them can start a run now.
-fn policy(ctx: &Transaction<'_>, enrollment: &str) -> Result<Option<push::Policy>> {
-    Ok(pull::policy(ctx)?.filter(|p| {
-        p.updates().as_deref() == Some(enrollment)
-            && !p.select(ctx.now_ms(), |w| w.include_updates).is_empty()
-    }))
+// What tests the updates of pull requests into this branch now.
+fn policy(ctx: &Transaction<'_>, reference: &str) -> Result<Option<Arc<push::Policy>>> {
+    Ok(
+        pull::policy(ctx)?
+            .filter(|p| p.reference == reference && p.updates(ctx.now_ms()).is_some()),
+    )
 }
 
 fn high_water(ctx: &Transaction<'_>, reference: SqlValue) -> Result<u64> {
@@ -80,13 +81,10 @@ pub(in crate::cells::repository) fn capture(
     attempt: Uuid,
     changes: Changes,
 ) -> Result<()> {
-    let Some(branch) = policy(ctx, &changes.enrollment)? else {
-        return Ok(());
-    };
-    if !installed(ctx)? {
+    if policy(ctx, &changes.reference)?.is_none() || !installed(ctx)? {
         return Ok(());
     }
-    let reference = SqlValue::Text(branch.reference);
+    let reference = SqlValue::Text(changes.reference.clone());
     let targets = if changes.heads.is_empty() {
         Targets::Base(high_water(ctx, reference)?)
     } else {
@@ -123,7 +121,7 @@ pub(in crate::cells::repository) fn capture(
     ctx.put_document(
         &captured(attempt),
         &Captured {
-            enrollment: changes.enrollment,
+            reference: changes.reference,
             base: changes.base,
             targets,
         },
@@ -140,7 +138,7 @@ pub(in crate::cells::repository) fn published(
         return Ok(());
     };
     ctx.delete_document(&key)?;
-    let Some(branch) = policy(ctx, &saved.enrollment)? else {
+    let Some(branch) = policy(ctx, &saved.reference)? else {
         return Ok(());
     };
     match saved.targets {
@@ -158,12 +156,12 @@ pub(in crate::cells::repository) fn published(
         }
         Targets::Base(through) => start(
             ctx,
+            &branch,
             Sweep {
                 id: attempt,
                 repository: branch.repository,
                 epoch: branch.epoch,
-                enrollment: saved.enrollment,
-                reference: branch.reference,
+                reference: saved.reference,
                 base: saved.base,
                 transaction: Some(transaction.to_owned()),
                 cursor: 0,
@@ -181,23 +179,27 @@ pub(in crate::cells::repository) fn requirements_changed(ctx: &Transaction<'_>) 
     sweep(ctx, id)
 }
 
-/// Tests the open pull requests again under the approvals of a started server.
+/// Tests the open pull requests again if a server has other approvals now.
 ///
 /// A result counts only under the approval of its run, and no other event asks
-/// for a new one. Answers whether the server that owns this Cell uses the same
-/// approvals. Until then, it could not start these runs.
+/// for a new one. The input names the approvals as `Policy::updates` does.
+/// Answers whether the server that owns this Cell uses the same ones. Until
+/// then, it could not start these runs.
 pub(crate) struct Approved;
 
 impl Mutation for Approved {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6129;
-    type Input = String;
+    type Input = Option<String>;
     type Output = bool;
 
-    fn execute(ctx: &mut Transaction<'_>, enrollment: String) -> Result<MutationResult<bool>> {
-        let updates = pull::configured(ctx)?.and_then(|p| p.updates());
-        let same = updates.as_ref() == Some(&enrollment);
-        if same && ctx.document::<String>(APPROVAL)?.as_ref() != Some(&enrollment) {
+    fn execute(ctx: &mut Transaction<'_>, named: Self::Input) -> Result<MutationResult<bool>> {
+        let updates = pull::configured(ctx)?.and_then(|p| p.updates(ctx.now_ms()));
+        let same = updates == named;
+        if same && updates.is_none() {
+            // Updates start no run now. A renewal has to test what they miss.
+            ctx.delete_document(APPROVAL)?;
+        } else if same && ctx.document::<String>(APPROVAL)? != updates {
             sweep(ctx, Uuid::now_v7())?;
         }
         Ok(MutationResult::Success(same))
@@ -205,21 +207,11 @@ impl Mutation for Approved {
 }
 
 fn sweep(ctx: &Transaction<'_>, id: Uuid) -> Result<()> {
-    let updates = pull::policy(ctx)?.and_then(|p| p.updates());
-    let Some(enrollment) = updates else {
+    let registry = state(ctx)?.and_then(|s| s.registry);
+    let Some((epoch, (reference, base))) = registry.and_then(|r| Some((r.epoch, r.head?))) else {
         return Ok(());
     };
-    let Some(branch) = policy(ctx, &enrollment)? else {
-        return Ok(());
-    };
-    let Some(registry) = state(ctx)?
-        .and_then(|s| s.registry)
-        .filter(|r| r.epoch == branch.epoch)
-    else {
-        return Ok(());
-    };
-    let Some((reference, base)) = registry.head.filter(|(name, _)| *name == branch.reference)
-    else {
+    let Some(branch) = policy(ctx, &reference)?.filter(|p| p.epoch == epoch) else {
         return Ok(());
     };
     if !installed(ctx)? {
@@ -228,8 +220,7 @@ fn sweep(ctx: &Transaction<'_>, id: Uuid) -> Result<()> {
     let sweep = Sweep {
         id,
         repository: branch.repository,
-        epoch: branch.epoch,
-        enrollment,
+        epoch,
         through: high_water(ctx, SqlValue::Text(reference.clone()))?,
         reference,
         base,
@@ -237,12 +228,14 @@ fn sweep(ctx: &Transaction<'_>, id: Uuid) -> Result<()> {
         cursor: 0,
         at: ctx.now_ms(),
     };
-    start(ctx, sweep)?;
+    start(ctx, &branch, sweep)?;
     schedule(ctx)
 }
 
-fn start(ctx: &Transaction<'_>, sweep: Sweep) -> Result<()> {
-    ctx.put_document(APPROVAL, &sweep.enrollment)?;
+fn start(ctx: &Transaction<'_>, branch: &push::Policy, sweep: Sweep) -> Result<()> {
+    if let Some(approvals) = branch.updates(ctx.now_ms()) {
+        ctx.put_document(APPROVAL, &approvals)?;
+    }
     if sweep.through == 0 {
         ctx.delete_document(SWEEP)?;
         return Ok(());
@@ -321,7 +314,6 @@ pub(crate) struct Sweep {
     pub base: String,
     pub transaction: Option<String>,
     pub cursor: u64,
-    enrollment: String,
     through: u64,
     at: i64,
 }
@@ -432,7 +424,7 @@ impl Mutation for Advance {
             return Ok(MutationResult::Success(()));
         };
         if let Some(hits) = input.hits
-            && let Some(branch) = policy(ctx, &sweep.enrollment)?
+            && let Some(branch) = policy(ctx, &sweep.reference)?
         {
             let runs = branch.select(ctx.now_ms(), |w| w.include_updates).len();
             for hit in hits {
@@ -476,5 +468,3 @@ mod tests;
 
 #[cfg(test)]
 pub(in crate::cells::repository) use tests::Exercise;
-#[cfg(test)]
-pub(crate) use tests::ForgetApproval;

@@ -15,7 +15,7 @@ const ENROLLMENT: &str = r#"
         catalog = "catalog"
         catalog_signature = "catalog.sig"
         issuer = "issuer"
-        approvals = [{ policy = "policy", signature = "policy.sig" }]
+        approvals = "approvals"
         signing_key = "signer"
     "#;
 
@@ -50,21 +50,6 @@ fn actions_slots_stay_within_repository_capacity() {
             validate_cells(&config.cells, config.management_listen, &"a".repeat(40)).is_ok(),
             matches!(slots, 1 | 2)
         );
-    }
-}
-
-#[test]
-fn a_server_needs_one_to_sixty_four_approvals() {
-    let mut config = local_config("s3://bucket/repositories");
-    let listen = config.management_listen;
-    let executor: ActionsExecutorConfig = toml::from_str(ENROLLMENT).unwrap();
-    for (count, valid) in [(0, false), (1, true), (64, true), (65, false)] {
-        config.cells.actions_executor = Some(ActionsExecutorConfig {
-            approvals: vec![executor.approvals[0].clone(); count],
-            ..executor.clone()
-        });
-        let checked = validate_cells(&config.cells, listen, &"a".repeat(40));
-        assert_eq!(checked.is_ok(), valid, "{count}");
     }
 }
 

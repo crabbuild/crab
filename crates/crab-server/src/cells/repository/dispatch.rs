@@ -397,10 +397,6 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::refresh::Exercise::ID => {
             invoke_mutation::<actions::refresh::Exercise>(context, input)
         }
-        #[cfg(test)]
-        actions::refresh::ForgetApproval::ID => {
-            invoke_mutation::<actions::refresh::ForgetApproval>(context, input)
-        }
         actions::refresh::Advance::ID => {
             invoke_mutation::<actions::refresh::Advance>(context, input)
         }

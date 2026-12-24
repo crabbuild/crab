@@ -1406,116 +1406,93 @@ jobs:
     stop(node.node).await;
 }
 
+// A server whose operator approved this plan for one commit.
+fn enrolled(
+    directory: &std::path::Path,
+    plan: String,
+    expires: i64,
+) -> (Uuid, crate::ActionsExecutorConfig) {
+    use ed25519_dalek::SigningKey;
+
+    let repository = Uuid::now_v7();
+    let policy = serde_json::json!({
+        "repository":repository,"owner_epoch":1,"commit":"a".repeat(40),"plan_digest":plan,
+        "image":format!("sha256:{}","5".repeat(64)),
+        "fence_image":format!("sha256:{}","6".repeat(64)),"expires_ms":expires
+    });
+    let options = crate::tests::actions::signed(
+        directory,
+        &SigningKey::from_bytes(&[11; 32]),
+        &SigningKey::from_bytes(&[13; 32]),
+        [policy],
+    );
+    (repository, options)
+}
+
+// An approval that a server cannot use stops neither the server nor the others.
+// Whatever all approvals rely on has to be right before it starts.
 #[tokio::test]
-async fn approvals_of_one_server_name_different_workflows_of_one_branch() {
-    use crate::tests::actions::{approve, signed};
+async fn a_server_needs_a_valid_release_and_separate_keys() {
+    use crate::{ActionsExecutorConfig, tests::actions::public};
     use ed25519_dalek::SigningKey;
 
     let local = tempfile::tempdir().unwrap();
-    let issuer = SigningKey::from_bytes(&[11; 32]);
     let expires = unix_now_ms().unwrap() + 120_000;
-    let repository = Uuid::now_v7();
-    let policy = |file: &str, digit: &str| {
-        serde_json::json!({
-            "repository":repository,"owner_epoch":1,"plan_digest":digit.repeat(64),
-            "trusted_branch":{"reference":"refs/heads/main","on_push":true,
-                "path":format!(".github/workflows/{file}.yml")},
-            "image":format!("sha256:{}","5".repeat(64)),
-            "fence_image":format!("sha256:{}","6".repeat(64)),"expires_ms":expires
-        })
-    };
-    let policies = [policy("ci", "1"), policy("lint", "2")];
-    let key = SigningKey::from_bytes(&[13; 32]);
-    let options = signed(local.path(), &issuer, &key, policies);
-    let host = enrollment::Enrollment::load(&options).await.unwrap();
-    let workflows = &host.policies[&repository].workflows;
-    let paths: Vec<_> = workflows.iter().map(|w| w.path.as_str()).collect();
-    assert_eq!(
-        paths,
-        [".github/workflows/ci.yml", ".github/workflows/lint.yml"]
-    );
-    assert_ne!(workflows[0].enrollment, workflows[1].enrollment);
-
-    // These could leave an event of the repository without a single answer.
-    let second = &options.approvals[1];
-    let original: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&second.policy).unwrap()).unwrap();
-    for (pointer, value) in [
-        ("/owner_epoch", serde_json::json!(2)),
-        ("/trusted_branch/reference", "refs/heads/next".into()),
-        ("/trusted_branch/path", ".github/workflows/ci.yml".into()),
-    ] {
-        let mut changed = original.clone();
-        *changed.pointer_mut(pointer).unwrap() = value;
-        approve(second, &issuer, &changed);
-        let loaded = enrollment::Enrollment::load(&options).await;
-        assert!(loaded.is_err(), "{pointer}");
+    let (_, options) = enrolled(local.path(), "1".repeat(64), expires);
+    let changes: [(fn(&mut ActionsExecutorConfig), Option<usize>); 7] = [
+        (|_| (), Some(1)),
+        (|options| options.release_key = options.issuer.clone(), None),
+        (|options| options.server_source = "0".repeat(40), None),
+        (
+            |options| options.issuer = public(&SigningKey::from_bytes(&[13; 32])),
+            None,
+        ),
+        (
+            |options| options.issuer = public(&SigningKey::from_bytes(&[12; 32])),
+            Some(0),
+        ),
+        (|options| options.slots = 2, Some(0)),
+        (|options| options.slots = 3, None),
+    ];
+    for (number, (change, expected)) in changes.into_iter().enumerate() {
+        let mut changed = options.clone();
+        change(&mut changed);
+        let loaded = enrollment::Enrollment::load(&changed).await.ok();
+        let used = loaded.map(|host| host.approvals.current().ids().count());
+        assert_eq!(used, expected, "{number}");
     }
-    // Another repository has its own owner and trusted branch.
-    let other = Uuid::now_v7();
-    let mut elsewhere = original.clone();
-    elsewhere["repository"] = serde_json::json!(other);
-    elsewhere["owner_epoch"] = 2.into();
-    elsewhere["trusted_branch"]["reference"] = "refs/heads/next".into();
-    elsewhere["trusted_branch"]["path"] = ".github/workflows/ci.yml".into();
-    approve(second, &issuer, &elsewhere);
-    let host = enrollment::Enrollment::load(&options).await.unwrap();
-    let branch = |id| host.policies[&id].reference.as_str();
-    assert_eq!(
-        [branch(repository), branch(other)],
-        ["refs/heads/main", "refs/heads/next"]
-    );
-    // Manual runs need a request, so they do not depend on the other approvals.
-    let mut manual = original.clone();
-    manual["trusted_branch"]["on_push"] = false.into();
-    manual["trusted_branch"]["path"] = ".github/workflows/ci.yml".into();
-    approve(second, &issuer, &manual);
-    let host = enrollment::Enrollment::load(&options).await.unwrap();
-    assert_eq!(host.policies[&repository].workflows.len(), 1);
 }
 
 #[tokio::test]
-async fn an_operator_approves_one_runner_image_for_all_workflows() {
-    use crate::tests::actions::{approve, signed};
-    use ed25519_dalek::SigningKey;
-
+async fn an_operator_chooses_one_runner_image_for_all_workflows() {
     let local = tempfile::tempdir().unwrap();
-    let issuer = SigningKey::from_bytes(&[11; 32]);
     let expires = unix_now_ms().unwrap() + 120_000;
-    let repository = Uuid::now_v7();
-    let policies = ["1", "2"].map(|digit| {
-        serde_json::json!({
-            "repository":repository,"owner_epoch":1,"commit":digit.repeat(40),
-            "plan_digest":digit.repeat(64),"image":format!("sha256:{}","5".repeat(64)),
-            "fence_image":format!("sha256:{}","6".repeat(64)),"expires_ms":expires
-        })
-    });
-    let key = SigningKey::from_bytes(&[13; 32]);
-    let options = signed(local.path(), &issuer, &key, policies);
-    let mut loaded = Vec::new();
-    // The release has image 5 and fence image 6.
-    for images in [["5", "5"], ["7", "7"], ["7", "5"], ["6", "6"], ["x", "x"]] {
-        for (files, digit) in options.approvals.iter().zip(images) {
-            let document = std::fs::read(&files.policy).unwrap();
-            let mut policy: serde_json::Value = serde_json::from_slice(&document).unwrap();
-            policy["image"] = format!("sha256:{}", digit.repeat(64)).into();
-            approve(files, &issuer, &policy);
-        }
-        loaded.push(enrollment::Enrollment::load(&options).await.is_ok());
+    let (_, mut options) = enrolled(local.path(), "1".repeat(64), expires);
+    let image = |digit: &str| Some(format!("sha256:{}", digit.repeat(64)));
+    // The release has image 5 and fence image 6, and the approval names both.
+    for (own, expected) in [
+        (None, Some(1)),
+        (image("5"), Some(1)),
+        (image("7"), Some(0)),
+        (image("6"), None),
+        (Some("latest".into()), None),
+    ] {
+        options.image = own;
+        let loaded = enrollment::Enrollment::load(&options).await.ok();
+        let used = loaded.map(|host| host.approvals.current().ids().count());
+        assert_eq!(used, expected, "{:?}", options.image);
     }
-    assert_eq!(loaded, [true, true, false, false, false]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     use super::repository::actions::permits::{Active, Authority, Evidence};
     use super::repository::actions::{CancelResult, CancelRun, Lookup};
-    use crate::tests::actions::{approve, public, signed};
+    use crate::tests::actions::public;
     use cellar::sdk::containers::SandboxParentState;
-    use ed25519_dalek::{Signer, SigningKey};
+    use ed25519_dalek::SigningKey;
     use std::time::Duration;
 
-    let repository = Uuid::now_v7();
     let source = r#"on: workflow_dispatch
 jobs:
   build:
@@ -1528,33 +1505,9 @@ jobs:
 "#;
     let plan = crate::actions::plan::fixture(source).unwrap();
     let local = tempfile::tempdir().unwrap();
-    let issuer = SigningKey::from_bytes(&[11; 32]);
-    let key = SigningKey::from_bytes(&[13; 32]);
-    let expires = unix_now_ms().unwrap() + 120000;
-    let options = signed(
-        local.path(),
-        &issuer,
-        &key,
-        [serde_json::json!({
-            "repository":repository,"owner_epoch":1,"commit":"a".repeat(40),
-            "plan_digest":plan.digest().unwrap(),"image":format!("sha256:{}","5".repeat(64)),
-            "fence_image":format!("sha256:{}","6".repeat(64)),"expires_ms":expires
-        })],
-    );
-    let files = &options.approvals[0];
-    let document = std::fs::read(&files.policy).unwrap();
-    std::fs::write(&files.signature, key.sign(&document).to_bytes()).unwrap();
-    assert!(enrollment::Enrollment::load(&options).await.is_err());
-    std::fs::write(&files.signature, issuer.sign(&document).to_bytes()).unwrap();
-    let mut wrong = options.clone();
-    wrong.release_key = public(&issuer);
-    assert!(enrollment::Enrollment::load(&wrong).await.is_err());
-    let mut wrong = options.clone();
-    wrong.slots = 2;
-    assert!(enrollment::Enrollment::load(&wrong).await.is_err());
-    let mut wrong = options.clone();
-    wrong.server_source = "0".repeat(40);
-    assert!(enrollment::Enrollment::load(&wrong).await.is_err());
+    let expires = unix_now_ms().unwrap() + 120_000;
+    let digest = plan.digest().unwrap();
+    let (repository, options) = enrolled(local.path(), digest, expires);
     let executor = Arc::new(enrollment::Enrollment::load(&options).await.unwrap());
     let (observed, mut witness) = tokio::sync::mpsc::channel(32);
     let application = watch_opens(executor.clone(), observed);
@@ -1577,147 +1530,6 @@ jobs:
     assert_eq!(row.permitted, [0].into());
     assert!(executor.authorizes(&row.run, unix_now_ms().unwrap()));
     assert!(!executor.authorizes(&row.run, expires));
-    let mut moved = row.run.clone();
-    moved.owner_epoch += 1;
-    assert!(!executor.authorizes(&moved, unix_now_ms().unwrap()));
-    let mut later = row.run.clone();
-    later.commit = "b".repeat(40);
-    assert!(executor.approve(&later, unix_now_ms().unwrap()).is_none());
-
-    // Reusing a plan across commits requires a new, explicitly scoped signature.
-    let mut policy: serde_json::Value = serde_json::from_slice(&document).unwrap();
-    let load = async |document: &serde_json::Value| {
-        approve(files, &issuer, document);
-        enrollment::Enrollment::load(&options).await
-    };
-    // A log shows all output or only the approved lines, never both.
-    policy["log_text"] = true.into();
-    assert!(load(&policy).await.is_ok());
-    policy["log_lines"] = serde_json::json!(["verified"]);
-    assert!(load(&policy).await.is_err());
-    for field in ["log_text", "log_lines"] {
-        policy.as_object_mut().unwrap().remove(field);
-    }
-    let mirror = serde_json::json!({"host":"npm.example.com"});
-    for (network, valid) in [
-        (vec![mirror.clone(); 16], true),
-        (vec![mirror.clone(); 17], false),
-        (
-            vec![mirror, serde_json::json!({"host":"github.com"})],
-            false,
-        ),
-    ] {
-        policy["network"] = network.into();
-        assert_eq!(load(&policy).await.is_ok(), valid);
-    }
-    policy.as_object_mut().unwrap().remove("network");
-    for slots in [0, 2, 3] {
-        policy["slots"] = serde_json::json!(slots);
-        assert!(load(&policy).await.is_err());
-        let mut configured = options.clone();
-        configured.slots = slots;
-        assert_eq!(
-            enrollment::Enrollment::load(&configured).await.is_ok(),
-            slots == 2
-        );
-    }
-    policy.as_object_mut().unwrap().remove("slots");
-    policy["trusted_branch"] =
-        serde_json::json!({"reference":row.run.reference,"path":row.run.path});
-    assert!(load(&policy).await.is_err());
-    policy.as_object_mut().unwrap().remove("commit");
-    // An expired approval must not keep the server from starting.
-    policy["expires_ms"] = 1.into();
-    let expired = load(&policy).await.unwrap();
-    assert!(expired.approve(&later, unix_now_ms().unwrap()).is_none());
-    policy["expires_ms"] = expires.into();
-    let branch = load(&policy).await.unwrap();
-    let now = unix_now_ms().unwrap();
-    assert!(!branch.authorizes(&row.run, now));
-    later.enrollment = Some(branch.approve(&later, now).unwrap().0.to_owned());
-    assert!(branch.authorizes(&later, now));
-    assert!(!branch.authorizes(&later, expires));
-    assert!(branch.approve(&moved, now).is_none());
-    assert!(branch.approve(&other.run, now).is_none());
-    later.reference.push_str("-fork");
-    assert!(!branch.authorizes(&later, now));
-    later.reference = row.run.reference.clone();
-    later.path.push_str(".yml");
-    assert!(!branch.authorizes(&later, now));
-    policy["trusted_branch"]["include_updates"] = true.into();
-    assert!(load(&policy).await.is_err());
-    policy["trusted_branch"]["include_updates"] = false.into();
-    policy["trusted_branch"]["on_pull_request"] = true.into();
-    let pull = load(&policy).await.unwrap();
-    assert!(pull.approve(&row.run, now).is_none());
-    let updates = |host: enrollment::Enrollment| host.policies[&repository].updates();
-    assert!(updates(pull).is_none());
-    policy["trusted_branch"]["include_updates"] = true.into();
-    assert!(updates(load(&policy).await.unwrap()).is_some());
-    policy["trusted_branch"]["on_push"] = true.into();
-    assert!(load(&policy).await.is_err());
-
-    // A second event requires explicit opt-in and an independent plan.
-    let push_digest = "7".repeat(64);
-    for invalid in [row.run.plan_digest.clone(), "x".repeat(64), "a".repeat(63)] {
-        policy["trusted_branch"]["push_plan_digest"] = invalid.into();
-        assert!(load(&policy).await.is_err());
-    }
-    policy["trusted_branch"]["push_plan_digest"] = push_digest.clone().into();
-    policy["trusted_branch"]["on_push"] = false.into();
-    assert!(load(&policy).await.is_err());
-    policy["trusted_branch"]["on_push"] = true.into();
-    policy["trusted_branch"]["merge_group_plan_digest"] = push_digest.clone().into();
-    assert!(load(&policy).await.is_err());
-    policy["trusted_branch"]["merge_group_plan_digest"] = "8".repeat(64).into();
-    let combined = load(&policy).await.unwrap();
-    let events = &combined.policies[&repository].workflows[0];
-    assert!(
-        events.on_push && events.on_pull_request && events.include_updates && events.merge_group
-    );
-    let mut event = row.run.clone();
-    assert!(combined.approve(&event, now).is_none());
-    event.push = Some(super::repository::actions::push::Origin {
-        plan: "e".repeat(64),
-        previous: None,
-        comparison: None,
-    });
-    assert!(combined.approve(&event, now).is_none());
-    event.plan_digest = push_digest;
-    event.enrollment = Some(combined.approve(&event, now).unwrap().0.to_owned());
-    assert!(combined.authorizes(&event, now));
-    event.pull = Some(super::repository::actions::pull::Origin {
-        activity: super::repository::actions::pull::Activity::Opened,
-        policy_revision: None,
-        parents: None,
-        transaction: None,
-        number: 5,
-        version: 1,
-        base_ref: row.run.reference.clone(),
-        base_oid: "c".repeat(40),
-        head_ref: "refs/heads/topic".into(),
-        head_oid: "b".repeat(40),
-    });
-    event.reference = "refs/pull/5/merge".into();
-    event.plan_digest = row.run.plan_digest.clone();
-    assert!(!combined.authorizes(&event, now));
-    event.push = None;
-    assert!(combined.authorizes(&event, now));
-    for other_event in ["7", "8"] {
-        event.plan_digest = other_event.repeat(64);
-        assert!(!combined.authorizes(&event, now));
-    }
-    for (reference, path) in [
-        ("refs/tags/main", ".github/workflows/ci.yml"),
-        ("refs/heads/*", ".github/workflows/ci.yml"),
-        ("refs/heads/main", ".github/workflows/nested/ci.yml"),
-        ("refs/heads/main", ".github/workflows/ci.txt"),
-    ] {
-        policy["trusted_branch"] = serde_json::json!({"reference":reference,"path":path});
-        assert!(load(&policy).await.is_err());
-    }
-    policy.as_object_mut().unwrap().remove("trusted_branch");
-    assert!(load(&policy).await.is_err());
     let permit = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let mut active = client
@@ -1734,7 +1546,10 @@ jobs:
     .await
     .unwrap();
     assert!(matches!(permit.evidence, Evidence::Open));
-    assert_eq!(permit.assignment.executor, public(&key));
+    assert_eq!(
+        permit.assignment.executor,
+        public(&SigningKey::from_bytes(&[13; 32]))
+    );
     let mut assignment = permit.assignment;
     let name = assignment.name().unwrap();
     let (_, lease) = client
@@ -1745,7 +1560,7 @@ jobs:
         .unwrap();
     assert_eq!(lease.sequence, 0);
     assert!(lease.until <= expires && lease.until > unix_now_ms().unwrap());
-    assignment.executor = public(&issuer);
+    assignment.executor = public(&SigningKey::from_bytes(&[11; 32]));
     assert!(matches!(
         client
             .query::<Authority>(repository, None, assignment)

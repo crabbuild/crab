@@ -7,6 +7,7 @@ pub(crate) mod actions;
 mod address;
 pub(crate) use address::Address;
 pub(crate) mod application;
+pub(crate) mod approvals;
 pub(crate) mod catalog;
 mod checkout;
 mod client;

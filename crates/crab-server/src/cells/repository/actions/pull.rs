@@ -1,7 +1,8 @@
 //! Reserve an exact same-repository comparison with its canonical PR or Git update.
-use super::push::{Policy, Workflows};
+use super::push::{Policy, Workflow, Workflows};
 use super::*;
 use crate::cells::repository::{PullRecord, PullState, pulls::storage::load_pull};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -108,8 +109,9 @@ fn wake(at: i64, id: Uuid) -> String {
 }
 
 /// What the approvals of this server start in this repository.
-pub(super) fn configured(ctx: &Transaction<'_>) -> Result<Option<Policy>> {
-    let Some(host) = ctx.executor.filter(|host| !host.policies.is_empty()) else {
+pub(super) fn configured(ctx: &Transaction<'_>) -> Result<Option<Arc<Policy>>> {
+    let approvals = ctx.executor.map(|host| host.approvals.current());
+    let Some(approvals) = approvals.filter(|a| a.policies().next().is_some()) else {
         return Ok(None);
     };
     let identity = ctx.query(
@@ -120,10 +122,10 @@ pub(super) fn configured(ctx: &Transaction<'_>) -> Result<Option<Policy>> {
         return Err(Error::NotInitialized);
     };
     let repository = Uuid::from_slice(id).map_err(Error::sdk)?;
-    Ok(host.policies.get(&repository).cloned())
+    Ok(approvals.policy(repository))
 }
 
-pub(super) fn policy(ctx: &Transaction<'_>) -> Result<Option<Policy>> {
+pub(super) fn policy(ctx: &Transaction<'_>) -> Result<Option<Arc<Policy>>> {
     let Some(policy) = configured(ctx)? else {
         return Ok(None);
     };
@@ -201,7 +203,7 @@ pub(super) fn reserve(
         if origin.group().is_none() {
             queue::invalidate(ctx, number)?;
             ctx.put_document(&latest(number), &(id, None::<Uuid>))?;
-            let paths = workflows.into_keys();
+            let paths = workflows.into_iter();
             let reasons = paths.map(|path| (path, skips::Reason::QueueFull));
             origin.skip(ctx, id, policy.epoch, reasons.collect())?;
         }
@@ -212,7 +214,7 @@ pub(super) fn reserve(
         owner_epoch: policy.epoch,
         actor,
         submission: id,
-        fingerprint: push::digest(workflows.values()),
+        fingerprint: push::digest(&workflows),
     };
     // Candidate work must never overwrite the PR result that let the
     // head enter the queue. Its source is already a published Git object.
@@ -325,17 +327,29 @@ impl Pending {
         schedule(ctx)
     }
 
+    // The workflows of this event that an approval still starts. An approval
+    // for openings does not cover commits pushed later.
+    fn approved(&self, ctx: &Transaction<'_>, moved: bool) -> Result<Workflows> {
+        let Some(policy) = configured(ctx)?.filter(|policy| {
+            policy.epoch == self.binding.owner_epoch && policy.reference == self.origin.base_ref
+        }) else {
+            return Ok(Workflows::new());
+        };
+        let starts = |w: &Workflow| match &self.origin.activity {
+            Activity::MergeGroup(_) => w.merge_group,
+            Activity::Opened if !moved => w.on_pull_request,
+            _ => w.include_updates,
+        };
+        Ok(policy.select(ctx.now_ms(), |w| {
+            self.workflows.contains(&w.path) && starts(w)
+        }))
+    }
+
     // A push can settle after an event read its tips and before the event was
     // recorded. Nothing else tests the tips that its worker finds, so ending
     // the newest event here would leave the pull request without a result.
     fn retarget(&mut self, ctx: &Transaction<'_>, (base, head): (String, String)) -> Result<bool> {
-        let mut covered = push::approved(ctx, &self.workflows);
-        // An approval for openings does not cover commits pushed later.
-        if head != self.origin.head_oid {
-            let updated = policy(ctx)?.map(|p| p.select(ctx.now_ms(), |w| w.include_updates));
-            let updated = updated.unwrap_or_default();
-            covered.retain(|path, _| updated.contains_key(path));
-        }
+        let covered = self.approved(ctx, head != self.origin.head_oid)?;
         if self.commit.is_some() || base == head || covered.is_empty() || !self.current(ctx)? {
             return Ok(false);
         }
@@ -354,7 +368,7 @@ impl Pending {
 
     fn current(&self, ctx: &Transaction<'_>) -> Result<bool> {
         let origin = &self.origin;
-        Ok(!push::approved(ctx, &self.workflows).is_empty()
+        Ok(!self.approved(ctx, false)?.is_empty()
             && !super::super::settings::archived(ctx)?
             && origin.policy_revision == gate::revision(ctx)?
             && subject(ctx, origin, self.binding.submission)?.is_some())
@@ -385,11 +399,11 @@ impl Pending {
         if !queue::current(ctx, &self.origin, submission)? {
             return Ok(());
         }
-        let approved = push::approved(ctx, &self.workflows);
+        let approved = self.approved(ctx, false)?;
         let archived = super::super::settings::archived(ctx)?;
         let mut reasons = BTreeMap::new();
         for (path, reason) in refused {
-            let refusal = if approved.contains_key(&path) {
+            let refusal = if approved.contains(&path) {
                 archived.then_some(skips::Reason::Archived)
             } else {
                 Some(skips::Reason::Unapproved)
@@ -443,7 +457,7 @@ impl Mutation for Resolve {
                 {
                     return Ok(MutationResult::Success(false));
                 }
-                let paths = pending.workflows.keys().cloned();
+                let paths = pending.workflows.iter().cloned();
                 pending.skip(ctx, paths.map(|path| (path, reason.clone())).collect())?;
                 give_back(ctx, pending.workflows.len())?;
             }

@@ -255,7 +255,7 @@ async fn plan_merge(
         let target = git.snapshot_retained(base, &op).await?;
         let mut discovery = actions::discover(&merged, &op).await?;
         let mut trusted = actions::discover(&target, &op).await?;
-        let paths = pending.workflows.keys();
+        let paths = pending.workflows.iter();
         discovery.load_actions(paths.clone(), &merged, &op).await?;
         trusted.load_actions(paths, &target, &op).await?;
         let revision = actions::RevisionInfo::from_commit(&merged.commit(&op).await?);
@@ -302,7 +302,7 @@ async fn plan_merge(
         reference: origin.base_ref.clone(),
         full_name: repo.full_name(),
     };
-    let paths = pending.workflows.keys().cloned().collect();
+    let paths = pending.workflows.iter().cloned().collect();
     let mut plans = source.plan(paths, event, changed).await?;
     for plan in plans.values_mut() {
         if plan

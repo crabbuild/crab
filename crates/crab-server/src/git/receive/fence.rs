@@ -60,7 +60,12 @@ impl Fence {
         native: bool,
     ) -> Result<Option<Self>> {
         #[cfg(test)]
-        if server.actions_policies.is_empty()
+        if server
+            .actions_approvals
+            .borrow()
+            .policies()
+            .next()
+            .is_none()
             && server.billing.is_none()
             && server.catalog().is_none_or(|catalog| catalog.is_fixture())
         {

@@ -2443,15 +2443,25 @@ cancellation for the bound manifest before destroying the generation.
 For each workflow the operator pins one repository, ownership epoch, expanded
 plan and executor identity to two immutable image IDs using a signed policy.
 The source scope selects one commit or one exact trusted branch and workflow
-path. The latter trusts scripts and other source changes across commits.
-A server accepts up to 64 of these policies, at most 16 of them for the same
-repository. All policies of a repository name the same trusted branch. Each run
-and its sandboxes name the digest of their policy, so replacing one policy
-leaves the runs of the others alone. A policy can name an image that the operator
-derived from the released one, for example to add a compiler. All policies of a
-server then name it, because a Cell class has one image. The signature of the
-deployment authority covers its ID, and the release catalog says nothing about
-it.
+path. The latter trusts scripts and other source changes across commits. In
+place of a plan digest it can also say `any`. Whoever changes the workflow file
+on that branch then decides its jobs as well.
+
+A server reads up to 256 of these policies from
+[one directory](../../../crates/crab-server/src/cells/approvals.rs) and follows
+its changes every five seconds. A document that does not match the server
+approves nothing, but stops neither Git nor the other workflows. The automatic
+policies of a repository name the same trusted branch, and one event starts up
+to 16 workflows. Each run and its sandboxes name the digest of their policy
+without its expiry. Replacing one policy therefore leaves the runs of the others
+alone, and renewing it also its own. Several policies can name one workflow, so
+that an operator can approve its next version in advance. An event records only
+the paths of its workflows, and the plan decides which policy covers the run.
+
+A policy can name an image that the operator derived from the released one, for
+example to add a compiler. The server configuration then names the same image,
+because a Cell class has one image. The signature of the deployment authority
+covers its ID, and the release catalog says nothing about it.
 
 A Repository Cell grants as many jobs as the server has slots and knows nothing
 of the other repositories. The server therefore keeps the granted jobs of all
@@ -3842,7 +3852,7 @@ the same logical node identity could run work concurrently.
 | Private trial files | Purpose |
 | --- | --- |
 | `server.toml`, `peer.crt`, `peer.key`, `ca.crt` | Peer identity and storage configuration |
-| `policy.json`, `policy.sig`, `executor.der` | Signed approval and test executor key |
+| `approvals/`, `executor.der` | Signed approval and test executor key |
 | `interrupted.json` | Pre-cut inventory, receipt and original replay request |
 
 The [server](../../../crates/crab-server/src/server/mod.rs) derives
@@ -5055,13 +5065,13 @@ as for the source of a run. A [direct writer](#trigger-transport-boundary)
 bypasses all of this and creates no root.
 
 A full queue refuses a Git push or file edit before Crab stores its pack,
-and its author sees the reason. The decision checks the queue and the
-approval again. A refusal there releases the garbage collection pins of the
-publication. Its author only learns that the push could not finish and sees
-the reason on a retry. Other commands store their result before they publish,
-so a refusal would leave a merge that nobody can finish. Neither check stops
-them. If the queue is full, the event records `queue_full` and gives its slot
-back.
+and its author sees the reason. The decision checks the queue again. A
+refusal there releases the garbage collection pins of the publication. Its
+author only learns that the push could not finish and sees the reason on a
+retry. Other commands store their result before they publish, so a refusal
+would leave a merge that nobody can finish. Neither check stops them. If the
+queue is full, the event records `queue_full` and gives its slot back. A
+missing approval refuses no push, because only its plan can show that.
 
 A repository from before native Actions needs its state prepared by an
 operator. Until then, updates of the approved branch complete without an
@@ -5244,11 +5254,14 @@ A native requirement edit rotates a Repository revision and starts the
 bounded PR refresh for the signed branch. The previous result loses
 eligibility in that transaction. Reopen and route changes invalidate the
 last event even when no new event can be admitted.
-Each server reports one digest of its approvals for pull request updates when
-it starts. The Repository starts the same refresh unless its last one used that
-digest. A renewed approval of one workflow therefore tests the others again
-too. While the owner of the Cell still has the former approvals, the server
-logs a warning and repeats the report every 30 seconds.
+Each server reports one digest of its current approvals for pull request updates
+when it starts and when the digest changes, also because one expires. The
+Repository starts the same refresh unless its last one used that digest. A new
+approval of one workflow therefore tests the others again too. A renewed one
+does not, because the digest leaves out the expiry. While the owner of the Cell
+still has the former approvals, the server logs a warning and repeats the report
+every 30 seconds. It compares digests in memory, so an unchanged one costs no
+request.
 
 The [selection owner](../../../crates/crab-server/src/cells/repository/actions/gate.rs)
 resolves the latest reservation, immutable submission and matching run,
