@@ -863,7 +863,7 @@ them with evidence before the first schema/API is landed.
 | --- | --- |
 | Workflows discovered per captured tree | 32 files; 64 KiB each; 1 MiB aggregate |
 | Plan | 32 jobs after matrix and workflow expansion, 64 expanded steps/job, 256 dependency edges, 4 nested calls |
-| Encoded input | 256 KiB plan; 16 KiB command/step, 32 KiB evaluated environment/job including step overlays; no aliases, recursive YAML expansion or multiple documents |
+| Encoded input | 256 KiB plan; 16 KiB command/step, 32 KiB evaluated environment/job including step overlays; a YAML alias counts like a copy, and there are no recursive ones or multiple documents |
 | Expressions and outputs | 16 KiB/expression, 128 KiB outputs/job, 1 MiB outputs/run, bounded evaluation work |
 | Artifacts and caches | 1 GiB artifacts/run, 5 GiB cache/repository, enforce extracted size and entry limits |
 | Scheduling | 2 running jobs and 2 admitted runs/repository; 100 queued runs |
@@ -4672,6 +4672,29 @@ for the `post` program, so no later step can change them. An action that never
 started has no such record, and its `post` step is skipped. Planning refuses a
 `pre` program, because Crab would have to run it before the checkout. None of
 the 68 most used actions of a public sample has one.
+
+The planner follows GitHub where a stricter rule refused common workflows. It
+accepts YAML aliases, a closing bracket at the indentation of its key, every
+filter pattern, `permissions` of a job that replace those of its workflow, and
+inputs that only another trigger declares. Secrets, variables and the token are
+empty, like names that nobody has set. The preview lists them, so that a
+reviewer sees what a workflow expects. Write permissions stay refused.
+
+A survey on 2026-12-24 planned the 312 workflow files of 61 public projects for
+a push, a pull request and a manual run with the inputs that it requires. It
+treated the definitions of those 68 actions as imported:
+
+| Planner | Files with a supported trigger | Planned for the executor |
+| --- | --- | --- |
+| Native and local actions | 276 | 0 |
+| With composite actions of other repositories | 276 | 5 |
+| With JavaScript actions | 276 | 27 |
+| With these rules | 265 | 39 |
+
+Workflows for pushed tags alone no longer count. The most frequent first reasons
+for a refusal are now commits of native actions (78 files), write permissions
+(48) and other runner labels (33). A planned workflow can still fail in a job,
+for example without a server that it downloads from.
 
 An action of another repository on the server runs the same way. While
 [planning](../../../crates/crab-server/src/actions/imports.rs) an event, the

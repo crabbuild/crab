@@ -51,7 +51,7 @@ fn declarations(on: &Value, event: &str) -> Check<Option<Fields>> {
         fields(
             options,
             if event == "workflow_call" {
-                &["inputs", "outputs"]
+                &["inputs", "outputs", "secrets"]
             } else {
                 &["inputs"]
             },
@@ -114,6 +114,23 @@ pub(super) fn accepts(spec: &Value, value: &Value) -> bool {
         }
 }
 
+/// Adds the inputs that only another trigger of the workflow has. As on GitHub,
+/// they are empty.
+pub(super) fn complete(on: &Value, inputs: &mut Fields) {
+    for event in ["workflow_dispatch", "workflow_call"] {
+        let declared = on.get(event).and_then(|options| options.get("inputs"));
+        for name in declared
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(Fields::keys)
+        {
+            if !inputs.keys().any(|known| known.eq_ignore_ascii_case(name)) {
+                inputs.insert(name.clone(), Value::Null);
+            }
+        }
+    }
+}
+
 /// The typed inputs of a workflow. The planner passes null for an input of a
 /// reusable workflow that only a run knows. Its declared type stands in for it.
 pub(super) fn resolve(on: &Value, event: &str, mut supplied: Fields) -> Check<Fields> {
@@ -127,19 +144,18 @@ pub(super) fn resolve(on: &Value, event: &str, mut supplied: Fields) -> Check<Fi
             continue;
         }
         let value = match value.or_else(|| spec.get("default").cloned()) {
-            Some(v) => v,
+            Some(v) if accepts(&spec, &v) => v,
+            Some(_) => return Err("invalid workflow input"),
             None if spec.get("required") == Some(&Value::Bool(true)) => {
                 return Err("missing required input");
             }
             None => match spec["type"].as_str() {
                 Some("boolean") => Value::Bool(false),
                 Some("number") => Value::from(0),
+                // As on GitHub, an omitted choice is empty too.
                 _ => Value::String(String::new()),
             },
         };
-        if !accepts(&spec, &value) {
-            return Err("invalid workflow input");
-        }
         result.insert(key, value);
     }
     if !supplied.is_empty() {

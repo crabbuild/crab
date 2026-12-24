@@ -321,7 +321,6 @@ fn matrix_templates_preserve_typed_values_and_runtime_references() {
     assert_eq!(plan.jobs[2].state, "blocked");
     for (from, to) in [
         ("steps.record.outputs.target", "steps.later.outputs.target"),
-        ("matrix['os']", "matrix['other']"),
         ("needs.build.outputs.target", "needs.other.outputs.target"),
         ("runner.os", "runner.unknown"),
         ("shell: bash", "shell: other"),
@@ -340,13 +339,280 @@ fn diagnostic_tracks_the_actual_mapping_not_script_or_comment_text() {
     assert!(fixture(&source.replace("@v9", "@v4")).is_ok());
     for invalid in [
         "on: push\non: push",
-        "jobs: &a {}",
+        "jobs: *a",
+        "jobs: &a [*a]",
         "jobs: !tag {}",
         "jobs: {}\n---\non: push",
         &format!("x: {}{}", "[".repeat(40), "]".repeat(40)),
     ] {
         assert!(source::parse(invalid, &mut None).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn an_alias_repeats_a_value_within_the_limits_of_a_workflow() {
+    let source = |jobs: &str| format!("on: workflow_dispatch\njobs:\n{jobs}");
+    let job = "runs-on: ubuntu-latest, steps: &steps [{run: echo one}]";
+    let plan = fixture(&source(&format!(
+        "  a: {{{job}}}\n  b: {{runs-on: ubuntu-latest, steps: *steps, env: &env {{X: 1}}}}\n  c: {{runs-on: ubuntu-latest, steps: *steps, env: *env}}"
+    )))
+    .unwrap();
+    assert_eq!(plan.jobs.len(), 3);
+    let step = plan.prepare_step(&BTreeMap::new(), 2, 0, &Observation::default());
+    let step = step.unwrap().step.unwrap();
+    assert_eq!(
+        json!([step["run"], step["env"]]),
+        json!(["echo one", {"X": "1"}])
+    );
+
+    // A problem in a copy belongs to the line of its original.
+    let text = "  a: {runs-on: ubuntu-latest, steps: [{run: x}], env: &env\n    {X: [1]}}\n  b: {runs-on: ubuntu-latest, steps: [{run: x}], env: *env}";
+    assert!(fixture(&source(text)).is_err());
+
+    // Ten levels of nine aliases each would be a billion values.
+    let mut bomb = "a0: &a0 [x, x, x, x, x, x, x, x, x]\n".to_owned();
+    for level in 1..10 {
+        let copies = vec![format!("*a{}", level - 1); 9].join(", ");
+        bomb.push_str(&format!("a{level}: &a{level} [{copies}]\n"));
+    }
+    assert_eq!(
+        source::parse(&bomb, &mut None).err(),
+        Some("too many YAML tokens")
+    );
+    let mut deep = "a0: &a0 [x]\n".to_owned();
+    for level in 1..40 {
+        deep.push_str(&format!("a{level}: &a{level} [*a{}]\n", level - 1));
+    }
+    assert_eq!(
+        source::parse(&deep, &mut None).err(),
+        Some("workflow YAML exceeds 32 levels")
+    );
+    let long = format!(
+        "a: &a {}\nb: [{}]",
+        "x".repeat(32 * 1024),
+        vec!["*a"; 100].join(", ")
+    );
+    assert_eq!(
+        source::parse(&long, &mut None).err(),
+        Some("too many YAML tokens")
+    );
+}
+
+#[test]
+fn a_list_can_end_at_the_indentation_of_its_key() {
+    for end in ["\n", "\r\n", "\r"] {
+        let source = [
+            "on: workflow_dispatch",
+            "jobs:",
+            "  a:",
+            "    runs-on: ubuntu-latest",
+            "    strategy:",
+            "      matrix:",
+            "        node: [",
+            "          22,",
+            "        ]",
+            "        name: [",
+            "        first,",
+            "        \"second\"",
+            "        ]",
+            "    steps:",
+            "    - run: |",
+            "        [",
+            "      ]",
+        ]
+        .join(end);
+        // Only the last line is wrong. Its bracket opens nothing.
+        let problem = fixture(&source).err().unwrap();
+        assert_eq!(
+            (problem.line, &*problem.reason),
+            (Some(17), "invalid workflow YAML")
+        );
+        let source = source.replace(&format!("{end}      ]"), &format!("{end}         ]"));
+        let plan = fixture(&source).unwrap();
+        let names: Vec<_> = plan
+            .jobs
+            .iter()
+            .map(|job| job.matrix["name"].clone())
+            .collect();
+        assert_eq!(json!(names), json!(["first", "second"]));
+        let step = plan.prepare_step(&BTreeMap::new(), 0, 0, &Observation::default());
+        assert_eq!(step.unwrap().step.unwrap()["run"], "[\n ]\n");
+    }
+}
+
+#[test]
+fn a_job_can_replace_the_permissions_of_its_workflow() {
+    let plan = |workflow: &str, job: &str| {
+        fixture(&format!(
+            "on: workflow_dispatch\npermissions: {workflow}\njobs:\n  a:\n    permissions: {job}\n    runs-on: ubuntu-latest\n    steps: [{{run: x}}]"
+        ))
+    };
+    for (workflow, job, read) in [
+        ("{}", "{contents: read}", true),
+        ("read-all", "{}", false),
+        ("{contents: read}", "{issues: read, id-token: none}", false),
+        ("{contents: none, actions: read}", "read-all", true),
+        (
+            "{pull-requests: read, contents: read}",
+            "{contents: read}",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            plan(workflow, job).unwrap().jobs[0].contents_read,
+            read,
+            "{workflow} {job}"
+        );
+    }
+    for job in [
+        "write-all",
+        "none-all",
+        "{contents: write}",
+        "{contents: read, issues: write}",
+        "{content: read}",
+        "[contents]",
+        "read",
+    ] {
+        assert!(plan("{}", job).is_err(), "{job}");
+    }
+    let problem = plan("{contents: write}", "{}").err().unwrap();
+    assert_eq!(problem.line, Some(2));
+    assert!(problem.remediation.contains("GITHUB_TOKEN"));
+}
+
+// Prepares a step of a workflow whose jobs do not depend on others.
+fn prepared(source: &str, event: &str, step: usize) -> Fields {
+    let mut plan = checks(source, event).unwrap();
+    plan.bind(&admitted(event, "topic"));
+    let step = plan.prepare_step(&BTreeMap::new(), 0, step, &Observation::default());
+    step.unwrap().step.unwrap()
+}
+
+#[test]
+fn values_that_a_run_does_not_have_are_empty_as_on_github() {
+    let source = r#"on:
+  push:
+  workflow_dispatch: {inputs: {debug: {type: boolean}, version: {type: choice, options: [a, b]}}}
+  workflow_call: {inputs: {chain: {type: string}}, secrets: {KEY: {required: true}}}
+env: {EMPTY: , KEY: "${{ secrets.KEY }}"}
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - if: "!inputs.debug && inputs.chain == '' && vars.REGION == ''"
+        env: {TOKEN: "${{ github.token }}", TAG: "${{ github.event.release.tag_name }}"}
+        run: echo [${{ inputs.version }}${{ github.event.schedule }}${{ matrix.extra || 'none' }}]
+      - {if: vars.DEPLOY, run: echo never}
+"#;
+    let step = prepared(source, "push", 0);
+    assert_eq!(step["run"], "echo [none]");
+    assert_eq!(
+        json!(step["env"]),
+        json!({"EMPTY": "", "KEY": "", "TOKEN": "", "TAG": ""})
+    );
+    let plan = checks(source, "push").unwrap();
+    let unset = ["github.token", "secrets.key", "vars.deploy", "vars.region"];
+    assert_eq!(plan.unset(), unset.map(str::to_owned).into());
+    let manual = fixture(source).unwrap();
+    let step = manual.prepare_step(&BTreeMap::new(), 0, 0, &Observation::default());
+    assert_eq!(step.unwrap().step.unwrap()["run"], "echo [none]");
+    for (from, to) in [
+        ("inputs.chain", "inputs.other"),
+        ("github.event.schedule", "github.event.schedules"),
+        ("secrets.KEY", "secrets"),
+        ("vars.REGION", "vars.REGION.name"),
+    ] {
+        assert!(checks(&source.replace(from, to), "push").is_err(), "{to}");
+    }
+}
+
+#[test]
+fn a_called_workflow_gets_no_secret_but_its_caller_can_name_some() {
+    let call = |secrets: &str| {
+        let ci = format!(
+            "on: workflow_dispatch\njobs:\n  call:\n    uses: ./.github/workflows/reuse.yml\n    secrets: {secrets}"
+        );
+        let reuse = "on: {workflow_call: {secrets: {KEY: }}}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: [{run: \"echo [${{ secrets.KEY }}]\"}]";
+        calling(&[("ci", &ci), ("reuse", reuse)])
+    };
+    for secrets in ["inherit", "{KEY: \"${{ secrets.KEY }}\"}", "{}"] {
+        let plan = call(secrets).unwrap();
+        let step = plan.prepare_step(&BTreeMap::new(), 0, 0, &Observation::default());
+        assert_eq!(step.unwrap().step.unwrap()["run"], "echo []");
+    }
+    let problem = call("{KEY: public}").err().unwrap();
+    assert_eq!(problem.reason, "unsupported value for a secret");
+    assert!(call("other").is_err());
+}
+
+#[test]
+fn only_to_json_takes_a_whole_context() {
+    let source = |step: &str| {
+        format!(
+            "on: {{push: , workflow_dispatch: {{inputs: {{name: {{default: x}}}}}}}}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    strategy: {{matrix: {{node: [22]}}}}\n    steps: [{{run: \"{step}\"}}]"
+        )
+    };
+    let run = |step: &str| {
+        let plan = fixture(&source(step)).unwrap();
+        let step = plan.prepare_step(&BTreeMap::new(), 0, 0, &Observation::default());
+        step.unwrap().step.unwrap()["run"].clone()
+    };
+    assert_eq!(run("${{ toJSON(inputs) }}"), "{\n  \"name\": \"x\"\n}");
+    assert_eq!(run("${{ toJSON(matrix) }}"), "{\n  \"node\": 22\n}");
+    assert_eq!(run("${{ toJSON(needs) }}"), "{}");
+    assert_eq!(
+        prepared(&source("${{ toJSON(inputs) }}"), "push", 0)["run"],
+        "{}"
+    );
+    for bad in ["${{ inputs }}", "x${{ matrix }}", "${{ toJSON(steps) }}"] {
+        assert!(fixture(&source(bad)).is_err(), "{bad}");
+    }
+    let dependent = "on: workflow_dispatch\njobs:\n  a: {runs-on: ubuntu-latest, outputs: {x: \"1\"}, steps: [{run: x}]}\n  b: {needs: a, runs-on: ubuntu-latest, steps: [{run: \"${{ toJSON(needs) }}\"}]}";
+    let plan = fixture(dependent).unwrap();
+    let outputs = Fields::from_iter([("x".into(), json!("1"))]);
+    let changes = [(
+        0,
+        Change::Completed(Outcome {
+            failed: false,
+            outputs,
+        }),
+    )]
+    .into();
+    let step = plan
+        .prepare_step(&changes, 1, 0, &Observation::default())
+        .unwrap();
+    let needs: Value = serde_json::from_str(step.step.unwrap()["run"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        needs,
+        json!({"a": {"outputs": {"x": "1"}, "result": "success"}})
+    );
+}
+
+#[test]
+fn a_time_limit_counts_no_more_than_the_longest_job() {
+    let source = "on: workflow_dispatch\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: 360\n    steps: [{run: x, timeout-minutes: 90}]";
+    let plan = fixture(source).unwrap();
+    assert_eq!(plan.jobs[0].timeout_minutes, MAX_MINUTES);
+    let step = plan.prepare_step(&BTreeMap::new(), 0, 0, &Observation::default());
+    assert_eq!(step.unwrap().step.unwrap()["timeout-minutes"], MAX_MINUTES);
+    for bad in ["0", "-1", "soon", "1.5"] {
+        assert!(fixture(&source.replace("360", bad)).is_err(), "{bad}");
+        assert!(fixture(&source.replace("90", bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_refusal_points_to_the_key_that_is_not_allowed() {
+    let source = "on: workflow_dispatch\njobs:\n  a:\n    runs-on: ubuntu-latest\n    container: alpine\n    steps:\n      - run: x\n        background: true";
+    let problem = fixture(source).err().unwrap();
+    assert_eq!(
+        (problem.line, &*problem.reason),
+        (Some(5), "unknown or unsupported workflow key")
+    );
+    let problem = fixture(&source.replace("    container: alpine\n", ""))
+        .err()
+        .unwrap();
+    assert_eq!(problem.line, Some(7));
 }
 
 // Plans `ci.yml` beside the workflows that it calls.

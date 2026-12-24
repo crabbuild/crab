@@ -65,17 +65,13 @@ impl Event {
                 Some(v) => Ok(names(Some(v))?.contains(&"checks_requested")),
             };
         }
+        let own = match activity {
+            Some(_) => ["types"].as_slice(),
+            None => &["tags", "tags-ignore"],
+        };
         if !options.is_null() {
-            fields(
-                options,
-                &[
-                    "branches",
-                    "branches-ignore",
-                    "paths",
-                    "paths-ignore",
-                    "types",
-                ],
-            )?;
+            let common = ["branches", "branches-ignore", "paths", "paths-ignore"];
+            fields(options, &[&common, own].concat())?;
         }
         if let Some(activity) = activity {
             let types = match options.get("types") {
@@ -85,8 +81,15 @@ impl Event {
             if !types.contains(&activity) {
                 return Ok(false);
             }
-        } else if options.get("types").is_some() {
-            return Err("push cannot specify pull request activities");
+        } else {
+            // Crab starts no run for a tag. A push that is filtered by tags
+            // alone selects no branch.
+            let filtered = |[kind, ignored]: [&str; 2]| {
+                options.get(kind).or_else(|| options.get(ignored)).is_some()
+            };
+            if filtered(["tags", "tags-ignore"]) && !filtered(["branches", "branches-ignore"]) {
+                return Ok(false);
+            }
         }
         if !filter(
             options,
@@ -111,7 +114,7 @@ fn filter(options: &Value, include: &str, ignore: &str, values: Option<&[String]
     // Long lists of literal paths need no regex compilation. Bound wildcard
     // work separately while preserving the order of exclusions.
     if patterns.len() > 256
-        || patterns.iter().filter(|p| p.contains('*')).count() > 64
+        || patterns.iter().filter(|p| p.contains(SPECIAL)).count() > 64
         || values.len() > MAX_CHANGED_PATHS
         || patterns.iter().all(|p| p.starts_with('!'))
     {
@@ -127,7 +130,7 @@ fn filter(options: &Value, include: &str, ignore: &str, values: Option<&[String]
         } else {
             (raw, !invert)
         };
-        let glob = compile(pattern)?;
+        let glob = compile_filter(pattern)?;
         for (selected, value) in matches.iter_mut().zip(values) {
             if glob.is_match(value) {
                 *selected = positive
@@ -151,27 +154,54 @@ impl Pattern<'_> {
     }
 }
 
+const SPECIAL: [char; 5] = ['*', '?', '+', '[', ']'];
+
+/// A pattern for paths of files. The other special characters mean something
+/// else there than in the filters of events.
 pub(super) fn compile(pattern: &str) -> Check<Pattern<'_>> {
-    if pattern.is_empty() || pattern.len() > 256 || pattern.contains(['[', ']', '?', '+', '\\']) {
+    if pattern.contains(['?', '+', '[', ']']) {
         return Err("unsupported event glob");
     }
-    if !pattern.contains('*') {
+    compile_filter(pattern)
+}
+
+fn compile_filter(pattern: &str) -> Check<Pattern<'_>> {
+    if pattern.is_empty() || pattern.len() > 256 || pattern.contains('\\') {
+        return Err("unsupported event glob");
+    }
+    if !pattern.contains(SPECIAL) {
         return Ok(Pattern::Literal(pattern));
     }
     let mut re = String::from(r"(?s)\A");
     let mut chars = pattern.chars().peekable();
+    // As on GitHub, ? and + repeat the item before them.
+    let mut item = false;
     while let Some(c) = chars.next() {
+        let repeat = matches!(c, '?' | '+');
         match c {
             '*' if chars.next_if_eq(&'*').is_some() => {
                 if chars.next_if_eq(&'/').is_some() {
                     re.push_str("(?:.*/)?")
                 } else {
-                    re.push_str(".*")
+                    re.push_str("(?:.*)")
                 }
             }
-            '*' => re.push_str("[^/]*"),
+            '*' => re.push_str("(?:[^/]*)"),
+            '?' | '+' if item => re.push(c),
+            '[' => {
+                let mut set = String::new();
+                while let Some(c) = chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '-') {
+                    set.push(c);
+                }
+                if set.is_empty() || chars.next() != Some(']') {
+                    return Err("unsupported event glob");
+                }
+                re.extend(["[", &set, "]"]);
+            }
+            '?' | '+' | ']' => return Err("unsupported event glob"),
             literal => re.push_str(&regex::escape(&literal.to_string())),
         }
+        item = !repeat;
     }
     re.push_str(r"\z");
     Regex::new(&re)
@@ -227,7 +257,68 @@ mod tests {
         paths.push("other");
         assert!(matches(&paths).is_err());
         assert!(matches(&["src/*"; 65]).is_err());
-        assert!(matches(&["src/lib.?s"]).is_err());
+    }
+
+    #[test]
+    fn a_filter_repeats_and_selects_characters_as_on_github() {
+        let matches = |pattern: &str, branch: &str| {
+            let filters = json!({"push": {"branches": [pattern]}});
+            let branch = branch.to_owned();
+            Event::Push {
+                branch,
+                changed_paths: None,
+            }
+            .matches(&filters)
+        };
+        for (pattern, selected, other) in [
+            ("v[0-9]+", "v12", "v"),
+            ("[0-9].x", "3.x", "33.x"),
+            ("[A-Za-z]*", "Topic", "1topic"),
+            ("fixe?s", "fixs", "fixees"),
+            ("release/**?", "release/a/b", "releases"),
+            ("a.b+", "a.bb", "a.b/b"),
+        ] {
+            assert!(matches(pattern, selected).unwrap(), "{pattern}");
+            assert!(!matches(pattern, other).unwrap(), "{pattern}");
+        }
+        for pattern in [
+            "?", "+a", "a??", "a?+", "[", "[]", "[^a]", "[a", "a]", "a\\*",
+        ] {
+            assert!(matches(pattern, "a").is_err(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_push_that_names_only_tags_selects_no_branch() {
+        let push = Event::Push {
+            branch: "main".into(),
+            changed_paths: None,
+        };
+        for (filters, selected) in [
+            (json!({"tags": ["v*"]}), false),
+            (json!({"tags-ignore": ["v*"]}), false),
+            (json!({"tags": ["v*"], "branches": ["main"]}), true),
+            (json!({"tags": ["v*"], "branches-ignore": ["main"]}), false),
+        ] {
+            assert_eq!(push.matches(&json!({"push": filters})).unwrap(), selected);
+        }
+        let pull = pull_request("main", "opened");
+        assert!(
+            pull.matches(&json!({"pull_request": {"tags": ["v*"]}}))
+                .is_err()
+        );
+        assert!(
+            push.matches(&json!({"push": {"types": ["opened"]}}))
+                .is_err()
+        );
+    }
+
+    fn pull_request(base: &str, activity: &str) -> Event {
+        Event::PullRequest {
+            base: base.into(),
+            activity: activity.into(),
+            changed_paths: None,
+        }
     }
 
     #[test]

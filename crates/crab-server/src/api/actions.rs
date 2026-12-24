@@ -152,7 +152,8 @@ async fn inspect(
                 Json(json!({
                     "repository":repo.id, "owner_epoch":repo.ownership_epoch,
                     "commit":commit, "matched":matched, "plan_digest":digest,
-                    "jobs":plan.jobs, "shared_actions":shared, "execution_enabled":false
+                    "jobs":plan.jobs, "shared_actions":shared, "unset":plan.unset(),
+                    "execution_enabled":false
                 }))
                 .into_response()
             }

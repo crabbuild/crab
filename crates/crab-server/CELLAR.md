@@ -283,8 +283,10 @@ profile. Never give a job the Docker socket or host keys.
 
 1. [Preview the manual workflow](docs/checks.md#preview-a-push-or-pull-request)
    on the default branch. Review the exact YAML, local calls, commit,
-   inputs and jobs. Record `repository`, `owner_epoch`, `commit` and
-   `plan_digest`. Preview does not reserve a run or publish Git roots.
+   inputs and jobs. Check in `unset` which secrets and variables the workflow
+   expects, because they are empty in a run. Record `repository`,
+   `owner_epoch`, `commit` and `plan_digest`. Preview does not reserve a run
+   or publish Git roots.
    For a nondefault branch, submit through the
    [manual API](docs/checks.md#queue-a-manual-run-for-planning)
    with execution disabled, record the corresponding run fields and

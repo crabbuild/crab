@@ -1,7 +1,9 @@
 //! Bounded conditions for planning. Runtime values stay unknown until their owner
 //! completes. Parsing both sides prevents a short-circuit from hiding a bad name.
 use super::{Check, Fields, Value, identifier};
-use github_actions_expressions::{Expr, SpannedExpr, call::Function, literal::Literal, op::BinOp};
+use github_actions_expressions::{
+    Expr, SpannedExpr, call::Function, context, literal::Literal, op::BinOp,
+};
 use std::collections::BTreeSet;
 
 const LIMIT: usize = 16 * 1024;
@@ -27,6 +29,25 @@ pub(super) struct Need<'a> {
 }
 
 type Operand = Option<Value>;
+
+/// Where an event keeps the inputs of a manual run, in lowercase.
+pub(super) const EVENT_INPUTS: &str = "event.inputs.";
+
+/// The parts of a payload that only events have for which Crab starts no run.
+const OTHER_EVENTS: [&str; 12] = [
+    "check_run",
+    "check_suite",
+    "client_payload",
+    "comment",
+    "deployment",
+    "deployment_status",
+    "discussion",
+    "issue",
+    "release",
+    "review",
+    "schedule",
+    "workflow_run",
+];
 
 /// Example values for the `github` properties that only an admitted run has.
 /// Planning cannot know them. It checks a definition against these instead, so
@@ -71,10 +92,68 @@ pub(super) fn samples(event: &str) -> Fields {
     values.into_iter().map(named).collect()
 }
 
-// None waits for the run. GitHub leaves the properties of other events empty.
+/// The secrets, variables and token that a definition reads. Crab has none of
+/// them, so they are empty.
+pub(super) fn unset(value: &Value, names: &mut BTreeSet<String>) {
+    fn visit(node: &SpannedExpr<'_>, names: &mut BTreeSet<String>) {
+        match &node.inner {
+            Expr::Context(context) => {
+                let name = context_name(context).unwrap_or_default();
+                if name == "github.token"
+                    || name.starts_with("secrets.")
+                    || name.starts_with("vars.")
+                {
+                    names.insert(name);
+                }
+            }
+            Expr::Call(call) => call.args.iter().for_each(|arg| visit(arg, names)),
+            Expr::UnExpr { expr, .. } => visit(expr, names),
+            Expr::BinExpr(binary) => {
+                visit(&binary.lhs, names);
+                visit(&binary.rhs, names);
+            }
+            _ => {}
+        }
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match value.as_str() {
+                    Some(text) if key == "if" && !text.contains("${{") => {
+                        if let Ok(expr) = parse(text.trim()) {
+                            visit(&expr, names);
+                        }
+                    }
+                    _ if key == "description" => {}
+                    _ => unset(value, names),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|value| unset(value, names)),
+        Value::String(text) => {
+            let mut rest = text.as_str();
+            while let Some((_, body)) = rest.split_once("${{") {
+                let Ok((source, tail)) = template_expression(body) else {
+                    return;
+                };
+                if let Ok(expr) = parse(source) {
+                    visit(&expr, names);
+                }
+                rest = tail;
+            }
+        }
+        _ => {}
+    }
+}
+
+// None waits for the run. GitHub leaves the properties of other events empty,
+// and also a secret or variable that nobody set.
 fn github(values: &Fields, name: &str) -> Check<Operand> {
     if let Some(value) = values.get(name) {
         return Ok(Some(value.clone()));
+    }
+    if name == "token" {
+        return Ok(Some("".into()));
     }
     let event = values.get("event_name").and_then(Value::as_str);
     if samples(event.unwrap_or_default()).contains_key(name) {
@@ -83,7 +162,12 @@ fn github(values: &Fields, name: &str) -> Check<Operand> {
     let other = ["pull_request", "merge_group"]
         .iter()
         .any(|event| samples(event).contains_key(name));
-    if other || matches!(name, "base_ref" | "event.merge_group.base_ref") {
+    let input = name.strip_prefix(EVENT_INPUTS).is_some_and(identifier);
+    let part = name
+        .strip_prefix("event.")
+        .and_then(|part| part.split('.').next());
+    let other = other || part.is_some_and(|part| OTHER_EVENTS.contains(&part));
+    if other || input || matches!(name, "base_ref" | "event.merge_group.base_ref") {
         return Ok(Some(Value::Null));
     }
     Err("unknown condition variable")
@@ -127,7 +211,7 @@ impl Context<'_> {
     // A lone expression preserves its type. Interpolation coerces primitives
     // to text. Validate every segment even if a prior one needs runtime data.
     pub(super) fn template(&self, value: &Value) -> Check<Operand> {
-        if super::scalar(value) {
+        if super::scalar(value) || value.is_null() {
             return Ok(Some(value.clone()));
         }
         let mut rest = value
@@ -142,6 +226,9 @@ impl Context<'_> {
             let result = eval.expression(source)?;
             rest = tail;
             if literal.is_empty() && eval.expressions == 1 && rest.is_empty() {
+                if matches!(result, Some(Value::Object(_))) {
+                    return Err("expected a primitive expression value");
+                }
                 return Ok(result);
             }
             out.push_str(literal);
@@ -218,6 +305,36 @@ impl Context<'_> {
             }
             return github(self.github, name);
         }
+        // Only toJSON can use a whole context.
+        let whole = |fields: Option<&Fields>, missing| {
+            let fields = fields.ok_or(missing)?;
+            // Planning still waits for a mapping. It is the type of an input.
+            if fields.values().any(Value::is_object) {
+                return Ok(None);
+            }
+            // GitHub has no entry for an input of another trigger.
+            let present = fields.iter().filter(|(_, value)| !value.is_null());
+            let present = present.map(|(name, value)| (name.clone(), value.clone()));
+            Ok(Some(present.collect::<Fields>().into()))
+        };
+        match token {
+            "inputs" => return whole(Some(call.map_or(self.inputs, |call| &call.inputs)), ""),
+            "matrix" => return whole(self.matrix, "matrix is unavailable before expansion"),
+            "strategy" => return whole(self.strategy, "strategy unavailable before expansion"),
+            "needs" => {
+                let need = |need: &Need<'_>| {
+                    let outputs = need.outputs.clone().into();
+                    let result = Fields::from_iter([
+                        ("outputs".into(), outputs),
+                        ("result".into(), need.result.into()),
+                    ]);
+                    (need.name.to_owned(), result.into())
+                };
+                let ended = self.needs.len() == self.settled.len();
+                return Ok(ended.then(|| self.settled.iter().map(need).collect::<Fields>().into()));
+            }
+            _ => {}
+        }
         if token == "needs.*.result" {
             return Ok((self.needs.len() == self.settled.len()).then(|| {
                 Value::Array(
@@ -247,9 +364,13 @@ impl Context<'_> {
                 let inputs = call.map_or(self.inputs, |call| &call.inputs);
                 return property(inputs, key).map(|v| (!v.is_object()).then(|| v.clone()));
             }
-            (Some("matrix"), None) => self
-                .matrix
-                .ok_or("matrix is unavailable before expansion")?,
+            (Some("matrix"), None) => {
+                // GitHub lets a leg lack a value, as in matrix.extra || ''.
+                let matrix = self
+                    .matrix
+                    .ok_or("matrix is unavailable before expansion")?;
+                return Ok(Some(property(matrix, key).cloned().unwrap_or_default()));
+            }
             (Some("strategy"), None) => self
                 .strategy
                 .ok_or("strategy unavailable before expansion")?,
@@ -264,6 +385,7 @@ impl Context<'_> {
                 return Ok(None);
             }
             (Some("job"), None) if self.step.is_some() && key == "status" => return Ok(None),
+            (Some("secrets" | "vars"), None) => return Ok(Some("".into())),
             (Some("needs"), Some("result"))
                 if self.needs.iter().any(|v| v.eq_ignore_ascii_case(key))
                     && parts.next().is_none() =>
@@ -323,8 +445,8 @@ fn truth(v: &Value) -> bool {
         Value::Bool(b) => *b,
         Value::String(s) => !s.is_empty(),
         Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::Array(_) => true,
-        _ => false,
+        Value::Array(_) | Value::Object(_) => true,
+        Value::Null => false,
     }
 }
 
@@ -497,23 +619,8 @@ impl<'a> Evaluation<'a> {
                 Literal::Null => Value::Null,
                 _ => return Err("invalid condition number"),
             })),
-            Expr::Context(ctx) => {
-                let mut path = Vec::new();
-                for part in &ctx.parts {
-                    match &part.inner {
-                        Expr::Identifier(id) => path.push(id.as_str()),
-                        Expr::Star => path.push("*"),
-                        Expr::Index(key) => match &key.inner {
-                            Expr::Literal(Literal::String(key)) if identifier(key) => {
-                                path.push(key.as_ref())
-                            }
-                            Expr::Star => path.push("*"),
-                            _ => return Err("expected a literal property name"),
-                        },
-                        _ => return Err("unsupported context expression"),
-                    }
-                }
-                let token = path.join(".").to_ascii_lowercase();
+            Expr::Context(context) => {
+                let token = context_name(context)?;
                 if self.context.step.is_some() && token == "runner.temp" {
                     return Ok(Some(Value::from(super::runtime::RUNNER_TEMP)));
                 }
@@ -614,6 +721,24 @@ impl<'a> Evaluation<'a> {
             _ => Err("unsupported expression"),
         }
     }
+}
+
+// Names have no case.
+fn context_name(context: &context::Context<'_>) -> Check<String> {
+    let mut path = Vec::new();
+    for part in &context.parts {
+        match &part.inner {
+            Expr::Identifier(id) => path.push(id.as_str()),
+            Expr::Star => path.push("*"),
+            Expr::Index(key) => match &key.inner {
+                Expr::Literal(Literal::String(key)) if identifier(key) => path.push(key.as_ref()),
+                Expr::Star => path.push("*"),
+                _ => return Err("expected a literal property name"),
+            },
+            _ => return Err("unsupported context expression"),
+        }
+    }
+    Ok(path.join(".").to_ascii_lowercase())
 }
 
 fn compare(op: &BinOp, left: Operand, right: Operand) -> Check<Operand> {

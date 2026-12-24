@@ -438,8 +438,11 @@ For a push use `"event":"push"` and `"branch":"main"` in place of the
 pull request event, base and activity. Supply the complete changed-path
 list when the workflow filters paths. The preview accepts up to 300 paths.
 Each branch or path filter accepts up to 256 patterns, including up to
-64 with wildcards. Use literal names, `*`, `**` and ordered `!` exclusions.
+64 with wildcards. Use literal names, `*`, `**`, `?`, `+`, sets such as `[0-9]`
+and ordered `!` exclusions. They [select the same names as on GitHub](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#filter-pattern-cheat-sheet).
 Each pattern is limited to 256 bytes after removing the exclusion prefix.
+A push workflow that filters only by `tags` starts no run for a branch. Crab
+starts no run for a pushed tag.
 To review a manual dispatch on the default branch, send
 `{"event":"workflow_dispatch","inputs":{"lane":"blue"}}`. Omit `inputs`
 when the workflow needs none. This uses the same input validation,
@@ -451,6 +454,8 @@ The response includes `repository`, `owner_epoch`, the definition
 event with no match returns an empty job list and a null digest.
 `shared_actions` lists each [action of another repository](#actions-of-other-repositories)
 with the ID of its `repository`, its `commit` and whether it is `private`.
+`unset` names each secret, variable and token that the workflow reads but that
+Crab does not have. They are [empty in a run](#values-of-a-run).
 Preview always reports `execution_enabled: false`. Review the source
 and the [signed approval scope](../CELLAR.md) before enabling execution.
 Unsupported patterns or a missing comparison return 422.
@@ -595,10 +600,11 @@ change the programs, as it can change a script.
 ### Planning conditions
 
 The Rust planner reads one YAML document from the captured commit. It
-rejects duplicate keys, tags, anchors, aliases, more than 16,384 YAML
-events and nesting beyond 32 levels. Text inside a shell script stays
-literal YAML. The planner validates expressions in that text without
-executing commands or reading a workspace.
+rejects duplicate keys, YAML tags, merge keys (`<<`), more than 16,384 YAML
+events and nesting beyond 32 levels. An alias counts like a copy of the value
+that it repeats. Text inside a shell script stays literal YAML. The planner
+validates expressions in that text without executing commands or reading a
+workspace.
 
 The planner checks every job and step `if` before admitting any
 matrix leg. Supported operations include `!`, `&&`, `||`, parentheses,
@@ -618,15 +624,19 @@ as true, including empty arrays. `join(fromJSON('["a","b"]'), '-')` yields
 `a-b`. The separator defaults to a comma. A single string passes through
 unchanged. Use ASCII strings and separators, with a 16 KiB result limit.
 A single expression preserves its type. Interpolation converts primitive
-values to text. Use `format('ubuntu-{0}', matrix.os)`, `toJSON(inputs.build)`,
+values to text. Only `toJSON` can use `inputs`, `matrix`, `strategy` or `needs`
+as a whole. Use `format('ubuntu-{0}', matrix.os)`, `toJSON(inputs.build)`,
 `case(inputs.test, 'ci', 'dev')` or a literal index such as
 `matrix['node-version']`. Validate every branch, including unused operands.
 Runtime outputs remain unknown until their producer settles.
 
 - The planner checks run names, environments, working directories, bash
   and sh defaults, job outputs and direct reusable workflow output links.
-  A call cannot regain contents read access withheld by its caller.
   The stored job records its effective `contents_read` and `continue_on_error`.
+- The `permissions` of a job replace those of its workflow. Use `read` or `none`
+  for any scope, or `read-all`. Only `contents` makes a difference, because jobs
+  have no token. `write` returns 422, and so does a called workflow that asks
+  for `contents: read` if its caller has none.
 - The `with` values of a local reusable workflow can use job outputs and the
   values of the run. The called jobs wait for them. The run ends as an
   invalid workflow if such a value does not have the declared type. Use
@@ -685,8 +695,16 @@ Runtime outputs remain unknown until their producer settles.
 | Pull request | `base_ref`, `head_ref`, `event.action`, `event.number`, and `number`, `base.ref`, `base.sha`, `head.ref` and `head.sha` of `event.pull_request` |
 | Merge group | `event.action`, and `base_ref`, `base_sha`, `head_ref` and `head_sha` of `event.merge_group` |
 
-A property of another event is empty, as on GitHub. Any other name returns
-422, for example `github.actor`, `github.token` or `github.run_number`.
+Manual runs also have their inputs as text in `event.inputs`. A property of
+another event is empty, as on GitHub, and so is an input that only another
+trigger of the workflow declares. Any other name returns 422, for example
+`github.actor` or `github.run_number`.
+
+Jobs have no secrets, configuration variables or token yet. `secrets.NAME`,
+`vars.NAME` and `github.token` are empty, like a name that nobody has set on
+GitHub. Check `unset` in the [preview](#preview-a-push-or-pull-request) to see
+which ones a workflow reads. It can pass `secrets: inherit` to a called
+workflow, or secrets that are empty.
 
 `github.sha` is the tested merge for a pull request and the candidate for a
 merge group. A rerun keeps the original commit and repository name, even if
@@ -1143,7 +1161,7 @@ Later steps run only if their condition allows it, for example
 | In a step | Result |
 | --- | --- |
 | The command returns a nonzero status or a signal ends it | The step fails with that status |
-| `timeout-minutes` passes (1 to 60, default 60) | Its processes stop and the step fails |
+| `timeout-minutes` passes (default 60) | Its processes stop and the step fails |
 | An expression, command file or working directory is unusable | The step fails and its log gives the reason |
 | The command leaves a server in the background | Later steps can use the server, which ends with the job |
 
@@ -1151,12 +1169,13 @@ All steps of a job share these limits.
 
 | When a job | Result |
 | --- | --- |
-| Runs for 30 minutes, or for its own `timeout-minutes` (1 to 60) | The job ends as `cancelled` |
+| Runs for 30 minutes, or for its own `timeout-minutes` | The job ends as `cancelled` |
 | Writes more files than its [disk](../CELLAR.md#disk-space-for-jobs) holds, including the checkout | Commands fail with a full disk. Later steps can delete files. |
 | Has 400 processes | Commands and steps that need another process fail |
 | Uses more than 4 GiB of memory | The job fails |
 | Gets no sandbox within a minute, or loses it | The job fails |
 
+A `timeout-minutes` above 60 counts as 60.
 A job that ends early runs no further step, not even with `if: always()`.
 The last line of its log gives the reason.
 

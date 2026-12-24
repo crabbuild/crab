@@ -526,6 +526,10 @@ impl<'a> Definition<'a> {
                 *v = context.template(v)?.ok_or("unresolved step value")?;
             }
         }
+        if let Some(v) = step.get_mut("timeout-minutes") {
+            let minutes = v.as_u64().ok_or("invalid step timeout")?;
+            *v = minutes.min(super::MAX_MINUTES).into();
+        }
         if let Some(program) = &entry.program {
             program.load(entry, step, &context, observed)?;
         } else if let Some(args) = step.get_mut("with").and_then(Value::as_object_mut) {

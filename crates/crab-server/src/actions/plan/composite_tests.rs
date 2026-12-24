@@ -500,7 +500,7 @@ fn planning_names_the_file_and_line_of_a_problem_in_an_action() {
         ("- uses: ./a", 4, "recursive or excessive action calls"),
         ("- uses: ./missing", 4, "unavailable action file"),
         (
-            "- {run: \"echo ${{ secrets.KEY }}\", shell: sh}",
+            "- {run: \"echo ${{ jobs.other.result }}\", shell: sh}",
             4,
             "unsupported condition or undeclared dependency",
         ),
@@ -530,7 +530,7 @@ fn planning_names_the_file_and_line_of_a_problem_in_an_action() {
             "invalid program of an action",
         ),
         (
-            "runs:\n  using: node24\n  main: a.js\n  post: b.js\n  post-if: secrets.KEY".into(),
+            "runs:\n  using: node24\n  main: a.js\n  post: b.js\n  post-if: jobs.a.result".into(),
             5,
             "unsupported condition or undeclared dependency",
         ),

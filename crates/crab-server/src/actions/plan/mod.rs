@@ -34,7 +34,8 @@ type Fields = Map<String, Value>;
 type Check<T> = Result<T, &'static str>;
 
 const SHARED_GROUP: &str = "a job cannot share its own workflow group";
-/// The longest time that a workflow can give a job or step.
+/// The longest time that a workflow can give a job or step. As on GitHub, it
+/// can ask for more, but it gets no more.
 pub(crate) const MAX_MINUTES: u64 = 60;
 
 #[derive(Deserialize, Serialize)]
@@ -190,6 +191,19 @@ impl Plan {
         ]);
     }
 
+    /// The secrets, variables and token that the files of this plan read. Crab
+    /// has none of them, so they are empty.
+    pub(crate) fn unset(&self) -> BTreeSet<String> {
+        let shared = self.imports.values().map(|import| &import.source);
+        let mut names = BTreeSet::new();
+        for source in self.sources.values().chain(shared) {
+            if let Ok((document, _)) = source::parse(source, &mut None) {
+                condition::unset(&document, &mut names);
+            }
+        }
+        names
+    }
+
     pub(crate) fn matches_definitions(&self, trusted: &Discovery) -> bool {
         let mut sources = self.sources.iter();
         trusted.diagnostic.is_none()
@@ -324,17 +338,45 @@ fn call_outputs(on: &Value, jobs: &Fields) -> Check<BTreeMap<String, (String, St
     Ok(links)
 }
 
-fn permissions(v: Option<&Value>, inherited: bool) -> Check<bool> {
-    let Some(v) = v else {
-        return Ok(inherited);
+const SCOPES: [&str; 16] = [
+    "actions",
+    "artifact-metadata",
+    "attestations",
+    "checks",
+    "contents",
+    "deployments",
+    "discussions",
+    "id-token",
+    "issues",
+    "models",
+    "packages",
+    "pages",
+    "pull-requests",
+    "repository-projects",
+    "security-events",
+    "statuses",
+];
+
+// Whether a job may read its repository. Jobs have no token, so it makes no
+// difference what else they may read. The permissions of a job replace those
+// of its workflow, but a called workflow gets no more than its caller has.
+fn permissions(v: Option<&Value>, inherited: bool, limit: bool) -> Check<bool> {
+    let read = match v {
+        None => return Ok(inherited),
+        Some(v) if v == "read-all" => true,
+        Some(Value::String(_)) => return Err("unsupported or elevated workflow permissions"),
+        Some(v) => {
+            let scopes = fields(v, &SCOPES)?;
+            if !scopes.values().all(|v| v == "read" || v == "none") {
+                return Err("unsupported or elevated workflow permissions");
+            }
+            scopes.get("contents").is_some_and(|v| v == "read")
+        }
     };
-    let policy = fields(v, &["contents"])?;
-    match policy.get("contents").and_then(Value::as_str) {
-        Some("read") if inherited => Ok(true),
-        Some("none") => Ok(false),
-        None if policy.is_empty() => Ok(false),
-        _ => Err("unsupported or elevated workflow permissions"),
+    if read && !limit {
+        return Err("unsupported or elevated workflow permissions");
     }
+    Ok(read)
 }
 
 fn run_options(options: &Fields, scope: &condition::Context<'_>) -> Check<()> {
@@ -382,7 +424,7 @@ fn environment(fields: &Fields, scope: &condition::Context<'_>) -> Check<usize> 
     for (k, v) in vars {
         if k.is_empty()
             || k.contains(['=', '\0'])
-            || !(v.is_boolean() || v.is_number() || v.is_string())
+            || !(v.is_boolean() || v.is_number() || v.is_string() || v.is_null())
         {
             return Err("invalid environment entry");
         }
@@ -682,7 +724,10 @@ fn build(
                     "Use at least one positive pattern, up to 256 patterns per filter, at most 64 with wildcards and up to 300 changed paths."
                 }
                 "unsupported event glob" => {
-                    "Use nonempty literal names, * or ** in patterns of up to 256 bytes."
+                    "Use nonempty names of up to 256 bytes with *, **, ?, + or sets such as [0-9]."
+                }
+                "unsupported or elevated workflow permissions" => {
+                    "Ask for read or none. Jobs have no GITHUB_TOKEN that could write, and a called workflow gets no more than its caller."
                 }
                 "unsupported hashFiles pattern" => {
                     "Use workspace paths of up to 256 bytes with *, ** and ! exclusions. Avoid ?, + and [] and empty, .. or .git components."
@@ -777,6 +822,9 @@ fn build(
                 "empty concurrency group" => {
                     "Add a fallback for events without this property, such as ${{ github.head_ref || github.run_id }}."
                 }
+                "unsupported value for a secret" => {
+                    "Pass values to a called workflow as inputs. Crab has no secrets, so a secret is always empty."
+                }
                 "unknown condition variable" => {
                     "Check the spelling. Planning supports a documented subset of the github context."
                 }
@@ -800,6 +848,21 @@ fn build(
 }
 
 impl<'a> Builder<'a> {
+    // Points a refusal to the key that is not allowed.
+    fn known<'v>(
+        &mut self,
+        value: &'v Value,
+        location: &source::Location,
+        allowed: &[&str],
+    ) -> Check<&'v Fields> {
+        fields(value, allowed).inspect_err(|_| {
+            let mut keys = value.as_object().into_iter().flat_map(Fields::keys);
+            if let Some(key) = keys.find(|key| !allowed.contains(&key.as_str())) {
+                self.line = Some(location.at(key).line);
+            }
+        })
+    }
+
     // The steps and outputs of one leg of a job.
     fn job(
         &mut self,
@@ -848,7 +911,7 @@ impl<'a> Builder<'a> {
         for (i, step) in steps.iter().enumerate() {
             let loc = location.at(&i.to_string());
             self.line = Some(loc.line);
-            let step = fields(step, &STEP_KEYS[usize::from(composite)..])?;
+            let step = self.known(step, loc, &STEP_KEYS[usize::from(composite)..])?;
             // Only earlier step IDs exist at this boundary. Validate the expression
             // now and leave its final outcome to the step runner.
             let scope = condition::Context {
@@ -866,7 +929,10 @@ impl<'a> Builder<'a> {
             scope.condition(step.get("if"))?;
             self.line = Some(loc.line);
             if let Some(v) = step.get("timeout-minutes")
-                && !matches!(scope.resolve(v)?.as_u64(), Some(1..=MAX_MINUTES))
+                && scope
+                    .resolve(v)?
+                    .as_u64()
+                    .is_none_or(|minutes| minutes == 0)
             {
                 return Err("invalid step timeout");
             }
@@ -958,8 +1024,9 @@ impl<'a> Builder<'a> {
             .and_then(|w| w.source.as_deref())
             .ok_or("unavailable workflow file")?;
         let (doc, loc) = source::parse(source, &mut self.line)?;
-        let doc = fields(
+        let doc = self.known(
             &doc,
+            &loc,
             &[
                 "on",
                 "name",
@@ -973,7 +1040,7 @@ impl<'a> Builder<'a> {
         )?;
         self.line = Some(loc.at("on").line);
         let on = doc.get("on").ok_or("missing on")?;
-        let args = if !prefix.is_empty() {
+        let mut args = if !prefix.is_empty() {
             inputs::resolve(on, "workflow_call", args)?
         } else if let Some(event) = self.preview {
             if !event.matches(on)? {
@@ -982,8 +1049,16 @@ impl<'a> Builder<'a> {
             }
             Fields::new()
         } else {
-            inputs::resolve(on, "workflow_dispatch", args)?
+            let inputs = inputs::resolve(on, "workflow_dispatch", args)?;
+            // The event has every input as text.
+            for (name, value) in &inputs {
+                let name = format!("{}{}", condition::EVENT_INPUTS, name.to_ascii_lowercase());
+                let value = condition::text(value)?;
+                self.plan.github.insert(name, value.into());
+            }
+            inputs
         };
+        inputs::complete(on, &mut args);
         if prefix.is_empty() {
             let name = doc.get("name").map_or(Ok(path), |v| {
                 v.as_str()
@@ -1032,7 +1107,7 @@ impl<'a> Builder<'a> {
         self.line = Some(loc.at("defaults").line);
         defaults(doc, &workflow_scope)?;
         self.line = Some(loc.at("permissions").line);
-        let workflow_read = permissions(doc.get("permissions"), caller_read)?;
+        let workflow_read = permissions(doc.get("permissions"), caller_read, caller_read)?;
         self.line = Some(loc.at("env").line);
         let globals = environment(doc, &workflow_scope)?;
         self.line = Some(loc.at("jobs").line);
@@ -1065,8 +1140,9 @@ impl<'a> Builder<'a> {
                 }
                 let location = loc.at("jobs").at(name);
                 self.line = Some(location.line);
-                let job = fields(
+                let job = self.known(
                     raw,
+                    location,
                     &[
                         "name",
                         "runs-on",
@@ -1074,6 +1150,7 @@ impl<'a> Builder<'a> {
                         "steps",
                         "uses",
                         "with",
+                        "secrets",
                         "strategy",
                         "needs",
                         "if",
@@ -1110,7 +1187,8 @@ impl<'a> Builder<'a> {
                 };
                 dependencies.sort();
                 self.line = Some(location.at("permissions").line);
-                let contents_read = permissions(job.get("permissions"), workflow_read)?;
+                let contents_read =
+                    permissions(job.get("permissions"), workflow_read, caller_read)?;
                 let context = condition::Context {
                     inputs: &args,
                     github: &github,
@@ -1157,12 +1235,14 @@ impl<'a> Builder<'a> {
                     }
                     let id = format!("{prefix}{name}[{index}]");
                     if let Some(call) = job.get("uses") {
-                        fields(
+                        self.known(
                             raw,
+                            location,
                             &[
                                 "name",
                                 "uses",
                                 "with",
+                                "secrets",
                                 "strategy",
                                 "needs",
                                 "if",
@@ -1173,6 +1253,12 @@ impl<'a> Builder<'a> {
                             .as_str()
                             .and_then(|s| s.strip_prefix("./"))
                             .ok_or("only local reusable workflows are supported")?;
+                        // Every secret is empty here, so a call has none to pass on.
+                        for (_, value) in values(job.get("secrets").filter(|v| *v != "inherit"))? {
+                            if scope.template(&value)? != Some("".into()) {
+                                return Err("unsupported value for a secret");
+                            }
+                        }
                         let mut parameters = values(job.get("with"))?;
                         let mut deferred = Fields::new();
                         for (name, value) in &mut parameters {
@@ -1209,8 +1295,9 @@ impl<'a> Builder<'a> {
                         Some(v) => scope
                             .resolve(v)?
                             .as_u64()
-                            .filter(|n| (1..=MAX_MINUTES).contains(n))
-                            .ok_or("invalid job timeout")?,
+                            .filter(|minutes| *minutes > 0)
+                            .ok_or("invalid job timeout")?
+                            .min(MAX_MINUTES),
                         None => 30,
                     };
                     self.edges += dependencies.len();
@@ -1678,7 +1765,7 @@ jobs:
             ("inputs.run) || false", "inputs.run) || matrix.node"),
             (
                 "timeout-minutes: ${{ inputs.timeout }}",
-                "timeout-minutes: 61",
+                "timeout-minutes: 0",
             ),
             (
                 "continue-on-error: ${{ inputs.run }}",
@@ -1719,7 +1806,7 @@ jobs:
             "on: workflow_dispatch\njobs: {a: {needs: b}, b: {needs: a}}",
             "on: workflow_dispatch\njobs: {a: {uses: ./.github/workflows/ci.yml}}",
             "on: workflow_dispatch\njobs: {a: {runs-on: ubuntu-latest, steps: [{run: x}], strategy: {matrix: {x: [1,2,3,4,5,6], y: [1,2,3,4,5,6]}}}}",
-            "on: workflow_dispatch\njobs: {a: &template {runs-on: ubuntu-latest, steps: [{run: x}]}, b: *template}",
+            "on: workflow_dispatch\njobs: {a: {runs-on: ubuntu-latest, steps: [{run: x}]}, b: *template}",
             "on: push\njobs: {a: {runs-on: ubuntu-latest, steps: [{run: x}]}}",
         ] {
             assert!(fixture(source).is_err(), "{source}")
