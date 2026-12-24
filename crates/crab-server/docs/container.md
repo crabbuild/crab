@@ -134,7 +134,7 @@ Body errors and client aborts have separate counters.
 The `git_transfer` and `git_receive` available-permit gauges show the current
 process's free slots for transfers and for pushes. The
 `crab_server_transfer_admission_rejections_total` counter separates requests
-that found no slot (`capacity`) from failed storage leases for dataset
+that found no slot in time (`capacity`) from failed storage leases for dataset
 projections (`coordination`).
 
 ## Choose an orchestrator

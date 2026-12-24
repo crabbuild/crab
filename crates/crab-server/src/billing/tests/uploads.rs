@@ -328,7 +328,12 @@ async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
     let original = wire.len() as u64;
     let reservation = Arc::new(
         h.server
-            .reserve_staging(&repo, original, &h.server.cancellation)
+            .reserve_staging(
+                &repo,
+                original,
+                std::time::Duration::ZERO,
+                &h.server.cancellation,
+            )
             .await
             .unwrap(),
     );

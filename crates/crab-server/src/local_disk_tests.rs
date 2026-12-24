@@ -296,6 +296,21 @@ async fn staging_shares_capacity_with_cell_disk_reservations() {
     assert!(staging.create(MIB, &CancellationToken::new()).await.is_ok());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_patient_request_takes_the_space_that_another_one_returns() {
+    let owner = tempfile::TempDir::new().unwrap();
+    let staging = LocalStaging::new(owner.path().join("staging"), DiskBudget::new(8), 0).unwrap();
+    let cancel = CancellationToken::new();
+    let held = staging.reserve(8, &cancel).unwrap();
+    let reserve = || staging.reserve(5, &cancel);
+    let patience = Duration::from_secs(30);
+    let mut waiting = Box::pin(staging.wait_for_space(patience, &cancel, reserve));
+    let early = tokio::time::timeout(patience / 2, &mut waiting).await;
+    assert!(early.is_err());
+    drop(held);
+    assert_eq!(waiting.await.unwrap().bytes(), 5);
+}
+
 #[tokio::test]
 async fn staging_reservation_grows_without_overcommitting_shared_capacity() {
     let owner = tempfile::TempDir::new().unwrap();

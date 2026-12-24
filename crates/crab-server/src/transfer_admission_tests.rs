@@ -100,7 +100,7 @@ async fn a_waiting_transfer_takes_the_next_free_slot() {
     let admission = TransferAdmission::new(1);
     let cancellation = CancellationToken::new();
     let held = admission.try_acquire(&cancellation).unwrap();
-    let waiting = admission.wait_for_capacity(&cancellation);
+    let waiting = admission.wait_for_capacity(GIT_WAIT, &cancellation);
     tokio::pin!(waiting);
     assert!(futures_util::poll!(&mut waiting).is_pending());
     drop(held);
@@ -120,10 +120,39 @@ async fn a_waiting_transfer_gives_up_when_capacity_stays_busy() {
     let _held = admission.try_acquire(&cancellation).unwrap();
     let started = Instant::now();
     assert!(matches!(
-        admission.wait_for_capacity(&cancellation).await,
+        admission.wait_for_capacity(GIT_WAIT, &cancellation).await,
         Err(Error::Busy)
     ));
-    assert_eq!(started.elapsed(), INTERACTIVE_WAIT);
+    assert_eq!(started.elapsed(), GIT_WAIT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_line_of_transfers_lets_an_impatient_one_pass() {
+    let admission = TransferAdmission::new(1);
+    let cancellation = CancellationToken::new();
+    let held = admission.try_acquire(&cancellation).unwrap();
+    let mut first = Box::pin(admission.wait_in_line(&cancellation));
+    let mut second = Box::pin(admission.wait_in_line(&cancellation));
+    let mut impatient = Box::pin(admission.wait_for_capacity(INTERACTIVE_WAIT, &cancellation));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert!(futures_util::poll!(&mut impatient).is_pending());
+    drop(held);
+    drop(first.await.unwrap());
+    drop(impatient.await.unwrap());
+    drop(second.await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transfer_in_line_waits_until_it_is_cancelled() {
+    let admission = TransferAdmission::new(1);
+    let cancellation = CancellationToken::new();
+    let _held = admission.try_acquire(&cancellation).unwrap();
+    let mut waiting = Box::pin(admission.wait_in_line(&cancellation));
+    let early = tokio::time::timeout(10 * GIT_WAIT, &mut waiting).await;
+    assert!(early.is_err());
+    cancellation.cancel();
+    assert!(matches!(waiting.await, Err(Error::Cancelled)));
 }
 
 #[tokio::test]
@@ -139,7 +168,7 @@ async fn a_drain_waits_for_transfers_and_then_refuses_new_ones() {
         drain.await;
     }
     assert!(matches!(
-        admission.wait_for_capacity(&cancellation).await,
+        admission.wait_for_capacity(GIT_WAIT, &cancellation).await,
         Err(Error::Cancelled)
     ));
 }

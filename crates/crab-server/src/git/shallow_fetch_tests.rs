@@ -11,6 +11,7 @@ use crate::local_disk::{DiskBudget, LocalStaging};
 use crate::server::http::router;
 use crate::tests::git::{git, success};
 use crate::tests::server as fixtures;
+use crate::transfer_admission::{GIT_WAIT, INTERACTIVE_WAIT};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn git_negotiates_a_common_ancestor_before_pushing_a_diverged_branch() {
@@ -63,7 +64,7 @@ async fn discovery_stays_bounded_and_available_while_transfers_are_full() {
         held.push(
             server
                 .transfer_admission
-                .wait_for_capacity(&server.cancellation)
+                .wait_for_capacity(GIT_WAIT, &server.cancellation)
                 .await
                 .unwrap(),
         );
@@ -76,23 +77,28 @@ async fn discovery_stays_bounded_and_available_while_transfers_are_full() {
     assert!(refs.contains("ref: refs/heads/main\tHEAD"));
     assert!(refs.contains(&format!("{}\trefs/heads/main", commits[2])));
     success(path, &["push", "--dry-run", &url, "main"]).await;
-    let fetch = git(client.path(), &["clone", &url, "."]).await;
-    assert!(String::from_utf8_lossy(&fetch.stderr).contains("429"));
+    // Git reports a refusal at once, so its requests outwait those of a browser.
+    let patience = INTERACTIVE_WAIT + Duration::from_millis(500);
+    let clone = async { success(client.path(), &["clone", &url, "."]).await };
+    tokio::pin!(clone);
+    assert!(tokio::time::timeout(patience, &mut clone).await.is_err());
     let permits = server
         .git_discovery
         .try_acquire_many(server.git_discovery.available_permits() as u32)
         .unwrap();
-    let discovery = git(path, &["ls-remote", &url]).await;
-    assert!(String::from_utf8_lossy(&discovery.stderr).contains("429"));
-    let queued = super::acquire_slot(&server, &server.git_discovery);
-    tokio::pin!(queued);
-    assert!(futures_util::poll!(&mut queued).is_pending());
+    let discovery = async { success(path, &["ls-remote", &url]).await };
+    tokio::pin!(discovery);
+    assert!(
+        tokio::time::timeout(patience, &mut discovery)
+            .await
+            .is_err()
+    );
     drop(permits);
-    drop(queued.await.unwrap());
+    assert!(discovery.await.contains("refs/heads/main"));
     for permit in held {
         permit.release().await;
     }
-    success(client.path(), &["clone", &url, "."]).await;
+    clone.await;
     stop.cancel();
     http.await.unwrap();
     server.cancellation.cancel();

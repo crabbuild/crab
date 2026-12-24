@@ -33,6 +33,7 @@ use crate::{
     local_disk::StagingReservation,
     repository::{MaintenanceTrigger, Repository, commit_closures, settings},
     server::{Server, webhooks},
+    transfer_admission::TransferPermit,
 };
 
 pub(super) const TTL: Duration = Duration::from_secs(300);
@@ -219,6 +220,8 @@ struct ReceiveInput {
     native_repeat: Option<Box<NativeRepeat>>,
     route: Route,
     content: Option<crab_remote::prepare::PreparedContent>,
+    /// The push slot, unless the caller holds one.
+    slot: Option<TransferPermit>,
 }
 
 /// How a request may reach the repository. Another run of it can take another route.
@@ -328,6 +331,9 @@ pub(super) async fn run(
         let plan_id = native_repeat
             .as_ref()
             .map_or_else(|| Ok(original.clone()), |repeat| repeat.plan(&original))?;
+        // Each run takes a slot, since the previous one returned its slot before it
+        // waited for the log. No run holds one here, or runs could block each other.
+        let slot = server.acquire_push_slot(cancel).await?;
         match run_request(
             server,
             principal,
@@ -347,6 +353,7 @@ pub(super) async fn run(
                 native_repeat: native_repeat.take(),
                 route: route.clone(),
                 content: None,
+                slot: Some(slot),
             },
             cancel,
         )
@@ -446,6 +453,7 @@ pub(crate) async fn publish_existing_objects(
             native_repeat: None,
             route: Route::default(),
             content: None,
+            slot: None,
         },
         cancel,
     )
@@ -580,6 +588,7 @@ pub(super) async fn publish_pack(
             native_repeat: None,
             route: Route::default(),
             content: publication.content,
+            slot: None,
         },
         cancel,
     )
@@ -609,9 +618,10 @@ async fn run_request(
     key: &(String, String),
     staging: Arc<StagingReservation>,
     request: receive_wire::ReceiveRequest,
-    input: ReceiveInput,
+    mut input: ReceiveInput,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
+    let mut slot = input.slot.take();
     let entry = super::target(server, principal, key).ok_or(ReceiveError::NotFound)?;
     if matches!(&input.publication, Publication::IssueBranch(branch)
         if branch.request.branch.repository != entry.id
@@ -648,7 +658,7 @@ async fn run_request(
         && principal.import_grant().is_none()
         && entry.forked_from.is_none()
         && entry.organization.is_none();
-    let log = if pushed
+    let mut log = if pushed
         && may_use_log(server, principal, &entry)
         && let Route::Log { hold, .. } = &input.route
         && !input.defer_readiness
@@ -665,6 +675,9 @@ async fn run_request(
     } else {
         None
     };
+    if let Some(turn) = &mut log {
+        turn.slot = slot.take();
+    }
     let fence = if input.defer_readiness || log.is_some() {
         // The import grant writes an unpublished destination under its job
         // lease. Its Repository Cell is prepared after Git snapshot verification.
@@ -1763,6 +1776,8 @@ async fn publish_attempt(
             .await
     }
     .map_err(validate::map_error)?;
+    // Its files and indexes would stay for as long as the push waits for its commit.
+    drop(prepared);
     let plan = attempt.plan_id.as_deref();
     let outcome = if logged {
         Box::pin(async move {

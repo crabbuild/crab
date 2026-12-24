@@ -282,9 +282,17 @@ that sends nothing holds none. A body above 64 KiB takes a separate slot while
 it arrives. Fetch releases its slot after parsing and must take a transfer slot
 before planning.
 
-Push has its own slots and takes one before reading or staging the pack.
-Clones cannot use up the capacity for pushes. Each request waits up to two
-seconds for a slot, then returns HTTP 429.
+Push has its own slots, so clones cannot use up the capacity for pushes.
+
+| A push waits for | How long | And keeps it until |
+| --- | --- | --- |
+| A place among those in progress, eight per slot | 30 seconds | It ends |
+| A second place if its pack is above 1 MiB or of unknown size, two per slot | The same 30 seconds | It ends |
+| Disk space for its pack | 30 seconds each time that the pack outgrows it | It ends |
+| A slot, once the pack has arrived | As long as the whole push may take | It waits for its commit in the [push log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell) |
+
+A fetch waits up to 30 seconds for its slot. A request that waited too long fails with
+HTTP 429. Git reports that and does not try again.
 
 Slots belong to one server process, and taking one makes no storage request.
 Each process has 4 to 64 of each kind: half of its memory divided by 256 MiB.
@@ -714,8 +722,8 @@ for the owner and storage guarantees.
 | Publication lease lifetime | 5 minutes, renewed while owned work drains |
 
 Receive staging shares the Cell local-disk budget. A push that declares its size
-reserves that much. One that streams its body starts with 256 MiB and grows in
-steps of that size. Admission covers the received
+reserves that much. One that streams its body starts with 16 MiB. It doubles that
+as the body arrives, in steps of at most 256 MiB. Admission covers the received
 body and every simultaneously live quarantine, inflated-object, decoded-object,
 prepared-pack and index-sidecar file. File growth reserves capacity first;
 directory cleanup releases it after owned workers drain. Overwriting or renaming
@@ -723,7 +731,8 @@ an admitted file does not charge its bytes again.
 
 Temporary disk use can exceed the wire limit because these files overlap. A
 transfer that exceeds total staging capacity returns HTTP 413; temporary shared
-disk pressure returns HTTP 429. Those errors describe staging capacity rather
+disk pressure returns HTTP 429, for the body once it waited 30 seconds for space.
+Those errors describe staging capacity rather
 than the 8 GiB wire-body limit. Native receive reports them as HTTP failures,
 preserving malformed-pack rejection as a separate Git protocol result.
 
@@ -733,7 +742,7 @@ The server rejects the whole atomic batch for stale tips, namespace collisions, 
 
 The current symbolic HEAD cannot be deleted. Git reports `deletion is prohibited`. Protected names report `protected branch requires a pull request`.
 
-A disconnect or deadline signals cancellation. Owned workers retain their push slot and GC protection until cleanup finishes. Cancellation before the commit leaves refs unchanged.
+A disconnect or deadline signals cancellation. Owned workers count as pushes in progress and keep their GC protection until cleanup finishes. Cancellation before the commit leaves refs unchanged.
 
 Most pushes commit in the Repository Cell and reach object storage shortly
 after the reply. See [which pushes use the log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell).

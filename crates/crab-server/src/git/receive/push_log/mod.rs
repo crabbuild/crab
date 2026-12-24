@@ -65,6 +65,7 @@ use crate::{
         settings::{RefPolicy, assemble_ref_policy},
     },
     server::Server,
+    transfer_admission::TransferPermit,
 };
 use appends::{Appends, REF_BYTES};
 use worker::{IDLE, Installer, Worker};
@@ -88,10 +89,10 @@ const APPEND_ATTEMPTS: usize = 5;
 const QUICK_PREPARATION: Duration = Duration::from_millis(500);
 /// Git reads within `IDLE` that open a session. One clone makes two of them.
 const FREQUENT_READS: usize = 3;
-/// Longest time between listing refs and asking for their commits.
 /// How long listings and reads open no session after one of them failed to. A push still
 /// tries to.
 const EARLY_PAUSE: Duration = Duration::from_secs(10);
+/// Longest time between listing refs and asking for their commits.
 const LISTED: Duration = Duration::from_secs(30);
 /// Views that stay for clients in between. Each one names every ref.
 const LISTED_VIEWS: usize = 16;
@@ -139,9 +140,9 @@ pub(crate) struct PushLog {
     lfs_locks: RwLock<Option<LfsLocks>>,
     /// Times of the latest Git reads, oldest first.
     reads: Mutex<[Option<Instant>; FREQUENT_READS]>,
-    /// What pushes took away within [`LISTED`], oldest first.
     /// Held while a listing or a read opens a session. Tells when that failed last.
     early: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    /// What pushes took away within [`LISTED`], oldest first.
     replaced: Mutex<VecDeque<Replaced>>,
 }
 
@@ -501,8 +502,8 @@ impl PushLog {
             names: Mutex::default(),
             lfs_locks: RwLock::default(),
             reads: Mutex::default(),
-            replaced: Mutex::default(),
             early: Arc::default(),
+            replaced: Mutex::default(),
         })
     }
 
@@ -620,7 +621,6 @@ impl PushLog {
         epoch: u64,
         push: bool,
     ) {
-        let (log, repo) = (Arc::clone(self), Arc::clone(repo));
         // Every listing can ask for an opening. All but one would only wait for the
         // first, and each would repeat its requests if it fails.
         let Ok(mut failed) = Arc::clone(&self.early).try_lock_owned() else {
@@ -629,6 +629,7 @@ impl PushLog {
         if failed.is_some_and(|at| at.elapsed() < EARLY_PAUSE) {
             return;
         }
+        let (log, repo) = (Arc::clone(self), Arc::clone(repo));
         let opener = Arc::clone(server);
         server.receives.spawn(async move {
             let opened = async {
@@ -643,8 +644,8 @@ impl PushLog {
             if let Err(error) = &opened {
                 tracing::debug!(repository = %repo.id, %error, "Git push log stayed closed");
             }
-        });
             *failed = (!matches!(opened, Ok(true))).then(Instant::now);
+        });
     }
 
     /// Time of the latest Git read since the session was requested.
@@ -817,6 +818,7 @@ impl PushLog {
             is_repeated: tips.is_some(),
             tips,
             request,
+            slot: None,
             protection,
             _held: held,
         }))
@@ -1145,6 +1147,8 @@ pub(super) struct Turn {
     /// Whether an earlier run of the push lost the refs that it built on.
     is_repeated: bool,
     request: String,
+    /// The slot in which the push prepares its pack.
+    pub(super) slot: Option<TransferPermit>,
     protection: TaskTrackerToken,
     _held: Vec<OwnedMutexGuard<()>>,
 }
@@ -1330,6 +1334,9 @@ impl Turn {
             .edits()
             .iter()
             .any(|edit| edit.new_oid().is_none());
+        // The pack is prepared, and the push only waits from here on. A slow disk below
+        // the log must not keep others from preparing theirs.
+        self.slot = None;
         let mut refused = None;
         let mut alone = false;
         let mut granted = Some(granted);

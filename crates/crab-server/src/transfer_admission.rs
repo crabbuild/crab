@@ -18,7 +18,17 @@ pub(crate) const DATASET_PROJECTION_CAPACITY: usize = 8;
 const PROBE_RESOURCE_PREFIX: &str = "http-transfer-admission-probe";
 const PROBE_CAPACITY: usize = 16;
 const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long a browser or an API client waits for a slot. Its handler has a deadline.
 pub(crate) const INTERACTIVE_WAIT: Duration = Duration::from_secs(2);
+/// How long a Git client waits for one. Git reports a refusal and does not try again.
+/// Proxies commonly allow a minute of silence.
+pub(crate) const GIT_WAIT: Duration = Duration::from_secs(30);
+/// Pushes in progress for each push slot. All but those that prepare a pack only wait
+/// for their client, a slot or the push log, with at most a few MiB in memory.
+pub(crate) const PUSHES_PER_SLOT: usize = 8;
+/// Those of them whose pack is too large for memory. More would leave none of them
+/// enough disk space.
+pub(crate) const SPOOLED_PER_SLOT: usize = 2;
 const HANDOFF_WINDOW: Duration = Duration::from_secs(2);
 const HANDOFF_IDLE_GRACE: Duration = Duration::from_millis(150);
 
@@ -36,6 +46,8 @@ pub(crate) enum Error {
 pub(crate) struct TransferAdmission {
     pub(crate) local: Arc<Semaphore>,
     capacity: usize,
+    /// Held by the first of the transfers that [wait in line](Self::wait_in_line).
+    line: AsyncMutex<()>,
 }
 
 impl TransferAdmission {
@@ -43,6 +55,7 @@ impl TransferAdmission {
         Self {
             local: Arc::new(Semaphore::new(capacity)),
             capacity,
+            line: AsyncMutex::default(),
         }
     }
 
@@ -61,14 +74,36 @@ impl TransferAdmission {
 
     pub(crate) async fn wait_for_capacity(
         &self,
+        patience: Duration,
         cancellation: &CancellationToken,
     ) -> Result<TransferPermit, Error> {
         let permit = Arc::clone(&self.local).acquire_owned();
         tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(Error::Cancelled),
-            permit = tokio::time::timeout(INTERACTIVE_WAIT, permit) => permit
+            permit = tokio::time::timeout(patience, permit) => permit
                 .map_err(|_| Error::Busy)?
+                .map(TransferPermit::local)
+                .map_err(|_| Error::Cancelled),
+        }
+    }
+
+    /// Wait for a slot however long that takes, behind the others that do so.
+    ///
+    /// Slots go to transfers in the order in which they ask. Only the first in this
+    /// line asks, so a long line does not hold up one that can wait only briefly.
+    pub(crate) async fn wait_in_line(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<TransferPermit, Error> {
+        let permit = async {
+            let _first = self.line.lock().await;
+            Arc::clone(&self.local).acquire_owned().await
+        };
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(Error::Cancelled),
+            permit = permit => permit
                 .map(TransferPermit::local)
                 .map_err(|_| Error::Cancelled),
         }

@@ -269,16 +269,16 @@ pub(crate) async fn upload_pack(
     upload_pack_read(server, entry, headers, request, None).await
 }
 
-/// Wait a moment for one of `slots`, since a burst of clones can fill them all.
+/// Wait for one of `slots`, since a burst of clones can fill them all.
 async fn acquire_slot<'a>(
     server: &Server,
     slots: &'a Semaphore,
 ) -> Result<SemaphorePermit<'a>, crate::transfer_admission::Error> {
-    use crate::transfer_admission::{Error, INTERACTIVE_WAIT};
+    use crate::transfer_admission::{Error, GIT_WAIT};
     tokio::select! {
         biased;
         () = server.cancellation.cancelled() => Err(Error::Cancelled),
-        permit = tokio::time::timeout(INTERACTIVE_WAIT, slots.acquire()) => {
+        permit = tokio::time::timeout(GIT_WAIT, slots.acquire()) => {
             permit.map_err(|_| Error::Busy)?.map_err(|_| Error::Cancelled)
         }
     }

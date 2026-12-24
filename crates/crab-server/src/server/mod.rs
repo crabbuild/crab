@@ -10,7 +10,10 @@ use crate::{
         LISTED_REFS, Repository,
         catalog::{RepositoryIndex, RepositorySet},
     },
-    transfer_admission::{ProjectionAdmission, TransferAdmission},
+    transfer_admission::{
+        GIT_WAIT, INTERACTIVE_WAIT, PUSHES_PER_SLOT, ProjectionAdmission, SPOOLED_PER_SLOT,
+        TransferAdmission, TransferPermit,
+    },
 };
 use axum::serve::ListenerExt as _;
 use capacity::CellCapacityReport;
@@ -84,6 +87,12 @@ impl NativeDomain for cellar::sdk::HostServices {
     }
 }
 
+/// Counts a push among those in progress until it drops.
+pub(crate) struct PushPlace {
+    _push: TransferPermit,
+    _spool: Option<TransferPermit>,
+}
+
 pub(crate) struct Server {
     pub(crate) repositories: RepositorySet,
     pub(crate) runtime: Arc<RemoteGitRuntime>,
@@ -106,7 +115,14 @@ pub(crate) struct Server {
     pub(crate) git_discovery: Semaphore,
     /// Bounds the large fetch requests that are still arriving.
     pub(crate) git_bodies: Semaphore,
+    /// Refs that stay in memory for the fetches after their listings.
+    pub(crate) listed_refs: Arc<Semaphore>,
     pub(crate) transfer_admission: TransferAdmission,
+    /// Bounds the pushes from their first byte to their report.
+    pub(crate) push_admission: TransferAdmission,
+    /// Bounds those whose pack is on disk.
+    pub(crate) spool_admission: TransferAdmission,
+    /// Bounds those that prepare a pack, and the publications of other requests.
     pub(crate) receive_admission: TransferAdmission,
     pub(crate) leaf_memory: LeafMemory,
     pub(crate) dataset_projections: ProjectionAdmission,
@@ -115,8 +131,6 @@ pub(crate) struct Server {
     pub(crate) local_staging: crate::local_disk::LocalStaging,
     pub(crate) clones: Arc<Clones>,
     #[cfg(feature = "provider-cdn")]
-    /// Refs that stay in memory for the fetches after their listings.
-    pub(crate) listed_refs: Arc<Semaphore>,
     pub(crate) lfs_read_cache: Option<crab_cache_store::lfs::LfsPayloadCache>,
     pub(crate) content_retention: crab_coordination::read_retention_runtime::ReadRetentionSession,
     pub(crate) app_admission: Semaphore,
@@ -199,7 +213,10 @@ impl Server {
             ),
             git_discovery: Semaphore::new(transfers),
             git_bodies: Semaphore::new(transfers),
+            listed_refs: Arc::new(Semaphore::new(LISTED_REFS)),
             transfer_admission: TransferAdmission::new(transfers),
+            push_admission: TransferAdmission::new(transfers * PUSHES_PER_SLOT),
+            spool_admission: TransferAdmission::new(transfers * SPOOLED_PER_SLOT),
             receive_admission: TransferAdmission::new(transfers),
             leaf_memory: LeafMemory::new(capacity::for_test().leaf_memory_bytes()),
             local_staging,
@@ -213,7 +230,6 @@ impl Server {
             lfs_transfers: None,
             xet_uploads: Default::default(),
             receives: tokio_util::task::TaskTracker::new(),
-            listed_refs: Arc::new(Semaphore::new(LISTED_REFS)),
             auth: None,
             s3: None,
             iceberg,
@@ -471,13 +487,59 @@ impl Server {
     > {
         let result = self
             .transfer_admission
-            .wait_for_capacity(cancellation)
+            .wait_for_capacity(GIT_WAIT, cancellation)
             .await;
         self.observe_transfer_admission(&result);
         result
     }
 
+    /// Admit a push before its pack arrives. It takes a slot once it can use one.
+    /// A `spooled` pack is too large for memory.
+    pub(crate) async fn admit_push(
+        &self,
+        spooled: bool,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<PushPlace, crate::transfer_admission::Error> {
+        let deadline = tokio::time::Instant::now() + GIT_WAIT;
+        let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        let result = async {
+            // This wait must not take a place from pushes that fit into memory.
+            let spool = if spooled {
+                let spool = self.spool_admission.wait_for_capacity(left(), cancellation);
+                Some(spool.await?)
+            } else {
+                None
+            };
+            let push = self.push_admission.wait_for_capacity(left(), cancellation);
+            Ok(PushPlace {
+                _push: push.await?,
+                _spool: spool,
+            })
+        }
+        .await;
+        self.observe_transfer_admission(&result);
+        result
+    }
+
+    /// Take a slot for a push whose pack has arrived.
+    ///
+    /// This has no limit of its own. The client would have to send its pack again, and
+    /// it hears from the server while it waits.
+    pub(crate) async fn acquire_push_slot(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        crate::transfer_admission::TransferPermit,
+        crate::transfer_admission::Error,
+    > {
+        let result = self.receive_admission.wait_in_line(cancellation).await;
+        self.observe_transfer_admission(&result);
+        result
+    }
+
     /// Pushes have their own slots, so that a burst of clones cannot reject them.
+    ///
+    /// Take one before any lock or lease that a publication holds.
     pub(crate) async fn acquire_receive(
         &self,
         cancellation: &CancellationToken,
@@ -485,7 +547,10 @@ impl Server {
         crate::transfer_admission::TransferPermit,
         crate::transfer_admission::Error,
     > {
-        let result = self.receive_admission.wait_for_capacity(cancellation).await;
+        let result = self
+            .receive_admission
+            .wait_for_capacity(INTERACTIVE_WAIT, cancellation)
+            .await;
         self.observe_transfer_admission(&result);
         result
     }
@@ -505,12 +570,9 @@ impl Server {
         result
     }
 
-    fn observe_transfer_admission(
+    fn observe_transfer_admission<T>(
         &self,
-        result: &std::result::Result<
-            crate::transfer_admission::TransferPermit,
-            crate::transfer_admission::Error,
-        >,
+        result: &std::result::Result<T, crate::transfer_admission::Error>,
     ) {
         match result {
             Err(crate::transfer_admission::Error::Busy) => {
@@ -817,7 +879,10 @@ pub async fn serve(config: Config) -> Result<()> {
         dataset_requests: Semaphore::new(DATASET_REQUEST_CAPACITY),
         git_discovery: Semaphore::new(transfers),
         git_bodies: Semaphore::new(transfers),
+        listed_refs: Arc::new(Semaphore::new(LISTED_REFS)),
         transfer_admission: TransferAdmission::new(transfers),
+        push_admission: TransferAdmission::new(transfers * PUSHES_PER_SLOT),
+        spool_admission: TransferAdmission::new(transfers * SPOOLED_PER_SLOT),
         receive_admission: TransferAdmission::new(transfers),
         leaf_memory: LeafMemory::new(capacity.leaf_memory_bytes()),
         dataset_projections,
@@ -879,7 +944,6 @@ pub async fn serve(config: Config) -> Result<()> {
         )))
     });
     let mut s3_gateway_ended = false;
-        listed_refs: Arc::new(Semaphore::new(LISTED_REFS)),
     let mut s3: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;
     let mut s3_ended = false;
     let mut huggingface: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;

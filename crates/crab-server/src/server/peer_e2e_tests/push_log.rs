@@ -1586,7 +1586,8 @@ async fn pushes_that_arrive_together_share_one_append() {
     commit(&path, "second").await;
     success(&path, &["push", &remote, "main"]).await;
     let server = host.server.as_ref().unwrap();
-    let count = server.receive_admission.local_capacity();
+    // A push returns its slot before it waits for the log.
+    let count = 3 * server.receive_admission.local_capacity();
     let mut tips = BTreeMap::new();
     for number in 0..count {
         let branch = format!("topic-{number}");
@@ -1657,7 +1658,6 @@ async fn asking_for_the_refs_to_push_to_opens_the_log() {
     host.stop(ShutdownMode::Preserve).await;
 }
 
-/// Only a first branch that becomes the default one also changes the root.
 /// Each listing would otherwise repeat an opening that fails, one after another.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_opening_is_not_repeated_by_the_next_listing() {
@@ -1680,6 +1680,7 @@ async fn a_failed_opening_is_not_repeated_by_the_next_listing() {
     host.stop(ShutdownMode::Preserve).await;
 }
 
+/// Only a first branch that becomes the default one also changes the root.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_push_to_the_default_branch_leaves_its_ref_to_the_worker() {
     let fleet = Fleet::new();

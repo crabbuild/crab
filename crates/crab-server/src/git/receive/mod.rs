@@ -23,6 +23,7 @@ use crate::{
     cells::repository::suggestions::SuggestionVersion,
     repository::Repository,
     server::{Server, webhooks},
+    transfer_admission::GIT_WAIT,
 };
 
 pub(crate) mod batch;
@@ -46,9 +47,12 @@ const MAX_BUFFERED_BODY: u64 = 1024 * 1024;
 /// Pack framing and per-object headers above a generated pack's object bytes.
 const GENERATED_PACK_OVERHEAD: u64 = 1024 * 1024;
 pub(crate) const IMPORT_RECEIVE_INITIAL_RESERVATION: u64 = 64 * 1024 * 1024;
+/// First disk reservation of a push that does not declare its size. It doubles while the
+/// body arrives, so that many unfinished uploads cannot use up the disk budget.
+const STREAMED_RESERVATION: u64 = 16 * 1024 * 1024;
 pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(30 * 60);
 /// Longest pause within the body of a push. A client that stopped sending must not
-/// keep the slot and the disk space that other pushes need.
+/// keep the place and the disk space that other pushes need.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const MAX_POINTER_DEPENDENCIES: usize = 1024;
 pub(crate) const READ_ONLY_MIRROR: &str =
@@ -762,8 +766,11 @@ pub(crate) async fn receive(
     }
     check_cancelled(&server.cancellation)?;
     let internal_import = principal.import_grant().is_some();
+    // Git declares the length of a small push. A streamed one can be any size.
+    let declared = http_body::Body::size_hint(request.body()).exact();
+    let spooled = declared.is_none_or(|size| size > MAX_BUFFERED_BODY);
     let cancel = server.cancellation.child_token();
-    let permit = server.acquire_receive(&cancel).await?;
+    let place = server.admit_push(spooled, &cancel).await?;
     let guard = cancel.clone().drop_guard();
     let worker_cancel = cancel.clone();
     let worker_server = Arc::clone(&server);
@@ -777,22 +784,20 @@ pub(crate) async fn receive(
     // The tracker owns the worker even if the HTTP response future disappears.
     // Shutdown cancels and drains it before closing remote readers.
     let worker = async move {
-        let permit = permit;
+        let place = place;
         let work = async {
-            // Git declares the length of a small push. A streamed one can be any size.
-            let declared = http_body::Body::size_hint(request.body()).exact();
             let mut reserved = match declared {
                 Some(size) if size > MAX_BODY => return Err(ReceiveError::TooLarge),
                 Some(size) => size,
                 None if internal_import => IMPORT_RECEIVE_INITIAL_RESERVATION,
-                None => crate::local_disk::RESERVATION_GROWTH,
+                None => STREAMED_RESERVATION,
             };
             let reservation = worker_server
-                .reserve_staging(&entry, reserved, &worker_cancel)
+                .reserve_staging(&entry, reserved, GIT_WAIT, &worker_cancel)
                 .await?;
             let mut buffer = Vec::new();
             let mut file = None;
-            if declared.is_none_or(|size| size > MAX_BUFFERED_BODY) {
+            if spooled {
                 let (created, path) = worker_server.local_staging.file().await?.into_parts();
                 file = Some((tokio::fs::File::from_std(created), path));
             }
@@ -807,9 +812,11 @@ pub(crate) async fn receive(
                     .ok_or(ReceiveError::TooLarge)?;
                 if size > reserved {
                     reserved = size
-                        .saturating_add(crate::local_disk::RESERVATION_GROWTH)
+                        .saturating_add(size.min(crate::local_disk::RESERVATION_GROWTH))
                         .min(MAX_BODY);
-                    worker_server.resize_upload(&reservation, reserved).await?;
+                    worker_server
+                        .resize_upload(&reservation, reserved, &worker_cancel)
+                        .await?;
                 }
                 body_hasher.update(&chunk);
                 match &mut file {
@@ -824,7 +831,9 @@ pub(crate) async fn receive(
                 }
                 None => publish::Body::Memory(buffer.into()),
             };
-            worker_server.resize_upload(&reservation, size).await?;
+            worker_server
+                .resize_upload(&reservation, size, &worker_cancel)
+                .await?;
             tracing::info!(
                 phase = "body",
                 bytes = size,
@@ -858,8 +867,8 @@ pub(crate) async fn receive(
             }
             report => report,
         };
-        // Free the slot before the client can send its next push.
-        drop(permit);
+        // Free the place before the client can send its next push.
+        drop(place);
         // The reply may have started before this push committed, or its client
         // may be gone, so no response can wake the webhook sender for it.
         if completed.is_ok() {

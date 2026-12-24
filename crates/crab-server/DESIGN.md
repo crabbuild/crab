@@ -443,8 +443,8 @@ The HTTP worker owns the request after admission. A disconnected handler cannot 
 
 | Stage | Work in order |
 | --- | --- |
-| Admit | Validate Host, repository, token and content headers. Take one of the process's push slots. |
-| Read | Spool up to 8 GiB to a private file. Parse shallow lines, ref commands and capabilities. |
+| Admit | Validate Host, repository, token and content headers. Count the push among those in progress. |
+| Read | Spool up to 8 GiB to a private file. Parse shallow lines, ref commands and capabilities. Take one of the process's push slots. |
 | Protect | Join the repository's push log, or take sorted ref leases and both GC fences. Open one snapshot. Check branch protection and ref policy. |
 | Validate | Quarantine the pack, resolve thin bases and check graph, refs, pointers and visibility. |
 | Prepare | Build a self-contained pack and index sidecars. Prove dependencies and upload immutable artifacts. |
@@ -457,12 +457,28 @@ belong to one process.
 
 | Slots | Used by | Count per process |
 | --- | --- | --- |
-| Push | Git receive, browser merges and file edits, ref changes, fork sync | 4 to 64: half of the process memory divided by 256 MiB |
+| Push | Git receive while it prepares a pack, browser merges and file edits, ref changes, fork sync | 4 to 64: half of the process memory divided by 256 MiB |
 | Transfer | Git fetch, LFS, archives, release assets, attachments | The same number again |
 
-Separate slots keep a burst of clones from rejecting pushes. A fetch gives its
-slot back once its pack is complete on local disk, so a slow client holds disk
-space and not a slot. A request can wait two seconds for a slot.
+Separate slots keep a burst of clones from rejecting pushes. A push takes its
+slot once its pack has arrived, and returns it before it waits for the push log.
+So neither a slow upload nor a slow disk below the log keeps other pushes from
+preparing theirs. A direct publication keeps its slot until it ends, and a push
+waits with its slot for another one that changes the same ref.
+
+A process takes eight pushes per slot at a time. Two of them can have a pack
+that is too large for memory, so that there is disk space for each.
+
+A fetch gives its slot back once its pack is complete on local disk, so a slow
+client holds disk space and not a slot.
+
+A request of a Git client waits up to 30 seconds, because Git reports a refusal
+and does not try again. A push whose pack has arrived waits for its slot without
+a limit of its own, since the client would have to send the pack again.
+
+Browser merges, file edits and ref changes wait two seconds for a slot. Only the
+first of the waiting pushes asks for one, so a long line of them does not make
+these requests fail.
 
 A response pack takes [disk space](../crab-remote-git/src/pack_space.rs) before
 its files are written. All responses share three quarters of the
@@ -542,7 +558,7 @@ The HTTP boundary performs these checks before publication:
 - Principal and scoped token can write, otherwise HTTP 403
 - Content type is `application/x-git-receive-pack-request`
 - Content encoding is absent or `identity`
-- One push slot is available, otherwise HTTP 429
+- The process can take another push within 30 seconds, otherwise HTTP 429
 - Body remains within 8 GiB and the 30-minute cooperative budget
 
 The request can contain bounded `shallow <oid>` declarations before its first ref command. They describe the client but do not prove server connectivity. Every omitted parent must still resolve from committed remote visibility.

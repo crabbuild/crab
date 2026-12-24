@@ -6,17 +6,19 @@ use std::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use futures_util::FutureExt;
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::git::clones::Clones;
+use crate::{git::clones::Clones, transfer_admission::GIT_WAIT};
 
 #[cfg(test)]
 const MIB: u64 = 1024 * 1024;
 pub(crate) const RESERVATION_GROWTH: u64 = 256 * 1024 * 1024;
+const SPACE_POLL: Duration = Duration::from_millis(100);
 /// A file that the process of a session keeps locked.
 const OWNER: &str = "owner.lock";
 
@@ -286,6 +288,28 @@ impl LocalStaging {
             Ok(disk)
         })?;
         Ok(StagingReservation { disk, upload: None })
+    }
+
+    /// Repeat `take` while the disk is busy, for as long as `patience`.
+    ///
+    /// Other work returns its space without notice.
+    async fn wait_for_space<T>(
+        &self,
+        patience: Duration,
+        cancellation: &CancellationToken,
+        take: impl Fn() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let deadline = Instant::now() + patience;
+        loop {
+            match take() {
+                Err(Error::Busy(_)) if Instant::now() < deadline => {}
+                taken => return taken,
+            }
+            tokio::select! {
+                () = cancellation.cancelled() => return Err(Error::Cancelled),
+                () = tokio::time::sleep(SPACE_POLL) => {}
+            }
+        }
     }
 
     /// Check that the disk can take every admitted byte and keep the node's reserve.
@@ -642,10 +666,13 @@ impl crate::server::Server {
         &self,
         repository: &crate::repository::Repository,
         bytes: u64,
+        patience: Duration,
         cancel: &CancellationToken,
     ) -> Result<StagingReservation, Error> {
         let upload = self.reserve_upload(repository, bytes.max(1)).await?;
-        let mut reservation = self.local_staging.reserve(bytes, cancel)?;
+        let staging = &self.local_staging;
+        let reserve = || staging.reserve(bytes, cancel);
+        let mut reservation = staging.wait_for_space(patience, cancel, reserve).await?;
         reservation.upload = upload;
         Ok(reservation)
     }
@@ -656,19 +683,23 @@ impl crate::server::Server {
         bytes: u64,
         cancel: &CancellationToken,
     ) -> Result<StagingDirectory, Error> {
-        let reservation = self.reserve_staging(repository, bytes, cancel).await?;
-        self.local_staging.open(reservation, cancel).await
+        let reservation = self.reserve_staging(repository, bytes, Duration::ZERO, cancel);
+        self.local_staging.open(reservation.await?, cancel).await
     }
 
+    /// Reserve `bytes` in total for a push that is still arriving.
     pub(crate) async fn resize_upload(
         &self,
         reservation: &StagingReservation,
         bytes: u64,
+        cancel: &CancellationToken,
     ) -> Result<(), Error> {
         if let Some(upload) = &reservation.upload {
             upload.resize(bytes.max(1)).await?;
         }
-        self.local_staging.resize(reservation, bytes)
+        let staging = &self.local_staging;
+        let resize = || staging.resize(reservation, bytes);
+        staging.wait_for_space(GIT_WAIT, cancel, resize).await
     }
 }
 
