@@ -85,8 +85,9 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
         "amd64"
     };
     let files = crate::tests::tls::IdentityFiles::generate();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = port.local_addr().unwrap().port();
+    // The listener has to be gone before the server binds this port.
+    let free = std::net::TcpListener::bind("0.0.0.0:0").map(|l| l.local_addr());
+    let port = free.unwrap().unwrap().port();
     let _server = Command::new("openssl")
         .args(["s_server", "-quiet", "-www", "-accept", &port.to_string()])
         .arg("-cert")

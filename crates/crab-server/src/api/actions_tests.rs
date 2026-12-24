@@ -1891,6 +1891,10 @@ jobs:
             .await
             .unwrap();
     };
+    let mut receive = async || {
+        let next = tokio::time::timeout(Duration::from_secs(20), work.recv());
+        next.await.unwrap().unwrap()
+    };
     let change_state = async |number: u64, version: u64, state: &str| {
         let url = format!("/api/repos/team/private/pulls/{number}");
         h.write(
@@ -1922,10 +1926,7 @@ jobs:
         }
         commit(branch).await;
         open(branch).await;
-        let next = tokio::time::timeout(Duration::from_secs(20), work.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let next = receive().await;
         let Work::Pull(ref pending) = next else {
             panic!("missing pull work")
         };
@@ -1938,12 +1939,16 @@ jobs:
         }
         deliver(next).await;
         if branch == "stale" {
-            let newer = tokio::time::timeout(Duration::from_secs(20), work.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let newer = receive().await;
             assert!(matches!(&newer,Work::Pull(p) if p.origin.activity.name()=="synchronize"));
             deliver(newer).await;
+        }
+        // Planning needs the published merge. The next alarm removes a merge
+        // that no run tests.
+        if branch != "conflict" {
+            let unused = receive().await;
+            assert!(matches!(unused, Work::RemoveRoot(_)), "{branch}");
+            deliver(unused).await;
         }
         change_state(index as u64 + 1, 1, "closed").await;
         let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
@@ -1955,17 +1960,13 @@ jobs:
         .unwrap();
         assert!(remaining.is_none(), "reservation left for {branch}");
         assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]), "{branch}");
-        assert!(kept_commits(&repo).await.is_empty());
+        assert!(kept_commits(&repo).await.is_empty(), "{branch}");
     }
     git::success(path, &["switch", "-c", "feature", &root]).await;
     std::fs::write(path.join("proposal"), "head").unwrap();
     let head = commit("feature").await;
     open("feature").await;
-    let first = tokio::time::timeout(Duration::from_secs(20), work.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let Work::Pull(first) = first else {
+    let Work::Pull(first) = receive().await else {
         panic!("missing pull work")
     };
     assert_eq!(first.origin.head_oid, head);
