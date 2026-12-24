@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 ///
 /// Every replica must use the same limit, because a revocation waits for it.
 const CHECK_REUSE: Duration = Duration::from_secs(2);
+const CHECK_ATTEMPTS: usize = 3;
 
 /// Wait until no replica can still rely on a check that preceded a revocation.
 ///
@@ -28,6 +29,24 @@ pub(super) async fn revocation_settled() {
 /// Whether a request may rely on a check that `started` before its first read.
 pub(super) fn is_current(started: Instant) -> bool {
     started.elapsed() < CHECK_REUSE
+}
+
+/// Repeat a `check` that passed until it did so in time.
+///
+/// Slow storage can stretch one beyond the report of a revocation that its first reads
+/// missed. A refusal stands, because what ends a credential never reverts.
+pub(super) async fn in_time<T, F>(check: impl Fn() -> F) -> Result<Option<T>, AuthError>
+where
+    F: Future<Output = Result<Option<T>, AuthError>>,
+{
+    for _ in 0..CHECK_ATTEMPTS {
+        let started = Instant::now();
+        let passed = check().await?;
+        if passed.is_none() || is_current(started) {
+            return Ok(passed);
+        }
+    }
+    Err(AuthError::Busy)
 }
 
 /// A credential that passed its durable checks.
@@ -215,7 +234,11 @@ impl AuthState {
             if registered {
                 state.pending_checks.lock().await.remove(&session_key);
             }
-            state.verify_session(session_key, cached_paths).await
+            let verify = || async {
+                let session = state.verify_session(session_key, cached_paths.as_ref());
+                Ok(session.await)
+            };
+            in_time(verify).await.ok().flatten()
         }
         .boxed()
         .shared();
@@ -229,14 +252,11 @@ impl AuthState {
     async fn verify_session(
         &self,
         session_key: Key,
-        cached_paths: Option<(ObjectPath, ObjectPath)>,
+        cached_paths: Option<&(ObjectPath, ObjectPath)>,
     ) -> Option<Arc<VerifiedSession>> {
         let session_path = self.path("sessions", &session_key);
         let record = self.store.get_with_etag_bounded(&session_path, 64 * 1024);
-        let cached = async {
-            let paths = cached_paths.as_ref()?;
-            self.read_session_authority(paths).await
-        };
+        let cached = async { self.read_session_authority(cached_paths?).await };
         // Cached addresses only overlap I/O. The current record selects the
         // session marker and account revision before any grant is admitted.
         let (record, cached) = tokio::join!(record, cached);
@@ -251,7 +271,7 @@ impl AuthState {
         }
         let identity = &record.identity;
         let paths = self.session_authority_paths(&identity.issuer, &identity.subject, &session_key);
-        let (marker, account) = if cached_paths.as_ref() == Some(&paths) {
+        let (marker, account) = if cached_paths == Some(&paths) {
             cached?
         } else {
             self.read_session_authority(&paths).await?

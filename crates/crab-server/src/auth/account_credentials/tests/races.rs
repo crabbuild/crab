@@ -390,6 +390,81 @@ async fn a_repeated_check_makes_all_its_reads_at_once() {
     h.close().await;
 }
 
+/// A slow read must not let a check pass that missed the revocation with its others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_does_not_pass_after_the_report_of_a_revocation() {
+    let store = Arc::new(DelayedAuth::default());
+    let shared = crab_storage::Store::new(store.clone());
+    let h = Harness::with_ci_key_store("credential-slow-check", shared).await;
+    let session = actor(&h, &h.login().await).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let authority::Creation::Issued(issued) = auth
+        .issue_credential(&session.identity, &session, input(&session), material)
+        .await
+        .unwrap()
+    else {
+        panic!("not issued")
+    };
+    let id = issued.summary.id;
+    let check = || auth.live_credential(Family::PersonalToken, id);
+    assert!(check().await.unwrap().is_some());
+    let (preparation, resume) = pause_read(&store, auth.credential_preparation_path());
+    let (credential, ()) = tokio::join!(check(), async {
+        entered(preparation).await;
+        auth.state
+            .revoke_credential(
+                &authority::identity_key(&session.identity),
+                Family::PersonalToken,
+                id,
+                Initiator::CredentialMaintenance,
+                audit::CredentialRevocation::AccountChanged,
+            )
+            .await
+            .unwrap();
+        revocation_settled().await;
+        resume.send(()).unwrap();
+    });
+    assert!(credential.unwrap().is_none());
+    h.close().await;
+}
+
+/// Its client may keep on trying.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_credential_costs_two_reads_once_the_process_knows_that() {
+    let (reads, count) = tokio::sync::watch::channel(0);
+    let store = crab_storage::Store::new(Arc::new(DelayedAuth::default()))
+        .with_read_request_observer(Arc::new(move |_| reads.send_modify(|reads| *reads += 1)));
+    let h = Harness::with_ci_key_store("credential-revoked-reads", store).await;
+    let session = actor(&h, &h.login().await).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let authority::Creation::Issued(issued) = auth
+        .issue_credential(&session.identity, &session, input(&session), material)
+        .await
+        .unwrap()
+    else {
+        panic!("not issued")
+    };
+    let id = issued.summary.id;
+    let check = || auth.live_credential(Family::PersonalToken, id);
+    assert!(check().await.unwrap().is_some());
+    auth.state
+        .revoke_credential(
+            &authority::identity_key(&session.identity),
+            Family::PersonalToken,
+            id,
+            Initiator::CredentialMaintenance,
+            audit::CredentialRevocation::AccountChanged,
+        )
+        .await
+        .unwrap();
+    assert!(check().await.unwrap().is_none());
+    let before = *count.borrow();
+    assert!(check().await.unwrap().is_none());
+    // Preparation and primary.
+    assert_eq!(*count.borrow(), before + 2);
+    h.close().await;
+}
+
 /// Preparation after an upgrade can still end a credential.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_process_reads_a_credential_only_after_its_preparation() {

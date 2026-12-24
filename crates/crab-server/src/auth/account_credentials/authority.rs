@@ -42,6 +42,14 @@ impl Authentication {
         family: Family,
         id: Uuid,
     ) -> Result<Option<LiveCredential>, AuthError> {
+        in_time(|| self.read_live_credential(family, id)).await
+    }
+
+    async fn read_live_credential(
+        &self,
+        family: Family,
+        id: Uuid,
+    ) -> Result<Option<LiveCredential>, AuthError> {
         let prepared = self.require_credential_preparation();
         let credential = self.state.live_credential(self.issuer(), family, id);
         if !self.state.credentials_prepared.load(Ordering::Acquire) {
@@ -740,12 +748,14 @@ impl AuthState {
                     .await,
             )
         });
-        let Some((primary, _)) = primary? else {
+        let primary = primary?.map(|(primary, _)| primary).filter(|primary| {
+            primary.phase == CredentialRequestState::Active && primary.target.issuer == issuer
+        });
+        let Some(primary) = primary else {
+            // It never returns, and later attempts then read its primary only.
+            self.known_credentials.lock().await.remove(&(family, id));
             return Ok(None);
         };
-        if primary.phase != CredentialRequestState::Active || primary.target.issuer != issuer {
-            return Ok(None);
-        }
         let known = known.filter(|known| {
             known.target == primary.target && primary.material_digest == Some(known.material_digest)
         });
