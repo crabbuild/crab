@@ -539,6 +539,10 @@ Runtime outputs remain unknown until their producer settles.
   and sh defaults, job outputs and direct reusable workflow output links.
   A call cannot regain contents read access withheld by its caller.
   The stored job records its effective `contents_read` and `continue_on_error`.
+- The `with` values of a local reusable workflow can use job outputs and the
+  values of the run. The called jobs wait for them. The run ends as an
+  invalid workflow if such a value does not have the declared type. Use
+  `fromJSON` to turn an output into a number or a boolean.
 - After expansion, use `strategy.job-index`, `job-total`, `max-parallel`
   and `fail-fast` under the `strategy` context. Step expressions can refer
   to `env` entries, runner properties, `job.status` and `hashFiles`.

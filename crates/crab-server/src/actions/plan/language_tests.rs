@@ -349,26 +349,145 @@ fn diagnostic_tracks_the_actual_mapping_not_script_or_comment_text() {
     }
 }
 
+// Plans `ci.yml` beside the workflows that it calls.
+fn calling(files: &[(&str, &str)]) -> Result<Plan, Diagnostic> {
+    let path = |name: &str| format!(".github/workflows/{name}.yml");
+    let discovery = Discovery {
+        diagnostic: None,
+        workflows: files
+            .iter()
+            .map(|(name, source)| super::super::Workflow {
+                path: path(name),
+                oid: "a".repeat(40),
+                diagnostic: None,
+                source: Some((*source).into()),
+            })
+            .collect(),
+    };
+    manual(&discovery, &path("ci"), Fields::new(), "refs/heads/main")
+}
+
+const CALLER: &str = r#"on: workflow_dispatch
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.a.outputs.name }}
+      count: ${{ steps.a.outputs.count }}
+    steps: [{id: a, run: ./prepare}]
+  call:
+    needs: prepare
+    strategy: {matrix: {side: [left, right]}}
+    uses: ./.github/workflows/child.yml
+    with:
+      name: ${{ needs.prepare.outputs.name }}-${{ matrix.side }}
+      count: ${{ fromJSON(needs.prepare.outputs.count) }}
+      commit: ${{ github.sha }}
+"#;
+const CHILD: &str = r#"on:
+  workflow_call:
+    inputs:
+      name: {type: string, required: true}
+      count: {type: number, required: true}
+      commit: {type: string, required: true}
+jobs:
+  greet:
+    if: inputs.count > 1
+    runs-on: ubuntu-latest
+    steps: [{run: "greet ${{ inputs.name }} ${{ inputs.commit }}"}]
+  nested:
+    uses: ./.github/workflows/inner.yml
+    with: {text: "${{ inputs.name }}!"}
+"#;
+const INNER: &str = r#"on:
+  workflow_call:
+    inputs: {text: {type: string, required: true}}
+jobs:
+  print:
+    runs-on: ubuntu-latest
+    steps: [{run: "print ${{ inputs.text }}"}]
+"#;
+
+#[test]
+fn a_called_workflow_receives_the_outputs_of_earlier_jobs() {
+    let plan = calling(&[("ci", CALLER), ("child", CHILD), ("inner", INNER)]).unwrap();
+    let ids: Vec<_> = plan.jobs.iter().map(|job| job.id.as_str()).collect();
+    let [left, right] = ["call[0]", "call[1]"];
+    let jobs = [left, right].map(|leg| {
+        [
+            format!("{leg}/greet[0]"),
+            format!("{leg}/nested[0]/print[0]"),
+        ]
+    });
+    assert_eq!(ids[0], "prepare[0]");
+    assert_eq!(ids[1..], jobs.concat());
+    let states: Vec<_> = plan.jobs.iter().map(|job| job.state.as_str()).collect();
+    assert_eq!(
+        states,
+        ["queued", "blocked", "blocked", "blocked", "blocked"]
+    );
+
+    let mut plan: Plan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    let run = admitted("push", "main");
+    plan.bind(&run);
+    let prepared = |failed: bool, name: &str, count: &str| {
+        let outputs = [("name", name), ("count", count)];
+        let outputs = outputs.map(|(key, value)| (key.to_owned(), Value::from(value)));
+        let outcome = Outcome {
+            failed,
+            outputs: Fields::from_iter(outputs),
+        };
+        BTreeMap::from([(0, Change::Completed(outcome))])
+    };
+    let changes = prepared(false, "crab", "2");
+    assert_eq!(
+        plan.schedule(&changes).unwrap(),
+        ["success", "queued", "queued", "queued", "queued"]
+    );
+    let command = |job| {
+        let step = plan.prepare_step(&changes, job, 0, &Observation::default());
+        step.unwrap().step.unwrap()["run"].clone()
+    };
+    assert_eq!(command(1), format!("greet crab-left {}", run.commit));
+    assert_eq!(command(4), "print crab-right!");
+    assert_eq!(
+        plan.schedule(&prepared(false, "crab", "1")).unwrap(),
+        ["success", "skipped", "queued", "skipped", "queued"]
+    );
+    // A call that does not run never reads outputs that its dependency lacks.
+    assert_eq!(
+        plan.schedule(&prepared(true, "", "")).unwrap(),
+        ["failure", "skipped", "skipped", "skipped", "skipped"]
+    );
+    // The called workflow declares a number.
+    let text = plan.schedule(&prepared(false, "crab", "'2'"));
+    assert!(text.is_err());
+    let text = plan.schedule(&prepared(false, "crab", r#""2""#));
+    assert_eq!(text.unwrap_err(), "invalid workflow input");
+}
+
+#[test]
+fn a_late_input_cannot_choose_what_planning_must_know() {
+    let plan = |job: &str| {
+        let child = CHILD.replace("    if: inputs.count > 1\n", job);
+        calling(&[("ci", CALLER), ("child", &child), ("inner", INNER)]).map(|_| ())
+    };
+    assert!(plan("    name: ${{ inputs.name }}\n").is_ok());
+    for job in [
+        "    timeout-minutes: ${{ inputs.count }}\n",
+        "    concurrency: ${{ inputs.name }}\n",
+    ] {
+        let refused = plan(job).unwrap_err();
+        assert_eq!(refused.reason, "expected a known planning value", "{job}");
+        assert_eq!(refused.path, ".github/workflows/child.yml");
+    }
+}
+
 #[test]
 fn reusable_workflow_cannot_regain_a_callers_dropped_permission() {
-    let path = ".github/workflows/ci.yml";
     let caller = "on: workflow_dispatch\npermissions: {}\njobs:\n  test:\n    uses: ./.github/workflows/reuse.yml";
     let child = "on: workflow_call\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: [{run: echo hello}]";
-    let check = |child: &str| {
-        let discovery = Discovery {
-            diagnostic: None,
-            workflows: [(path, caller), (".github/workflows/reuse.yml", child)]
-                .into_iter()
-                .map(|(path, source)| super::super::Workflow {
-                    path: path.into(),
-                    oid: "a".repeat(40),
-                    diagnostic: None,
-                    source: Some(source.into()),
-                })
-                .collect(),
-        };
-        manual(&discovery, path, Fields::new(), "refs/heads/main")
-    };
+    let check = |child: &str| calling(&[("ci", caller), ("reuse", child)]);
     assert!(!check(child).unwrap().jobs[0].contents_read);
     assert!(check(&format!("permissions: {{contents: read}}\n{child}")).is_err());
     let exporting = r#"on:

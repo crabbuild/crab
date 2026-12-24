@@ -101,7 +101,7 @@ fn declarations(on: &Value, event: &str) -> Check<Option<Fields>> {
     Ok(Some(specs))
 }
 
-fn accepts(spec: &Value, value: &Value) -> bool {
+pub(super) fn accepts(spec: &Value, value: &Value) -> bool {
     scalar(value)
         && match spec["type"].as_str() {
             Some("string") => value.is_string(),
@@ -114,14 +114,19 @@ fn accepts(spec: &Value, value: &Value) -> bool {
         }
 }
 
+/// The typed inputs of a workflow. The planner passes null for an input of a
+/// reusable workflow that only a run knows. Its declared type stands in for it.
 pub(super) fn resolve(on: &Value, event: &str, mut supplied: Fields) -> Check<Fields> {
     let mut result = Fields::new();
     let specs = declarations(on, event)?.ok_or("workflow does not declare this trigger")?;
     for (key, spec) in specs {
-        let value = match supplied
-            .remove(&key)
-            .or_else(|| spec.get("default").cloned())
-        {
+        let value = supplied.remove(&key);
+        if event == "workflow_call" && value == Some(Value::Null) {
+            let declared = Fields::from_iter([("type".into(), spec["type"].clone())]);
+            result.insert(key, Value::Object(declared));
+            continue;
+        }
+        let value = match value.or_else(|| spec.get("default").cloned()) {
             Some(v) => v,
             None if spec.get("required") == Some(&Value::Bool(true)) => {
                 return Err("missing required input");

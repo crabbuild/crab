@@ -2,6 +2,7 @@
 use super::{
     Check, Fields, Plan, Value,
     condition::{Context, Need},
+    inputs,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -58,7 +59,140 @@ pub(super) struct Group {
     pub exports: BTreeMap<String, String>,
 }
 
+/// One leg of a call to a reusable workflow whose inputs, as written, need the
+/// results of earlier jobs or the values of the run.
+#[derive(Deserialize, Serialize)]
+pub(super) struct Call {
+    pub group: usize,
+    pub leg: usize,
+    pub matrix: Fields,
+    pub inputs: Fields,
+}
+
+pub(super) fn strategy(index: usize, total: usize, limit: usize, fail_fast: bool) -> Fields {
+    Fields::from_iter([
+        ("job-index".into(), Value::from(index)),
+        ("job-total".into(), Value::from(total)),
+        ("max-parallel".into(), Value::from(limit)),
+        ("fail-fast".into(), Value::from(fail_fast)),
+    ])
+}
+
+/// What a walk knows about the jobs so far.
+struct Progress {
+    states: Vec<&'static str>,
+    outputs: Vec<Fields>,
+    /// The results of all jobs before a group, by the first job of the group.
+    before: Vec<BTreeSet<&'static str>>,
+}
+
+/// The jobs that a group needs.
+#[derive(Default)]
+struct Needs<'a> {
+    names: Vec<&'a str>,
+    /// Those that ended, as did every job before them.
+    settled: Vec<Need<'a>>,
+    /// The results of these jobs and of every job before them.
+    chain: BTreeSet<&'static str>,
+}
+
+impl Progress {
+    fn needs<'a>(&self, group: &'a Group) -> Check<Needs<'a>> {
+        let mut needs = Needs::default();
+        for (name, range) in &group.needs {
+            needs.names.push(name);
+            let jobs = self
+                .states
+                .get(range.clone())
+                .ok_or("invalid prerequisite range")?;
+            let result = [
+                "queued",
+                "blocked",
+                "failure",
+                "cancelled",
+                "success",
+                "skipped",
+            ]
+            .into_iter()
+            .find(|s| jobs.contains(s))
+            .ok_or("missing prerequisite result")?;
+            let mut chain = self.before[range.start].clone();
+            chain.insert(result);
+            needs.chain.extend(&chain);
+            // A constant condition skips a job while others before it run.
+            if chain.iter().any(|s| matches!(*s, "queued" | "blocked")) {
+                continue;
+            }
+            let mut outputs = Fields::new();
+            for i in range.clone() {
+                outputs.extend(self.outputs[i].clone());
+            }
+            needs.settled.push(Need {
+                name,
+                result,
+                chain,
+                outputs,
+            });
+        }
+        Ok(needs)
+    }
+}
+
 impl Plan {
+    // Every group that a call needs comes before the groups of the called
+    // workflow, so its inputs are final when the first of those is evaluated.
+    fn call_inputs<'a>(
+        &'a self,
+        scope: &'a str,
+        known: &mut BTreeMap<&'a str, Fields>,
+        progress: &Progress,
+    ) -> Check<()> {
+        if known.contains_key(scope) {
+            return Ok(());
+        }
+        let mut values = self
+            .contexts
+            .get(scope)
+            .ok_or("missing call inputs")?
+            .clone();
+        if let Some(call) = self.calls.get(scope) {
+            let group = self.groups.get(call.group).ok_or("missing call")?;
+            self.call_inputs(&group.scope, known, progress)?;
+            let needs = progress.needs(group)?;
+            let strategy = strategy(call.leg, group.legs.len(), group.limit, group.fail_fast);
+            let context = Context {
+                inputs: known
+                    .get(group.scope.as_str())
+                    .ok_or("missing call inputs")?,
+                github: &self.github,
+                needs: &needs.names,
+                settled: &needs.settled,
+                runtime: None,
+                step: None,
+                matrix: Some(&call.matrix),
+                strategy: Some(&strategy),
+            };
+            // A skipped call has no inputs. Its dependencies can lack the
+            // outputs that they would come from.
+            if needs.names.len() == needs.settled.len()
+                && context.condition(group.condition.as_ref())? == Some(true)
+            {
+                for (name, template) in &call.inputs {
+                    let Some(value) = context.template(template)? else {
+                        continue;
+                    };
+                    let declared = values.get_mut(name).ok_or("missing call input")?;
+                    if !inputs::accepts(declared, &value) {
+                        return Err("invalid workflow input");
+                    }
+                    *declared = value;
+                }
+            }
+        }
+        known.insert(scope, values);
+        Ok(())
+    }
+
     // Recompute from immutable observations on retry. A call exposes only
     // explicitly declared exports. A matrix merges in frozen leg order.
     pub(crate) fn schedule(&self, changes: &BTreeMap<usize, Change>) -> Check<Vec<&'static str>> {
@@ -135,14 +269,20 @@ impl Plan {
         mut visit: impl FnMut(usize, &Group, &Context<'_>) -> Check<()>,
         mut record: impl FnMut(usize, &Fields),
     ) -> Check<Vec<&'static str>> {
-        let mut states = vec!["queued"; self.jobs.len()];
-        let mut outputs = vec![Fields::new(); self.jobs.len()];
-        let mut exports = outputs.clone();
+        let mut progress = Progress {
+            states: vec!["queued"; self.jobs.len()],
+            outputs: vec![Fields::new(); self.jobs.len()],
+            before: vec![BTreeSet::new(); self.jobs.len()],
+        };
+        let mut exports = progress.outputs.clone();
         for (&i, change) in changes {
-            let state = states.get_mut(i).ok_or("invalid job observation")?;
+            let state = progress
+                .states
+                .get_mut(i)
+                .ok_or("invalid job observation")?;
             *state = match change {
                 Change::Completed(outcome) => {
-                    outputs[i] = outcome.outputs.clone();
+                    progress.outputs[i] = outcome.outputs.clone();
                     if outcome.failed && !self.jobs[i].continue_on_error {
                         "failure"
                     } else {
@@ -154,72 +294,35 @@ impl Plan {
                     failed,
                     ..
                 } => {
-                    outputs[i] = prior.clone();
+                    progress.outputs[i] = prior.clone();
                     if *failed { "failure" } else { "success" }
                 }
                 Change::Skipped => "skipped",
                 _ => "cancelled",
             };
         }
-        // The results of all jobs before a group, by the first job of the group.
-        let mut before = vec![BTreeSet::new(); self.jobs.len()];
+        let mut known = BTreeMap::new();
         for group in &self.groups {
-            let mut needs = Vec::new();
-            let mut settled = Vec::new();
-            let mut reached = BTreeSet::new();
-            for (name, range) in &group.needs {
-                needs.push(name.as_str());
-                let jobs = states
-                    .get(range.clone())
-                    .ok_or("invalid prerequisite range")?;
-                let result = [
-                    "queued",
-                    "blocked",
-                    "failure",
-                    "cancelled",
-                    "success",
-                    "skipped",
-                ]
-                .into_iter()
-                .find(|s| jobs.contains(s))
-                .ok_or("missing prerequisite result")?;
-                let mut chain = before[range.start].clone();
-                chain.insert(result);
-                reached.extend(&chain);
-                // A constant condition skips a job while others before it run.
-                if chain.iter().any(|s| matches!(*s, "queued" | "blocked")) {
-                    continue;
-                }
-                let mut values = Fields::new();
-                for i in range.clone() {
-                    values.extend(outputs[i].clone());
-                }
-                settled.push(Need {
-                    name,
-                    result,
-                    chain,
-                    outputs: values,
-                });
-            }
+            self.call_inputs(&group.scope, &mut known, &progress)?;
+            let needs = progress.needs(group)?;
             let first = group.legs.first().map(|leg| leg.start);
-            if let Some(results) = first.and_then(|i| before.get_mut(i)) {
-                *results = reached;
+            if let Some(results) = first.and_then(|i| progress.before.get_mut(i)) {
+                *results = needs.chain;
             }
             let scope = Context {
-                inputs: self
-                    .contexts
-                    .get(&group.scope)
+                inputs: known
+                    .get(group.scope.as_str())
                     .ok_or("missing call inputs")?,
                 github: &self.github,
-                needs: &needs,
-                settled: &settled,
+                needs: &needs.names,
+                settled: &needs.settled,
                 runtime: None,
                 step: None,
                 matrix: None,
                 strategy: None,
             };
             let enabled = scope.condition(group.condition.as_ref())?;
-            let mut room = if enabled == Some(true) && needs.len() == settled.len() {
+            let mut room = if enabled == Some(true) && needs.names.len() == needs.settled.len() {
                 group.limit
             } else {
                 0
@@ -229,34 +332,32 @@ impl Plan {
                 && group
                     .legs
                     .iter()
-                    .any(|r| states[r.clone()].contains(&"failure"));
+                    .any(|r| progress.states[r.clone()].contains(&"failure"));
             for (index, range) in group.legs.iter().enumerate() {
-                let leg = states.get_mut(range.clone()).ok_or("invalid matrix leg")?;
+                let leg = progress
+                    .states
+                    .get_mut(range.clone())
+                    .ok_or("invalid matrix leg")?;
                 if !group.call {
                     let job = &self.jobs[range.start];
-                    let strategy = Fields::from_iter([
-                        ("job-index".into(), Value::from(index)),
-                        ("job-total".into(), Value::from(group.legs.len())),
-                        ("max-parallel".into(), Value::from(group.limit)),
-                        ("fail-fast".into(), Value::from(group.fail_fast)),
-                    ]);
+                    let strategy = strategy(index, group.legs.len(), group.limit, group.fail_fast);
                     let context = Context {
                         matrix: Some(&job.matrix),
                         strategy: Some(&strategy),
                         ..scope
                     };
                     visit(range.start, group, &context)?;
-                    record(range.start, &outputs[range.start]);
+                    record(range.start, &progress.outputs[range.start]);
                 }
                 // Keep raw job outputs visible to siblings until all jobs in
                 // the called scope have been evaluated. Only exports escape.
                 if group.call {
                     for i in range.clone() {
-                        outputs[i] = std::mem::take(&mut exports[i]);
+                        progress.outputs[i] = std::mem::take(&mut exports[i]);
                     }
                 }
                 for (name, key) in &group.exports {
-                    if let Some(value) = outputs[range.start].get(key) {
+                    if let Some(value) = progress.outputs[range.start].get(key) {
                         exports[range.start].insert(name.clone(), value.clone());
                     }
                 }
@@ -280,6 +381,6 @@ impl Plan {
                 }
             }
         }
-        Ok(states)
+        Ok(progress.states)
     }
 }

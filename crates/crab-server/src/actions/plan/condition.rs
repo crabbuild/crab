@@ -234,7 +234,11 @@ impl Context<'_> {
             return Ok(Some(runtime.property(scope, key, field, parts.next())));
         }
         let map = match (scope, field) {
-            (Some("inputs"), None) => self.inputs,
+            (Some("inputs"), None) => {
+                // A mapping is the declared type of an input that waits for
+                // the run.
+                return property(self.inputs, key).map(|v| (!v.is_object()).then(|| v.clone()));
+            }
             (Some("matrix"), None) => self
                 .matrix
                 .ok_or("matrix is unavailable before expansion")?,
@@ -295,12 +299,15 @@ impl Context<'_> {
             }
             _ => return Err("unsupported condition or undeclared dependency"),
         };
-        map.iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v.clone())
-            .map(Some)
-            .ok_or("unknown condition variable")
+        property(map, key).map(|v| Some(v.clone()))
     }
+}
+
+fn property<'a>(map: &'a Fields, key: &str) -> Check<&'a Value> {
+    map.iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+        .ok_or("unknown condition variable")
 }
 
 fn truth(v: &Value) -> bool {

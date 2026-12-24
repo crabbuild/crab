@@ -42,6 +42,9 @@ pub(crate) struct Plan {
     // As written, because a group can name the pull request of the run.
     concurrency: Option<Value>,
     contexts: BTreeMap<String, Fields>,
+    // Reusable workflows with inputs that only a run knows, by scope.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    calls: BTreeMap<String, schedule::Call>,
     github: Fields,
     groups: Vec<schedule::Group>,
 }
@@ -697,6 +700,7 @@ fn build(
         jobs: vec![],
         concurrency: None,
         contexts: BTreeMap::new(),
+        calls: BTreeMap::new(),
         github,
         groups: Vec::new(),
     };
@@ -1018,16 +1022,13 @@ impl Builder<'_> {
                     .unwrap_or(true);
                 let group_start = self.plan.jobs.len();
                 let mut ranges = Vec::new();
+                let mut calls = Vec::new();
                 let total = legs.len();
                 for (index, matrix) in legs.into_iter().enumerate() {
                     let start = self.plan.jobs.len();
                     self.line = Some(location.line);
-                    let strategy_values = Fields::from_iter([
-                        ("job-index".into(), Value::from(index)),
-                        ("job-total".into(), Value::from(total)),
-                        ("fail-fast".into(), Value::from(fail_fast)),
-                        ("max-parallel".into(), Value::from(max_parallel)),
-                    ]);
+                    let strategy_values =
+                        schedule::strategy(index, total, max_parallel as usize, fail_fast);
                     let scope = condition::Context {
                         strategy: Some(&strategy_values),
                         matrix: Some(&matrix),
@@ -1055,17 +1056,25 @@ impl Builder<'_> {
                             .and_then(|s| s.strip_prefix("./"))
                             .ok_or("only local reusable workflows are supported")?;
                         let mut parameters = values(job.get("with"))?;
-                        for value in parameters.values_mut() {
-                            *value = scope.resolve(value)?
+                        let mut deferred = Fields::new();
+                        for (name, value) in &mut parameters {
+                            match scope.template(value)? {
+                                None => {
+                                    deferred.insert(name.clone(), value.take());
+                                }
+                                known => {
+                                    *value = known
+                                        .filter(scalar)
+                                        .ok_or("expected a known planning value")?;
+                                }
+                            }
                         }
-                        self.visit(
-                            target,
-                            &format!("{id}/"),
-                            parameters,
-                            &dependencies,
-                            contents_read,
-                        )?;
+                        let inner = format!("{id}/");
+                        self.visit(target, &inner, parameters, &dependencies, contents_read)?;
                         ranges.push(start..self.plan.jobs.len());
+                        if !deferred.is_empty() {
+                            calls.push((inner, index, matrix, deferred));
+                        }
                         continue;
                     }
                     if job.contains_key("with") {
@@ -1135,6 +1144,16 @@ impl Builder<'_> {
                         state: "blocked".into(),
                         superseded_by: None,
                     });
+                }
+                let group = self.plan.groups.len();
+                for (scope, leg, matrix, inputs) in calls {
+                    let call = schedule::Call {
+                        group,
+                        leg,
+                        matrix,
+                        inputs,
+                    };
+                    self.plan.calls.insert(scope, call);
                 }
                 self.plan.groups.push(schedule::Group {
                     name: name.to_owned(),
