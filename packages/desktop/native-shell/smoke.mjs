@@ -442,6 +442,7 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
     const dialog = page.getByRole("alertdialog");
     console.log("DIAG dialogs=" + await dialog.count() + " " + (await dialog.allInnerTexts()).join(" | ").slice(0, 600));
     for (const entry of (await page.evaluate(() => window.rpcLog ?? [])).slice(-45)) console.log("DIAG rpc " + JSON.stringify(entry));
+    console.log("DIAG dialog=" + (await page.getByRole("dialog").allInnerTexts()).join(" | ").replaceAll("\n", " ").slice(0, 1500));
     console.log("DIAG head=" + git("log", "--oneline", "-3").replaceAll("\n", " / "));
     console.log("DIAG status=" + git("status", "--short", "--branch").replaceAll("\n", " / "));
     console.log("DIAG body=" + (await page.locator("body").innerText()).replaceAll("\n", " ").slice(0, 1500));

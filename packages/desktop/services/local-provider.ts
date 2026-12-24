@@ -47,6 +47,18 @@ export class LocalProvider extends BaseProvider {
   // ── Core RPC dispatch ──────────────────────────────────────────
 
   async request(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const started = Date.now();
+    try {
+      const value = await this.requestLogged(method, params);
+      if (method.startsWith("workspace_") || method.startsWith("git_")) console.error(`DIAG service ${method} ok ${Date.now() - started}ms`);
+      return value;
+    } catch (error) {
+      console.error(`DIAG service ${method} failed ${Date.now() - started}ms ${String(error).slice(0, 400)}`);
+      throw error;
+    }
+  }
+
+  private async requestLogged(method: string, params: Record<string, unknown>): Promise<unknown> {
     const repoId = String(params.repo_id);
     const root = this.agent.worktreePath(repoId);
     const reason = checkpointReason(method, params);
