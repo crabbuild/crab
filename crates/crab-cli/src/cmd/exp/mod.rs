@@ -3531,7 +3531,11 @@ async fn pull_experiment_from_store(
 ) -> Result<()> {
     let metadata = read_remote_metadata(store, prefix, id).await?;
     pull_checkpoint_state(store, prefix, repo_root, id).await?;
-    if matches!(metadata.status.as_str(), "success" | "saved") {
+    // Saved and successful runs require their Apply snapshot, so a partial
+    // replica must retry the primary. Failed runs restore a snapshot when retained.
+    if matches!(metadata.status.as_str(), "success" | "saved")
+        || remote_object_exists(store, &remote_exp_workspace_manifest_path(prefix, id)).await?
+    {
         restore_workspace_snapshot(store, prefix, repo_root, id).await?;
     }
     let results = crab_workflow::results::RemoteResults::new(
