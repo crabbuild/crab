@@ -148,3 +148,10 @@ it("refuses to replace an untracked file with checkpoint data", async () => {
   await expect(workspace.restore(saved.ref, "test.txt")).rejects.toThrow("untracked");
   expect(readFileSync(join(root, "test.txt"), "utf8")).toBe("new");
 });
+
+it("reports Git's own result when Git exits before reading its input", async () => {
+  // Too large to buffer, so the write always outlives these commands.
+  const unread = "x".repeat(8 * 1024 * 1024);
+  await expect(workspace["run"](["--version"], unread)).resolves.toBeDefined();
+  await expect(workspace["run"](["rev-parse", "--verify", "missing"], unread)).rejects.toThrow("Needed a single revision");
+});
