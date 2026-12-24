@@ -26,7 +26,7 @@ impl OperationContext {
                 break;
             }
             let oids = pairs.iter().flatten().copied().collect::<BTreeSet<_>>();
-            let trees = self.read_comparison_trees(oids).await?;
+            let trees = self.read_trees(oids).await?;
             let mut children = BTreeSet::new();
             'pairs: for [old, new] in pairs {
                 self.ensure_active()?;
@@ -57,7 +57,7 @@ impl OperationContext {
         Ok(())
     }
 
-    pub(crate) async fn read_comparison_trees(
+    pub(crate) async fn read_trees(
         &self,
         oids: BTreeSet<ObjectId>,
     ) -> Result<HashMap<ObjectId, SharedTree>> {

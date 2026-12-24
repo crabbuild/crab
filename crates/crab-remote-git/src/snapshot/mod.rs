@@ -816,7 +816,9 @@ impl RemoteGitSnapshot {
         path: &GitPath,
         operation: &OperationContext,
     ) -> Result<Vec<TreeEntry>> {
-        const TREE_READ_BATCH: usize = 64;
+        // Neighbouring trees of a pack share a request. This bounds the parsed
+        // trees in memory, not the requests in flight.
+        const TREE_READ_BATCH: usize = 1024;
 
         self.ensure_operation(operation)?;
         let directory = self
@@ -836,13 +838,14 @@ impl RemoteGitSnapshot {
             operation.ensure_active()?;
             let start = pending.len().saturating_sub(TREE_READ_BATCH);
             let batch = pending.split_off(start);
-            let trees = futures_util::future::try_join_all(
-                batch
-                    .iter()
-                    .map(|(oid, parent, _)| operation.read_tree(*oid, parent)),
-            )
-            .await?;
-            for ((_, _, depth), tree) in batch.into_iter().zip(trees) {
+            let trees = operation
+                .read_trees(batch.iter().map(|(oid, _, _)| *oid).collect())
+                .await?;
+            for (oid, parent, depth) in batch {
+                let tree = trees.get(&oid).ok_or(Error::InternalInvariant {
+                    invariant: "recursive tree batch omitted a directory",
+                })?;
+                let tree = materialize_tree(tree, &parent)?;
                 entries
                     .try_reserve(tree.len())
                     .map_err(|source| Error::Allocation {
