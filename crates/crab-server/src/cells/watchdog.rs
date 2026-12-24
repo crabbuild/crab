@@ -47,7 +47,7 @@ const SOURCE_RETRY: Duration = Duration::from_secs(5);
 // The commits that sandboxes wait for or have. None says that it failed.
 type Sources = BTreeMap<String, Shared<BoxFuture<'static, Option<Delivery>>>>;
 
-fn engine() -> Result<reqwest::Client> {
+pub(super) fn engine() -> Result<reqwest::Client> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

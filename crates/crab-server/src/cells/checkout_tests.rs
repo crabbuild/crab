@@ -180,3 +180,58 @@ async fn a_checkout_brings_the_history_that_its_depth_asks_for() {
     let expected = [("1", branch), ("2", branch), ("3", branch), ("3", all)];
     assert_eq!(found, expected.map(|(n, names)| (n.into(), names.into())));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the isolated Linux runsc qualification daemon"]
+async fn a_commit_reaches_the_disk_of_a_job_unless_it_does_not_fit() {
+    use crate::tests::actions::{docker, image};
+    use sha2::{Digest, Sha256};
+    let h = Harness::new(false).await;
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path();
+    git::success(path, &["init", "--initial-branch=main", "."]).await;
+    let noise = (0..5 << 19).flat_map(|_| rand::random::<[u8; 8]>());
+    std::fs::write(path.join("noise"), noise.collect::<Vec<_>>()).unwrap();
+    git::success(path, &["add", "."]).await;
+    git::success(path, &["commit", "-m", "noise"]).await;
+    pushed(&h, path, &["main"]).await;
+    let repo = h.server.repositories.values()[0].clone();
+    let source = Source {
+        repository: repo.id,
+        owner_epoch: repo.ownership_epoch,
+        commit: git::success(path, &["rev-parse", "HEAD"]).await,
+        reference: "refs/heads/main".into(),
+        depth: 1,
+    };
+    let checkout = source.prepare(&h.server).await.unwrap();
+    h.close().await;
+
+    let engine = watchdog::engine().unwrap();
+    let id = docker(&[
+        "run",
+        "-d",
+        "--network=none",
+        "--cap-drop=ALL",
+        "--runtime=runsc",
+        "--entrypoint",
+        "/bin/sleep",
+        &image("crab-runsc-probe"),
+        "120",
+    ]);
+    let inside = |script: &str| docker(&["exec", "--user=65534:65534", &id, "sh", "-c", script]);
+    // This leaves less than 20 of the 128 MiB.
+    inside("head -c 118M /dev/zero > /tmp/job/filler");
+    let refused = write(&engine, &id, &checkout).await;
+    let left = inside("ls /tmp/job; rm /tmp/job/filler");
+    let ready = write(&engine, &id, &checkout).await;
+    let copied = inside("sha256sum < /tmp/job/source.pack; cat /tmp/job/source.json");
+    docker(&["rm", "-f", &id]);
+
+    let sent = Sha256::digest(std::fs::read(checkout.pack.path()).unwrap());
+    let files = String::from_utf8(checkout.files).unwrap();
+    assert_eq!(refused.unwrap(), Delivery::Refused(FULL.into()));
+    assert_eq!(left, "filler");
+    assert_eq!(ready.unwrap(), Delivery::Ready);
+    assert_eq!(copied, format!("{sent:x}  -\n{files}"));
+}
