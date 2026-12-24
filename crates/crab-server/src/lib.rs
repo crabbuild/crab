@@ -32,6 +32,7 @@ mod transfer_admission;
 mod ui_build_tests;
 
 pub use billing::BillingConfig;
+pub use cells::CELLAR_VERSION;
 pub use cells::directory::DirectoryState;
 pub use cells::organization::membership::OrganizationMembershipState;
 pub use cells::organization::teams::OrganizationTeamState;
