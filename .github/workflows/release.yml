@@ -1659,6 +1659,18 @@ jobs:
               --latest
           fi
 
+  images:
+    name: Publish container images
+    needs: [prepare, publish]
+    # publish runs even when optional gates are skipped, so don't inherit their skips.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.publish.result == 'success' }}
+    uses: ./.github/workflows/container-images.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+
   homebrew:
     name: Update Homebrew tap
     needs: [prepare, publish]

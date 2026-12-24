@@ -4,7 +4,8 @@ The server embeds Cellar 0.2.6. Provider, fault, restore, scale, and upgrade
 qualification remain required before release. See [the runtime contract](../CELLAR.md)
 for version-specific verification.
 
-For a first run, [start the local Compose demo](#start-locally-with-docker-compose).
+For a first run, [try a published image](#try-a-published-image) or
+[build the local Compose demo](#start-locally-with-docker-compose).
 For a team, [choose a provider and deploy with Helm](#deploy-for-a-team).
 
 ![The TLS edge sends requests to replicas that share an OIDC provider and one storage root for catalog, identity state and repositories.](../../../diagram/crab-server/team-storage.svg)
@@ -40,7 +41,8 @@ restore runbook remain operator responsibilities.
 ## What CI verifies
 
 Container CI exercises repository creation, an issue mutation and identical replay,
-Git push, and process restart against a private RustFS instance. It retains a
+Git push, and process restart against a private RustFS instance. It also runs the
+[quickstart stack](#try-a-published-image). It retains a
 native receipt bound to the exact source and image digest. Backup restore, LFS
 faults, and broader provider matrices require new native qualification.
 
@@ -51,10 +53,46 @@ allow the server workload outbound HTTPS to those hosts (or through the
 configured proxy) when this workflow is enabled. The image's system `git`
 executable remains for copying forks between Crab repositories.
 
-Release publication is disabled until native qualification binds the exact
-source, image, SDK version, and provider configuration. The container workflow
-builds candidates and retains process-smoke receipts; it does not publish a
-qualified server release.
+Qualified server releases stay disabled until native qualification binds the
+exact source, image, SDK version, and provider configuration. The container
+workflow builds candidates and retains process-smoke receipts. Alpha releases
+publish [evaluation images](#try-a-published-image) that are not qualified.
+
+## Try a published image
+
+Each alpha release publishes `ghcr.io/crabbuild/crab-server`, the server with
+its web UI, for `linux/amd64` and `linux/arm64`. It is an evaluation build, so
+keep production data out of it.
+
+The quickstart stack adds a bundled RustFS store and needs only Docker Compose v2.
+
+1. Download the stack and start it.
+
+   ```sh
+   curl -fsSLO https://raw.githubusercontent.com/crabbuild/crab/main/crates/crab-server/deploy/compose.quickstart.yaml
+   docker compose --file compose.quickstart.yaml up --detach --wait
+   ```
+
+2. Create a repository.
+
+   ```sh
+   docker compose --file compose.quickstart.yaml exec server \
+     crab-server --config /etc/crab/server.toml repository create \
+     --owner team --name project --prefix team/project
+   ```
+
+3. Clone it, then browse it at <http://127.0.0.1:8788/team/project>.
+
+   ```sh
+   git clone http://127.0.0.1:8788/git/team/project.git
+   ```
+
+The stack trusts one local operator and listens on loopback only. Set
+`CRAB_SERVER_PORT` if `8788` is taken, or `CRAB_SERVER_IMAGE` to pin a version
+such as `ghcr.io/crabbuild/crab-server:2.0.0-alpha.2`.
+
+Stop it with `docker compose --file compose.quickstart.yaml down`. Adding
+`--volumes` also deletes the repositories.
 
 ## Run one container with your AWS bucket
 
@@ -64,7 +102,8 @@ prepares the native account directory, and runs the embedded UI behind a
 bundled streaming proxy. The server and management listeners stay on container
 loopback; publish only the proxy to host loopback.
 
-From the repository root:
+Use a [published image](#try-a-published-image) in place of `crab-server:local`,
+or build it from the repository root:
 
 ```sh
 docker build -f crates/crab-server/deploy/Dockerfile -t crab-server:local .
