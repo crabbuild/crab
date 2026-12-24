@@ -103,6 +103,12 @@ enum SmudgeInput {
 #[cfg(unix)]
 pub const FILTER_PARENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Git may run a second Git that cleans through its own filter while this one
+/// waits, as `git stash` does with `update-index`. That filter needs the staging
+/// lock, so a session releases it once Git has been quiet this long.
+#[cfg(unix)]
+const STAGING_IDLE_RELEASE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Runs the long-running filter protocol v2 loop.
 ///
 /// Reads packet-line framed commands from `input` and writes responses to
@@ -224,6 +230,8 @@ where
     let staging_cell_clone = staging_cell.clone();
     let speculation_cell_clone = speculation_cell.clone();
     let handle_clone = handle.clone();
+    #[cfg(unix)]
+    let git_pipe = idle.map(|(fd, _)| fd);
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(unix)]
         let input: Box<dyn Read + Send> = match idle {
@@ -247,6 +255,8 @@ where
                 capture_error,
                 Some(handle_clone),
                 speculation_cell_clone,
+                #[cfg(unix)]
+                git_pipe,
             )
         }));
         // Every complete response is explicitly flushed. On failure, discard
@@ -318,7 +328,8 @@ where
 /// `clean` command creates/opens it and transitions to [`Writer`] by
 /// acquiring `LOCK_EX`; if that acquisition fails after the blocking
 /// budget, the cell transitions to [`Locked`] so subsequent cleans
-/// surface the same holder PID without retrying the flock.
+/// surface the same holder PID without retrying the flock. While Git is quiet
+/// the session closes its writer and returns to [`Unopened`].
 ///
 /// Smudge commands never touch this cell, so a `git status` that only
 /// drives smudges never acquires a lock and can run concurrently with
@@ -609,6 +620,40 @@ fn resolve_current_worktree_root() -> Option<PathBuf> {
     resolve_filter_worktree_paths().map(|paths| paths.current_worktree_root)
 }
 
+/// Flush staged chunks and drop the staging lock; the next clean reopens it.
+#[cfg(unix)]
+fn release_staging_writer(
+    session: &mut super::clean::CleanSession,
+    cell: &std::sync::Mutex<LazyStaging>,
+    handle: &tokio::runtime::Handle,
+) -> Result<()> {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let writer = match std::mem::replace(&mut *guard, LazyStaging::Unavailable) {
+        LazyStaging::Writer(writer) => writer,
+        other => {
+            *guard = other;
+            return Ok(());
+        }
+    };
+    // The session's stager holds its own reference to the writer.
+    session.release_chunk_stager();
+    match Arc::try_unwrap(writer) {
+        Ok(writer) => {
+            *guard = LazyStaging::Unopened {
+                staging_root: writer.root().to_path_buf(),
+            };
+            drop(guard);
+            // A failed flush loses staged chunks, so it must fail the session.
+            handle.block_on(writer.close())?;
+        }
+        // Still in use elsewhere: reopening would contend with ourselves.
+        Err(writer) => *guard = LazyStaging::Writer(writer),
+    }
+    Ok(())
+}
+
 /// Transition the lazy cell to a writer, or to a terminal failure
 /// variant. Idempotent: once the cell reaches a terminal variant it
 /// stays there for the rest of the session.
@@ -743,6 +788,8 @@ fn run_filter_loop<R: BufRead, W: Write>(
         None,
         handle,
         speculation,
+        #[cfg(unix)]
+        None,
     )
 }
 
@@ -759,6 +806,7 @@ fn run_filter_loop_with_lfs_source<R: BufRead, W: Write>(
     capture_error: Option<Arc<CrabError>>,
     handle: Option<tokio::runtime::Handle>,
     speculation: Arc<std::sync::Mutex<Option<Arc<SpeculationState>>>>,
+    #[cfg(unix)] git_pipe: Option<std::os::fd::RawFd>,
 ) -> Result<()> {
     handshake(&mut input, &mut output)?;
 
@@ -809,6 +857,13 @@ fn run_filter_loop_with_lfs_source<R: BufRead, W: Write>(
     loop {
         // Check for cancellation between operations.
         ctx.check_cancelled()?;
+
+        #[cfg(unix)]
+        if let (Some(fd), Some(handle)) = (git_pipe, handle.as_ref())
+            && !read_ready(fd, STAGING_IDLE_RELEASE).map_err(CrabError::Io)?
+        {
+            release_staging_writer(&mut session, &staging_cell, handle)?;
+        }
 
         let Some(cmd) = read_command(&mut input)? else {
             break;

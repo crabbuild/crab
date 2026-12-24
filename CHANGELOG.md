@@ -61,6 +61,9 @@ but they cannot read a repository after the format upgrade below.
   follow the selected Git remote.
 - New repositories use linked root format 2, with faster pushes and fetches.
 - Fixed Git filter setup when the path to `crab` needs shell quoting.
+- Fixed `git stash` sometimes stalling for two minutes and then failing with
+  `CRAB-E0081`. The filter now releases the staging lock while Git is idle. The
+  fix does not cover Windows yet.
 - Fixed experiment pulls skipping a retained workspace snapshot.
 - Fixed `.` selecting nothing in `crab add`, `ship`, `hydrate`, `dehydrate`,
   `reset`, `adopt` and `unadopt`, including `crab ship` with no patterns. As in
