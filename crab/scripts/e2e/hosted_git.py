@@ -409,6 +409,16 @@ state_key_file = "{root}/state"
 
         fleet = [join(*peer) for peer in peers]
 
+        def node(number):
+            return (app, *fleet)[number]
+
+        def rejoin(number):
+            nonlocal app
+            if number:
+                fleet[number - 1] = join(*peers[number - 1])
+            else:
+                app = join(root / "server.toml", public)
+
         def failover():
             # The first node has to own the repository before the second one starts.
             configure(root / "secondary.toml", secondary, port(), root / "secondary")
@@ -482,7 +492,7 @@ state_key_file = "{root}/state"
             collaborate(root, env, browser, credential, bob, second, scenario=scenario, run_client=run_client)
         else:
             exercise(root, env, browser, credential, scenario=scenario, run_client=run_client,
-                     failover=failover if scenario == "failover" else None)
+                     failover=failover if scenario == "failover" else None, fleet=(nodes, node, rejoin))
             if scenario == "direct-lfs":
                 model_size = 129 * 1024 * 1024
                 # Only Git receive should GET bytes. Staging, copy and the
@@ -514,7 +524,8 @@ def isolated_client(root, env):
     return home, client
 
 
-def exercise(root, env, browser, credential, *, scenario, run_client, failover=None, restore=None, migration=None):
+def exercise(root, env, browser, credential, *, scenario, run_client, failover=None, restore=None, migration=None,
+             fleet=None):
     token = credential["token"]
     credentials = [token.encode(), b"X-Amz-Signature="]
     home, client = isolated_client(root, env)
@@ -555,6 +566,9 @@ def exercise(root, env, browser, credential, *, scenario, run_client, failover=N
     if scenario == "interop":
         from hosted_interop import exercise_interop
         return exercise_interop(home, run, cli, browser, restore, *migration)
+    if scenario == "node-loss":
+        from hosted_node_loss import survive_node_loss
+        return survive_node_loss(home, client, cli, *fleet)
     if scenario in ("team", "failover"):
         from hosted_team import exercise_team
 

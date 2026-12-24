@@ -4,7 +4,7 @@ The default strategy pushes branches. Clone and session read a seeded base branc
 """
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -17,6 +17,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from urllib.parse import urlsplit
 
@@ -42,7 +44,9 @@ class GitBackend(BaseHTTPRequestHandler):
         env = dict(self.server.env, GIT_PROJECT_ROOT=self.server.env["HOME"], GIT_HTTP_EXPORT_ALL="1",
                    PATH_INFO=uri.path, QUERY_STRING=uri.query, REQUEST_METHOD=self.command,
                    CONTENT_TYPE=self.headers.get("Content-Type", ""), CONTENT_LENGTH=length,
-                   HTTP_GIT_PROTOCOL=self.headers.get("Git-Protocol", ""))
+                   HTTP_GIT_PROTOCOL=self.headers.get("Git-Protocol", ""),
+                   # Git compresses requests that name many refs.
+                   HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""))
         response = subprocess.run(["git", "http-backend"], env=env, cwd=env["HOME"],
                                   input=self.rfile.read(int(length)), capture_output=True, timeout=120)
         headers, _, body = response.stdout.partition(b"\r\n\r\n")
@@ -81,9 +85,12 @@ def process(root, env, address, *args):
 
 @contextmanager
 def backend(name, root, env, upstream, run):
-    if name == "git":
+    if name in ("git", "git-fsync"):
         run("git", "init", "--bare", "-b", "main", "alice/perf.git")
         run("git", "-C", "alice/perf.git", "config", "http.receivepack", "true")
+        # By default Git replies before a small push's objects and refs are on disk.
+        if name == "git-fsync":
+            run("git", "-C", "alice/perf.git", "config", "core.fsync", "all")
         with ThreadingHTTPServer(("127.0.0.1", upstream), GitBackend) as http:
             http.env = env
             thread = threading.Thread(target=http.serve_forever)
@@ -220,7 +227,7 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
                 counts.update({f"tail_{k}": v for k, v in (traffic.counts - end).items()})
             counts.update(push_costs(counts, groups))
         metrics = {k: v for k, v in result.items() if isinstance(v, (int, float))}
-        metrics["nodes"] = args.nodes if traffic else 1
+        metrics["nodes"] = args.nodes if name in ("crab", "enroute-fleet") else 1
         print(json.dumps(dict(target=name, storage=counts, **metrics)), flush=True)
         if not result["ok"] or result["ok"] != result["pushes"] or result["cancelled"]:
             failed = True
@@ -240,6 +247,25 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         raise RuntimeError("ForgeMark operations failed")
 
 
+@contextmanager
+def proxy(root, env, upstreams):
+    """Serve the given local ports under one HTTPS origin, as Crab's harness does for its nodes."""
+    front = port()
+    origin = f"https://127.0.0.1:{front}"
+    (root / "Caddyfile").write_text(f"""{{
+ admin off
+ auto_https off
+}}
+{origin} {{
+ bind 127.0.0.1
+ tls "{root}/public.crt" "{root}/public.key"
+ reverse_proxy {" ".join(f"127.0.0.1:{upstream}" for upstream in upstreams)}
+}}
+""")
+    with process(root, env, front, "caddy", "run", "--config", "Caddyfile"):
+        yield origin
+
+
 def control(args, name, root):
     env = dict(PATH=os.environ["PATH"], HOME=str(root), TMPDIR=str(root), GIT_CONFIG_NOSYSTEM="1",
                GIT_TERMINAL_PROMPT="0", GIT_AUTHOR_NAME="Writer", GIT_COMMITTER_NAME="Writer",
@@ -250,22 +276,58 @@ def control(args, name, root):
         subprocess.run(cmd, cwd=root, env=env, capture_output=True, check=True, timeout=60)
 
     certificates(run, root, "public", "rsa:2048")
-    upstream, front = port(), port()
-    while upstream <= front <= upstream + 2:
-        front = port()
-    origin = f"https://127.0.0.1:{front}"
-    (root / "Caddyfile").write_text(f"""{{
- admin off
- auto_https off
-}}
-{origin} {{
- bind 127.0.0.1
- tls "{root}/public.crt" "{root}/public.key"
- reverse_proxy 127.0.0.1:{upstream}
-}}
-""")
-    with backend(name, root, env, upstream, run), process(root, env, front, "caddy", "run", "--config", "Caddyfile"):
+    upstream = port()
+    with backend(name, root, env, upstream, run), proxy(root, env, [upstream]) as origin:
         benchmark(args, name, root, env, f"{origin}/alice/perf.git")
+
+
+def enroute_fleet(root, env, binary, *, scenario, run_client, args):
+    """Enroute as it replicates in production: each node holds the logs and serves Git, and a majority
+    of them has every write on disk before the reply. Object storage is the same as Crab's."""
+    env = dict(env, SSL_CERT_FILE=str(root / "public-ca.crt"), GIT_SSL_CAINFO=str(root / "public-ca.crt"))
+
+    def run(*cmd):
+        subprocess.run(cmd, cwd=root, env=env, capture_output=True, check=True, timeout=60)
+
+    def replicas(address):
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                    f"http://127.0.0.1:{address}/status", timeout=5) as reply:
+                return json.load(reply)["consensus"]["repos"]
+        except (OSError, urllib.error.URLError, KeyError):
+            return None
+
+    def wait(condition, problem):
+        deadline = time.monotonic() + 60
+        while not condition():
+            if time.monotonic() > deadline:
+                raise TimeoutError(problem)
+            time.sleep(0.2)
+
+    certificates(run, root, "public", "rsa:2048")
+    nodes = [(root / f"enroute-{number}.toml", port(), port(), port()) for number in range(args.nodes)]
+    with ExitStack() as stack:
+        for config, git, api, internal in nodes:
+            config.write_text(f"""
+[bucket]
+uri = "s3://crab-test/enroute?region=us-east-1&endpoint={env['AWS_ENDPOINT_URL']}&allow_http=true"
+[bucket.credentials]
+access_key_id = "${{AWS_ACCESS_KEY_ID}}"
+secret_access_key = "${{AWS_SECRET_ACCESS_KEY}}"
+[node]
+data_dir = "{config.with_suffix('')}"
+internal_listen = "127.0.0.1:{internal}"
+advertise_url = "http://127.0.0.1:{internal}"
+[listen]
+git = "127.0.0.1:{git}"
+api = "127.0.0.1:{api}"
+""")
+            stack.enter_context(process(root, env, git, "enroute", "--config", f"file://{config}"))
+            wait(lambda: replicas(internal) is not None, "An Enroute node did not become ready")
+        run("enroute", "repo", "create", "--api", f"http://127.0.0.1:{nodes[0][2]}", "alice/perf")
+        wait(lambda: all(replicas(internal) for *_, internal in nodes), "The repository lacks a replica")
+        origin = stack.enter_context(proxy(root, env, [git for _, git, *_ in nodes]))
+        benchmark(args, "enroute-fleet", root, env, f"{origin}/alice/perf.git")
 
 
 def hosted(root, env, binary, *, scenario, run_client, args):
@@ -279,14 +341,15 @@ def hosted(root, env, binary, *, scenario, run_client, args):
 
         crab("auth", "login", "--hostname", browser.host, "--with-token", data=token)
         crab("auth", "setup-git")
-        url = json.loads(crab("repo", "create", "perf", "--private", "--json"))["data"]["cloneUrl"]
+        owner = "engineering" if args.organization else "alice"
+        url = json.loads(crab("repo", "create", f"{owner}/perf", "--private", "--json"))["data"]["cloneUrl"]
         # ForgeMark resets each agent to an orphan history every 128 commits.
         # Only its disposable branches need rewrites. A policy rejection is
         # otherwise reported as a CAS loss even with one writer per branch.
         # Another replica lists the repository after its next catalog refresh.
         deadline = time.monotonic() + 60
         while not (identity := next((r["id"] for r in browser.request("/api/repos")["repositories"]
-                                     if r["owner"] == "alice" and r["name"] == "perf"), None)):
+                                     if r["owner"] == owner and r["name"] == "perf"), None)):
             if time.monotonic() > deadline:
                 raise RuntimeError("The new repository is missing from the catalog")
             time.sleep(0.2)
@@ -295,7 +358,7 @@ def hosted(root, env, binary, *, scenario, run_client, args):
                     exclude=[], force_pushes="allow", restrict_creations=False,
                     restrict_deletions=False, require_pull_request=False, required_approvals=0,
                     required_code_owner_reviews=False, required_checks=[], required_integrations=[])
-        browser.request("/api/repos/alice/perf/rulesets", dict(expected_version=0, rulesets=[rule]),
+        browser.request(f"/api/repos/{owner}/perf/rulesets", dict(expected_version=0, rulesets=[rule]),
                         "PUT", repository=identity)
         benchmark(args, "crab", home, client, url, token, traffic, lambda: restart(binary), log)
 
@@ -314,7 +377,8 @@ def hosted(root, env, binary, *, scenario, run_client, args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--targets", nargs="+", choices=["git", "enroute", "crab"], default=["git", "enroute", "crab"])
+    parser.add_argument("--targets", nargs="+", choices=["git", "git-fsync", "enroute", "enroute-fleet", "crab"],
+                        default=["git", "enroute", "crab"])
     parser.add_argument("--writers", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--warmup", type=int, default=5)
@@ -324,8 +388,10 @@ if __name__ == "__main__":
     parser.add_argument("--seed-files", type=int, default=0, help="Files in the base branch")
     parser.add_argument("--seed-bytes", type=int, default=4096, help="Size of each base branch file")
     parser.add_argument("--nodes", type=int, default=1,
-                        help="Crab servers behind the proxy. With one, object storage proves each commit. "
-                             "With more, fsyncs on the nodes do")
+                        help="Servers of Crab and enroute-fleet behind the proxy. With one Crab server, object "
+                             "storage proves each commit. With more, fsyncs on the nodes do")
+    parser.add_argument("--organization", action="store_true",
+                        help="Crab only. An organization's repository checks membership and policy as well")
     parser.add_argument("--bin", type=Path, default=Path("target/debug"))
     args = parser.parse_args()
     if not __debug__ or min(args.writers) < 1 or args.seconds < 1 or args.nodes < 1 or min(
@@ -338,5 +404,7 @@ if __name__ == "__main__":
             if target == "crab":
                 main(Path(directory), (args.bin / "crab").resolve(strict=True),
                      (args.bin / "crab-server").resolve(strict=True), hosted=partial(hosted, args=args))
+            elif target == "enroute-fleet":
+                main(Path(directory), Path("unused"), "enroute", hosted=partial(enroute_fleet, args=args))
             else:
                 control(args, target, Path(directory))
