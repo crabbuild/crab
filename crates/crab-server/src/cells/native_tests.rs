@@ -1474,6 +1474,38 @@ async fn approvals_of_one_server_name_different_workflows_of_one_branch() {
     assert_eq!(host.policies[&repository].workflows.len(), 1);
 }
 
+#[tokio::test]
+async fn an_operator_approves_one_runner_image_for_all_workflows() {
+    use crate::tests::actions::{approve, signed};
+    use ed25519_dalek::SigningKey;
+
+    let local = tempfile::tempdir().unwrap();
+    let issuer = SigningKey::from_bytes(&[11; 32]);
+    let expires = unix_now_ms().unwrap() + 120_000;
+    let repository = Uuid::now_v7();
+    let policies = ["1", "2"].map(|digit| {
+        serde_json::json!({
+            "repository":repository,"owner_epoch":1,"commit":digit.repeat(40),
+            "plan_digest":digit.repeat(64),"image":format!("sha256:{}","5".repeat(64)),
+            "fence_image":format!("sha256:{}","6".repeat(64)),"expires_ms":expires
+        })
+    });
+    let key = SigningKey::from_bytes(&[13; 32]);
+    let options = signed(local.path(), &issuer, &key, policies);
+    let mut loaded = Vec::new();
+    // The release has image 5 and fence image 6.
+    for images in [["5", "5"], ["7", "7"], ["7", "5"], ["6", "6"], ["x", "x"]] {
+        for (files, digit) in options.approvals.iter().zip(images) {
+            let document = std::fs::read(&files.policy).unwrap();
+            let mut policy: serde_json::Value = serde_json::from_slice(&document).unwrap();
+            policy["image"] = format!("sha256:{}", digit.repeat(64)).into();
+            approve(files, &issuer, &policy);
+        }
+        loaded.push(enrollment::Enrollment::load(&options).await.is_ok());
+    }
+    assert_eq!(loaded, [true, true, false, false, false]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     use super::repository::actions::permits::{Active, Authority, Evidence};
@@ -1570,7 +1602,10 @@ jobs:
     for (network, valid) in [
         (vec![mirror.clone(); 16], true),
         (vec![mirror.clone(); 17], false),
-        (vec![mirror, serde_json::json!({"host":"github.com"})], false),
+        (
+            vec![mirror, serde_json::json!({"host":"github.com"})],
+            false,
+        ),
     ] {
         policy["network"] = network.into();
         assert_eq!(load(&policy).await.is_ok(), valid);

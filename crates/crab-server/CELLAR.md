@@ -260,7 +260,8 @@ image provenance independently before installation.
 
 A peer providing capacity needs a local Docker socket, runsc with a
 [size for the disk of a job](#disk-space-for-jobs), a pinned unprivileged
-runner image and the Cellar fence image.
+runner image and the Cellar fence image. To give jobs more tools, use
+[an own runner image](#tools-for-jobs).
 Before enabling the executor, [verify both OCI archives and the action
 inventory](../../crab/docs/architecture/crab-actions-runner.md#offline-release-catalog-verification)
 with the independent Ed25519 release key. Use `--install-socket /var/run/docker.sock`
@@ -269,9 +270,10 @@ Hosts without a source checkout can use the
 [standalone offline installer](../../crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
 Keep the verified receipt. The runner image must provide `/usr/bin/env`,
 `/usr/bin/prlimit`, `/bin/bash`, `/bin/sh`, `/bin/sleep`,
-`/probe/runtime/bin/node` and a writable `/tmp/job`. Do not set an
-entrypoint. Crab runs `/bin/sleep` to keep the sandbox for the longest job,
-and an entrypoint would replace it. Checkout needs `/usr/bin/git`. For Node jobs install
+`/probe/runtime/bin/node` and a writable `/tmp/job`. Its user must be
+`65534:65534`, because jobs run as that user. Do not set an entrypoint. Crab
+runs `/bin/sleep` to keep the sandbox for the longest job, and an entrypoint
+would replace it. Checkout needs `/usr/bin/git`. For Node jobs install
 the pinned setup-node distribution and Node 22.24.0 cache as in
 [`install_inputs.sh`](tests/actions/install_inputs.sh) under `/probe`.
 Use identical policies, credentials, architecture
@@ -304,7 +306,8 @@ give a job the Docker socket or host keys.
    | `plan_digest` | Reviewed 64-digit plan digest |
    | `commit` or `trusted_branch` | Exactly one source scope. Use the reviewed 40-digit lowercase Git ID for a single commit. |
    | `executor` | Lowercase hex Ed25519 public key for the runner, distinct from the issuer |
-   | `image`, `fence_image` | Distinct immutable Docker image IDs, each `sha256:` plus 64 hex digits |
+   | `image` | Immutable Docker ID of the runner image, `sha256:` plus 64 hex digits. Either the image of the catalog or [an own image](#tools-for-jobs), and the same in all approvals of a server. |
+   | `fence_image` | Immutable Docker ID of the fence image in the catalog |
    | `expires_ms` | Absolute expiry in Unix milliseconds, no later than the catalog expiry |
 
    To authorize successive commits on a trusted branch, replace the
@@ -420,6 +423,38 @@ The `crab-steps-v6` profile runs up to 32 steps in a shared workspace.
 Use fresh development Cells. Drain peers and sign a new approval before
 enabling v6. It increases checkout limits and allows bounded renewal
 during staging. Earlier approvals cannot enable these changes.
+
+#### Tools for jobs
+
+The released runner image has Git, Node, Python and common shell tools, but no
+compiler. To give jobs more tools, build an own image from it:
+
+```dockerfile
+ARG RUNNER
+FROM ${RUNNER}
+USER 0
+RUN apt-get update && apt-get install --yes --no-install-recommends build-essential
+USER 65534:65534
+```
+
+1. Build it on a host that has the released image. `RUNNER` is the `image` of the
+   verified receipt.
+
+   ```sh
+   docker build --provenance=false --build-arg RUNNER=sha256:... --tag crab-runner-tools .
+   docker image inspect --format '{{.Id}}' crab-runner-tools
+   ```
+
+2. Copy it to each peer with sandboxes, for example with `docker save` and
+   `docker load`, and check that the ID is the same there.
+3. Name this ID as `image` in every approval, sign them again and restart the
+   peers.
+
+Jobs cannot install packages, so install every tool while you build the image.
+**Crab trusts this image.** Its Node runtime reports the results of the steps, so
+a changed one could report a failed job as successful. Keep `/probe` as released.
+A server with sandboxes does not start if the image sets an entrypoint or another
+user. Rebuild the image for each release.
 
 #### Network access for jobs
 

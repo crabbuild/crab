@@ -224,6 +224,18 @@ fn check_host(info: &Value, slots: u8) -> Result<()> {
     Ok(())
 }
 
+// Jobs run as the user of the image. An entrypoint would replace the command
+// that keeps their sandbox for as long as the longest job.
+fn check_image(info: &Value) -> Result<()> {
+    let entrypoint = info["Config"]["Entrypoint"].as_array();
+    if info["Config"]["User"] != "65534:65534" || entrypoint.is_some_and(|v| !v.is_empty()) {
+        return Err(Error::Invalid(
+            "The Actions runner image needs the user 65534:65534 and no entrypoint",
+        ));
+    }
+    Ok(())
+}
+
 impl Watchdog {
     pub(super) async fn install(
         approvals: BTreeMap<String, Arc<[Endpoint]>>,
@@ -268,6 +280,7 @@ impl Watchdog {
             inspect(image(&self.fence)),
         )?;
         check_host(&host, self.slots)?;
+        check_image(&runner)?;
         for (info, id) in [(runner, &self.image), (fence, &self.fence)] {
             if info["Id"] != *id || info["Os"] != "linux" || info["Architecture"] != self.platform {
                 return Err(Error::Invalid(

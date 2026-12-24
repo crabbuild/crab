@@ -2447,7 +2447,11 @@ path. The latter trusts scripts and other source changes across commits.
 A server accepts up to 64 of these policies, at most 16 of them for the same
 repository. All policies of a repository name the same trusted branch. Each run
 and its sandboxes name the digest of their policy, so replacing one policy
-leaves the runs of the others alone.
+leaves the runs of the others alone. A policy can name an image that the operator
+derived from the released one, for example to add a compiler. All policies of a
+server then name it, because a Cell class has one image. The signature of the
+deployment authority covers its ID, and the release catalog says nothing about
+it.
 
 A Repository Cell grants as many jobs as the server has slots and knows nothing
 of the other repositories. The server therefore keeps the granted jobs of all

@@ -351,7 +351,10 @@ impl Enrollment {
             if issuer == signer
                 || issuer == key.verifying_key()
                 || approval.catalog_sha256 != format!("{:x}", Sha256::digest(&release))
-                || approval.image != catalog.image
+                // The deployment authority can approve an image with more tools
+                // than the released one, and then vouches for it.
+                || !image(&approval.image)
+                || approval.image == catalog.fence_image
                 || approval.fence_image != catalog.fence_image
                 || approval.expires_ms > expiry
                 || approval.profile != "crab-steps-v6"
@@ -387,6 +390,16 @@ impl Enrollment {
                 "Actions approvals of a repository must name one owner and trusted branch, at most 16 workflows, and each automatic workflow once",
             ));
         }
+        // A Cell class has one image, and it serves the jobs of all workflows.
+        let image = approvals[0].image.clone();
+        if approvals.iter().any(|a| a.image != image) {
+            return Err(Error::Invalid(
+                "Every Actions approval of a server must name the same runner image",
+            ));
+        }
+        if image != catalog.image {
+            tracing::info!(%image, "Actions jobs run in an approved image that is not part of the release");
+        }
         Ok(Self {
             server: Default::default(),
             policies: policies(&approvals),
@@ -394,7 +407,7 @@ impl Enrollment {
             slots: config.slots,
             turns: super::turns::Turns::new(config.slots),
             executor,
-            image: catalog.image,
+            image,
             fence_image: catalog.fence_image,
             key,
             closing: Default::default(),

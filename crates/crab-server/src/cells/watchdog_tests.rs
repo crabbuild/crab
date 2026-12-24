@@ -33,6 +33,20 @@ fn enrollment_requires_compute_capacity_and_a_limited_disk() {
 }
 
 #[test]
+fn a_runner_image_has_no_entrypoint_and_an_unprivileged_user() {
+    for (user, entrypoint, accepted) in [
+        ("65534:65534", json!(null), true),
+        ("65534:65534", json!([]), true),
+        ("65534:65534", json!(["/bin/tini"]), false),
+        ("", json!(null), false),
+        ("0:0", json!(null), false),
+    ] {
+        let info = json!({"Config": {"User": user, "Entrypoint": entrypoint}});
+        assert_eq!(check_image(&info).is_ok(), accepted, "{info}");
+    }
+}
+
+#[test]
 fn host_stop_rejects_ambiguous_targets_and_changed_identity() {
     let id = "a".repeat(64);
     let row = json!({"Id":id,"Labels":{"cellar.cell":"scope","cellar.class":CLASS},"ImageID":"image","State":"running"});
