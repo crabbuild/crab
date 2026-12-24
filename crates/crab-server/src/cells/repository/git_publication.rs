@@ -32,7 +32,16 @@ pub(crate) struct Admission {
     pub(crate) protections: Option<super::BranchProtectionSettings>,
     pub(crate) rulesets: super::rulesets::Rulesets,
     pub(crate) recent: Vec<String>,
+    pub(crate) actions: Interest,
+}
+
+/// What Actions needs from the next publication.
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct Interest {
+    /// The branches whose previous tip a rewrite or a deletion must keep.
     pub(crate) held: Vec<String>,
+    /// Whether to compare the workflow files of the default branch.
+    pub(crate) workflows: bool,
 }
 
 pub(crate) struct Admit;
@@ -49,7 +58,7 @@ impl Read for Admit {
         Ok(Admission {
             epoch: context.owner_epoch()?,
             pending: !decisions.is_empty(),
-            held: held(context, &decisions)?,
+            actions: interest(context, &decisions)?,
             cleanup: context.document(CLEANUP)?,
             protections,
             rulesets,
@@ -97,14 +106,6 @@ pub(crate) struct Decision {
     pub(crate) billing_activation: Option<String>,
 }
 
-impl Decision {
-    // Only pin retirement hands these over. Every faster completion must
-    // refuse them, or the event or the private root would be lost.
-    fn concerns_actions(&self) -> bool {
-        self.push.is_some() || !self.kept.is_empty()
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BillingOwner {
@@ -139,19 +140,28 @@ pub(crate) struct Head {
     pub(crate) oid: String,
 }
 
+/// What a publisher tells Actions about its update. The Cell saves only what
+/// the completion needs, outside of the decision.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Observed {
+    pub(crate) pulls: Option<super::actions::refresh::Changes>,
+    pub(crate) continuity: Option<super::actions::publication::Continuity>,
+}
+
 pub(crate) struct Decide;
 
 impl Mutation for Decide {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 490;
-    type Input = (Decision, Option<super::actions::refresh::Changes>);
+    type Input = (Decision, Observed);
     type Output = bool;
 
     fn execute(
         context: &mut Transaction<'_>,
-        (decision, changes): Self::Input,
+        (decision, observed): Self::Input,
     ) -> Result<MutationResult<bool>> {
-        decide(context, vec![decision], Vec::new(), changes)
+        decide(context, vec![decision], vec![observed], Vec::new())
     }
 }
 
@@ -163,6 +173,7 @@ pub(crate) struct Member {
     pub(crate) hints: Hints,
     pub(crate) transaction: crab_metadata::capsule_protocol::CapsuleTransaction,
     pub(crate) decision: Decision,
+    pub(crate) observed: Observed,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -191,6 +202,7 @@ impl Mutation for DecideBatch {
             transaction,
             decision,
             hints,
+            ..
         } in &batch
         {
             let Update::Capsule(capsule) = &decision.update else {
@@ -215,7 +227,10 @@ impl Mutation for DecideBatch {
                 || !refs.insert(reference)
                 || decision.epoch != batch[0].decision.epoch
                 || decision.placement != batch[0].decision.placement
-                || decision.concerns_actions()
+                || !decision.kept.is_empty()
+                || decision.push.as_ref().is_some_and(|push| {
+                    push.reference != reference || Some(push.commit.as_str()) != edit.new_oid()
+                })
                 || decision.billing_owner.is_some()
                 || !attempts.insert(decision.attempt)
                 || hints.attribution.as_ref().is_some_and(|hint| {
@@ -231,8 +246,11 @@ impl Mutation for DecideBatch {
                 return Err(Error::Invalid("incompatible Git publication batch"));
             }
         }
-        let (members, hints) = batch.into_iter().map(|m| (m.decision, m.hints)).unzip();
-        decide(context, members, hints, None)
+        let batch = batch.into_iter();
+        let (members, (observed, hints)) = batch
+            .map(|member| (member.decision, (member.observed, member.hints)))
+            .unzip();
+        decide(context, members, observed, hints)
     }
 }
 
@@ -254,13 +272,13 @@ fn pending(context: &Transaction<'_>) -> Result<Vec<Decision>> {
     }
 }
 
-// The branches whose previous tip a rewrite or a deletion must keep. Recovery
-// completes a pending push event only after its caller has read these.
-fn held(context: &Transaction<'_>, pending: &[Decision]) -> Result<Vec<String>> {
+// Recovery completes a pending push event only after its caller has read this.
+fn interest(context: &Transaction<'_>, pending: &[Decision]) -> Result<Interest> {
     let mut held = super::actions::lines::held(context)?;
     let events = pending.iter().filter_map(|decision| decision.push.as_ref());
     held.extend(events.map(|push| push.reference.clone()));
-    Ok(held)
+    let workflows = super::actions::publication::tracked(context)?;
+    Ok(Interest { held, workflows })
 }
 
 fn save(context: &Transaction<'_>, members: &[Decision]) -> Result<()> {
@@ -271,11 +289,38 @@ fn save(context: &Transaction<'_>, members: &[Decision]) -> Result<()> {
     }
 }
 
+// The decision fences recovery until its publication is complete. Release it
+// and hand its events to Actions in one command, or a crash could lose them.
+fn release(context: &mut Transaction<'_>, members: Vec<Decision>) -> Result<()> {
+    use super::actions::{lines, publication, push, refresh};
+    if let Some(first) = members.first() {
+        // The events below need the head that this publication made current.
+        publication::completed(context, first.attempt)?;
+    }
+    for member in members {
+        let Update::Capsule(capsule) = member.update else {
+            continue;
+        };
+        let transaction = capsule.transaction_id;
+        refresh::published(context, member.attempt, &transaction)?;
+        // Earlier events rely on the replaced tip. The new one starts another
+        // line and only compares with that tip.
+        let closed = lines::close(context, &transaction, member.kept)?;
+        if let Some(event) = member.push {
+            push::published(context, *event, transaction, &closed)?;
+        }
+        for line in closed.into_values() {
+            lines::leave(context, line)?;
+        }
+    }
+    save(context, &[])
+}
+
 fn decide(
     context: &mut Transaction<'_>,
     members: Vec<Decision>,
+    observed: Vec<Observed>,
     hints: Vec<Hints>,
-    changes: Option<super::actions::refresh::Changes>,
 ) -> Result<MutationResult<bool>> {
     for decision in &members {
         if decision.attempt.is_nil()
@@ -320,9 +365,10 @@ fn decide(
     }
     // One native output gate covers every prepared capsule. Provider writes
     // that make refs visible are forbidden until the command succeeds.
-    if let [decision] = members.as_slice() {
+    let mut continuity = Vec::new();
+    for (decision, observed) in members.iter().zip(observed) {
         let capsule = matches!(decision.update, Update::Capsule(_));
-        if decision.concerns_actions() && !capsule {
+        if !capsule && (decision.push.is_some() || !decision.kept.is_empty()) {
             return Err(Error::RequestConflict);
         }
         if let Some(push) = &decision.push
@@ -330,10 +376,12 @@ fn decide(
         {
             return Ok(MutationResult::Rejected(false));
         }
-        if let Some(changes) = changes.filter(|_| capsule) {
+        if let Some(changes) = observed.pulls.filter(|_| capsule) {
             super::actions::refresh::capture(context, decision.attempt, changes)?;
         }
+        continuity.push(observed.continuity);
     }
+    super::actions::publication::decided(context, members[0].attempt, &continuity)?;
     save(context, &members)?;
     // Apply the advisory indexes only on first acceptance, within this same
     // durable command. Readers still require the visible transaction or receipt.
@@ -406,9 +454,9 @@ impl Mutation for Finish {
                     return Err(Error::Invalid("no pending Git decision"));
                 };
                 if !members.iter().map(|m| m.attempt).eq(attempts)
-                    || members.iter().any(|m| {
-                        m.concerns_actions() || m.billing_owner.is_some() || m.materialized
-                    })
+                    || members
+                        .iter()
+                        .any(|m| m.billing_owner.is_some() || m.materialized)
                 {
                     return Err(Error::Invalid("mismatched Git publication completion"));
                 }
@@ -426,7 +474,7 @@ impl Mutation for Finish {
                         epoch: first.epoch,
                     },
                 )?;
-                save(context, &[])?;
+                release(context, members)?;
                 return Ok(MutationResult::Success(None));
             }
             Completion::GroupMaterialized(ids) | Completion::GroupPinsRetired(ids) => {
@@ -443,7 +491,7 @@ impl Mutation for Finish {
                         }
                         save(context, &members)?;
                     } else if members.iter().all(|m| m.materialized) {
-                        save(context, &[])?;
+                        release(context, members)?;
                     }
                 }
                 return Ok(MutationResult::Success(None));
@@ -455,28 +503,11 @@ impl Mutation for Finish {
                 activation,
             } => (attempt, Some(activation)),
             Completion::PinsRetired(attempt) => {
-                if let Some(index) = members
+                if members
                     .iter()
-                    .position(|p| p.attempt == attempt && p.materialized)
+                    .any(|m| m.attempt == attempt && m.materialized)
                 {
-                    use super::actions::{lines, push, refresh};
-                    // The same decision also fences recovery after the public
-                    // ref commit. Hand off its event once, after identity tracking.
-                    let retired = members.remove(index);
-                    if let Update::Capsule(capsule) = retired.update {
-                        let transaction = capsule.transaction_id;
-                        refresh::published(context, attempt, &transaction)?;
-                        // Earlier events rely on the replaced tip. The new one
-                        // starts another line and only compares with that tip.
-                        let closed = lines::close(context, &transaction, retired.kept)?;
-                        if let Some(event) = retired.push {
-                            push::published(context, *event, transaction, &closed)?;
-                        }
-                        for line in closed.into_values() {
-                            lines::leave(context, line)?;
-                        }
-                    }
-                    save(context, &members)?;
+                    release(context, members)?;
                 }
                 return Ok(MutationResult::Success(None));
             }
@@ -565,7 +596,7 @@ impl Read for Get {
 pub(crate) struct Recovery {
     pub(crate) pending: Vec<Decision>,
     pub(crate) cleanup: Option<Cleanup>,
-    pub(crate) held: Vec<String>,
+    pub(crate) actions: Interest,
 }
 
 pub(crate) struct GetPending;
@@ -579,7 +610,7 @@ impl Read for GetPending {
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
         let pending = pending(context)?;
         Ok(Recovery {
-            held: held(context, &pending)?,
+            actions: interest(context, &pending)?,
             pending,
             cleanup: context.document(CLEANUP)?,
         })

@@ -661,6 +661,114 @@ fn existing_commits_and_ref_deletions_introduce_no_changed_paths() {
     assert!(plan.changed_path_hashes().is_empty());
 }
 
+struct Watching(Source, WatchedDirectory);
+
+impl GraphSource for Watching {
+    fn trusted_kind(&mut self, oid: &ObjectId) -> std::result::Result<Option<Kind>, SourceError> {
+        self.0.trusted_kind(oid)
+    }
+
+    fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError> {
+        self.0.read(oid)
+    }
+
+    fn watched_directory(&self) -> Option<&WatchedDirectory> {
+        Some(&self.1)
+    }
+}
+
+/// Publishes a commit with an optional workflow file and one file beside it.
+fn publish(
+    source: &mut Source,
+    parents: &[ObjectId],
+    workflow: Option<&[u8]>,
+    owners: &[u8],
+) -> ObjectId {
+    let mut store = |kind, body: Vec<u8>| {
+        let oid = object_id(kind, &body);
+        source.objects.insert(oid, (kind, body));
+        oid
+    };
+    let owners = store(Kind::Blob, owners.to_vec());
+    let mut directory = vec![("100644", b"CODEOWNERS".as_slice(), owners)];
+    if let Some(workflow) = workflow {
+        let file = store(Kind::Blob, workflow.to_vec());
+        let files = store(Kind::Tree, tree(&[("100644", b"ci.yml", file)]));
+        directory.push(("40000", b"workflows", files));
+    }
+    let directory = store(Kind::Tree, tree(&directory));
+    let root = store(Kind::Tree, tree(&[("40000", b".github", directory)]));
+    store(Kind::Commit, commit(root, parents, "publish"))
+}
+
+fn keeps_workflows(source: Source, name: &str, old: ObjectId, new: ObjectId) -> bool {
+    let watched = WatchedDirectory {
+        reference: "refs/heads/main".into(),
+        path: &[b".github", b"workflows"],
+    };
+    validate(
+        &incoming(&[]),
+        &BTreeMap::from([(name.to_owned(), old)]),
+        &[update(name, Some(old), Some(new))],
+        policy,
+        &mut Watching(source, watched),
+        graph_limits(),
+        || false,
+    )
+    .unwrap()
+    .keeps_watched_directory()
+}
+
+#[test]
+fn a_branch_keeps_a_watched_directory_if_both_tips_have_the_same_one() {
+    let (none, first, second) = (None, Some(b"first".as_slice()), Some(b"second".as_slice()));
+    for (case, old, new, kept) in [
+        ("another file changed", (first, b"a"), (first, b"b"), true),
+        ("no tip has one", (none, b"a"), (none, b"b"), true),
+        ("a file in it changed", (first, b"a"), (second, b"a"), false),
+        ("it is new", (none, b"a"), (first, b"a"), false),
+        ("it is gone", (first, b"a"), (none, b"a"), false),
+    ] {
+        // Both commits are published already, so neither counts as a change.
+        let mut source = Source {
+            trusted: true,
+            ..Source::default()
+        };
+        let old = publish(&mut source, &[], old.0, old.1);
+        let new = publish(&mut source, &[old], new.0, new.1);
+        assert_eq!(
+            keeps_workflows(source, "refs/heads/main", old, new),
+            kept,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn another_branch_says_nothing_about_a_watched_directory() {
+    let mut source = Source {
+        trusted: true,
+        ..Source::default()
+    };
+    let old = publish(&mut source, &[], None, b"a");
+    let new = publish(&mut source, &[old], None, b"b");
+
+    assert!(!keeps_workflows(source, "refs/heads/feature", old, new));
+}
+
+#[test]
+fn an_unreadable_old_tip_does_not_refuse_the_update_of_a_watched_branch() {
+    let mut source = Source {
+        trusted: true,
+        ..Source::default()
+    };
+    let old = publish(&mut source, &[], None, b"damaged");
+    source.objects.retain(|_, (kind, _)| *kind == Kind::Commit);
+    let new = publish(&mut source, &[old], None, b"repaired");
+
+    assert!(!keeps_workflows(source, "refs/heads/main", old, new));
+}
+
 #[test]
 fn changed_paths_compare_merge_commits_with_every_parent() {
     let a = object_id(Kind::Blob, b"a");

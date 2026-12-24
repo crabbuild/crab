@@ -594,7 +594,7 @@ async fn run_request(
         None
     };
     let relied_on = fence.as_ref().map_or_else(Vec::new, |fence| {
-        super::action_push::relied_on(server, &entry, &fence.held, &request.updates)
+        super::action_push::relied_on(server, &entry, &fence.interest.held, &request.updates)
     });
     let plan_id = input.plan_id.clone().or_else(|| {
         if !relied_on.is_empty()
@@ -635,11 +635,8 @@ async fn run_request(
     });
     // Plan and ref claims can outlast the leader's shared lease acquisition.
     // Register interest now. Only a validated ref holder can enter the queue.
-    // Each member has one branch edit and no event. Push events and pull
-    // request refreshes therefore need a decision of their own.
     let batch = (input.wire
-        && fence.as_ref().is_some_and(|fence| fence.push.is_none())
-        && super::action_push::refresh_policy(server, &entry).is_none()
+        && fence.is_some()
         && plan_id.is_some()
         && matches!(input.publication, Publication::NativePush)
         && principal.import_grant().is_none()
@@ -1368,6 +1365,11 @@ async fn publish_attempt(
         linear_refs,
     );
     options.subtree = Some(crate::iceberg::publication_observer(server, entry));
+    options.watched_directory = mutation
+        .fence
+        .as_ref()
+        .filter(|fence| fence.interest.workflows)
+        .map(|_| crate::actions::directory(view.head()));
     let tips = attempt.tips.iter();
     options.retained_tips = tips
         .map(|(reference, root)| (root.name.clone(), reference.clone()))
@@ -1474,28 +1476,24 @@ async fn publish_attempt(
     (mutation.closing_issues, mutation.qualified_closing_issues) =
         std::mem::take(&mut *closing_issues.lock().map_err(|_| ReceiveError::Cancelled)?);
     if let Some(fence) = &mut mutation.fence {
+        use super::action_push;
+        let (updates, plan) = (&request.updates, prepared.plan());
         if let Some(push) = &mut fence.push {
-            super::action_push::record_base(push, prepared.plan());
+            action_push::record_base(push, plan);
         }
-        let created = prepared.plan().refs();
         fence.kept = attempt.tips;
         fence
             .kept
-            .retain(|_, root| created.contains_key(&root.name));
+            .retain(|_, root| plan.refs().contains_key(&root.name));
+        fence.observed.continuity = action_push::continuity(entry, &view, updates, plan);
+        if principal.import_grant().is_none() {
+            fence.observed.pulls = action_push::changes(server, entry, &view, updates);
+        }
     }
     let changed_path_hashes = prepared.plan().changed_path_hashes().clone();
     mutation.linear_history = Some(prepared.plan().linear_history().clone());
     mutation.rewritten_refs = prepared.plan().rewritten_refs().clone();
     mutation.check_policy(&policy, view.head(), actor)?;
-    if let Some(fence) = mutation.fence.as_mut()
-        && !defer_readiness
-        && principal.import_grant().is_none()
-        && let Some(branch) = super::action_push::refresh_policy(server, entry)
-        && view.head() == branch.reference
-    {
-        fence.pulls =
-            super::action_push::changes(branch, refs.get(&branch.reference), &request.updates);
-    }
     let dependency_limits = dependency_limits();
     let pointers = prepared.plan().pointers();
     let source = match &input.publication {

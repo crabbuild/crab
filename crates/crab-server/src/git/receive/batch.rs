@@ -38,6 +38,11 @@ impl Queue {
         self.preparing.receiver_count() > 1
     }
 
+    #[cfg(test)]
+    pub(crate) async fn waiting(&self) -> usize {
+        self.ready.lock().await.len()
+    }
+
     // Rejection or cancellation drops interest without an async cleanup.
     pub(crate) fn prepare(&self) -> Candidate<'_> {
         Candidate {
@@ -163,11 +168,17 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
         members.push(proposal.member);
         replies.push(proposal.reply);
     }
+    let count = members.len();
+    if count > 1 {
+        // A refused event would reject the pushes of the other writers too. In
+        // a group it only loses its runs, for the reason that Crab reports.
+        let pushes = members.iter_mut().filter_map(|m| m.decision.push.as_mut());
+        pushes.for_each(|push| push.refusable = false);
+    }
     let decisions = members
         .iter()
         .map(|m| m.decision.clone())
         .collect::<Vec<_>>();
-    let count = members.len();
     let accepted = client
         .command::<DecideBatch>(repo.id, identity, members)
         .await

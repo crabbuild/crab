@@ -10,7 +10,9 @@ use crate::{
             actions::{
                 Binding, GetState,
                 lines::Root,
-                push::{self, Comparison, Origin, Policy, Push, QueueFull},
+                publication::Continuity,
+                push::{self, Comparison, Origin, Push, QueueFull},
+                refresh::Changes,
             },
             collaboration::lifecycle::LifecycleStatus,
         },
@@ -21,6 +23,7 @@ use crate::{
 };
 use crab_git::receive_plan::{RefUpdate, ValidatedRefUpdates};
 use crab_metadata::capsule_protocol::CapsuleRefEdit;
+use crab_read::capsule_protocol::CapsuleRepositoryView;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -120,22 +123,46 @@ pub(super) async fn check_queue(server: &Server, repo: &Repository, push: &Push)
     Ok(())
 }
 
-// Group commits and pull request capture must agree on this policy. A push
-// batched while it applies would leave its open pull requests stale.
-pub(super) fn refresh_policy<'a>(server: &'a Server, repo: &Repository) -> Option<&'a Policy> {
-    server.actions_policy.as_ref().filter(|policy| {
-        policy.updates().is_some()
-            && policy.repository == repo.id
-            && policy.epoch == repo.ownership_epoch
+/// States that these updates keep the workflow files of the default branch.
+///
+/// Without this, the completion reads the published commit itself.
+pub(super) fn continuity(
+    repo: &Repository,
+    view: &CapsuleRepositoryView,
+    updates: &[RefUpdate],
+    plan: &ValidatedRefUpdates,
+) -> Option<Continuity> {
+    let head = view.head();
+    let (before, after) = match updates.iter().find(|u| u.name == head && u.old != u.new) {
+        Some(update) if plan.keeps_watched_directory() => {
+            (update.old?.to_string(), update.new?.to_string())
+        }
+        Some(_) => return None,
+        None => {
+            let tip = view.refs().get(head)?;
+            (tip.clone(), tip.clone())
+        }
+    };
+    Some(Continuity {
+        epoch: repo.ownership_epoch,
+        reference: head.to_owned(),
+        before,
+        after,
     })
 }
 
+/// Finds the updates that the open pull requests of the trusted branch must test.
 pub(super) fn changes(
-    branch: &Policy,
-    current: Option<&String>,
+    server: &Server,
+    repo: &Repository,
+    view: &CapsuleRepositoryView,
     updates: &[RefUpdate],
-) -> Option<crate::cells::repository::actions::refresh::Changes> {
-    use crate::cells::repository::actions::refresh::Changes;
+) -> Option<Changes> {
+    let branch = server.actions_policy.as_ref().filter(|policy| {
+        policy.repository == repo.id
+            && policy.epoch == repo.ownership_epoch
+            && policy.reference == view.head()
+    })?;
     let enrollment = branch.updates()?;
     let mut heads = BTreeMap::new();
     for update in updates
@@ -155,7 +182,7 @@ pub(super) fn changes(
             heads.insert(update.name.clone(), oid.to_string());
         }
     }
-    let base = current?.clone();
+    let base = view.refs().get(&branch.reference)?.clone();
     (!heads.is_empty()).then_some(Changes {
         enrollment,
         base,

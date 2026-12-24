@@ -485,6 +485,7 @@ async fn verify_publication(roots: &[&str]) {
                             crab_remote::prepare::Options {
                                 inspect_visible_tip: None,
                                 subtree: None,
+                                watched_directory: None,
                                 retained_tips: BTreeMap::new(),
                                 layout: leased_repo.layout.clone(),
                                 graph: crab_git::receive_plan::GraphLimits {

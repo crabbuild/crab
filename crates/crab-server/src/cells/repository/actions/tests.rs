@@ -1381,9 +1381,13 @@ fn move_branch(
     push: Option<push::Push>,
     kept: Option<(&str, &lines::Root)>,
 ) -> Result<()> {
+    let attempt = decide(ctx, push, kept)?;
+    complete_publication(ctx, attempt)
+}
+
+fn complete_publication(ctx: &mut Transaction<'_>, attempt: Uuid) -> Result<()> {
     use git_publication::{Completion, Finish};
 
-    let attempt = decide(ctx, push, kept)?;
     for completion in [
         Completion::Materialized(attempt),
         Completion::PinsRetired(attempt),
@@ -1502,7 +1506,8 @@ fn undecided(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     assert!(lines::held(ctx)?.is_empty());
     let recovery = git_publication::GetPending::execute(ctx, ())?;
     let admission = git_publication::Admit::execute(ctx, ())?;
-    assert_eq!([recovery.held, admission.held], [[BRANCH], [BRANCH]]);
+    let held = [recovery.actions.held, admission.actions.held];
+    assert_eq!(held, [[BRANCH], [BRANCH]]);
     Ok(())
 }
 
@@ -1678,18 +1683,17 @@ fn recovered(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     Ok(())
 }
 
-fn decide(
-    ctx: &mut Transaction<'_>,
+fn decision(
+    ctx: &Transaction<'_>,
     push: Option<push::Push>,
     kept: Option<(&str, &lines::Root)>,
-) -> Result<Uuid> {
+) -> Result<git_publication::Decision> {
     use crab_coordination::write_coordinator::CoordinatedCapsulePublication;
-    use git_publication::{Decide, Decision, Update};
+    use git_publication::{Decision, Update};
 
-    let attempt = Uuid::now_v7();
     let kept = kept.map(|(reference, root)| (reference.into(), root.clone()));
-    let decision = Decision {
-        attempt,
+    Ok(Decision {
+        attempt: Uuid::now_v7(),
         epoch: ctx.owner_epoch()?,
         placement: 1,
         update: Update::Capsule(CoordinatedCapsulePublication {
@@ -1707,10 +1711,201 @@ fn decide(
         billing_acknowledged_at_ms: None,
         billing_sequence: None,
         billing_activation: None,
+    })
+}
+
+fn decide(
+    ctx: &mut Transaction<'_>,
+    push: Option<push::Push>,
+    kept: Option<(&str, &lines::Root)>,
+) -> Result<Uuid> {
+    let decision = decision(ctx, push, kept)?;
+    observe(ctx, decision, None)
+}
+
+fn observe(
+    ctx: &mut Transaction<'_>,
+    decision: git_publication::Decision,
+    continuity: Option<publication::Continuity>,
+) -> Result<Uuid> {
+    use git_publication::{Decide, Observed};
+
+    let attempt = decision.attempt;
+    let observed = Observed {
+        pulls: None,
+        continuity,
     };
-    let decided = Decide::execute(ctx, (decision, None))?;
+    let decided = Decide::execute(ctx, (decision, observed))?;
     assert!(matches!(decided, MutationResult::Success(true)));
     Ok(attempt)
+}
+
+// The registry knows the workflow files of one commit. A publication that keeps
+// them says so, and its completion then needs no look at the new commit.
+fn continued(ctx: &mut Transaction<'_>, repository: Uuid, workflow: Uuid) -> Result<()> {
+    use publication::{Continuity, Tracking};
+
+    let kept = |epoch, reference: &str, before, after| Continuity {
+        epoch,
+        reference: reference.into(),
+        before: oid(before),
+        after: oid(after),
+    };
+    let head = |ctx: &Transaction<'_>| {
+        let registry = state(ctx)?.unwrap().registry.unwrap();
+        assert_eq!(registry.workflows[PATH], workflow);
+        Ok::<_, Error>(registry.head.unwrap())
+    };
+    let publish = |ctx: &mut Transaction<'_>, continuity| {
+        let decision = decision(ctx, None, None)?;
+        let attempt = observe(ctx, decision, Some(continuity))?;
+        let look = Tracking::execute(ctx, (attempt, 1))?;
+        complete_publication(ctx, attempt)?;
+        Ok::<_, Error>((look, head(ctx)?))
+    };
+    let main = |commit| (BRANCH.to_owned(), oid(commit));
+    for (before, after) in [('a', 'a'), ('a', 'b')] {
+        let known = kept(1, BRANCH, before, after);
+        assert_eq!(publish(ctx, known)?, (None, main(after)));
+    }
+    // Another writer moved the branch, or the statement is about another branch
+    // or from another owner.
+    for unknown in [
+        kept(1, BRANCH, 'c', 'c'),
+        kept(1, BRANCH, 'a', 'c'),
+        kept(1, TOPIC, 'b', 'b'),
+        kept(2, BRANCH, 'b', 'b'),
+    ] {
+        assert_eq!(publish(ctx, unknown)?, (Some(main('b')), main('b')));
+    }
+
+    // The event gets the workflows of its own commit.
+    let push = updated(ctx, repository, oid('c'));
+    let event = push.binding.submission;
+    let decision = decision(ctx, Some(push), None)?;
+    let attempt = observe(ctx, decision, Some(kept(1, BRANCH, 'b', 'c')))?;
+    complete_publication(ctx, attempt)?;
+    assert_eq!(head(ctx)?, main('c'));
+    let pending: push::Pending = ctx.document(&push::key(event))?.unwrap();
+    assert_eq!(pending.workflows, [(PATH.into(), workflow)].into());
+
+    // A manual run can look at the branch before the completion does.
+    let decision = self::decision(ctx, None, None)?;
+    let attempt = observe(ctx, decision, Some(kept(1, BRANCH, 'c', 'd')))?;
+    let mut ledger = state(ctx)?.unwrap();
+    ledger.registry.as_mut().unwrap().head = Some(main('e'));
+    ctx.put_document(STATE, &ledger)?;
+    assert_eq!(Tracking::execute(ctx, (attempt, 1))?, Some(main('e')));
+    complete_publication(ctx, attempt)?;
+    assert_eq!(head(ctx)?, main('e'));
+    Ok(())
+}
+
+// One decision moves the trusted branch and the head of an open pull request.
+// Both events must follow the transaction of their own branch. The new head only
+// knows the old base, so whichever event comes last has to test both new tips.
+fn shared(ctx: &mut Transaction<'_>, repository: Uuid, workflow: Uuid) -> Result<()> {
+    use crab_metadata::capsule_protocol::{CapsuleRefEdit, CapsuleTransaction};
+    use git_publication::{Completion, DecideBatch, Finish, Member, Observed, Update};
+    use publication::Continuity;
+
+    let pull = open(ctx)?;
+    let approval = approval(ctx).updates().unwrap();
+    let mut tips = ['a', 'b'];
+    // The publisher completes a group in one command, a later owner in two.
+    for (recovered, next) in [(false, ['c', 'd']), (true, ['e', 'f'])] {
+        let [base, head] = tips.map(oid);
+        let [new_base, new_head] = next.map(oid);
+        let mut push = updated(ctx, repository, new_base.clone());
+        push.refusable = false;
+        let event = push.binding.submission;
+        let mut moved = [
+            (BRANCH, &base, &new_base, Some(push)),
+            (TOPIC, &head, &new_head, None),
+        ];
+        if recovered {
+            moved.reverse();
+        }
+        let mut transactions = BTreeMap::new();
+        let mut attempts = Vec::new();
+        let mut group = Vec::new();
+        for (reference, old, new, push) in moved {
+            let edit = CapsuleRefEdit::new(reference, Some(old.clone()), Some(new.clone()), None);
+            let plan = blake3::hash(Uuid::now_v7().as_bytes()).to_string();
+            let root = "0".repeat(64);
+            let transaction = CapsuleTransaction::for_plan_attempt(&root, &plan, vec![edit]);
+            let transaction = transaction.unwrap();
+            let mut decision = decision(ctx, push, None)?;
+            let Update::Capsule(capsule) = &mut decision.update else {
+                panic!("expected a capsule");
+            };
+            capsule.transaction_id = transaction.id().unwrap();
+            transactions.insert(reference, capsule.transaction_id.clone());
+            attempts.push(decision.attempt);
+            let trusted = reference == BRANCH;
+            let after = if trusted { new.clone() } else { base.clone() };
+            let heads = (!trusted).then(|| (reference.into(), new.clone()));
+            group.push(Member {
+                hints: Default::default(),
+                transaction,
+                decision,
+                observed: Observed {
+                    pulls: Some(refresh::Changes {
+                        enrollment: approval.clone(),
+                        base: after.clone(),
+                        heads: heads.into_iter().collect(),
+                    }),
+                    continuity: Some(Continuity {
+                        epoch: 1,
+                        reference: BRANCH.into(),
+                        before: base.clone(),
+                        after,
+                    }),
+                },
+            });
+        }
+        let decided = DecideBatch::execute(ctx, group)?;
+        assert!(matches!(decided, MutationResult::Success(true)));
+        assert!(publication::Tracking::execute(ctx, (attempts[0], 1))?.is_none());
+        let retired = git_publication::Admit::execute(ctx, ())?.cleanup;
+        let completions = if recovered {
+            vec![
+                Completion::GroupMaterialized(attempts.clone()),
+                Completion::GroupPinsRetired(attempts.clone()),
+                // A lost reply repeats the command.
+                Completion::GroupPinsRetired(attempts),
+            ]
+        } else {
+            vec![Completion::Published {
+                attempts,
+                retired: retired.map(|cleanup| cleanup.attempt),
+            }]
+        };
+        for completion in completions {
+            Finish::execute(ctx, completion)?;
+        }
+        assert!(git_publication::Get::execute(ctx, ())?.is_none());
+        let registry = state(ctx)?.unwrap().registry.unwrap();
+        assert_eq!(registry.head, Some((BRANCH.into(), new_base.clone())));
+        let pushed: push::Pending = ctx.document(&push::key(event))?.unwrap();
+        assert_eq!(pushed.transaction, transactions[BRANCH]);
+        assert_eq!(pushed.workflows, [(PATH.into(), workflow)].into());
+        let synchronized = pending(ctx, &pull)?.origin;
+        assert_eq!(synchronized.transaction, transactions.remove(TOPIC));
+        assert_eq!(waiting(ctx, &pull)?, (base, new_head.clone()));
+        if recovered {
+            let page = page(ctx)?;
+            assert_eq!(page.sweep.transaction, transactions.remove(BRANCH));
+            advance(ctx, page, next[1])?;
+        } else {
+            assert!(refresh::due(ctx)?.is_none());
+            let covering = latest(ctx, &pull)?;
+            absent(ctx, covering, None, Some(next.into()))?;
+        }
+        assert_eq!(waiting(ctx, &pull)?, (new_base, new_head));
+        tips = next;
+    }
+    Ok(())
 }
 
 // Each check waits as long as the request has. An accepted decision can still
@@ -1777,6 +1972,8 @@ pub(in crate::cells::repository) enum Case {
     Rewritten,
     Abandoned,
     Undecided,
+    Continued,
+    Shared,
 }
 
 impl Case {
@@ -1845,6 +2042,8 @@ impl Mutation for Exercise {
             Case::Rewritten => rewritten(ctx, repository)?,
             Case::Abandoned => abandoned(ctx, repository)?,
             Case::Undecided => undecided(ctx, repository)?,
+            Case::Continued => continued(ctx, repository, workflow)?,
+            Case::Shared => shared(ctx, repository, workflow)?,
         }
         // Discard the runs before their alarm can deliver them.
         Ok(MutationResult::Rejected(()))
@@ -2091,6 +2290,16 @@ async fn a_root_goes_once_no_event_of_its_branch_is_left() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_undecided_push_event_already_holds_its_branch() {
     exercise(Case::Undecided).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_that_keeps_the_workflows_needs_no_look_at_its_commit() {
+    exercise(Case::Continued).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_decision_hands_over_the_event_of_each_branch() {
+    exercise(Case::Shared).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

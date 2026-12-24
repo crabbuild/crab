@@ -1445,6 +1445,7 @@ async fn exercise_group(recover: bool) {
             },
             transaction: plans[index].1.clone(),
             decision: decisions[index].clone(),
+            observed: Default::default(),
         }
     };
     let recent = async || {
@@ -1743,6 +1744,31 @@ async fn exercise_group(recover: bool) {
     };
     keeping.decision.kept = [("refs/heads/topic-2".into(), root)].into();
     assert!(refused(keeping).await);
+    // An event has to name the branch and the commit of its own transaction.
+    for (branch, commit) in [(3, 2), (2, 3)] {
+        use crate::cells::repository::actions::{Binding, push};
+        let mut second = member(1);
+        second.hints = Default::default();
+        second.decision.push = Some(Box::new(push::Push {
+            binding: Binding {
+                repository: repo.id,
+                owner_epoch: repo.ownership_epoch,
+                actor: actor.clone(),
+                submission: Uuid::now_v7(),
+                fingerprint: push::digest([]),
+            },
+            origin: push::Origin {
+                plan: plans[1].0.clone(),
+                previous: Some(format!("{:040x}", 12)),
+                comparison: None,
+            },
+            reference: format!("refs/heads/topic-{branch}"),
+            commit: format!("{commit:040x}"),
+            workflows: BTreeMap::new(),
+            refusable: false,
+        }));
+        assert!(refused(second).await);
+    }
     assert!(pending().await.is_empty());
     fixtures::close(&server).await;
 }

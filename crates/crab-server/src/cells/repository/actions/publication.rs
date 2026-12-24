@@ -2,6 +2,89 @@
 use super::*;
 use crate::cells::repository::git_publication;
 
+const NEXT: &str = "actions/v1/next-head";
+
+/// States that a publication keeps the workflow files of the default branch.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Continuity {
+    pub epoch: u32,
+    pub reference: String,
+    /// The commits of that branch before and after the publication.
+    pub before: String,
+    pub after: String,
+}
+
+// The head that the registry gets once the decision with this first attempt
+// completes.
+#[derive(Deserialize, Serialize)]
+struct Next {
+    attempt: Uuid,
+    previous: (String, String),
+    commit: String,
+}
+
+/// Whether a publication needs to compare the workflow files of the default branch.
+pub(in crate::cells::repository) fn tracked(ctx: &Transaction<'_>) -> Result<bool> {
+    let registry = state(ctx)?.and_then(|s| s.registry);
+    Ok(registry.is_some_and(|r| r.head.is_some()))
+}
+
+/// Saves the next head if every publication of a decision keeps the files that
+/// the registry knows. Its completion then needs no look at the new commit.
+pub(in crate::cells::repository) fn decided(
+    ctx: &Transaction<'_>,
+    attempt: Uuid,
+    members: &[Option<Continuity>],
+) -> Result<()> {
+    let registry = state(ctx)?.and_then(|s| s.registry);
+    let Some((epoch, previous)) = registry.and_then(|r| Some((r.epoch, r.head?))) else {
+        return Ok(());
+    };
+    let mut commit = previous.1.clone();
+    for member in members {
+        // The registry never saw the files of any other commit.
+        let known = |kept: &&Continuity| {
+            kept.epoch == epoch && kept.reference == previous.0 && kept.before == previous.1
+        };
+        let Some(kept) = member.as_ref().filter(known) else {
+            return Ok(());
+        };
+        if kept.after != kept.before {
+            commit.clone_from(&kept.after);
+        }
+    }
+    let next = Next {
+        attempt,
+        previous,
+        commit,
+    };
+    ctx.put_document(NEXT, &next)
+}
+
+/// Gives the registry the head that the decision announced.
+pub(in crate::cells::repository) fn completed(ctx: &Transaction<'_>, attempt: Uuid) -> Result<()> {
+    let Some(next) = ctx
+        .document::<Next>(NEXT)?
+        .filter(|next| next.attempt == attempt)
+    else {
+        return Ok(());
+    };
+    ctx.delete_document(NEXT)?;
+    let Some(mut ledger) = state(ctx)? else {
+        return Ok(());
+    };
+    // A manual run or a new owner can have observed the branch since.
+    let registry = ledger.registry.as_mut();
+    if let Some(registry) = registry.filter(|r| r.head.as_ref() == Some(&next.previous))
+        && next.commit != next.previous.1
+    {
+        registry.head = Some((next.previous.0, next.commit));
+        ctx.put_document(STATE, &ledger)?;
+        super::super::advance_revision(ctx)?;
+    }
+    Ok(())
+}
+
 pub(crate) struct Tracking;
 
 impl Read for Tracking {
@@ -21,6 +104,10 @@ impl Read for Tracking {
         }
         // An unmoved branch still needs new identities after a transfer.
         let head = registry.head.filter(|_| registry.epoch == epoch);
+        let next = ctx.document::<Next>(NEXT)?;
+        if next.is_some_and(|n| n.attempt == attempt && Some(&n.previous) == head.as_ref()) {
+            return Ok(None);
+        }
         Ok(Some(head.unwrap_or_default()))
     }
 }

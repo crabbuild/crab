@@ -20,6 +20,7 @@ pub(super) fn options(
     crab_remote::prepare::Options {
         inspect_visible_tip,
         subtree: None,
+        watched_directory: None,
         retained_tips: Default::default(),
         layout,
         graph: GraphLimits {

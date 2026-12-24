@@ -93,6 +93,8 @@ pub struct Options<P> {
     /// Inspect this tip's changed paths even if it already has a visibility proof.
     pub inspect_visible_tip: Option<ObjectId>,
     pub subtree: Option<receive_plan::SubtreeObserver>,
+    /// Report whether this branch keeps the directory.
+    pub watched_directory: Option<receive_plan::WatchedDirectory>,
     /// Refs to create at the previous commit of a branch if this publication
     /// rewrites or deletes that branch, as the created name and the branch.
     ///
@@ -978,6 +980,7 @@ struct Source<'a> {
     prior: Option<(String, ObjectId)>,
     inspect_visible_tip: Option<ObjectId>,
     subtree: Option<receive_plan::SubtreeObserver>,
+    watched_directory: Option<receive_plan::WatchedDirectory>,
     handle: tokio::runtime::Handle,
 }
 
@@ -1025,6 +1028,10 @@ impl GraphSource for Source<'_> {
 
     fn subtree(&mut self) -> Option<&mut receive_plan::SubtreeObserver> {
         self.subtree.as_mut()
+    }
+
+    fn watched_directory(&self) -> Option<&receive_plan::WatchedDirectory> {
+        self.watched_directory.as_ref()
     }
 
     fn trusted_kind(&mut self, oid: &ObjectId) -> SourceResult<Option<Kind>> {
@@ -1129,6 +1136,7 @@ pub async fn prepare_capsule_with_commit_observer(
         cancel,
         move |source, base, flag, cancel| {
             source.subtree = options.subtree;
+            source.watched_directory = options.watched_directory;
             let incoming = match input {
                 None => IncomingPack::empty(&space)?,
                 Some(mut input) => {
@@ -1255,6 +1263,7 @@ pub async fn plan_verified(
         cancel,
         move |source, base, _, cancel| {
             source.subtree = options.subtree;
+            source.watched_directory = options.watched_directory;
             plan_refs(
                 &received,
                 base,
@@ -1326,6 +1335,7 @@ async fn with_source<T: Send + 'static>(
             prior: None,
             inspect_visible_tip,
             subtree: None,
+            watched_directory: None,
             handle: handle.clone(),
         };
         let result = if cancel.is_cancelled() {

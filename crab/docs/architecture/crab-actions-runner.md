@@ -2273,14 +2273,20 @@ the submission to the actor, repository, ownership epoch, filename, inputs,
 branch selection and expected commit. Each new admission reconciles the
 default branch's complete path set against the last reserved Git generation.
 Older generations cannot overwrite newer ones. A path absent from a capture
-loses its UUID, and a transfer resets all workflow identities. After the
-first reservation, normal Git publication and recovery check the default
-branch before retiring the publication pin. A changed tip triggers a
-directory listing. A partial or failed listing breaks identity continuity
-for every path. The next complete capture assigns new UUIDs. This process
-never dispatches a workflow. The Repository
-reserves quota with the frozen intent. Only confirmation of the source
-transaction can convert that charge into a run and retryable start.
+loses its UUID, and a transfer resets all workflow identities.
+
+After the first reservation, normal Git publication and recovery check the
+default branch before they delete the publication decision. Receive validation
+has compared the workflow directories of the old and the new commit by then.
+If they match, the decision already names the next commit, and its completion
+needs no storage request for it. Such a push takes 81 storage requests in
+`api::actions::tests`, a push to another branch 73, and one that changes a
+workflow 141. Any other changed tip triggers a directory listing. A partial or
+failed listing breaks identity continuity for every path. The next complete
+capture assigns new UUIDs. This process never dispatches a workflow.
+
+The Repository reserves quota with the frozen intent. Only confirmation of the
+source transaction can convert that charge into a run and retryable start.
 The ActionRun owns the job
 rows, queue expiry and cancellation. One run or queued job holds a
 concurrency group and the newest other claimant waits. A newer one replaces
@@ -4982,11 +4988,16 @@ opt in through an expiring signed approval. Every publication that moves
 the branch is captured, including a merge by hand, auto-merge or the
 queue. Only imports and mirror syncs are not. The publication decision
 reserves one queue slot for each approved workflow. The immutable Git plan and
-full ref determine the event ID. After workflow identity tracking, retiring the
-publication pins records the planning task under the same Repository
-transaction. A lost wake retries after 30 seconds. Each planning attempt
-checks the receipt, reads the pushed commit and discovers workflows
-within the normal Git read budgets. All workflows of an event share these
+full ref determine the event ID. After workflow identity tracking, deleting the
+publication decision records the planning task under the same Repository
+transaction. Concurrent pushes to several branches can share a decision. Each
+event then follows the transaction of its own branch. If the queue is full, a
+shared decision completes and only the run is lost, because a refusal would
+reject the other pushes too.
+
+A lost wake retries after 30 seconds. Each planning attempt checks the
+receipt, reads the pushed commit and discovers workflows within the normal
+Git read budgets. All workflows of an event share these
 reads and one admission transaction, which gives each its own run or reason.
 Idle repositories incur no additional object-store polling. A rejected plan
 releases its slot at once. Admitted runs use ordinary source expiry.

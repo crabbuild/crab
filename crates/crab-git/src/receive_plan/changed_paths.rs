@@ -189,6 +189,36 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, R, S, C> {
             })
     }
 
+    // Both commits usually share a tree near the root, so this reads little
+    // that the inspection of the changed paths does not read as well.
+    pub(super) fn same_entry(
+        &mut self,
+        old: ObjectId,
+        new: ObjectId,
+        path: &[&[u8]],
+    ) -> Result<bool> {
+        let mut old = self.commit_tree(old)?;
+        let mut new = self.commit_tree(new)?;
+        for name in path {
+            if old == new {
+                return Ok(true);
+            }
+            let before = self.tree_entries(Some(old))?.remove(*name);
+            let after = self.tree_entries(Some(new))?.remove(*name);
+            match (before, after) {
+                (None, None) => return Ok(true),
+                (Some(before), Some(after)) if before.mode == after.mode => {
+                    if !is_tree(&before) {
+                        return Ok(before.oid == after.oid);
+                    }
+                    (old, new) = (before.oid, after.oid);
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(old == new)
+    }
+
     pub(super) fn inspect_subtree(
         &mut self,
         tree: ObjectId,

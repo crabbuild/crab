@@ -98,6 +98,14 @@ impl Discovery {
     }
 }
 
+/// Lets the validation of an update report whether it keeps every workflow file.
+pub(crate) fn directory(reference: &str) -> crab_git::receive_plan::WatchedDirectory {
+    crab_git::receive_plan::WatchedDirectory {
+        reference: reference.to_owned(),
+        path: &[b".github", b"workflows"],
+    }
+}
+
 // A publication needs names only. One directory page bounds the extra
 // work regardless of repository size. Never read workflow bodies here.
 pub(crate) async fn published_paths(

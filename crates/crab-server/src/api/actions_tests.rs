@@ -3951,6 +3951,101 @@ async fn overlapping_pushes_test_the_comparison_that_both_leave() {
     close_with_worker(h, worker).await;
 }
 
+// Both pushes wait for their turn, so they share one decision. The push of the
+// base starts its own run, and the pull request needs a test of both commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_that_share_a_decision_run_the_workflows_of_both() {
+    let site = Merging::new(memory()).await;
+    site.propose("topic", &site.first).await;
+    ended(&site.h, &site.alice, 2).await;
+    let head = site.checkout.commit("head", "head").await;
+    site.checkout.git(&["switch", "main"]).await;
+    let base = site.checkout.commit("base", "base").await;
+    site.share_decision(async {}).await;
+
+    let tested = async {
+        loop {
+            let runs = site.h.json(RUNS, &site.alice).await["runs"].take();
+            let (mut pushed, mut merged) = (false, false);
+            for run in runs.as_array().unwrap() {
+                let detail = format!("{RUNS}/{}", run["id"].as_str().unwrap());
+                let run = site.h.json(&detail, &site.alice).await["run"].take();
+                pushed |= run["push"].is_object() && run["commit"] == base;
+                let pull = [&run["pull"]["base_oid"], &run["pull"]["head_oid"]];
+                merged |= pull == [&base, &head];
+            }
+            if pushed && merged {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(90), tested)
+        .await
+        .unwrap();
+    site.close().await;
+}
+
+// The queue fills after both pushes have passed the first check. A refused event
+// would reject the push of the other writer as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_queue_only_skips_the_run_of_a_push_in_a_shared_decision() {
+    let site = Merging::new(memory()).await;
+    site.checkout.git(&["branch", "topic"]).await;
+    site.checkout.push("topic").await;
+    let base = site.checkout.commit("base", "base").await;
+    site.checkout.git(&["switch", "topic"]).await;
+    site.checkout.commit("head", "head").await;
+    site.share_decision(site.command::<SetQueue>(Some(100)))
+        .await;
+    let event = site.skipped().await;
+    assert_eq!(event["code"], "queue_full");
+    assert_eq!(event["commit"], base);
+    site.close().await;
+}
+
+// Validation has already compared the workflow files of both commits. Only a
+// changed one makes the completion of a push read its branch again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_keeps_the_workflows_costs_no_more_than_any_other() {
+    let keys = tempfile::tempdir().unwrap();
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let h = skipping_host(crab_storage::Store::new(origin.clone()), keys.path()).await;
+    let alice = h.login().await;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    checkout.commit(CI, SKIPPED).await;
+    checkout.push("main").await;
+    checkout.git(&["branch", "side"]).await;
+    checkout.push("side").await;
+    h.server.finish_maintenance().await.unwrap();
+    // Later work on the pushed commits must not count as part of a push.
+    let permits = h.server.maintenance_admission.clone();
+    let count = u32::try_from(permits.available_permits()).unwrap();
+    let _maintenance = permits.acquire_many_owned(count).await.unwrap();
+
+    let requests = || {
+        let requests = origin.requests.lock().unwrap();
+        requests.gets + requests.ranges + requests.heads + requests.puts + requests.lists
+    };
+    let changed = SKIPPED.replace("exit", "exit 1");
+    let mut costs = Vec::new();
+    for (branch, name, text) in [
+        ("side", "side", "side"),
+        ("main", "main", "main"),
+        ("main", CI, &changed),
+    ] {
+        checkout.git(&["switch", branch]).await;
+        checkout.commit(name, text).await;
+        let before = requests();
+        checkout.push(branch).await;
+        costs.push(requests() - before);
+    }
+    // Measured: 73 for `side`, 81 for `main` and 141 for the changed workflow.
+    assert!(costs[1] <= costs[0] + 15, "{costs:?}");
+    assert!(costs[1] + 30 < costs[2], "{costs:?}");
+    h.close().await;
+}
+
 // The trusted branch has run its first commit. In these tests Crab itself moves
 // the branch, so no push from Git announces the commit that has to run next.
 struct Merging {
@@ -4019,6 +4114,51 @@ impl Merging {
         assert_eq!(run["commit"], *commit);
         assert_eq!(run["reference"], "refs/heads/main");
         assert!(run["push"].is_object());
+    }
+
+    // Pushes `main` and `topic` at the same time, so that one decision covers
+    // both. `prepare` runs right before it.
+    async fn share_decision(&self, prepare: impl Future<Output = ()>) {
+        use crate::cells::repository::git_publication::Admit;
+
+        self.h.server.finish_maintenance().await.unwrap();
+        let repo = self.h.server.repositories.values()[0].clone();
+        let decisions = async || {
+            let cells = self.h.server.cells().unwrap();
+            let admission = cells.query::<Admit>(repo.id, None, ()).await.unwrap();
+            admission.output.recent.len()
+        };
+        let earlier = decisions().await;
+        let turn = repo.git_publication.lock().await;
+        tokio::join!(
+            self.checkout.push("main"),
+            self.checkout.push("topic"),
+            async {
+                while repo.git_batches.waiting().await < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                prepare.await;
+                drop(turn);
+            }
+        );
+        assert_eq!(decisions().await, earlier + 1);
+    }
+
+    // Waits for an event that starts no run.
+    async fn skipped(&self) -> Value {
+        let settled = async {
+            loop {
+                let path = "/api/repos/team/private/actions/skipped";
+                let event = self.h.json(path, &self.alice).await["events"][0].take();
+                if event.is_object() {
+                    return event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), settled)
+            .await
+            .unwrap()
     }
 
     async fn command<M: crate::cells::application::Mutation>(&self, input: M::Input) -> M::Output {
@@ -4475,19 +4615,7 @@ async fn a_full_queue_only_skips_the_run_of_a_merge() {
     site.command::<SetQueue>(Some(100)).await;
     let request = site.request(&pull, "merge_commit").await;
     let commit = site.merge(&pull, &request).await;
-    let settled = async {
-        loop {
-            let path = "/api/repos/team/private/actions/skipped";
-            let event = site.h.json(path, &site.alice).await["events"][0].take();
-            if event.is_object() {
-                return event;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    };
-    let event = tokio::time::timeout(std::time::Duration::from_secs(60), settled)
-        .await
-        .unwrap();
+    let event = site.skipped().await;
     assert_eq!(event["code"], "queue_full");
     assert_eq!(event["trigger"], "push");
     assert_eq!(event["commit"], commit);

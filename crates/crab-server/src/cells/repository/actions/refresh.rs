@@ -7,7 +7,6 @@ use crate::cells::repository::{
 };
 
 const INDEXES: &str = "actions/v1/pull-indexes";
-const CAPTURE: &str = "actions/v1/pull-changes";
 const SWEEP: &str = "actions/v1/pull-refresh";
 // The approval of the last refresh that covered every open pull request.
 const APPROVAL: &str = "actions/v1/pull-approval";
@@ -40,7 +39,6 @@ struct Candidate {
 
 #[derive(Serialize, Deserialize)]
 struct Captured {
-    id: Uuid,
     enrollment: String,
     base: String,
     targets: Targets,
@@ -50,6 +48,11 @@ struct Captured {
 enum Targets {
     Heads(Vec<Candidate>),
     Base(u64),
+}
+
+// Every publication of a group has its own changes and its own transaction.
+fn captured(attempt: Uuid) -> String {
+    format!("actions/v1/pull-changes/{attempt}")
 }
 
 // The approvals under this name, unless none of them can start a run now.
@@ -74,7 +77,7 @@ fn high_water(ctx: &Transaction<'_>, reference: SqlValue) -> Result<u64> {
 
 pub(in crate::cells::repository) fn capture(
     ctx: &Transaction<'_>,
-    id: Uuid,
+    attempt: Uuid,
     changes: Changes,
 ) -> Result<()> {
     let Some(branch) = policy(ctx, &changes.enrollment)? else {
@@ -118,9 +121,8 @@ pub(in crate::cells::repository) fn capture(
         Targets::Heads(hits)
     };
     ctx.put_document(
-        CAPTURE,
+        &captured(attempt),
         &Captured {
-            id,
             enrollment: changes.enrollment,
             base: changes.base,
             targets,
@@ -130,13 +132,14 @@ pub(in crate::cells::repository) fn capture(
 
 pub(in crate::cells::repository) fn published(
     ctx: &Transaction<'_>,
-    id: Uuid,
+    attempt: Uuid,
     transaction: &str,
 ) -> Result<()> {
-    let Some(saved) = ctx.document::<Captured>(CAPTURE)?.filter(|c| c.id == id) else {
+    let key = captured(attempt);
+    let Some(saved) = ctx.document::<Captured>(&key)? else {
         return Ok(());
     };
-    ctx.delete_document(CAPTURE)?;
+    ctx.delete_document(&key)?;
     let Some(branch) = policy(ctx, &saved.enrollment)? else {
         return Ok(());
     };
@@ -156,7 +159,7 @@ pub(in crate::cells::repository) fn published(
         Targets::Base(through) => start(
             ctx,
             Sweep {
-                id,
+                id: attempt,
                 repository: branch.repository,
                 epoch: branch.epoch,
                 enrollment: saved.enrollment,

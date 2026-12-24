@@ -343,6 +343,7 @@ async fn prepare_updates(
         crab_remote::prepare::Options {
             inspect_visible_tip: None,
             subtree,
+            watched_directory: None,
             retained_tips,
             layout: layout.clone(),
             graph: crab_git::receive_plan::GraphLimits {

@@ -233,6 +233,7 @@ None,
                             crab_remote::prepare::Options {
                                 inspect_visible_tip: None,
                                 subtree: None,
+                                watched_directory: None,
                                 retained_tips: BTreeMap::new(),
                                 layout: layout.clone(),
                                 graph: crab_git::receive_plan::GraphLimits { max_ref_updates: 16, max_graph_steps: 1024, max_object_bytes: LIMIT as usize, max_read_bytes: LIMIT },
