@@ -5,6 +5,76 @@ integration surfaces should be recorded here before release.
 
 ## Unreleased
 
+## 2.0.0-alpha.2 - 2026-12-23
+
+The second Crab v2 alpha. Download the CLI archive or desktop installer from
+the GitHub prerelease, or use the new container images. Stable updates and
+Homebrew remain on the current stable release.
+
+### Before You Upgrade
+
+- Repositories written by 2.0.0-alpha.1 remain readable, but pushing to them
+  needs a one-time offline upgrade to root format 2. Stop every writer, back up
+  the storage root, then follow the
+  [offline format upgrade](https://github.com/crabbuild/crab/blob/v2.0.0-alpha.2/crab/docs/guides/repository-recovery.md#offline-storage-format-upgrade).
+  Older tools cannot read an upgraded repository.
+- `crab auth`, `crab status` and the new `repo`, `issue`, `pr` and related
+  commands now work with Crab Server. Direct-storage commands moved under
+  `crab storage` and `crab data`. Update scripts with the
+  [command table](https://github.com/crabbuild/crab/blob/v2.0.0-alpha.2/crates/crab-cli/README.md#upgrade-serverless-commands).
+- Rust SDK Cargo features were renamed: `write` is now `publish`, `content` is
+  `files`, and `managed` is `service`.
+- Source deployments of Crab Server must reconnect managed integrations,
+  replace organization runner credentials and start from fresh organization
+  state.
+
+### Container Images
+
+- `ghcr.io/crabbuild/crab:2.0.0-alpha.2` holds the CLI and `git-remote-crab`
+  with Git and FUSE.
+- `ghcr.io/crabbuild/crab-server:2.0.0-alpha.2` holds Crab Server and its web
+  UI, for evaluation while native Cellar qualification is pending. Try it with
+  the
+  [quickstart stack](https://github.com/crabbuild/crab/blob/v2.0.0-alpha.2/crates/crab-server/deploy/README.md#try-a-published-image).
+- Both support `linux/amd64` and `linux/arm64`.
+
+### Crab Server
+
+- GitHub-compatible API and personal access tokens for `gh`.
+- Organizations with nested teams, SCIM provisioning, an audit log and
+  offboarding.
+- Branch merge queue, code scanning, code search and symbol definitions.
+- Package registries for OCI and Helm, PyPI, npm, Cargo, Maven, NuGet,
+  RubyGems and generic files.
+- A Hugging Face Hub API and the S3 gateway in the same binary.
+- Data Studio with Iceberg server SQL and indexing for large Parquet datasets.
+- Git imports, read-only pull mirrors, webhooks, CI integrations and managed
+  usage billing.
+
+### CLI
+
+- Sign in to Crab Server and work with repositories, issues, pull requests,
+  projects and releases from the terminal. `clone`, `pull`, `push` and `ship`
+  follow the selected Git remote.
+- New repositories use linked root format 2, with faster pushes and fetches.
+- Fixed Git filter setup when the path to `crab` needs shell quoting.
+- Fixed experiment pulls skipping a retained workspace snapshot.
+- Fixed `crab add` and `crab dehydrate` hiding a same-size edit to another file
+  from `git status`.
+- Linux release binaries require glibc 2.39 (Ubuntu 24.04).
+
+### Desktop
+
+- Replaced Electron with a native shell on the system WebView, with a Ghostty
+  terminal and a smaller packaged runtime. Saved SSH hosts and preferences
+  carry over.
+- Agent teams, agent worktree review and integration, ACP chat, and Workflow
+  Studio with local execution.
+- Fixed file menus falling off screen, extra worktrees resetting the open
+  repository session, cleanup of language servers and terminals at shutdown,
+  file preview replacement on Windows, unclear notebook kernel launch errors
+  and Results plot selections.
+
 ## 2.0.0-alpha.1 - 2026-11-02
 
 This is the first Crab v2 alpha. Download the platform CLI archive or desktop
