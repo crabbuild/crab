@@ -12,16 +12,26 @@ test("a pipeline can be connected, required by a branch, rotated, and disconnect
   const binding = "01900000-0000-7000-8000-000000000201";
   const workflow = "01900000-0000-7000-8000-000000000204";
   const nativeRun = "01900000-0000-7000-8000-000000000205";
+  const lint = "01900000-0000-7000-8000-000000000206";
   await page.route(
     (url) => url.pathname.endsWith("/actions/workflows"),
     (route) =>
       route.fulfill({
         json: {
-          pull_request_workflow: {
-            id: workflow,
-            path: ".github/workflows/ci.yml",
-            reference: "refs/heads/main",
-          },
+          pull_request_workflows: [
+            {
+              id: workflow,
+              path: ".github/workflows/ci.yml",
+              reference: "refs/heads/main",
+              merge_group: true,
+            },
+            {
+              id: lint,
+              path: ".github/workflows/lint.yml",
+              reference: "refs/heads/main",
+              merge_group: false,
+            },
+          ],
         },
       }),
   );
@@ -179,7 +189,7 @@ test("a pipeline can be connected, required by a branch, rotated, and disconnect
             require_linear_history: true,
             required_checks: [],
             required_integrations: [connection!.id],
-            required_workflows: [workflow],
+            required_workflows: [workflow, lint],
           },
         ],
       });
@@ -323,6 +333,17 @@ test("a pipeline can be connected, required by a branch, rotated, and disconnect
   await page
     .getByRole("checkbox", { name: ".github/workflows/ci.yml" })
     .check();
+  await page
+    .getByRole("checkbox", { name: ".github/workflows/lint.yml" })
+    .check();
+  const queue = page.getByRole("checkbox", { name: "Require merge queue" });
+  const unqueued = page.getByText(
+    "No queue approval covers .github/workflows/lint.yml.",
+  );
+  await queue.check();
+  await expect(unqueued).toBeVisible();
+  await queue.uncheck();
+  await expect(unqueued).toHaveCount(0);
   await page.getByRole("button", { name: "Require a CI connection" }).click();
   await page
     .getByRole("checkbox", { name: "ci/test · GitHub Actions" })

@@ -32,8 +32,9 @@ use crate::{
 #[derive(Serialize)]
 struct Listing {
     dispatch_forms: BTreeMap<String, actions::plan::DispatchForm>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pull_request_workflow: Option<queue::gate::Available>,
+    /// What an administrator can require in a branch rule.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pull_request_workflows: Vec<queue::gate::Available>,
     commit: Option<String>,
     execution_enabled: bool,
     #[serde(flatten)]
@@ -145,24 +146,25 @@ async fn inspect(
             Err(problem) => (StatusCode::UNPROCESSABLE_ENTITY, Json(problem)).into_response(),
         }
     } else {
-        let pull_request_workflow = if selected.is_none()
+        let pull_request_workflows = if selected.is_none()
             && principal.can_admin(repo.id)
             && server
                 .actions_policy
                 .as_ref()
-                .is_some_and(|p| p.repository == repo.id && p.include_updates)
+                .is_some_and(|p| p.repository == repo.id && p.updates().is_some())
             && let (Some(head), Some(oid)) = (git.refs().head.as_ref(), &commit)
         {
             let cell = app::repository_cell(server, &repo)?;
             let input = (repo.ownership_epoch, head.name.clone(), oid.clone());
-            app::query_output(
+            let mut workflows = app::query_output(
                 cell.client
                     .query::<queue::gate::Available>(repo.id, None, input)
                     .await,
-            )?
-            .filter(|workflow| discovery.contains(&workflow.path))
+            )?;
+            workflows.retain(|workflow| discovery.contains(&workflow.path));
+            workflows
         } else {
-            None
+            Vec::new()
         };
         // Only the writer's listing needs forms. Parse the exact blobs already
         // charged to discovery, off the async worker and outside publication.
@@ -178,7 +180,7 @@ async fn inspect(
         };
         Json(Listing {
             dispatch_forms,
-            pull_request_workflow,
+            pull_request_workflows,
             commit,
             discovery,
             execution_enabled: false,
@@ -838,7 +840,7 @@ pub(super) async fn skipped(
             .await,
     )?;
     reauthorize(&server, &principal, &path, &repo).await?;
-    let events: Vec<_> = skips.iter().map(queue::skips::Skip::view).collect();
+    let events: Vec<_> = skips.iter().flat_map(|skip| skip.view()).collect();
     Ok(Json(json!({"events":events})))
 }
 
@@ -1143,9 +1145,14 @@ async fn inspect_run(
     let actor = portraits(server, principal, std::slice::from_ref(&entry.actor))
         .await
         .pop();
+    let source = if entry.retained() {
+        "retained"
+    } else {
+        "expired"
+    };
     if entry.phase() == "check_limit" {
         return Ok(json!({
-            "actor":actor, "revision":entry.revision, "run":entry.run, "status":entry.phase(), "source":entry.source, "execution_enabled":false
+            "actor":actor, "revision":entry.revision, "run":entry.run, "status":entry.phase(), "source":source, "execution_enabled":false
         }));
     }
     let superseded_by = entry.superseded_by();
@@ -1196,7 +1203,7 @@ async fn inspect_run(
         "actor":actor, "run":view.run, "status":status, "superseded_by":superseded_by,
         "waiting_for":waiting_for, "waiting_jobs":waiting_jobs,
         "jobs":view.jobs, "timings":entry.timings, "revision":entry.revision, "reused_jobs":view.reused_jobs,"finished_ms":entry.finished_ms,"artifacts":view.artifacts, "reserved_jobs":reserved_jobs, "permits_pending":pending,
-        "executor_jobs":executor_jobs, "source":entry.source,
+        "executor_jobs":executor_jobs, "source":source,
         "execution_enabled":view.run.enrollment.is_some()
     }))
 }

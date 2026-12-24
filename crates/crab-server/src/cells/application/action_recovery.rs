@@ -8,8 +8,7 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
     let paused = storage
         .transaction_sync(|s| Ok(queue::paused(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)?;
-    let publisher = host.filter(|_| !paused);
-    if let Some(host) = publisher
+    if let Some(host) = host.filter(|_| !paused)
         && let Some(event) = storage
             .transaction_sync(|s| {
                 let mut ctx = Transaction::alarm(s, now);
@@ -31,22 +30,6 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
         storage.sync().await.map_err(Error::sdk)?;
         if host.source_work.try_send(event).is_err() {
             tracing::warn!("Actions event planning deferred");
-        }
-    }
-    if let Some(host) = publisher
-        && let Some(key) = storage
-            .transaction_sync(|s| Ok(queue::retention::due(&mut Transaction::alarm(s, now))?))
-            .map_err(Error::sdk)?
-    {
-        // Never wait for a worker that calls this same Repository. The worker
-        // rechecks eligibility in a fresh command before any Git side effect.
-        storage.sync().await.map_err(Error::sdk)?;
-        if host
-            .source_work
-            .try_send(queue::push::Work::Expire(key))
-            .is_err()
-        {
-            tracing::warn!(run=%key.run,"Actions cleanup deferred");
         }
     }
     if let Some(host) = host

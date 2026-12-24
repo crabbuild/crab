@@ -308,20 +308,15 @@ fn evaluate(rule: &BranchProtection, reports: Reports) -> Result<Vec<RequiredChe
     }
     for id in &rule.required_workflows {
         let mut context = format!("Crab Actions / {id}");
-        let mut report = match &reports.workflow {
-            Some(Evidence::Current {
-                workflow,
-                run,
-                merge,
-                check,
-            }) if id == workflow => {
+        let mut report = match reports.workflows.get(id) {
+            Some(Evidence::Current { run, merge, check }) => {
                 context = check.name.clone();
                 let mut report = Report::run(check, "crab_actions", true)?;
                 report.actions_run_id = Some(*run);
                 report.tested_sha = Some(merge.clone());
                 report
             }
-            Some(Evidence::Needed(request)) if *id == request.workflow => Report {
+            Some(Evidence::Needed(request)) => Report {
                 request: Some(request.clone()),
                 ..Report::waiting(
                     "crab_actions",
@@ -329,9 +324,6 @@ fn evaluate(rule: &BranchProtection, reports: Reports) -> Result<Vec<RequiredChe
                 )
             },
             Some(Evidence::Blocked(reason)) => Report::waiting("crab_actions", Some(reason)),
-            Some(Evidence::Needed(_) | Evidence::Current { .. }) => {
-                Report::waiting("crab_actions", Some("No matching approved workflow."))
-            }
             None => Report::waiting(
                 "crab_actions",
                 Some("An exact candidate workflow result is required."),

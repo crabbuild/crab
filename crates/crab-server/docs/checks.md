@@ -478,6 +478,10 @@ A job gets the commit under test without its history, so a workflow that
 needs `fetch-depth: 0` cannot run. Every matrix leg must request Node 22.
 Crab never caches packages on its own, as newer setup-node releases do.
 
+The qualified job image has Bash, Git, Python 3, Perl, `curl`, `jq`, `tar`
+and `unzip`, but no compiler and no `make`. Unlike on GitHub, `node` and
+`npm` exist only after `actions/setup-node`.
+
 ### Planning conditions
 
 The Rust planner reads one YAML document from the captured commit. It
@@ -633,6 +637,9 @@ and workflow into automatic execution. Only use a branch where every
 writer is trusted to run arbitrary code. The workflow must be present
 on the default branch and match the signed push plan. No external
 webhook subscription or GitHub access is required.
+
+With approvals for several workflows of the branch, a push starts one run
+for each that it matches. Every run takes a place in the Actions queue.
 
 Every update of that branch through the server counts as a push, except an
 import or a mirror sync.
@@ -864,7 +871,8 @@ Scripts read them from `GET /api/repos/{owner}/{name}/actions/skipped`.
 
 Each entry in `events` has an `id`, `trigger`, workflow `path`, `reference`,
 `commit`, `pull` number or null, `skipped_ms`, `code`, `reason` and
-`remediation`. The newest comes first. Match on `code` in scripts, because
+`remediation`. The newest comes first. If an event skipped several workflows,
+each has an entry with the same `id`. Match on `code` in scripts, because
 the text can change.
 
 | `code` | Cause | Next step |
@@ -964,20 +972,12 @@ determines eligibility. HTTP 202 includes `run.event` and
 movement and cancellation. Retaining Git objects alone cannot guarantee a
 checkout of Xet or LFS data.
 
-Crab automatically schedules cleanup at `run.source_expires_ms` (30 days
-after admission) or on terminal delivery if later. A failed or interrupted
-attempt is due again after an hour. An operator can also retry by sending
-a POST to the private management route
-`/internal/repositories/{owner}/{name}/actions/runs/{run}/expire-source`.
-It requires a terminal receipt and no outstanding reservations or executor
-claims. A premature request returns 409. Run detail shows `source` as
-`"retained"`, then `"deleting"` while the server verifies and removes the
-event's ref. Retry the same route after an uncertain reply.
-Success and replay return 204. The run retains
-`{"expired":{"transaction":"…"}}` and its original submission receipt. A push
-run has no ref of its own, so its `source` changes to
-`{"expired":{"transaction":null}}` at once.
-Cleanup never scans idle repositories. Git GC still applies its normal grace period.
+A run keeps its commit until `run.source_expires_ms` (30 days after admission)
+or until it has ended, if that is later. Its detail then changes `source` from
+`"retained"` to `"expired"`, and it cannot be rerun. The submission receipt
+stays. Once every run of an event has expired, a worker verifies and removes
+the event's ref. A failed removal is due again after an hour. Cleanup never
+scans idle repositories. Git GC still applies its normal grace period.
 
 **Execution is off by default.** A run ends as `timed_out` if no job
 starts within an hour, or six hours after admission once one has started.
@@ -2410,7 +2410,7 @@ for a protected branch.
 
 ## Require a Crab Actions workflow
 
-This development profile supports a single signed workflow on the
+This development profile supports up to 16 signed workflows on the
 default branch. Enable [PR updates](#pull-request-openings) only when
 every same-repository branch writer is trusted. Forks, other target
 branches and manually prepared candidates cannot satisfy this requirement.
@@ -2426,10 +2426,10 @@ For a merge queue, also [enroll the queue plan](#test-a-merge-queue-candidate-wi
    **Tested merge** to see the exact run. A policy change or a new
    approval can trigger one test merge per open PR on the enrolled branch.
 
-Administrators can read `pull_request_workflow` on
-`GET /api/repos/{owner}/{name}/actions/workflows`. Its `id`, `path` and
-`reference` identify the registered workflow under the active signed
-approval. Supply its UUID in `required_workflows` on the complete,
+Administrators can read `pull_request_workflows` on
+`GET /api/repos/{owner}/{name}/actions/workflows`. The `id`, `path` and
+`reference` of each entry identify a registered workflow under an active
+signed approval. Supply the UUIDs in `required_workflows` on the complete,
 versioned branch protection or repository ruleset replacement. The
 server combines requirements by UUID. Removing and restoring a workflow
 at the same path assigns a new identity. Review the new definition and
@@ -2461,8 +2461,8 @@ on:
 
 1. Preview both events for the default branch. Have the operator
    [sign both plan digests](../CELLAR.md#actions-executor-enrollment).
-   Verify that `pull_request_workflow.merge_group` is true in the workflow
-   list as a repository administrator.
+   Verify as a repository administrator that the workflow has `merge_group`
+   set to true under `pull_request_workflows` in the workflow list.
 2. Require the workflow on the target branch and enable the merge queue.
    Wait for the PR checks to pass, then enqueue the PR.
 3. In **Actions**, open the **Merge queue** run. Check the exact candidate

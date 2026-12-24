@@ -24,6 +24,7 @@ pub(super) fn installed(ctx: &Transaction<'_>) -> Result<bool> {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Changes {
+    /// Names the approvals that the publisher knew, as `Policy::updates` does.
     pub enrollment: String,
     pub base: String,
     // Empty when the approved base moved, including atomic multi-ref updates.
@@ -51,8 +52,12 @@ enum Targets {
     Base(u64),
 }
 
+// The approvals under this name, unless none of them can start a run now.
 fn policy(ctx: &Transaction<'_>, enrollment: &str) -> Result<Option<push::Policy>> {
-    Ok(pull::policy(ctx)?.filter(|p| p.include_updates && p.enrollment == enrollment))
+    Ok(pull::policy(ctx)?.filter(|p| {
+        p.updates().as_deref() == Some(enrollment)
+            && !p.select(ctx.now_ms(), |w| w.include_updates).is_empty()
+    }))
 }
 
 fn high_water(ctx: &Transaction<'_>, reference: SqlValue) -> Result<u64> {
@@ -150,11 +155,18 @@ pub(in crate::cells::repository) fn published(
         }
         Targets::Base(through) => start(
             ctx,
-            id,
-            branch,
-            saved.base,
-            Some(transaction.to_owned()),
-            through,
+            Sweep {
+                id,
+                repository: branch.repository,
+                epoch: branch.epoch,
+                enrollment: saved.enrollment,
+                reference: branch.reference,
+                base: saved.base,
+                transaction: Some(transaction.to_owned()),
+                cursor: 0,
+                through,
+                at: ctx.now_ms(),
+            },
         )?,
     }
     schedule(ctx)
@@ -166,11 +178,11 @@ pub(in crate::cells::repository) fn requirements_changed(ctx: &Transaction<'_>) 
     sweep(ctx, id)
 }
 
-/// Tests the open pull requests again under the approval of a started server.
+/// Tests the open pull requests again under the approvals of a started server.
 ///
 /// A result counts only under the approval of its run, and no other event asks
 /// for a new one. Answers whether the server that owns this Cell uses the same
-/// approval. Until then, it could not start these runs.
+/// approvals. Until then, it could not start these runs.
 pub(crate) struct Approved;
 
 impl Mutation for Approved {
@@ -181,7 +193,7 @@ impl Mutation for Approved {
 
     fn execute(ctx: &mut Transaction<'_>, enrollment: String) -> Result<MutationResult<bool>> {
         let host = ctx.executor.and_then(|h| h.automatic_policy());
-        let same = host.is_some_and(|p| p.enrollment == enrollment);
+        let same = host.and_then(|p| p.updates()).as_ref() == Some(&enrollment);
         if same && ctx.document::<String>(APPROVAL)?.as_ref() != Some(&enrollment) {
             sweep(ctx, Uuid::now_v7())?;
         }
@@ -190,7 +202,11 @@ impl Mutation for Approved {
 }
 
 fn sweep(ctx: &Transaction<'_>, id: Uuid) -> Result<()> {
-    let Some(branch) = pull::policy(ctx)?.filter(|p| p.include_updates) else {
+    let updates = pull::policy(ctx)?.and_then(|p| p.updates());
+    let Some(enrollment) = updates else {
+        return Ok(());
+    };
+    let Some(branch) = policy(ctx, &enrollment)? else {
         return Ok(());
     };
     let Some(registry) = state(ctx)?
@@ -206,40 +222,30 @@ fn sweep(ctx: &Transaction<'_>, id: Uuid) -> Result<()> {
     if !installed(ctx)? {
         return Ok(());
     }
-    let through = high_water(ctx, SqlValue::Text(reference))?;
-    start(ctx, id, branch, base, None, through)?;
+    let sweep = Sweep {
+        id,
+        repository: branch.repository,
+        epoch: branch.epoch,
+        enrollment,
+        through: high_water(ctx, SqlValue::Text(reference.clone()))?,
+        reference,
+        base,
+        transaction: None,
+        cursor: 0,
+        at: ctx.now_ms(),
+    };
+    start(ctx, sweep)?;
     schedule(ctx)
 }
 
-fn start(
-    ctx: &Transaction<'_>,
-    id: Uuid,
-    branch: push::Policy,
-    base: String,
-    transaction: Option<String>,
-    through: u64,
-) -> Result<()> {
-    ctx.put_document(APPROVAL, &branch.enrollment)?;
-    if through == 0 {
+fn start(ctx: &Transaction<'_>, sweep: Sweep) -> Result<()> {
+    ctx.put_document(APPROVAL, &sweep.enrollment)?;
+    if sweep.through == 0 {
         ctx.delete_document(SWEEP)?;
         return Ok(());
     }
     // A newer base or policy supersedes every unplanned comparison.
-    ctx.put_document(
-        SWEEP,
-        &Sweep {
-            id,
-            repository: branch.repository,
-            epoch: branch.epoch,
-            enrollment: branch.enrollment,
-            reference: branch.reference,
-            base,
-            transaction,
-            cursor: 0,
-            through,
-            at: ctx.now_ms(),
-        },
-    )
+    ctx.put_document(SWEEP, &sweep)
 }
 
 fn reserve(
@@ -282,7 +288,8 @@ fn reserve(
         base_ref: branch.reference.clone(),
         base_oid: base.into(),
     };
-    pull::reserve(ctx, branch, actor, origin)
+    let workflows = branch.select(ctx.now_ms(), |w| w.include_updates);
+    pull::reserve(ctx, branch, workflows, actor, origin)
 }
 
 /// Tests a pull request that missed a refresh while its merge was pending.
@@ -424,11 +431,12 @@ impl Mutation for Advance {
         if let Some(hits) = input.hits
             && let Some(branch) = policy(ctx, &sweep.enrollment)?
         {
+            let runs = branch.select(ctx.now_ms(), |w| w.include_updates).len();
             for hit in hits {
                 if covered(ctx, sweep.id, hit.number)? {
                     continue;
                 }
-                if state(ctx)?.is_some_and(|s| s.queued >= MAX_QUEUED) {
+                if state(ctx)?.is_some_and(|s| s.full(runs)) {
                     // Retry this page. Already reserved heads carry its sweep ID.
                     sweep.at = ctx.now_ms().saturating_add(30_000);
                     ctx.put_document(SWEEP, &sweep)?;

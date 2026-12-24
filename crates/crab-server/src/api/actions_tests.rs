@@ -906,48 +906,30 @@ jobs:
         retained.receipt(&repo).await.unwrap().unwrap(),
         accepted["run"]["source_transaction"]
     );
-    let source = |event: &str| format!("{}/{event}/source", crate::git::ACTIONS_EVENTS);
-    let root = source(&event.to_string());
+    let source = |event: &Value| {
+        crate::git::actions_root(
+            serde_json::from_value(event.clone()).unwrap(),
+            crate::git::ACTIONS_SOURCE,
+        )
+    };
+    let root = source(&body["submission_id"]);
+    // The Repository Cell ends the retention of a source on its own. Without a
+    // worker the private ref stays.
+    let expired = async |id: &Value| {
+        let wait = async {
+            while observe(id).await["source"] != "expired" {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+            .await
+            .unwrap();
+    };
+    expired(&accepted["run"]["key"]["run"]).await;
+    expired(id).await;
+    assert_eq!(observe(&third).await["source"], "retained");
     let view = repo.open_view().await.unwrap();
     assert_eq!(view.refs().get(&root), Some(&commit));
-    assert_eq!(
-        dispatch(body.clone()).await.json::<Value>().await.unwrap(),
-        accepted
-    );
-    let expire = async |id: &str| {
-        use tower::ServiceExt;
-        let route = format!("/internal/repositories/team/private/actions/runs/{id}/expire-source");
-        crate::server::management::router(h.server.clone(), axum::Router::new())
-            .oneshot(
-                axum::http::Request::post(route)
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .status()
-    };
-    assert_eq!(expire(third.as_str().unwrap()).await, StatusCode::CONFLICT);
-    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
-    calls();
-    assert_eq!(expire(key).await, StatusCode::NO_CONTENT);
-    let cleanup = calls();
-    eprintln!("manual source expiration {cleanup:?}");
-    assert!(
-        cleanup.gets + cleanup.heads <= 192
-            && cleanup.puts <= 64
-            && cleanup.lists <= 8
-            && cleanup.deletes <= 24
-    );
-    assert!(cleanup.read_bytes <= 4 * 1024 * 1024 && cleanup.written_bytes <= 1024 * 1024);
-    assert_eq!(expire(key).await, StatusCode::NO_CONTENT);
-    let replay = calls();
-    eprintln!("replayed expiration {replay:?}");
-    assert_eq!(replay.puts + replay.deletes, 0);
-    let view = repo.open_view().await.unwrap();
-    assert!(!view.refs().contains_key(&root));
-    let expired = h.json(&detail, &alice).await;
-    assert!(expired["source"]["expired"]["transaction"].is_string());
     let rerun_path = format!("{detail}/rerun");
     let rerun = async || {
         h.write(
@@ -964,36 +946,67 @@ jobs:
         dispatch(body.clone()).await.json::<Value>().await.unwrap(),
         accepted
     );
-    assert_eq!(h.json(&detail, &alice).await["source"], expired["source"]);
     let mut stale = body.clone();
     stale["submission_id"] = json!(uuid::Uuid::now_v7());
     assert_eq!(dispatch(stale).await.status(), StatusCode::CONFLICT);
     let mut changed = body.clone();
     changed["expected_commit"] = json!(next);
     assert_eq!(dispatch(changed).await.status(), StatusCode::CONFLICT);
-    // Lose a scheduled delivery before starting the real worker. The next
-    // durable wake must complete it without another operator request.
-    let skipped_id = uuid::Uuid::parse_str(id.as_str().unwrap()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        while !matches!(work.recv().await.unwrap(),crate::cells::repository::actions::push::Work::Expire(key) if key.run == skipped_id) {}
-    })
-    .await
-    .unwrap();
-    assert_eq!(observe(id).await["source"], "retained");
+    // Lose the first request for each private ref. The next durable wake must
+    // repeat it without another request of a user.
+    let mut lost = Vec::new();
+    let mut removal = async |root: String| {
+        use crate::cells::repository::actions::push::Work;
+        let wait = async {
+            loop {
+                if let Work::RemoveRoot(unused) = work.recv().await.unwrap() {
+                    if lost.contains(&unused.line) && unused.root.name == root {
+                        return Work::RemoveRoot(unused);
+                    }
+                    lost.push(unused.line);
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), wait)
+            .await
+            .unwrap()
+    };
+    h.server.finish_maintenance().await.unwrap();
+    let repeated = removal(root.clone()).await;
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    sender.send(repeated).await.unwrap();
+    drop(sender);
+    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    calls();
+    crate::server::management::action_sources::run(h.server.clone(), receiver)
+        .await
+        .unwrap();
+    let cleanup = calls();
+    eprintln!("private ref removal {cleanup:?}");
+    assert!(
+        cleanup.gets + cleanup.heads <= 192
+            && cleanup.puts <= 64
+            && cleanup.lists <= 8
+            && cleanup.deletes <= 24
+    );
+    assert!(cleanup.read_bytes <= 4 * 1024 * 1024 && cleanup.written_bytes <= 1024 * 1024);
+    let view = repo.open_view().await.unwrap();
+    assert!(!view.refs().contains_key(&root));
+    assert!(view.refs().contains_key(&source(&skipped["run"]["event"])));
+    // The queued runs keep their commits. All other private refs go.
     let worker = tokio::spawn(crate::server::management::action_sources::run(
         h.server.clone(),
         work,
     ));
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while !observe(id).await["source"]["expired"]["transaction"].is_string() {
+    let mut queued = [commit.clone(), revision.clone()];
+    queued.sort();
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while kept_commits(&repo).await != queued {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
     })
     .await
     .unwrap();
-    let view = repo.open_view().await.unwrap();
-    let root = source(skipped["run"]["event"].as_str().unwrap());
-    assert!(!view.refs().contains_key(&root));
     let mut members = h.server.repositories.values()[0].config.members.clone();
     members[0].access = crate::RepositoryAccess::Read;
     members[1].access = crate::RepositoryAccess::Admin;
@@ -1132,11 +1145,11 @@ async fn exercise_artifact_transfer(
     let mut h=Harness::with_executor(crab_storage::Store::new(origin.clone()),move |repo,epoch|{
         let issuer=SigningKey::from_bytes(&rand::random());
         let key=SigningKey::from_bytes(&rand::random());
-        signed(&dir,&issuer,&key,json!({
+        signed(&dir,&issuer,&key,[json!({
             "repository":repo,"owner_epoch":epoch,"commit":reviewed,"plan_digest":plan.digest().unwrap(),
             "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
             "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
-        }))
+        })])
     }).await;
     let worker = start_output_worker(&mut h);
     let alice = h.login().await;
@@ -1422,11 +1435,11 @@ jobs:
     let mut h = Harness::with_executor(store, move |repo, epoch| {
         let issuer = SigningKey::from_bytes(&rand::random());
         let key = SigningKey::from_bytes(&rand::random());
-        signed(&dir,&issuer,&key,json!({
+        signed(&dir,&issuer,&key,[json!({
             "repository":repo,"owner_epoch":epoch,"commit":reviewed,"plan_digest":plan.digest().unwrap(),
             "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
             "log_lines":["build ready"],"expires_ms":crate::cells::unix_now_ms().unwrap()+(timeout as i64 + 40)*1000
-        }))
+        })])
     }).await;
     let worker = start_output_worker(&mut h);
     let alice = h.login().await;
@@ -1616,13 +1629,13 @@ jobs:
     let mut h = Harness::with_executor(store, move |repo, epoch| {
         let issuer = SigningKey::from_bytes(&rand::random());
         let key = SigningKey::from_bytes(&rand::random());
-        signed(&dir, &issuer, &key, json!({
+        signed(&dir, &issuer, &key, [json!({
             "repository":repo, "owner_epoch":epoch, "plan_digest":pull,
             "trusted_branch":{"reference":"refs/heads/main", "path":".github/workflows/ci.yml",
                 "on_push":true, "push_plan_digest":push, "on_pull_request":true, "include_updates":true},
             "image":image("crab-runsc-probe"), "fence_image":image("crab-probe-fence"),
             "log_lines":["push","pull_request"], "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
-        }))
+        })])
     }).await;
     let worker = start_output_worker(&mut h);
     let alice = h.login().await;
@@ -1767,13 +1780,13 @@ jobs:
     let mut h = Harness::with_executor(store, move |repo,epoch|{
         let issuer = SigningKey::from_bytes(&rand::random());
         let key = SigningKey::from_bytes(&rand::random());
-        signed(&dir,&issuer,&key,json!({
+        signed(&dir,&issuer,&key,[json!({
             "repository":repo,"owner_epoch":epoch,
             "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_pull_request":true,"include_updates":true},
             "plan_digest":plan.digest().unwrap(),
             "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
             "log_lines":["verified","opened","synchronize","reopened"],"expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
-        }))
+        })])
     }).await;
     let alice = h.login().await;
     let token = enable_pushes(&h, &alice).await;
@@ -1954,8 +1967,11 @@ jobs:
         log["step"]["stdout"]["lines"],
         json!(["opened", "verified"])
     );
+    // Git removes the private ref after the ended run gives up its source.
     tokio::time::timeout(Duration::from_secs(60), async {
-        while !h.json(&detail, &alice).await["source"]["expired"]["transaction"].is_string() {
+        while h.json(&detail, &alice).await["source"] != "expired"
+            || !kept_commits(&repo).await.is_empty()
+        {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     })
@@ -1969,7 +1985,6 @@ jobs:
     assert_eq!(refs.refs()["refs/heads/main"], base);
     assert_eq!(refs.refs()["refs/heads/feature"], head);
     drop(refs);
-    assert!(kept_commits(&repo).await.is_empty());
     let costs = std::mem::take(&mut *origin.requests.lock().unwrap());
     eprintln!("Actions pull trial {costs:?}");
     assert!(
@@ -2052,7 +2067,7 @@ jobs:
 
     let pull = "/api/repos/team/private/pulls/5";
     let listing = h.json(ROUTE, &alice).await;
-    let workflow = &listing["pull_request_workflow"]["id"];
+    let workflow = &listing["pull_request_workflows"][0]["id"];
     assert!(workflow.is_string());
     assert_eq!(workflow, &advisory["workflow"]);
     let protect = async |ids: Value| {
@@ -2219,13 +2234,13 @@ jobs:
     let mut h = Harness::with_executor(store, move |repo, epoch| {
         let issuer = SigningKey::from_bytes(&rand::random());
         let key = SigningKey::from_bytes(&rand::random());
-        signed(&dir,&issuer,&key,json!({
+        signed(&dir,&issuer,&key,[json!({
             "repository":repo,"owner_epoch":epoch,
             "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_push":automatic},
             "plan_digest":plan.digest().unwrap(),
             "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
             "log_lines":["first","second"],"expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
-        }))
+        })])
     }).await;
     let alice = h.login().await;
     let token = enable_pushes(&h, &alice).await;
@@ -2702,14 +2717,14 @@ jobs:
     let mut h = Harness::with_executor(crab_storage::Store::new(origin.clone()), move |repo,epoch|{
         let issuer = SigningKey::from_bytes(&rand::random());
         let key = SigningKey::from_bytes(&rand::random());
-        signed(&dir,&issuer,&key,json!({
+        signed(&dir,&issuer,&key,[json!({
             "repository":repo,"owner_epoch":epoch,
             "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml",
                 "on_pull_request":true,"include_updates":true,"merge_group_plan_digest":group_plan},
             "plan_digest":head_plan,"image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
             "log_lines":["pull_request","merge_group","checks_requested","opened","synchronize"],
             "expires_ms":crate::cells::unix_now_ms().unwrap()+600_000
-        }))
+        })])
     }).await;
     let alice = h.login().await;
     let token = enable_pushes(&h, &alice).await;
@@ -2767,7 +2782,7 @@ jobs:
     let listing = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let listing = h.json(ROUTE, &alice).await;
-            if listing["pull_request_workflow"]["merge_group"] == true
+            if listing["pull_request_workflows"][0]["merge_group"] == true
                 && h.json(RUNS, &alice).await["runs"][0]["status"] == "success"
             {
                 return listing;
@@ -2777,7 +2792,7 @@ jobs:
     })
     .await
     .unwrap();
-    let workflow = &listing["pull_request_workflow"]["id"];
+    let workflow = &listing["pull_request_workflows"][0]["id"];
     write(Method::PUT,"/api/repos/team/private/settings/merge-methods",json!({
         "expected_version":0,"enabled":["merge_commit"],"merge_queue_branches":[{"branch":"main","builds":2}]
     })).await;
@@ -3137,30 +3152,41 @@ async fn remote_host(
     push: String,
     pull: impl Into<Option<String>>,
 ) -> Harness {
+    approving_host(store, keys, vec![(CI, push, pull.into())]).await
+}
+
+// Each path has an approval of its own for its push and pull request plans.
+async fn approving_host(
+    store: crab_storage::Store,
+    keys: &std::path::Path,
+    plans: Vec<(&'static str, String, Option<String>)>,
+) -> Harness {
     use crate::tests::actions::signed;
     use ed25519_dalek::SigningKey;
 
     let dir = keys.to_owned();
-    // An approval of pushes alone has no second plan.
-    let (plan, push) = match pull.into() {
-        Some(pull) => (pull, Some(push)),
-        None => (push, None),
-    };
-    let pulls = push.is_some();
     Harness::with_executor(store, move |repo, epoch| crate::ActionsExecutorConfig {
         placement: crate::ActionsPlacement::Remote,
         ..signed(
             &dir,
             &SigningKey::from_bytes(&rand::random()),
             &SigningKey::from_bytes(&rand::random()),
-            json!({
-                "repository":repo,"owner_epoch":epoch,"plan_digest":plan,
-                "trusted_branch":{"reference":"refs/heads/main","path":CI,
-                    "on_push":true,"push_plan_digest":push,
-                    "on_pull_request":pulls,"include_updates":pulls},
-                "image":format!("sha256:{}","5".repeat(64)),
-                "fence_image":format!("sha256:{}","6".repeat(64)),
-                "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
+            plans.iter().map(|(path, push, pull)| {
+                // An approval of pushes alone has no second plan.
+                let (plan, push) = match pull {
+                    Some(pull) => (pull, Some(push)),
+                    None => (push, None),
+                };
+                let pulls = push.is_some();
+                json!({
+                    "repository":repo,"owner_epoch":epoch,"plan_digest":plan,
+                    "trusted_branch":{"reference":"refs/heads/main","path":path,
+                        "on_push":true,"push_plan_digest":push,
+                        "on_pull_request":pulls,"include_updates":pulls},
+                    "image":format!("sha256:{}","5".repeat(64)),
+                    "fence_image":format!("sha256:{}","6".repeat(64)),
+                    "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
+                })
             }),
         )
     })
@@ -3282,8 +3308,14 @@ async fn propose(h: &Harness, alice: &str, branch: &str) -> Value {
 const SKIPPED: &str = "on: [push, pull_request]\npermissions: {}\njobs:\n  ci:\n    if: false\n    runs-on: ubuntu-latest\n    steps: [{run: exit}]\n";
 
 async fn skipping_host(store: crab_storage::Store, keys: &std::path::Path) -> Harness {
-    use crate::actions::plan::{Event, fixture_event};
-    let digest = |event| fixture_event(SKIPPED, event).unwrap().digest().unwrap();
+    let (push, pull) = skipped_plans(CI);
+    remote_host(store, keys, push, pull).await
+}
+
+fn skipped_plans(path: &str) -> (String, String) {
+    use crate::actions::plan::{Event, fixture_at};
+    let plan = |event| fixture_at(path, SKIPPED, event).unwrap();
+    let digest = |event| plan(event).digest().unwrap();
     let push = digest(Event::Push {
         branch: "main".into(),
         changed_paths: None,
@@ -3293,7 +3325,7 @@ async fn skipping_host(store: crab_storage::Store, keys: &std::path::Path) -> Ha
         activity: "opened".into(),
         changed_paths: None,
     });
-    remote_host(store, keys, push, pull).await
+    (push, pull)
 }
 
 // The newest run, once exactly this many have ended.
@@ -3360,6 +3392,81 @@ async fn automatic_run_reruns_the_commit_and_plan_of_its_event() {
     assert_eq!(earlier["run"], first);
     let kept = kept_commits(&h.server.repositories.values()[0]).await;
     assert_eq!(kept, [commit]);
+    close_with_worker(h, worker).await;
+}
+
+// The workflows of one event share its commit, and each has a run, a check and
+// a reason of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_event_runs_every_approved_workflow() {
+    const LINT: &str = ".github/workflows/lint.yml";
+    let keys = tempfile::tempdir().unwrap();
+    let plans = [CI, LINT].map(|path| {
+        let (push, pull) = skipped_plans(path);
+        (path, push, Some(pull))
+    });
+    let mut h = approving_host(memory(), keys.path(), plans.into()).await;
+    let worker = start_output_worker(&mut h);
+    let alice = h.login().await;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    std::fs::write(checkout.dir.path().join(LINT), SKIPPED).unwrap();
+    let commit = checkout.commit(CI, SKIPPED).await;
+    checkout.push("main").await;
+    let runs = async |count: usize| {
+        ended(&h, &alice, count).await;
+        let mut runs = Vec::new();
+        for run in h.json(RUNS, &alice).await["runs"].as_array().unwrap() {
+            let detail = format!("{RUNS}/{}", run["id"].as_str().unwrap());
+            runs.push(h.json(&detail, &alice).await["run"].take());
+        }
+        runs
+    };
+    let paths = |runs: &[Value]| {
+        let mut paths: Vec<_> = runs.iter().map(|run| run["path"].clone()).collect();
+        paths.sort_by_key(|path| path.to_string());
+        paths
+    };
+    let pushed = runs(2).await;
+    assert_eq!(paths(&pushed), [CI, LINT]);
+    assert!(pushed.iter().all(|run| run["commit"] == commit));
+    assert_eq!(pushed[0]["event"], pushed[1]["event"]);
+
+    let listing = h.json(ROUTE, &alice).await;
+    let required = listing["pull_request_workflows"].as_array().unwrap();
+    let names: Vec<_> = required.iter().map(|workflow| &workflow["path"]).collect();
+    assert_eq!(names, [CI, LINT]);
+    let required = [&required[0]["id"], &required[1]["id"]];
+    let rules =
+        json!({"expected_version":1,"rules":[{"branch":"main","required_workflows":required}]});
+    let path = "/api/repos/team/private/settings/branch-protections";
+    let saved = h.write(Method::PUT, path, &alice, rules).await;
+    saved.error_for_status().unwrap();
+    checkout.git(&["switch", "-c", "topic"]).await;
+    checkout.commit("topic", "first").await;
+    checkout.push("topic").await;
+    let number = propose(&h, &alice, "topic").await;
+    let tested = &runs(4).await[..2];
+    assert_eq!(paths(tested), [CI, LINT]);
+    assert_eq!(tested[0]["commit"], tested[1]["commit"]);
+    let kept = kept_commits(&h.server.repositories.values()[0]).await;
+    assert_eq!(json!(kept), json!([tested[0]["commit"]]));
+    let pull = h.json(&format!("{PULLS}/{number}"), &alice).await;
+    let checks = pull["merge_requirements"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2);
+
+    // The pull request cannot replace the definition that tests it. The other
+    // workflow still runs.
+    let changed = SKIPPED.replace("exit", "exit 0");
+    let head = checkout.commit(LINT, &changed).await;
+    checkout.push("topic").await;
+    let newest = &runs(5).await[0];
+    assert_eq!(newest["path"], CI);
+    assert_eq!(newest["pull"]["head_oid"], head);
+    let skipped = "/api/repos/team/private/actions/skipped";
+    let skipped = h.json(skipped, &alice).await["events"].take();
+    assert_eq!(skipped.as_array().unwrap().len(), 1);
+    assert_eq!(skipped[0]["path"], LINT);
+    assert_eq!(skipped[0]["code"], "definition");
     close_with_worker(h, worker).await;
 }
 
@@ -3532,7 +3639,7 @@ async fn a_transfer_removes_the_private_refs_of_the_former_owner() {
             comparison: None,
         }),
         plan_digest: "b".repeat(64),
-        enrollment: Some(policy.enrollment),
+        enrollment: Some(policy.workflows[0].enrollment.clone()),
         ..run.clone()
     };
     let now = crate::cells::unix_now_ms().unwrap();
@@ -4499,7 +4606,7 @@ async fn events_without_a_run_report_their_reason() {
         json!(["filtered", "push", base, null, null])
     );
     let listing = h.json(ROUTE, &alice).await;
-    let required = [&listing["pull_request_workflow"]["id"]];
+    let required = [&listing["pull_request_workflows"][0]["id"]];
     h.write(
         Method::PUT,
         "/api/repos/team/private/settings/branch-protections",

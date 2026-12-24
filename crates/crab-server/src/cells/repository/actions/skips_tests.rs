@@ -1,6 +1,8 @@
 use super::*;
 use crate::tests::server as fixtures;
 
+const PATH: &str = ".github/workflows/ci.yml";
+
 pub(in crate::cells::repository) struct Exercise;
 
 impl Mutation for Exercise {
@@ -15,12 +17,11 @@ impl Mutation for Exercise {
                 event: Uuid::now_v7(),
                 epoch,
                 trigger: "push".into(),
-                path: ".github/workflows/ci.yml".into(),
                 reference: "refs/heads/main".into(),
                 commit: "a".repeat(40),
                 pull,
                 at,
-                reason,
+                reasons: [(PATH.into(), reason)].into(),
             };
             skip.record(ctx)
         };
@@ -55,7 +56,7 @@ async fn skips_keep_recent_pushes_and_the_latest_reason_for_each_pull_request() 
     fixtures::close(&server).await;
     let skips = result.unwrap().output;
     let latest = &skips[0];
-    assert!(matches!(&latest.reason, Reason::Unsupported(issue) if issue.path.len() == 255));
+    assert!(matches!(&latest.reasons[PATH], Reason::Unsupported(issue) if issue.path.len() == 255));
     let pulls: Vec<_> = skips.iter().filter_map(|skip| skip.pull).collect();
     let expected: Vec<_> = [30]
         .into_iter()

@@ -9,17 +9,19 @@ use crate::{
         repository::{
             actions::{
                 Binding, GetState,
-                lines::Tip,
-                push::{Comparison, Origin, Policy, Push, QueueFull},
+                lines::Root,
+                push::{self, Comparison, Origin, Policy, Push, QueueFull},
             },
             collaboration::lifecycle::LifecycleStatus,
         },
     },
+    git::{ACTIONS_PREVIOUS, actions_root},
     repository::Repository,
     server::Server,
 };
 use crab_git::receive_plan::{RefUpdate, ValidatedRefUpdates};
 use crab_metadata::capsule_protocol::CapsuleRefEdit;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 // A plan contains at most one update per full ref. Use the name rather
@@ -43,11 +45,9 @@ pub(super) async fn capture(
     let Some(policy) = &server.actions_policy else {
         return Ok(None);
     };
-    if !policy.on_push
-        || repo.id != policy.repository
+    if repo.id != policy.repository
         || repo.ownership_epoch != policy.epoch
         || principal.import_grant().is_some()
-        || crate::cells::unix_now_ms().map_err(crate::Error::from)? >= policy.expires_ms
     {
         return Ok(None);
     }
@@ -60,11 +60,16 @@ pub(super) async fn capture(
     let Some(target) = update.new else {
         return Ok(None);
     };
+    let now = crate::cells::unix_now_ms().map_err(crate::Error::from)?;
+    let workflows = policy.select(now, |workflow| workflow.on_push);
+    if workflows.is_empty() {
+        return Ok(None);
+    }
     let actor = principal.identity().ok_or(ReceiveError::Forbidden)?;
     // Pull request events also need this state and start no run without it.
     // Refusing here would stop every update of the branch, merges included,
     // until an operator prepares the repository.
-    if ask::<GetState>(server, repo).await? != LifecycleStatus::Ready {
+    if ask::<GetState>(server, repo, ()).await? != LifecycleStatus::Ready {
         tracing::warn!(repository = %repo.id, reference = %update.name, "Branch update starts no workflow run until an operator prepares the Actions state");
         return Ok(None);
     }
@@ -77,7 +82,7 @@ pub(super) async fn capture(
                 subject: actor.subject,
             },
             submission: event(repo.id, plan, &update.name),
-            fingerprint: policy.enrollment.clone(),
+            fingerprint: push::digest(workflows.values()),
         },
         origin: Origin {
             plan: plan.into(),
@@ -86,9 +91,9 @@ pub(super) async fn capture(
         },
         reference: update.name.clone(),
         commit: target.to_string(),
-        path: policy.path.clone(),
+        workflows,
         // These two report a refusal to the author of the change. A merge or
-        // another command would stay unfinished if its run could refuse it.
+        // another command would stay unfinished if its runs could refuse it.
         refusable: matches!(
             publication,
             Publication::NativePush | Publication::FileCommand(_)
@@ -96,11 +101,11 @@ pub(super) async fn capture(
     })))
 }
 
-async fn ask<R: Read<Input = ()>>(server: &Server, repo: &Repository) -> Result<R::Output> {
+async fn ask<R: Read>(server: &Server, repo: &Repository, input: R::Input) -> Result<R::Output> {
     let cells = server.cells().ok_or(CellError::Unavailable);
     let answer = cells
         .map_err(super::fence::authority)?
-        .query::<R>(repo.id, None, ())
+        .query::<R>(repo.id, None, input)
         .await
         .map_err(super::fence::authority)?;
     Ok(answer.output)
@@ -109,7 +114,7 @@ async fn ask<R: Read<Input = ()>>(server: &Server, repo: &Repository) -> Result<
 // The publication decision checks the queue again, but only this refusal can
 // name the reason. It also comes before the upload.
 pub(super) async fn check_queue(server: &Server, repo: &Repository, push: &Push) -> Result<()> {
-    if push.refusable && ask::<QueueFull>(server, repo).await? {
+    if push.refusable && ask::<QueueFull>(server, repo, push.workflows.len()).await? {
         return Err(ReceiveError::ActionsQueueFull);
     }
     Ok(())
@@ -119,8 +124,7 @@ pub(super) async fn check_queue(server: &Server, repo: &Repository, push: &Push)
 // batched while it applies would leave its open pull requests stale.
 pub(super) fn refresh_policy<'a>(server: &'a Server, repo: &Repository) -> Option<&'a Policy> {
     server.actions_policy.as_ref().filter(|policy| {
-        policy.on_pull_request
-            && policy.include_updates
+        policy.updates().is_some()
             && policy.repository == repo.id
             && policy.epoch == repo.ownership_epoch
     })
@@ -132,7 +136,8 @@ pub(super) fn changes(
     updates: &[RefUpdate],
 ) -> Option<crate::cells::repository::actions::refresh::Changes> {
     use crate::cells::repository::actions::refresh::Changes;
-    let mut heads = std::collections::BTreeMap::new();
+    let enrollment = branch.updates()?;
+    let mut heads = BTreeMap::new();
     for update in updates
         .iter()
         .filter(|u| u.old != u.new && u.name.starts_with("refs/heads/"))
@@ -141,7 +146,7 @@ pub(super) fn changes(
         // the approved base leaves no comparison eligible for execution.
         if update.name == branch.reference {
             return Some(Changes {
-                enrollment: branch.enrollment.clone(),
+                enrollment,
                 base: update.new?.to_string(),
                 heads: Default::default(),
             });
@@ -151,8 +156,8 @@ pub(super) fn changes(
         }
     }
     let base = current?.clone();
-    (!heads.is_empty()).then(|| Changes {
-        enrollment: branch.enrollment.clone(),
+    (!heads.is_empty()).then_some(Changes {
+        enrollment,
         base,
         heads,
     })
@@ -184,7 +189,9 @@ pub(super) fn relied_on<'a>(
     updates: &'a [RefUpdate],
 ) -> Vec<&'a RefUpdate> {
     let trusted = server.actions_policy.as_ref();
-    let trusted = trusted.filter(|policy| policy.on_push && policy.repository == repo.id);
+    let trusted = trusted.filter(|policy| {
+        policy.repository == repo.id && policy.workflows.iter().any(|w| w.on_push)
+    });
     updates
         .iter()
         .filter(|update| {
@@ -202,34 +209,24 @@ pub(super) fn previous_tips(
     repo: &Repository,
     plan: &str,
     updates: &[&RefUpdate],
-) -> Vec<(String, Tip)> {
+) -> BTreeMap<String, Root> {
     updates
         .iter()
         .filter_map(|update| {
-            let commit = update.old?;
-            let event = event(repo.id, plan, &update.name);
-            let tip = Tip {
+            let root = Root {
                 repository: repo.id,
-                reference: update.name.clone(),
-                commit: commit.to_string(),
-                event,
+                name: previous_root(repo.id, plan, &update.name),
+                commit: update.old?.to_string(),
             };
-            Some((root(event, PREVIOUS, commit).name, tip))
+            Some((update.name.clone(), root))
         })
         .collect()
 }
 
-pub(super) const SOURCE: &str = "source";
-pub(super) const PREVIOUS: &str = "before";
-
 // A created ref stores the object list of its whole history. Never add one
 // for a commit that another ref keeps for as long.
-pub(super) fn root(event: Uuid, kind: &str, commit: gix_hash::ObjectId) -> RefUpdate {
-    RefUpdate {
-        name: format!("{}/{event}/{kind}", crate::git::ACTIONS_EVENTS),
-        old: None,
-        new: Some(commit),
-    }
+fn previous_root(repository: Uuid, plan: &str, reference: &str) -> String {
+    actions_root(event(repository, plan, reference), ACTIONS_PREVIOUS)
 }
 
 /// Checks that `transaction` moved the branch of this event.
@@ -267,16 +264,11 @@ pub(crate) fn requested_edits<'a>(
         .partition(|edit| crate::git::actions_event_ref(edit.ref_name()));
     let keeps_previous_tip = |private: &CapsuleRefEdit| {
         public.iter().any(|edit| {
-            let tip = edit
-                .expected_old()
-                .filter(|old| edit.new_oid() != Some(old))
-                .and_then(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).ok());
-            tip.is_some_and(|tip| {
-                let expected = root(event(repository, plan, edit.ref_name()), PREVIOUS, tip);
-                private.ref_name() == expected.name
-                    && private.expected_old().is_none()
-                    && private.new_oid() == edit.expected_old()
-            })
+            edit.expected_old().is_some()
+                && edit.new_oid() != edit.expected_old()
+                && private.ref_name() == previous_root(repository, plan, edit.ref_name())
+                && private.expected_old().is_none()
+                && private.new_oid() == edit.expected_old()
         })
     };
     if private.iter().copied().all(keeps_previous_tip) {
@@ -293,10 +285,8 @@ fn only_the_previous_tips_of_its_own_branches_can_accompany_a_public_receipt() {
     let [main, topic] = ["refs/heads/main", "refs/heads/topic"];
     let oid = |digit: char| digit.to_string().repeat(40);
     let kept = |reference: &str, tip: char| {
-        let tip = gix_hash::ObjectId::from_hex(oid(tip).as_bytes()).unwrap();
-        let update = root(event(repository, &plan, reference), PREVIOUS, tip);
-        let new = update.new.map(|tip| tip.to_string());
-        CapsuleRefEdit::new(update.name, None, new, None)
+        let name = previous_root(repository, &plan, reference);
+        CapsuleRefEdit::new(name, None, Some(oid(tip)), None)
     };
     let update = |reference: &str, old: Option<char>, new: Option<char>| {
         CapsuleRefEdit::new(reference, old.map(oid), new.map(oid), None)
@@ -324,15 +314,15 @@ fn only_the_previous_tips_of_its_own_branches_can_accompany_a_public_receipt() {
         assert!(!requested(repository, &"2".repeat(64), &edits));
     }
     let named = |kind: &str, old: Option<char>, new: Option<char>| {
-        let name = kept(main, 'd').ref_name().replace(PREVIOUS, kind);
+        let name = actions_root(event(repository, &plan, main), kind);
         CapsuleRefEdit::new(name, old.map(oid), new.map(oid), None)
     };
     for private in [
         kept(main, 'a'),
         kept(topic, 'd'),
-        named(SOURCE, None, Some('d')),
-        named(PREVIOUS, Some('c'), Some('d')),
-        named(PREVIOUS, Some('d'), None),
+        named(crate::git::ACTIONS_SOURCE, None, Some('d')),
+        named(ACTIONS_PREVIOUS, Some('c'), Some('d')),
+        named(ACTIONS_PREVIOUS, Some('d'), None),
     ] {
         assert!(!requested(repository, &plan, &[rewrite(), private]));
     }

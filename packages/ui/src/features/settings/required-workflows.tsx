@@ -4,12 +4,12 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 
 interface Listing {
-  pull_request_workflow?: {
+  pull_request_workflows?: {
     id: string;
     path: string;
     reference: string;
     merge_group?: boolean;
-  };
+  }[];
 }
 
 export function RequiredWorkflows({
@@ -42,12 +42,14 @@ export function RequiredWorkflows({
         Require a Crab Actions workflow
       </Button>
     );
-  const approved = data?.pull_request_workflow;
-  const target = approved?.reference.replace(/^refs\/heads\//, "");
-  const choices =
-    approved && !selected.includes(approved.id)
-      ? [...selected, approved.id]
-      : selected;
+  const approved = data?.pull_request_workflows ?? [];
+  const paths = new Map(approved.map(({ id, path }) => [id, path]));
+  // All approvals of a server name the same branch.
+  const target = approved[0]?.reference.replace(/^refs\/heads\//, "");
+  const choices = [...new Set([...selected, ...paths.keys()])];
+  const unqueued = approved.filter(
+    ({ id, merge_group }) => selected.includes(id) && !merge_group,
+  );
   return (
     <fieldset className="grid gap-2" disabled={disabled}>
       <legend className="font-medium">Required Crab Actions workflows</legend>
@@ -58,7 +60,7 @@ export function RequiredWorkflows({
       ) : !data ? (
         <p role="status">Loading workflows…</p>
       ) : (
-        !approved && (
+        !approved.length && (
           <p className="settings-help-inline">
             No workflow is available. Enable a signed pull request approval with
             updates and register the workflow by running it.
@@ -77,10 +79,10 @@ export function RequiredWorkflows({
               )
             }
           />
-          {approved?.id === id ? approved.path : "Saved workflow " + id}
+          {paths.get(id) ?? "Saved workflow " + id}
         </label>
       ))}
-      {approved && (
+      {target && (
         <p className="settings-help-inline">
           Approved for {target}. This checks the proposed merge against the
           current target branch.
@@ -88,13 +90,13 @@ export function RequiredWorkflows({
       )}
       {selected.length > 0 &&
         data &&
-        (queued && !approved?.merge_group ? (
+        (queued && unqueued.length > 0 ? (
           <p role="status">
-            Queue candidates need a signed merge group plan. This workflow has
-            no queue approval.
+            Queue candidates need a signed merge group plan. No queue approval
+            covers {unqueued.map(({ path }) => path).join(", ")}.
           </p>
         ) : (
-          (selected.some((id) => id !== approved?.id) ||
+          (selected.some((id) => !paths.has(id)) ||
             (branch && branch.trim() !== target)) && (
             <p role="status">
               An unavailable workflow or a different target branch will block

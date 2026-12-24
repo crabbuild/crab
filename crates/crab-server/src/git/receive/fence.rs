@@ -5,6 +5,7 @@ use crab_write::capsule_protocol::{
     ActivationObserver, PublicationAuthority, PublicationDecision, RootSnapshot,
     coordinated_transaction, materialize_coordinated_repair, open_root, retarget_head,
 };
+use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -36,7 +37,7 @@ pub(crate) struct Fence {
     /// Branches that keep the commits of push events.
     pub(super) held: Vec<String>,
     /// Previous tips that this publication keeps under a private root.
-    pub(super) kept: Vec<crate::cells::repository::actions::lines::Tip>,
+    pub(super) kept: BTreeMap<String, crate::cells::repository::actions::lines::Root>,
     attempt: Uuid,
     pub(super) ticket: Option<super::batch::Ticket>,
 }
@@ -121,7 +122,7 @@ impl Fence {
             pulls: None,
             push: None,
             held,
-            kept: Vec::new(),
+            kept: BTreeMap::new(),
             attempt: Uuid::now_v7(),
             ticket: None,
         }))
@@ -330,7 +331,7 @@ pub(crate) async fn retarget(
         pulls: None,
         push: None,
         held: Vec::new(),
-        kept: Vec::new(),
+        kept: BTreeMap::new(),
         attempt: Uuid::now_v7(),
         ticket: None,
     });

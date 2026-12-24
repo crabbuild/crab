@@ -137,7 +137,7 @@ interface Detail {
   revision?: CommitInfo;
   actor?: Actor;
   timings?: Timings;
-  source?: "retained" | "deleting" | { expired: { transaction: string } };
+  source?: "retained" | "expired";
   run: Source & {
     key: { run: string; attempt: number };
     source_expires_ms: number;

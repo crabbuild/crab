@@ -239,7 +239,9 @@ Keep the engine socket off the remote API host and out of every job.
 ### Actions executor enrollment
 
 Omit `cells.actions_executor` to disable execution. The first profile is
-for operator-reviewed, non-secret jobs on dedicated Linux hosts.
+for operator-reviewed, non-secret jobs on dedicated Linux hosts. A server
+runs up to 16 approved workflows of one repository. Each workflow needs a
+signed approval of its own.
 
 Build every participating server and runner from the same trusted
 revision. After [building the UI](README.md#from-source), run from a
@@ -273,11 +275,11 @@ and an entrypoint would replace it. Checkout needs `/usr/bin/git`. For Node jobs
 the pinned setup-node distribution and Node 22.24.0 cache as in
 [`install_inputs.sh`](tests/actions/install_inputs.sh) under `/probe`.
 Use identical policies, credentials, architecture
-and image IDs on every participating peer. A new approval cancels the
-unfinished runs of the previous one and removes their sandboxes. If it
-includes pull request updates, the server tests the open pull requests
-again. Drain claims before removing the profile. Never give a job the
-Docker socket or host keys.
+and image IDs on every participating peer. Replacing or removing an approval
+cancels its unfinished runs and removes their sandboxes. The runs of other
+workflows stay. A new approval that includes pull request updates tests the
+open pull requests again. Drain claims before removing the profile. Never
+give a job the Docker socket or host keys.
 
 1. [Preview the manual workflow](docs/checks.md#preview-a-push-or-pull-request)
    on the default branch. Review the exact YAML, local calls, commit,
@@ -287,8 +289,8 @@ Docker socket or host keys.
    [manual API](docs/checks.md#queue-a-manual-run-for-planning)
    with execution disabled, record the corresponding run fields and
    cancel the planning run.
-2. The deployment authority signs the exact bytes of a UTF-8 JSON object
-   with Ed25519. Use only these fields.
+2. For each workflow the deployment authority signs the exact bytes of one
+   UTF-8 JSON object with Ed25519. Use only these fields.
 
    | Field | Required value |
    | --- | --- |
@@ -319,7 +321,8 @@ Docker socket or host keys.
    at the returned commit. Sign its matching digest with
    `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_push":true}`.
    Only use this for a workflow present on the default branch. It selects
-   one workflow and one branch. It cannot approve manual submissions.
+   one workflow and one branch. It cannot approve manual submissions, which
+   need a second approval of the same workflow.
    Merging a pull request into that branch also starts the workflow, even
    if the commits come from a fork. A repository from before native Actions
    starts no automatic runs until you
@@ -367,21 +370,36 @@ Docker socket or host keys.
    admission and renewal. A PR-only approval cannot launch a candidate.
    See [queue checks](docs/checks.md#test-a-merge-queue-candidate-with-crab-actions).
 
+   Sign one document per workflow to run several. All of them must name the
+   same `repository`, `owner_epoch` and `slots`. Those with an automatic
+   trigger must also name the same branch, and each of them another workflow.
+   An event starts one run for each approved workflow that it matches. The
+   runs share the executor slots and the repository queue.
+
 3. In `[cells.actions_executor]` set `issuer` to the trusted issuer's
-   64-digit hex public key, `policy` to the JSON file path, `signature`
-   to the detached 64-byte signature file path and `signing_key` to the
-   private executor key path (PKCS#8 DER). Set `catalog` and `catalog_signature`
+   64-digit hex public key and `approvals` to the file paths of each JSON
+   document and its detached 64-byte signature.
+
+   ```toml
+   approvals = [
+     { policy = "/etc/crab/ci.json", signature = "/etc/crab/ci.sig" },
+     { policy = "/etc/crab/lint.json", signature = "/etc/crab/lint.sig" },
+   ]
+   ```
+
+   Set `signing_key` to the private executor key path (PKCS#8 DER).
+   Set `catalog` and `catalog_signature`
    to the release JSON and raw 64-byte signature paths. Pin `release_key`
    to the independent 64-digit hex public key and `server_source` to the
    deployed build's 40-digit lowercase Git commit from trusted build records.
-   Keep the release and issuer private keys offline. Startup checks both
-   signatures, three distinct keys and the approval and catalog bindings.
+   Keep the release and issuer private keys offline. Startup checks every
+   signature, three distinct keys and the approval and catalog bindings.
    Both placements reject an unknown or mismatched build revision
    before opening storage. Local executors also check Docker image IDs,
    OS and architecture. If the revisions differ, drain the deployment
    and install the matching binary, catalog and policy together.
-   A server with an expired approval starts and logs a warning. No
-   workflow can run until you renew the approval.
+   A server with an expired approval starts and logs a warning. Its
+   workflow cannot run until you renew the approval.
 4. Push a new commit to the approved branch or, for manual execution,
    submit with a new submission ID. Check `run.enrollment` for the SHA-256
    of the signed document and `executor_jobs` for active claims. Approval
@@ -405,7 +423,7 @@ during staging. Earlier approvals cannot enable these changes.
 #### Concurrent jobs
 
 One slot is the default. To allow two independent jobs to overlap,
-drain the deployment, include `"slots":2` in the approval before signing
+drain the deployment, include `"slots":2` in every approval before signing
 and set `slots = 2` in `[cells.actions_executor]` on every peer.
 Enrollment rejects a mismatch. Each slot reserves one `compute-2` sandbox.
 

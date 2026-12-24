@@ -38,8 +38,8 @@ impl Read for Attempt {
                 row.run.key == key && row.run.event == current.run.event && row.finished()
             })
             .ok_or(Error::RequestConflict)?;
-        // Only the current row owns expiry of the common source.
-        prior.source = current.source;
+        // Only the current row keeps the commits of every attempt.
+        prior.lines = current.lines;
         Ok(Some(prior))
     }
 }
@@ -102,7 +102,7 @@ impl Mutation for Rerun {
             || !prior.permitted.is_empty()
             || !prior.leases.is_empty()
             || !prior.groups.is_empty()
-            || !matches!(prior.source, retention::Source::Retained)
+            || !prior.retained()
             || run.source_expires_ms <= now
             || !plan.matches_catalog()
             || plan.digest()? != run.plan_digest
@@ -117,7 +117,7 @@ impl Mutation for Rerun {
         }) {
             return conflict();
         }
-        if ledger.queued >= MAX_QUEUED {
+        if ledger.full(1) {
             return Ok(MutationResult::Rejected(Decision::Full));
         }
         run.key.attempt = previous
@@ -130,13 +130,13 @@ impl Mutation for Rerun {
         // An unapproved dispatch stays planning-only. Never switch a retained
         // plan to a different signed executor, catalog or runner image.
         if run.enrollment.is_some() {
-            let Some(host) = ctx.executor.filter(|h| h.authorizes(&run, now)) else {
+            let Some(expires_ms) = ctx.executor.and_then(|h| h.authorized_until(&run, now)) else {
                 return conflict();
             };
             if !plan.supports_executor() {
                 return conflict();
             }
-            run.limit(host.expires_ms());
+            run.limit(expires_ms);
         }
         // Expire and this transition compete for the same terminal row.
         // The new attempt re-arms the original deadline only after retirement.
@@ -151,7 +151,7 @@ impl Mutation for Rerun {
         {
             // The merge gate and queue cancellation find a run by its event.
             // Keep the event's own binding and select the attempt it now names.
-            let key = automatic_receipt(run.event);
+            let key = automatic_receipt(run.event, run.workflow);
             let mut saved = ctx.document::<Saved>(&key)?.ok_or(Error::RequestConflict)?;
             saved.run = (**run).clone();
             ctx.put_document(&key, &saved)?;

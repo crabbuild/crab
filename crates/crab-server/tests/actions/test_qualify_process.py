@@ -308,7 +308,7 @@ class ProcessEvidence(unittest.TestCase):
     def test_new_peer_keeps_ingress_and_enrollment(self):
         config = ('listen = "127.0.0.1:12001"\nmanagement_listen = "127.0.0.1:1200"\n'
                   '[cells]\npeer_advertise = "https://127.0.0.1:1200"\n'
-                  '[cells.actions_executor]\npolicy = "127.0.0.1:1200"\n')
+                  '[cells.actions_executor]\nissuer = "127.0.0.1:1200"\n')
         updated = peer_config(config, 1200, 3400)
         self.assertEqual(updated, config.replace(':1200"', ':3400"', 2))
         for port in (1200, 12001):

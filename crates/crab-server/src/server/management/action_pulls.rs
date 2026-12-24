@@ -1,5 +1,6 @@
 //! Prepare a private, receipt-bound test merge. Revalidate both tips under
 //! the publication leases and the pull route in the Repository transaction.
+use super::action_sources::Definitions;
 use crate::{
     actions::{self, plan},
     app::{self, Error, Result},
@@ -7,7 +8,7 @@ use crate::{
         gate::Parents,
         pull::{Activity, Pending, Resolve, Step},
         refresh::{Advance, Page},
-        skips::{self, Planning, Reason},
+        skips::{Plans, Reason},
     },
     git::receive::{ActionSource, ReceiveError, fence::Fence},
     repository::Repository,
@@ -124,133 +125,110 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
         built = Some(merge);
         oid
     };
-    let source = ActionSource::capture(repo, event, &commit).map_err(source_error)?;
-    let deletion = {
-        let source = &source;
-        let pending = &pending;
-        let receipt = source.receipt(repo).await.map_err(source_error)?;
-        let recovering = receipt.is_some();
-        let refs = names.clone();
-        let capture = |writers, cancel: tokio_util::sync::CancellationToken| async move {
-            let current = server
-                .repositories
-                .by_id(repo.id)
-                .ok_or(ReceiveError::NotFound)?;
-            if current.identity != repo.identity || current.ownership_epoch != repo.ownership_epoch
-            {
-                return Err(ReceiveError::BranchChanged);
-            }
-            let live = repo.ref_view_for_refs(&names).await?;
-            // A later ref update can restore the same OID. Bind each Git
-            // event to its visible transaction as well as the two tips.
-            let changed = if origin.activity == Activity::BaseRefresh {
-                &origin.base_ref
-            } else {
-                &origin.head_ref
-            };
-            let matches = owned
-                && origin
-                    .transaction
-                    .as_ref()
-                    .is_none_or(|tx| live.visible_ref_transactions().get(changed) == Some(tx))
-                && origin.group().is_none_or(|g| {
-                    let name = origin.reference();
-                    g.publication.commit == commit
-                        && live.refs().get(&name) == Some(&commit)
-                        && live.visible_ref_transactions().get(&name)
-                            == Some(&g.publication.transaction)
-                        && Parents::capture(&live, &origin.base_ref, &origin.head_ref)
-                            == origin.parents
-                })
-                && live.head() == origin.base_ref
-                && live.refs().get(&origin.base_ref) == Some(&origin.base_oid)
-                && live.refs().get(&origin.head_ref) == Some(&origin.head_oid);
-            let allowed =
-                matches && resolve(server, repo, event, Step::Prepare(commit.clone())).await?;
-            let transaction = if let Some(transaction) = receipt {
-                transaction
-            } else if !allowed {
-                let (commit, moved) = if matches {
-                    (Some(commit), None)
-                } else {
-                    (pending.commit.clone(), tips(&live))
-                };
-                let step = Step::Absent {
-                    commit,
-                    reason: None,
-                    moved,
-                };
-                resolve(server, repo, event, step).await?;
-                return Ok(None);
-            } else {
-                let objects = if origin.group().is_some() {
-                    // Retain the queue's already published commit even when
-                    // the candidate ref is later replaced or removed.
-                    Vec::new()
-                } else {
-                    let merge = match built {
-                        Some(m) => m,
-                        None => Box::pin(crate::api::action_merge(server, repo, origin))
-                            .await?
-                            .ok_or(ReceiveError::BranchChanged)?,
-                    };
-                    if merge.oid.to_string() != commit {
-                        return Err(ReceiveError::BranchChanged);
-                    }
-                    merge.objects
-                };
-                Box::pin(source.publish(server, repo, fence.as_ref(), &writers, &cancel, objects))
-                    .await?
-            };
-            #[cfg(test)]
-            if pending.interrupt_after_capture {
-                return Ok(None);
-            }
-            let plan = if allowed {
-                Box::pin(plan_merge(server, repo, pending, &commit, &cancel)).await?
-            } else {
-                Err(None)
-            };
-            if cancel.is_cancelled() {
-                return Err(ReceiveError::Cancelled);
-            }
-            let parents = Parents::capture(&live, &origin.base_ref, &origin.head_ref);
-            let step = Step::Published {
-                parents,
-                commit,
-                transaction: transaction.clone(),
-                plan,
-            };
-            Ok(resolve(server, repo, event, step)
-                .await?
-                .then_some(transaction))
-        };
-        if recovering {
-            source
-                .with_ref_leases(server, repo, refs, server.cancellation.clone(), capture)
-                .await
-        } else {
-            source.with_leases(server, repo, refs, capture).await
+    let source = &ActionSource::capture(repo, event, &commit).map_err(source_error)?;
+    let pending = &pending;
+    let receipt = source.receipt(repo).await.map_err(source_error)?;
+    let recovering = receipt.is_some();
+    let refs = names.clone();
+    let capture = |writers, cancel: tokio_util::sync::CancellationToken| async move {
+        let current = server
+            .repositories
+            .by_id(repo.id)
+            .ok_or(ReceiveError::NotFound)?;
+        if current.identity != repo.identity || current.ownership_epoch != repo.ownership_epoch {
+            return Err(ReceiveError::BranchChanged);
         }
-        .map_err(source_error)?
+        let live = repo.ref_view_for_refs(&names).await?;
+        // A later ref update can restore the same OID. Bind each Git
+        // event to its visible transaction as well as the two tips.
+        let changed = if origin.activity == Activity::BaseRefresh {
+            &origin.base_ref
+        } else {
+            &origin.head_ref
+        };
+        let matches = owned
+            && origin
+                .transaction
+                .as_ref()
+                .is_none_or(|tx| live.visible_ref_transactions().get(changed) == Some(tx))
+            && origin.group().is_none_or(|g| {
+                let name = origin.reference();
+                g.publication.commit == commit
+                    && live.refs().get(&name) == Some(&commit)
+                    && live.visible_ref_transactions().get(&name)
+                        == Some(&g.publication.transaction)
+                    && Parents::capture(&live, &origin.base_ref, &origin.head_ref) == origin.parents
+            })
+            && live.head() == origin.base_ref
+            && live.refs().get(&origin.base_ref) == Some(&origin.base_oid)
+            && live.refs().get(&origin.head_ref) == Some(&origin.head_oid);
+        let allowed =
+            matches && resolve(server, repo, event, Step::Prepare(commit.clone())).await?;
+        let transaction = if let Some(transaction) = receipt {
+            transaction
+        } else if !allowed {
+            let (commit, moved) = if matches {
+                (Some(commit), None)
+            } else {
+                (pending.commit.clone(), tips(&live))
+            };
+            let step = Step::Absent {
+                commit,
+                reason: None,
+                moved,
+            };
+            resolve(server, repo, event, step).await?;
+            return Ok(());
+        } else {
+            let objects = if origin.group().is_some() {
+                // Retain the queue's already published commit even when
+                // the candidate ref is later replaced or removed.
+                Vec::new()
+            } else {
+                let merge = match built {
+                    Some(m) => m,
+                    None => Box::pin(crate::api::action_merge(server, repo, origin))
+                        .await?
+                        .ok_or(ReceiveError::BranchChanged)?,
+                };
+                if merge.oid.to_string() != commit {
+                    return Err(ReceiveError::BranchChanged);
+                }
+                merge.objects
+            };
+            Box::pin(source.publish(server, repo, fence.as_ref(), &writers, &cancel, objects))
+                .await?
+        };
+        #[cfg(test)]
+        if pending.interrupt_after_capture {
+            return Ok(());
+        }
+        let plans = if allowed {
+            Box::pin(plan_merge(server, repo, pending, &commit, &cancel)).await?
+        } else {
+            Plans::new()
+        };
+        if cancel.is_cancelled() {
+            return Err(ReceiveError::Cancelled);
+        }
+        let parents = Parents::capture(&live, &origin.base_ref, &origin.head_ref);
+        let step = Step::Published {
+            parents,
+            commit,
+            transaction,
+            plans,
+        };
+        resolve(server, repo, event, step).await?;
+        Ok(())
     };
-    if let Some(transaction) = deletion {
-        let deletion = source.deletion(&transaction);
-        let removal = super::action_sources::remove(server, repo, deletion)
+    if recovering {
+        source
+            .with_ref_leases(server, repo, refs, server.cancellation.clone(), capture)
             .await
-            .map_err(source_error)?;
-        resolve(
-            server,
-            repo,
-            event,
-            Step::Removed {
-                transaction,
-                removal,
-            },
-        )
-        .await?;
+    } else {
+        source.with_leases(server, repo, refs, capture).await
     }
-    Ok(())
+    .map_err(source_error)
 }
 
 async fn plan_merge(
@@ -259,7 +237,7 @@ async fn plan_merge(
     pending: &Pending,
     commit: &str,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Planning> {
+) -> Result<Plans> {
     let origin = &pending.origin;
     let parse = |s: &str| gix_hash::ObjectId::from_hex(s.as_bytes()).map_err(|_| Error::Conflict);
     let merge = parse(commit)?;
@@ -282,34 +260,13 @@ async fn plan_merge(
     }
     .await;
     let (discovery, trusted, revision) = op.finish(result).await.map_err(crate::Error::from)?;
-    let discovery = std::sync::Arc::new(discovery);
-    let preview = async |changed_paths| {
-        let discovery = discovery.clone();
-        let path = pending.path.clone();
-        let reference = origin.base_ref.clone();
-        let base = reference.trim_start_matches("refs/heads/").into();
-        let event = if origin.group().is_some() {
-            plan::Event::MergeGroup { base }
-        } else {
-            plan::Event::PullRequest {
-                activity: origin.activity.name().into(),
-                base,
-                changed_paths,
-            }
-        };
-        tokio::task::spawn_blocking(move || plan::preview(&discovery, &path, event, &reference))
-            .await
-            .map_err(crate::Error::from)
-    };
-    let mut result = preview(None).await?;
-    if result.as_ref().is_err_and(|e| e.needs_comparison()) {
-        // Filters use only the PR's changes since divergence. A target-only
-        // edit is present in the test merge but must not trigger this run.
+    // Filters use only the PR's changes since divergence. A target-only edit is
+    // present in the test merge but must not trigger this run.
+    let changed = async {
         let op = git
             .operation_with_limits(OperationKind::Compare, cancel, actions::changes::limits())
-            .await
-            .map_err(crate::Error::from)?;
-        let paths = async {
+            .await?;
+        let names = async {
             let target = git.snapshot_retained(base, &op).await?;
             let proposed = git.snapshot_retained(head, &op).await?;
             let ancestors = target
@@ -321,19 +278,36 @@ async fn plan_merge(
             actions::changes::paths(&git, &proposed, Some(*ancestor), &op).await
         }
         .await;
-        match op.finish(paths).await {
-            Ok(Some(paths)) => result = preview(Some(paths)).await?,
-            Ok(None) | Err(crab_remote_git::Error::LimitExceeded { .. }) => {
-                return Ok(Err(Some(Reason::Comparison)));
-            }
-            Err(error) => return Err(crate::Error::from(error).into()),
+        op.finish(names).await
+    };
+    let branch = origin.base_ref.trim_start_matches("refs/heads/");
+    let event = |changed_paths| {
+        if origin.group().is_some() {
+            return plan::Event::MergeGroup {
+                base: branch.into(),
+            };
+        }
+        plan::Event::PullRequest {
+            activity: origin.activity.name().into(),
+            base: branch.into(),
+            changed_paths,
+        }
+    };
+    let source = Definitions {
+        discovery,
+        revision,
+        reference: origin.base_ref.clone(),
+        full_name: repo.full_name(),
+    };
+    let paths = pending.workflows.keys().cloned().collect();
+    let mut plans = source.plan(paths, event, changed).await?;
+    for plan in plans.values_mut() {
+        if plan
+            .as_ref()
+            .is_ok_and(|planned| !planned.plan.matches_definitions(&trusted))
+        {
+            *plan = Err(Some(Reason::Definition));
         }
     }
-    if let Ok(plan) = &result
-        && !plan.jobs.is_empty()
-        && !plan.matches_definitions(&trusted)
-    {
-        return Ok(Err(Some(Reason::Definition)));
-    }
-    Ok(skips::planned(result, revision, repo.full_name()))
+    Ok(plans)
 }

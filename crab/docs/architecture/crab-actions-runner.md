@@ -2425,10 +2425,13 @@ The signed heartbeat now caps renewal at its own absolute expiry. When
 the Repository revokes an assignment the original parent requests managed
 cancellation for the bound manifest before destroying the generation.
 
-The operator pins one repository, ownership epoch, expanded plan and
-executor identity to two immutable image IDs using a signed policy.
+For each workflow the operator pins one repository, ownership epoch, expanded
+plan and executor identity to two immutable image IDs using a signed policy.
 The source scope selects one commit or one exact trusted branch and workflow
 path. The latter trusts scripts and other source changes across commits.
+A server accepts up to 16 of these policies for one repository and at most one
+trusted branch. Each run and its sandboxes name the digest of their policy, so
+replacing one policy leaves the runs of the others alone.
 Each run still uses the immutable commit captured at admission. A manual
 preview on the default branch returns the plan digest without queueing work.
 A grant wakes the parent. The Repository acknowledges the claim before the
@@ -4632,16 +4635,16 @@ request time. Without one, the plan lease proves that no publisher is left,
 and the reservation is released unless another decision is pending. The Git
 refs survive cancellation and terminal
 delivery. Terminal acceptance schedules one durable Repository alarm entry
-for 30 days after admission. A bounded worker and the private
-[cleanup route](../../../crates/crab-server/docs/checks.md#queue-a-manual-run-for-planning)
-freeze a finished manual run with no outstanding charges, verify its
-original publication, and remove the ref in one fenced transaction.
+for 30 days after admission. That alarm ends the hold of the finished run on
+its commits. Every run of an event holds the same
+[root](../../../crates/crab-server/src/cells/repository/actions/lines.rs), and
+the last one to give it up schedules its removal. A bounded worker verifies
+the original publication and removes the ref in one fenced transaction.
 Retries recover the deletion receipt. The submission identity stays
-permanent. Only the latest attempt owns cleanup of the shared source.
-A rerun disarms the old alarm in the admission transaction. When that
-attempt finishes, it schedules cleanup at the original deadline. The
-worker records a retry before handing off deletion, so a dropped delivery
-can retry after one hour. Accounting for shared roots remains open.
+permanent. A rerun takes over the hold of the previous attempt in the
+admission transaction. When that attempt finishes, it schedules the end of
+the hold at the original deadline. The worker records a retry before handing
+off deletion, so a dropped delivery can retry after one hour.
 
 A transfer moves the workflow registry to the new ownership epoch. Work of the
 former owner can no longer start a job, renew its lease or report a result.
@@ -4978,14 +4981,15 @@ ActionRun reads. It adds no Git object lookups or background scans.
 opt in through an expiring signed approval. Every publication that moves
 the branch is captured, including a merge by hand, auto-merge or the
 queue. Only imports and mirror syncs are not. The publication decision
-reserves one queue slot. The immutable Git plan and full ref determine
-the event ID. After workflow identity tracking, retiring the
+reserves one queue slot for each approved workflow. The immutable Git plan and
+full ref determine the event ID. After workflow identity tracking, retiring the
 publication pins records the planning task under the same Repository
 transaction. A lost wake retries after 30 seconds. Each planning attempt
 checks the receipt, reads the pushed commit and discovers workflows
-within the normal Git read budgets. Idle repositories incur no additional
-object-store polling. A rejected plan releases the reservation at once.
-Admitted runs use ordinary source expiry.
+within the normal Git read budgets. All workflows of an event share these
+reads and one admission transaction, which gives each its own run or reason.
+Idle repositories incur no additional object-store polling. A rejected plan
+releases its slot at once. Admitted runs use ordinary source expiry.
 
 A push event needs no private root while its branch reaches its commit.
 The Repository Cell counts the pending events and retained runs of each
@@ -5087,11 +5091,11 @@ HEADs, 417 PUTs, 121–129 LISTs and 20 DELETEs per trial. Reads stayed
 below 2.1 MiB and writes below 201 KiB. An earlier attempt failed
 during account audit reconciliation before execution.
 
-The Repository transaction reserves one queue slot and records the
-same-repository comparison on
-creation, including drafts. A duplicate create receipt returns before
-reservation. No browser, external webhook or GitHub request drives
-planning. One alarm per repository retries a lost hint after 30 seconds.
+The Repository transaction reserves one queue slot for each approved workflow
+and records the same-repository comparison on creation, including drafts.
+All of these workflows test the same private merge. A duplicate create receipt
+returns before reservation. No browser, external webhook or GitHub request
+drives planning. One alarm per repository retries a lost hint after 30 seconds.
 
 A signed `include_updates` opt-in extends the PR approval. Reopening
 captures the current comparison under the Git leases used by single,
@@ -5194,10 +5198,11 @@ A native requirement edit rotates a Repository revision and starts the
 bounded PR refresh for the signed branch. The previous result loses
 eligibility in that transaction. Reopen and route changes invalidate the
 last event even when no new event can be admitted.
-Each server reports the digest of its approval once, when it starts. The
-Repository starts the same refresh unless its last one used that digest.
-While the owner of the Cell still has the former approval, the server logs
-a warning and repeats the report every 30 seconds.
+Each server reports one digest of its approvals for pull request updates when
+it starts. The Repository starts the same refresh unless its last one used that
+digest. A renewed approval of one workflow therefore tests the others again
+too. While the owner of the Cell still has the former approvals, the server
+logs a warning and repeats the report every 30 seconds.
 
 The [selection owner](../../../crates/crab-server/src/cells/repository/actions/gate.rs)
 resolves the latest reservation, immutable submission and matching run,

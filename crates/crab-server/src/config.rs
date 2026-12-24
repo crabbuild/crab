@@ -342,9 +342,16 @@ pub struct ActionsExecutorConfig {
     pub catalog: PathBuf,
     pub catalog_signature: PathBuf,
     pub issuer: String,
+    pub approvals: Vec<ActionsApproval>,
+    pub signing_key: PathBuf,
+}
+
+/// One document that the issuer signed, and its detached signature.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionsApproval {
     pub policy: PathBuf,
     pub signature: PathBuf,
-    pub signing_key: PathBuf,
 }
 
 pub(crate) fn default_actions_slots() -> u8 {
@@ -352,6 +359,9 @@ pub(crate) fn default_actions_slots() -> u8 {
 }
 
 impl ActionsExecutorConfig {
+    // One event charges a queue place for each workflow that it starts.
+    const MAX_APPROVALS: usize = 16;
+
     pub(crate) fn valid_slots(&self) -> bool {
         (1..=crate::cells::actions::JOB_LIMIT).contains(&usize::from(self.slots))
     }
@@ -841,6 +851,11 @@ fn validate_cells(
     if let Some(executor) = &cells.actions_executor {
         if !executor.valid_slots() {
             return Err(Error::Config("cells.actions_executor.slots must be 1 or 2"));
+        }
+        if !(1..=ActionsExecutorConfig::MAX_APPROVALS).contains(&executor.approvals.len()) {
+            return Err(Error::Config(
+                "cells.actions_executor.approvals needs 1 to 16 signed approvals",
+            ));
         }
         // service_metadata emits lowercase hex (40 or 64 digits) or "unknown".
         if build_source.len() != 40 {

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 // Capture display data while the verified commit is in the reader's operation
 // cache. History must never reopen a pack or expose an author's email.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct RevisionInfo {
     pub title: String,
     author: String,

@@ -12,7 +12,11 @@ use cellar::{
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
@@ -165,7 +169,7 @@ struct Timer {
 
 pub(super) struct Watchdog {
     inner: Arc<dyn SandboxExecutor>,
-    approval: String,
+    approvals: BTreeSet<String>,
     docker: reqwest::Client,
     key: VerifyingKey,
     image: String,
@@ -219,7 +223,7 @@ fn check_host(info: &Value, slots: u8) -> Result<()> {
 
 impl Watchdog {
     pub(super) async fn install(
-        approval: String,
+        approvals: BTreeSet<String>,
         key: VerifyingKey,
         image: &str,
         fence: &str,
@@ -232,7 +236,7 @@ impl Watchdog {
             cellar_container::ChildExecutor::native_with_executions(digest).map_err(Error::sdk)?;
         let host = Arc::new(Self {
             inner: Arc::new(inner),
-            approval,
+            approvals,
             docker: engine()?,
             key,
             image: image.to_owned(),
@@ -484,7 +488,8 @@ impl SandboxExecutor for Watchdog {
         Box::pin(async move {
             let start = operation == "container.start";
             // Peers can hold different approvals while one replaces the other.
-            if start && input["options"]["labels"] != approved(&self.approval) {
+            let labels = &input["options"]["labels"];
+            if start && !self.approvals.iter().any(|a| *labels == approved(a)) {
                 return Err(SandboxFailure {
                     kind: SandboxFailureKind::Refused,
                 }

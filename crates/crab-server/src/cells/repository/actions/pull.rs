@@ -1,5 +1,5 @@
 //! Reserve an exact same-repository comparison with its canonical PR or Git update.
-use super::push::Policy;
+use super::push::{Policy, Workflows};
 use super::*;
 use crate::cells::repository::{PullRecord, PullState, pulls::storage::load_pull};
 
@@ -60,8 +60,7 @@ impl Origin {
         ctx: &Transaction<'_>,
         event: Uuid,
         epoch: u32,
-        path: &str,
-        reason: skips::Reason,
+        reasons: BTreeMap<String, skips::Reason>,
     ) -> Result<()> {
         let trigger = match self.group() {
             Some(_) => "merge_group",
@@ -71,12 +70,11 @@ impl Origin {
             event,
             epoch,
             trigger: trigger.into(),
-            path: path.to_owned(),
             reference: self.base_ref.clone(),
             commit: self.head_oid.clone(),
             pull: Some(self.number),
             at: ctx.now_ms(),
-            reason,
+            reasons,
         };
         skip.record(ctx)
     }
@@ -90,9 +88,8 @@ pub(crate) struct Pending {
     pub interrupt_after_capture: bool,
     pub binding: Binding,
     pub origin: Origin,
-    pub path: String,
+    pub workflows: Workflows,
     pub commit: Option<String>,
-    pub deleting: Option<String>,
     /// When Crab received the comparison that this event tests.
     pub received_ms: i64,
     at: i64,
@@ -111,11 +108,7 @@ fn wake(at: i64, id: Uuid) -> String {
 }
 
 pub(super) fn policy(ctx: &Transaction<'_>) -> Result<Option<Policy>> {
-    let Some(policy) = ctx
-        .executor
-        .and_then(|h| h.automatic_policy())
-        .filter(|p| p.on_pull_request && p.expires_ms > ctx.now_ms())
-    else {
+    let Some(policy) = ctx.executor.and_then(|h| h.automatic_policy()) else {
         return Ok(None);
     };
     let local = ctx
@@ -143,11 +136,13 @@ pub(in crate::cells::repository) fn changed(
         queue::invalidate(ctx, pull.number)?;
         ctx.delete_document(&latest(pull.number))?;
     }
-    let Some(policy) =
-        policy(ctx)?.filter(|policy| activity == Activity::Opened || policy.include_updates)
-    else {
+    let Some(policy) = policy(ctx)? else {
         return Ok(());
     };
+    let opened = activity == Activity::Opened;
+    let workflows = policy.select(ctx.now_ms(), |w| {
+        w.on_pull_request && (opened || w.include_updates)
+    });
     if pull.state != PullState::Open
         || pull.head_repository.is_some()
         || pull.base_ref != policy.reference
@@ -171,16 +166,17 @@ pub(in crate::cells::repository) fn changed(
         head_ref: pull.head_ref.clone(),
         head_oid: head.to_owned(),
     };
-    reserve(ctx, &policy, actor, origin)
+    reserve(ctx, &policy, workflows, actor, origin)
 }
 
 pub(super) fn reserve(
     ctx: &Transaction<'_>,
     policy: &Policy,
+    workflows: Workflows,
     actor: IdentityKey,
     origin: Origin,
 ) -> Result<()> {
-    if origin.head_oid == origin.base_oid {
+    if workflows.is_empty() || origin.head_oid == origin.base_oid {
         return Ok(());
     }
     let number = origin.number;
@@ -189,20 +185,16 @@ pub(super) fn reserve(
     };
     let id = Uuid::now_v7();
     // Advisory admission must never make an overloaded runner block PR creation.
-    if ledger.queued >= MAX_QUEUED {
+    if ledger.full(workflows.len()) {
         // The merge queue worker requests a missing candidate again by itself.
         // Any other event replaces the old result. Its missing sweep mark lets
         // a running base sweep still schedule this pull request.
         if origin.group().is_none() {
             queue::invalidate(ctx, number)?;
             ctx.put_document(&latest(number), &(id, None::<Uuid>))?;
-            origin.skip(
-                ctx,
-                id,
-                policy.epoch,
-                &policy.path,
-                skips::Reason::QueueFull,
-            )?;
+            let paths = workflows.into_keys();
+            let reasons = paths.map(|path| (path, skips::Reason::QueueFull));
+            origin.skip(ctx, id, policy.epoch, reasons.collect())?;
         }
         return Ok(());
     }
@@ -211,7 +203,7 @@ pub(super) fn reserve(
         owner_epoch: policy.epoch,
         actor,
         submission: id,
-        fingerprint: policy.enrollment.clone(),
+        fingerprint: push::digest(workflows.values()),
     };
     // Candidate work must never overwrite the PR result that let the
     // head enter the queue. Its source is already a published Git object.
@@ -223,14 +215,14 @@ pub(super) fn reserve(
         ctx.put_document(&latest(number), &(id, refresh::active(ctx)?))?;
         None
     };
+    ledger.queued += workflows.len();
     let mut pending = Pending {
         #[cfg(test)]
         interrupt_after_capture: false,
         binding,
         origin,
-        path: policy.path.clone(),
+        workflows,
         commit,
-        deleting: None,
         received_ms: ctx.now_ms(),
         at: 0,
     };
@@ -247,7 +239,6 @@ pub(super) fn reserve(
     if registry.epoch < policy.epoch {
         registry.published(policy.epoch, None);
     }
-    ledger.queued += 1;
     ctx.put_document(STATE, &ledger)?;
     pending.arm(ctx, ctx.now_ms())
 }
@@ -285,11 +276,7 @@ pub(crate) enum Step {
         commit: String,
         transaction: String,
         parents: Option<gate::Parents>,
-        plan: skips::Planning,
-    },
-    Removed {
-        transaction: String,
-        removal: String,
+        plans: skips::Plans,
     },
 }
 
@@ -333,12 +320,18 @@ impl Pending {
     // recorded. Nothing else tests the tips that its worker finds, so ending
     // the newest event here would leave the pull request without a result.
     fn retarget(&mut self, ctx: &Transaction<'_>, (base, head): (String, String)) -> Result<bool> {
+        let mut covered = push::approved(ctx, &self.workflows);
         // An approval for openings does not cover commits pushed later.
-        let covered = head == self.origin.head_oid
-            || policy(ctx)?.is_some_and(|policy| policy.include_updates);
-        if self.commit.is_some() || base == head || !covered || !self.current(ctx)? {
+        if head != self.origin.head_oid {
+            let updated = policy(ctx)?.map(|p| p.select(ctx.now_ms(), |w| w.include_updates));
+            let updated = updated.unwrap_or_default();
+            covered.retain(|path, _| updated.contains_key(path));
+        }
+        if self.commit.is_some() || base == head || covered.is_empty() || !self.current(ctx)? {
             return Ok(false);
         }
+        give_back(ctx, self.workflows.len() - covered.len())?;
+        self.workflows = covered;
         self.origin.base_oid = base;
         self.origin.head_oid = head;
         self.origin.transaction = None;
@@ -350,32 +343,30 @@ impl Pending {
         Ok(true)
     }
 
-    // A moved comparison is no refusal. The event that moved it reports its
-    // own result.
-    fn refusal(&self, ctx: &Transaction<'_>) -> Result<Option<skips::Reason>> {
-        let approved = ctx
-            .executor
-            .and_then(|h| h.automatic_policy())
-            .is_some_and(|p| {
-                p.on_pull_request
-                    && (p.include_updates || self.origin.activity == Activity::Opened)
-                    && p.enrollment == self.binding.fingerprint
-                    && p.expires_ms > ctx.now_ms()
-            });
-        if !approved {
-            return Ok(Some(skips::Reason::Unapproved));
-        }
-        Ok(super::super::settings::archived(ctx)?.then_some(skips::Reason::Archived))
-    }
-
     fn current(&self, ctx: &Transaction<'_>) -> Result<bool> {
         let origin = &self.origin;
-        Ok(self.refusal(ctx)?.is_none()
+        Ok(!push::approved(ctx, &self.workflows).is_empty()
+            && !super::super::settings::archived(ctx)?
             && origin.policy_revision == gate::revision(ctx)?
             && subject(ctx, origin, self.binding.submission)?.is_some())
     }
 
-    fn skip(&self, ctx: &Transaction<'_>, reason: Option<skips::Reason>) -> Result<()> {
+    // The workflows of the base commit, while it is the tip that Crab observed.
+    fn identities(&self, ctx: &Transaction<'_>) -> Result<Option<BTreeMap<String, Uuid>>> {
+        let base = (&self.origin.base_ref, &self.origin.base_oid);
+        let registry = state(ctx)?.and_then(|s| s.registry).filter(|r| {
+            let head = r.head.as_ref().map(|(name, oid)| (name, oid));
+            r.epoch == self.binding.owner_epoch && head == Some(base)
+        });
+        Ok(registry.map(|r| r.workflows))
+    }
+
+    // Records why these workflows start no run.
+    fn skip(
+        &self,
+        ctx: &Transaction<'_>,
+        refused: BTreeMap<String, Option<skips::Reason>>,
+    ) -> Result<()> {
         let Binding {
             submission,
             owner_epoch,
@@ -385,16 +376,25 @@ impl Pending {
         if !queue::current(ctx, &self.origin, submission)? {
             return Ok(());
         }
-        let Some(reason) = reason.or(self.refusal(ctx)?) else {
-            // A pending merge or a new policy revision stopped it. Whatever
-            // follows them must find that this pull request has no result.
-            if self.origin.group().is_none() {
+        let approved = push::approved(ctx, &self.workflows);
+        let archived = super::super::settings::archived(ctx)?;
+        let mut reasons = BTreeMap::new();
+        for (path, reason) in refused {
+            let refusal = if approved.contains_key(&path) {
+                archived.then_some(skips::Reason::Archived)
+            } else {
+                Some(skips::Reason::Unapproved)
+            };
+            if let Some(reason) = reason.or(refusal) {
+                reasons.insert(path, reason);
+            } else if self.origin.group().is_none() {
+                // A pending merge or a new policy revision stopped the event.
+                // Whatever follows them must find that this pull request has
+                // no result.
                 ctx.delete_document(&latest(self.origin.number))?;
             }
-            return Ok(());
-        };
-        self.origin
-            .skip(ctx, submission, owner_epoch, &self.path, reason)
+        }
+        self.origin.skip(ctx, submission, owner_epoch, reasons)
     }
 }
 
@@ -409,12 +409,9 @@ impl Mutation for Resolve {
         let Some(mut pending) = ctx.document::<Pending>(&key(id))? else {
             return Ok(MutationResult::Success(false));
         };
-        let mut accepted = false;
         match input.step {
             Step::Prepare(commit) => {
-                if pending.deleting.is_some()
-                    || pending.commit.as_ref().is_some_and(|c| *c != commit)
-                {
+                if pending.commit.as_ref().is_some_and(|c| *c != commit) {
                     return Ok(MutationResult::Success(false));
                 }
                 // Freeze the exact generated SHA before Git can write anything.
@@ -429,7 +426,7 @@ impl Mutation for Resolve {
                 moved,
             } => {
                 // An unprepared worker may lose a race to the plan lease holder.
-                if pending.deleting.is_some() || pending.commit != commit {
+                if pending.commit != commit {
                     return Ok(MutationResult::Success(false));
                 }
                 if let Some(tips) = moved
@@ -437,80 +434,46 @@ impl Mutation for Resolve {
                 {
                     return Ok(MutationResult::Success(false));
                 }
-                pending.skip(ctx, reason)?;
+                let paths = pending.workflows.keys().cloned();
+                pending.skip(ctx, paths.map(|path| (path, reason.clone())).collect())?;
+                give_back(ctx, pending.workflows.len())?;
             }
             Step::Published {
                 commit,
                 transaction,
                 parents,
-                plan,
+                mut plans,
             } => {
                 if pending.commit.as_ref() != Some(&commit)
                     || blake3::Hash::from_hex(&transaction).is_err()
                 {
                     return Err(Error::RequestConflict);
                 }
-                if let Some(deleting) = pending.deleting {
-                    return Ok(MutationResult::Success(deleting == transaction));
-                }
                 pending.origin.parents = parents;
-                let origin = &pending.origin;
-                let (plan, mut reason) = match plan {
-                    Ok(plan) => (Some(plan), None),
-                    Err(reason) => (None, reason),
+                // A comparison that has moved since starts nothing. A workflow
+                // that could not run anyway still says why.
+                let current = pending.current(ctx)?;
+                let identities = pending.identities(ctx)?.filter(|_| current);
+                if identities.is_none() {
+                    plans.retain(|_, plan| plan.is_err());
+                }
+                // Every run of the event tests this merge. Its ref goes with
+                // the last of them, and at once if there is none.
+                let root = lines::Root::source(&pending.binding, &commit);
+                let line = lines::keep(ctx, root, &transaction)?;
+                let event = Event {
+                    binding: &pending.binding,
+                    commit: &commit,
+                    transaction: &transaction,
+                    reference: pending.origin.reference(),
+                    trigger: Trigger::Pull(pending.origin.clone(), pending.received_ms),
+                    lines: &[line],
                 };
-                if let Some(plan) = plan
-                    && !plan.plan.jobs.is_empty()
-                    && plan.plan.matches_catalog()
-                    && pending.current(ctx)?
-                    && let Some(workflow) = state(ctx)?
-                        .and_then(|s| s.registry)
-                        .filter(|r| {
-                            r.epoch == pending.binding.owner_epoch
-                                && r.head.as_ref().is_some_and(|(name, oid)| {
-                                    name == &origin.base_ref && oid == &origin.base_oid
-                                })
-                        })
-                        .and_then(|r| r.workflows.get(&pending.path).copied())
-                {
-                    let proof = Admit {
-                        binding: pending.binding.clone(),
-                        commit,
-                        transaction: transaction.clone(),
-                    };
-                    let decision = proof.enqueue(
-                        ctx,
-                        workflow,
-                        origin.reference(),
-                        pending.path.clone(),
-                        *plan,
-                        Trigger::Pull(origin.clone(), pending.received_ms),
-                    )?;
-                    accepted = matches!(decision, MutationResult::Success(Decision::Accepted(_)));
-                    reason = Some(skips::Reason::Unapproved);
-                }
-                if !accepted {
-                    pending.skip(ctx, reason)?;
-                    pending.deleting = Some(transaction);
-                    ctx.put_document(&key(id), &pending)?;
-                    return Ok(MutationResult::Success(true));
-                }
+                let identities = identities.unwrap_or_default();
+                let refused = event.start(ctx, &pending.workflows, &identities, plans)?;
+                pending.skip(ctx, refused)?;
+                lines::leave(ctx, line)?;
             }
-            Step::Removed {
-                transaction,
-                removal,
-            } => {
-                if pending.deleting.as_ref() != Some(&transaction)
-                    || blake3::Hash::from_hex(&removal).is_err()
-                {
-                    return Err(Error::RequestConflict);
-                }
-            }
-        }
-        if !accepted {
-            let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
-            ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
-            ctx.put_document(STATE, &ledger)?;
         }
         ctx.delete_document(&wake(pending.at, id))?;
         ctx.delete_document(&key(id))?;

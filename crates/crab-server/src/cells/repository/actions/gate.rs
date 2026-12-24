@@ -16,16 +16,16 @@ impl Read for Available {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6115;
     type Input = (u32, String, String);
-    type Output = Option<Self>;
+    type Output = Vec<Self>;
 
     fn execute(
         ctx: &mut Transaction<'_>,
         (epoch, reference, commit): Self::Input,
     ) -> Result<Self::Output> {
-        let Some(policy) = pull::policy(ctx)?
-            .filter(|p| p.include_updates && p.epoch == epoch && p.reference == reference)
+        let Some(policy) =
+            pull::policy(ctx)?.filter(|p| p.epoch == epoch && p.reference == reference)
         else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let Some(registry) = state(ctx)?.and_then(|s| s.registry).filter(|r| {
             r.epoch == epoch
@@ -33,14 +33,21 @@ impl Read for Available {
                     .as_ref()
                     .is_some_and(|(name, oid)| *name == reference && *oid == commit)
         }) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        Ok(registry.workflows.get(&policy.path).map(|id| Self {
-            id: *id,
-            path: policy.path,
-            reference: policy.reference,
-            merge_group: policy.merge_group,
-        }))
+        let approved = policy.select(ctx.now_ms(), |w| w.include_updates);
+        let workflows = policy.workflows.into_iter();
+        Ok(workflows
+            .filter(|workflow| approved.contains_key(&workflow.path))
+            .filter_map(|workflow| {
+                Some(Self {
+                    id: *registry.workflows.get(&workflow.path)?,
+                    path: workflow.path,
+                    reference: policy.reference.clone(),
+                    merge_group: workflow.merge_group,
+                })
+            })
+            .collect())
     }
 }
 
@@ -82,16 +89,17 @@ pub(crate) enum Evidence {
     Blocked(String),
     Needed(Box<queue::Request>),
     Current {
-        workflow: Uuid,
         run: Uuid,
         merge: String,
         check: required::Run,
     },
 }
 
+/// Finds the evidence for one required workflow.
 pub(in crate::cells::repository) fn select(
     ctx: &mut Transaction<'_>,
     input: &required::Input,
+    workflow: Uuid,
     candidate: bool,
 ) -> Result<Evidence> {
     let blocked = |reason: &str| Ok(Evidence::Blocked(reason.to_owned()));
@@ -100,9 +108,7 @@ pub(in crate::cells::repository) fn select(
             "A current same-repository comparison against the default branch is required.",
         );
     };
-    let Some(policy) =
-        pull::policy(ctx)?.filter(|p| p.include_updates && p.epoch == comparison.epoch)
-    else {
+    let Some(policy) = pull::policy(ctx)?.filter(|p| p.epoch == comparison.epoch) else {
         return blocked("No active signed pull request approval with updates.");
     };
     let Some(registry) = state(ctx)?.and_then(|s| s.registry).filter(|r| {
@@ -113,12 +119,13 @@ pub(in crate::cells::repository) fn select(
     }) else {
         return blocked("Waiting for the current target workflow definitions.");
     };
-    let Some(workflow) = registry
-        .workflows
-        .get(&policy.path)
-        .filter(|id| input.workflows.contains(id))
-    else {
+    let mut workflows = registry.workflows.into_iter();
+    let Some((path, _)) = workflows.find(|(_, id)| *id == workflow) else {
         return blocked("The required workflow identity is unavailable on the approved branch.");
+    };
+    let updates = policy.select(ctx.now_ms(), |w| w.include_updates);
+    let Some(enrollment) = updates.get(&path) else {
+        return blocked("No active signed approval covers updates of this workflow.");
     };
     let (event, target) = if candidate {
         let Some(publication) = comparison
@@ -128,14 +135,15 @@ pub(in crate::cells::repository) fn select(
         else {
             return blocked("A published queue candidate is required.");
         };
-        if !policy.merge_group {
+        let queued = policy.select(ctx.now_ms(), |w| w.merge_group);
+        if !queued.contains_key(&path) {
             return blocked("The signed approval does not include a merge group plan.");
         }
         match queue::select(
             ctx,
             input.pull,
             comparison.version,
-            *workflow,
+            workflow,
             &input.head,
             publication,
         )? {
@@ -152,9 +160,8 @@ pub(in crate::cells::repository) fn select(
         };
         (event, None)
     };
-    let Some(saved) = ctx.document::<Saved>(&automatic_receipt(event))? else {
-        // A refused event stays pending until its private refs are gone.
-        if let Some(reason) = skips::explain(ctx, input.pull, event)? {
+    let Some(saved) = ctx.document::<Saved>(&automatic_receipt(event, workflow))? else {
+        if let Some(reason) = skips::explain(ctx, input.pull, event, &path)? {
             return Ok(Evidence::Blocked(reason));
         }
         if ctx.document::<pull::Pending>(&pull::key(event))?.is_some() {
@@ -186,10 +193,9 @@ pub(in crate::cells::repository) fn select(
         || origin.parents.as_ref() != Some(&comparison.parents)
         || origin.policy_revision != revision(ctx)?
         || run.event != event
-        || run.workflow != *workflow
         || run.owner_epoch != comparison.epoch
         || saved.binding.submission != event
-        || saved.binding.fingerprint != policy.enrollment
+        || saved.binding.fingerprint != *enrollment
     {
         return blocked("Waiting for a run on the current comparison and workflow policy.");
     }
@@ -219,7 +225,6 @@ pub(in crate::cells::repository) fn select(
         return blocked("Waiting for confirmed workflow success and executor retirement.");
     }
     Ok(Evidence::Current {
-        workflow: *workflow,
         run: run.key.run,
         merge: run.commit,
         check: required::Run::from_record(check, true),

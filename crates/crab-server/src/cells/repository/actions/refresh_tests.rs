@@ -8,7 +8,7 @@ impl Mutation for Exercise {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 65_523;
     type Input = Uuid;
-    type Output = (u32, Vec<u64>);
+    type Output = (usize, Vec<u64>);
 
     fn execute(
         ctx: &mut Transaction<'_>,

@@ -1,44 +1,30 @@
 use crate::{
+    actions::{self, plan},
     app::{self, Error, Result},
     cells::repository::actions::{
-        Lookup,
         cache::Collect,
         captures::Unconfirmed,
         lines::{Removed, Unused},
         publication::{Deleted, Owned},
-        push::{Pending, Policy, Resolve, Work},
+        push::{Comparison, Pending, Resolve, Work},
         refresh::Approved,
-        retention::{Expire, Source},
-        skips::{self, Planning, Reason},
+        skips::{self, Plans, Reason},
     },
     git::receive::{ActionSource, ReceiveError, confirm_push, fence::Fence},
     repository::Repository,
     server::Server,
 };
-use axum::{
-    extract::{Path, State},
-    http::StatusCode,
-};
+use crab_remote_git::{OperationKind, RepositoryOptions};
 use futures_util::{StreamExt, stream};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use uuid::Uuid;
-
-pub(super) async fn expire(
-    State(server): State<Arc<Server>>,
-    Path((owner, name, id)): Path<(String, String, Uuid)>,
-) -> Result<StatusCode> {
-    let repo = server
-        .repositories
-        .get(&(owner, name))
-        .ok_or(Error::NotFound)?;
-    cleanup(server, repo, id).await
-}
 
 pub(crate) async fn run(
     server: Arc<Server>,
     mut work: tokio::sync::mpsc::Receiver<Work>,
 ) -> crate::Result<()> {
-    let mut approval = server.actions_policy.as_ref().filter(|p| p.include_updates);
+    let policy = server.actions_policy.as_ref();
+    let mut unreported = policy.and_then(|p| Some((p.repository, p.updates()?)));
     let mut retry = tokio::time::interval(Duration::from_secs(30));
     // This loop has one event at a time, so events take no maintenance permit.
     // The indexing that follows their own push can hold every permit.
@@ -46,12 +32,12 @@ pub(crate) async fn run(
         let item = tokio::select! {
             biased;
             _ = server.cancellation.cancelled() => return Ok(()),
-            _ = retry.tick(), if approval.is_some() => {
-                if let Some(policy) = approval {
-                    match approve(&server, policy).await {
-                        Ok(true) => approval = None,
-                        Ok(false) => tracing::warn!(repository=%policy.repository, "another server still uses a different Actions approval"),
-                        Err(error) => tracing::warn!(repository=%policy.repository, ?error, "Actions approval report pending"),
+            _ = retry.tick(), if unreported.is_some() => {
+                if let Some((repository, approvals)) = &unreported {
+                    match approve(&server, *repository, approvals.clone()).await {
+                        Ok(true) => unreported = None,
+                        Ok(false) => tracing::warn!(%repository, "another server still uses other Actions approvals"),
+                        Err(error) => tracing::warn!(%repository, ?error, "Actions approval report pending"),
                     }
                 }
                 continue;
@@ -72,33 +58,28 @@ pub(crate) async fn run(
         // The alarm conveys a hint, never repository authority. Resolve the
         // current catalog and accept only its original UUID. A former owner
         // leaves refs, objects and queue slots that only its successor removes.
-        let key = match item {
+        match item {
             Work::DeleteOutput(request) => {
                 if let Err(error) = request.collect(&server).await {
                     tracing::warn!(?error, "Actions output expiration pending");
                 }
-                continue;
             }
             Work::DeleteCache(receipt) => {
                 if let Err(error) = collect_cache(&server, receipt).await {
                     tracing::warn!(run=%receipt.source.run,?error,"Actions cache collection pending");
                 }
-                continue;
             }
-            Work::Expire(key) => key,
             Work::RemoveRoot(unused) => {
                 let line = unused.line;
                 if let Err(error) = remove_root(&server, *unused).await {
-                    tracing::warn!(%line,?error,"Actions branch root removal pending");
+                    tracing::warn!(%line,?error,"Actions root removal pending");
                 }
-                continue;
             }
             Work::Refresh(page) => {
                 let event = page.sweep.id;
                 if let Err(error) = super::action_pulls::refresh(&server, *page).await {
                     tracing::warn!(%event,?error,"Actions pull refresh pending");
                 }
-                continue;
             }
             Work::Pull(pending) => {
                 let event = pending.binding.submission;
@@ -112,7 +93,6 @@ pub(crate) async fn run(
                 if let Err(error) = processed {
                     tracing::warn!(%event,?error,"Actions pull planning pending");
                 }
-                continue;
             }
             Work::Capture(pending) => {
                 let submission = pending.binding.submission;
@@ -126,34 +106,28 @@ pub(crate) async fn run(
                 if let Err(error) = settled {
                     tracing::warn!(%submission,?error,"Actions request recovery pending");
                 }
-                continue;
             }
             Work::Plan(pending) => {
                 let event = pending.push.binding.submission;
                 if let Err(error) = process(&server, *pending).await {
                     tracing::warn!(%event,?error,"Actions push planning pending");
                 }
-                continue;
             }
-        };
-        if let Some(repo) = server.repositories.by_id(key.repository)
-            && let Err(error) = cleanup(server.clone(), repo, key.run).await
-        {
-            tracing::warn!(run=%key.run, ?error, "Actions source expiration pending");
         }
     }
 }
 
-// Whether the Repository Cell knows this approval. A restored repository has a
-// new owner epoch, so the approval of a deleted one has nothing to report.
-async fn approve(server: &Server, policy: &Policy) -> Result<bool> {
-    let Some(repo) = server.repositories.by_id(policy.repository) else {
+// Whether the Repository Cell knows these approvals. A restored repository has
+// a new owner epoch, so the approvals of a deleted one have nothing to report.
+async fn approve(server: &Server, repository: Uuid, approvals: String) -> Result<bool> {
+    let Some(repo) = server.repositories.by_id(repository) else {
         return Ok(true);
     };
     let cell = app::repository_cell(server, &repo)?;
     let identity = app::mutation_identity()?;
-    let approval = policy.enrollment.clone();
-    let reported = cell.client.command::<Approved>(repo.id, identity, approval);
+    let reported = cell
+        .client
+        .command::<Approved>(repo.id, identity, approvals);
     app::command_output(reported.await)
 }
 
@@ -216,64 +190,13 @@ async fn collect_cache(server: &Arc<Server>, receipt: Collect) -> Result<()> {
     app::command_output(output.await)
 }
 
-async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result<StatusCode> {
-    let permit = server
-        .maintenance_admission
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Error::CellUnavailable)?;
-    let cell = app::repository_cell(&server, &repo)?;
-    let row = app::query_output(cell.client.query::<Lookup>(repo.id, None, id).await)?
-        .filter(|row| row.run.key.repository == repo.id)
-        .ok_or(Error::NotFound)?;
-    if matches!(row.source, Source::Expired { .. }) {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let run = row.run;
-    // Publication must drain leases even if the operator disconnects.
-    let tracker = server.receives.clone();
-    tracker
-        .spawn(async move {
-            let _permit = permit;
-            let change = async |transaction| {
-                let input = Expire {
-                    run: run.clone(),
-                    transaction,
-                };
-                let output = cell
-                    .client
-                    .command::<Expire>(repo.id, app::mutation_identity()?, input)
-                    .await;
-                if !app::command_output(output)? {
-                    return Err(Error::Conflict);
-                }
-                Ok(())
-            };
-            change(None).await?;
-            // Other events can share what keeps the commit of a push run.
-            if run.push.is_some() {
-                return Ok(StatusCode::NO_CONTENT);
-            }
-            let removal = ActionSource::removal(&repo, &run)
-                .await
-                .map_err(|error| Error::ActionSource(Box::new(error)))?;
-            let transaction = remove(&server, &repo, removal)
-                .await
-                .map_err(|error| Error::ActionSource(Box::new(error)))?;
-            change(Some(transaction)).await?;
-            Ok(StatusCode::NO_CONTENT)
-        })
-        .await
-        .map_err(|_| Error::CellUnavailable)?
-}
-
-pub(super) async fn remove(
+async fn remove(
     server: &Server,
     repo: &Repository,
     removal: ActionSource,
-) -> std::result::Result<String, ReceiveError> {
-    if let Some(transaction) = removal.receipt(repo).await? {
-        return Ok(transaction);
+) -> std::result::Result<(), ReceiveError> {
+    if removal.receipt(repo).await?.is_some() {
+        return Ok(());
     }
     let fence = Fence::start(server, None, repo, &server.cancellation).await?;
     let removal = &removal;
@@ -294,13 +217,14 @@ pub(super) async fn remove(
                 }
                 removal
                     .publish(server, repo, fence.as_ref(), &writers, &cancel, Vec::new())
-                    .await
+                    .await?;
+                Ok(())
             },
         )
         .await
 }
 
-// The events of a rewritten or deleted branch have all ended. An unacknowledged
+// Every event and run that needed the commit has ended. An unacknowledged
 // deletion replays its own Git receipt.
 async fn remove_root(server: &Arc<Server>, unused: Unused) -> Result<()> {
     let _permit = server
@@ -310,15 +234,15 @@ async fn remove_root(server: &Arc<Server>, unused: Unused) -> Result<()> {
         .map_err(|_| Error::CellUnavailable)?;
     let Unused {
         line,
-        tip,
+        root,
         transaction,
     } = unused;
     let repo = server
         .repositories
-        .by_id(tip.repository)
+        .by_id(root.repository)
         .ok_or(Error::NotFound)?;
     let failed = |error| Error::ActionSource(Box::new(error));
-    let removal = ActionSource::tip_removal(&repo, &tip, &transaction).map_err(failed)?;
+    let removal = ActionSource::removal(&root, &transaction).map_err(failed)?;
     // Drain the ref leases with ordinary receives if shutdown interrupts
     // this worker.
     let target = repo.clone();
@@ -348,23 +272,16 @@ async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
         .await
         .map_err(|e| Error::ActionSource(Box::new(e)))?;
     // An event of a former owner never starts a run for the current one.
-    let plan = if repo.ownership_epoch != binding.owner_epoch {
-        Err(None)
-    } else if pending.workflow.is_none() {
-        Err(Some(Reason::Missing))
-    } else if crate::repository::settings::load_lifecycle(server, &repo)
-        .await?
-        .archived
-    {
-        Err(Some(Reason::Archived))
+    let plans = if repo.ownership_epoch == binding.owner_epoch {
+        plan_push(server, &repo, &pending).await?
     } else {
-        plan_push(server, &repo, &pending.push).await?
+        Plans::new()
     };
     let cell = app::repository_cell(server, &repo)?;
     let resolve = Resolve {
         event: binding.submission,
         transaction: pending.transaction,
-        plan,
+        plans,
     };
     let identity = app::mutation_identity()?;
     app::command_output(
@@ -374,16 +291,41 @@ async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
     )
 }
 
-async fn plan_push(
-    server: &Server,
-    repo: &Repository,
-    push: &crate::cells::repository::actions::push::Push,
-) -> Result<Planning> {
-    use crate::actions::{changes, discover, plan};
-    use crate::cells::repository::actions::push::Comparison;
-    use crab_remote_git::{OperationKind, RepositoryOptions};
-    let commit =
-        gix_hash::ObjectId::from_hex(push.commit.as_bytes()).map_err(|_| Error::Conflict)?;
+async fn plan_push(server: &Server, repo: &Repository, pending: &Pending) -> Result<Plans> {
+    let push = &pending.push;
+    let refuse = |paths: Vec<String>, reason: Reason| -> Plans {
+        let refused = paths.into_iter();
+        refused
+            .map(|path| (path, Err(Some(reason.clone()))))
+            .collect()
+    };
+    let paths = push.workflows.keys().cloned();
+    let (paths, missing) = paths.partition(|path| pending.workflows.contains_key(path));
+    let mut plans = refuse(missing, Reason::Missing);
+    if paths.is_empty() {
+        return Ok(plans);
+    }
+    if crate::repository::settings::load_lifecycle(server, repo)
+        .await?
+        .archived
+    {
+        plans.extend(refuse(paths, Reason::Archived));
+        return Ok(plans);
+    }
+    let parse = |oid: &str| gix_hash::ObjectId::from_hex(oid.as_bytes());
+    let commit = parse(&push.commit).map_err(|_| Error::Conflict)?;
+    // `None` has no base to compare with. Only a new root history has none
+    // because it changes every file.
+    let base = match &push.origin.comparison {
+        Some(Comparison::Previous) => Some(push.origin.previous.as_ref()),
+        Some(Comparison::Ancestor(oid)) => Some(Some(oid)),
+        Some(Comparison::Empty) => Some(None),
+        None => None,
+    };
+    let base = base
+        .map(|oid| oid.map(|oid| parse(oid)).transpose())
+        .transpose()
+        .map_err(|_| Error::Conflict)?;
     let branch = push
         .reference
         .strip_prefix("refs/heads/")
@@ -402,9 +344,8 @@ async fn plan_push(
     // replaced or deleted this branch. Never substitute the current tip.
     let outcome = async {
         let snapshot = git.snapshot_retained(commit, &operation).await?;
-        let discovery = discover(&snapshot, &operation).await?;
-        let revision =
-            crate::actions::RevisionInfo::from_commit(&snapshot.commit(&operation).await?);
+        let discovery = actions::discover(&snapshot, &operation).await?;
+        let revision = actions::RevisionInfo::from_commit(&snapshot.commit(&operation).await?);
         Ok((snapshot, discovery, revision))
     }
     .await;
@@ -412,48 +353,88 @@ async fn plan_push(
         .finish(outcome)
         .await
         .map_err(crate::Error::from)?;
-    let discovery = Arc::new(discovery);
-    let preview = async |changed_paths| {
-        let discovery = discovery.clone();
-        let reference = push.reference.clone();
-        let path = push.path.clone();
-        let event = plan::Event::Push {
-            branch: branch.clone(),
-            changed_paths,
+    let changed = async {
+        let Some(base) = base else {
+            return Ok(None);
         };
-        tokio::task::spawn_blocking(move || plan::preview(&discovery, &path, event, &reference))
-            .await
-            .map_err(crate::Error::from)
-    };
-    // Resolve trigger and branch filters before spending a second Git read
-    // budget. No client-supplied paths participate in this decision.
-    let mut result = preview(None).await?;
-    if result.as_ref().is_err_and(|issue| issue.needs_comparison()) {
-        let base = match &push.origin.comparison {
-            Some(Comparison::Previous) => {
-                Some(push.origin.previous.as_deref().ok_or(Error::Conflict)?)
-            }
-            Some(Comparison::Ancestor(oid)) => Some(oid.as_str()),
-            Some(Comparison::Empty) => None,
-            None => return Ok(Err(Some(Reason::Comparison))),
-        };
-        let base = base
-            .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()))
-            .transpose()
-            .map_err(|_| Error::Conflict)?;
-        let limits = changes::limits();
+        let limits = actions::changes::limits();
         let op = git
             .operation_with_limits(OperationKind::Compare, &cancel, limits)
-            .await
-            .map_err(crate::Error::from)?;
-        let paths = changes::paths(&git, &snapshot, base, &op).await;
-        match op.finish(paths).await {
-            Ok(Some(paths)) => result = preview(Some(paths)).await?,
-            Ok(None) | Err(crab_remote_git::Error::LimitExceeded { .. }) => {
-                return Ok(Err(Some(Reason::Comparison)));
+            .await?;
+        let names = actions::changes::paths(&git, &snapshot, base, &op).await;
+        op.finish(names).await
+    };
+    let source = Definitions {
+        discovery,
+        revision,
+        reference: push.reference.clone(),
+        full_name: repo.full_name(),
+    };
+    let event = |changed_paths| plan::Event::Push {
+        branch: branch.clone(),
+        changed_paths,
+    };
+    plans.extend(source.plan(paths, event, changed).await?);
+    Ok(plans)
+}
+
+/// The workflow files at the commit of an event.
+pub(super) struct Definitions {
+    pub discovery: actions::Discovery,
+    pub revision: actions::RevisionInfo,
+    pub reference: String,
+    pub full_name: String,
+}
+
+impl Definitions {
+    /// Plans these workflows for an event. `changed` lists the paths that it
+    /// changes, or nothing if they are unknown or too many.
+    pub(super) async fn plan(
+        self,
+        paths: Vec<String>,
+        event: impl Fn(Option<Vec<String>>) -> plan::Event,
+        changed: impl Future<Output = crab_remote_git::Result<Option<Vec<String>>>>,
+    ) -> Result<Plans> {
+        let discovery = Arc::new(self.discovery);
+        let preview = async |paths: Vec<String>, event: plan::Event| {
+            let (discovery, reference) = (discovery.clone(), self.reference.clone());
+            let plans = move || {
+                let plan = |path: String| {
+                    let plan = plan::preview(&discovery, &path, event.clone(), &reference);
+                    (path, plan)
+                };
+                paths.into_iter().map(plan).collect::<BTreeMap<_, _>>()
+            };
+            tokio::task::spawn_blocking(plans)
+                .await
+                .map_err(crate::Error::from)
+        };
+        // Resolve trigger and branch filters before spending a second Git read
+        // budget. One comparison then serves the path filters of every
+        // workflow. No client-supplied paths participate in this decision.
+        let mut previews = preview(paths, event(None)).await?;
+        let mut plans = Plans::new();
+        let filtered = previews.iter().filter(|(_, plan)| {
+            let issue = plan.as_ref().err();
+            issue.is_some_and(plan::Diagnostic::needs_comparison)
+        });
+        let filtered: Vec<_> = filtered.map(|(path, _)| path.clone()).collect();
+        if !filtered.is_empty() {
+            match changed.await {
+                Ok(Some(names)) => previews.extend(preview(filtered, event(Some(names))).await?),
+                Ok(None) | Err(crab_remote_git::Error::LimitExceeded { .. }) => {
+                    for path in filtered {
+                        previews.remove(&path);
+                        plans.insert(path, Err(Some(Reason::Comparison)));
+                    }
+                }
+                Err(error) => return Err(crate::Error::from(error).into()),
             }
-            Err(error) => return Err(crate::Error::from(error).into()),
         }
+        for (path, plan) in previews {
+            let plan = skips::planned(plan, self.revision.clone(), self.full_name.clone());
+            plans.insert(path, plan);
+        }
+        Ok(plans)
     }
-    Ok(skips::planned(result, revision, repo.full_name()))
 }

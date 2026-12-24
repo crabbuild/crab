@@ -1,11 +1,17 @@
-//! Operator authority for a pinned workflow and a Cellar executor.
-use super::{Error, Result, action_logs::Visible, actions::Run, unix_now_ms};
+//! Operator authority for pinned workflows and a Cellar executor.
+use super::{
+    Error, Result,
+    action_logs::Visible,
+    actions::Run,
+    repository::actions::push::{Policy, Workflow},
+    unix_now_ms,
+};
 use crate::ActionsExecutorConfig;
 use cellar::sdk::{Application, DeploymentGraph, ExternalNodeServices};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 // The scheduler and the local Cellar resource profile share this bound.
 // Retained output keeps a slot occupied through confirmed retirement.
@@ -41,6 +47,9 @@ struct Approval {
     image: String,
     fence_image: String,
     expires_ms: i64,
+    /// SHA-256 of the signed document. Runs and sandboxes name it.
+    #[serde(skip)]
+    digest: String,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +68,19 @@ struct TrustedBranch {
 }
 
 impl Approval {
+    /// The trusted branch, if its events start runs without a request.
+    fn automatic(&self) -> Option<&TrustedBranch> {
+        let branch = self.trusted_branch.as_ref()?;
+        (branch.on_push || branch.on_pull_request).then_some(branch)
+    }
+
+    fn covers(&self, run: &Run, now: i64) -> bool {
+        run.key.repository == self.repository
+            && run.owner_epoch == self.owner_epoch
+            && self.plan_for(run) == Some(run.plan_digest.as_str())
+            && self.expires_ms > now
+    }
+
     fn valid_source(&self) -> bool {
         match (&self.commit, &self.trusted_branch) {
             (Some(commit), None) => hex(commit, 40),
@@ -207,12 +229,27 @@ async fn signed(
     Ok((bytes, key))
 }
 
+// Publications match one trusted branch. Each of its events must find a single
+// approval for a workflow, so that a run has only one plan to match.
+fn compatible(approvals: &[Approval]) -> bool {
+    let owner = |a: &Approval| (a.repository, a.owner_epoch);
+    let automatic: Vec<_> = approvals.iter().filter_map(Approval::automatic).collect();
+    let paths: BTreeSet<_> = automatic.iter().map(|branch| &branch.path).collect();
+    let references: BTreeSet<_> = automatic.iter().map(|branch| &branch.reference).collect();
+    approvals.windows(2).all(|a| owner(&a[0]) == owner(&a[1]))
+        && references.len() <= 1
+        && paths.len() == automatic.len()
+}
+
 pub(crate) struct Enrollment {
     // The server owns the Cell node. A strong reference here would keep
     // both alive during shutdown. Until installation checkout fails closed.
     pub server: std::sync::OnceLock<std::sync::Weak<crate::server::Server>>,
-    approval: Approval,
-    digest: String,
+    approvals: Vec<Approval>,
+    slots: u8,
+    executor: String,
+    image: String,
+    fence_image: String,
     pub key: SigningKey,
     /// Cancel this before stopping the node. Cellar waits for the events that
     /// keep the Cells of running sandboxes loaded.
@@ -221,7 +258,6 @@ pub(crate) struct Enrollment {
 
 impl Enrollment {
     pub async fn load(config: &ActionsExecutorConfig) -> Result<Self> {
-        let (document, issuer) = signed(&config.policy, &config.signature, &config.issuer).await?;
         let (release, signer) = signed(
             &config.catalog,
             &config.catalog_signature,
@@ -232,17 +268,10 @@ impl Enrollment {
             .await
             .map_err(Error::sdk)?;
         let key = SigningKey::from_pkcs8_der(&secret).map_err(Error::sdk)?;
-        let approval: Approval = serde_json::from_slice(&document)?;
-        if !config.valid_slots() || approval.slots != config.slots {
-            return Err(Error::Invalid(
-                "Actions slot count must match signed approval and be 1 or 2",
-            ));
-        }
+        let executor = blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string();
         let catalog: Catalog = serde_json::from_slice(&release)?;
         let expiry = catalog.expires.checked_mul(1000).ok_or(Error::Expired)?;
-        if issuer == signer
-            || key.verifying_key() == signer
-            || approval.catalog_sha256 != format!("{:x}", Sha256::digest(&release))
+        if key.verifying_key() == signer
             || catalog.schema != "crab.actions.v2"
             || !hex(&catalog.source, 40)
             || catalog.source != config.server_source
@@ -253,78 +282,112 @@ impl Enrollment {
             || !hex(&catalog.fence_sha256, 64)
             || !catalog.manifest.valid()
             || !catalog.fence_manifest.valid()
-            || catalog.image != approval.image
-            || catalog.fence_image != approval.fence_image
-            || approval.expires_ms > expiry
+            || !image(&catalog.image)
+            || !image(&catalog.fence_image)
+            || catalog.image == catalog.fence_image
         {
             return Err(Error::Invalid("Invalid Actions release catalog"));
         }
-        if approval.profile != "crab-steps-v6"
-            || approval.log_lines.len() > 16
-            || approval
-                .log_lines
-                .iter()
-                .any(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
-            || (approval.log_text && !approval.log_lines.is_empty())
-            || approval.repository.is_nil()
-            || approval.executor
-                != blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string()
-            || key.verifying_key() == issuer
-            || !image(&approval.image)
-            || !image(&approval.fence_image)
-            || approval.image == approval.fence_image
-            || blake3::Hash::from_hex(&approval.plan_digest).is_err()
-            || !approval.valid_source()
-        {
-            return Err(Error::Invalid("Invalid Actions executor approval"));
+        let mut approvals = Vec::new();
+        for files in &config.approvals {
+            let (document, issuer) =
+                signed(&files.policy, &files.signature, &config.issuer).await?;
+            let mut approval: Approval = serde_json::from_slice(&document)?;
+            if !config.valid_slots() || approval.slots != config.slots {
+                return Err(Error::Invalid(
+                    "Actions slot count must match every signed approval and be 1 or 2",
+                ));
+            }
+            if issuer == signer
+                || issuer == key.verifying_key()
+                || approval.catalog_sha256 != format!("{:x}", Sha256::digest(&release))
+                || approval.image != catalog.image
+                || approval.fence_image != catalog.fence_image
+                || approval.expires_ms > expiry
+                || approval.profile != "crab-steps-v6"
+                || approval.log_lines.len() > 16
+                || approval
+                    .log_lines
+                    .iter()
+                    .any(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
+                || (approval.log_text && !approval.log_lines.is_empty())
+                || approval.repository.is_nil()
+                || approval.executor != executor
+                || blake3::Hash::from_hex(&approval.plan_digest).is_err()
+                || !approval.valid_source()
+            {
+                return Err(Error::Invalid("Invalid Actions executor approval"));
+            }
+            // An approval can expire while the server runs, so every use of it
+            // checks the time. Refusing it here would also stop Git after a restart
+            // and leave the sandboxes of the last process without cleanup.
+            if approval.expires_ms <= unix_now_ms()? {
+                tracing::warn!(policy = %files.policy.display(), "the Actions approval has expired; its workflow cannot run until an operator renews it");
+            }
+            approval.digest = format!("{:x}", Sha256::digest(document));
+            approvals.push(approval);
         }
-        // An approval can expire while the server runs, so every use of it
-        // checks the time. Refusing it here would also stop Git after a restart
-        // and leave the sandboxes of the last process without cleanup.
-        if approval.expires_ms <= unix_now_ms()? {
-            tracing::warn!(repository = %approval.repository, "the Actions approval has expired; no workflow can run until an operator renews it");
+        if approvals.is_empty() || !compatible(&approvals) {
+            return Err(Error::Invalid(
+                "Actions approvals must name one repository and owner, one trusted branch, and each automatic workflow once",
+            ));
         }
         Ok(Self {
             server: Default::default(),
-            approval,
-            digest: format!("{:x}", Sha256::digest(document)),
+            approvals,
+            slots: config.slots,
+            executor,
+            image: catalog.image,
+            fence_image: catalog.fence_image,
             key,
             closing: Default::default(),
         })
     }
 
-    pub fn automatic_policy(&self) -> Option<super::repository::actions::push::Policy> {
-        let branch = self
-            .approval
-            .trusted_branch
-            .as_ref()
-            .filter(|b| b.on_push || b.on_pull_request)?;
-        Some(super::repository::actions::push::Policy {
-            on_push: branch.on_push,
-            on_pull_request: branch.on_pull_request,
-            include_updates: branch.include_updates,
-            merge_group: branch.merge_group_plan_digest.is_some(),
-            repository: self.approval.repository,
-            epoch: self.approval.owner_epoch,
+    pub fn automatic_policy(&self) -> Option<Policy> {
+        let mut approvals = self.approvals.iter();
+        let (approval, branch) = approvals.find_map(|a| Some((a, a.automatic()?)))?;
+        let workflows = self.approvals.iter().filter_map(|approval| {
+            let branch = approval.automatic()?;
+            Some(Workflow {
+                path: branch.path.clone(),
+                enrollment: approval.digest.clone(),
+                on_push: branch.on_push,
+                on_pull_request: branch.on_pull_request,
+                include_updates: branch.include_updates,
+                merge_group: branch.merge_group_plan_digest.is_some(),
+                expires_ms: approval.expires_ms,
+            })
+        });
+        Some(Policy {
+            repository: approval.repository,
+            epoch: approval.owner_epoch,
             reference: branch.reference.clone(),
-            path: branch.path.clone(),
-            enrollment: self.digest.clone(),
-            expires_ms: self.expires_ms(),
+            workflows: workflows.collect(),
         })
     }
 
-    pub fn approve(&self, run: &Run, now: i64) -> Option<&str> {
-        let policy = &self.approval;
-        (run.key.repository == policy.repository
-            && run.owner_epoch == policy.owner_epoch
-            && policy.plan_for(run) == Some(run.plan_digest.as_str())
-            && policy.expires_ms > now)
-            .then_some(&self.digest)
+    /// The approval that covers this run for the longest time, and its end.
+    pub fn approve(&self, run: &Run, now: i64) -> Option<(&str, i64)> {
+        let covering = self.approvals.iter().filter(|a| a.covers(run, now));
+        let approval = covering.max_by_key(|a| a.expires_ms)?;
+        Some((&approval.digest, approval.expires_ms))
+    }
+
+    // The approval that admitted this run, unless the server has another now.
+    fn approval(&self, run: &Run) -> Option<&Approval> {
+        let digest = run.enrollment.as_ref()?;
+        self.approvals.iter().find(|a| a.digest == *digest)
+    }
+
+    /// When the approval of this run ends, if it still covers the run.
+    pub fn authorized_until(&self, run: &Run, now: i64) -> Option<i64> {
+        let approval = self.approval(run).filter(|a| a.covers(run, now))?;
+        Some(approval.expires_ms)
     }
 
     pub fn authorizes(&self, run: &Run, now: i64) -> bool {
-        self.approve(run, now)
-            .is_some_and(|digest| run.enrollment.as_deref() == Some(digest))
+        self.authorized_until(run, now).is_some()
     }
 
     // The catalog records a deletion or transfer before the Repository Cell
@@ -347,26 +410,20 @@ impl Enrollment {
     }
 
     pub fn slots(&self) -> u8 {
-        self.approval.slots
-    }
-
-    pub(super) fn digest(&self) -> &str {
-        &self.digest
+        self.slots
     }
 
     pub fn executor(&self) -> &str {
-        &self.approval.executor
+        &self.executor
     }
 
-    pub fn expires_ms(&self) -> i64 {
-        self.approval.expires_ms
-    }
-
-    pub(super) fn visible(&self) -> Visible {
-        if self.approval.log_text {
-            return Visible::Text;
+    // Without its approval nothing says which text of a run may be shown.
+    pub(super) fn visible(&self, run: &Run) -> Visible {
+        match self.approval(run) {
+            Some(approval) if approval.log_text => Visible::Text,
+            Some(approval) => Visible::Lines(approval.log_lines.clone()),
+            None => Visible::Lines(Vec::new()),
         }
-        Visible::Lines(self.approval.log_lines.clone())
     }
 
     pub async fn install(
@@ -391,8 +448,8 @@ impl Enrollment {
         services.containers = Some(
             super::sandbox::engine(
                 graph,
-                self.approval.image.clone(),
-                self.approval.fence_image.clone(),
+                self.image.clone(),
+                self.fence_image.clone(),
                 super::sandbox::Resources {
                     instance: "compute-2",
                     slots: u64::from(self.slots()),
@@ -402,10 +459,10 @@ impl Enrollment {
             .map_err(Error::sdk)?,
         );
         let executor = super::watchdog::Watchdog::install(
-            self.digest.clone(),
+            self.approvals.iter().map(|a| a.digest.clone()).collect(),
             self.key.verifying_key(),
-            &self.approval.image,
-            &self.approval.fence_image,
+            &self.image,
+            &self.fence_image,
             architecture()?,
             self.slots(),
             self.closing.clone(),

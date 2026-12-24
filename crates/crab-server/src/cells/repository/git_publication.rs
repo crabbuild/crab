@@ -1,5 +1,6 @@
 use crab_coordination::write_coordinator::CoordinatedCapsulePublication;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::cells::{
@@ -83,9 +84,9 @@ pub(crate) struct Decision {
     pub(crate) policy: Option<PolicyVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) push: Option<Box<super::actions::push::Push>>,
-    /// Previous tips that this publication keeps under a private root.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) kept: Vec<super::actions::lines::Tip>,
+    /// The private roots of previous tips, by the branch that had them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) kept: BTreeMap<String, super::actions::lines::Root>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) billing_owner: Option<BillingOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

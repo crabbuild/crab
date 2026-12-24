@@ -261,6 +261,14 @@ async fn acquire_discovery(
 // A retention root keeps objects live for a captured run. It must never
 // grant normal Git clients access to an otherwise unreachable commit.
 pub(crate) const ACTIONS_EVENTS: &str = "refs/crab/actions/events";
+// The commit that an event or a request runs, and the tip that an update of a
+// branch replaced.
+pub(crate) const ACTIONS_SOURCE: &str = "source";
+pub(crate) const ACTIONS_PREVIOUS: &str = "before";
+
+pub(crate) fn actions_root(event: uuid::Uuid, kind: &str) -> String {
+    format!("{ACTIONS_EVENTS}/{event}/{kind}")
+}
 
 pub(crate) fn actions_event_ref(name: &str) -> bool {
     name.strip_prefix(ACTIONS_EVENTS)

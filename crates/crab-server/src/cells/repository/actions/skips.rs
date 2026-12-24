@@ -15,7 +15,7 @@ fn pull_key(number: u64) -> String {
     format!("{PULLS}{number:016x}")
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) enum Reason {
     Archived,
     QueueFull,
@@ -43,6 +43,9 @@ impl From<Diagnostic> for Reason {
 /// has no reason, because the newer event reports its own result.
 pub(crate) type Planning = std::result::Result<Box<Planned>, Option<Reason>>;
 
+/// What became of each workflow of an event, by path.
+pub(crate) type Plans = BTreeMap<String, Planning>;
+
 /// Accepts a preview that the executor can run. Admission checks only its
 /// signature, so it cannot tell a missing approval from an unrunnable job.
 pub(crate) fn planned(
@@ -69,16 +72,19 @@ pub(crate) struct Skip {
     pub event: Uuid,
     pub epoch: u32,
     pub trigger: Cow<'static, str>,
-    pub path: String,
     pub reference: String,
     pub commit: String,
     pub pull: Option<u64>,
     pub at: i64,
-    pub reason: Reason,
+    /// Why each of these workflows has no run, by path.
+    pub reasons: BTreeMap<String, Reason>,
 }
 
 impl Skip {
     pub(super) fn record(&self, ctx: &Transaction<'_>) -> Result<()> {
+        if self.reasons.is_empty() {
+            return Ok(());
+        }
         // One base update can refuse every open pull request. Keep only the
         // latest reason for each, and never let them displace a push.
         let (prefix, key) = match self.pull {
@@ -95,9 +101,30 @@ impl Skip {
         ctx.put_document(&key, self)
     }
 
+    pub(crate) fn view(&self) -> impl Iterator<Item = serde_json::Value> {
+        self.reasons.iter().map(|(path, reason)| {
+            let (code, text, remediation) = reason.describe();
+            // A called workflow can hold the unsupported line instead of the caller.
+            let source = match reason {
+                Reason::Unsupported(issue) => {
+                    Some(serde_json::json!({"path":issue.path,"line":issue.line}))
+                }
+                _ => None,
+            };
+            serde_json::json!({
+                "id":self.event, "trigger":self.trigger, "path":path,
+                "reference":self.reference, "commit":self.commit, "pull":self.pull,
+                "skipped_ms":self.at, "code":code, "reason":text,
+                "remediation":remediation, "source":source
+            })
+        })
+    }
+}
+
+impl Reason {
     // The code is an API contract. The text can change between releases.
     fn describe(&self) -> (&'static str, &str, &str) {
-        match &self.reason {
+        match self {
             Reason::Archived => (
                 "archived",
                 "the repository is archived",
@@ -155,31 +182,19 @@ impl Skip {
             ),
         }
     }
-
-    pub(crate) fn view(&self) -> serde_json::Value {
-        let (code, reason, remediation) = self.describe();
-        // A called workflow can hold the unsupported line instead of the caller.
-        let source = match &self.reason {
-            Reason::Unsupported(issue) => {
-                Some(serde_json::json!({"path":issue.path,"line":issue.line}))
-            }
-            _ => None,
-        };
-        serde_json::json!({
-            "id":self.event, "trigger":self.trigger, "path":self.path,
-            "reference":self.reference, "commit":self.commit, "pull":self.pull,
-            "skipped_ms":self.at, "code":code, "reason":reason,
-            "remediation":remediation, "source":source
-        })
-    }
 }
 
-/// Explains why the latest event of a pull request has no run.
-pub(super) fn explain(ctx: &Transaction<'_>, number: u64, event: Uuid) -> Result<Option<String>> {
+/// Explains why the latest event of a pull request has no run of a workflow.
+pub(super) fn explain(
+    ctx: &Transaction<'_>,
+    number: u64,
+    event: Uuid,
+    path: &str,
+) -> Result<Option<String>> {
     let skip = ctx.document::<Skip>(&pull_key(number))?;
-    Ok(skip.filter(|skip| skip.event == event).map(|skip| {
-        let (_, reason, remediation) = skip.describe();
-        format!("No workflow run: {reason}. {remediation}")
+    Ok(skip.filter(|skip| skip.event == event).and_then(|skip| {
+        let (_, reason, remediation) = skip.reasons.get(path)?.describe();
+        Some(format!("No workflow run: {reason}. {remediation}"))
     }))
 }
 

@@ -126,7 +126,7 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
         "amd64"
     };
     let guard = Watchdog::install(
-        "a".repeat(64),
+        BTreeSet::from(["a".repeat(64)]),
         key.verifying_key(),
         &runner,
         &fence,

@@ -214,7 +214,7 @@ pub(crate) struct Job {
     pub superseded_by: Option<uuid::Uuid>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Diagnostic {
     pub path: String,
     pub line: Option<usize>,
@@ -1171,7 +1171,11 @@ pub(crate) fn fixture(source: &str) -> Result<Plan, Diagnostic> {
 
 #[cfg(test)]
 pub(crate) fn fixture_event(source: &str, event: Event) -> Result<Plan, Diagnostic> {
-    let path = ".github/workflows/ci.yml";
+    fixture_at(".github/workflows/ci.yml", source, event)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_at(path: &str, source: &str, event: Event) -> Result<Plan, Diagnostic> {
     let d = Discovery {
         diagnostic: None,
         workflows: vec![super::Workflow {

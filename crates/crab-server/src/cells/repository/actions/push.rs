@@ -23,53 +23,88 @@ pub(crate) struct Push {
     pub origin: Origin,
     pub reference: String,
     pub commit: String,
-    pub path: String,
+    pub workflows: Workflows,
     /// A missing approval or a full queue refuses this publication. Any other
-    /// one completes and only loses its run.
+    /// one completes and only loses its runs.
     pub refusable: bool,
 }
 
+/// The workflows of one event with their approvals, by path. All of them share
+/// what the event keeps in Git, and each charges a queue place.
+pub(crate) type Workflows = BTreeMap<String, String>;
+
+/// Names a set of approvals.
+pub(crate) fn digest<'a>(approvals: impl IntoIterator<Item = &'a String>) -> String {
+    let mut digest = blake3::Hasher::new();
+    for approval in approvals {
+        digest.update(approval.as_bytes());
+    }
+    digest.finalize().to_string()
+}
+
 impl Push {
-    fn skip(&self, ctx: &Transaction<'_>, reason: skips::Reason) -> Result<()> {
+    fn skip(&self, ctx: &Transaction<'_>, reasons: BTreeMap<String, skips::Reason>) -> Result<()> {
         let skip = skips::Skip {
             event: self.binding.submission,
             epoch: self.binding.owner_epoch,
             trigger: "push".into(),
-            path: self.path.clone(),
             reference: self.reference.clone(),
             commit: self.commit.clone(),
             pull: None,
             at: ctx.now_ms(),
-            reason,
+            reasons,
         };
         skip.record(ctx)
     }
 }
 
+/// What the approvals of a server start without a request.
 #[derive(Clone)]
 pub(crate) struct Policy {
+    pub repository: Uuid,
+    pub epoch: u32,
+    pub reference: String,
+    pub workflows: Vec<Workflow>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Workflow {
+    pub path: String,
+    pub enrollment: String,
     pub on_push: bool,
     pub on_pull_request: bool,
     pub include_updates: bool,
     pub merge_group: bool,
-    pub repository: Uuid,
-    pub epoch: u32,
-    pub reference: String,
-    pub path: String,
-    pub enrollment: String,
     pub expires_ms: i64,
 }
 
 impl Policy {
-    fn matches(&self, push: &Push, now: i64) -> bool {
-        self.on_push
-            && self.repository == push.binding.repository
-            && self.epoch == push.binding.owner_epoch
-            && self.reference == push.reference
-            && self.path == push.path
-            && self.enrollment == push.binding.fingerprint
-            && self.expires_ms > now
+    /// The workflows with a current approval that an event selects.
+    pub(crate) fn select(&self, now: i64, event: impl Fn(&Workflow) -> bool) -> Workflows {
+        let selected = self.workflows.iter();
+        selected
+            .filter(|workflow| workflow.expires_ms > now && event(workflow))
+            .map(|workflow| (workflow.path.clone(), workflow.enrollment.clone()))
+            .collect()
     }
+
+    /// Names the approvals that test every update of an open pull request.
+    /// Their expiry does not change it, so only a new approval does.
+    pub(crate) fn updates(&self) -> Option<String> {
+        let updates = self.workflows.iter().filter(|w| w.include_updates);
+        let approvals: Vec<_> = updates.map(|w| &w.enrollment).collect();
+        (!approvals.is_empty()).then(|| digest(approvals))
+    }
+}
+
+/// The workflows of an event that the owner of this Cell may start now. An
+/// approval names its repository, owner and branch, so its digest is enough.
+pub(super) fn approved(ctx: &Transaction<'_>, workflows: &Workflows) -> Workflows {
+    let policy = ctx.executor.and_then(|host| host.automatic_policy());
+    let current = |w: &Workflow| workflows.get(&w.path) == Some(&w.enrollment);
+    policy
+        .map(|policy| policy.select(ctx.now_ms(), current))
+        .unwrap_or_default()
 }
 
 pub(super) fn key(id: Uuid) -> String {
@@ -80,17 +115,18 @@ fn wake(at: i64, id: Uuid) -> String {
     format!("{WAKE}{at:016x}/{id}")
 }
 
-/// Lets a publisher refuse a push before it uploads anything.
+/// Whether the queue has no place for this many runs. Lets a publisher refuse
+/// a push before it uploads anything.
 pub(crate) struct QueueFull;
 
 impl Read for QueueFull {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6127;
-    type Input = ();
+    type Input = usize;
     type Output = bool;
 
-    fn execute(ctx: &mut Transaction<'_>, (): ()) -> Result<bool> {
-        Ok(state(ctx)?.is_some_and(|ledger| ledger.queued >= MAX_QUEUED))
+    fn execute(ctx: &mut Transaction<'_>, runs: usize) -> Result<bool> {
+        Ok(state(ctx)?.is_some_and(|ledger| ledger.full(runs)))
     }
 }
 
@@ -103,12 +139,10 @@ pub(in crate::cells::repository) fn reserve(
     push: &Push,
 ) -> Result<bool> {
     let binding = &push.binding;
-    // Planning checks the approval again before it admits a run.
-    let approved = ctx
-        .executor
-        .and_then(|host| host.automatic_policy())
-        .is_some_and(|policy| policy.matches(push, ctx.now_ms()));
-    if (push.refusable && (!approved || QueueFull::execute(ctx, ())?))
+    let runs = push.workflows.len();
+    // Planning checks the approvals again before it admits a run.
+    let current = approved(ctx, &push.workflows) == push.workflows;
+    if (push.refusable && (!current || QueueFull::execute(ctx, runs)?))
         || Submission::execute(ctx, binding.clone())?.is_some()
     {
         return Ok(false);
@@ -122,7 +156,7 @@ pub(in crate::cells::repository) fn reserve(
         head: None,
         workflows: BTreeMap::new(),
     });
-    ledger.queued += 1;
+    ledger.queued += runs;
     ctx.put_document(STATE, &ledger)?;
     Ok(true)
 }
@@ -131,8 +165,9 @@ pub(in crate::cells::repository) fn reserve(
 pub(crate) struct Pending {
     pub push: Push,
     pub transaction: String,
-    pub workflow: Option<Uuid>,
-    // What keeps the commits that planning reads. A run takes them over.
+    /// The identities of the workflows that the commit still has.
+    pub workflows: BTreeMap<String, Uuid>,
+    // What keeps the commits that planning reads. Each run holds them too.
     lines: Vec<Uuid>,
     pub(super) published_ms: i64,
     at: i64,
@@ -146,13 +181,14 @@ pub(in crate::cells::repository) fn published(
     transaction: String,
     closed: &BTreeMap<String, Uuid>,
 ) -> Result<()> {
-    let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+    let ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
     // Publications complete one at a time, so a count over the limit includes
-    // this event. It ends here and gives its slot back.
-    if ledger.queued > MAX_QUEUED {
-        push.skip(ctx, skips::Reason::QueueFull)?;
-        ledger.queued -= 1;
-        return ctx.put_document(STATE, &ledger);
+    // this event. It ends here and gives its places back.
+    if ledger.full(0) {
+        let paths = push.workflows.keys().cloned();
+        let reasons = paths.map(|path| (path, skips::Reason::QueueFull));
+        push.skip(ctx, reasons.collect())?;
+        return give_back(ctx, push.workflows.len());
     }
     let mut lines = vec![lines::enter(ctx, &push.reference)?];
     // After a rewrite only the closed line still has the previous tip.
@@ -160,10 +196,11 @@ pub(in crate::cells::repository) fn published(
         lines::hold(ctx, previous)?;
         lines.push(previous);
     }
-    let workflow = ledger
+    let registry = ledger
         .registry
-        .filter(|r| r.epoch == push.binding.owner_epoch)
-        .and_then(|r| r.workflows.get(&push.path).copied());
+        .filter(|r| r.epoch == push.binding.owner_epoch);
+    let mut workflows = registry.map(|r| r.workflows).unwrap_or_default();
+    workflows.retain(|path, _| push.workflows.contains_key(path));
     let id = push.binding.submission;
     let at = ctx.now_ms();
     ctx.put_document(
@@ -171,7 +208,7 @@ pub(in crate::cells::repository) fn published(
         &Pending {
             push,
             transaction,
-            workflow,
+            workflows,
             lines,
             published_ms: at,
             at,
@@ -192,7 +229,6 @@ pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
 pub(crate) enum Work {
     DeleteOutput(crate::cells::action_output::Delete),
     DeleteCache(cache::Collect),
-    Expire(Key),
     RemoveRoot(Box<lines::Unused>),
     Capture(Box<captures::Unconfirmed>),
     Plan(Box<Pending>),
@@ -206,8 +242,7 @@ impl Work {
     pub(crate) fn publishes_to(&self) -> Option<Uuid> {
         match self {
             Self::DeleteOutput(_) | Self::DeleteCache(_) => None,
-            Self::Expire(key) => Some(key.repository),
-            Self::RemoveRoot(unused) => Some(unused.tip.repository),
+            Self::RemoveRoot(unused) => Some(unused.root.repository),
             Self::Capture(pending) => Some(pending.binding.repository),
             Self::Plan(pending) => Some(pending.push.binding.repository),
             Self::Pull(pending) => Some(pending.binding.repository),
@@ -236,7 +271,7 @@ pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<Work>> {
 pub(crate) struct Resolve {
     pub event: Uuid,
     pub transaction: String,
-    pub plan: skips::Planning,
+    pub plans: skips::Plans,
 }
 
 impl Mutation for Resolve {
@@ -255,48 +290,20 @@ impl Mutation for Resolve {
             return Err(Error::RequestConflict);
         }
         let push = &pending.push;
-        // Only the signed approval can still refuse a complete plan.
-        let (plan, reason) = match input.plan {
-            Ok(plan) => (Some(plan), Some(skips::Reason::Unapproved)),
-            Err(reason) => (None, reason),
+        let event = Event {
+            binding: &push.binding,
+            commit: &push.commit,
+            transaction: &pending.transaction,
+            reference: push.reference.clone(),
+            trigger: Trigger::Push(push.origin.clone(), pending.published_ms),
+            lines: &pending.lines,
         };
-        let mut accepted = false;
-        if let (Some(workflow), Some(plan), Some(host)) = (pending.workflow, plan, ctx.executor)
-            && host
-                .automatic_policy()
-                .is_some_and(|p| p.matches(push, ctx.now_ms()))
-            && !plan.plan.jobs.is_empty()
-        {
-            let proof = Admit {
-                binding: push.binding.clone(),
-                commit: push.commit.clone(),
-                transaction: input.transaction,
-            };
-            let trigger = Trigger::Push(
-                push.origin.clone(),
-                pending.published_ms,
-                pending.lines.clone(),
-            );
-            let decision = proof.enqueue(
-                ctx,
-                workflow,
-                push.reference.clone(),
-                push.path.clone(),
-                *plan,
-                trigger,
-            )?;
-            accepted = matches!(decision, MutationResult::Success(Decision::Accepted(_)));
-        }
-        if !accepted {
-            if let Some(reason) = reason {
-                push.skip(ctx, reason)?;
-            }
-            let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
-            ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
-            ctx.put_document(STATE, &ledger)?;
-            for line in pending.lines {
-                lines::leave(ctx, line)?;
-            }
+        let refused = event.start(ctx, &push.workflows, &pending.workflows, input.plans)?;
+        let refused = refused.into_iter();
+        let reasons = refused.filter_map(|(path, reason)| Some((path, reason?)));
+        push.skip(ctx, reasons.collect())?;
+        for line in pending.lines {
+            lines::leave(ctx, line)?;
         }
         ctx.delete_document(&wake(pending.at, id))?;
         ctx.delete_document(&key(id))?;

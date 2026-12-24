@@ -47,14 +47,17 @@ fn maximum_check_results_fit_their_registered_output_bounds() {
         created_at_ms: 1,
     };
     let reports = |include_evidence: bool| required::Reports {
-        workflow: (!include_evidence).then(|| {
-            crate::cells::repository::actions::gate::Evidence::Current {
-                workflow: uuid::Uuid::now_v7(),
-                run: uuid::Uuid::now_v7(),
-                merge: escaped.oid.clone(),
-                check: required::Run::from_record(escaped.clone(), true),
-            }
-        }),
+        // An operator can approve this many workflows.
+        workflows: (0..16)
+            .map(|_| {
+                let evidence = crate::cells::repository::actions::gate::Evidence::Current {
+                    run: uuid::Uuid::now_v7(),
+                    merge: escaped.oid.clone(),
+                    check: required::Run::from_record(escaped.clone(), true),
+                };
+                (uuid::Uuid::now_v7(), evidence)
+            })
+            .collect(),
         statuses: (0..MAX_STATUS_CONTEXTS)
             .map(|_| required::Status::from_record(status.clone(), include_evidence))
             .collect(),

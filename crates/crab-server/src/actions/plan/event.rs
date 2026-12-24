@@ -7,7 +7,7 @@ use serde::Deserialize;
 pub(super) const PATHS_REQUIRED: &str = "path filter needs a complete changed-path comparison";
 pub(crate) const MAX_CHANGED_PATHS: usize = 300;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Event {
     WorkflowDispatch {

@@ -40,12 +40,12 @@ const SOURCE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const STATE: &str = "actions/v1/state";
 const WAKE: &str = "actions/v1/wake/";
 const QUEUE_MS: i64 = 3_600_000;
-const MAX_QUEUED: u32 = 100;
+const MAX_QUEUED: usize = 100;
 
 #[derive(Serialize, Deserialize)]
 struct State {
     format: u8,
-    queued: u32,
+    queued: usize,
     occupied: usize,
     enrolled: usize,
     waiters: VecDeque<Key>,
@@ -126,6 +126,16 @@ fn state(ctx: &Transaction<'_>) -> Result<Option<State>> {
         return Err(Error::SchemaUnavailable);
     }
     Ok(state)
+}
+
+// Returns the queue places of work that starts no run.
+fn give_back(ctx: &Transaction<'_>, runs: usize) -> Result<()> {
+    let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+    ledger.queued = ledger
+        .queued
+        .checked_sub(runs)
+        .ok_or(Error::Invalid("Actions quota underflow"))?;
+    ctx.put_document(STATE, &ledger)
 }
 
 pub(crate) struct GetState;
@@ -232,9 +242,8 @@ pub(crate) struct Entry {
     pub finished_ms: Option<i64>,
     check: Option<u64>,
     status: String,
-    pub source: retention::Source,
     source_wake: Option<i64>,
-    // What keeps the commits of a push run. Other runs own a private ref.
+    // What keeps the commits of this run, until its retention ends.
     lines: Vec<Uuid>,
     groups: Vec<groups::Claim>,
     unclaimed: BTreeMap<usize, Concurrency>,
@@ -428,8 +437,12 @@ impl Read for Submission {
 
 const RUNS: &str = "actions/v1/runs/";
 
-fn automatic_receipt(event: Uuid) -> String {
-    format!("actions/v1/push-receipts/{event}")
+fn event_runs(event: Uuid) -> String {
+    format!("actions/v1/event-runs/{event}/")
+}
+
+fn automatic_receipt(event: Uuid, workflow: Uuid) -> String {
+    format!("{}{workflow}", event_runs(event))
 }
 
 fn index(id: Uuid) -> String {
@@ -583,7 +596,7 @@ impl Mutation for Reserve {
         if !intent.plan.matches_catalog() {
             return Err(Error::Invalid("Actions planning catalog mismatch"));
         }
-        if ledger.queued >= MAX_QUEUED {
+        if ledger.full(1) {
             return Ok(MutationResult::Rejected(Decision::Full));
         }
         ledger.registry = Registry::reconcile(
@@ -654,9 +667,10 @@ impl Mutation for Admit {
     }
 }
 
+#[derive(Clone)]
 enum Trigger {
     // Planning can finish long after Crab received the event.
-    Push(push::Origin, i64, Vec<Uuid>),
+    Push(push::Origin, i64),
     Pull(pull::Origin, i64),
     Manual {
         queued_ms: i64,
@@ -676,6 +690,7 @@ impl Admit {
         path: String,
         planned: crate::actions::Planned,
         trigger: Trigger,
+        lines: &[Uuid],
     ) -> Result<MutationResult<Decision>> {
         let crate::actions::Planned {
             plan,
@@ -704,7 +719,6 @@ impl Admit {
             }
             _ => retention_ms,
         };
-        let mut lines = Vec::new();
         let (push, pull, queued_ms, queue_deadline_ms) = match trigger {
             // Only the restart test waits for queue expiry. Shortening other
             // runs can retire them during slow Git operations in HTTP tests.
@@ -715,10 +729,7 @@ impl Admit {
                 ..
             } => (None, None, queued_ms, queued_ms + 45_000),
             Trigger::Manual { queued_ms, .. } => (None, None, queued_ms, queued_ms + QUEUE_MS),
-            Trigger::Push(push, received_ms, held) => {
-                lines = held;
-                (Some(push), None, received_ms, now + QUEUE_MS)
-            }
+            Trigger::Push(push, received_ms) => (Some(push), None, received_ms, now + QUEUE_MS),
             Trigger::Pull(pull, received_ms) => (None, Some(pull), received_ms, now + QUEUE_MS),
         };
         let mut run = Run {
@@ -745,15 +756,19 @@ impl Admit {
             deadline_ms: now + RUN_MS,
         };
         if let Some(host) = ctx.executor
-            && let Some(enrollment) = host.approve(&run, now)
+            && let Some((enrollment, expires_ms)) = host.approve(&run, now)
             && plan.supports_executor()
         {
             run.enrollment = Some(enrollment.to_owned());
-            run.limit(host.expires_ms());
+            run.limit(expires_ms);
         }
         if run.automatic() && run.enrollment.is_none() {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         }
+        for line in lines {
+            lines::hold(ctx, *line)?;
+        }
+        let lines = lines.to_vec();
         Self::queue(ctx, binding, run, plan, revision, Replay::default(), lines)
     }
 
@@ -784,7 +799,6 @@ impl Admit {
             pending: true,
             finished_ms: None,
             status: "queued".into(),
-            source: retention::Source::Retained,
             source_wake: None,
             lines,
             groups: Vec::new(),
@@ -800,7 +814,7 @@ impl Admit {
         };
         // An event names its first attempt. A writer submits every other one.
         let receipt = if run.automatic() && run.key.attempt == 1 {
-            automatic_receipt(binding.submission)
+            automatic_receipt(binding.submission, run.workflow)
         } else {
             submission_key(binding.submission)
         };
@@ -814,13 +828,11 @@ impl Admit {
         if run.automatic() && check.is_none() {
             // Preserve a visible admission failure without displacing another
             // group owner, delivering work or leaving the event charged.
-            let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
-            ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
+            give_back(ctx, 1)?;
             entry.pending = false;
             entry.status = "check_limit".into();
             entry.finished_ms = Some(now);
             entry.schedule_source(ctx, Some(run.source_expires_ms))?;
-            ctx.put_document(STATE, &ledger)?;
             ctx.put_document(&index(id), &entry)?;
             super::advance_revision(ctx)?;
             schedule(ctx)?;
@@ -861,6 +873,67 @@ impl Admit {
     }
 }
 
+// What the runs of one Git event share.
+struct Event<'a> {
+    binding: &'a Binding,
+    commit: &'a str,
+    transaction: &'a str,
+    reference: String,
+    trigger: Trigger,
+    lines: &'a [Uuid],
+}
+
+impl Event<'_> {
+    // Starts the run of each workflow with a plan and a current approval.
+    // Returns the others with the reason, and gives their queue places back.
+    fn start(
+        &self,
+        ctx: &mut Transaction<'_>,
+        workflows: &push::Workflows,
+        identities: &BTreeMap<String, Uuid>,
+        mut plans: skips::Plans,
+    ) -> Result<BTreeMap<String, Option<skips::Reason>>> {
+        let approved = push::approved(ctx, workflows);
+        let mut refused = BTreeMap::new();
+        for (path, enrollment) in workflows {
+            let reason = match plans.remove(path).unwrap_or(Err(None)) {
+                Err(reason) => reason,
+                Ok(plan) => {
+                    if approved.contains_key(path)
+                        && let Some(&workflow) = identities.get(path)
+                    {
+                        let proof = Admit {
+                            binding: Binding {
+                                fingerprint: enrollment.clone(),
+                                ..self.binding.clone()
+                            },
+                            commit: self.commit.to_owned(),
+                            transaction: self.transaction.to_owned(),
+                        };
+                        let decision = proof.enqueue(
+                            ctx,
+                            workflow,
+                            self.reference.clone(),
+                            path.clone(),
+                            *plan,
+                            self.trigger.clone(),
+                            self.lines,
+                        )?;
+                        if matches!(decision, MutationResult::Success(Decision::Accepted(_))) {
+                            continue;
+                        }
+                    }
+                    // Only the signed approval can still refuse a complete plan.
+                    Some(skips::Reason::Unapproved)
+                }
+            };
+            refused.insert(path.clone(), reason);
+        }
+        give_back(ctx, refused.len())?;
+        Ok(refused)
+    }
+}
+
 fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
     Ok(ctx
         .documents_after(WAKE, None, 1)?
@@ -879,10 +952,14 @@ pub(in crate::cells) fn paused(ctx: &Transaction<'_>) -> Result<bool> {
 }
 
 pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
-    let mut wakes = vec![next(ctx)?, cache::next(ctx)?, reports::next(ctx)?];
+    let mut wakes = vec![
+        next(ctx)?,
+        cache::next(ctx)?,
+        reports::next(ctx)?,
+        retention::next(ctx)?,
+    ];
     if !paused(ctx)? {
         wakes.extend([
-            retention::next(ctx)?,
             captures::next(ctx)?,
             push::next(ctx)?,
             pull::next(ctx)?,
@@ -901,6 +978,7 @@ pub(in crate::cells) enum Delivery {
 
 pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i64)>> {
     reports::expire(ctx)?;
+    retention::expire(ctx)?;
     let Some((at, id)) = next(ctx)? else {
         return Ok(None);
     };
@@ -970,6 +1048,11 @@ impl State {
     fn epoch(&self) -> u32 {
         let registry = self.registry.as_ref().map_or(0, |r| r.epoch);
         registry.max(self.deleted)
+    }
+
+    // Whether the queue has no place for this many more runs.
+    fn full(&self, runs: usize) -> bool {
+        self.queued + runs > MAX_QUEUED
     }
 
     fn eligible(&self, row: &Entry, now: i64) -> bool {

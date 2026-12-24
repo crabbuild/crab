@@ -88,7 +88,8 @@ impl Reservation {
             full_name,
             ..
         } = self.intent;
-        Admit {
+        let line = lines::keep(ctx, lines::Root::source(&binding, &commit), &transaction)?;
+        let decision = Admit {
             binding,
             commit,
             transaction,
@@ -104,7 +105,10 @@ impl Reservation {
                 full_name,
             },
             trigger,
-        )
+            &[line],
+        )?;
+        lines::leave(ctx, line)?;
+        Ok(decision)
     }
 }
 
@@ -175,9 +179,7 @@ impl Mutation for Settle {
                 return Ok(MutationResult::Rejected(false));
             }
             saved.remove(ctx)?;
-            let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
-            ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
-            ctx.put_document(STATE, &ledger)?;
+            give_back(ctx, 1)?;
             super::super::advance_revision(ctx)?;
             return Ok(MutationResult::Success(true));
         };

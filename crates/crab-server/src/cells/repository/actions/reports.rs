@@ -169,9 +169,7 @@ impl Mutation for Report {
         let lease = row.leases.get(&job).ok_or(Error::RequestConflict)?;
         if row.run.enrollment.is_some()
             && ctx.executor.is_none_or(|e| {
-                !e.authorizes(&row.run, ctx.now_ms())
-                    || e.executor() != input.assignment.executor
-                    || input.valid_until_ms > e.expires_ms()
+                !e.authorizes(&row.run, ctx.now_ms()) || e.executor() != input.assignment.executor
             })
         {
             return Err(Error::RequestConflict);
@@ -181,7 +179,7 @@ impl Mutation for Report {
             || row.stop.is_some()
             || !row.executing.contains(&job)
             || !row.permitted.contains(&job)
-            || input.valid_until_ms <= ctx.now_ms()
+            || !(ctx.now_ms() + 1..=row.run.deadline_ms).contains(&input.valid_until_ms)
             || !lease.live(ctx.now_ms())
             || lease.sequence.checked_add(1) != Some(input.sequence)
             || state(ctx)?.is_none_or(|s| s.epoch() != row.run.owner_epoch)

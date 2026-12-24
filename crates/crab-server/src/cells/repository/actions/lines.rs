@@ -1,40 +1,57 @@
-//! Keep the commits of push events while a run can still read them.
+//! Keep the commits of events and requests while a run can still read them.
 //!
-//! An event needs no private ref as long as its branch reaches its commit. All
-//! events of a branch therefore share one line. A server publication that
-//! rewrites or deletes the branch creates one root for the previous tip in its
-//! own transaction. That closes the line, and the root goes with its last event.
+//! A push event needs no private ref as long as its branch reaches its commit.
+//! All such events of a branch share one open line. A server publication that
+//! rewrites or deletes the branch creates one private root for the previous tip
+//! in its own transaction, and that closes the line. The merge of a pull request
+//! event and the commit of a manual request have a root of their own from the
+//! start. A root goes with the last holder of its line.
 //! A direct storage writer bypasses this, so a run can then lose its commit.
 use super::*;
 
 const OPEN: &str = "actions/v1/open-lines/";
 const WAKE: &str = "actions/v1/line-wake/";
+#[cfg(not(test))]
+pub(super) const RETRY_MS: i64 = 3_600_000;
+#[cfg(test)]
+pub(super) const RETRY_MS: i64 = 5_000;
 
-/// The previous tip of a branch that a publication rewrites or deletes.
+/// A commit that a private ref keeps.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Tip {
+pub(crate) struct Root {
     pub repository: Uuid,
-    pub reference: String,
+    pub name: String,
     pub commit: String,
-    /// Names the private root. The plan and the branch determine it.
-    pub event: Uuid,
+}
+
+impl Root {
+    /// The commit that an event or a request published under its own ID.
+    pub(super) fn source(binding: &Binding, commit: &str) -> Self {
+        Self {
+            repository: binding.repository,
+            name: crate::git::actions_root(binding.submission, crate::git::ACTIONS_SOURCE),
+            commit: commit.to_owned(),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
 struct Line {
-    reference: String,
     // Pending events and runs that need a commit of this line.
     holders: u32,
-    root: Option<Root>,
+    end: End,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Root {
-    tip: Tip,
-    transaction: String,
-    // Set once the last holder has left.
-    at: Option<i64>,
+enum End {
+    Branch(String),
+    Root {
+        root: Root,
+        transaction: String,
+        // Set once the last holder has left.
+        at: Option<i64>,
+    },
 }
 
 fn key(id: Uuid) -> String {
@@ -52,7 +69,7 @@ fn wake(at: i64, id: Uuid) -> String {
 
 fn load(ctx: &Transaction<'_>, id: Uuid) -> Result<Line> {
     ctx.document(&key(id))?
-        .ok_or(Error::Invalid("Missing Actions branch line"))
+        .ok_or(Error::Invalid("Missing Actions line"))
 }
 
 /// The branches that events still rely on.
@@ -77,11 +94,25 @@ pub(super) fn enter(ctx: &Transaction<'_>, reference: &str) -> Result<Uuid> {
     }
     let id = Uuid::now_v7();
     let line = Line {
-        reference: reference.to_owned(),
         holders: 1,
-        root: None,
+        end: End::Branch(reference.to_owned()),
     };
     ctx.put_document(&open(reference), &(reference, id))?;
+    ctx.put_document(&key(id), &line)?;
+    Ok(id)
+}
+
+/// Starts a line at the root that `transaction` created, with one holder.
+pub(super) fn keep(ctx: &Transaction<'_>, root: Root, transaction: &str) -> Result<Uuid> {
+    let id = Uuid::now_v7();
+    let line = Line {
+        holders: 1,
+        end: End::Root {
+            root,
+            transaction: transaction.to_owned(),
+            at: None,
+        },
+    };
     ctx.put_document(&key(id), &line)?;
     Ok(id)
 }
@@ -98,16 +129,20 @@ pub(in crate::cells::repository) fn leave(ctx: &Transaction<'_>, id: Uuid) -> Re
     line.holders = line
         .holders
         .checked_sub(1)
-        .ok_or(Error::Invalid("Actions branch line underflow"))?;
+        .ok_or(Error::Invalid("Actions line underflow"))?;
     if line.holders == 0 {
-        let Some(root) = &mut line.root else {
-            ctx.delete_document(&open(&line.reference))?;
-            ctx.delete_document(&key(id))?;
-            return Ok(());
-        };
-        let now = ctx.now_ms();
-        root.at = Some(now);
-        ctx.put_document(&wake(now, id), &(now, id))?;
+        match &mut line.end {
+            End::Branch(reference) => {
+                ctx.delete_document(&open(reference))?;
+                ctx.delete_document(&key(id))?;
+                return Ok(());
+            }
+            End::Root { at, .. } => {
+                let now = ctx.now_ms();
+                *at = Some(now);
+                ctx.put_document(&wake(now, id), &(now, id))?;
+            }
+        }
     }
     ctx.put_document(&key(id), &line)?;
     schedule(ctx)
@@ -120,19 +155,18 @@ pub(in crate::cells::repository) fn leave(ctx: &Transaction<'_>, id: Uuid) -> Re
 pub(in crate::cells::repository) fn close(
     ctx: &Transaction<'_>,
     transaction: &str,
-    tips: Vec<Tip>,
+    tips: BTreeMap<String, Root>,
 ) -> Result<BTreeMap<String, Uuid>> {
     let mut closed = BTreeMap::new();
-    for tip in tips {
-        let reference = tip.reference.clone();
+    for (reference, root) in tips {
         let id = enter(ctx, &reference)?;
         ctx.delete_document(&open(&reference))?;
         let mut line = load(ctx, id)?;
-        line.root = Some(Root {
-            tip,
+        line.end = End::Root {
+            root,
             transaction: transaction.to_owned(),
             at: None,
-        });
+        };
         ctx.put_document(&key(id), &line)?;
         closed.insert(reference, id);
     }
@@ -147,32 +181,37 @@ pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
         .map(|(_, value)| value))
 }
 
-/// A root that no event needs any more.
+/// A root that nothing needs any more.
 pub(crate) struct Unused {
     pub line: Uuid,
-    pub tip: Tip,
+    pub root: Root,
     pub transaction: String,
 }
 
 pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<push::Work>> {
-    let Some((at, id)) = next(ctx)?.filter(|(at, _)| *at <= ctx.now_ms()) else {
+    let Some((time, id)) = next(ctx)?.filter(|(at, _)| *at <= ctx.now_ms()) else {
         return Ok(None);
     };
     let mut line = load(ctx, id)?;
-    let root = line
-        .root
-        .as_mut()
-        .filter(|root| root.at == Some(at))
-        .ok_or(Error::RequestConflict)?;
+    let End::Root {
+        root,
+        transaction,
+        at,
+    } = &mut line.end
+    else {
+        return Err(Error::RequestConflict);
+    };
     // An unused root does no harm, so a lasting failure must not cost more.
-    let retry = ctx.now_ms().saturating_add(retention::RETRY_MS);
-    root.at = Some(retry);
+    let retry = ctx.now_ms().saturating_add(RETRY_MS);
+    if at.replace(retry) != Some(time) {
+        return Err(Error::RequestConflict);
+    }
     let unused = Unused {
         line: id,
-        tip: root.tip.clone(),
-        transaction: root.transaction.clone(),
+        root: root.clone(),
+        transaction: transaction.clone(),
     };
-    ctx.delete_document(&wake(at, id))?;
+    ctx.delete_document(&wake(time, id))?;
     ctx.put_document(&wake(retry, id), &(retry, id))?;
     ctx.put_document(&key(id), &line)?;
     schedule(ctx)?;
@@ -191,10 +230,9 @@ impl Mutation for Removed {
     fn execute(ctx: &mut Transaction<'_>, id: Uuid) -> Result<MutationResult<()>> {
         // A lost reply repeats the command.
         if let Some(line) = ctx.document::<Line>(&key(id))? {
-            let at = line
-                .root
-                .and_then(|root| root.at)
-                .ok_or(Error::RequestConflict)?;
+            let End::Root { at: Some(at), .. } = line.end else {
+                return Err(Error::RequestConflict);
+            };
             ctx.delete_document(&wake(at, id))?;
             ctx.delete_document(&key(id))?;
             schedule(ctx)?;

@@ -48,7 +48,6 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == actions::caches::Remove::ID
         || id == actions::captures::Settle::ID
         || id == actions::reports::Report::ID
-        || id == actions::retention::Expire::ID
         || id == actions::push::Resolve::ID
         || id == actions::lines::Removed::ID
         || id == actions::queue::Request::ID
@@ -393,9 +392,6 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::reports::Report::ID => invoke_mutation::<actions::reports::Report>(context, input),
         actions::permits::ExecutorPermit::ID => {
             invoke_mutation::<actions::permits::ExecutorPermit>(context, input)
-        }
-        actions::retention::Expire::ID => {
-            invoke_mutation::<actions::retention::Expire>(context, input)
         }
         #[cfg(test)]
         actions::refresh::Exercise::ID => {

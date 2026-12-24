@@ -33,7 +33,7 @@ pub(in crate::cells::repository) fn invalidate(ctx: &Transaction<'_>, number: u6
     ctx.delete_document(&key(number))?;
     // Pending workers observe the lost slot before admission. An executing
     // attempt still needs normal stop delivery and confirmed retirement.
-    if let Some(saved) = ctx.document::<Saved>(&automatic_receipt(slot.event))? {
+    for (_, saved) in ctx.documents_after::<Saved>(&event_runs(slot.event), None, 50)? {
         let id = saved.run.key.run;
         if let Some(mut entry) = ctx.document::<Entry>(&index(id))?
             && !entry.finished()
@@ -156,11 +156,14 @@ impl Mutation for Request {
 
     fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<MutationResult<()>> {
         let done = MutationResult::Success(());
-        let Some(policy) = pull::policy(ctx)?.filter(|p| p.merge_group) else {
+        let Some(policy) = pull::policy(ctx)? else {
             return Ok(done);
         };
+        // One candidate event covers every workflow that tests the queue.
+        let workflows = policy.select(ctx.now_ms(), |w| w.merge_group);
         let target = input.target;
-        let Some(saved) = ctx.document::<Saved>(&automatic_receipt(target.head_event))? else {
+        let receipt = automatic_receipt(target.head_event, input.workflow);
+        let Some(saved) = ctx.document::<Saved>(&receipt)? else {
             return Ok(done);
         };
         let Some(mut origin) = saved.run.pull else {
@@ -169,8 +172,7 @@ impl Mutation for Request {
         if origin.group().is_some()
             || origin.number != input.number
             || origin.policy_revision != gate::revision(ctx)?
-            || saved.run.workflow != input.workflow
-            || saved.binding.fingerprint != policy.enrollment
+            || workflows.get(&saved.run.path) != Some(&saved.binding.fingerprint)
             || !target.live(ctx, input.number, &origin.head_oid)?
             || ctx
                 .document::<Slot>(&key(input.number))?
@@ -190,7 +192,7 @@ impl Mutation for Request {
         origin.version = input.version;
         origin.activity = pull::Activity::MergeGroup(Box::new(target));
         origin.transaction = None;
-        pull::reserve(ctx, &policy, saved.binding.actor, origin)?;
+        pull::reserve(ctx, &policy, workflows, saved.binding.actor, origin)?;
         Ok(done)
     }
 }

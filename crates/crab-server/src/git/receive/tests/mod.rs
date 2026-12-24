@@ -1348,7 +1348,7 @@ async fn exercise_group(recover: bool) {
             update: cell::Update::Capsule(prepared.coordinated_publication().unwrap()),
             materialized: false,
             push: None,
-            kept: Vec::new(),
+            kept: BTreeMap::new(),
             billing_owner: None,
             billing_acknowledged_at_ms: None,
             billing_sequence: None,
@@ -1680,12 +1680,12 @@ async fn exercise_group(recover: bool) {
     // The events that rely on a kept tip have to learn about its root.
     let mut keeping = member(1);
     keeping.hints = Default::default();
-    keeping.decision.kept = vec![crate::cells::repository::actions::lines::Tip {
+    let root = crate::cells::repository::actions::lines::Root {
         repository: repo.id,
-        reference: "refs/heads/topic-2".into(),
+        name: crate::git::actions_root(Uuid::now_v7(), crate::git::ACTIONS_PREVIOUS),
         commit: format!("{:040x}", 12),
-        event: Uuid::now_v7(),
-    }];
+    };
+    keeping.decision.kept = [("refs/heads/topic-2".into(), root)].into();
     assert!(refused(keeping).await);
     assert!(pending().await.is_empty());
     fixtures::close(&server).await;

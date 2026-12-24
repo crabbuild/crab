@@ -123,7 +123,7 @@ impl Read for Authority {
         else {
             return Ok(None);
         };
-        let lease = row
+        let lease = *row
             .leases
             .get(&job)
             .filter(|l| l.live(ctx.now_ms()))
@@ -134,14 +134,7 @@ impl Read for Authority {
         {
             return Err(Error::RequestConflict);
         }
-        Ok(Some((
-            saved.evidence,
-            reports::Lease {
-                until: lease.until.min(executor.expires_ms()),
-                deadline: lease.deadline.min(executor.expires_ms()),
-                ..*lease
-            },
-        )))
+        Ok(Some((saved.evidence, lease)))
     }
 }
 
@@ -199,10 +192,7 @@ impl Mutation for ExecutorPermit {
                 {
                     return Err(Error::RequestConflict);
                 }
-                let expiry = ctx
-                    .executor
-                    .map_or(run.deadline_ms, |host| host.expires_ms());
-                row.renew(ctx, job, 0, expiry)?;
+                row.renew(ctx, job, 0, run.deadline_ms)?;
                 row.timings.insert(
                     job,
                     super::JobTiming {

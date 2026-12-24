@@ -23,7 +23,7 @@ use super::{
 use crate::{
     auth::Principal,
     cells::repository::{
-        actions::lines::Tip,
+        actions::lines::Root,
         collaboration::links::{commits, keywords},
         git_publication::Head,
     },
@@ -199,8 +199,8 @@ enum Recovery {
 
 struct PublishAttempt<'a> {
     batch: Option<super::batch::Candidate<'a>>,
-    // Private roots by name. The plan creates those that turn out to be needed.
-    tips: Vec<(String, Tip)>,
+    // Private roots by branch. The plan creates those that turn out to be needed.
+    tips: BTreeMap<String, Root>,
     fence: Option<Fence>,
     directory: Arc<crate::local_disk::StagingDirectory>,
     plan_id: Option<String>,
@@ -613,7 +613,7 @@ async fn run_request(
             None
         }
     });
-    let mut tips = Vec::new();
+    let mut tips = BTreeMap::new();
     if let (Some(fence), Some(plan)) = (&mut fence, plan_id.as_deref()) {
         tips = super::action_push::previous_tips(&entry, plan, &relied_on);
         fence.push = super::action_push::capture(
@@ -1370,7 +1370,7 @@ async fn publish_attempt(
     options.subtree = Some(crate::iceberg::publication_observer(server, entry));
     let tips = attempt.tips.iter();
     options.retained_tips = tips
-        .map(|(root, tip)| (root.clone(), tip.reference.clone()))
+        .map(|(reference, root)| (root.name.clone(), reference.clone()))
         .collect();
     let closing_issues = Arc::new(Mutex::new((BTreeMap::new(), BTreeMap::new())));
     let observe_qualified = entry.organization.is_some()
@@ -1478,11 +1478,10 @@ async fn publish_attempt(
             super::action_push::record_base(push, prepared.plan());
         }
         let created = prepared.plan().refs();
-        let tips = attempt.tips.into_iter();
-        fence.kept = tips
-            .filter(|(root, _)| created.contains_key(root))
-            .map(|(_, tip)| tip)
-            .collect();
+        fence.kept = attempt.tips;
+        fence
+            .kept
+            .retain(|_, root| created.contains_key(&root.name));
     }
     let changed_path_hashes = prepared.plan().changed_path_hashes().clone();
     mutation.linear_history = Some(prepared.plan().linear_history().clone());
@@ -1493,7 +1492,6 @@ async fn publish_attempt(
         && principal.import_grant().is_none()
         && let Some(branch) = super::action_push::refresh_policy(server, entry)
         && view.head() == branch.reference
-        && crate::cells::unix_now_ms().map_err(crate::Error::from)? < branch.expires_ms
     {
         fence.pulls =
             super::action_push::changes(branch, refs.get(&branch.reference), &request.updates);
@@ -2315,51 +2313,46 @@ fn dependency_limits() -> DependencyProofLimits {
 // policy bypasses or a plan ID from the HTTP request.
 pub(crate) struct ActionSource {
     plan: String,
-    root: crab_git::receive_plan::RefUpdate,
+    update: crab_git::receive_plan::RefUpdate,
 }
 
 impl ActionSource {
     pub(crate) fn capture(repo: &Repository, event: uuid::Uuid, commit: &str) -> Result<Self> {
-        Self::new(repo, event, super::action_push::SOURCE, commit)
+        let prefix = format!("{}/{event}", crate::git::ACTIONS_EVENTS);
+        let name = crate::git::actions_root(event, crate::git::ACTIONS_SOURCE);
+        Self::new(&format!("{}:{prefix}:{commit}", repo.id), name, commit)
     }
 
-    fn new(repo: &Repository, event: uuid::Uuid, kind: &str, commit: &str) -> Result<Self> {
+    /// Removes the root that `transaction` created.
+    pub(crate) fn removal(root: &Root, transaction: &str) -> Result<Self> {
+        let Root {
+            repository,
+            name,
+            commit,
+        } = root;
+        // Cleanup has its own stable plan, so an unknown marker is never
+        // resubmitted.
+        let plan = format!("expire:{repository}:{name}:{transaction}");
+        let mut source = Self::new(&plan, name.clone(), commit)?;
+        source.update.old = source.update.new.take();
+        Ok(source)
+    }
+
+    fn new(plan: &str, name: String, commit: &str) -> Result<Self> {
         let commit = gix_hash::ObjectId::from_hex(commit.as_bytes())
             .map_err(|_| ReceiveError::BranchChanged)?;
-        let prefix = format!("{}/{event}", crate::git::ACTIONS_EVENTS);
-        let plan = blake3::hash(format!("{}:{prefix}:{commit}", repo.id).as_bytes()).to_string();
-        let root = super::action_push::root(event, kind, commit);
-        Ok(Self { plan, root })
-    }
-
-    pub(crate) async fn removal(
-        repo: &Repository,
-        run: &crate::cells::actions::Run,
-    ) -> Result<Self> {
-        let source = Self::capture(repo, run.event, &run.commit)?;
-        if source.receipt(repo).await?.as_deref() != Some(&run.source_transaction) {
-            return Err(ReceiveError::BranchChanged);
-        }
-        Ok(source.deletion(&run.source_transaction))
-    }
-
-    /// Removes the root that `transaction` created for a previous tip.
-    pub(crate) fn tip_removal(repo: &Repository, tip: &Tip, transaction: &str) -> Result<Self> {
-        let source = Self::new(repo, tip.event, super::action_push::PREVIOUS, &tip.commit)?;
-        Ok(source.deletion(transaction))
-    }
-
-    pub(crate) fn deletion(mut self, transaction: &str) -> Self {
-        // The original publication binds the name and old OID. Cleanup has
-        // its own stable plan so an unknown marker is never resubmitted.
-        self.plan =
-            blake3::hash(format!("expire:{}:{transaction}", self.plan).as_bytes()).to_string();
-        self.root.old = self.root.new.take();
-        self
+        Ok(Self {
+            plan: blake3::hash(plan.as_bytes()).to_string(),
+            update: crab_git::receive_plan::RefUpdate {
+                name,
+                old: None,
+                new: Some(commit),
+            },
+        })
     }
 
     pub(crate) async fn receipt(&self, repo: &Repository) -> Result<Option<String>> {
-        committed_transaction(repo, std::slice::from_ref(&self.root), &self.plan).await
+        committed_transaction(repo, std::slice::from_ref(&self.update), &self.plan).await
     }
 
     // Capture and expiry must serialize against the same writers in the
@@ -2398,7 +2391,7 @@ impl ActionSource {
     where
         Fut: Future<Output = Result<T>>,
     {
-        names.insert(self.root.name.clone());
+        names.insert(self.update.name.clone());
         crab_remote::publication::with_leases(
             &repo.store,
             &repo.layout,
@@ -2459,7 +2452,7 @@ impl ActionSource {
             visibility,
             scratch,
             pack,
-            vec![self.root.clone()],
+            vec![self.update.clone()],
             BTreeMap::new(),
             cancel,
             options,

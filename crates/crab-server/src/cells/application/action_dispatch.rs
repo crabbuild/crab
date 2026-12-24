@@ -249,7 +249,7 @@ async fn stopped(
             job,
             index,
             label: Some(label),
-            visible: &host.visible(),
+            visible: &host.visible(run),
             partial: false,
             seal: true,
             error: Some(match end {
@@ -439,7 +439,7 @@ async fn advance(
     )?;
     let count = first.count;
     let mut step = serde_json::to_value(&first)?;
-    let visible = host.visible();
+    let visible = host.visible(run);
     step["visible"] = serde_json::to_value(&visible)?;
     // The lease is assigned after reservation. Bind all static command
     // bytes first, then obtain the deadline only from Repository authority.
@@ -509,7 +509,8 @@ async fn advance(
             if lease.until <= unix_now_ms()? || !granted()? {
                 return Ok(Look::Done);
             }
-            let result = executor::open(context, &name, host.digest(), retry).await;
+            let approval = run.enrollment.as_deref().ok_or(Error::RequestConflict)?;
+            let result = executor::open(context, &name, approval, retry).await;
             drop(guard);
             let child = match result {
                 Ok(child) => child,

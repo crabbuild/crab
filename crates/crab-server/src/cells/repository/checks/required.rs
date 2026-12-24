@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -29,7 +29,8 @@ pub(crate) struct Input {
 pub(crate) struct Reports {
     pub statuses: Vec<Status>,
     pub runs: Vec<Run>,
-    pub workflow: Option<gate::Evidence>,
+    /// By workflow. Each one that the request names has an entry.
+    pub workflows: BTreeMap<Uuid, gate::Evidence>,
     pub connections: Vec<integrations::RequiredConnection>,
 }
 
@@ -170,16 +171,16 @@ fn reports(
         .collect();
         (statuses, runs)
     };
+    // PR test merges and exact prospective candidates are distinct targets. A
+    // candidate needs its own execution evidence.
+    let mut workflows = BTreeMap::new();
+    for id in &input.workflows {
+        workflows.insert(*id, gate::select(context, input, *id, candidate)?);
+    }
     Ok(Reports {
         statuses,
         runs,
-        // PR test merges and exact prospective candidates are distinct
-        // targets. A candidate needs its own execution evidence.
-        workflow: if input.workflows.is_empty() {
-            None
-        } else {
-            Some(gate::select(context, input, candidate)?)
-        },
+        workflows,
         connections: integrations::required_connections(
             context,
             oid,

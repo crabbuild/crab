@@ -578,8 +578,7 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
         with config.open("a") as file:
             file.write(f"""[cells.actions_executor]
 issuer = "{issuer}"
-policy = {json.dumps(str(root / 'policy.json'))}
-signature = {json.dumps(str(root / 'policy.sig'))}
+approvals = [{{ policy = {json.dumps(str(root / 'policy.json'))}, signature = {json.dumps(str(root / 'policy.sig'))} }}]
 signing_key = {json.dumps(str(root / 'executor.der'))}
 release_key = "{receipt['release_key']}"
 server_source = "{args.source}"
