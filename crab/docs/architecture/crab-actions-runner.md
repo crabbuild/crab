@@ -5240,6 +5240,86 @@ The Checks tab links to the owner through `actions_run_id`. A matching
 head SHA can display the result on a pull request. The native issuer
 remains outside name-only and external-provider requirements.
 
+#### Complete change on a minimum-size server
+
+On 2026-12-23 an ARM64 release build ran complete changes with stock Git
+on an Ubuntu 24.04 VM with 6 CPUs and 14 GiB. The server had the
+documented minimum of one job slot, a 6,400 MiB cgroup and 27 resident
+Cells. It used Cellar 0.3.0, test-signed media, gVisor
+release-20261207.4 and a RustFS instance outside the VM. The build has
+the product code of `958124a908b`.
+
+Two small Node projects used the unchanged
+[section 4 workflow](../../../crates/crab-server/tests/actions/node.yml),
+one of them with a local dependency.
+
+1. The first push started a run, which passed and published its check.
+2. A pull request with a failing test got its own run. The required
+   workflow then refused the merge with HTTP 409.
+3. The fix got a run of its new test merge, which passed.
+4. The merge commit had both parents, and its push run passed.
+5. After a server restart, all five runs, their logs and the merge were
+   still there. The jobs had added no public ref, and all five sandboxes
+   were gone.
+
+| Trial | Push run ended after | Pull request run listed after |
+| --- | ---: | ---: |
+| Project with a local dependency | 9.6 s | 0.5 s |
+| Project without dependencies | 13.1 s | 1.2 s |
+| Counted push without a pull request | 12.8 s | |
+
+The counted trial includes the polling of the test client. Cell ownership
+reads caused 236 of the GETs.
+
+| Period | GET | HEAD | PUT | LIST | DELETE | Bytes read | Bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One push and its run, 15.8 s | 450 | 6 | 206 | 48 | 30 | 504,464 | 781,609 |
+| No requests, but indexing of the first push, 31.3 s | 99 | 6 | 48 | 35 | 0 | 164,287 | 150,003 |
+
+Thirteen more workflows covered one kind of behavior each. The first
+build failed several of them, because a full server unloaded the Cell of
+a running sandbox and so destroyed the sandbox. Keeping that Cell loaded
+fixed this. Then twelve cases passed. The log case failed one check. Its job
+reached the time limit and ended `cancelled` as expected. Its log lacked
+the reason, because the server had unloaded the run just before.
+
+| Area | Passed |
+| --- | --- |
+| Steps and language | Conditions, outputs, matrices, reusable workflows, path filters, inputs, links in a checkout |
+| Merge gate | Failed, cancelled, skipped and expired checks refuse the merge. A successful rerun allows it. |
+| Concurrency | A newer push replaces the older runs of its group. One sandbox runs at a time. |
+| Files | Cache miss and hit across attempts, artifacts between jobs |
+| Lost jobs | Memory, disk, process and time limits and a killed runner. The log names the cause or shows the cleanup step. |
+| Operation | A restart during a job, a replaced approval and a job of 330 seconds |
+| Boundaries | No network, cloud metadata, Docker socket or server secrets in a job |
+
+The [process test](#signed-media-through-process-restart) ran on the same
+build with one fault per trial. Each trial replayed the logs and artifact
+of its completed run after a restart and left no container.
+
+| Fault | Observed result | Elapsed |
+| --- | --- | ---: |
+| None | Both jobs replayed | 87 s |
+| Rerun, then a restart without local data | All four jobs replayed | 84 s |
+| Server killed during a job | The job failed and named the lost sandbox. A new run passed. | 102 s |
+| `runsc` missing for 11 s | The same attempt completed | 107 s |
+| Cancellation while `runsc` was missing | The claim was released. A new run passed. | 91 s |
+| `runsc` missing for longer than the lease | The job failed and named the missing capacity. A new run passed. | 131 s |
+| Storage offline for 65 s | The node fenced itself and stopped the sandbox. After the restart by its supervisor a new run passed. | 188 s, 195 s |
+| Separate runner joined 8 s after the claim | The same claim waited. Both jobs passed. | 66 s |
+| Cancellation through a separate API | The claim was released. A new run passed. | 66 s |
+| Separate runner killed during a job | The job failed and named the lost sandbox. A new run passed on the restarted runner. | 90 s |
+| Two jobs at once, 11,520 MiB | Both commands overlapped | 139 s |
+| Heavy disk writes while two jobs start, 11,520 MiB | Both sandboxes started after 23.4 s, and their commands overlapped | 180 s |
+| Server killed with two jobs running, 11,520 MiB | Both jobs failed and named the lost sandbox. A new run passed. | 169 s |
+
+In the storage trial the node fenced itself 9.4 s after the cut, but the
+process exited only after 17.4 s and 31.0 s in two runs. The shutdown waits
+for storage requests of the server, and these retry up to ten times. The
+supervisor cannot start a replacement before that.
+
+These trials cover one host, one storage provider and test-signed media.
+
 #### Signed branch qualification
 
 On Linux ARM64 with Cellar 0.2.3, signed branch approvals were exercised
