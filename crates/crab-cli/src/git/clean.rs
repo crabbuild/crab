@@ -1522,6 +1522,13 @@ impl CleanSession {
         self.staging_unavailable = None;
     }
 
+    /// Drop the stager and its hold on the staging area. The caller must set a
+    /// new one before the next clean.
+    #[cfg(unix)]
+    pub(crate) fn release_chunk_stager(&mut self) {
+        self.chunk_stager = Box::new(NoopChunkStager);
+    }
+
     /// Install the remote file-index checker used by the clean fast path.
     pub fn set_file_index_checker(&mut self, checker: Box<dyn FileIndexChecker>) {
         self.file_index_checker = checker;
