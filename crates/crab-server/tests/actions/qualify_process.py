@@ -89,8 +89,10 @@ def runsc_available():
     # A daemon reboot can discard the overlay even when runsc is installed.
     # Match the server watchdog before consuming a replacement's empty disk.
     args = runtimes["runsc"].get("runtimeArgs") or []
-    if [arg for arg in args if arg.startswith("--overlay")] != ["--overlay2=root:self,size=134217728"]:
-        raise RuntimeError("restore the 128 MiB runsc root overlay in the Docker daemon")
+    overlays = [arg for arg in args if arg.startswith("--overlay")]
+    size = re.fullmatch(r"--overlay2=root:self,size=([0-9]+)", overlays[0]) if len(overlays) == 1 else None
+    if size is None or int(size[1]) < 128 << 20:
+        raise RuntimeError("restore the runsc root overlay of at least 128 MiB in the Docker daemon")
     return True
 
 
@@ -316,7 +318,7 @@ def check_rerun(original, rerun):
 
 def qualify(args, root, log):
     if not runsc_available():
-        raise RuntimeError("register runsc with the 128 MiB root overlay in the Docker daemon")
+        raise RuntimeError("register runsc with a root overlay of at least 128 MiB in the Docker daemon")
     media = args.media.resolve()
     binary = args.binary.resolve()
     target = {"aarch64": "linux/arm64", "x86_64": "linux/amd64"}[platform.machine()]

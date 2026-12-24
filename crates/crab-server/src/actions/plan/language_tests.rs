@@ -1006,9 +1006,11 @@ fn executor_requires_initial_checkout_and_supported_directories() {
             .prepare_step(&BTreeMap::new(), 0, 0, &Observation::default())
             .is_err()
     );
+    let many = |count| format!("[{}]", vec!["{run: echo ok}"; count].join(", "));
     for (steps, supported) in [
         ("[{run: echo ok}]", true),
-        ("[{run: echo ok}, {run: echo next}]", true),
+        (many(32).as_str(), true),
+        (many(33).as_str(), false),
         ("[{uses: actions/checkout@v4}]", true),
         ("[{run: echo first}, {uses: actions/checkout@v4}]", false),
         ("[{uses: actions/checkout@v4, with: {path: nested}}]", true),

@@ -881,7 +881,7 @@ the text can change.
 | --- | --- | --- |
 | `filtered` | The event, branch, activity or path filters do not match | Check the filters under `on` |
 | `unsupported` | Crab cannot run part of the workflow. `source` has its `path` and `line` | Follow `remediation` |
-| `executor` | A job has steps that the executor cannot run | Use at most eight steps. Put `actions/checkout` first and allow `contents: read` |
+| `executor` | A job has steps that the executor cannot run | Use at most 32 steps. Put `actions/checkout` first and allow `contents: read` |
 | `unapproved` | No current signed approval covers the plan | Ask the administrator to sign it again |
 | `definition` | The pull request changes the workflow or one that it calls | Merge the workflow change first |
 | `conflict` | The pull request conflicts with its base | Resolve the conflict and push |
@@ -985,7 +985,7 @@ scans idle repositories. Git GC still applies its normal grace period.
 starts within an hour, or six hours after admission once one has started.
 The signed approval's expiry ends it earlier. No merge check is issued.
 [Executor enrollment](../CELLAR.md#actions-executor-enrollment) lets an
-operator authorize a specific commit and expanded plan for up to eight
+operator authorize a specific commit and expanded plan for up to 32
 steps per job. An authorized submission returns `execution_enabled: true`.
 Each job starts with an empty workspace. A first `actions/checkout`
 step can populate it with a shallow checkout from Crab. The commit can have
@@ -1032,7 +1032,7 @@ All steps of a job share these limits.
 | When a job | Result |
 | --- | --- |
 | Runs for 30 minutes, or for its own `timeout-minutes` (1 to 60) | The job ends as `cancelled` |
-| Writes more than 128 MiB of files, including the checkout | Commands fail with a full disk. Later steps can delete files. |
+| Writes more files than its [disk](../CELLAR.md#disk-space-for-jobs) holds, including the checkout | Commands fail with a full disk. Later steps can delete files. |
 | Has 400 processes | Commands and steps that need another process fail |
 | Uses more than 4 GiB of memory | The job fails |
 | Gets no sandbox within a minute, or loses it | The job fails |
@@ -1304,9 +1304,8 @@ cross-OS archives are unsupported. Public artifact transfers always use
 
 Entries expire seven days after reservation. A hit updates recency without
 extending expiry. Each repository can reserve 512 entries or 5 GiB of ZIPs,
-whichever comes first. To leave space for two eight-step jobs, Crab starts
-evicting least recently used entries when fewer than 16 slots or 16
-maximum-size ZIPs remain available.
+whichever comes first. Crab starts evicting least recently used entries when
+fewer than 16 slots or 16 maximum-size ZIPs remain available.
 
 Cleanup waits for the producing attempt to retire and for current restore
 holds to end. Abandoned saves and losing writers become eligible immediately
@@ -1402,10 +1401,10 @@ Byte counts are per page and stream. Each stream accepts 4 MiB per step.
 The two streams share 16 MiB across the job, including redacted bytes.
 Exceeding either limit fails the step.
 
-A job has at most 64 pages. With `log_text`, a step can fill an equal share
-of the pages that the steps before it left, so at least eight. Otherwise
-every step has eight. The last page of a longer step keeps the approved
-lines and the newest others. Crab adds two kinds of lines of its own.
+A job has at most 64 pages, and every later step keeps one of them. A step
+can fill half of the other free pages, and the last step all of them. Without
+`log_text` it can fill at most eight. The last page of a longer step keeps the
+approved lines and the newest others. Crab adds two kinds of lines of its own.
 
 | Line | Meaning |
 | --- | --- |

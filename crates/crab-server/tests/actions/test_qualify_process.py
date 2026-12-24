@@ -34,7 +34,7 @@ class ProcessEvidence(unittest.TestCase):
     def test_runtime_restore_requires_exactly_one_qualified_overlay(self):
         quota = "--overlay2=root:self,size=134217728"
         with patch("qualify_process.subprocess.check_output") as docker:
-            for args in (None, [], ["--overlay"], [quota, quota], [quota, "--overlay2=none"]):
+            for args in (None, [], ["--overlay"], ["--overlay2=root:self,size=1048576"], [quota, quota], [quota, "--overlay2=none"]):
                 docker.return_value = json.dumps({"runsc": {"runtimeArgs": args}})
                 with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, "128 MiB"):
                     runsc_available()

@@ -199,26 +199,34 @@ test("a cut line never shows the start of a hidden value", () => {
 });
 
 test("a readable page is full at its size or its lines, and the last one keeps the end", () => {
-    // Each of eight steps can fill eight pages. A step before left seven over.
+    // Of 64 pages one is used and six belong to later steps. The step can fill
+    // half of the others and one more.
     const rest = Array.from({ length: 6 }, () => ({ step: { run: "true" } }));
     const pages = printed({ run: "echo one" }, [
-        { step: { run: 'printf -v line "%01000d" 7; for i in {1..400}; do echo "$i $line"; done; echo oops >&2' } }, ...rest,
+        { step: { run: 'printf -v line "%01000d" 7; for i in {1..1000}; do echo "$i $line"; done; echo oops >&2' } }, ...rest,
     ]);
     const long = pages.slice(1, -6);
-    assert.equal(long.length, 9);
+    assert.equal(long.length, 29);
     assert.ok(long.slice(0, -1).every(page => page.chunk && Buffer.byteLength(JSON.stringify(page)) < 32768));
     const { log } = long.at(-1);
-    assert.equal(log.part, 8);
+    assert.equal(log.part, 28);
     assert.deepEqual(log.stderr.lines, ["oops"]);
     const numbers = long.flatMap(page => (page.chunk ?? page.log).stdout.lines).map(line => parseInt(line));
-    assert.equal(numbers.length + log.stdout.omitted, 400);
-    assert.deepEqual(numbers.slice(0, 240), Array.from({ length: 240 }, (_, i) => i + 1));
-    assert.equal(numbers.at(-1), 400);
+    assert.equal(numbers.length + log.stdout.omitted, 1000);
+    assert.deepEqual(numbers.slice(0, 840), Array.from({ length: 840 }, (_, i) => i + 1));
+    assert.equal(numbers.at(-1), 1000);
     // Short lines fill a page by their number. It has the lines of both streams.
     const [first, second] = printed({ run: "echo out; sleep 0.1; for i in {1..257}; do echo $i >&2; done" });
     assert.deepEqual(first.chunk.stdout.lines, ["out"]);
     assert.equal(first.chunk.stderr.lines.length, 256);
     assert.deepEqual([second.log.stdout.lines, second.log.stderr.lines], [[], ["257"]]);
+});
+
+test("noisy steps of a long job leave a page for each later step", () => {
+    const step = { run: "for i in {1..3000}; do echo $i; done" };
+    const pages = printed(step, Array.from({ length: 31 }, () => ({ step })));
+    assert.equal(pages.length, 64);
+    assert.deepEqual(pages.slice(-26).map(page => page.log?.stdout.lines.at(-1)), Array(26).fill("3000"));
 });
 
 test("a visible line leaves an unfinished page within seconds", () => {
@@ -749,7 +757,9 @@ test("a file inventory is complete or absent and never fails its step", () => {
         ["mkfifo pipe.lock", locks, false],
         ["dd if=/dev/zero of=large.lock bs=1048576 count=53", locks, false],
         ["for i in {1..161}; do : > file$i.lock; done", locks, false],
-        ["seq 32769 | xargs touch", locks, false],
+        ["seq 40000 | xargs touch", locks, true],
+        // Every pattern walks the folder again.
+        ["seq 8200 | xargs touch", Array(32).fill(locks[0]), false],
         // A computed pattern needs every file.
         ["ln -s source link", undefined, false],
         ["for i in {1..161}; do : > file$i; done", undefined, false],

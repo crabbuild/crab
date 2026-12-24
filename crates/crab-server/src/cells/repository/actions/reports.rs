@@ -1,6 +1,6 @@
 //! A lease fences result delivery. It never proves that a child has stopped.
 use super::*;
-use crate::actions::plan::Outcome;
+use crate::actions::plan::{MAX_STEPS, Outcome};
 use ed25519_dalek::{Signature, VerifyingKey};
 use permits::{Assignment, Evidence, ExecutorPermit};
 
@@ -204,7 +204,8 @@ impl Mutation for Report {
         key.verify_strict(&input.message(&permit)?, &signature)
             .map_err(|_| Error::RequestConflict)?;
         if !input.caches.is_empty() {
-            if input.caches.len() > 8 || input.result.as_ref().is_none_or(|result| result.failed) {
+            let failed = input.result.as_ref().is_none_or(|result| result.failed);
+            if failed || input.caches.len() > MAX_STEPS {
                 return Err(Error::RequestConflict);
             }
             cache::publish(ctx, row.run.key, job, &input.caches)?;

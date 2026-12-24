@@ -13,9 +13,9 @@ const INSTALLED: &str = "actions/v1/cache-installed";
 const WAKE: &str = "actions/v1/cache-wake";
 pub(super) const MAX_ENTRIES: u64 = 512;
 pub(super) const MAX_BYTES: u64 = 5 << 30;
-// Leave room for the two enrolled jobs to finish all eight steps while
-// storage deletes drain. The hard limits continue to include each delete.
-const HEADROOM: u64 = (JOB_LIMIT * 8) as u64;
+// Leave room for new entries while storage deletes drain. The hard limits
+// continue to include each delete.
+const HEADROOM: u64 = 16;
 #[cfg(not(test))]
 const RETRY_MS: i64 = 60_000;
 #[cfg(test)]

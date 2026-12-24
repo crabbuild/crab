@@ -125,7 +125,7 @@ export function JobLogTools({
     const parts: string[] = [];
     let until = Infinity;
     try {
-      // The server admits at most eight steps with eight immutable parts each.
+      // The server admits at most 32 steps that share 64 immutable parts.
       // Recheck writer access on every page. Publish only after a verified EOF.
       for (let cursor = 0; cursor < 64; cursor++) {
         setProgress(cursor + 1);

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn enrollment_requires_compute_capacity_and_the_qualified_runsc_overlay() {
+fn enrollment_requires_compute_capacity_and_a_limited_disk() {
     let overlay = "--overlay2=root:self,size=134217728";
     let info = |cpus: u64, args: Value| json!({"NCPU": cpus,"MemTotal": 12_u64 << 30,"Runtimes":{"runsc":{"runtimeArgs":args}}});
     assert!(check_host(&info(2, json!([overlay])), 1).is_ok());
@@ -19,9 +19,13 @@ fn enrollment_requires_compute_capacity_and_the_qualified_runsc_overlay() {
     host["MemTotal"] = json!(8_u64 << 30);
     assert!(check_host(&host, 2).is_err());
     assert!(check_host(&host, 1).is_ok());
+    let larger = json!(["--debug=false", "--overlay2=root:self,size=17179869184"]);
+    assert!(check_host(&info(2, larger), 1).is_ok());
     for args in [
         json!([]),
         json!(["--overlay2=root:self"]),
+        json!(["--overlay2=root:self,size=134217727"]),
+        json!(["--overlay2=root:memory,size=17179869184"]),
         json!([overlay, "--overlay=false"]),
     ] {
         assert!(check_host(&info(2, args), 1).is_err());

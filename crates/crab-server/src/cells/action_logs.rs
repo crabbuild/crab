@@ -6,7 +6,7 @@ use super::{
     actions::{self, Key, Run},
     application::{Read, Transaction},
 };
-use crate::{repository::Repository, server::Server};
+use crate::{actions::plan::MAX_STEPS, repository::Repository, server::Server};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -165,7 +165,7 @@ impl Notice {
             Self::Spawn => {
                 "The command could not start. The job may have reached its limit of 400 processes."
             }
-            Self::Disk => "The job has used all of its 128 MiB of disk space.",
+            Self::Disk => "The job has used all of its disk space.",
             Self::Checkout => "Git could not check out the commit.",
             Self::Restore => {
                 "The files could not be restored. A destination may be a link or a folder."
@@ -365,7 +365,7 @@ impl Record<'_> {
             Log::load(ctx, self.run, self.job)?.unwrap_or_else(|| Log::new(self.visible.clone()));
         if !actions::permits(ctx)?.contains(&self.job)
             || log.visible != *self.visible
-            || self.index >= 8
+            || self.index >= MAX_STEPS
             || ctx.document::<i64>(EXPIRY)?.is_some()
         {
             return Err(Error::RequestConflict);

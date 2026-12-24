@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 // may depend on observations or workflow environment overrides.
 pub(super) const WORKSPACE: &str = "/tmp/job/workspace";
 pub(super) const RUNNER_TEMP: &str = "/tmp/job/temp";
+/// The most steps of a job. The runner checks the same number.
+pub(crate) const MAX_STEPS: usize = 32;
 
 // Match a whole directory component before resolving a sandbox path.
 pub(super) fn relative_to<'a>(path: &'a str, root: &str) -> Option<&'a str> {
@@ -316,7 +318,7 @@ fn supported_job(job: &Value, read: bool) -> bool {
     let Some(steps) = job["steps"].as_array() else {
         return false;
     };
-    if !(1..=8).contains(&steps.len()) {
+    if !(1..=MAX_STEPS).contains(&steps.len()) {
         return false;
     }
     steps

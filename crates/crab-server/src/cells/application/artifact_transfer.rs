@@ -5,7 +5,7 @@ use super::{
     command_from_alarm,
 };
 use crate::{
-    actions::plan::{artifact, artifact_path, cache as inputs},
+    actions::plan::{MAX_STEPS, artifact, artifact_path, cache as inputs},
     cells::{
         action_artifacts::{self, Artifact, MAX_CONTENT},
         action_logs::Notice,
@@ -710,7 +710,8 @@ pub(super) async fn save_caches(
     let storage = context.storage().map_err(Error::sdk)?;
     let selections = storage
         .transaction_sync(|s| {
-            Ok(Transaction::alarm(s, unix_now_ms()?).documents::<Selection>(&prefix, None, 8)?)
+            let ctx = Transaction::alarm(s, unix_now_ms()?);
+            Ok(ctx.documents::<Selection>(&prefix, None, MAX_STEPS)?)
         })
         .map_err(Error::sdk)?;
     let Evidence::Catalog(child) = &permit.evidence else {

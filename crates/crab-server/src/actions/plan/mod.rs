@@ -12,7 +12,7 @@ mod language_tests;
 mod matrix;
 mod runtime;
 mod schedule;
-pub(crate) use runtime::{Instruction, Observation};
+pub(crate) use runtime::{Instruction, MAX_STEPS, Observation};
 pub(crate) use schedule::{Change, Outcome};
 mod source;
 pub(crate) use event::{Event, MAX_CHANGED_PATHS};

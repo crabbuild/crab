@@ -520,7 +520,7 @@ pub(super) fn advance(
         {
             let index = saved["index"]
                 .as_u64()
-                .filter(|v| *v < 8)
+                .filter(|v| *v < crate::actions::plan::MAX_STEPS as u64)
                 .ok_or_else(invalid)? as usize;
             let observation: Value = serde_json::from_slice(&data[..end])?;
             let error = saved["error"].as_str().map(str::to_owned);
@@ -562,12 +562,12 @@ pub(super) fn advance(
             {
                 return Err(invalid().into());
             }
-            // Eight observations and 64 pages share a checkpoint budget.
+            // The observations and pages of a job share a checkpoint budget.
             // Only a new frame is charged, including on lost ack.
             let total = saved["bytes"]
                 .as_u64()
                 .and_then(|n| n.checked_add(bytes.len() as u64))
-                .filter(|n| *n <= 3 * 1024 * 1024)
+                .filter(|n| *n <= 4 * 1024 * 1024)
                 .ok_or_else(invalid)?;
             saved["bytes"] = json!(total);
             data.extend(bytes);

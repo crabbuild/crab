@@ -168,7 +168,7 @@ impl Reason {
             Reason::Executor => (
                 "executor",
                 "a job has steps that the executor cannot run",
-                "Use at most eight steps per job. Put actions/checkout first and allow contents: read.",
+                "Use at most 32 steps per job. Put actions/checkout first and allow contents: read.",
             ),
             Reason::Unapproved => (
                 "unapproved",

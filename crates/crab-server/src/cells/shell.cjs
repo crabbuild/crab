@@ -142,7 +142,7 @@ function walk(dir, suffix, selected) {
         let entry;
         while ((entry = stream.readSync())) {
             if (entry.name.toLowerCase() === ".git") continue;
-            requireValid(++visited <= 32768);
+            requireValid(++visited <= 262144);
             const file = join(dir, entry.name);
             const match = selected || file.endsWith(suffix);
             if (entry.isDirectory()) walk(file, suffix, match);
@@ -593,13 +593,17 @@ async function collect() {
     // The host reserves room for the outcomes of later named steps.
     const fits = (steps, env, reserve) => reserve +
         Buffer.byteLength(JSON.stringify({ failed, steps, env, runner, files: null })) <= STATE_BYTES;
-    requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 8);
+    requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 32);
     for (let index = 0; index < first.count; index++) {
         const { step, id, file_scope, artifact, error, reserve = 0 } =
             index === 0 ? first : await receive(index);
         totals = { stdout: 0, stderr: 0 };
-        // A step can use the pages that the steps before it left over.
-        share = readable ? Math.floor((64 - pages) / (first.count - index)) : 8;
+        // Every later step keeps a page. Few steps print much, so each can fill
+        // half of the others.
+        const later = first.count - index - 1;
+        share = 64 - pages - later;
+        if (later) share = Math.floor(share / 2) + 1;
+        if (!readable) share = Math.min(share, 8);
         log = { part: 0, exit: null, stdout: emptyStream(), stderr: emptyStream() };
         waiting = undefined;
         if (!step) {

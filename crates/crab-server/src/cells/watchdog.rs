@@ -205,17 +205,20 @@ fn check_host(info: &Value, slots: u8) -> Result<()> {
         ));
     }
     let args = info["Runtimes"]["runsc"]["runtimeArgs"].as_array();
-    // The runtime registration can disappear on a daemon restart. Check
-    // the qualified root overlay before a workflow can reserve a child.
-    if args.is_none_or(|args| {
-        let mut overlays = args
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|arg| arg.starts_with("--overlay"));
-        overlays.next() != Some("--overlay2=root:self,size=134217728") || overlays.next().is_some()
-    }) {
+    // The runtime registration can disappear on a daemon restart. Check that
+    // the disk of a job has a limit before a workflow can reserve a child.
+    let mut overlays = args
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|arg| arg.starts_with("--overlay"));
+    let size = overlays
+        .next()
+        .and_then(|arg| arg.strip_prefix("--overlay2=root:self,size="))
+        .and_then(|size| size.parse::<u64>().ok());
+    if size.is_none_or(|bytes| bytes < 128 << 20) || overlays.next().is_some() {
         return Err(Error::Invalid(
-            "Actions requires runsc with the 128 MiB root overlay",
+            "Actions requires runsc with a root overlay of at least 128 MiB",
         ));
     }
     Ok(())

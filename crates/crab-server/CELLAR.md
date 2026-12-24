@@ -258,9 +258,9 @@ release record. Docker builds must supply the same `GIT_SHA` build
 argument. The embedded revision is a build input. Verify binary or
 image provenance independently before installation.
 
-A peer providing capacity needs a local Docker socket, runsc with the
-qualified 128 MiB root overlay, a pinned unprivileged runner image and
-the Cellar fence image.
+A peer providing capacity needs a local Docker socket, runsc with a
+[size for the disk of a job](#disk-space-for-jobs), a pinned unprivileged
+runner image and the Cellar fence image.
 Before enabling the executor, [verify both OCI archives and the action
 inventory](../../crab/docs/architecture/crab-actions-runner.md#offline-release-catalog-verification)
 with the independent Ed25519 release key. Use `--install-socket /var/run/docker.sock`
@@ -416,7 +416,7 @@ excludes an in-flight open for the same job. A confirmed reservation can
 proceed to open and submission in the same alarm. Each launch rechecks
 the Repository grant, owner, signed policy, allocation and lease after
 open and before submission.
-The `crab-steps-v6` profile runs up to eight steps in a shared workspace.
+The `crab-steps-v6` profile runs up to 32 steps in a shared workspace.
 Use fresh development Cells. Drain peers and sign a new approval before
 enabling v6. It increases checkout limits and allows bounded renewal
 during staging. Earlier approvals cannot enable these changes.
@@ -447,6 +447,24 @@ connection carries, so every approved server can receive whatever the job can
 read. Approve a mirror only if it does not fetch from GitHub on demand.
 
 The server log names the first 16 refused or failed connections of each job.
+
+#### Disk space for jobs
+
+The disk of a job holds its checkout, dependencies, build output and temporary
+files. Its size is part of the `runsc` registration on each peer that provides
+capacity. Choose at least 128 MiB. For example, this gives each job 16 GiB:
+
+```sh
+sudo runsc install -- --overlay2=root:self,size=17179869184
+sudo systemctl reload docker
+docker info --format '{{json .Runtimes.runsc.Args}}'
+```
+
+The last command must print this one `--overlay2` argument. The server checks it
+before each sandbox starts and refuses any other overlay. A job takes space on
+the disk with Docker's data as it writes, up to the full size, and releases it at
+its end. Keep that much free for each slot. If the disk of the host is full,
+all of its jobs and containers fail.
 
 #### Concurrent jobs
 
@@ -682,7 +700,7 @@ its target's content. The walk skips Git metadata and linked directories.
 
 | Evidence | Limit |
 | --- | --- |
-| One inventory | 32,768 visited entries, 160 matching files, 52 MiB of content |
+| One inventory | 262,144 visited entries, 160 matching files, 52 MiB of content |
 | One observation | 32 KiB |
 | Step outcomes, outputs, environment and runner data of a job | 16 KiB |
 | Job outputs | 2 KiB |

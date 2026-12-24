@@ -2460,7 +2460,7 @@ Each run still uses the immutable commit captured at admission. A manual
 preview on the default branch returns the plan digest without queueing work.
 A grant wakes the parent. The Repository acknowledges the claim before the
 parent opens an isolated child. A fresh authority read gates submission.
-One managed command runs up to eight steps in a shared workspace.
+One managed command runs up to 32 steps in a shared workspace.
 The alarm checkpoints and acknowledges bounded observations, evaluates
 the next step and rechecks the Repository lease before sending it.
 A fixed in-sandbox helper publishes each numbered instruction by rename.

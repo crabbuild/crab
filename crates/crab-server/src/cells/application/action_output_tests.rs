@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    actions::plan::MAX_STEPS,
     cells::{
         action_artifacts::{self, Artifact},
         action_logs::{self, Page, Record, Visible},
@@ -571,6 +572,54 @@ fn check_open_page(storage: Storage, server: Arc<crate::server::Server>) -> Hand
         })?;
         // The expiry and the receipt of the expired log.
         assert_eq!(leftovers, [0, 2]);
+        Ok(())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_has_a_page_for_every_step_of_the_longest_job() {
+    let h = Harness::new(false).await;
+    let server = h.server.clone();
+    with_storage(Arc::new(move |storage| {
+        let server = server.clone();
+        check_long_job(storage, server)
+    }))
+    .await;
+    h.close().await;
+}
+
+fn check_long_job(storage: Storage, server: Arc<crate::server::Server>) -> HandlerFuture<()> {
+    Box::pin(async move {
+        let repo = server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+        let now = unix_now_ms()?;
+        let run = dispatched(&storage, &repo, now)?;
+        let last = MAX_STEPS - 1;
+        for index in 0..=last {
+            let record = Record {
+                run: &run,
+                job: 0,
+                index,
+                label: None,
+                visible: &Visible::Text,
+                partial: false,
+                seal: index == last,
+                error: None,
+            };
+            let none = json!({"bytes":0, "lines":[], "times_ms":[]});
+            let page = json!({"part":0, "exit":0, "stdout":none, "stderr":none});
+            let request = storage
+                .transaction_sync(|s| Ok(record.reserve(&Transaction::alarm(s, now), page)?))?;
+            let stored = request.store(&server, &run, 0).await?;
+            storage
+                .transaction_sync(|s| Ok(record.commit(&Transaction::alarm(s, now), stored)?))?;
+        }
+        let page = read_page(&storage, &run, last, now)?.unwrap();
+        let page = page.read(&repo, run.key).await?;
+        assert_eq!(page["step"]["index"], last);
+        assert_eq!(page["complete"], true);
         Ok(())
     })
 }
