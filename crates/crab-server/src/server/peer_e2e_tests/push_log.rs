@@ -45,6 +45,8 @@ const REPOSITORY: &str = "push-log/team/repo/";
 const REFS: &str = "push-log/team/repo/v2/r";
 const LEAVES: &str = "/v2/capsules/";
 const HEADS: &str = "/v2/refs/heads/";
+/// What keeps garbage collection out while a log is open.
+const PINS: &str = "/publication-pins/";
 /// Cell operation that commits pushes.
 const APPEND: u32 = <git_log::Append as crate::cells::application::Mutation>::ID;
 /// Cell operation that finds out whether names of repositories changed.
@@ -1656,6 +1658,28 @@ async fn asking_for_the_refs_to_push_to_opens_the_log() {
 }
 
 /// Only a first branch that becomes the default one also changes the root.
+/// Each listing would otherwise repeat an opening that fails, one after another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_opening_is_not_repeated_by_the_next_listing() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    close_log(&host, &repo, &path).await;
+    let remote = url(&host);
+    requests.take();
+    requests.refuse(PINS);
+    let push = ["push", "--dry-run", &remote, "HEAD:topic"];
+    success(&path, &push).await;
+    requests.arrival("PUT", PINS).await;
+    success(&path, &push).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut later = requests.take().into_iter();
+    assert!(!later.any(|(verb, key)| verb == "PUT" && key.contains(PINS)));
+    requests.release();
+    host.stop(ShutdownMode::Preserve).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_push_to_the_default_branch_leaves_its_ref_to_the_worker() {
     let fleet = Fleet::new();
@@ -1708,25 +1732,36 @@ async fn a_push_beside_the_first_one_creates_no_protected_branch() {
 /// A client lists the refs and asks for their values in two requests.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fetch_from_a_quiet_repository_reads_its_refs_once() {
-    let fleet = Fleet::new();
-    let requests = Arc::new(Requests::default());
-    let host = fleet.start("owner", &requests).await;
-    let (repo, path) = fleet.repository(&host).await;
-    let maintenance = pause_maintenance(&host, &repo).await;
-    let clone = fleet.local.path().join("clone");
-    let source = path.to_str().unwrap();
-    success(&path, &["clone", source, clone.to_str().unwrap()]).await;
-    let second = commit(&path, "second").await;
-    push(&path, &url(&host), ["main".to_owned()]).await;
-    close_log(&host, &repo, &path).await;
-    requests.take();
-    success(&clone, &["fetch", &url(&host), "main"]).await;
-    assert_eq!(success(&clone, &["rev-parse", "FETCH_HEAD"]).await, second);
-    let requests = requests.take();
-    let roots = requests.iter().filter(|(_, key)| key.ends_with("/v2/root"));
-    assert_eq!(roots.count(), 1, "{requests:?}");
-    drop(maintenance);
-    host.stop(ShutdownMode::Preserve).await;
+    // Other repositories can have taken all the memory for that.
+    for (is_full, reads) in [(false, 1), (true, 2)] {
+        let fleet = Fleet::new();
+        let requests = Arc::new(Requests::default());
+        let host = fleet.start("owner", &requests).await;
+        let (repo, path) = fleet.repository(&host).await;
+        let maintenance = pause_maintenance(&host, &repo).await;
+        let clone = fleet.local.path().join("clone");
+        let source = path.to_str().unwrap();
+        success(&path, &["clone", source, clone.to_str().unwrap()]).await;
+        let second = commit(&path, "second").await;
+        push(&path, &url(&host), ["main".to_owned()]).await;
+        close_log(&host, &repo, &path).await;
+        let room = &host.server.as_ref().unwrap().listed_refs;
+        let others = if is_full {
+            crate::repository::LISTED_REFS
+        } else {
+            0
+        };
+        repo.forget_listed();
+        let others = room.try_acquire_many(others as u32).unwrap();
+        requests.take();
+        success(&clone, &["fetch", &url(&host), "main"]).await;
+        assert_eq!(success(&clone, &["rev-parse", "FETCH_HEAD"]).await, second);
+        let requests = requests.take();
+        let roots = requests.iter().filter(|(_, key)| key.ends_with("/v2/root"));
+        assert_eq!(roots.count(), reads, "{requests:?}");
+        drop((maintenance, others));
+        host.stop(ShutdownMode::Preserve).await;
+    }
 }
 
 /// The owner's open view holds the leaves and closures that such a fetch needs.

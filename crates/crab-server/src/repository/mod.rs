@@ -20,7 +20,7 @@ use std::{
     sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, OnceCell, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -34,6 +34,8 @@ pub(crate) const GIT_VIEW_LIMITS: crab_read::capsule_protocol::CapsuleReadLimits
 pub(crate) const BROWSE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 /// How long a fetch can use the refs that a client listed before it.
 const LISTED: Duration = Duration::from_secs(10);
+/// Refs of all repositories that wait for such a fetch. Each takes about 1 KiB.
+pub(crate) const LISTED_REFS: usize = 64 * 1024;
 /// Entries in the browser's first directory request, the only early-attributed page.
 pub(crate) const FIRST_PAGE_ENTRIES: usize = 100;
 
@@ -66,6 +68,7 @@ struct Listed {
     at: Instant,
     refs: Arc<RepositoryRefs>,
     capture: CapsuleRepositoryCapture,
+    _room: OwnedSemaphorePermit,
 }
 
 type LastListed = std::sync::Mutex<Option<Listed>>;
@@ -595,30 +598,41 @@ impl Repository {
         )
     }
 
-    pub(crate) async fn advertised_refs(&self) -> Result<Arc<RepositoryRefs>> {
+    pub(crate) async fn advertised_refs(&self, server: &Server) -> Result<Arc<RepositoryRefs>> {
         self.pending_advertisement
             .capture(Duration::ZERO, async {
                 let capture = self.capture(&self.layout).await?;
                 let view = capture.ref_view()?;
                 let refs = RepositoryRefs::from_maps(view.head(), view.refs(), view.peeled_refs())?;
                 let refs = Arc::new(refs);
-                self.keep_listed(capture, &refs);
+                self.keep_listed(server, capture, &refs);
                 Ok(refs)
             })
             .await
     }
 
     /// Keep these refs for the fetch that usually follows their list.
-    fn keep_listed(&self, capture: CapsuleRepositoryCapture, refs: &Arc<RepositoryRefs>) {
+    fn keep_listed(
+        &self,
+        server: &Server,
+        capture: CapsuleRepositoryCapture,
+        refs: &Arc<RepositoryRefs>,
+    ) {
         if self.push_log.is_open() {
             // Its view needs no requests and has the latest pushes.
             return;
         }
+        let count = u32::try_from(refs.entries.len()).unwrap_or(u32::MAX);
+        let Ok(room) = Arc::clone(&server.listed_refs).try_acquire_many_owned(count) else {
+            // The fetch reads them again.
+            return;
+        };
         let at = Instant::now();
         *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Listed {
             at,
             refs: Arc::clone(refs),
             capture,
+            _room: room,
         });
         let listed = Arc::downgrade(&self.listed);
         tokio::spawn(async move {

@@ -385,7 +385,7 @@ pub(crate) async fn upload_pack_read(
             let refs = match &pinned_import {
                 Some((_, repository)) => repository.refs(),
                 None => {
-                    current = entry.advertised_refs().await?;
+                    current = entry.advertised_refs(&server).await?;
                     &current
                 }
             };

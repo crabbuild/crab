@@ -68,10 +68,10 @@ async fn git_discovery_reads_only_the_root_and_visible_head() {
     .await;
     reads.store(0, Ordering::Relaxed);
     let (first, second, third, fourth) = tokio::join!(
-        repo.advertised_refs(),
-        repo.advertised_refs(),
-        repo.advertised_refs(),
-        repo.advertised_refs(),
+        repo.advertised_refs(&server),
+        repo.advertised_refs(&server),
+        repo.advertised_refs(&server),
+        repo.advertised_refs(&server),
     );
     for refs in [first, second, third, fourth] {
         assert_eq!(refs.unwrap().head.as_ref().unwrap().target.to_string(), old);

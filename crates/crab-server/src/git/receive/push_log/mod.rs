@@ -89,6 +89,9 @@ const QUICK_PREPARATION: Duration = Duration::from_millis(500);
 /// Git reads within `IDLE` that open a session. One clone makes two of them.
 const FREQUENT_READS: usize = 3;
 /// Longest time between listing refs and asking for their commits.
+/// How long listings and reads open no session after one of them failed to. A push still
+/// tries to.
+const EARLY_PAUSE: Duration = Duration::from_secs(10);
 const LISTED: Duration = Duration::from_secs(30);
 /// Views that stay for clients in between. Each one names every ref.
 const LISTED_VIEWS: usize = 16;
@@ -137,6 +140,8 @@ pub(crate) struct PushLog {
     /// Times of the latest Git reads, oldest first.
     reads: Mutex<[Option<Instant>; FREQUENT_READS]>,
     /// What pushes took away within [`LISTED`], oldest first.
+    /// Held while a listing or a read opens a session. Tells when that failed last.
+    early: Arc<tokio::sync::Mutex<Option<Instant>>>,
     replaced: Mutex<VecDeque<Replaced>>,
 }
 
@@ -497,6 +502,7 @@ impl PushLog {
             lfs_locks: RwLock::default(),
             reads: Mutex::default(),
             replaced: Mutex::default(),
+            early: Arc::default(),
         })
     }
 
@@ -615,19 +621,30 @@ impl PushLog {
         push: bool,
     ) {
         let (log, repo) = (Arc::clone(self), Arc::clone(repo));
+        // Every listing can ask for an opening. All but one would only wait for the
+        // first, and each would repeat its requests if it fails.
+        let Ok(mut failed) = Arc::clone(&self.early).try_lock_owned() else {
+            return;
+        };
+        if failed.is_some_and(|at| at.elapsed() < EARLY_PAUSE) {
+            return;
+        }
         let opener = Arc::clone(server);
         server.receives.spawn(async move {
             let opened = async {
-                if log.open(&opener, &repo, epoch).await? && push {
+                let opened = log.open(&opener, &repo, epoch).await?;
+                if opened && push {
                     // The push checks the paths that it changes against these.
                     drop(log.lfs_locks(&repo, epoch, &opener.cancellation).await?);
                 }
-                Ok::<_, ReceiveError>(())
+                Ok::<_, ReceiveError>(opened)
             };
-            if let Err(error) = opened.await {
+            let opened = opened.await;
+            if let Err(error) = &opened {
                 tracing::debug!(repository = %repo.id, %error, "Git push log stayed closed");
             }
         });
+            *failed = (!matches!(opened, Ok(true))).then(Instant::now);
     }
 
     /// Time of the latest Git read since the session was requested.

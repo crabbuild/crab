@@ -7,7 +7,7 @@ use crate::{
     git::{clones::Clones, receive::push_log::LeafMemory},
     git_import,
     repository::{
-        Repository,
+        LISTED_REFS, Repository,
         catalog::{RepositoryIndex, RepositorySet},
     },
     transfer_admission::{ProjectionAdmission, TransferAdmission},
@@ -115,6 +115,8 @@ pub(crate) struct Server {
     pub(crate) local_staging: crate::local_disk::LocalStaging,
     pub(crate) clones: Arc<Clones>,
     #[cfg(feature = "provider-cdn")]
+    /// Refs that stay in memory for the fetches after their listings.
+    pub(crate) listed_refs: Arc<Semaphore>,
     pub(crate) lfs_read_cache: Option<crab_cache_store::lfs::LfsPayloadCache>,
     pub(crate) content_retention: crab_coordination::read_retention_runtime::ReadRetentionSession,
     pub(crate) app_admission: Semaphore,
@@ -211,6 +213,7 @@ impl Server {
             lfs_transfers: None,
             xet_uploads: Default::default(),
             receives: tokio_util::task::TaskTracker::new(),
+            listed_refs: Arc::new(Semaphore::new(LISTED_REFS)),
             auth: None,
             s3: None,
             iceberg,
@@ -876,6 +879,7 @@ pub async fn serve(config: Config) -> Result<()> {
         )))
     });
     let mut s3_gateway_ended = false;
+        listed_refs: Arc::new(Semaphore::new(LISTED_REFS)),
     let mut s3: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;
     let mut s3_ended = false;
     let mut huggingface: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;

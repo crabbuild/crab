@@ -704,7 +704,7 @@ pub(crate) async fn advertise(
     {
         entry.push_log.expect_push(server, &entry, epoch);
     }
-    let advertised = entry.advertised_refs().await?;
+    let advertised = entry.advertised_refs(server).await?;
     let refs = Arc::unwrap_or_clone(advertised)
         .entries
         .into_iter()
