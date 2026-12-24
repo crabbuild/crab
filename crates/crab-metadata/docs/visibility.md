@@ -45,6 +45,26 @@ dictionaries are not materialized merely to account for unrelated additions.
 Both formats admit logical lookup output before allocation, including repeated
 OIDs that collapse to one authenticated page key.
 
+### Start from another ref's closure
+
+Evidence names the tip whose closure it changes. A new branch then stores only
+how it differs from the branch it starts from.
+
+| Evidence | `old_oid` | `borrows` |
+| --- | --- | --- |
+| Every object of the new closure | Old tip of the ref, if any | Absent |
+| Changes to the ref's own closure | Old tip of the ref | Absent |
+| Changes to another ref's closure | Tip of that ref | `true` |
+
+A closure belongs to its tip, so readers use the closure of exactly that tip,
+also after its ref has moved on. Another ref of the same push can supply it.
+
+Release v2.0.0-alpha.2 would start from any closure that contains the named tip.
+It refuses the unknown `borrows` field instead. Evidence without the field keeps
+the bytes of that release.
+
+### Read a checkpoint without control sections
+
 Footer-only checkpoints have control offset zero when both optional catalog and
 visibility sections are absent. The storage reader accepts that canonical range
 while retaining footer-hash, pointer identity, source and size validation.

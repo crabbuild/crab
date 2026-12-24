@@ -1002,14 +1002,10 @@ impl CapsuleControl {
         let names = edits.iter().map(|edit| edit.ref_name()).collect::<Vec<_>>();
         let headers = reader.headers(store, &names).await?;
         for (edit, header) in edits.iter().zip(&headers) {
-            let old = edit.expected_old();
             match (edit.new_oid(), header) {
                 (None, None) => {}
                 (Some(new), Some(header))
-                    if header.new_oid() == new
-                        && (old.is_none()
-                            || header.old_oid() == old
-                            || header.borrowed_base(old).is_some()) => {}
+                    if header.new_oid() == new && header.extends(edit.expected_old()) => {}
                 _ => return Err(corrupt("visibility evidence differs from its ref edit")),
             }
         }

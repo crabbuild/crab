@@ -44,7 +44,7 @@ pub struct GitVisibilityEdit {
     /// Schema version of this object.
     pub version: u32,
     /// Tip whose closure this evidence extends, if one exists. Another ref can
-    /// supply it, see [`Self::borrowed_base`].
+    /// supply it, see [`Self::borrows`].
     pub old_oid: Option<String>,
     /// Ref tip made visible by the update.
     pub new_oid: String,
@@ -54,37 +54,34 @@ pub struct GitVisibilityEdit {
     pub added: GitVisibilityObjects,
     /// Objects removed from the prior closure. Empty for replacement evidence.
     pub removed: GitVisibilityObjects,
+    /// Whether `old_oid` is exactly the tip of another ref, not the old tip of its
+    /// own: a new branch then records only how it differs from the branch it starts
+    /// from. A closure belongs to its tip, so it stays valid when that ref moves on.
+    ///
+    /// Release v2.0.0-alpha.2 takes any closure that contains `old_oid` as the base
+    /// of a new branch. This field makes it refuse the evidence instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub borrows: bool,
 }
 
-/// The tip whose closure evidence borrows, or `None` when it extends its own ref.
+/// Whether evidence that starts at `old_oid` fits an edit of `expected_old`.
 ///
-/// Evidence extends the closure of its old tip. That is the tip its ref had, or
-/// exactly the tip of another ref: a new branch then records only how it differs
-/// from the branch it starts from. A closure belongs to its tip, so it stays
-/// valid when the other ref moves on.
-pub(crate) fn borrowed_base<'a>(
-    expected_old: Option<&str>,
-    old_oid: Option<&'a str>,
-    replaces: bool,
-) -> Option<&'a str> {
-    old_oid.filter(|old| !replaces && expected_old != Some(*old))
+/// It extends the closure of its own ref, or else it has to say that it borrows.
+pub(crate) fn extends(expected_old: Option<&str>, old_oid: Option<&str>, borrows: bool) -> bool {
+    borrows != (old_oid == expected_old)
 }
 
 impl GitVisibilityEdit {
-    /// Return the tip whose closure this evidence borrows from another ref.
-    ///
-    /// `expected_old` is the tip that the ref edit replaces.
+    /// Return the tip of another ref whose closure this evidence extends.
     #[must_use]
-    pub fn borrowed_base(&self, expected_old: Option<&str>) -> Option<&str> {
-        borrowed_base(expected_old, self.old_oid.as_deref(), self.replaces)
+    pub fn borrowed_base(&self) -> Option<&str> {
+        self.old_oid.as_deref().filter(|_| self.borrows)
     }
 
     /// Whether this evidence names a closure that an edit of `expected_old` can extend.
     #[must_use]
     pub fn extends(&self, expected_old: Option<&str>) -> bool {
-        expected_old.is_none()
-            || self.old_oid.as_deref() == expected_old
-            || self.borrowed_base(expected_old).is_some()
+        extends(expected_old, self.old_oid.as_deref(), self.borrows)
     }
 
     /// Build normalized evidence from complete old and new closures.
@@ -102,6 +99,7 @@ impl GitVisibilityEdit {
             replaces: false,
             added: new.difference(old).cloned().collect::<Vec<_>>().into(),
             removed: old.difference(new).cloned().collect::<Vec<_>>().into(),
+            borrows: false,
         }
     }
 
@@ -124,6 +122,7 @@ impl GitVisibilityEdit {
             replaces: false,
             added: added.into(),
             removed: removed.into(),
+            borrows: false,
         }
     }
 
@@ -149,6 +148,7 @@ impl GitVisibilityEdit {
             replaces: true,
             added: added.into(),
             removed: Vec::new().into(),
+            borrows: false,
         }
     }
 
@@ -161,6 +161,9 @@ impl GitVisibilityEdit {
             validate_oid(old_oid)?;
         }
         validate_oid(&self.new_oid)?;
+        if self.borrows && (self.replaces || self.old_oid.is_none()) {
+            return Err(corrupt("visibility edit borrows no closure"));
+        }
         if self.replaces && !self.removed.is_empty() {
             return Err(corrupt(
                 "replacement visibility edit cannot contain removed objects",

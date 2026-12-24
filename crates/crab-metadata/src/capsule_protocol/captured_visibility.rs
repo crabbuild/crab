@@ -1,12 +1,13 @@
 //! Captured visibility closure layers; physical presence never grants membership.
 use super::pointer::paged::MAX_CATALOG_BYTES;
 use crate::capsule_protocol::{
-    CapsuleControl, CapsuleRefEdit, CapsuleTransaction, CapsuleVisibilityDelta,
-    CapsuleVisibilityReader, LayeredVisibilityReader, RecordedStep, VisibilityChange,
-    VisibilityEditHeader,
+    CapsuleControl, CapsuleTransaction, CapsuleVisibilityDelta, CapsuleVisibilityReader,
+    LayeredVisibilityReader, RecordedStep, VisibilityChange, VisibilityEditHeader,
 };
 use crate::error::{MetadataError, Result};
-use crate::git_visibility::{GitVisibilityIndex, GitVisibilityOid, decode_oid, encode_oid};
+use crate::git_visibility::{
+    GitVisibilityEdit, GitVisibilityIndex, GitVisibilityOid, decode_oid, encode_oid,
+};
 use crate::pages::PageWork;
 use crab_storage::Store;
 use futures_util::StreamExt;
@@ -108,10 +109,7 @@ impl VisibilityReconciliation {
         };
         let mut tips = BTreeSet::new();
         for control in controls {
-            tips.extend(borrowed_tips(
-                control.transaction(),
-                control.visibility_delta()?,
-            )?);
+            tips.extend(borrowed_tips(control.visibility_delta()?)?);
         }
         index.keep_bases(tips, refs)
     }
@@ -1037,16 +1035,12 @@ impl CapturedVisibility {
     }
 
     /// Order the edits of one transaction, see [`evidence_order`].
-    fn order(
-        &self,
-        edits: &[CapsuleRefEdit],
-        headers: &[Option<VisibilityEditHeader>],
-    ) -> Result<Option<Vec<usize>>> {
-        let links = edits.iter().zip(headers).map(|(edit, header)| {
+    fn order(&self, headers: &[Option<VisibilityEditHeader>]) -> Result<Option<Vec<usize>>> {
+        let links = headers.iter().map(|header| {
             let new = header.as_ref().map(VisibilityEditHeader::new_oid);
             let borrowed = header
                 .as_ref()
-                .and_then(|header| header.borrowed_base(edit.expected_old()));
+                .and_then(VisibilityEditHeader::borrowed_base);
             EvidenceLink::new(new, borrowed, |tip| self.known(tip).is_some())
         });
         Ok(evidence_order(&links.collect::<Result<Vec<_>>>()?))
@@ -1079,7 +1073,7 @@ impl CapturedVisibility {
         }) {
             return Ok(false);
         }
-        Ok(self.order(edits, &headers)?.is_some())
+        Ok(self.order(&headers)?.is_some())
     }
 
     /// Apply one authenticated control without widening to mutable ref state.
@@ -1096,7 +1090,7 @@ impl CapturedVisibility {
         };
         let reader = retained.tip_scan();
         let edits = control.transaction().edits();
-        let order = self.order(edits, &headers)?.ok_or_else(|| {
+        let order = self.order(&headers)?.ok_or_else(|| {
             corrupt_path(
                 "capsule Git visibility",
                 "visibility edit borrows a closure that nothing supplies",
@@ -1163,7 +1157,7 @@ impl CapturedVisibility {
                 self.refs.remove(edit.ref_name());
                 continue;
             };
-            let parent = match header.borrowed_base(edit.expected_old()) {
+            let parent = match header.borrowed_base() {
                 Some(tip) => self.known(&decode_oid(tip)?),
                 None => self.refs.get(edit.ref_name()).copied(),
             };
@@ -1363,26 +1357,17 @@ fn index_order(
     let evidence = delta.map(CapsuleVisibilityDelta::edits);
     let links = transaction.edits().iter().map(|edit| {
         let evidence = evidence.and_then(|rows| rows.get(edit.ref_name()));
-        let borrowed = evidence.and_then(|row| row.borrowed_base(edit.expected_old()));
+        let borrowed = evidence.and_then(GitVisibilityEdit::borrowed_base);
         EvidenceLink::new(edit.new_oid(), borrowed, |tip| index.has_base(tip))
     });
     Ok(evidence_order(&links.collect::<Result<Vec<_>>>()?))
 }
 
 /// List the tips whose closures the evidence of one transaction borrows.
-pub fn borrowed_tips(
-    transaction: &CapsuleTransaction,
-    delta: Option<&CapsuleVisibilityDelta>,
-) -> Result<Vec<GitVisibilityOid>> {
-    let evidence = delta.map(CapsuleVisibilityDelta::edits);
-    transaction
-        .edits()
-        .iter()
-        .filter_map(|edit| {
-            let evidence = evidence?.get(edit.ref_name())?;
-            evidence.borrowed_base(edit.expected_old()).map(decode_oid)
-        })
-        .collect()
+pub fn borrowed_tips(delta: Option<&CapsuleVisibilityDelta>) -> Result<Vec<GitVisibilityOid>> {
+    let edits = delta.into_iter().flat_map(|delta| delta.edits().values());
+    let bases = edits.filter_map(GitVisibilityEdit::borrowed_base);
+    bases.map(decode_oid).collect()
 }
 
 /// Validate publication evidence and check its prior ref dependencies.
@@ -1519,7 +1504,7 @@ pub fn apply_transaction_visibility_index(
             ));
         }
         let name = edit.ref_name().to_owned();
-        if visibility.borrowed_base(edit.expected_old()).is_some() {
+        if visibility.borrows {
             index.apply_borrowed_ref_edit(name, visibility)?;
         } else {
             index.apply_ref_edit(name, visibility)?;

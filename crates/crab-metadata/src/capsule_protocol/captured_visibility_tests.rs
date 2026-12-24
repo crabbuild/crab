@@ -18,6 +18,14 @@ fn object(value: u8) -> [u8; 20] {
     oid
 }
 
+/// Say whether evidence for an edit of `expected` borrows, as a planner does.
+fn planned(expected: Option<&str>, edit: GitVisibilityEdit) -> GitVisibilityEdit {
+    GitVisibilityEdit {
+        borrows: edit.old_oid.is_some() && edit.old_oid.as_deref() != expected,
+        ..edit
+    }
+}
+
 async fn control(
     layout: &StoreLayout<Store>,
     name: &str,
@@ -48,7 +56,7 @@ async fn control_set(
     let delta = CapsuleVisibilityDelta::new(
         edits
             .into_iter()
-            .map(|(name, (_, edit))| (name, edit))
+            .map(|(name, (expected, edit))| (name, planned(expected.map(hex).as_deref(), edit)))
             .collect(),
     )
     .unwrap();
@@ -209,6 +217,7 @@ async fn check_paged_replacement_reads(shared: bool) {
                 )
                 .unwrap(),
                 removed: GitVisibilityObjects::from_shared_ordinals(dictionary, vec![]).unwrap(),
+                borrows: false,
             }
         } else {
             GitVisibilityEdit::from_replacement_objects(None, hex(reference), objects)
@@ -524,6 +533,7 @@ fn shared_edit(
         replaces,
         added: set(added),
         removed: set(removed),
+        borrows: false,
     }
 }
 
@@ -1069,7 +1079,7 @@ async fn publish_changes(
     .unwrap();
     let edits = changes
         .into_iter()
-        .filter_map(|(name, _, edit)| edit.map(|edit| (name, edit)))
+        .filter_map(|(name, expected, edit)| Some((name, planned(expected.as_deref(), edit?))))
         .collect::<BTreeMap<_, _>>();
     let sections = if edits.is_empty() {
         Vec::new()

@@ -1247,9 +1247,14 @@ Keep the whole storage root, which also holds the Cells.
 #### Upgrade all nodes at once
 
 Stop every older node before the first new one starts, as the Helm chart does.
-Older nodes know nothing of the log, and cannot read a ref head whose run holds
-several pushes. New nodes read everything that older ones wrote. There is no way
-back once a push has been logged.
+Update other programs that open the storage root directly as well, such as the
+S3 gateway and the CLI. New versions read everything that older ones wrote.
+
+There is no way back once a push has been logged. Older nodes know nothing of
+the log. Older versions also refuse a ref head whose run holds several pushes,
+and [evidence that starts from another branch](../crab-metadata/docs/visibility.md#start-from-another-refs-closure).
+To return to one, restore the whole storage root from
+[before the upgrade](deploy/operations.md#replace-a-version-or-restore-a-deployment).
 
 ### Acquire resources in one order
 

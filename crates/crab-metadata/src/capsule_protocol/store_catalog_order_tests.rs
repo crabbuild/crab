@@ -131,7 +131,15 @@ async fn borrowing_fixture() -> BorrowingFixture {
     for t in [&original, &borrowed, &earlier] {
         let id = t.id().unwrap();
         let edit = if id == borrowed_id {
-            GitVisibilityEdit::from_delta_objects(Some(tip.clone()), tip.clone(), vec![], vec![])
+            GitVisibilityEdit {
+                borrows: true,
+                ..GitVisibilityEdit::from_delta_objects(
+                    Some(tip.clone()),
+                    tip.clone(),
+                    vec![],
+                    vec![],
+                )
+            }
         } else {
             GitVisibilityEdit::from_replacement_objects(None, tip.clone(), vec![tip.clone()])
         };

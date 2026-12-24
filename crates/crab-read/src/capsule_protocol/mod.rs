@@ -2074,12 +2074,8 @@ impl CapsuleRepositoryView {
             let mut transactions = Vec::new();
             let mut borrowed = BTreeSet::new();
             for capsule in &self.capsules {
-                let transaction = capsule.transaction()?;
-                borrowed.extend(borrowed_tips(
-                    &transaction,
-                    capsule.visibility_delta()?.as_ref(),
-                )?);
-                transactions.push(transaction);
+                borrowed.extend(borrowed_tips(capsule.visibility_delta()?.as_ref())?);
+                transactions.push(capsule.transaction()?);
             }
             let controls = match &self.metadata_layout {
                 // A control keeps the evidence that it read, so reading all of it
@@ -2096,10 +2092,7 @@ impl CapsuleRepositoryView {
                 None => self.capsule_controls.clone(),
             };
             for control in &controls {
-                borrowed.extend(borrowed_tips(
-                    control.transaction(),
-                    control.visibility_delta()?,
-                )?);
+                borrowed.extend(borrowed_tips(control.visibility_delta()?)?);
             }
             let transactions = transactions
                 .iter()
@@ -2197,7 +2190,7 @@ impl CapsuleRepositoryView {
         transaction: &crab_metadata::capsule_protocol::CapsuleTransaction,
         delta: Option<&crab_metadata::capsule_protocol::CapsuleVisibilityDelta>,
     ) -> Result<()> {
-        let borrowed = borrowed_tips(transaction, delta)?;
+        let borrowed = borrowed_tips(delta)?;
         index.keep_bases(borrowed.into_iter().collect(), &self.refs)?;
         let is_ready = visibility_is_ready(transaction, delta, &self.refs, index);
         if !is_ready.map_err(metadata_control_error)? {
@@ -6028,7 +6021,7 @@ fn order_ref_capsules(
     let mut borrowed = BTreeSet::new();
     for capsule in pending.values() {
         let delta = capsule.visibility_delta()?;
-        borrowed.extend(borrowed_tips(&capsule.transaction()?, delta.as_ref())?);
+        borrowed.extend(borrowed_tips(delta.as_ref())?);
     }
     visibility.keep_bases(borrowed, &refs)?;
     let tracked = pending

@@ -291,6 +291,7 @@ fn initial_shared_capture_binds_identity_after_structural_admission() {
             replaces: false,
             added,
             removed: Default::default(),
+            borrows: false,
         },
     )]);
     let mut index = GitVisibilityIndex::new(0, "", "0".repeat(64), BTreeMap::new()).unwrap();
@@ -331,6 +332,7 @@ fn initial_shared_refs_preserve_exact_membership_and_reject_uncovered_retention(
             replaces: false,
             added: first,
             removed: Default::default(),
+            borrows: false,
         },
     )]);
     let empty =
@@ -347,6 +349,7 @@ fn initial_shared_refs_preserve_exact_membership_and_reject_uncovered_retention(
             replaces: true,
             added: last,
             removed: Default::default(),
+            borrows: false,
         },
     );
     let mut expected = empty.clone();
@@ -516,12 +519,15 @@ fn new_ref_delta_can_reuse_an_existing_base_closure() {
         )]),
     )
     .expect("valid base visibility index");
-    let edit = GitVisibilityEdit::from_delta_objects(
-        Some(base_oid.clone()),
-        new_oid.clone(),
-        vec![new_oid.clone()],
-        Vec::new(),
-    );
+    let edit = GitVisibilityEdit {
+        borrows: true,
+        ..GitVisibilityEdit::from_delta_objects(
+            Some(base_oid.clone()),
+            new_oid.clone(),
+            vec![new_oid.clone()],
+            Vec::new(),
+        )
+    };
 
     index
         .keep_bases(
@@ -539,6 +545,45 @@ fn new_ref_delta_can_reuse_an_existing_base_closure() {
             .expect("feature closure"),
         vec!["a".repeat(40), "b".repeat(40), "c".repeat(40)]
     );
+}
+
+#[test]
+fn evidence_extends_its_own_ref_or_says_that_it_borrows() {
+    let own = "1".repeat(40);
+    let edit = |base: Option<&str>, borrows| GitVisibilityEdit {
+        borrows,
+        ..GitVisibilityEdit::from_delta_objects(
+            base.map(str::to_owned),
+            "3".repeat(40),
+            vec!["3".repeat(40)],
+            Vec::new(),
+        )
+    };
+    let other = "2".repeat(40);
+    for (expected, base, borrows, extends) in [
+        (None, None, false, true),
+        (None, Some(&*other), true, true),
+        (None, Some(&*other), false, false),
+        (Some(&*own), Some(&*own), false, true),
+        (Some(&*own), Some(&*own), true, false),
+        (Some(&*own), Some(&*other), true, true),
+        (Some(&*own), Some(&*other), false, false),
+        (Some(&*own), None, false, false),
+    ] {
+        let edit = edit(base, borrows);
+        assert_eq!(edit.extends(expected), extends, "{expected:?} {edit:?}");
+        assert!(edit.validate().is_ok());
+    }
+    let complete = GitVisibilityEdit::from_replacement_objects(Some(other), own.clone(), vec![own]);
+    for refused in [
+        edit(None, true),
+        GitVisibilityEdit {
+            borrows: true,
+            ..complete
+        },
+    ] {
+        assert!(refused.validate().is_err(), "{refused:?}");
+    }
 }
 
 #[test]

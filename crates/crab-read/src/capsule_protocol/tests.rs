@@ -1334,6 +1334,7 @@ fn transition_hints_retain_authenticated_memberships_without_expansion() {
                             replaces: false,
                             added: added.clone(),
                             removed: Default::default(),
+                            borrows: false,
                         },
                     )
                 })
@@ -2565,12 +2566,15 @@ fn ref_capsules_wait_for_cross_ref_visibility_dependencies() {
     .unwrap();
     let branch_visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
         "refs/heads/feature".to_owned(),
-        GitVisibilityEdit::from_delta_objects(
-            Some(new_tip.clone()),
-            new_tip.clone(),
-            Vec::new(),
-            Vec::new(),
-        ),
+        GitVisibilityEdit {
+            borrows: true,
+            ..GitVisibilityEdit::from_delta_objects(
+                Some(new_tip.clone()),
+                new_tip.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+        },
     )]))
     .unwrap();
     let branch = Capsule::build(
@@ -2632,12 +2636,15 @@ fn full_ref_ordering_keeps_the_exact_tip_of_a_deleted_ref() {
             "refs/heads/borrow",
             None,
             Some(tip.clone()),
-            Some(GitVisibilityEdit::from_delta_objects(
-                Some(tip.clone()),
-                tip.clone(),
-                Vec::new(),
-                Vec::new(),
-            )),
+            Some(GitVisibilityEdit {
+                borrows: true,
+                ..GitVisibilityEdit::from_delta_objects(
+                    Some(tip.clone()),
+                    tip.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }),
         ),
         (
             "z-source",

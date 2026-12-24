@@ -119,6 +119,11 @@ native or LFS payloads never become ordinary content.
 | Transactions, ref heads, history, admission and visibility | 1 | 1 |
 | Browse readiness, retention, path-state and paged graphs | 1 | 1 |
 
+Crab Server's push log writes three things that release v2.0.0-alpha.2 refuses,
+under the same version numbers: a run of several publications in a ref head, a
+head above 4 KiB, and evidence that [borrows a closure](visibility.md#start-from-another-refs-closure).
+Everything that this release wrote stays readable.
+
 Mixed old checkpoints and new deltas retain native closure and literal evidence.
 Old readers refuse root version 2. Unknown versions, relabeled data and
 malformed or noncanonical layouts fail closed. Protocol v2, the `v2/` namespace

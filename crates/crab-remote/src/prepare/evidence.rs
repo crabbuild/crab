@@ -371,12 +371,15 @@ impl Source<'_> {
                 closure,
             });
         };
-        let edit = GitVisibilityEdit::from_delta_objects(
-            Some(base.tip.to_string()),
-            tip.new.to_string(),
-            hex(&changes.gained),
-            hex(&changes.lost),
-        );
+        let edit = GitVisibilityEdit {
+            borrows: tip.update.old != Some(base.tip),
+            ..GitVisibilityEdit::from_delta_objects(
+                Some(base.tip.to_string()),
+                tip.new.to_string(),
+                hex(&changes.gained),
+                hex(&changes.lost),
+            )
+        };
         Ok(Described {
             edit,
             lender,

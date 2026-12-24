@@ -109,6 +109,7 @@ fn retained_git_repository_shared_codec_round_trip() {
             replaces: true,
             added,
             removed: GitVisibilityObjects::default(),
+            borrows: false,
         };
         assert!(edits.insert(name, edit).is_none());
     }
