@@ -545,6 +545,8 @@ Runtime outputs remain unknown until their producer settles.
   The planner checks step references against earlier step IDs.
 - A skipped prerequisite skips its dependents by default, even with
   `if: true`. An explicit status call overrides the implicit `success()`.
+  `success()` and `failure()` cover every job before this one, not only those
+  in `needs`, so a failure or a skip reaches the end of a chain of jobs.
   For example, `always() && needs.build.result == 'skipped'` queues a
   report when its only prerequisite was skipped. A pending dependency
   still blocks the report. When a replacement cancels the last remaining

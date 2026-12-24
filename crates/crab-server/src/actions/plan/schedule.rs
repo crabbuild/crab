@@ -1,5 +1,8 @@
 //! Evaluate dependency groups in topological order, children before callers.
-use super::{Check, Fields, Plan, Value, condition::Context};
+use super::{
+    Check, Fields, Plan, Value,
+    condition::{Context, Need},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -158,25 +161,49 @@ impl Plan {
                 _ => "cancelled",
             };
         }
+        // The results of all jobs before a group, by the first job of the group.
+        let mut before = vec![BTreeSet::new(); self.jobs.len()];
         for group in &self.groups {
             let mut needs = Vec::new();
             let mut settled = Vec::new();
+            let mut reached = BTreeSet::new();
             for (name, range) in &group.needs {
                 needs.push(name.as_str());
                 let jobs = states
                     .get(range.clone())
                     .ok_or("invalid prerequisite range")?;
-                if !jobs.iter().any(|s| matches!(*s, "blocked" | "queued")) {
-                    let status = ["failure", "cancelled", "success", "skipped"]
-                        .into_iter()
-                        .find(|s| jobs.contains(s))
-                        .ok_or("missing prerequisite result")?;
-                    let mut values = Fields::new();
-                    for i in range.clone() {
-                        values.extend(outputs[i].clone());
-                    }
-                    settled.push((name.as_str(), status, values));
+                let result = [
+                    "queued",
+                    "blocked",
+                    "failure",
+                    "cancelled",
+                    "success",
+                    "skipped",
+                ]
+                .into_iter()
+                .find(|s| jobs.contains(s))
+                .ok_or("missing prerequisite result")?;
+                let mut chain = before[range.start].clone();
+                chain.insert(result);
+                reached.extend(&chain);
+                // A constant condition skips a job while others before it run.
+                if chain.iter().any(|s| matches!(*s, "queued" | "blocked")) {
+                    continue;
                 }
+                let mut values = Fields::new();
+                for i in range.clone() {
+                    values.extend(outputs[i].clone());
+                }
+                settled.push(Need {
+                    name,
+                    result,
+                    chain,
+                    outputs: values,
+                });
+            }
+            let first = group.legs.first().map(|leg| leg.start);
+            if let Some(results) = first.and_then(|i| before.get_mut(i)) {
+                *results = reached;
             }
             let scope = Context {
                 inputs: self

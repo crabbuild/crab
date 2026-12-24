@@ -10,11 +10,20 @@ pub(super) struct Context<'a> {
     pub inputs: &'a Fields,
     pub github: &'a Fields,
     pub needs: &'a [&'a str],
-    pub settled: &'a [(&'a str, &'a str, Fields)],
+    pub settled: &'a [Need<'a>],
     pub runtime: Option<&'a super::Observation>,
     pub matrix: Option<&'a Fields>,
     pub strategy: Option<&'a Fields>,
     pub step: Option<&'a BTreeSet<String>>,
+}
+
+/// A dependency that ended, as did every job before it.
+pub(super) struct Need<'a> {
+    pub name: &'a str,
+    pub result: &'static str,
+    /// The result of this job and of every job before it.
+    pub chain: BTreeSet<&'static str>,
+    pub outputs: Fields,
 }
 
 type Operand = Option<Value>;
@@ -88,7 +97,7 @@ impl Context<'_> {
             let unsuccessful = if self.step.is_some() {
                 self.runtime.is_some_and(|r| r.failed)
             } else {
-                self.settled.iter().any(|(_, state, _)| *state != "success")
+                !self.succeeded()
             };
             if !saw_status && unsuccessful {
                 Some(false)
@@ -192,6 +201,12 @@ impl Context<'_> {
         })
     }
 
+    // A failed or skipped job also skips the end of a chain of jobs.
+    fn succeeded(&self) -> bool {
+        let mut results = self.settled.iter().flat_map(|need| &need.chain);
+        results.all(|result| *result == "success")
+    }
+
     fn lookup(&self, token: &str) -> Check<Operand> {
         if let Some(name) = token.strip_prefix("github.") {
             return github(self.github, name);
@@ -201,7 +216,7 @@ impl Context<'_> {
                 Value::Array(
                     self.settled
                         .iter()
-                        .map(|(_, state, _)| Value::from(*state))
+                        .map(|need| Value::from(need.result))
                         .collect(),
                 )
             }));
@@ -244,8 +259,8 @@ impl Context<'_> {
                 return Ok(self
                     .settled
                     .iter()
-                    .find(|(v, _, _)| v.eq_ignore_ascii_case(key))
-                    .map(|(_, status, _)| Value::from(*status)));
+                    .find(|need| need.name.eq_ignore_ascii_case(key))
+                    .map(|need| Value::from(need.result)));
             }
             (Some("steps"), Some("outcome" | "conclusion"))
                 if self.step.is_some_and(|ids| ids.contains(key)) && parts.next().is_none() =>
@@ -268,9 +283,9 @@ impl Context<'_> {
                     return Ok(self
                         .settled
                         .iter()
-                        .find(|(name, _, _)| name.eq_ignore_ascii_case(key))
-                        .map(|(_, _, values)| {
-                            values
+                        .find(|need| need.name.eq_ignore_ascii_case(key))
+                        .map(|need| {
+                            need.outputs
                                 .get(output)
                                 .cloned()
                                 .unwrap_or_else(|| Value::from(""))
@@ -520,9 +535,10 @@ impl<'a> Evaluation<'a> {
                     if self.context.needs.len() != self.context.settled.len() {
                         return Ok(None);
                     }
+                    let settled = self.context.settled;
                     return Ok(Some(Value::Bool(match call.func {
-                        Success => self.context.settled.iter().all(|(_, s, _)| *s == "success"),
-                        Failure => self.context.settled.iter().any(|(_, s, _)| *s == "failure"),
+                        Success => self.context.succeeded(),
+                        Failure => settled.iter().any(|need| need.chain.contains("failure")),
                         // A replaced leg does not cancel its entire workflow.
                         _ => false,
                     })));

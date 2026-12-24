@@ -1098,6 +1098,68 @@ jobs:
 }
 
 #[test]
+fn a_failure_or_a_skip_reaches_every_job_after_it() {
+    let source = r#"on: workflow_dispatch
+jobs:
+  build: {runs-on: ubuntu-latest, steps: [{run: echo build}]}
+  publish: {needs: build, if: CONDITION, runs-on: ubuntu-latest, steps: [{run: echo publish}]}
+  cleanup: {needs: publish, if: failure(), runs-on: ubuntu-latest, steps: [{run: echo cleanup}]}
+  report: {needs: publish, if: always(), runs-on: ubuntu-latest, steps: [{run: echo report}]}
+  after: {needs: report, runs-on: ubuntu-latest, steps: [{run: echo after}]}
+"#;
+    let names = ["build", "publish", "cleanup", "report", "after"];
+    let check = |condition: &str, ended: &[(&str, bool)], expected: [&str; 5]| {
+        let plan = fixture(&source.replace("CONDITION", condition)).unwrap();
+        let find = |name: &str| {
+            let id = format!("{name}[0]");
+            plan.jobs.iter().position(|job| job.id == id).unwrap()
+        };
+        let changes = ended.iter().map(|&(name, failed)| {
+            let outcome = Outcome {
+                failed,
+                ..Default::default()
+            };
+            (find(name), Change::Completed(outcome))
+        });
+        let states = plan.schedule(&changes.collect()).unwrap();
+        let states = names.map(|name| states[find(name)]);
+        assert_eq!(states, expected, "{condition} {ended:?}");
+    };
+    let (failed, passed) = (("build", true), ("build", false));
+    check(
+        "success()",
+        &[failed],
+        ["failure", "skipped", "queued", "queued", "blocked"],
+    );
+    check(
+        "success()",
+        &[failed, ("cleanup", false), ("report", false)],
+        ["failure", "skipped", "success", "success", "skipped"],
+    );
+    check(
+        "success()",
+        &[passed, ("publish", false)],
+        ["success", "success", "skipped", "queued", "blocked"],
+    );
+    // A constant condition skips a job before the job in front of it ends.
+    check(
+        "false",
+        &[],
+        ["queued", "skipped", "blocked", "blocked", "blocked"],
+    );
+    check(
+        "false",
+        &[failed],
+        ["failure", "skipped", "queued", "queued", "blocked"],
+    );
+    check(
+        "false",
+        &[passed, ("report", false)],
+        ["success", "skipped", "skipped", "success", "skipped"],
+    );
+}
+
+#[test]
 fn failed_job_retry_includes_transitive_cleanup_and_keeps_matrix_provenance() {
     let plan = fixture(
         r#"on: workflow_dispatch
