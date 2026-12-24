@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, HashMap},
     io::BufRead,
     path::PathBuf,
@@ -26,7 +27,7 @@ use crab_metadata::{
     },
     git_visibility::GitVisibilityEdit,
 };
-use crab_remote_git::{OperationContext, OperationKind, RemoteGitRepository};
+use crab_remote_git::{OperationContext, OperationKind, RemoteGitRepository, RepositoryRefs};
 use gix_hash::ObjectId;
 use gix_object::Kind;
 use tokio::io::AsyncReadExt;
@@ -1029,6 +1030,9 @@ struct Source<'a> {
     base: &'a BTreeMap<String, ObjectId>,
     /// One ref for each tip.
     tips: HashMap<ObjectId, &'a str>,
+    refs: &'a RepositoryRefs,
+    /// One annotated tag for each object beneath one, once a walk needs them.
+    tagged: OnceCell<HashMap<ObjectId, &'a str>>,
     /// Refs that most likely reach what this push builds on.
     likely: Vec<&'a str>,
     /// Whether a ref reaches each object that was asked about.
@@ -1443,6 +1447,7 @@ async fn with_source<T: Send + 'static>(
         Err(error) => return operation.finish(Err(error)).await.map_err(Error::from),
     };
     let handle = tokio::runtime::Handle::current();
+    let repository = repository.clone();
     let cancel = cancel.clone();
     let flag = Arc::new(AtomicBool::new(false));
     let watched = cancel.clone();
@@ -1476,6 +1481,8 @@ async fn with_source<T: Send + 'static>(
             missed_recalls: 0,
             base: &base,
             tips,
+            refs: repository.refs(),
+            tagged: OnceCell::new(),
             likely: likely.iter().map(String::as_str).collect(),
             visible: HashMap::new(),
             priors: Vec::new(),

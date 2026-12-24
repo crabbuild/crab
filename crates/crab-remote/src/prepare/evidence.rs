@@ -182,16 +182,23 @@ impl Source<'_> {
         self.pushed.insert(tip.new, known);
         // The next tag descends from the commit of this one, not from this tag. Yet
         // evidence can name only the tag, because no ref points at the commit.
-        if let Some(Peeled {
-            tags,
-            commit: Some((commit, _)),
-        }) = &tip.peeled
-            && !self.pushed.contains_key(commit)
+        if let Some(peeled) = &tip.peeled
+            && let Some((commit, _)) = peeled.commit
+            && !self.pushed.contains_key(&commit)
         {
-            let mut tags = raw(tags)?;
+            self.plan_beneath(known, peeled)?;
+            self.pushed.insert(commit, known);
+        }
+        Ok(())
+    }
+
+    /// Know the closure of the commit beneath a tag: what the tag reaches, less all tags.
+    fn plan_beneath(&mut self, tag: Known, peeled: &Peeled) -> Result<()> {
+        if let Some((commit, _)) = peeled.commit {
+            let mut tags = raw(&peeled.tags)?;
             tags.sort_unstable();
-            proof.plan(raw_oid(commit)?, Some(known.closure), Vec::new(), tags);
-            self.pushed.insert(*commit, known);
+            let proof = Arc::make_mut(&mut self.proof);
+            proof.plan(raw_oid(&commit)?, Some(tag.closure), Vec::new(), tags);
         }
         Ok(())
     }
@@ -222,6 +229,7 @@ impl Source<'_> {
         let mut passed = BTreeSet::new();
         let mut may_recall = true;
         loop {
+            self.learn_tagged(received, &open, limits)?;
             found.extend(self.known_among(&open));
             self.drop_reached(&found, &mut open)?;
             if open.is_empty() || passed.len() > PASSED_COMMITS {
@@ -250,6 +258,42 @@ impl Source<'_> {
             self.recorded.insert(ObjectId::Sha1(tip), closure);
             self.learned += 1;
         }
+    }
+
+    /// Learn what the commits among `oids` reach that annotated tags name. Branches
+    /// often start at a release, and no ref points at the commit of an annotated tag.
+    fn learn_tagged<R: Received>(
+        &mut self,
+        received: &mut ReceivedGraph<'_, R>,
+        oids: &BTreeSet<ObjectId>,
+        limits: GraphLimits,
+    ) -> Result<()> {
+        for oid in oids {
+            if self.recorded.contains_key(oid) {
+                continue;
+            }
+            let Some(tag) = self.tag_of(oid) else {
+                continue;
+            };
+            let cancel = self.reads.cancel;
+            let peeled = received.peel(tag.tip, self, limits, || cancel.is_cancelled())?;
+            // Only the tag itself proves which commit it names.
+            if peeled.commit.is_some_and(|(commit, _)| commit == *oid) {
+                self.plan_beneath(tag, &peeled)?;
+                self.learn_tips();
+            }
+        }
+        Ok(())
+    }
+
+    /// An annotated tag that names `oid`, as the refs tell it.
+    fn tag_of(&self, oid: &ObjectId) -> Option<Known> {
+        let tagged = self.tagged.get_or_init(|| {
+            let refs = self.refs.entries.iter();
+            let tags = refs.filter_map(|tag| Some((tag.peeled?, tag.name.as_str())));
+            tags.collect()
+        });
+        self.known(tagged.get(oid)?)
     }
 
     fn known_among(&self, oids: &BTreeSet<ObjectId>) -> Vec<Known> {

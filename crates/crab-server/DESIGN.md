@@ -696,6 +696,8 @@ shared-capacity contention.
 
 A closure is everything that one commit or tag reaches, and it never changes. A walk can therefore end at any tip whose closure the repository recorded, whichever ref had it. The evidence then lists only the difference to one known closure.
 
+An annotated tag also tells what its commit reaches: the same, less the tag. So a branch that starts at a release lists only what is new, even if no ref points at the release's commit.
+
 ```text
 Walk backward from the new tip until every path ends at a recorded tip.
 Which known closure is close to what the walk found?

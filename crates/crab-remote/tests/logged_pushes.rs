@@ -1439,6 +1439,17 @@ async fn a_branch_can_start_inside_the_history_of_the_last_of_many_branches() {
     session.runtime.shutdown().await;
 }
 
+/// Create an annotated tag on a commit or another tag.
+fn annotate(directory: &Path, name: &str, kind: &str, target: ObjectId) -> RefUpdate {
+    let tag = format!("object {target}\ntype {kind}\ntag {name}\ntagger {PERSON}\n\n\n");
+    let tag = git(directory, &["mktag"], tag.as_bytes());
+    RefUpdate {
+        name: format!("refs/tags/{name}"),
+        old: None,
+        new: Some(ObjectId::from_hex(tag.trim_ascii_end()).unwrap()),
+    }
+}
+
 /// Count the objects that the evidence of a push lists.
 fn listed_objects(logged: &LoggedPublication) -> usize {
     let run = CapsuleRun::decode(logged.leaf.clone()).unwrap();
@@ -1461,15 +1472,9 @@ async fn tags_of_one_push_list_their_common_history_only_once() {
         let directory = developer.directory.path();
         let (_, commits) = history(directory, 200, 1, 2 * TAGS);
         let tags = commits.chunks(2).enumerate().map(|(number, commits)| {
-            let commit = commits[0];
-            let tag = format!("object {commit}\ntype commit\ntag v{number}\ntagger {PERSON}\n\n\n");
-            let tag = git(directory, &["mktag"], tag.as_bytes());
-            RefUpdate {
-                // The order of their names is not the order of their commits.
-                name: format!("refs/tags/v{:02}", TAGS - number),
-                old: None,
-                new: Some(ObjectId::from_hex(tag.trim_ascii_end()).unwrap()),
-            }
+            // The order of their names is not the order of their commits.
+            let name = format!("v{:02}", TAGS - number);
+            annotate(directory, &name, "commit", commits[0])
         });
         let mut updates = tags.collect::<Vec<_>>();
         updates.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1503,6 +1508,66 @@ async fn tags_of_one_push_list_their_common_history_only_once() {
         assert_view(&session, &developer, "many tags").await;
         session.checkpoint().await;
         assert_view(&session, &developer, "checkpoint").await;
+        session.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_from_an_old_release_lists_only_what_follows_it() {
+    const RELEASES: usize = 4;
+    const COMMITS: usize = 30;
+    let mut developer = Developer::new(7);
+    let directory = developer.directory.path().to_owned();
+    let (_, commits) = history(&directory, 300, 1, RELEASES * COMMITS);
+    let main = RefUpdate {
+        name: MAIN.to_owned(),
+        old: None,
+        new: commits.last().copied(),
+    };
+    let releases = commits.chunks(COMMITS).enumerate();
+    let releases = releases.map(|(number, commits)| {
+        // Every second release is a tag of its candidate's tag.
+        let name = format!("v{number}");
+        let candidate = annotate(&directory, &format!("{name}-rc"), "commit", commits[0]);
+        match number % 2 {
+            0 => annotate(&directory, &name, "commit", commits[0]),
+            _ => annotate(&directory, &name, "tag", candidate.new.unwrap()),
+        }
+    });
+    let everything = std::iter::once(main).chain(releases).collect::<Vec<_>>();
+    for (release, distance, borrows) in [(1, 0, true), (2, 5, true), (2, 0, false)] {
+        let reads = Arc::new(Reads::default());
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_storage_observer(reads.clone());
+        let mut session = Session::new(store).await;
+        session.push(&directory, everything.clone()).await;
+        session.checkpoint().await;
+        session.borrows = borrows;
+        let fix = developer.commit(vec![commits[release * COMMITS + distance]]);
+        let create = RefUpdate {
+            name: "refs/heads/fix".to_owned(),
+            old: None,
+            new: Some(fix),
+        };
+        reads.0.lock().unwrap().clear();
+        session.push(&directory, vec![create]).await;
+        let requests = reads.0.lock().unwrap().len();
+        let listed = listed_objects(session.waiting.last().unwrap());
+        println!(
+            "{distance} commits after release {release}: {listed} objects, {requests} requests"
+        );
+        let commit = commits[release * COMMITS];
+        let known = developer.closure([&commit]);
+        let mut objects = developer.closure([&fix]);
+        if borrows {
+            objects.retain(|oid| !known.contains(oid));
+        }
+        // Evidence that builds on a tag also takes away the tags that the branch lacks.
+        let tags = if borrows { 1 + release % 2 } else { 0 };
+        assert_eq!(listed, objects.len() + tags);
+        // The way back to the release takes a few reads for each commit.
+        assert!(requests <= 16 + 4 * distance, "{requests} requests");
+        assert_view(&session, &developer, "fix").await;
         session.runtime.shutdown().await;
     }
 }
