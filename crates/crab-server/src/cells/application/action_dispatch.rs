@@ -133,11 +133,13 @@ async fn source(
     host: &Enrollment,
     permit: &ExecutorPermit,
     lease: Lease,
+    step: &Value,
 ) -> Result<Delivery> {
     let Evidence::Catalog(child) = &permit.evidence else {
         return Err(Error::RequestConflict);
     };
-    let ticket = Source::of(&permit.assignment.run).ticket(&child.execution_scope, &host.key)?;
+    let source = Source::of(&permit.assignment.run, step)?;
+    let ticket = source.ticket(&child.execution_scope, &host.key)?;
     let mut answer = executor::publish(context, child, "source", &ticket)
         .await
         .map_err(Error::sdk)?;
@@ -539,7 +541,7 @@ async fn advance(
         && launch == executor::Launch::Prepare
     {
         held.end = End::Source;
-        match Box::pin(source(context, host, &permit, lease)).await? {
+        match Box::pin(source(context, host, &permit, lease, &step["step"])).await? {
             Delivery::Ready => step["source"] = serde_json::json!({"commit":run.commit}),
             // No retry can make this commit fit. Fail the step instead.
             Delivery::Refused(reason) => step["error"] = reason.into(),

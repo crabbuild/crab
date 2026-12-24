@@ -221,10 +221,10 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
         (
             matrix.replace(
                 "checkout@v4",
-                "checkout@v4\n        with:\n          fetch-depth: 0",
+                "checkout@v4\n        with:\n          lfs: true",
             ),
             Some((
-                "fetch-depth: 0",
+                "lfs: true",
                 "unsupported checkout input",
                 "persist-credentials",
             )),

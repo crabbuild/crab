@@ -342,13 +342,13 @@ impl Watchdog {
     async fn deliver(&self, scope: &str, source: &Source) -> Result<Delivery> {
         let server = self.server.get().and_then(Weak::upgrade);
         let server = server.ok_or(Error::Unavailable)?;
-        let pack = match source.pack(&server).await {
+        let checkout = match source.prepare(&server).await {
             Err(Error::Invalid(reason)) => return Ok(Delivery::Refused(reason.into())),
-            pack => pack?,
+            checkout => checkout?,
         };
         let rows = self.containers(scope, false).await?;
         let id = target(&rows, scope, &self.image)?;
-        checkout::write(&self.docker, &id, pack.path(), pack.size()).await
+        checkout::write(&self.docker, &id, &checkout).await
     }
 
     async fn arm(self: &Arc<Self>, scope: &str, ticket: &[u8]) -> Result<()> {

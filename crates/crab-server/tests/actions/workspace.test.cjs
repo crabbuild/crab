@@ -23,8 +23,11 @@ function collect(step, ttl = 60000, following = [], source, file_scope, prelude 
             fs.writeFileSync(slot("step-" + (i + 1)), JSON.stringify(instruction) + "\n");
         }
         if (source) {
-            fs.writeFileSync(join(dir, "source.pack"), source.pack);
-            source = { commit: source.commit };
+            const { commit, pack } = source;
+            const files = source.files ?? { HEAD: commit + "\n", shallow: commit + "\n", config: null };
+            fs.writeFileSync(join(dir, "source.pack"), pack);
+            fs.writeFileSync(join(dir, "source.json"), JSON.stringify(files));
+            source = { commit };
         }
         const first = { step, file_scope, id: step?.id, count: following.length + 1,
             github_env: { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
@@ -816,7 +819,7 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
             'test "$(cat file-999)" = 999',
             'test "$(cat file-2599)" = 2599',
             'test "$(wc -c < compressible)" -eq 13631488',
-            'test ! -e "$TMPDIR/source.pack"',
+            'test ! -e "$TMPDIR/source.pack" && test ! -e "$TMPDIR/source.json"',
             'test -z "$(git status --porcelain)"',
             'test "$(git rev-list --count HEAD)" = 1',
             'test -z "$(git remote)"',
@@ -839,6 +842,21 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         assert.equal(restored.failed, false);
         assert.equal(restored.steps.source.outputs.commit, commit);
         assert.deepEqual(restored.files, { "project/src/payload": page.files.payload });
+        const base = git("rev-parse", "HEAD^").toString().trim();
+        const files = {
+            HEAD: "ref: refs/heads/topic\n", shallow: "",
+            "packed-refs": [commit + " refs/heads/topic", base + " refs/remotes/origin/main",
+                commit + " refs/remotes/origin/topic", base + " refs/tags/v1", ""].join("\n"),
+            config: '[remote "origin"]\n\turl = https://crab.test/git/a/b.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n',
+        };
+        const history = collect(checkout, 60000, [{ id: "verify", step: { run: [
+            'test "$(git branch --show-current)" = topic && test -z "$(git status --porcelain)"',
+            'test "$(git rev-list --count HEAD)" = 2 && test "$(git rev-parse --is-shallow-repository)" = false',
+            'test "$(git diff --name-only origin/main...HEAD)" = message',
+            'test "$(git describe --tags)" = "v1-1-g$(git rev-parse --short HEAD)"',
+            'test "$(git remote get-url origin)" = https://crab.test/git/a/b.git',
+        ].join("\n") } }], { commit, pack, files }, []);
+        assert.equal(last(history).steps.verify.conclusion, "success", history.stderr);
         const damaged = Buffer.from(pack);
         damaged[pack.length >> 1] ^= 1;
         const full = "const fs = require('node:fs'); fs.statfsSync = () => ({ bavail: 0 });";

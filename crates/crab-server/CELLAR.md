@@ -550,13 +550,13 @@ until the next alarm takes over. A short step is therefore recorded soon after
 it ends, and a long one costs one look every three seconds.
 
 - A leading `actions/checkout` with contents read permission installs
-  the approved commit as a detached, shallow Git checkout. The server
-  that runs the sandbox builds a pack from the retained commit and its
-  tree and writes it to the disk of the job. Git verifies each object
-  there. No remote, credentials or other history are installed. A commit
-  can have 100,000 files and folders, 64 MiB per file and a 256 MiB pack.
-  Symbolic links stay links and submodules are left out. Checkout leaves
-  LFS and Xet pointers intact.
+  the approved commit. The server that runs the sandbox builds a pack from
+  the retained commit and its tree and writes it to the disk of the job. Git
+  verifies each object there. `fetch-depth` adds history, and `0` also adds
+  all branches and tags. Private refs and credentials never enter the job. A
+  commit can have 100,000 files and folders, 64 MiB per file and a 256 MiB
+  pack. A longer history can have 400,000 objects. Symbolic links stay links
+  and submodules are left out. Checkout leaves LFS and Xet pointers intact.
 - `actions/setup-node` with `node-version: 22` runs the installed
   JavaScript action offline. The next shell uses its selected Node binary.
 - The two [native artifact actions](docs/checks.md#workflow-artifacts)

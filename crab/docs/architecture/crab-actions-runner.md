@@ -4599,8 +4599,8 @@ source and token overrides. The [enrolled profile](../../../crates/crab-server/C
 supports a leading checkout at the workspace root or a validated
 [relative path](../../../crates/crab-server/docs/checks.md#run-directories).
 The Repository authorizes an exact commit in the current ownership
-epoch. The server holds transfer admission while producing one shallow
-pack, then rechecks authority before launch. Only the approved tree
+epoch. The server holds transfer admission while producing one pack,
+then rechecks authority before launch. By default only the approved tree
 reaches the sandbox. No repository credential crosses that boundary.
 Larger trees, multiple checkouts, machine grants and their revocation
 remain open.
@@ -4609,6 +4609,13 @@ A commit can have 100,000 entries, 64 MiB per file and a 256 MiB pack.
 The selection reads the folders of one level together, so neighbouring
 folders share a storage request. An earlier version read one folder per
 request and refused commits with more than about 500 folders.
+
+With another `fetch-depth` the server plans the pack like a fetch of the same
+depth. For the whole history the visibility index already lists every object,
+so the selection reads none. A depth of zero also wants the tips of all branches
+and tags, never a private root. The runner gets the names, the shallow boundary
+and `HEAD` with the pack, because it can ask nobody for them. A history can have
+400,000 objects within the same sizes.
 
 The host of the sandbox builds the pack from storage and writes it to the
 disk of the job over one container exec. The parent only sends a signed

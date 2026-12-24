@@ -453,7 +453,7 @@ Unsupported patterns or a missing comparison return 422.
 
 For an invalid action input, preview and manual dispatch return 422
 with the workflow path, input line and a suggested correction. For
-example, `fetch-depth: 0` points to the `fetch-depth` line. A missing
+example, `ref: main` for a checkout points to the `ref` line. A missing
 Node version points to `with` or, when absent, `uses`. No run is queued
 on rejection.
 
@@ -463,7 +463,7 @@ Crab runs these actions itself. It never downloads one from GitHub.
 
 | Action | Tags | Inputs |
 | --- | --- | --- |
-| `actions/checkout` | `v4` to `v7` | `path`, `persist-credentials`, `fetch-depth: 1` |
+| `actions/checkout` | `v4` to `v7` | `path`, `persist-credentials`, [`fetch-depth`](#checkout-and-history) |
 | `actions/setup-node` | `v4` to `v7` | `node-version: 22` or `22.x`, `package-manager-cache: false` |
 | `actions/cache`, `actions/cache/restore`, `actions/cache/save` | `v4` to `v6` | See [dependency caches](#dependency-caches) |
 | `actions/upload-artifact` | `v4` to `v7` | See [workflow artifacts](#workflow-artifacts) |
@@ -474,13 +474,35 @@ JavaScript runtime and inputs that Crab refuses. An exact release such as
 `v4.2.2` returns 422. A full commit SHA works only for the checkout and
 setup-node revisions in the [qualification inventory](../tests/actions/inputs.sha256).
 
-A job gets the commit under test without its history, so a workflow that
-needs `fetch-depth: 0` cannot run. Every matrix leg must request Node 22.
-Crab never caches packages on its own, as newer setup-node releases do.
+Every matrix leg must request Node 22. Crab never caches packages on its own,
+as newer setup-node releases do.
 
 The qualified job image has Bash, Git, Python 3, Perl, `curl`, `jq`, `tar`
 and `unzip`, but no compiler and no `make`. Unlike on GitHub, `node` and
 `npm` exist only after `actions/setup-node`.
+
+### Checkout and history
+
+`actions/checkout` brings the commit under test. Set `fetch-depth` if a job
+needs more, for example to compare a pull request with its base:
+
+```yaml
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 0
+- run: git diff --stat "origin/$GITHUB_BASE_REF...HEAD"
+```
+
+| `fetch-depth` | What the job gets |
+| --- | --- |
+| Not set, or `1` | The commit, without its history |
+| A larger number | That many commits, counted from the commit under test |
+| `0` | The whole history, all branches as `origin/<branch>` and all tags |
+
+A push run checks out its branch. A pull request run checks out its test merge,
+without a branch. The remote `origin` names the address of the repository if
+Crab knows its public address. A job has no credentials for it, and it reaches
+the server only as an [approved server](#network-access).
 
 ### Planning conditions
 
@@ -988,9 +1010,10 @@ The signed approval's expiry ends it earlier. No merge check is issued.
 operator authorize a specific commit and expanded plan for up to 32
 steps per job. An authorized submission returns `execution_enabled: true`.
 Each job starts with an empty workspace. A first `actions/checkout`
-step can populate it with a shallow checkout from Crab. The commit can have
-100,000 files and folders, 64 MiB per file and 256 MiB compressed. Its Git
-data and files must fit on the [disk of the job](#step-results-and-time-limits).
+step can populate it from Crab, with [history](#checkout-and-history) on
+request. The commit can have 100,000 files and folders, 64 MiB per file and
+256 MiB compressed. A longer history can have 400,000 Git objects. Git data and
+files must fit on the [disk of the job](#step-results-and-time-limits).
 Symbolic links stay links. Submodules are left out. See the
 [evidence limits](../CELLAR.md#step-execution) for `hashFiles`.
 `actions/setup-node` can select Node 22 from the enrolled image.

@@ -10,6 +10,8 @@ fn a_ticket_admits_one_commit_to_one_sandbox() {
         repository: Uuid::now_v7(),
         owner_epoch: 3,
         commit: "a".repeat(40),
+        reference: "refs/heads/main".into(),
+        depth: 1,
     };
     let ticket = source.ticket("ActionSandbox:1", &key).unwrap();
     let verify = |ticket: &[u8], scope, key: &SigningKey| {
@@ -24,11 +26,7 @@ fn a_ticket_admits_one_commit_to_one_sandbox() {
     assert_eq!(verify(&ticket, "ActionSandbox:1", &stranger), None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
-    let origin = std::sync::Arc::new(DelayedAuth::default());
-    let store = crab_storage::Store::new(origin.clone());
-    let h = Harness::new_with_store(false, false, store).await;
+async fn pushed(h: &Harness, path: &std::path::Path, refs: &[&str]) {
     let alice = h.login().await;
     let body = json!({"owner":"team","repository":"private","access":"write"});
     let token = h
@@ -37,6 +35,35 @@ async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
         .json::<Value>()
         .await
         .unwrap();
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let push = [&["push", &remote], refs].concat();
+    let token = token["token"].as_str().unwrap();
+    assert!(git::with_http_token(path, token, &push).await);
+}
+
+// As in a job, where Git can ask nobody for a missing object.
+async fn checked_out(checkout: &Checkout) -> tempfile::TempDir {
+    let job = tempfile::tempdir().unwrap();
+    let path = job.path();
+    git::success(path, &["init", "."]).await;
+    let pack = ".git/objects/pack/pack-1.pack";
+    std::fs::copy(checkout.pack.path(), path.join(pack)).unwrap();
+    git::success(path, &["index-pack", pack]).await;
+    let files: BTreeMap<String, Option<String>> = serde_json::from_slice(&checkout.files).unwrap();
+    for (name, text) in files {
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            std::fs::write(path.join(".git").join(name), text).unwrap();
+        }
+    }
+    git::success(path, &["reset", "--quiet", "--hard"]).await;
+    job
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
+    let origin = std::sync::Arc::new(DelayedAuth::default());
+    let store = crab_storage::Store::new(origin.clone());
+    let h = Harness::new_with_store(false, false, store).await;
     let work = tempfile::tempdir().unwrap();
     let path = work.path();
     git::success(path, &["init", "--initial-branch=main", "."]).await;
@@ -57,33 +84,26 @@ async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
     }
     git::success(path, &["commit", "-m", "versions", "packages"]).await;
     let commit = git::success(path, &["rev-parse", "HEAD"]).await;
-    let remote = format!("{}/git/team/private.git", h.origin);
-    let token = token["token"].as_str().unwrap();
-    assert!(git::with_http_token(path, token, &["push", &remote, "main"]).await);
+    pushed(&h, path, &["main"]).await;
 
     let repo = h.server.repositories.values()[0].clone();
     let mut source = Source {
         repository: repo.id,
         owner_epoch: repo.ownership_epoch,
-        commit: commit.clone(),
+        commit,
+        reference: "refs/pull/1/merge".into(),
+        depth: 1,
     };
     let requests = || std::mem::take(&mut *origin.requests.lock().unwrap());
     requests();
-    let pack = source.pack(&h.server).await.unwrap();
+    let checkout = source.prepare(&h.server).await.unwrap();
     let used = requests();
     source.owner_epoch += 1;
-    let transferred = source.pack(&h.server).await;
+    let transferred = source.prepare(&h.server).await.err();
     h.close().await;
 
-    // As in a job, where Git can ask nobody for a missing object.
-    let job = tempfile::tempdir().unwrap();
+    let job = checked_out(&checkout).await;
     let job = job.path();
-    git::success(job, &["init", "."]).await;
-    let name = format!(".git/objects/pack/pack-{commit}.pack");
-    std::fs::copy(pack.path(), job.join(&name)).unwrap();
-    git::success(job, &["index-pack", &name]).await;
-    std::fs::write(job.join(".git/shallow"), format!("{commit}\n")).unwrap();
-    git::success(job, &["checkout", "--quiet", "--detach", &commit]).await;
     let read = |file: &str| std::fs::read_to_string(job.join(file)).unwrap();
     assert_eq!(
         [
@@ -101,5 +121,62 @@ async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
     eprintln!("checkout of 1,200 folders: {used:?}");
     // A request per folder would exceed this many times over.
     assert!(used.gets + used.heads <= 64, "{used:?}");
-    assert!(matches!(transferred, Err(Error::AccessDenied)));
+    assert!(matches!(transferred, Some(Error::AccessDenied)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkout_brings_the_history_that_its_depth_asks_for() {
+    let h = Harness::new(false).await;
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path();
+    git::success(path, &["init", "--initial-branch=main", "."]).await;
+    for text in ["one", "two", "three"] {
+        std::fs::write(path.join("file"), text).unwrap();
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", text]).await;
+    }
+    let commit = git::success(path, &["rev-parse", "HEAD"]).await;
+    git::success(path, &["tag", "-a", "v1", "-m", "first", "HEAD~2"]).await;
+    git::success(path, &["checkout", "-b", "topic", "HEAD~1"]).await;
+    std::fs::write(path.join("other"), "topic").unwrap();
+    git::success(path, &["add", "."]).await;
+    git::success(path, &["commit", "-m", "topic"]).await;
+    // The run belongs to a commit that its branch has left behind since.
+    git::success(path, &["branch", "-f", "next", "main"]).await;
+    git::success(path, &["branch", "-f", "main", "main~1"]).await;
+    pushed(&h, path, &["main", "topic", "next", "v1"]).await;
+
+    let repo = h.server.repositories.values()[0].clone();
+    let mut found = Vec::new();
+    for depth in [1, 2, 5, 0] {
+        let source = Source {
+            repository: repo.id,
+            owner_epoch: repo.ownership_epoch,
+            commit: commit.clone(),
+            reference: "refs/heads/main".into(),
+            depth,
+        };
+        let checkout = source.prepare(&h.server).await.unwrap();
+        let job = checked_out(&checkout).await;
+        let job = job.path();
+        assert_eq!(std::fs::read_to_string(job.join("file")).unwrap(), "three");
+        assert_eq!(git::success(job, &["status", "--porcelain"]).await, "");
+        assert_eq!(
+            git::success(job, &["branch", "--show-current"]).await,
+            "main"
+        );
+        assert_eq!(
+            git::success(job, &["rev-parse", "origin/main"]).await,
+            commit
+        );
+        git::success(job, &["fsck", "--connectivity-only"]).await;
+        let commits = git::success(job, &["rev-list", "--count", "HEAD"]).await;
+        let names = git::success(job, &["for-each-ref", "--format=%(refname:short)"]).await;
+        found.push((commits, names.replace('\n', " ")));
+    }
+    h.close().await;
+    let branch = "main origin/main";
+    let all = "main origin/main origin/next origin/topic v1";
+    let expected = [("1", branch), ("2", branch), ("3", branch), ("3", all)];
+    assert_eq!(found, expected.map(|(n, names)| (n.into(), names.into())));
 }

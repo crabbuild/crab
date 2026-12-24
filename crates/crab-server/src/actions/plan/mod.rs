@@ -381,6 +381,15 @@ fn environment(fields: &Fields, scope: &condition::Context<'_>) -> Check<usize> 
     Ok(total)
 }
 
+/// How many commits `actions/checkout` brings. Zero means all history.
+pub(crate) fn fetch_depth(value: &Value) -> Option<u32> {
+    match value {
+        Value::Number(depth) => depth.as_u64()?.try_into().ok(),
+        Value::String(depth) => depth.parse().ok(),
+        _ => None,
+    }
+}
+
 // Checkout resolves paths against GITHUB_WORKSPACE on Linux. Validate the
 // expanded input here. Filesystem containment still belongs to the runner.
 fn checkout_path(path: &str) -> bool {
@@ -566,8 +575,9 @@ fn steps(
                                 return Err("invalid checkout path");
                             }
                         }
-                        // A job gets the commit under test and no history.
-                        ("checkout", "fetch-depth") if value == 1 || value == "1" => {}
+                        ("checkout", "fetch-depth") => {
+                            fetch_depth(&value).ok_or("invalid fetch-depth")?;
+                        }
                         ("checkout", _) => return Err("unsupported checkout input"),
                         ("setup-node", "node-version") => {
                             if value != 22 && value != "22" && value != "22.x" {
@@ -767,8 +777,11 @@ fn build(
                 "unsupported artifact input" => {
                     "Use name and path. Uploads also accept if-no-files-found, include-hidden-files and retention-days (0 to 30)."
                 }
+                "invalid fetch-depth" => {
+                    "Set fetch-depth to a number of commits, or to 0 for the history of all branches and tags."
+                }
                 "unsupported checkout input" => {
-                    "The checkout planner accepts only path, persist-credentials and fetch-depth 1. A job gets the commit under test without its history."
+                    "The checkout planner accepts only path, persist-credentials and fetch-depth. A job gets the commit under test."
                 }
                 "missing node-version"
                 | "unsupported node-version"
@@ -1273,28 +1286,29 @@ jobs:
     }
 
     #[test]
-    fn checkout_rejects_unknown_inputs_and_invalid_persistence_values() {
+    fn checkout_rejects_unknown_inputs_and_invalid_values() {
         for value in [
             "false",
             "'false'",
             "true",
             "'true'",
             "false, fetch-depth: 1",
+            "false, fetch-depth: 0",
+            "false, fetch-depth: '50'",
             "maybe",
             "false, ref: main",
-            "false, fetch-depth: 0",
+            "false, fetch-depth: -1",
+            "false, fetch-depth: all",
+            "false, fetch-depth: 1.5",
         ] {
             let yaml = format!(
                 "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with: {{persist-credentials: {value}}}"
             );
-            assert_eq!(
-                fixture(&yaml).is_ok(),
-                !matches!(
-                    value,
-                    "maybe" | "false, ref: main" | "false, fetch-depth: 0"
-                ),
-                "{value}"
-            );
+            let refused = value == "maybe"
+                || ["main", "-1", "all", "1.5"]
+                    .iter()
+                    .any(|end| value.ends_with(end));
+            assert_eq!(fixture(&yaml).is_err(), refused, "{value}");
         }
     }
 

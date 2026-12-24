@@ -513,8 +513,9 @@ async function execute(step, index, output, environment, artifact) {
         return 0;
     }
     if (action === "actions/checkout") {
-        // A self-contained shallow pack contains only this approved tree.
-        // Disable templates, local filters and network fallback.
+        // The host left a pack with everything that this step asks for, and the
+        // files that a repository keeps beside its objects. Disable templates,
+        // local filters and network fallback.
         const { commit } = first.source;
         requireValid(index === 0 && /^[0-9a-f]{40}$/.test(commit));
         const directory = parts(step.with?.path ?? ".");
@@ -530,13 +531,21 @@ async function execute(step, index, output, environment, artifact) {
             allow(status === 0, fs.statfsSync(workspace).bavail < 256 ? "disk" : "checkout");
         };
         await git(["init", "--quiet", "--template=", "--object-format=sha1"]);
-        // The host left the pack on this disk, and there is no room for a copy.
-        // Git checks each object while it indexes the pack in place.
-        const pack = join(workspace, gitDirectory, "objects/pack/pack-" + commit + ".pack");
-        fs.renameSync(join(process.env.TMPDIR, "source.pack"), pack);
+        const source = join(process.env.TMPDIR, "source");
+        const metadata = JSON.parse(fs.readFileSync(source + ".json", "utf8"));
+        fs.rmSync(source + ".json");
+        const file = name => join(workspace, gitDirectory, name);
+        // Move the pack, because there can be no room for a copy. Git checks
+        // each object while it indexes the pack in place.
+        const pack = file("objects/pack/pack-" + commit + ".pack");
+        fs.renameSync(source + ".pack", pack);
         await git(["index-pack", pack]);
-        fs.writeFileSync(join(workspace, gitDirectory, "shallow"), commit + "\n");
-        await git(["checkout", "--quiet", "--detach", commit]);
+        attempt("checkout", () => {
+            for (const [name, text] of Object.entries(metadata)) {
+                if (text) fs.writeFileSync(file(name), text, { flag: name === "config" ? "a" : "w" });
+            }
+        });
+        await git(["reset", "--quiet", "--hard"]);
         fs.writeFileSync(output, "commit=" + commit + "\n");
         return 0;
     }
