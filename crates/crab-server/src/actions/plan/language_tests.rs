@@ -669,6 +669,29 @@ jobs:
     assert_eq!(schedule(result), Err("invalid workspace path"));
 }
 
+// The last step leaves this environment to the outputs, without its own values.
+#[test]
+fn job_outputs_read_the_environment_of_their_workflow_and_job() {
+    let plan = fixture(
+        r#"on: workflow_dispatch
+env: {REGION: eu, TARGET: all, LEVEL: low}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env: {TARGET: web, LEVEL: middle}
+    outputs: {text: "${{ env.REGION }}/${{ env.TARGET }}/${{ env.LEVEL }}/${{ env.LOCAL }}"}
+    steps: [{run: echo build, env: {TARGET: step, LOCAL: step}}]
+"#,
+    )
+    .unwrap();
+    let observed = Observation {
+        env: [("LEVEL".into(), "high".into())].into(),
+        ..Default::default()
+    };
+    let outputs = plan.job_outputs(&BTreeMap::new(), 0, &observed).unwrap();
+    assert_eq!(outputs["text"], "eu/web/high/");
+}
+
 #[test]
 fn job_outputs_stay_within_the_durable_result() {
     let plan = fixture(

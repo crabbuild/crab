@@ -1050,7 +1050,9 @@ choose a delimiter that does not occur on a line by itself in the data.
 Use only non-secret values. Each file is limited to 16 KiB of UTF-8.
 All steps of a job share another 16 KiB for environment values, outputs
 and results. Its [job outputs](../CELLAR.md#step-execution) can take 2 KiB.
-A malformed entry or an exceeded limit fails the step.
+They can read `env` values of the workflow, the job and `GITHUB_ENV`, but
+not those of a single step. A malformed entry or an exceeded limit fails
+the step.
 
 Steps can also write to `GITHUB_STEP_SUMMARY` and `GITHUB_STATE`. Crab
 discards both files, so the run page shows no summary text.

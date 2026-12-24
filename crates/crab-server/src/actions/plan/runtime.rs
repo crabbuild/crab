@@ -193,6 +193,12 @@ impl Plan {
         true
     }
 
+    // The workflow that defines a job. A call can take it from another file.
+    fn document(&self, job: usize) -> Check<Value> {
+        let source = self.sources.get(&self.jobs[job].workflow);
+        Ok(source::parse(source.ok_or("missing workflow")?, &mut None)?.0)
+    }
+
     // Project only documented fields. A complete event can contain private
     // metadata and must never become part of the shell environment.
     fn job_environment(&self, name: &str) -> Fields {
@@ -234,11 +240,7 @@ impl Plan {
             changes,
             |i, group, scope| {
                 if i == job {
-                    let source = self
-                        .sources
-                        .get(&self.jobs[i].workflow)
-                        .ok_or("missing workflow")?;
-                    let (doc, _) = source::parse(source, &mut None)?;
+                    let doc = self.document(i)?;
                     let definition = &doc["jobs"][&group.name];
                     let mut instruction = instruction(&doc, definition, index, scope, runtime)?;
                     if instruction
@@ -279,12 +281,15 @@ impl Plan {
         self.walk(
             changes,
             |i, group, scope| {
-                if i != job {
+                if i != job || group.outputs.is_empty() {
                     return Ok(());
                 }
+                let doc = self.document(i)?;
+                let mut observed = runtime.clone();
+                observed.env = environment(&doc, &doc["jobs"][&group.name], scope, runtime)?;
                 let ids = BTreeSet::new();
                 let context = Context {
-                    runtime: Some(runtime),
+                    runtime: Some(&observed),
                     step: Some(&ids),
                     ..*scope
                 };
@@ -413,13 +418,9 @@ fn enter(
     runtime: &Observation,
 ) -> Check<Option<Observation>> {
     let mut observed = runtime.clone();
-    observed.env.clear();
-    for layer in [doc, job] {
-        observed.env.extend(resolve_env(&layer["env"], scope)?);
-    }
-    // GITHUB_ENV from earlier steps overrides job defaults. Siblings in
-    // the current env map must all evaluate against the same prior values.
-    observed.env.extend(runtime.env.clone());
+    observed.env = environment(doc, job, scope, runtime)?;
+    // Siblings in the env map of the step must all evaluate against the same
+    // prior values.
     if let Some(env) = step.get("env") {
         let context = Context {
             step: Some(ids),
@@ -509,6 +510,19 @@ fn expand(
         return Err("encoded step exceeds 48 KiB");
     }
     Ok(())
+}
+
+// What earlier steps wrote to GITHUB_ENV overrides the job, and that the workflow.
+fn environment(
+    doc: &Value,
+    job: &Value,
+    scope: &Context<'_>,
+    runtime: &Observation,
+) -> Check<BTreeMap<String, String>> {
+    let mut env = resolve_env(&doc["env"], scope)?;
+    env.extend(resolve_env(&job["env"], scope)?);
+    env.extend(runtime.env.clone());
+    Ok(env)
 }
 
 fn resolve_env(env: &Value, scope: &Context<'_>) -> Check<BTreeMap<String, String>> {
