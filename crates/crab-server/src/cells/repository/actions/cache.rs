@@ -57,12 +57,22 @@ impl Query {
         Ok(blake3::hash(&bytes).to_string())
     }
 
+    // Nobody can pass values to a scheduled run, so its entries are as good as
+    // those of a push. A workflow can warm its cache at night that way.
+    fn own(&self, run: &Run) -> Result<String> {
+        let trigger = match run.trigger() {
+            "schedule" => "push",
+            trigger => trigger,
+        };
+        self.scope(run, trigger, &run.reference)
+    }
+
     // A pull request reads what pushes to its base branch saved. It saves
     // nothing itself, so it cannot change what others or its next commit read.
     fn readable(&self, run: &Run) -> Result<String> {
         match &run.pull {
             Some(pull) => self.scope(run, "push", &pull.base_ref),
-            None => self.scope(run, run.trigger(), &run.reference),
+            None => self.own(run),
         }
     }
 }
@@ -204,7 +214,7 @@ impl Mutation for Reserve {
         let entry = Entry {
             source: run.key,
             archive,
-            scope: query.scope(run, run.trigger(), &run.reference)?,
+            scope: query.own(run)?,
             key: query.key,
             epoch: run.owner_epoch,
         };

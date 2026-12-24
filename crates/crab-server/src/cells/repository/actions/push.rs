@@ -77,6 +77,8 @@ pub(crate) struct Workflow {
     pub on_pull_request: bool,
     pub include_updates: bool,
     pub merge_group: bool,
+    /// The cron lines that start it.
+    pub schedule: Vec<String>,
     pub expires_ms: i64,
 }
 
@@ -87,6 +89,7 @@ pub(crate) struct Names {
     pub pushes: Option<String>,
     /// Every update of a pull request.
     pub updates: Option<String>,
+    pub schedules: Option<String>,
 }
 
 impl Policy {
@@ -109,6 +112,7 @@ impl Policy {
         Names {
             pushes: named(|w| w.on_push),
             updates: named(|w| w.include_updates),
+            schedules: named(|w| !w.schedule.is_empty()),
         }
     }
 }
@@ -271,6 +275,7 @@ pub(crate) enum Work {
     DeleteCache(cache::Collect),
     RemoveRoot(Box<lines::Unused>),
     Capture(Box<captures::Unconfirmed>),
+    Schedule(Box<schedules::Due>),
     Plan(Box<Pending>),
     Pull(Box<pull::Pending>),
     Refresh(Box<refresh::Page>),
@@ -284,6 +289,7 @@ impl Work {
             Self::DeleteOutput(_) | Self::DeleteCache(_) => None,
             Self::RemoveRoot(unused) => Some(unused.root.repository),
             Self::Capture(pending) => Some(pending.binding.repository),
+            Self::Schedule(due) => Some(due.binding.repository),
             Self::Plan(pending) => Some(pending.push.binding.repository),
             Self::Pull(pending) => Some(pending.binding.repository),
             Self::Refresh(page) => Some(page.sweep.repository),

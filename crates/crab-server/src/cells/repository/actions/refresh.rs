@@ -201,6 +201,7 @@ impl Mutation for Approved {
         if let Some(policy) = policy {
             push::approved(ctx, &policy)?;
         }
+        schedules::approved(ctx)?;
         if names.updates.is_none() {
             // Updates start no run now. A renewal has to test what they miss.
             ctx.delete_document(APPROVAL)?;

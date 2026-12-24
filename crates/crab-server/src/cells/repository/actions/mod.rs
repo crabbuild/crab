@@ -14,6 +14,7 @@ pub(crate) mod refresh;
 pub(crate) mod reports;
 pub(crate) mod rerun;
 pub(crate) mod retention;
+pub(crate) mod schedules;
 pub(crate) mod skips;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -179,6 +180,7 @@ impl Mutation for Prepare {
             } else {
                 initialize(ctx)?;
             }
+            schedules::approved(ctx)?;
         }
         Ok(MutationResult::Success(PrepareLifecycleOutcome::Applied(
             LifecycleStatus::Ready,
@@ -356,6 +358,8 @@ pub(crate) enum Decision {
     Conflict,
     Full,
     Unprepared,
+    /// No approval covers this scheduled run.
+    Unapproved,
 }
 
 // A lookup can confirm a committed receipt without the input body. Never
@@ -571,6 +575,8 @@ pub(crate) struct Intent {
     pub generation: u64,
     pub head: (String, String),
     pub paths: BTreeSet<String>,
+    /// The cron line that asks for this run.
+    pub schedule: Option<String>,
     pub reference: String,
     pub path: String,
     pub commit: String,
@@ -615,6 +621,15 @@ impl Mutation for Reserve {
         else {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         };
+        if intent.schedule.is_some() {
+            if !schedules::approves(ctx, &intent, workflow)? {
+                return Ok(MutationResult::Rejected(Decision::Unapproved));
+            }
+            // From here on, the captured request survives a lost reply.
+            if !schedules::settle(ctx, binding.submission)? {
+                return Ok(MutationResult::Rejected(Decision::Conflict));
+            }
+        }
         // Unknown publication consumes quota, but cannot displace a group or
         // arm a start. Only the exact Git receipt can promote this intent.
         ledger.queued += 1;
@@ -674,6 +689,7 @@ enum Trigger {
     Pull(pull::Origin, i64),
     Manual {
         queued_ms: i64,
+        schedule: Option<String>,
         #[cfg(test)]
         short_queue: bool,
         #[cfg(test)]
@@ -719,7 +735,7 @@ impl Admit {
             }
             _ => retention_ms,
         };
-        let (push, pull, queued_ms, queue_deadline_ms) = match trigger {
+        let (push, pull, schedule, queued_ms, queue_deadline_ms) = match trigger {
             // Only the restart test waits for queue expiry. Shortening other
             // runs can retire them during slow Git operations in HTTP tests.
             #[cfg(test)]
@@ -727,10 +743,18 @@ impl Admit {
                 short_queue: true,
                 queued_ms,
                 ..
-            } => (None, None, queued_ms, queued_ms + 45_000),
-            Trigger::Manual { queued_ms, .. } => (None, None, queued_ms, queued_ms + QUEUE_MS),
-            Trigger::Push(push, received_ms) => (Some(push), None, received_ms, now + QUEUE_MS),
-            Trigger::Pull(pull, received_ms) => (None, Some(pull), received_ms, now + QUEUE_MS),
+            } => (None, None, None, queued_ms, queued_ms + 45_000),
+            Trigger::Manual {
+                queued_ms,
+                schedule,
+                ..
+            } => (None, None, schedule, queued_ms, queued_ms + QUEUE_MS),
+            Trigger::Push(push, received_ms) => {
+                (Some(push), None, None, received_ms, now + QUEUE_MS)
+            }
+            Trigger::Pull(pull, received_ms) => {
+                (None, Some(pull), None, received_ms, now + QUEUE_MS)
+            }
         };
         let mut run = Run {
             enrollment: None,
@@ -744,6 +768,7 @@ impl Admit {
             source_transaction: transaction,
             push,
             pull,
+            schedule,
             full_name,
             reference,
             path,
@@ -958,6 +983,7 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
             push::next(ctx)?,
             pull::next(ctx)?,
             refresh::next(ctx)?,
+            schedules::next(ctx)?,
             lines::next(ctx)?,
         ]);
     }

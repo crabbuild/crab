@@ -11,7 +11,7 @@ use super::{
     },
     unix_now_ms,
 };
-use crate::actions::plan::runner_label;
+use crate::actions::plan::{Cron, runner_label};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,8 +78,12 @@ struct TrustedBranch {
     on_pull_request: bool,
     #[serde(default)]
     include_updates: bool,
+    /// The cron lines of the workflow at which the server starts it.
+    #[serde(default)]
+    schedule: Vec<String>,
     push_plan_digest: Option<String>,
     merge_group_plan_digest: Option<String>,
+    schedule_plan_digest: Option<String>,
 }
 
 pub(super) fn hex(value: &str, n: usize) -> bool {
@@ -93,6 +97,12 @@ fn plan(digest: &str) -> bool {
     digest == ANY || hex(digest, 64)
 }
 
+impl TrustedBranch {
+    fn on_git(&self) -> bool {
+        self.on_push || self.on_pull_request
+    }
+}
+
 impl Approval {
     /// Names the terms of this approval. Runs, results, caches and sandboxes
     /// are bound to them, so a renewal that only moves the expiry keeps all.
@@ -103,7 +113,7 @@ impl Approval {
     /// The trusted branch, if its events start runs without a request.
     fn automatic(&self) -> Option<&TrustedBranch> {
         let branch = self.trusted_branch.as_ref()?;
-        (branch.on_push || branch.on_pull_request).then_some(branch)
+        (branch.on_git() || !branch.schedule.is_empty()).then_some(branch)
     }
 
     fn covers(&self, run: &Run, now: i64) -> bool {
@@ -128,12 +138,17 @@ impl Approval {
                 // Each additional event must have its own reviewed plan.
                 let combined = branch.on_push && branch.on_pull_request;
                 let (push, group) = (&branch.push_plan_digest, &branch.merge_group_plan_digest);
+                let (lines, timed) = (&branch.schedule, &branch.schedule_plan_digest);
                 let mut reviewed = BTreeSet::new();
-                let mut plans = [Some(&self.plan_digest), push.as_ref(), group.as_ref()]
+                let own = Some(&self.plan_digest);
+                let mut plans = [own, push.as_ref(), group.as_ref(), timed.as_ref()]
                     .into_iter()
                     .flatten();
                 plans.all(|digest| plan(digest) && (digest == ANY || reviewed.insert(digest)))
                     && push.is_some() == combined
+                    && timed.is_some() == (branch.on_git() && !lines.is_empty())
+                    && lines.len() <= 16
+                    && lines.iter().all(|line| Cron::parse(line).is_some())
                     && (!branch.include_updates || branch.on_pull_request)
                     && (group.is_none() || branch.include_updates)
                     && branch.reference.starts_with("refs/heads/")
@@ -149,7 +164,7 @@ impl Approval {
 
     fn plan_for(&self, run: &Run) -> Option<&str> {
         let Some(branch) = &self.trusted_branch else {
-            return (!run.automatic() && self.commit.as_ref() == Some(&run.commit))
+            return (run.requested() && self.commit.as_ref() == Some(&run.commit))
                 .then_some(&self.plan_digest);
         };
         if run.path != branch.path || !hex(&run.commit, 40) {
@@ -177,13 +192,12 @@ impl Approval {
                     Some(&self.plan_digest)
                 }
             }
-            (None, None)
-                if !branch.on_push
-                    && !branch.on_pull_request
-                    && run.reference == branch.reference =>
-            {
-                Some(&self.plan_digest)
-            }
+            (None, None) if run.reference == branch.reference => match &run.schedule {
+                Some(line) if !branch.schedule.contains(line) => None,
+                Some(_) if branch.on_git() => branch.schedule_plan_digest.as_deref(),
+                None if self.automatic().is_some() => None,
+                _ => Some(&self.plan_digest),
+            },
             _ => None,
         }
     }
@@ -272,7 +286,7 @@ impl Terms {
             ),
             (
                 !approval.repository.is_nil() && approval.valid_source(),
-                "its commit or trusted branch does not match its events and plan digests",
+                "its commit or trusted branch does not match its events, schedule and plan digests",
             ),
         ] {
             if !valid {
@@ -349,6 +363,7 @@ fn policies(approvals: &BTreeMap<String, Approval>) -> BTreeMap<Uuid, Arc<Policy
             on_pull_request: branch.on_pull_request,
             include_updates: branch.include_updates,
             merge_group: branch.merge_group_plan_digest.is_some(),
+            schedule: branch.schedule.clone(),
             expires_ms: approval.expires_ms,
         });
     }
