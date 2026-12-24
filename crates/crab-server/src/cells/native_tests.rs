@@ -1436,10 +1436,11 @@ async fn a_server_needs_a_valid_release_and_separate_keys() {
     use crate::{ActionsExecutorConfig, tests::actions::public};
     use ed25519_dalek::SigningKey;
 
+    type Change = fn(&mut ActionsExecutorConfig);
     let local = tempfile::tempdir().unwrap();
     let expires = unix_now_ms().unwrap() + 120_000;
     let (_, options) = enrolled(local.path(), "1".repeat(64), expires);
-    let changes: [(fn(&mut ActionsExecutorConfig), Option<usize>); 7] = [
+    let changes: [(Change, Option<usize>); 7] = [
         (|_| (), Some(1)),
         (|options| options.release_key = options.issuer.clone(), None),
         (|options| options.server_source = "0".repeat(40), None),
