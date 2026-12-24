@@ -40,6 +40,8 @@ pub(crate) async fn run(
 ) -> crate::Result<()> {
     let mut approval = server.actions_policy.as_ref().filter(|p| p.include_updates);
     let mut retry = tokio::time::interval(Duration::from_secs(30));
+    // This loop has one event at a time, so events take no maintenance permit.
+    // The indexing that follows their own push can hold every permit.
     loop {
         let item = tokio::select! {
             biased;
@@ -195,11 +197,6 @@ pub(crate) fn claim(server: &Server, owned: Vec<(Uuid, u32)>) {
 }
 
 async fn settle_capture(server: &Server, pending: Unconfirmed) -> Result<()> {
-    let _permit = server
-        .maintenance_admission
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Error::CellUnavailable)?;
     let repo = server
         .repositories
         .by_id(pending.binding.repository)
@@ -342,11 +339,6 @@ async fn remove_root(server: &Arc<Server>, unused: Unused) -> Result<()> {
 }
 
 async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
-    let _permit = server
-        .maintenance_admission
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Error::CellUnavailable)?;
     let binding = &pending.push.binding;
     let repo = server
         .repositories

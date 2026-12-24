@@ -3405,6 +3405,33 @@ async fn a_server_that_starts_with_a_new_approval_tests_open_pull_requests() {
     close_with_worker(h, worker).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_start_while_maintenance_holds_every_permit() {
+    let keys = tempfile::tempdir().unwrap();
+    let mut h = skipping_host(memory(), keys.path()).await;
+    let worker = start_output_worker(&mut h);
+    let alice = h.login().await;
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    let permits = h.server.maintenance_admission.clone();
+    let count = u32::try_from(permits.available_permits()).unwrap();
+    let _maintenance = permits.acquire_many_owned(count).await.unwrap();
+
+    checkout.commit(CI, SKIPPED).await;
+    checkout.push("main").await;
+    ended(&h, &alice, 1).await;
+    checkout.git(&["switch", "-c", "topic"]).await;
+    checkout.commit("topic", "first").await;
+    checkout.push("topic").await;
+    propose(&h, &alice, "topic").await;
+    ended(&h, &alice, 2).await;
+    // The base branch moves: its own run and a new test merge.
+    checkout.git(&["switch", "main"]).await;
+    checkout.commit("base", "moved").await;
+    checkout.push("main").await;
+    ended(&h, &alice, 4).await;
+    close_with_worker(h, worker).await;
+}
+
 // The check limit ends a run before its plan reaches an attempt.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_over_the_check_limit_cannot_be_rerun() {

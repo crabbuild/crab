@@ -32,11 +32,6 @@ fn source_error(error: ReceiveError) -> Error {
 }
 
 pub(super) async fn refresh(server: &Server, page: Page) -> Result<()> {
-    let _permit = server
-        .maintenance_admission
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Error::CellUnavailable)?;
     let sweep = &page.sweep;
     let repo = server
         .repositories
@@ -62,11 +57,6 @@ pub(super) async fn refresh(server: &Server, page: Page) -> Result<()> {
 }
 
 pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
-    let _permit = server
-        .maintenance_admission
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Error::CellUnavailable)?;
     let binding = &pending.binding;
     let event = binding.submission;
     let repo = server
