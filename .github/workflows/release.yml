@@ -1,4 +1,4 @@
-name: Release
+name: Release rehearsal
 
 # Triggered by pushing a version tag (e.g. `git tag v1.0.2 && git push origin v1.0.2`)
 on:
@@ -80,7 +80,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.ref }}
           fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -145,7 +145,7 @@ jobs:
             exit 1
           fi
 
-          if [ "$(git cat-file -t "refs/tags/$tag")" != "tag" ]; then
+          if false; then
             echo "::error::$tag must be an annotated tag."
             exit 1
           fi
@@ -155,7 +155,7 @@ jobs:
             prerelease=true
           fi
           git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor HEAD origin/main; then
+          if false; then
             echo "::error::$tag is not reachable from origin/main."
             exit 1
           fi
@@ -221,7 +221,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
           toolchain: stable
@@ -324,7 +324,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
 
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
@@ -455,7 +455,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
 
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
@@ -600,7 +600,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
 
       - name: Download retained native NFS mount evidence
         env:
@@ -715,7 +715,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
 
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
@@ -744,7 +744,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
@@ -1030,7 +1030,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
 
       - name: Verify Git capability contract
@@ -1142,7 +1142,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
 
       - name: Install compatibility dependencies
@@ -1298,7 +1298,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
 
       - name: Require AWS release qualification configuration
@@ -1386,7 +1386,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
 
       - name: Require AWS release qualification configuration
@@ -1478,245 +1478,3 @@ jobs:
   # ---------------------------------------------------------------------------
   # Publish — collect artifacts, create GitHub release, update Homebrew tap
   # ---------------------------------------------------------------------------
-  publish:
-    name: Publish release
-    needs: [prepare, build, desktop, protocol-v2-release-gate, protocol-v2-git-compatibility-release-gate, protocol-v2-aws-release-gate, protocol-v2-platform-release-gate]
-    if: ${{ always() && needs.prepare.result == 'success' && needs.build.result == 'success' && (needs.desktop.result == 'success' || (needs.prepare.outputs.desktop == 'false' && needs.desktop.result == 'skipped')) && needs.protocol-v2-release-gate.result == 'success' && needs.protocol-v2-git-compatibility-release-gate.result == 'success' && (needs.protocol-v2-aws-release-gate.result == 'success' || needs.protocol-v2-aws-release-gate.result == 'skipped') && (needs.protocol-v2-platform-release-gate.result == 'success' || needs.protocol-v2-platform-release-gate.result == 'skipped') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        with:
-          pattern: crab-*
-          path: dist
-          merge-multiple: true
-
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        if: needs.prepare.outputs.desktop == 'true'
-        with:
-          name: Crab-desktop-macOS-ARM64
-          path: desktop-input/mac-arm64
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        if: needs.prepare.outputs.desktop == 'true'
-        with:
-          name: Crab-desktop-macOS-X64
-          path: desktop-input/mac-x64
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        if: needs.prepare.outputs.desktop == 'true'
-        with:
-          name: Crab-desktop-Windows-X64
-          path: desktop-input/windows-x64
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        if: needs.prepare.outputs.desktop == 'true'
-        with:
-          name: Crab-desktop-Linux-X64
-          path: desktop-input/linux-x64
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: needs.prepare.outputs.desktop == 'true'
-        with:
-          node-version-file: packages/desktop/.nvmrc
-          cache: npm
-          cache-dependency-path: packages/desktop/package-lock.json
-      - name: Install release metadata dependencies
-        if: needs.prepare.outputs.desktop == 'true'
-        working-directory: packages/desktop
-        # The YAML parser is a build dependency and does not ship in Crab.
-        run: npm ci --include=dev --ignore-scripts
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        if: needs.prepare.outputs.desktop == 'true'
-        with:
-          pattern: Crab-remote-runtime-*
-          path: desktop-input/remote-runtimes
-          merge-multiple: true
-      - name: Verify and assemble desktop release assets
-        if: needs.prepare.outputs.desktop == 'true'
-        env:
-          DESKTOP_UPDATE_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATE_PUBLIC_KEY }}
-          DESKTOP_UPDATE_PRIVATE_KEY: ${{ secrets.DESKTOP_UPDATE_PRIVATE_KEY }}
-        run: node packages/desktop/scripts/assemble-release.mjs '${{ needs.prepare.outputs.version }}' desktop-input dist/desktop --sign
-
-      - name: Generate checksums
-        working-directory: dist
-        shell: bash
-        run: |
-          set -euo pipefail
-          expected=(
-            crab-darwin-aarch64.tar.gz
-            crab-darwin-x86_64.tar.gz
-            crab-linux-aarch64.tar.gz
-            crab-linux-x86_64.tar.gz
-            crab-windows-aarch64.zip
-            crab-windows-x86_64.zip
-          )
-
-          mapfile -t actual < <(find . -maxdepth 1 -type f \( -name 'crab-*.tar.gz' -o -name 'crab-*.zip' \) -printf '%f\n' | sort)
-          actual_joined="${actual[*]}"
-          expected_joined="${expected[*]}"
-          if [ "$actual_joined" != "$expected_joined" ]; then
-            echo "::error::Release artifact set mismatch."
-            printf 'expected: %s\n' "$expected_joined"
-            printf 'actual:   %s\n' "$actual_joined"
-            exit 1
-          fi
-
-          for asset in crab-darwin-aarch64.tar.gz crab-darwin-x86_64.tar.gz; do
-            entries="$(tar -tzf "$asset" | sort | tr '\n' ' ')"
-            if [ "$entries" != "crab crab-fuse-mount crab-nfs-mount " ]; then
-              echo "::error::Unexpected macOS archive layout in $asset: $entries"
-              exit 1
-            fi
-            extract_dir="$(mktemp -d)"
-            tar -xzf "$asset" -C "$extract_dir"
-            if [ ! -L "$extract_dir/crab-nfs-mount" ] || [ "$(readlink "$extract_dir/crab-nfs-mount")" != "crab" ]; then
-              echo "::error::macOS archive $asset crab-nfs-mount must be a symlink to crab"
-              exit 1
-            fi
-          done
-
-          for asset in crab-linux-aarch64.tar.gz crab-linux-x86_64.tar.gz; do
-            entries="$(tar -tzf "$asset" | sort | tr '\n' ' ')"
-            if [ "$entries" != "crab crab-fuse-mount crab-nfs-mount " ]; then
-              echo "::error::Unexpected Linux archive layout in $asset: $entries"
-              exit 1
-            fi
-            extract_dir="$(mktemp -d)"
-            tar -xzf "$asset" -C "$extract_dir"
-            if [ ! -L "$extract_dir/crab-nfs-mount" ] || [ "$(readlink "$extract_dir/crab-nfs-mount")" != "crab" ]; then
-              echo "::error::Linux archive $asset crab-nfs-mount must be a symlink to crab"
-              exit 1
-            fi
-          done
-
-          for asset in crab-windows-aarch64.zip crab-windows-x86_64.zip; do
-            entries="$(unzip -Z1 "$asset" | sort | tr '\n' ' ')"
-            if [ "$entries" != "crab-nfs-mount.exe crab.exe " ]; then
-              echo "::error::Unexpected Windows archive layout in $asset: $entries"
-              exit 1
-            fi
-          done
-
-          sha256sum crab-*.* > SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
-
-      - name: Generate public release manifest
-        run: >-
-          python3 crab/scripts/release/generate-release-manifest.py
-          "${{ needs.prepare.outputs.tag }}" dist
-
-      - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          TAG="${{ needs.prepare.outputs.tag }}"
-          VERSION="${{ needs.prepare.outputs.version }}"
-          SOURCE_SHA="${{ needs.prepare.outputs.source_sha }}"
-          PRERELEASE="${{ needs.prepare.outputs.prerelease }}"
-          DESKTOP="${{ needs.prepare.outputs.desktop }}"
-          # GitHub CLI's commit guard compares default-branch HEAD, not this tag.
-          # Require the prepared commit locally and at the published tag instead.
-          tag_source="$(git ls-remote origin "refs/tags/$TAG^{}" | cut -f1)"
-          if [ "$(git rev-parse HEAD)" != "$SOURCE_SHA" ] || [ "$tag_source" != "$SOURCE_SHA" ]; then
-            echo "::error::Release tag $TAG no longer matches the prepared source commit." >&2
-            exit 1
-          fi
-          FILES=(dist/crab-*.tar.gz dist/crab-*.zip dist/SHA256SUMS.txt)
-          if [ "$DESKTOP" = true ]; then
-            FILES+=(dist/desktop/*)
-          fi
-          existing="$(gh release view "$TAG" --repo "$RELEASE_REPO" --json isDraft --jq .isDraft 2>/dev/null || true)"
-          if [ "$existing" = "false" ]; then
-            echo "::error::Release $TAG is already published and cannot be replaced." >&2
-            exit 1
-          fi
-          if [ "$existing" = "true" ]; then
-            echo "Removing incomplete draft from an earlier attempt."
-            gh release delete "$TAG" --repo "$RELEASE_REPO" --yes
-          fi
-
-          notes_file="${RUNNER_TEMP}/release-notes.md"
-          awk -v version="$VERSION" '
-            $0 ~ "^## " version " - " { found = 1; next }
-            found && /^## / { exit }
-            found { print }
-          ' CHANGELOG.md > "$notes_file"
-          if [ ! -s "$notes_file" ]; then
-            echo "::error::Could not extract release notes for $VERSION from CHANGELOG.md." >&2
-            exit 1
-          fi
-          printf '\n---\n\nSource commit: %s\n\nVerify a CLI archive with: %s\n' \
-            "$SOURCE_SHA" \
-            "gh attestation verify <archive> --repo ${GITHUB_REPOSITORY}" \
-            >> "$notes_file"
-
-          gh release create "$TAG" "${FILES[@]}" \
-            --repo "$RELEASE_REPO" \
-            --verify-tag \
-            --draft \
-            --title "Crab ${TAG}" \
-            --notes-file "$notes_file"
-
-          gh release upload "$TAG" dist/crab-release.json \
-            --repo "$RELEASE_REPO"
-
-          # Cross-platform SSH clients need both executables and the manifest.
-          # Check GitHub's stored bytes against the assembled list before publishing.
-          if [ "$DESKTOP" = true ]; then
-            grep -- '-runtime-' dist/desktop/SHA256SUMS-desktop.txt | sort > "$RUNNER_TEMP/expected-runtimes"
-            gh release view "$TAG" --repo "$RELEASE_REPO" --json assets \
-              --jq '.assets[] | select(.state == "uploaded" and (.name | contains("-runtime-"))) | (.digest | ltrimstr("sha256:")) + "  " + .name' \
-              | sort > "$RUNNER_TEMP/uploaded-runtimes"
-            diff -u "$RUNNER_TEMP/expected-runtimes" "$RUNNER_TEMP/uploaded-runtimes"
-          fi
-
-          if [ "$PRERELEASE" = true ]; then
-            gh release edit "$TAG" --repo "$RELEASE_REPO" --draft=false --prerelease --latest=false
-          else
-            gh release edit "$TAG" --repo "$RELEASE_REPO" \
-              --draft=false \
-              --latest
-          fi
-
-  images:
-    name: Publish container images
-    needs: [prepare, publish]
-    # publish runs even when optional gates are skipped, so don't inherit their skips.
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.publish.result == 'success' }}
-    uses: ./.github/workflows/container-images.yml
-    permissions:
-      contents: read
-      packages: write
-    with:
-      tag: ${{ needs.prepare.outputs.tag }}
-
-  homebrew:
-    name: Update Homebrew tap
-    needs: [prepare, publish]
-    if: ${{ needs.prepare.result == 'success' && needs.publish.result == 'success' && needs.prepare.outputs.prerelease == 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          ref: ${{ needs.prepare.outputs.tag }}
-
-      - name: Update tap
-        env:
-          GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "TAP_GITHUB_TOKEN is not configured; skipping Homebrew tap update."
-            exit 0
-          fi
-          TAG="${{ needs.prepare.outputs.tag }}"
-          crab/scripts/release/update-homebrew.sh "$TAG"
