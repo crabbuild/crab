@@ -977,12 +977,14 @@ impl Random {
 
 /// Plan one random ref change against the reference closures and advance them.
 ///
-/// `tips` holds every tip from before this transaction. Evidence can borrow any
-/// of them, also when its ref has moved on or disappeared.
+/// `tips` holds every tip from before this change. Evidence can borrow any of
+/// them, also when its ref has moved on or disappeared. `latest` is one that the
+/// same transaction brings.
 fn random_change(
     random: &mut Random,
     closures: &mut Closures,
     tips: &Tips,
+    latest: Option<u32>,
     next: &mut u32,
     name: &str,
 ) -> (Option<String>, Option<GitVisibilityEdit>) {
@@ -1002,8 +1004,9 @@ fn random_change(
     let mut added = (*next..*next + count).collect::<BTreeSet<_>>();
     let tip = random.pick(&added);
     added.extend(random.some_of(&known, 3));
-    let base = match &prior {
-        Some((tip, _)) if random.below(2) == 0 => *tip,
+    let base = match (&prior, latest) {
+        (_, Some(latest)) if random.below(2) == 0 => latest,
+        (Some((tip, _)), _) if random.below(2) == 0 => *tip,
         _ => random.pick(&tips.keys().copied().collect()),
     };
     let own = prior.as_ref().is_some_and(|(tip, _)| *tip == base);
@@ -1190,18 +1193,31 @@ impl RandomHistory {
         let mut objects = 43;
         let mut changes = Vec::new();
         for _ in 0..24 {
-            let names = (0..1 + random.below(2))
+            let names = (0..1 + random.below(4))
                 .map(|_| format!("refs/heads/r{}", random.below(5)))
                 .collect::<BTreeSet<_>>();
-            let edits = names
-                .into_iter()
-                .map(|name| {
-                    let (expected, edit) =
-                        random_change(&mut random, &mut closures, &tips, &mut objects, &name);
-                    (name, expected, edit)
-                })
-                .collect::<Vec<_>>();
-            tips.extend(closures.values().cloned());
+            // Evidence can build on a ref that comes later by name.
+            let mut names = names.into_iter().collect::<Vec<_>>();
+            for place in (1..names.len()).rev() {
+                names.swap(place, random.below(place + 1));
+            }
+            let mut latest = None;
+            let mut edits = Vec::new();
+            for name in names {
+                let (expected, edit) = random_change(
+                    &mut random,
+                    &mut closures,
+                    &tips,
+                    latest,
+                    &mut objects,
+                    &name,
+                );
+                if let Some((tip, closure)) = closures.get(&name) {
+                    tips.insert(*tip, closure.clone());
+                    latest = Some(*tip);
+                }
+                edits.push((name, expected, edit));
+            }
             changes.push((publish_changes(&layout, edits).await, closures.clone()));
         }
         Self {
@@ -1445,8 +1461,10 @@ async fn check_recalled_tips(refs: u32) {
     assert!(captured.recall(main).await.unwrap());
     assert!(find(&captured, tip(STEPS - 200)).is_some());
     assert!(find(&captured, tip(0)).is_none());
+    assert!(!captured.is_recalled(main));
     while captured.recall(main).await.unwrap() {}
     assert!(!captured.recall("refs/heads/unknown").await.unwrap());
+    assert!(captured.is_recalled(main) && captured.is_recalled("refs/heads/unknown"));
 
     let now = find(&captured, tip(STEPS)).unwrap();
     for step in [0, 1, 2, 99, 350, STEPS - 1] {
@@ -1516,6 +1534,35 @@ async fn recorded_steps_end_where_a_ref_was_replaced() {
     assert!(!captured.recall(&main).await.unwrap());
     let known = captured.tips().map(|(tip, _)| tip).collect::<Vec<_>>();
     assert_eq!(known, oids([4, 3]));
+}
+
+#[tokio::test]
+async fn refs_of_one_push_need_a_closure_that_none_of_them_borrows() {
+    let layout = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repositories/circle".into(),
+    );
+    let borrow = |name: &str, base, new| {
+        let edit = GitVisibilityEdit::from_delta_objects(
+            Some(number(base)),
+            number(new),
+            vec![number(new)],
+            Vec::new(),
+        );
+        (name.to_owned(), None, Some(edit))
+    };
+    let circle = vec![borrow("refs/heads/a", 1, 2), borrow("refs/heads/b", 2, 1)];
+    let paged = publish_changes(&layout, circle).await;
+    let complete = paged.materialize_visibility(layout.store()).await.unwrap();
+    let mut index = VisibilityReconciliation::from(initial());
+    index
+        .keep_bases([&complete].into_iter(), &BTreeMap::new())
+        .unwrap();
+    let captured = VisibilityReconciliation::Paged(Arc::new(empty(layout.store())));
+    for (mut proof, control) in [(captured, &paged), (index, &complete)] {
+        assert!(!proof.ready(control, &BTreeMap::new()).await.unwrap());
+        assert!(proof.apply(control).await.is_err());
+    }
 }
 
 #[tokio::test]

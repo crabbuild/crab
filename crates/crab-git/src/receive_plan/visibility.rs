@@ -7,12 +7,18 @@ use super::*;
 /// A pinned object source that knows the complete closures of some committed tips.
 ///
 /// The prior tips and membership answers must come from the same committed,
-/// generation-bound proof as `GraphSource`, so an object without a trusted kind is
-/// in no prior closure. A union of unrelated ref closures is not a valid prior
-/// closure. Sources must bound their own I/O and allocations.
+/// generation-bound proof as `GraphSource`, or from an earlier plan for the same
+/// push. A union of unrelated ref closures is not a valid prior closure. Sources
+/// must bound their own I/O and allocations.
 pub trait VisibilitySource: GraphSource {
     /// Tips that end a walk. None may lie in the closure of another.
     fn prior_tips(&self) -> Vec<ObjectId>;
+
+    /// Whether a prior closure can hold objects without a trusted kind, because an
+    /// earlier plan for the same push described it.
+    fn priors_hold_received(&self) -> bool {
+        false
+    }
 
     /// Whether any prior tip reaches each object, in order.
     fn in_prior_closures(
@@ -247,14 +253,15 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
                 .map(|link| link.oid),
         )?;
         if !priors.is_empty() {
-            let proven = links
+            let asks_all = self.source.priors_hold_received();
+            let asked = links
                 .iter()
-                .filter(|link| link.proven || self.proven_kind(&link.oid).is_some())
+                .filter(|link| asks_all || link.proven || self.proven_kind(&link.oid).is_some())
                 .map(|link| link.oid)
                 .filter(|oid| !priors.contains(oid))
                 .collect::<Vec<_>>();
-            let members = self.in_prior_closures(&proven)?;
-            let members = proven.into_iter().zip(members);
+            let members = self.in_prior_closures(&asked)?;
+            let members = asked.into_iter().zip(members);
             reached.members.extend(priors);
             reached
                 .members

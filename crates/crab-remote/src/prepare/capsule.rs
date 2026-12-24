@@ -123,6 +123,28 @@ impl Prepared {
             .await?;
             base_catalog.apply(&shared_catalog)?;
         }
+        let edits = self
+            .updates
+            .iter()
+            .map(|update| {
+                crab_metadata::capsule_protocol::CapsuleRefEdit::new(
+                    update.name.clone(),
+                    update.old.map(|oid| oid.to_string()),
+                    update.new.map(|oid| oid.to_string()),
+                    self.plan
+                        .peeled()
+                        .get(&update.name)
+                        .map(ToString::to_string),
+                )
+            })
+            .collect::<Vec<_>>();
+        let visibility = (!self.visibility.is_empty())
+            .then(|| {
+                crab_metadata::capsule_protocol::CapsuleVisibilityDelta::new(
+                    self.visibility.clone(),
+                )
+            })
+            .transpose()?;
         if let Some((source_prefix, source_view)) = source {
             let missing: Vec<_> = hashes
                 .into_iter()
@@ -141,9 +163,11 @@ impl Prepared {
             // source intent by final authenticated visibility, never by pack presence.
             let captured_visibility = view.git_visibility_index().await?;
             let mut final_visibility = captured_visibility.clone();
-            for (name, edit) in &self.visibility {
-                final_visibility.apply_ref_edit(name.clone(), edit)?;
-            }
+            let transaction = crab_metadata::capsule_protocol::CapsuleTransaction::new(
+                view.root().digest(),
+                edits.clone(),
+            )?;
+            view.extend_git_visibility(&mut final_visibility, &transaction, visibility.as_ref())?;
             let selected_destination_literals = self
                 .captured_literals
                 .iter()
@@ -292,30 +316,12 @@ impl Prepared {
             );
         }
         let mut sections = Vec::with_capacity(1);
-        if !self.visibility.is_empty() {
-            let visibility = crab_metadata::capsule_protocol::CapsuleVisibilityDelta::new(
-                self.visibility.clone(),
-            )?;
+        if let Some(visibility) = visibility {
             sections.push(crab_metadata::capsule_protocol::CapsuleSection::new(
                 crab_metadata::capsule_protocol::CapsuleSectionKind::VisibilityDelta,
                 visibility.encode()?,
             ));
         }
-        let edits = self
-            .updates
-            .iter()
-            .map(|update| {
-                crab_metadata::capsule_protocol::CapsuleRefEdit::new(
-                    update.name.clone(),
-                    update.old.map(|oid| oid.to_string()),
-                    update.new.map(|oid| oid.to_string()),
-                    self.plan
-                        .peeled()
-                        .get(&update.name)
-                        .map(ToString::to_string),
-                )
-            })
-            .collect::<Vec<_>>();
         let changes_namespace = edits
             .iter()
             .any(|edit| edit.expected_old().is_none() != edit.new_oid().is_none());

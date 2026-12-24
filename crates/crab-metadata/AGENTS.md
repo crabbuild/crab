@@ -46,7 +46,7 @@ Trace one path: `crates/crab-write/src/journal.rs` → `commit_ref_transaction` 
   Source: `crates/crab-metadata/src/git_visibility/mod.rs`.
 - `CapturedVisibility` answers membership from checkpoint pages and applied edits. Copies share their layers, so applying a control to one copy never changes another. Its paged and complete paths must give equal answers.
   Source: `crates/crab-metadata/src/capsule_protocol/captured_visibility.rs`.
-- Evidence can start from the closure of another ref's tip (`GitVisibilityEdit::borrowed_base`). Readers that apply controls in order call `keep_bases` first, so the closure survives when that ref moves within the same capture, and `drop_bases` at the end. A base that no captured ref shows is an error, never an empty closure.
+- Evidence can start from the closure of another ref's tip (`GitVisibilityEdit::borrowed_base`). Readers that apply controls in order call `keep_bases` first, so the closure survives when that ref moves within the same capture, and `drop_bases` at the end. A base that no captured ref shows is an error, never an empty closure. The refs of one transaction can build on each other, so readers apply them in `evidence_order` and not by name.
   Source: `crates/crab-metadata/src/git_visibility/mod.rs`.
 - Remote index writers reject entries for unopened indexes before buffering either batch. A successful write is not durable until close.
   Source: `crates/crab-metadata/src/remote_index.rs`.

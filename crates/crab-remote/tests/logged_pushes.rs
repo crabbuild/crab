@@ -18,7 +18,7 @@ use crab_git::{
     incoming_pack::{ReceiveLimits, ScratchSpace},
     receive_plan::{GraphLimits, RefPolicy, RefUpdate},
 };
-use crab_metadata::capsule_protocol::VisibilityReconciliation;
+use crab_metadata::capsule_protocol::{CapsuleRun, VisibilityReconciliation};
 use crab_read::{
     FetchNegotiation, FetchSelection,
     capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture, CapsuleRepositoryView},
@@ -50,7 +50,7 @@ const PACK: ReceiveLimits = ReceiveLimits {
     max_delta_depth: 128,
 };
 const GRAPH: GraphLimits = GraphLimits {
-    max_ref_updates: 16,
+    max_ref_updates: 256,
     max_graph_steps: 100_000_000,
     max_object_bytes: 64 * 1024 * 1024,
     max_read_bytes: LIMIT,
@@ -58,6 +58,14 @@ const GRAPH: GraphLimits = GraphLimits {
 
 const MAIN: &str = "refs/heads/main";
 const PERSON: &str = "Test <test@example.invalid> 1700000000 +0000";
+
+/// Somebody who writes a commit some seconds later.
+fn person(seconds: usize) -> String {
+    format!(
+        "Test <test@example.invalid> {} +0000",
+        1_700_000_000 + seconds
+    )
+}
 
 fn setting(name: &str, default: usize) -> usize {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
@@ -122,7 +130,7 @@ fn history(
     for push in 0..pushes {
         let branch = push % branches;
         writeln!(stream, "commit refs/heads/b{branch}\nmark :{}", push + 2).unwrap();
-        writeln!(stream, "committer {PERSON}\ndata 4\npush").unwrap();
+        writeln!(stream, "committer {}\ndata 4\npush", person(push + 1)).unwrap();
         if push < branches {
             writeln!(stream, "from :1").unwrap();
         }
@@ -461,7 +469,12 @@ impl Developer {
     fn commit(&mut self, parents: Vec<ObjectId>) -> ObjectId {
         let number = self.commits.len();
         let message = format!("commit {number}");
-        let mut stream = format!("commit refs/scratch/{number}\nmark :1\ncommitter {PERSON}\n");
+        // Some clocks are wrong.
+        let written = match self.random.below(4) {
+            0 => person(self.random.below(1000)),
+            _ => person(number),
+        };
+        let mut stream = format!("commit refs/scratch/{number}\nmark :1\ncommitter {written}\n");
         stream.push_str(&format!("data {}\n{message}\n", message.len()));
         for (position, parent) in parents.iter().enumerate() {
             let relation = if position == 0 { "from" } else { "merge" };
@@ -839,7 +852,13 @@ async fn random_pushes(seed: u64, steps: usize) -> (usize, Fetched) {
     for step in 0..steps {
         let step = format!("seed {seed}, step {step}");
         let mut updates = BTreeMap::new();
-        for _ in 0..=developer.random.below(8) / 5 {
+        // Refs of one push can build on each other.
+        let moves = match developer.random.below(8) {
+            0 => 2 * names.len(),
+            1..=3 => 2,
+            _ => 1,
+        };
+        for _ in 0..moves {
             let name = if tips.is_empty() {
                 MAIN
             } else {
@@ -1302,6 +1321,74 @@ async fn a_branch_can_start_inside_the_history_of_the_last_of_many_branches() {
     session.push(directory, vec![again]).await;
     assert_view(&session, &developer, "many branches").await;
     session.runtime.shutdown().await;
+}
+
+/// Count the objects that the evidence of a push lists.
+fn listed_objects(logged: &LoggedPublication) -> usize {
+    let run = CapsuleRun::decode(logged.leaf.clone()).unwrap();
+    let capsules = run.capsules().iter();
+    let listed = capsules.map(|capsule| {
+        let evidence = capsule.visibility_delta().unwrap().unwrap();
+        let edits = evidence.edits().values();
+        edits
+            .map(|edit| edit.added.len() + edit.removed.len())
+            .sum::<usize>()
+    });
+    listed.sum()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tags_of_one_push_list_their_common_history_only_once() {
+    const TAGS: usize = 40;
+    for is_mirror in [true, false] {
+        let developer = Developer::new(7);
+        let directory = developer.directory.path();
+        let (_, commits) = history(directory, 200, 1, 2 * TAGS);
+        let tags = commits.chunks(2).enumerate().map(|(number, commits)| {
+            let commit = commits[0];
+            let tag = format!("object {commit}\ntype commit\ntag v{number}\ntagger {PERSON}\n\n\n");
+            let tag = git(directory, &["mktag"], tag.as_bytes());
+            RefUpdate {
+                // The order of their names is not the order of their commits.
+                name: format!("refs/tags/v{:02}", TAGS - number),
+                old: None,
+                new: Some(ObjectId::from_hex(tag.trim_ascii_end()).unwrap()),
+            }
+        });
+        let mut updates = tags.collect::<Vec<_>>();
+        updates.sort_by(|left, right| left.name.cmp(&right.name));
+        let main = RefUpdate {
+            name: MAIN.to_owned(),
+            old: None,
+            new: commits.last().copied(),
+        };
+        let reads = Arc::new(Reads::default());
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_storage_observer(reads.clone());
+        let mut session = Session::new(store).await;
+        // A push that publishes directly has no other ref to build on.
+        session.borrows = false;
+        if is_mirror {
+            updates.push(main);
+        } else {
+            session.push(directory, vec![main]).await;
+            session.checkpoint().await;
+        }
+        let tips = updates.iter().filter_map(|update| update.new);
+        let objects = developer.closure(&tips.collect::<Vec<_>>()).len();
+        let refs = updates.len();
+        reads.0.lock().unwrap().clear();
+        session.push(directory, updates).await;
+        let requests = reads.0.lock().unwrap().len();
+        let listed = listed_objects(session.waiting.last().unwrap());
+        println!("{refs} refs list {listed} of {objects} objects after {requests} requests");
+        // Each one also takes the tag away that it builds on.
+        assert!(listed < objects + refs);
+        assert_view(&session, &developer, "many tags").await;
+        session.checkpoint().await;
+        assert_view(&session, &developer, "checkpoint").await;
+        session.runtime.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

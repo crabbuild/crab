@@ -25,6 +25,11 @@ impl VisibilitySource for Visibility {
         self.priors.clone()
     }
 
+    fn priors_hold_received(&self) -> bool {
+        let is_committed = |prior| self.source.objects.contains_key(prior);
+        !self.priors.iter().all(is_committed)
+    }
+
     fn in_prior_closures(
         &mut self,
         oids: &[ObjectId],
@@ -395,7 +400,7 @@ fn streamed_structure_refuses_to_feed_commit_observers() {
 }
 
 #[test]
-fn received_frontier_stops_at_committed_commits() {
+fn received_frontier_stops_at_committed_and_known_commits() {
     let (_, old, root) = base();
     let side = object_id(Kind::Commit, &commit(root, &[], "side"));
     let first_body = commit(root, &[old], "first");
@@ -409,28 +414,76 @@ fn received_frontier_stops_at_committed_commits() {
         (Kind::Commit, merge_body),
         (Kind::Tag, tag_body),
     ]);
-    for (tip, expected) in [
-        (tagged, BTreeSet::from([old, side])),
-        (first, BTreeSet::from([old])),
-        (old, BTreeSet::from([old])),
-    ] {
-        assert_eq!(
-            ReceivedGraph::new(&incoming)
-                .frontier(tip, 100, || false)
-                .unwrap(),
-            expected,
-            "{tip}"
-        );
-    }
     let graph = ReceivedGraph::new(&incoming);
+    for (tip, known, expected) in [
+        (tagged, None, BTreeSet::from([old, side])),
+        (tagged, Some(first), BTreeSet::from([first, side])),
+        (first, None, BTreeSet::from([old])),
+        (first, Some(first), BTreeSet::from([first])),
+        (old, None, BTreeSet::from([old])),
+    ] {
+        let frontier = graph.frontier(tip, |oid| Some(*oid) == known, 100, || false);
+        assert_eq!(frontier.unwrap(), expected, "{tip} with {known:?}");
+    }
     assert!(matches!(
-        graph.frontier(tagged, 5, || false),
+        graph.frontier(tagged, |_| false, 5, || false),
         Err(ReceivePlanError::Limit("graph steps"))
     ));
     assert!(matches!(
-        graph.frontier(tagged, 100, || true),
+        graph.frontier(tagged, |_| false, 100, || true),
         Err(ReceivePlanError::Cancelled)
     ));
+}
+
+#[test]
+fn a_tip_is_peeled_without_reading_the_files_that_a_tag_can_name() {
+    let (mut source, old, root) = base();
+    source.trusted = true;
+    let inner = tag(old, Kind::Commit, "inner");
+    let inner_oid = object_id(Kind::Tag, &inner);
+    let outer = tag(inner_oid, Kind::Tag, "outer");
+    let outer_oid = object_id(Kind::Tag, &outer);
+    let files = tag(root, Kind::Tree, "files");
+    let files_oid = object_id(Kind::Tag, &files);
+    let incoming = incoming(&[(Kind::Tag, inner), (Kind::Tag, outer), (Kind::Tag, files)]);
+    let mut graph = ReceivedGraph::new(&incoming);
+    let mut peel = |tip| {
+        let peeled = graph.peel(tip, &mut source, graph_limits(), || false);
+        let peeled = peeled.unwrap();
+        (peeled.tags, peeled.commit)
+    };
+    let commit = Some((old, 1_700_000_000));
+    assert_eq!(peel(outer_oid), (vec![outer_oid, inner_oid], commit));
+    assert_eq!(peel(old), (Vec::new(), commit));
+    assert_eq!(peel(files_oid), (vec![files_oid], None));
+    assert_eq!(source.reads, [old]);
+}
+
+#[test]
+fn received_objects_that_an_earlier_tip_of_the_same_push_reaches_are_not_added() {
+    let (source, old, root) = base();
+    let blob = object_id(Kind::Blob, b"new");
+    let files = tree(&[("100644", b"file", blob)]);
+    let files_oid = object_id(Kind::Tree, &files);
+    let first = commit(files_oid, &[old], "first");
+    let first_oid = object_id(Kind::Commit, &first);
+    let second = commit(files_oid, &[first_oid], "second");
+    let new = object_id(Kind::Commit, &second);
+    let mut source = Visibility {
+        source,
+        priors: vec![first_oid],
+        members: HashSet::from([old, root, blob, files_oid, first_oid]),
+    };
+    let incoming = incoming(&[
+        (Kind::Blob, b"new".to_vec()),
+        (Kind::Tree, files),
+        (Kind::Commit, first),
+        (Kind::Commit, second),
+    ]);
+    assert_eq!(
+        plan_visibility(&incoming, new, &mut source, graph_limits(), || false).unwrap(),
+        RefVisibility::Additive { added: vec![new] }
+    );
 }
 
 #[test]

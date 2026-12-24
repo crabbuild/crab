@@ -18,6 +18,16 @@ pub struct ReceivedGraph<'a, R> {
     pub(super) covers: HashMap<ObjectId, Cover>,
 }
 
+/// What a tip names.
+pub struct Peeled {
+    /// Its tags, from the outside in.
+    pub tags: Vec<ObjectId>,
+    /// The commit beneath them, and when it says that it was written, in seconds.
+    ///
+    /// Anyone can claim any time, so no more than the cost of a plan may depend on it.
+    pub commit: Option<(ObjectId, i64)>,
+}
+
 /// Which links of a received tree need a check of their own.
 pub(super) enum Cover {
     /// All of them, because another tree relies on this one.
@@ -49,14 +59,15 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
         }
     }
 
-    /// Committed commits and tags that `new` first reaches outside the received objects.
+    /// Commits and tags that `new` first reaches among the committed and `known` ones.
     ///
-    /// A proven ref whose tip is in this set is a candidate prior closure for
+    /// A tip in this set whose closure is proven is a candidate prior closure for
     /// [`plan_visibility`], which reuses it only after finding that tip in the
-    /// new graph. Follows received commits and tags only, in at most `max_steps`.
+    /// new graph. Follows other received commits and tags, in at most `max_steps`.
     pub fn frontier(
         &self,
         new: ObjectId,
+        known: impl Fn(&ObjectId) -> bool,
         max_steps: usize,
         cancelled: impl Fn() -> bool,
     ) -> Result<BTreeSet<ObjectId>> {
@@ -68,7 +79,11 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
             if cancelled() {
                 return Err(ReceivePlanError::Cancelled);
             }
-            let Some(object) = self.incoming.load(&oid)? else {
+            let object = match known(&oid) {
+                true => None,
+                false => self.incoming.load(&oid)?,
+            };
+            let Some(object) = object else {
                 frontier.insert(oid);
                 continue;
             };
@@ -84,6 +99,32 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
             );
         }
         Ok(frontier)
+    }
+
+    /// Find the commit beneath a validated `tip`.
+    pub fn peel<S: GraphSource>(
+        &mut self,
+        tip: ObjectId,
+        source: &mut S,
+        limits: GraphLimits,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Peeled> {
+        let mut validator = Validator::new(self, source, limits, cancelled);
+        let mut tags = Vec::new();
+        let mut oid = tip;
+        loop {
+            // Only commits and tags are read, because a blob can be large.
+            let commit = match validator.kind(oid)? {
+                Kind::Tag => {
+                    tags.push(oid);
+                    oid = validator.target(oid)?;
+                    continue;
+                }
+                Kind::Commit => Some((oid, validator.load(oid)?.written)),
+                Kind::Tree | Kind::Blob => None,
+            };
+            return Ok(Peeled { tags, commit });
+        }
     }
 
     /// Commits and tags that the committed ones in `oids` link to.

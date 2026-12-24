@@ -24,7 +24,7 @@ mod received;
 mod visibility;
 use graph::{Cover, Validator, is_history, parents, same_kind};
 pub use {
-    graph::ReceivedGraph,
+    graph::{Peeled, ReceivedGraph},
     received::{Received, ReceivedEntry, ReceivedObject, VerifiedObjects},
     visibility::{
         CommitObserver, RefVisibility, VisibilitySource, beyond_priors, plan_visibility,

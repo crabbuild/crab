@@ -2168,24 +2168,31 @@ impl CapsuleRepositoryView {
         candidate: &Capsule,
     ) -> Result<BTreeMap<String, Vec<String>>> {
         let mut index = self.git_visibility_index().await?;
-        index.keep_bases(
-            borrowed_tips(
-                &candidate.transaction()?,
-                candidate.visibility_delta()?.as_ref(),
-            )?
-            .into_iter()
-            .collect(),
-            &self.refs,
-        )?;
-        if !capsule_is_ready(candidate, &self.refs, &index)? {
+        let delta = candidate.visibility_delta()?;
+        self.extend_git_visibility(&mut index, &candidate.transaction()?, delta.as_ref())?;
+        Ok(index.ref_closures())
+    }
+
+    /// Apply a transaction that is not published yet to this view's complete `index`.
+    pub fn extend_git_visibility(
+        &self,
+        index: &mut crab_metadata::git_visibility::GitVisibilityIndex,
+        transaction: &crab_metadata::capsule_protocol::CapsuleTransaction,
+        delta: Option<&crab_metadata::capsule_protocol::CapsuleVisibilityDelta>,
+    ) -> Result<()> {
+        let borrowed = borrowed_tips(transaction, delta)?;
+        index.keep_bases(borrowed.into_iter().collect(), &self.refs)?;
+        let is_ready = visibility_is_ready(transaction, delta, &self.refs, index);
+        if !is_ready.map_err(metadata_control_error)? {
             return Err(corrupt_path(
                 "candidate capsule Git visibility",
                 "candidate does not extend the pinned repository view",
             ));
         }
-        apply_capsule_visibility_index(candidate, &mut index)?;
+        apply_transaction_visibility_index(transaction, delta, index)
+            .map_err(metadata_control_error)?;
         index.drop_bases();
-        Ok(index.ref_closures())
+        Ok(())
     }
 
     fn git_pack_manifest_entries(

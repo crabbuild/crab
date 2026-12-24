@@ -1,8 +1,9 @@
 //! Captured visibility closure layers; physical presence never grants membership.
 use super::pointer::paged::MAX_CATALOG_BYTES;
 use crate::capsule_protocol::{
-    CapsuleControl, CapsuleTransaction, CapsuleVisibilityDelta, CapsuleVisibilityReader,
-    LayeredVisibilityReader, RecordedStep, VisibilityChange, VisibilityEditHeader,
+    CapsuleControl, CapsuleRefEdit, CapsuleTransaction, CapsuleVisibilityDelta,
+    CapsuleVisibilityReader, LayeredVisibilityReader, RecordedStep, VisibilityChange,
+    VisibilityEditHeader,
 };
 use crate::error::{MetadataError, Result};
 use crate::git_visibility::{GitVisibilityIndex, GitVisibilityOid, decode_oid, encode_oid};
@@ -10,7 +11,7 @@ use crate::pages::PageWork;
 use crab_storage::Store;
 use futures_util::StreamExt;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
@@ -345,6 +346,59 @@ impl Initial {
     }
 }
 
+/// The planned layers that changed each object, newest first.
+///
+/// A push of a thousand tags plans a chain of as many closures. A walk asks about
+/// every object that it meets, so it cannot look into all of them one by one.
+#[derive(Clone, Default)]
+struct PlannedChanges {
+    /// Whether each layer is a planned one. Later layers are not.
+    layers: Vec<bool>,
+    newest: HashMap<GitVisibilityOid, usize>,
+    changes: Vec<PlannedChange>,
+}
+
+#[derive(Clone, Copy)]
+struct PlannedChange {
+    layer: usize,
+    present: bool,
+    /// Place of the next older change of the same object.
+    older: Option<usize>,
+}
+
+impl PlannedChanges {
+    fn add(&mut self, layer: usize, changes: &Changes) {
+        self.layers.resize(layer, false);
+        self.layers.push(true);
+        for (oids, present) in [(&changes.added, true), (&changes.removed, false)] {
+            for oid in oids {
+                let older = self.newest.insert(*oid, self.changes.len());
+                self.changes.push(PlannedChange {
+                    layer,
+                    present,
+                    older,
+                });
+            }
+        }
+    }
+
+    fn contains(&self, layer: usize) -> bool {
+        self.layers.get(layer) == Some(&true)
+    }
+
+    /// Tell whether the newest change among the `chosen` layers added `oid`.
+    fn find(&self, oid: &GitVisibilityOid, chosen: &[bool]) -> Option<bool> {
+        let mut next = self.newest.get(oid).copied();
+        while let Some(change) = next.and_then(|place| self.changes.get(place)) {
+            if chosen.get(change.layer) == Some(&true) {
+                return Some(change.present);
+            }
+            next = change.older;
+        }
+        None
+    }
+}
+
 /// Retain immutable prior ref closures while applying authenticated visibility edits.
 ///
 /// Copies share every applied layer, so a later capture can extend an earlier one.
@@ -358,8 +412,10 @@ pub struct CapturedVisibility {
     refs: BTreeMap<String, usize>,
     /// Changed objects that the layers hold in memory.
     loaded: u64,
-    /// The refs of which this copy recalled older tips.
-    recalled: BTreeMap<String, Recalled>,
+    /// The refs of which this copy recalled older tips. `None` means that no more are
+    /// left.
+    recalled: BTreeMap<String, Option<Recalled>>,
+    planned: PlannedChanges,
 }
 
 /// How far one ref's recorded steps lead back so far.
@@ -367,10 +423,16 @@ pub struct CapturedVisibility {
 struct Recalled {
     steps: u32,
     oldest: usize,
-    is_complete: bool,
 }
 
 impl CapturedVisibility {
+    /// Open a capture of a repository without refs.
+    pub fn empty(store: Store) -> Result<Self> {
+        let none = "0".repeat(64);
+        let index = GitVisibilityIndex::new(0, none.clone(), none, BTreeMap::new())?;
+        Self::new(store, index, &BTreeMap::new())
+    }
+
     /// Seed captured closures from complete authenticated visibility evidence.
     ///
     /// `tips` names the refs as `initial` describes them.
@@ -438,7 +500,34 @@ impl CapturedVisibility {
             refs,
             loaded: 0,
             recalled: BTreeMap::new(),
+            planned: PlannedChanges::default(),
         })
+    }
+
+    /// Know the closure of `tip`, which a push that is being planned brings.
+    ///
+    /// It holds what `base` does, plus `added` and minus `removed`. Without a base,
+    /// `added` is all of it. Both lists are exact, sorted and disjoint. No ref
+    /// points at the tip yet, so only a private copy should plan it.
+    pub fn plan(
+        &mut self,
+        tip: GitVisibilityOid,
+        base: Option<Closure>,
+        added: Vec<GitVisibilityOid>,
+        removed: Vec<GitVisibilityOid>,
+    ) -> Closure {
+        let changes = Changes { added, removed };
+        let layer = self.layers.len();
+        self.planned.add(layer, &changes);
+        self.layers.push(Arc::new(Layer {
+            tip,
+            parent: base.map(|base| base.0),
+            evidence: Evidence::Loaded {
+                changes,
+                replaces: base.is_none(),
+            },
+        }));
+        Closure(layer)
     }
 
     /// The current closure of `name`.
@@ -521,6 +610,12 @@ impl CapturedVisibility {
         Ok(())
     }
 
+    /// Whether an earlier [`Self::recall`] learned all that there is of `name`.
+    #[must_use]
+    pub fn is_recalled(&self, name: &str) -> bool {
+        self.history.is_none() || self.recalled.get(name).is_some_and(Option::is_none)
+    }
+
     /// Learn older tips of `name` from the steps that the checkpoint recorded.
     ///
     /// Steps end where the ref did not simply grow. Returns whether new tips are
@@ -534,32 +629,27 @@ impl CapturedVisibility {
             None => {
                 let mut layers = self.layers.iter();
                 let is_initial = |layer: &Arc<Layer>| matches!(&layer.evidence, Evidence::Initial(initial) if initial == name);
-                let Some(oldest) = layers.position(is_initial) else {
-                    return Ok(false);
-                };
-                Recalled {
-                    steps: 0,
-                    oldest,
-                    is_complete: false,
-                }
+                let oldest = layers.position(is_initial);
+                oldest.map(|oldest| Recalled { steps: 0, oldest })
             }
+        };
+        let Some(recalled) = recalled else {
+            self.recalled.insert(name.to_owned(), None);
+            return Ok(false);
         };
         let room = MAX_RECALLED_STEPS - recalled.steps;
         let limit = recalled.steps.max(RECALLED_STEPS).min(room);
-        if recalled.is_complete || limit == 0 {
-            return Ok(false);
-        }
         let steps = reader
             .recorded_steps(&self.store, name, recalled.steps, limit)
             .await?;
         let mut next = Recalled {
             steps: recalled.steps + limit,
-            is_complete: (steps.len() as u64) < u64::from(limit),
             ..recalled
         };
+        let mut is_complete = next.steps == MAX_RECALLED_STEPS || steps.len() < limit as usize;
         for step in steps {
             if step.to != self.layer(next.oldest)?.tip {
-                next.is_complete = true;
+                is_complete = true;
                 break;
             }
             let layer = Layer {
@@ -574,7 +664,8 @@ impl CapturedVisibility {
             next.oldest = self.layers.len();
             self.layers.push(Arc::new(layer));
         }
-        self.recalled.insert(name.to_owned(), next);
+        let left = (!is_complete).then_some(next);
+        self.recalled.insert(name.to_owned(), left);
         Ok(next.oldest != recalled.oldest)
     }
 
@@ -752,6 +843,16 @@ impl CapturedVisibility {
         while let Some(index) = next
             && !pending.is_empty()
         {
+            if self.planned.contains(index) {
+                let (chosen, rest) = self.planned_chain(index)?;
+                pending.retain(|position| {
+                    let change = self.planned.find(&oids[*position], &chosen);
+                    result[*position] = change == Some(true);
+                    change.is_none()
+                });
+                next = rest;
+                continue;
+            }
             let layer = self.layer(index)?;
             match &layer.evidence {
                 Evidence::Initial(name) => {
@@ -795,6 +896,21 @@ impl CapturedVisibility {
             next = layer.parent;
         }
         Ok(result)
+    }
+
+    /// Mark the planned layers that `index` builds on, itself included.
+    ///
+    /// Also returns the first layer below them, unless they list a whole closure.
+    fn planned_chain(&self, index: usize) -> Result<(Vec<bool>, Option<usize>)> {
+        let mut chosen = vec![false; index + 1];
+        let mut next = Some(index);
+        while let Some(index) = next
+            && self.planned.contains(index)
+        {
+            chosen[index] = true;
+            next = self.layer(index)?.base();
+        }
+        Ok((chosen, next))
     }
 
     /// Tell which objects any current ref holds, asking the `likely` refs first and
@@ -911,15 +1027,29 @@ impl CapturedVisibility {
         Ok(objects)
     }
 
-    /// Find the exact closure of `tip` among the first `end` layers.
+    /// Find the exact closure of `tip`.
     ///
     /// A tip that merely lies in a closure does not count: the rest of that
     /// closure is not reachable from it. Layers stay after their refs move on or
     /// disappear, because a capture can order such a change before its borrower.
-    fn known(&self, tip: &str, end: usize) -> Result<Option<usize>> {
-        let tip = decode_oid(tip)?;
-        let mut layers = self.layers.iter().take(end);
-        Ok(layers.rposition(|layer| layer.tip == tip))
+    fn known(&self, tip: &GitVisibilityOid) -> Option<usize> {
+        self.layers.iter().rposition(|layer| layer.tip == *tip)
+    }
+
+    /// Order the edits of one transaction, see [`evidence_order`].
+    fn order(
+        &self,
+        edits: &[CapsuleRefEdit],
+        headers: &[Option<VisibilityEditHeader>],
+    ) -> Result<Option<Vec<usize>>> {
+        let links = edits.iter().zip(headers).map(|(edit, header)| {
+            let new = header.as_ref().map(VisibilityEditHeader::new_oid);
+            let borrowed = header
+                .as_ref()
+                .and_then(|header| header.borrowed_base(edit.expected_old()));
+            EvidenceLink::new(new, borrowed, |tip| self.known(tip).is_some())
+        });
+        Ok(evidence_order(&links.collect::<Result<Vec<_>>>()?))
     }
 
     /// Check expected ref values and captured prior-closure availability.
@@ -939,20 +1069,17 @@ impl CapturedVisibility {
         let Some((_, headers)) = control.paged_visibility_headers(&self.store).await? else {
             return Ok(true);
         };
-        for (edit, header) in control.transaction().edits().iter().zip(headers) {
-            let Some(header) = header else {
-                continue;
-            };
-            if edit.expected_old().is_some() && !self.refs.contains_key(edit.ref_name()) {
-                return Ok(false);
-            }
-            if let Some(tip) = header.borrowed_base(edit.expected_old())
-                && self.known(tip, self.layers.len())?.is_none()
-            {
-                return Ok(false);
-            }
+        let edits = control.transaction().edits();
+        let mut live = edits
+            .iter()
+            .zip(&headers)
+            .filter(|(_, header)| header.is_some());
+        if live.any(|(edit, _)| {
+            edit.expected_old().is_some() && !self.refs.contains_key(edit.ref_name())
+        }) {
+            return Ok(false);
         }
-        Ok(true)
+        Ok(self.order(edits, &headers)?.is_some())
     }
 
     /// Apply one authenticated control without widening to mutable ref state.
@@ -969,18 +1096,25 @@ impl CapturedVisibility {
         };
         let reader = retained.tip_scan();
         let edits = control.transaction().edits();
+        let order = self.order(edits, &headers)?.ok_or_else(|| {
+            corrupt_path(
+                "capsule Git visibility",
+                "visibility edit borrows a closure that nothing supplies",
+            )
+        })?;
         let headers = headers
             .into_iter()
             .map(|header| header.map(Arc::new))
             .collect::<Vec<_>>();
         // A tip's own edit evidence does not depend on earlier closure layers.
         // Serial reads cost one storage round trip per page per ref, so read
-        // later tips ahead. Consumption stays in edit order: closure checks and
+        // later tips ahead. Consumption keeps this order: closure checks and
         // their errors keep sequential precedence. The first read runs alone to
         // warm the pages every tip shares.
         let store = self.store.clone();
-        let mut reads = headers
+        let mut reads = order
             .iter()
+            .map(|index| &headers[*index])
             .map(|header| {
                 let load = header.as_ref().is_some_and(|header| {
                     let count = u64::from(header.added_count()) + u64::from(header.removed_count());
@@ -1022,16 +1156,15 @@ impl CapturedVisibility {
             .then(|read| read)
             .chain(futures_util::stream::iter(reads).buffered(TIP_READS));
         let mut tips = std::pin::pin!(tips);
-        // One control moves its refs together, so it borrows only earlier closures.
-        let earlier = self.layers.len();
-        for (edit, header) in edits.iter().zip(headers) {
+        for index in order {
+            let (edit, header) = (&edits[index], headers[index].clone());
             let tip = tips.next().await;
             let Some(header) = header else {
                 self.refs.remove(edit.ref_name());
                 continue;
             };
             let parent = match header.borrowed_base(edit.expected_old()) {
-                Some(tip) => self.known(tip, earlier)?,
+                Some(tip) => self.known(&decode_oid(tip)?),
                 None => self.refs.get(edit.ref_name()).copied(),
             };
             if let Some(old) = header.old_oid()
@@ -1177,6 +1310,65 @@ fn select(oids: &[[u8; 20]], positions: &[usize]) -> Vec<[u8; 20]> {
     positions.iter().map(|position| oids[*position]).collect()
 }
 
+/// What one edit of a transaction supplies to the others and needs from them.
+struct EvidenceLink {
+    new: Option<GitVisibilityOid>,
+    /// Tip of the borrowed closure, if no earlier transaction supplied it.
+    needed: Option<GitVisibilityOid>,
+}
+
+impl EvidenceLink {
+    fn new(
+        new: Option<&str>,
+        borrowed: Option<&str>,
+        is_known: impl Fn(&GitVisibilityOid) -> bool,
+    ) -> Result<Self> {
+        let borrowed = borrowed.map(decode_oid).transpose()?;
+        Ok(Self {
+            new: new.map(decode_oid).transpose()?,
+            needed: borrowed.filter(|tip| !is_known(tip)),
+        })
+    }
+}
+
+/// Order the edits of one transaction so that each closure comes before the ones
+/// that evidence derives from it.
+///
+/// The refs of a transaction move together, so one can borrow the new closure of
+/// another one. Returns `None` if nothing supplies a needed closure.
+fn evidence_order(links: &[EvidenceLink]) -> Option<Vec<usize>> {
+    let mut order = Vec::with_capacity(links.len());
+    let mut waiting = HashMap::<_, Vec<_>>::new();
+    for (index, link) in links.iter().enumerate() {
+        match link.needed {
+            Some(tip) => waiting.entry(tip).or_default().push(index),
+            None => order.push(index),
+        }
+    }
+    let mut next = 0;
+    while let Some(&index) = order.get(next) {
+        next += 1;
+        let followers = links[index].new.and_then(|tip| waiting.remove(&tip));
+        order.extend(followers.into_iter().flatten());
+    }
+    waiting.is_empty().then_some(order)
+}
+
+/// Order the edits of one transaction over a complete index, see [`evidence_order`].
+fn index_order(
+    transaction: &CapsuleTransaction,
+    delta: Option<&CapsuleVisibilityDelta>,
+    index: &GitVisibilityIndex,
+) -> Result<Option<Vec<usize>>> {
+    let evidence = delta.map(CapsuleVisibilityDelta::edits);
+    let links = transaction.edits().iter().map(|edit| {
+        let evidence = evidence.and_then(|rows| rows.get(edit.ref_name()));
+        let borrowed = evidence.and_then(|row| row.borrowed_base(edit.expected_old()));
+        EvidenceLink::new(edit.new_oid(), borrowed, |tip| index.has_base(tip))
+    });
+    Ok(evidence_order(&links.collect::<Result<Vec<_>>>()?))
+}
+
 /// List the tips whose closures the evidence of one control borrows.
 ///
 /// `store` reads the evidence of a paged control.
@@ -1272,11 +1464,6 @@ pub fn visibility_is_ready(
         if edit.expected_old().is_some() && !visibility_index.contains_ref(edit.ref_name()) {
             return Ok(false);
         }
-        if let Some(tip) = visibility.borrowed_base(edit.expected_old())
-            && !visibility_index.has_base(&decode_oid(tip)?)
-        {
-            return Ok(false);
-        }
     }
     if evidence.len() != matched {
         return Err(corrupt_path(
@@ -1284,14 +1471,14 @@ pub fn visibility_is_ready(
             "visibility evidence contains an uncommitted ref",
         ));
     }
-    Ok(true)
+    Ok(index_order(transaction, Some(delta), visibility_index)?.is_some())
 }
 
 /// Apply transaction-bound visibility evidence to a complete captured index.
 pub fn apply_transaction_visibility_index(
     transaction: &CapsuleTransaction,
     delta: Option<&CapsuleVisibilityDelta>,
-    index: &mut crate::git_visibility::GitVisibilityIndex,
+    index: &mut GitVisibilityIndex,
 ) -> Result<()> {
     if let Some(delta) = delta
         && transaction.edits().len() == delta.edits().len()
@@ -1310,9 +1497,15 @@ pub fn apply_transaction_visibility_index(
     {
         return Ok(());
     }
+    let order = index_order(transaction, delta, index)?.ok_or_else(|| {
+        corrupt_path(
+            "capsule Git visibility",
+            "visibility edit borrows a closure that nothing supplies",
+        )
+    })?;
     let evidence = delta.map(|delta| delta.edits());
     let mut matched = 0;
-    for edit in transaction.edits() {
+    for edit in order.into_iter().map(|index| &transaction.edits()[index]) {
         let Some(new_oid) = edit.new_oid() else {
             if evidence
                 .and_then(|rows| rows.get(edit.ref_name()))

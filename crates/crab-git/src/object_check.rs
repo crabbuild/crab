@@ -95,6 +95,8 @@ impl TreeEntries {
 pub(crate) struct Node {
     pub(crate) kind: Kind,
     pub(crate) pointer: PointerKind,
+    /// When a commit says that it was written, in seconds. Zero for other kinds.
+    pub(crate) written: i64,
     links: Vec<(ObjectId, Kind)>,
     entries: TreeEntries,
 }
@@ -105,6 +107,7 @@ impl Node {
         Ok(Self {
             kind,
             pointer: structure.pointer,
+            written: structure.written,
             links: structure.links,
             entries: structure.entries,
         })
@@ -145,6 +148,8 @@ pub(crate) struct Structure<'a> {
     /// Commit message bytes for commit observers.
     pub(crate) message: Option<&'a [u8]>,
     pub(crate) pointer: PointerKind,
+    /// When a commit says that it was written, in seconds. Zero for other kinds.
+    pub(crate) written: i64,
 }
 
 /// Parse one object whose identity was already verified and apply Crab's rules.
@@ -160,6 +165,7 @@ pub(crate) fn inspect(
         entries: TreeEntries::default(),
         message: None,
         pointer: PointerKind::NotAPointer,
+        written: 0,
     };
     match kind {
         Kind::Commit => {
@@ -169,7 +175,7 @@ pub(crate) fn inspect(
             let commit = gix_object::CommitRef::from_bytes(data, gix_hash::Kind::Sha1)
                 .map_err(Violation::Parse)?;
             commit.author().map_err(Violation::Parse)?;
-            commit.committer().map_err(Violation::Parse)?;
+            structure.written = commit.committer().map_err(Violation::Parse)?.seconds();
             if commit.extra_headers.iter().any(|(name, _)| {
                 matches!(
                     name.as_bytes(),
