@@ -103,8 +103,9 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    # Cold builds serialize large compilers to bound the builder's peak memory.
-    timeout-minutes: 180
+    # Cold builds serialize large compilers to bound the builder's peak memory,
+    # and take well over two hours.
+    timeout-minutes: 300
     permissions:
       contents: read
       packages: write
