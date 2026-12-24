@@ -288,9 +288,34 @@ seconds for a slot, then returns HTTP 429.
 
 Slots belong to one server process, and taking one makes no storage request.
 Each process has 4 to 64 of each kind: half of its memory divided by 256 MiB.
-A fetch gives its slot back once its pack is complete on local disk. The pack
-then counts against the local disk budget until the client has it. If that
-budget is full, the fetch keeps its slot instead.
+A fetch gives its slot back once its pack is complete on local disk.
+
+A fetch takes the disk space of its files before it writes them, and returns it
+once the client has the pack. While Git builds a pack from other packs, that is
+twice their size, or more if the result outgrows them. The server stops Git when the
+disk is full or the client is gone. If a repository is too large for that, the server
+selects the objects of a long fetch one by one, which takes longer.
+
+All fetches of a process share three quarters of its
+[local disk budget](limits.md#disk-and-shutdown), so clones cannot use up the disk that pushes
+need. A fetch waits up to 30 seconds for space. Then it fails and asks the user
+to retry. While it waits, it ends a download whose client took less than 8 MiB in the
+last minute. Packs that the server builds for itself, as for a merge between forks,
+can use the whole budget.
+
+Fetches that need many objects at once wait for memory, and other reads keep half of
+it. The memory for all reads of a process is 256 MiB with 1 GiB of memory, 384 MiB with
+2 GiB and at most 417 MiB. The largest object has to fit, so use at least 2 GiB if an
+import stored one of nearly 256 MiB.
+
+Clones of the same commits share one pack, as when the jobs of a pipeline start
+together. The first request builds it, and the others wait without a slot. The
+pack stays on local disk for five minutes, unless anything else needs the space.
+Every request still has to see the commits that it asks for.
+
+Git lists refs first and asks for their commits in a second request. When a force
+push or a deletion takes a commit away in between, the repository's owner still
+serves it for 30 seconds. Later requests for that commit get HTTP 403.
 
 When validating a push, Crab checks that existing objects are visible
 before looking up their Git types. For a pack with an authenticated kind
@@ -305,6 +330,12 @@ Fetch request rules:
 | Upload parsing, probes and ref advertisements | 4 to 64 per process, by memory |
 | Concurrent fetches, LFS transfers and archives | 4 to 64 per process, by memory |
 | Concurrent pushes | 4 to 64 per process, by memory |
+| Disk space of all fetches | Three quarters of the process's disk budget |
+| One Git object | 256 MiB |
+| Wait for disk space | 30s |
+| Download without progress | 60s |
+| Slowest download while others wait for disk space | 8 MiB per minute |
+| Commits that a push replaced or deleted | 30s, for the last 16 such pushes |
 | Request body deadline | 30s |
 | Transmitted or decoded body | 4.25 MiB |
 | Parsed command payload | 4 MiB |
@@ -669,7 +700,7 @@ for the owner and storage guarantees.
 | Cooperative receive budget | 30 minutes |
 | Pause while the body arrives | 60 seconds |
 | Incoming objects | 5,000,000 |
-| One Git object | 128 MiB |
+| One Git object | 128 MiB. An [import](repository-apis.md#git-imports) accepts 256 MiB. |
 | Total inflation | 64 GiB |
 | Delta depth | 128 |
 | Ref commands | 1,024 |

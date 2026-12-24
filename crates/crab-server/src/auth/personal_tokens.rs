@@ -251,6 +251,24 @@ impl Authentication {
         let id = parse(token)?;
         // Only the public credential ID indexes enrollment. A caller knowing
         // that ID must still prove the secret independently of every peer.
+        let check = self.check_personal_token(id).await;
+        let record = check.get()?.as_ref()?;
+        let SecretMaterial::PersonalToken { digest } = record.material else {
+            return None;
+        };
+        if blake3::Hash::from_bytes(digest) != blake3::Hash::from_bytes(key(token)) {
+            return None;
+        }
+        personal_principal(id, record)
+    }
+
+    /// Whether a token that a request has already proven is still in force.
+    pub(super) async fn is_personal_token_live(&self, token: &PersonalToken) -> bool {
+        let check = self.check_personal_token(token.id).await;
+        check.get().is_some_and(Option::is_some)
+    }
+
+    async fn check_personal_token(&self, id: Uuid) -> Arc<Check> {
         let group = {
             let mut checks = self.personal_checks.lock().await;
             let passed = checks.passed.get(&id).filter(|check| check.is_current());
@@ -270,7 +288,7 @@ impl Authentication {
                 group
             }
         };
-        let record = group
+        group
             .get_or_init(|| async {
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 // Close before the first authority read. Cancellation may elect
@@ -294,15 +312,8 @@ impl Authentication {
                 }
                 Some(record)
             })
-            .await
-            .as_ref()?;
-        let SecretMaterial::PersonalToken { digest } = record.material else {
-            return None;
-        };
-        if blake3::Hash::from_bytes(digest) != blake3::Hash::from_bytes(key(token)) {
-            return None;
-        }
-        personal_principal(id, record)
+            .await;
+        group
     }
 
     /// LFS clients PUT to the advertised URL without sending their PAT.

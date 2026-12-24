@@ -1,6 +1,6 @@
 # Deployment profiles
 
-The server embeds Cellar 0.3.0. Provider, fault, restore, scale, and upgrade
+The server embeds Cellar 0.4.0. Provider, fault, restore, scale, and upgrade
 qualification remain required before release. See [the runtime contract](../CELLAR.md)
 for version-specific verification.
 
@@ -236,7 +236,7 @@ therefore creates a new, empty Cell fleet. The defaults need no
 | Variable | Default | Purpose |
 |---|---|---|
 | `CRAB_SERVER_PORT` | `8788` | Localhost port published by Docker |
-| `CRAB_TMP_SIZE` | `2g` | Bounded receive-pack and index scratch space |
+| `CRAB_TMP_SIZE` | `2g` | Bounded scratch space for maintenance and archives. Pushes and clones stage their packs in the data directory |
 | `CRAB_SERVER_IMAGE` | `crab-server:local` | Server image name or prebuilt image reference |
 
 The local Compose stack and native process qualification pin RustFS `1.0.0-glibc` GA by its multi-platform image digest.

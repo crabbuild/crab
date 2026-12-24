@@ -1097,12 +1097,13 @@ mod tests {
             new: Some("2".repeat(40).parse().unwrap()),
         };
         let cells = server.cells().unwrap();
-        let before = cells.command_count();
+        let commands = || cells.sent().iter().filter(|sent| sent.is_mutation).count();
+        let before = commands();
         reserve_publication(&server, repo, &"a".repeat(64), &[update])
             .await
             .unwrap();
         drain(&server, repo, sender).await.unwrap();
-        let after = cells.command_count();
+        let after = commands();
         crate::tests::server::close(&server).await;
         assert_eq!(before, after);
     }

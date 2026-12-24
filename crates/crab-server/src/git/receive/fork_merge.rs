@@ -76,6 +76,7 @@ pub(super) async fn select_pack(
     let pack = if selected.is_empty() {
         None
     } else {
+        let git = git.with_pack_space(server.local_staging.for_own_packs());
         Some(git.generate_pack(&selected, cancel).await?)
     };
     Ok((generated, pack, fork_view))

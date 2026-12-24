@@ -128,6 +128,7 @@ async fn pull_mirror_follows_its_upstream_and_refuses_every_other_write() {
     // Holding the whole local staging budget proves the sync never stages on disk.
     let held = hold_local_staging(&h).await;
     let synced = sync_now(&h, &cookie, id).await;
+    drop(held);
     assert_eq!(synced["status"]["updated_refs"], 5, "{synced}");
     assert!(synced["status"]["error"].is_null());
     let view = repository.open_ref_view().await.unwrap();
@@ -152,10 +153,11 @@ async fn pull_mirror_follows_its_upstream_and_refuses_every_other_write() {
 
     // An unchanged upstream is checked without fetching any pack.
     let fetches = host.fetches();
+    let held = hold_local_staging(&h).await;
     let current = sync_now(&h, &cookie, id).await;
+    drop(held);
     assert_eq!(current["status"]["updated_refs"], 0, "{current}");
     assert_eq!(host.fetches(), fetches);
-    drop(held);
     assert_eq!(
         h.json(&format!("/api/repositories/{id}/mirror"), &cookie)
             .await["source"],

@@ -582,7 +582,7 @@ async fn required_queues_publish_tested_commits_for_local_and_inherited_rulesets
             let push = git::git(path, &push);
             tokio::pin!(push);
             tokio::select! {
-                () = requests.arrival("lfs/locks") => (),
+                _ = requests.arrival("LIST", "lfs/locks") => (),
                 output = &mut push => panic!("push finished first: {:?}", output.status),
             }
             h.write(Method::PUT, &format!("{org}/rulesets"), &alice,

@@ -1079,6 +1079,7 @@ pub(super) async fn publish_updates(
                     },
                     inspect_visible_tip: None,
                     subtree: Some(crate::iceberg::publication_observer(server, repository)),
+                    borrow_closures: false,
                 },
             )
             .await

@@ -24,6 +24,7 @@ pub(crate) struct Requests {
     paths: Arc<Mutex<Vec<(&'static str, String)>>>,
     writes: Held,
     reads: Held,
+    refused: Mutex<Option<&'static str>>,
 }
 
 /// Part of the keys whose requests wait.
@@ -69,14 +70,26 @@ impl Requests {
         self.writes.send_replace(Some(key));
     }
 
+    /// Fail writes to keys that contain `key`.
+    pub(crate) fn refuse(&self, key: &'static str) {
+        *self.refused.lock().unwrap() = Some(key);
+    }
+
     /// Stop reads of keys that contain `key` before they reach the bucket.
     pub(crate) fn hold_reads(&self, key: &'static str) {
         self.reads.send_replace(Some(key));
     }
 
-    /// Wait for a request whose key contains `key`. Its hold stops it afterwards.
-    pub(crate) async fn arrival(&self, key: &str) {
-        while !self.take().iter().any(|(_, path)| path.contains(key)) {
+    /// Wait for a request of this kind whose key contains `key`, and return that key.
+    /// Its hold stops it afterwards.
+    pub(crate) async fn arrival(&self, verb: &str, key: &str) -> String {
+        loop {
+            let mut arrived = self.take().into_iter();
+            if let Some((_, path)) =
+                arrived.find(|(kind, path)| *kind == verb && path.contains(key))
+            {
+                return path;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -84,6 +97,7 @@ impl Requests {
     pub(crate) fn release(&self) {
         self.writes.send_replace(None);
         self.reads.send_replace(None);
+        *self.refused.lock().unwrap() = None;
     }
 
     fn record(&self, verb: &'static str, location: &Path) {
@@ -119,6 +133,13 @@ impl ObjectStore for Requests {
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.pass("PUT", location, &self.writes).await;
+        let refused = *self.refused.lock().unwrap();
+        if refused.is_some_and(|key| location.as_ref().contains(key)) {
+            return Err(object_store::Error::PermissionDenied {
+                path: location.to_string(),
+                source: "refused by the test".into(),
+            });
+        }
         self.bucket.put_opts(location, payload, options).await
     }
 

@@ -11,9 +11,7 @@ pub(super) async fn alarm(context: &Context) -> Result<()> {
             "Project recovery has no organization Cell address",
         ))?;
     let storage = context.storage().map_err(Error::sdk)?;
-    storage
-        .sql_cursor("PRAGMA foreign_keys = ON", &[])
-        .map_err(Error::sdk)?;
+    enforce_foreign_keys(&storage)?;
     let now_ms = crate::cells::unix_now_ms()?;
     let issue = storage
         .transaction_sync(|storage| {

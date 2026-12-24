@@ -11,6 +11,7 @@ pub(crate) mod organization;
 pub(crate) mod package_registry;
 pub(crate) mod package_registry_catalog;
 pub(crate) mod planning;
+pub(crate) mod recent;
 mod records;
 mod timing;
 pub(crate) use timing::CommandTiming;

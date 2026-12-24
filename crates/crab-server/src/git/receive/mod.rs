@@ -1,4 +1,6 @@
 use std::{
+    collections::BTreeSet,
+    io::{BufReader, BufWriter, Seek},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -38,6 +40,9 @@ pub(crate) use publish::repository_options;
 mod validate;
 
 const MAX_BODY: u64 = 8 * 1024 * 1024 * 1024;
+/// Git declares the length of pushes up to its own buffer of this size. They
+/// stay in memory, so an ordinary push creates no file.
+const MAX_BUFFERED_BODY: u64 = 1024 * 1024;
 /// Pack framing and per-object headers above a generated pack's object bytes.
 const GENERATED_PACK_OVERHEAD: u64 = 1024 * 1024;
 pub(crate) const IMPORT_RECEIVE_INITIAL_RESERVATION: u64 = 64 * 1024 * 1024;
@@ -108,6 +113,8 @@ pub(crate) enum ReceiveError {
     NativeRepeat(Box<publish::NativeRepeat>),
     #[error("only a direct publication can decide this push")]
     Direct,
+    #[error("refs moved that this push builds on")]
+    Moved(Option<BTreeSet<String>>),
     #[error("receive metadata failed")]
     Metadata(#[from] crab_metadata::error::MetadataError),
     #[error("receive storage failed")]
@@ -194,6 +201,9 @@ impl ReceiveError {
             if matches!(
                 error.downcast_ref::<crate::local_disk::Error>(),
                 Some(crate::local_disk::Error::Busy(_))
+            ) || matches!(
+                error.downcast_ref::<crab_remote_git::Error>(),
+                Some(crab_remote_git::Error::ResponseSpaceBusy)
             ) {
                 return Some((
                     StatusCode::TOO_MANY_REQUESTS,
@@ -505,21 +515,18 @@ async fn publish_generated_objects(
                 let reserved = raw
                     .saturating_add(raw / 64)
                     .saturating_add(GENERATED_PACK_OVERHEAD);
-                let directory = worker_server
-                    .local_staging
-                    .create(reserved, &worker_cancel)
-                    .await?;
-                let path = directory.path().join("generated.pack");
-                let pack_path = path.clone();
+                let staging = &worker_server.local_staging;
+                let reservation = staging.reserve(reserved, &worker_cancel)?;
+                let file = staging.file().await?;
                 let packing_cancel = worker_cancel.clone();
-                tokio::task::spawn_blocking(move || {
-                    let output = std::io::BufWriter::new(std::fs::File::create(pack_path)?);
+                let (pack, size) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let output = BufWriter::new(file.as_file());
                     let inputs = objects
                         .iter()
                         .map(|(kind, data)| Ok((*kind, data.len() as u64, data.as_slice())));
                     let cancelled = || packing_cancel.is_cancelled();
                     if let Some(pack) = base_pack {
-                        let mut input = std::io::BufReader::new(std::fs::File::open(pack.path())?);
+                        let mut input = BufReader::new(std::fs::File::open(pack.path())?);
                         crab_git::pack_writer::append_objects(
                             output,
                             &mut input,
@@ -527,19 +534,23 @@ async fn publish_generated_objects(
                             inputs,
                             MAX_BODY,
                             cancelled,
-                        )
+                        )?;
                     } else {
-                        crab_git::pack_writer::write_pack(output, inputs, MAX_BODY, cancelled)
+                        crab_git::pack_writer::write_pack(output, inputs, MAX_BODY, cancelled)?;
                     }
+                    let mut pack = file.into_file();
+                    let size = pack.stream_position()?;
+                    pack.rewind()?;
+                    Ok((BufReader::new(pack), size))
                 })
                 .await??;
-                let file = tokio::task::spawn_blocking(move || std::fs::File::open(path)).await??;
+                staging.resize(&reservation, size)?;
                 publish::publish_pack(
                     &worker_server,
                     &principal,
                     &key,
-                    directory,
-                    std::io::BufReader::new(file),
+                    reservation,
+                    Box::new(pack),
                     update,
                     publish::PackPublication {
                         source_view,
@@ -617,7 +628,8 @@ impl IntoResponse for ReceiveError {
             Self::DefaultBranchChanged
             | Self::BranchChanged
             | Self::NativeRepeat(_)
-            | Self::Direct => (StatusCode::CONFLICT, "Repository changed; retry"),
+            | Self::Direct
+            | Self::Moved(_) => (StatusCode::CONFLICT, "Repository changed; retry"),
             Self::PackWrite(crab_git::pack_writer::Error::Cancelled) => (
                 StatusCode::REQUEST_TIMEOUT,
                 "Receive cancelled or timed out",
@@ -769,11 +781,15 @@ pub(crate) async fn receive(
                 None if internal_import => IMPORT_RECEIVE_INITIAL_RESERVATION,
                 None => crate::local_disk::RESERVATION_GROWTH,
             };
-            let directory = worker_server
-                .stage_upload(&entry, reserved, &worker_cancel)
+            let reservation = worker_server
+                .reserve_staging(&entry, reserved, &worker_cancel)
                 .await?;
-            let path = directory.path().join("receive");
-            let mut file = tokio::fs::File::create(&path).await?;
+            let mut buffer = Vec::new();
+            let mut file = None;
+            if declared.is_none_or(|size| size > MAX_BUFFERED_BODY) {
+                let (created, path) = worker_server.local_staging.file().await?.into_parts();
+                file = Some((tokio::fs::File::from_std(created), path));
+            }
             let mut stream = request.into_body().into_data_stream();
             let mut body_hasher = blake3::Hasher::new_derive_key("crab http receive body v1");
             let started = Instant::now();
@@ -787,14 +803,22 @@ pub(crate) async fn receive(
                     reserved = size
                         .saturating_add(crate::local_disk::RESERVATION_GROWTH)
                         .min(MAX_BODY);
-                    worker_server.resize_upload(&directory, reserved).await?;
+                    worker_server.resize_upload(&reservation, reserved).await?;
                 }
                 body_hasher.update(&chunk);
-                file.write_all(&chunk).await?;
+                match &mut file {
+                    Some((file, _)) => file.write_all(&chunk).await?,
+                    None => buffer.extend_from_slice(&chunk),
+                }
             }
-            file.flush().await?;
-            drop(file);
-            worker_server.resize_upload(&directory, size).await?;
+            let body = match file {
+                Some((mut file, path)) => {
+                    file.flush().await?;
+                    publish::Body::File(path)
+                }
+                None => publish::Body::Memory(buffer.into()),
+            };
+            worker_server.resize_upload(&reservation, size).await?;
             tracing::info!(
                 phase = "body",
                 bytes = size,
@@ -805,8 +829,8 @@ pub(crate) async fn receive(
                 &worker_server,
                 &principal,
                 &(owner, name),
-                directory,
-                *body_hasher.finalize().as_bytes(),
+                reservation,
+                (body, *body_hasher.finalize().as_bytes()),
                 internal_import,
                 waiting,
                 &worker_cancel,
@@ -820,6 +844,13 @@ pub(crate) async fn receive(
                 worker_cancel.cancel();
                 work.await
             }
+        };
+        let completed = match completed {
+            Err(error) => {
+                let confirmed = fence::confirm_owner(&worker_server, &principal).await;
+                Err(confirmed.err().unwrap_or(error))
+            }
+            report => report,
         };
         // Free the slot before the client can send its next push.
         drop(permit);

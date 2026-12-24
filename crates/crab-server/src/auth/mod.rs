@@ -224,6 +224,8 @@ impl Session {
 }
 
 pub(crate) struct GitToken {
+    /// Names its stored record.
+    key: Key,
     repository_id: uuid::Uuid,
     session: Arc<Session>,
     owner: String,

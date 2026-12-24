@@ -7,6 +7,7 @@ pub(crate) use faults::{
 };
 mod sdk;
 
+use crate::auth::Principal;
 use crate::catalog::CatalogStore;
 use crate::server::Server;
 use crate::server::http::router;
@@ -106,6 +107,14 @@ async fn disconnected_receive_drains_intake_and_returns_transfer_capacity() {
     assert!(view.refs().is_empty() && view.capsules().is_empty());
     server.cancellation.cancel();
     server.shutdown_runtimes().await.unwrap();
+}
+
+#[test]
+fn a_push_without_room_for_its_packs_can_be_retried() {
+    use axum::response::IntoResponse;
+    let busy = crab_remote_git::Error::ResponseSpaceBusy;
+    let response = super::ReceiveError::from(crab_read::ReadError::from(busy)).into_response();
+    assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -1338,7 +1347,7 @@ async fn exercise_group(recover: bool) {
     let mut decisions = Vec::new();
     let mut plans = Vec::new();
     let mut prepared_moves = Vec::new();
-    for i in 1..=4 {
+    for i in 1..=5 {
         let branch = format!("refs/heads/topic-{i}");
         let old = format!("{:040x}", i + 10);
         let initial = CapsuleTransaction::new(
@@ -1449,7 +1458,11 @@ async fn exercise_group(recover: bool) {
     });
     assert!(
         !client
-            .command::<cell::DecideBatch>(repo.id, crate::app::mutation_identity().unwrap(), stale)
+            .command::<cell::DecideBatch>(
+                repo.id,
+                crate::app::mutation_identity().unwrap(),
+                (None, stale)
+            )
             .await
             .unwrap()
             .output
@@ -1462,7 +1475,7 @@ async fn exercise_group(recover: bool) {
             .command::<cell::DecideBatch>(
                 repo.id,
                 crate::app::mutation_identity().unwrap(),
-                vec![mismatched]
+                (None, vec![mismatched])
             )
             .await
             .is_err()
@@ -1474,7 +1487,7 @@ async fn exercise_group(recover: bool) {
                 .command::<cell::DecideBatch>(
                     repo.id,
                     crate::app::mutation_identity().unwrap(),
-                    (0..3).map(member).collect()
+                    (None, (0..3).map(member).collect())
                 )
                 .await
                 .unwrap()
@@ -1530,7 +1543,7 @@ async fn exercise_group(recover: bool) {
                 .command::<cell::DecideBatch>(
                     repo.id,
                     crate::app::mutation_identity().unwrap(),
-                    (1..4).map(member).collect()
+                    (None, (1..4).map(member).collect())
                 )
                 .await
                 .unwrap()
@@ -1554,7 +1567,8 @@ async fn exercise_group(recover: bool) {
             cell::Member,
             crab_write::capsule_protocol::PreparedCapsulePublication,
         )>,
-                      lose_lease: bool| {
+                      lose_lease: bool,
+                      pusher: Option<Principal>| {
             repo.git_batches.prepare().run(
                 &server,
                 &repo,
@@ -1564,21 +1578,24 @@ async fn exercise_group(recover: bool) {
                     if lose_lease {
                         scope.cancel();
                     }
-                    Ok(ticket.submit(candidate, prepared, writers.clone()).await?)
+                    let writers = writers.clone();
+                    Ok(ticket.submit(candidate, prepared, writers, pusher).await?)
                 },
             )
         };
-        let mut moves = prepared_moves.into_iter();
-        let mut proposal = |i| Some((member(i), moves.next().unwrap()));
+        let mut moves = prepared_moves.into_iter().map(Some).collect::<Vec<_>>();
+        let mut proposal = |i: usize| Some((member(i), moves[i].take().unwrap()));
         let turn = repo.git_publication.lock().await;
         hold.arm();
-        let (first, denied, second, third, cancelled, (), ()) = tokio::join!(
+        let (revoked, first, denied, second, third, cancelled, (), ()) = tokio::join!(
             biased;
-            submit(proposal(0), false),
-            submit(None, false),
-            submit(proposal(1), false),
-            submit(proposal(2), false),
-            submit(proposal(3), true),
+            // This one names the shared pin before its access is checked again.
+            submit(proposal(4), false, Some(Principal::anonymous())),
+            submit(proposal(0), false, None),
+            submit(None, false, None),
+            submit(proposal(1), false, None),
+            submit(proposal(2), false, None),
+            submit(proposal(3), true, None),
             async { drop(turn) },
             async {
                 hold.reached().await;
@@ -1595,6 +1612,11 @@ async fn exercise_group(recover: bool) {
             },
         );
         assert!(first.unwrap() && second.unwrap() && third.unwrap());
+        assert!(matches!(
+            revoked,
+            Err(super::ReceiveError::Write(crab_write::WriteError::PublicationAuthority(error)))
+                if error.is::<super::ReceiveError>()
+        ));
         assert!(matches!(denied, Err(super::ReceiveError::Locked)));
         assert!(!cancelled.unwrap());
         leases.release().await;
@@ -1700,7 +1722,7 @@ async fn exercise_group(recover: bool) {
                 .command::<cell::DecideBatch>(
                     repo.id,
                     crate::app::mutation_identity().unwrap(),
-                    vec![member(0), second],
+                    (None, vec![member(0), second]),
                 )
                 .await
                 .is_err()

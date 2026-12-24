@@ -11,9 +11,9 @@ use cellar::{
     fleet::LoadedDeployment,
     sdk::{
         ActorIdentity, ActorOptions, ActorPolicy, CompiledApplications, DeploymentGraph,
-        ExternalNodeServices, Node, NodeConfig, NodeFleet, OwnershipOnEvict, PeerAuth,
-        PeerProbeSigner, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions,
-        SignedPeerTransport,
+        ExternalNodeServices, LogOptions, LogWindowOptions, Node, NodeConfig, NodeFleet,
+        OwnershipOnEvict, PeerAuth, PeerProbeSigner, ReplicaStorage, ReplicaStorageOptions,
+        ReplicationOptions, SignedPeerTransport,
     },
 };
 use tokio::net::TcpListener;
@@ -25,7 +25,7 @@ use super::{
 use crate::{CellDurabilityMode, Config};
 
 /// Published Cellar release this server embeds, as reported to operators.
-pub const CELLAR_VERSION: &str = "0.3.0";
+pub const CELLAR_VERSION: &str = "0.4.0";
 
 pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -314,10 +314,25 @@ pub(crate) async fn start_with_buckets(
                 // VFS during shutdown. Keep on-demand paging until its
                 // background hydration lifetime is fixed and qualified.
                 hydrate_bytes_per_second: 0,
+                // Truncating a WAL captures the whole database and holds up every
+                // append meanwhile. A busy repository writes the default of 512
+                // pages about once a second. Passive checkpoints already reuse the
+                // WAL every 1,000 pages, so only truncate one that kept growing.
+                truncate_pages: 4_096,
                 ..Default::default()
             },
             log_transport,
-            log: Default::default(),
+            // Followers then flush appends that arrive together at once. The default
+            // sends each follower one append at a time, so every push of a busy
+            // repository would wait for the flushes of all pushes before it.
+            log: LogOptions {
+                window: Some(LogWindowOptions {
+                    max_appends: 8,
+                    max_bytes: 8 * 1024 * 1024,
+                }),
+                ordered_streams: true,
+                ..Default::default()
+            },
             fleet_durability: config.cells.durability == CellDurabilityMode::Fleet,
         }),
         containers: None,

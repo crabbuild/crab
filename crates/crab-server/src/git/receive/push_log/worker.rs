@@ -1,19 +1,18 @@
 //! Moves accepted pushes from the Cell log to the origin.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use crab_coordination::{PublicationPin, write_coordinator::CoordinatedCapsulePublication};
+use crab_coordination::PublicationPin;
 use crab_metadata::capsule_protocol::RepositoryRoot;
-use crab_read::capsule_protocol::CapsuleRepositoryCapture;
 use crab_remote::publication::LogPin;
-use crab_write::capsule_protocol::{InstalledHeads, install_logged, open_root};
+use crab_write::capsule_protocol::{InstalledHeads, LogEntry, install_logged, open_root};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Accepted, PushLog, Session, lock};
+use super::{Accepted, Opened, PushLog, ROOM, ROOM_BYTES, Session, VIEW_BYTES, lock};
 use crate::{
     cells::{
         CellClient,
@@ -23,10 +22,18 @@ use crate::{
         ReceiveError, Result,
         fence::{authority, unavailable},
     },
+    repository::GIT_VIEW_LIMITS,
 };
 
-/// Collects pushes, so that one conditional head write covers several of them.
-const LINGER: Duration = Duration::from_millis(250);
+/// Collects pushes, so that several share a run and a conditional head write.
+///
+/// Until then only the nodes of the log hold them. That is the case anyway until the
+/// Cell flushes to object storage, which takes longer.
+const LINGER: Duration = Duration::from_secs(1);
+/// Enough pushes to install without waiting for more. The rest of the room takes those
+/// that arrive meanwhile.
+const BATCH: usize = ROOM / 4;
+const BATCH_BYTES: usize = ROOM_BYTES / 4;
 /// Reopening costs about as many requests as this long an idle pin.
 pub(super) const IDLE: Duration = Duration::from_secs(10);
 /// Longest time that an open session can delay garbage collection unnoticed.
@@ -35,7 +42,8 @@ const RETRY: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 /// Shutdown leaves the rest of the log to the next owner.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
-const TRANSFERS: usize = 8;
+/// Leaves that recovery reads from the Cell at a time.
+const LEAF_READS: usize = 8;
 
 /// Writes log entries to the origin for one owner epoch.
 pub(super) struct Installer {
@@ -75,7 +83,7 @@ impl Installer {
             epoch: self.epoch,
             attempt: Uuid::now_v7(),
         };
-        let pin = LogPin::acquire(&self.log.layout, attempt).await?;
+        let pin = LogPin::acquire(&self.log.origin, attempt).await?;
         let result = self.replay(0).await;
         pin.release().await;
         result
@@ -86,7 +94,7 @@ impl Installer {
         let root = open_root(&self.log.origin).await?;
         // The origin can already show a head from any page, and an install accepts
         // only what it knows. Load every page before the first head write.
-        let mut entries = Vec::new();
+        let mut entries = Vec::<Accepted>::new();
         loop {
             let query = self.client.query::<Load>(self.repository, None, after);
             let page = query.await.map_err(authority)?.output;
@@ -95,43 +103,51 @@ impl Installer {
                 return Err(unavailable());
             }
             let Some(&(last, _)) = page.entries.last() else {
-                self.install_heads(root.record().root(), entries.iter())
-                    .await?;
-                let mark = Mark {
-                    epoch: self.epoch,
-                    applied: after,
-                };
-                let identity = crate::app::mutation_identity()?;
-                let command = self
-                    .client
-                    .command::<Settle>(self.repository, identity, mark);
-                let state = command.await.map_err(authority)?.output;
-                if state.ok_or_else(unavailable)?.is_settled() {
+                self.install(root.record().root(), &entries).await?;
+                entries.clear();
+                if self.end_session(after).await? {
                     return Ok(());
                 }
                 // An append committed after this page was read.
                 continue;
             };
             let installer = &*self;
-            let uploads = page
+            let leaves = page
                 .entries
-                .iter()
-                .filter(|(_, entry)| entry.chunks > 0)
+                .into_iter()
                 .map(|(sequence, entry)| async move {
-                    let leaf = installer.leaf(*sequence, entry).await?;
-                    installer.upload(&entry.publication, leaf).await
-                })
-                .collect::<Vec<_>>();
-            stream::iter(uploads)
-                .buffer_unordered(TRANSFERS)
-                .try_collect::<()>()
-                .await?;
-            entries.extend(page.entries.into_iter().map(|(_, entry)| entry));
+                    let leaf = installer.leaf(sequence, &entry).await?;
+                    Ok::<_, ReceiveError>(Accepted { entry, leaf })
+                });
+            let leaves = stream::iter(leaves.collect::<Vec<_>>()).buffered(LEAF_READS);
+            entries.extend(leaves.try_collect::<Vec<_>>().await?);
             after = last;
         }
     }
 
-    async fn leaf(&self, sequence: u64, entry: &Entry) -> Result<Bytes> {
+    /// End the log's session unless an entry follows those that the origin has.
+    async fn end_session(&self, applied: u64) -> Result<bool> {
+        loop {
+            let mark = Mark {
+                epoch: self.epoch,
+                applied,
+            };
+            let identity = crate::app::mutation_identity()?;
+            let command = self
+                .client
+                .command::<Settle>(self.repository, identity, mark);
+            let state = command.await.map_err(authority)?.output;
+            let state = state.ok_or_else(unavailable)?;
+            if state.has_ended() || !state.is_settled() {
+                return Ok(state.has_ended());
+            }
+        }
+    }
+
+    async fn leaf(&self, sequence: u64, entry: &Entry) -> Result<Option<Bytes>> {
+        if entry.chunks == 0 {
+            return Ok(None);
+        }
         let mut chunks = Vec::with_capacity(entry.chunks);
         while chunks.len() < entry.chunks {
             let skip = chunks.len();
@@ -142,41 +158,21 @@ impl Installer {
                 return Err(unavailable());
             }
         }
-        Ok(git_log::decode_leaf(&entry.publication, &chunks).map_err(authority)?)
+        let leaf = git_log::decode_leaf(&entry.accepted.leaf, &chunks).map_err(authority)?;
+        Ok(Some(leaf))
     }
 
+    /// Show successive entries at the origin.
     async fn install(
         &mut self,
         root: &RepositoryRoot,
-        batch: &BTreeMap<u64, Arc<Accepted>>,
+        entries: impl IntoIterator<Item = &Accepted>,
     ) -> Result<()> {
-        let uploads = batch
-            .values()
-            .filter(|accepted| accepted.entry.chunks > 0)
-            .map(|accepted| self.upload(&accepted.entry.publication, accepted.leaf.clone()))
-            .collect::<Vec<_>>();
-        stream::iter(uploads)
-            .buffer_unordered(TRANSFERS)
-            .try_collect::<()>()
-            .await?;
-        let entries = batch.values().map(|accepted| &accepted.entry);
-        self.install_heads(root, entries).await
-    }
-
-    async fn upload(&self, publication: &CoordinatedCapsulePublication, leaf: Bytes) -> Result<()> {
-        let origin = &self.log.origin;
-        let path = origin.capsule_path(&publication.run_hash);
-        origin.store().put_direct_capsule(&path, leaf).await?;
-        Ok(())
-    }
-
-    /// Show successive entries at the origin, which must have every leaf.
-    async fn install_heads(
-        &mut self,
-        root: &RepositoryRoot,
-        entries: impl Iterator<Item = &Entry>,
-    ) -> Result<()> {
-        let entries = entries.map(|entry| &*entry.heads).collect::<Vec<_>>();
+        let entries = entries.into_iter().map(|accepted| LogEntry {
+            accepted: &accepted.entry.accepted,
+            leaf: accepted.leaf.as_ref(),
+        });
+        let entries = entries.collect::<Vec<_>>();
         install_logged(&self.log.origin, root, &entries, &mut self.heads).await?;
         Ok(())
     }
@@ -193,6 +189,10 @@ impl Retry {
             ?error,
             "accepted Git pushes wait for the origin"
         );
+        // A fenced node has lost the log as well, but can no longer ask who owns it.
+        if installer.client.is_closed() {
+            return Err(error);
+        }
         let owner = installer.client.repository_owner(installer.repository);
         if let Ok(owner) = owner.await
             && owner.epoch != installer.epoch
@@ -268,6 +268,7 @@ impl Worker {
             if !settled {
                 // Nothing may read or extend refs here before a new recovery.
                 live.epoch = None;
+                live.behind = Some(session.epoch);
             }
         });
         session.closed.cancel();
@@ -276,8 +277,8 @@ impl Worker {
         session.turns.wait().await;
         let mut release = true;
         log.live.send_modify(|live| {
-            if !settled && live.epoch.is_none() {
-                live.unsettled.push(Arc::clone(&session));
+            if !settled && live.behind == Some(session.epoch) {
+                live.unsettled.push(session.pin.clone());
                 release = false;
             }
         });
@@ -297,6 +298,10 @@ impl Worker {
                     if let Err(error) = self.rebase().await {
                         // The current view stays valid. It only counts more leaves.
                         tracing::warn!(?error, "Git push log kept its previous root");
+                        if self.session.progress.borrow().kept >= VIEW_BYTES {
+                            // The next session starts without them.
+                            self.session.retire(false);
+                        }
                     }
                     let progress = &self.session.progress;
                     progress.send_modify(|progress| progress.rebased = root);
@@ -336,7 +341,7 @@ impl Worker {
                 }
                 // Steady pushes always leave entries here, and maintenance waits
                 // for its rebase.
-                if progress.rebased < progress.roots {
+                if progress.rebased < progress.roots || progress.kept >= VIEW_BYTES {
                     return Some(Step::Rebase(progress.roots));
                 }
                 if !progress.entries.is_empty() {
@@ -346,7 +351,10 @@ impl Worker {
             tokio::select! {
                 _ = changes.changed() => idle = Instant::now() + IDLE,
                 () = tokio::time::sleep_until(idle) => {
-                    let read = self.installer.log.last_read();
+                    // Reads alone don't keep leaves in memory that the origin has. The
+                    // session that they open next starts without them.
+                    let holds_leaves = session.progress.borrow().kept > 0;
+                    let read = self.installer.log.last_read().filter(|_| !holds_leaves);
                     if let Some(left) = read.and_then(|read| IDLE.checked_sub(read.elapsed())) {
                         idle = Instant::now() + left;
                         continue;
@@ -382,8 +390,14 @@ impl Worker {
 
     async fn linger(&self) {
         let mut changes = self.session.progress.subscribe();
-        let closing = changes.wait_for(|progress| progress.closing);
-        let _ = tokio::time::timeout(LINGER, closing).await;
+        let enough = changes.wait_for(|progress| {
+            progress.closing
+                || progress.wanted > progress.applied
+                || progress.rebased < progress.roots
+                || progress.entries.len() >= BATCH
+                || progress.bytes >= BATCH_BYTES
+        });
+        let _ = tokio::time::timeout(LINGER, enough).await;
     }
 
     /// Install the entries accepted so far. Only this worker removes them.
@@ -396,19 +410,15 @@ impl Worker {
         let view = self.session.view();
         let root = view.root_snapshot().record().root();
         let mut retry = Retry(RETRY);
-        while let Err(error) = self.installer.install(root, &batch).await {
+        loop {
+            let entries = batch.values().map(Arc::as_ref);
+            let Err(error) = self.installer.install(root, entries).await else {
+                break;
+            };
             retry.pause(&self.installer, error).await?;
         }
-        self.installer.log.forget_leaves(batch.values()).await?;
-        self.session.progress.send_modify(|progress| {
-            for sequence in batch.keys() {
-                progress.entries.remove(sequence);
-                progress.installed.insert(*sequence);
-            }
-            while progress.installed.remove(&(progress.applied + 1)) {
-                progress.applied += 1;
-            }
-        });
+        let progress = &self.session.progress;
+        progress.send_modify(|progress| progress.install(batch.keys()));
         tracing::info!(
             repository = %self.installer.repository,
             entries = batch.len(),
@@ -418,24 +428,43 @@ impl Worker {
         Ok(())
     }
 
-    /// Move the view to the root that maintenance published.
+    /// Move the view to the origin's current root and runs.
+    ///
+    /// Views that readers still use keep the previous leaves for themselves.
     async fn rebase(&self) -> Result<()> {
         let session = &self.session;
-        let layout = &self.installer.log.layout;
-        let root = open_root(layout).await?;
-        if root.record().digest() == session.view().root_snapshot().record().digest() {
+        let log = &self.installer.log;
+        let root = open_root(&log.origin).await?;
+        let kept = session.progress.borrow().kept;
+        if kept < VIEW_BYTES
+            && root.record().digest() == session.view().root_snapshot().record().digest()
+        {
             return Ok(());
         }
-        let origin = CapsuleRepositoryCapture::capture(layout.clone(), root, None).await?;
+        let started = Instant::now();
+        let refs = Arc::new(log.capture_origin(root, None).await?);
+        // Open the history before pushes have to wait. The next view continues it.
+        let view = Arc::new(refs.git_view(GIT_VIEW_LIMITS).await?);
         let _swap = session.swap.lock().await;
         // This worker has removed none of these since the capture began, so every
         // accepted push is either in the capture or here.
         let accepted = session.progress.borrow().entries.clone();
-        let heads = accepted
-            .values()
-            .flat_map(|accepted| &accepted.entry.heads)
-            .collect::<Vec<_>>();
-        *lock(&session.view) = Arc::new(origin.with_accepted(heads).await?);
+        for accepted in accepted.values() {
+            accepted.show_leaf(&refs).await?;
+        }
+        let entries = accepted.values().map(|accepted| &accepted.entry.accepted);
+        let next = Arc::new(refs.with_accepted(entries).await?);
+        let mut git_view = session.git_view.lock().await;
+        *git_view = Some(Opened { refs, view });
+        *lock(&session.view) = next;
+        session.progress.send_modify(|progress| progress.kept = 0);
+        tracing::info!(
+            repository = %self.installer.repository,
+            entries = accepted.len(),
+            kept_bytes = kept,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "Git push log moved to the origin's current runs"
+        );
         Ok(())
     }
 }

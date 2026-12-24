@@ -1,17 +1,24 @@
 use std::{
+    fs::File,
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
 
+use futures_util::FutureExt;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+use crate::git::clones::Clones;
 
 #[cfg(test)]
 const MIB: u64 = 1024 * 1024;
 pub(crate) const RESERVATION_GROWTH: u64 = 256 * 1024 * 1024;
+/// A file that the process of a session keeps locked.
+const OWNER: &str = "owner.lock";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -63,14 +70,22 @@ impl DiskBudget {
     }
 
     fn acquire(&self, bytes: u64) -> Result<(), Error> {
+        self.acquire_within(bytes, self.capacity())
+    }
+
+    /// Take `bytes` if all users together then hold at most `limit`.
+    fn acquire_within(&self, bytes: u64, limit: u64) -> Result<(), Error> {
         self.0
             .used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes)
-                    .filter(|used| *used <= self.capacity())
+                used.checked_add(bytes).filter(|used| *used <= limit)
             })
             .map(|_| ())
             .map_err(|_| Error::Busy(None))
+    }
+
+    fn release(&self, bytes: u64) {
+        self.0.used.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     pub(crate) fn try_reserve(&self, bytes: u64) -> Result<DiskReservation, Error> {
@@ -99,15 +114,10 @@ impl DiskReservation {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.budget
-                        .0
-                        .used
-                        .fetch_sub(previous.saturating_sub(desired), Ordering::AcqRel);
+                    self.budget.release(previous.saturating_sub(desired));
                     return Ok(());
                 }
-                Err(_) => {
-                    self.budget.0.used.fetch_sub(growth, Ordering::AcqRel);
-                }
+                Err(_) => self.budget.release(growth),
             }
         }
     }
@@ -115,7 +125,7 @@ impl DiskReservation {
 
 impl Drop for DiskReservation {
     fn drop(&mut self) {
-        self.budget.0.used.fetch_sub(self.bytes(), Ordering::AcqRel);
+        self.budget.release(self.bytes());
     }
 }
 
@@ -123,8 +133,18 @@ impl Drop for DiskReservation {
 pub(crate) struct LocalStaging {
     root: Arc<PathBuf>,
     budget: DiskBudget,
+    /// What response packs hold of `budget`.
+    responses: DiskBudget,
+    /// The most that they can hold together.
+    response_share: u64,
+    /// Packs that stay for later clones. They give way to every other use.
+    clones: Weak<Clones>,
+    /// Told whenever a response finds no space.
+    shortage: Arc<Notify>,
     disk_reserve_bytes: u64,
     restart_inventory: Option<Arc<RestartDiskInventory>>,
+    /// Tells later processes that this one still uses its session.
+    _owner: Option<Arc<File>>,
     #[cfg(test)]
     _root_owner: Option<Arc<tempfile::TempDir>>,
 }
@@ -160,9 +180,15 @@ impl LocalStaging {
         std::fs::create_dir_all(&root)?;
         Ok(Self {
             root: Arc::new(root),
+            responses: DiskBudget::new(budget.capacity()),
+            // Downloads last as long as their clients want. Pushes keep a quarter.
+            response_share: budget.capacity() / 4 * 3,
             budget,
+            clones: Weak::new(),
+            shortage: Arc::default(),
             disk_reserve_bytes,
             restart_inventory: None,
+            _owner: None,
             #[cfg(test)]
             _root_owner: None,
         })
@@ -178,6 +204,7 @@ impl LocalStaging {
         // Staging owns its session directory now that Cellar has a separate
         // cache root. Inventory must see the new session before checking it.
         let mut staging = Self::new(root, budget.clone(), disk_reserve_bytes)?;
+        staging._owner = own_session(current_session)?.map(Arc::new);
         let inventory = Arc::new(reserve_restart_inventory(
             data_dir,
             current_session,
@@ -201,11 +228,48 @@ impl LocalStaging {
         &self.root
     }
 
-    pub(crate) async fn create(
+    /// Let the packs that stay for later clones give way to every other use.
+    pub(crate) fn with_clones(mut self, clones: &Arc<Clones>) -> Self {
+        self.clones = Arc::downgrade(clones);
+        self
+    }
+
+    /// Disk space for packs that the server builds for its own use, as for a merge.
+    /// They don't have to wait until clients end their downloads.
+    pub(crate) fn for_own_packs(&self) -> Arc<dyn crab_remote_git::PackSpace> {
+        Arc::new(Self {
+            response_share: self.budget.capacity(),
+            ..self.clone()
+        })
+    }
+
+    /// Wait until a response finds no space. Each one that does wakes one caller.
+    pub(crate) async fn shortage(&self) {
+        // Nobody waited for an earlier notice, and its response has given up by now.
+        let _ = self.shortage.notified().now_or_never();
+        self.shortage.notified().await;
+    }
+
+    /// Repeat `take` while the disk is busy with packs that only later clones would use.
+    fn reclaim<T>(&self, take: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
+        loop {
+            match take() {
+                Err(Error::Busy(_))
+                    if self
+                        .clones
+                        .upgrade()
+                        .is_some_and(|clones| clones.drop_oldest()) => {}
+                taken => return taken,
+            }
+        }
+    }
+
+    /// Admit the bytes of an operation that needs no directory of its own.
+    pub(crate) fn reserve(
         &self,
         bytes: u64,
         cancellation: &CancellationToken,
-    ) -> Result<StagingDirectory, Error> {
+    ) -> Result<StagingReservation, Error> {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -213,17 +277,49 @@ impl LocalStaging {
         if bytes > self.budget.capacity() {
             return Err(Error::TooLarge);
         }
-        let reservation = self
-            .budget
-            .try_reserve(bytes)
-            .map_err(|source| Error::Busy(Some(Box::new(source))))?;
+        let disk = self.reclaim(|| {
+            let disk = self
+                .budget
+                .try_reserve(bytes)
+                .map_err(|source| Error::Busy(Some(Box::new(source))))?;
+            self.check_free_space(0)?;
+            Ok(disk)
+        })?;
+        Ok(StagingReservation { disk, upload: None })
+    }
+
+    /// Check that the disk can take every admitted byte and keep the node's reserve.
+    ///
+    /// Of the responses only `growth` counts here. They are mostly written, so free
+    /// space has lost them already, and counting them twice would refuse pushes while
+    /// slow clients download. The budget still bounds everything together.
+    fn check_free_space(&self, growth: u64) -> Result<(), Error> {
+        let admitted = self.budget.used().saturating_sub(self.responses.used());
         let required = self
             .disk_reserve_bytes
-            .checked_add(self.budget.used())
+            .checked_add(admitted)
+            .and_then(|required| required.checked_add(growth))
             .ok_or(Error::TooLarge)?;
         if fs4::available_space(self.root.as_path())? < required {
             return Err(Error::Busy(None));
         }
+        Ok(())
+    }
+
+    pub(crate) async fn create(
+        &self,
+        bytes: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<StagingDirectory, Error> {
+        let reservation = self.reserve(bytes, cancellation)?;
+        self.open(reservation, cancellation).await
+    }
+
+    async fn open(
+        &self,
+        reservation: StagingReservation,
+        cancellation: &CancellationToken,
+    ) -> Result<StagingDirectory, Error> {
         let root = Arc::clone(&self.root);
         let directory = tokio::task::spawn_blocking(move || {
             tempfile::Builder::new()
@@ -236,62 +332,55 @@ impl LocalStaging {
         }
         Ok(StagingDirectory {
             directory,
-            _reservation: reservation,
-            upload: None,
+            reservation,
         })
     }
 
-    /// Count a file that is already on this disk until the reservation drops.
-    pub(crate) fn charge(&self, bytes: u64) -> Result<DiskReservation, Error> {
-        self.budget.try_reserve(bytes)
+    /// Create a file that disappears with its handle and path. The caller has
+    /// reserved its bytes.
+    pub(crate) async fn file(&self) -> Result<tempfile::NamedTempFile, Error> {
+        let root = Arc::clone(&self.root);
+        let create = move || {
+            tempfile::Builder::new()
+                .prefix("transfer-")
+                .tempfile_in(root.as_path())
+        };
+        Ok(tokio::task::spawn_blocking(create).await??)
     }
 
-    pub(crate) fn resize(&self, directory: &StagingDirectory, bytes: u64) -> Result<(), Error> {
+    pub(crate) fn resize(&self, reservation: &StagingReservation, bytes: u64) -> Result<(), Error> {
         if bytes > self.budget.capacity() {
             return Err(Error::TooLarge);
         }
-        let previous = directory._reservation.bytes();
-        directory
-            ._reservation
-            .resize(bytes.max(1))
-            .map_err(|source| Error::Busy(Some(Box::new(source))))?;
-        let required = match self.disk_reserve_bytes.checked_add(self.budget.used()) {
-            Some(required) => required,
-            None => {
-                let _ = directory._reservation.resize(previous);
-                return Err(Error::TooLarge);
+        let disk = &reservation.disk;
+        let previous = disk.bytes();
+        self.reclaim(|| {
+            disk.resize(bytes.max(1))
+                .map_err(|source| Error::Busy(Some(Box::new(source))))?;
+            if bytes <= previous {
+                return Ok(());
             }
-        };
-        let available = match fs4::available_space(self.root.as_path()) {
-            Ok(available) => available,
-            Err(error) => {
-                let _ = directory._reservation.resize(previous);
-                return Err(Error::Io(error));
-            }
-        };
-        if available < required {
-            let _ = directory._reservation.resize(previous);
-            return Err(Error::Busy(None));
-        }
-        Ok(())
+            self.check_free_space(0).inspect_err(|_| {
+                let _ = disk.resize(previous);
+            })
+        })
     }
 
+    /// Admit the Git scratch files of a publication beside the bytes of its
+    /// request, which the reservation holds now.
     pub(crate) fn scratch(
         &self,
-        directory: Arc<StagingDirectory>,
-    ) -> Result<crab_git::incoming_pack::ScratchSpace, Error> {
-        let body_bytes = inventory_bytes(directory.path())?;
-        self.resize(&directory, body_bytes)?;
-        let path = directory.path().to_owned();
-        Ok(crab_git::incoming_pack::ScratchSpace::new(
-            &path,
+        reservation: Arc<StagingReservation>,
+    ) -> crab_git::incoming_pack::ScratchSpace {
+        crab_git::incoming_pack::ScratchSpace::new(
+            &self.root,
             StagingAdmission {
                 staging: self.clone(),
-                directory,
-                body_bytes,
+                body_bytes: reservation.bytes(),
+                reservation,
                 last_bytes: AtomicU64::new(0),
             },
-        ))
+        )
     }
 
     pub(crate) fn available_bytes(&self) -> u64 {
@@ -310,9 +399,39 @@ impl LocalStaging {
     }
 }
 
+impl crab_remote_git::PackSpace for LocalStaging {
+    fn directory(&self) -> &Path {
+        &self.root
+    }
+
+    fn capacity(&self) -> u64 {
+        self.response_share
+    }
+
+    fn try_acquire(&self, bytes: u64) -> bool {
+        let taken = self.reclaim(|| {
+            self.responses.acquire_within(bytes, self.response_share)?;
+            self.budget
+                .acquire(bytes)
+                .inspect_err(|_| self.responses.release(bytes))?;
+            self.check_free_space(bytes)
+                .inspect_err(|_| self.release(bytes))
+        });
+        if taken.is_err() {
+            self.shortage.notify_one();
+        }
+        taken.is_ok()
+    }
+
+    fn release(&self, bytes: u64) {
+        self.budget.release(bytes);
+        self.responses.release(bytes);
+    }
+}
+
 struct StagingAdmission {
     staging: LocalStaging,
-    directory: Arc<StagingDirectory>,
+    reservation: Arc<StagingReservation>,
     body_bytes: u64,
     last_bytes: AtomicU64,
 }
@@ -324,7 +443,7 @@ impl crab_git::incoming_pack::ScratchAdmission for StagingAdmission {
             .body_bytes
             .checked_add(bytes)
             .ok_or(ScratchError::Overflow)?;
-        let previous = self.directory._reservation.bytes();
+        let previous = self.reservation.bytes();
         let shrinking = bytes < self.last_bytes.load(Ordering::Relaxed);
         if shrinking || required > previous {
             let desired = if shrinking {
@@ -337,17 +456,17 @@ impl crab_git::incoming_pack::ScratchAdmission for StagingAdmission {
                     .max(required)
             };
             self.staging
-                .resize(&self.directory, desired)
+                .resize(&self.reservation, desired)
                 .map_err(|source| ScratchError::Admission(Box::new(source)))?;
             // Only the blocking pack worker grows scratch. Destructors can
             // shrink it on async threads, so keep the payer's reservation
-            // until the next growth or directory cleanup.
+            // until the next growth or the end of the operation.
             if desired > previous
-                && let Some(upload) = &self.directory.upload
+                && let Some(upload) = &self.reservation.upload
                 && let Err(source) =
                     tokio::runtime::Handle::current().block_on(upload.resize(desired))
             {
-                let _ = self.directory._reservation.resize(previous);
+                let _ = self.reservation.disk.resize(previous);
                 return Err(ScratchError::Admission(Box::new(source)));
             }
         }
@@ -356,6 +475,48 @@ impl crab_git::incoming_pack::ScratchAdmission for StagingAdmission {
         self.last_bytes.store(bytes, Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// Keep other processes from deleting `session` while the returned file is open.
+///
+/// Returns nothing where files can't be locked. Later processes then count what this
+/// session leaves behind.
+fn own_session(session: &Path) -> Result<Option<File>, Error> {
+    // The final name appears with the lock already held. Without it, a process that
+    // starts at the same time could take this session for an ended one.
+    let unlocked = session.join("owner.tmp");
+    let owner = File::create(&unlocked)?;
+    if let Err(error) = owner.try_lock() {
+        tracing::debug!(%error, "local staging sessions can't be locked");
+        return Ok(None);
+    }
+    std::fs::rename(unlocked, session.join(OWNER))?;
+    Ok(Some(owner))
+}
+
+/// Delete `session` if its process has ended. Returns whether it is gone.
+fn remove_ended(session: &Path) -> bool {
+    let Ok(owner) = File::open(session.join(OWNER)) else {
+        return false;
+    };
+    if owner.try_lock().is_err() {
+        return false;
+    }
+    let remove = || {
+        // The lock file goes last. Without it, nobody could tell that the rest is unused.
+        for entry in std::fs::read_dir(session)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        std::fs::remove_dir_all(session)
+    };
+    let removed: io::Result<()> = remove();
+    if let Err(error) = &removed {
+        tracing::warn!(%error, "an ended local staging session stays on disk");
+    }
+    removed.is_ok()
 }
 
 fn reserve_restart_inventory(
@@ -398,9 +559,14 @@ fn reserve_restart_inventory(
         if entry.file_name() == current_name {
             continue;
         }
-        let metadata = std::fs::symlink_metadata(entry.path())?;
+        let Some(metadata) = if_present(std::fs::symlink_metadata(entry.path()))? else {
+            continue;
+        };
         if !metadata.is_dir() {
             return Err(invalid_inventory("sessions root contains a non-directory entry").into());
+        }
+        if remove_ended(&entry.path()) {
+            continue;
         }
         bytes = bytes
             .checked_add(inventory_bytes(&entry.path())?)
@@ -418,8 +584,18 @@ fn reserve_restart_inventory(
     })
 }
 
+/// Accept that a running server deleted an entry after this one listed it.
+fn if_present<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    }
+}
+
 fn inventory_bytes(path: &Path) -> Result<u64, Error> {
-    let metadata = std::fs::symlink_metadata(path)?;
+    let Some(metadata) = if_present(std::fs::symlink_metadata(path))? else {
+        return Ok(0);
+    };
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
         return Err(invalid_inventory("restart inventory contains a symlink").into());
@@ -431,7 +607,7 @@ fn inventory_bytes(path: &Path) -> Result<u64, Error> {
         return Err(invalid_inventory("restart inventory contains a special file").into());
     }
     let mut bytes = 0_u64;
-    for entry in std::fs::read_dir(path)? {
+    for entry in if_present(std::fs::read_dir(path))?.into_iter().flatten() {
         bytes = bytes
             .checked_add(inventory_bytes(&entry?.path())?)
             .ok_or(Error::TooLarge)?;
@@ -443,41 +619,62 @@ fn invalid_inventory(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub(crate) struct StagingDirectory {
-    directory: tempfile::TempDir,
-    _reservation: DiskReservation,
-    // Keep admission until the last worker has dropped the staging directory.
+/// The share of this node's disk and of the payer's uploads that an operation holds.
+pub(crate) struct StagingReservation {
+    disk: DiskReservation,
     upload: Option<crate::billing::uploads::Upload>,
 }
 
+impl StagingReservation {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.disk.bytes()
+    }
+}
+
+pub(crate) struct StagingDirectory {
+    directory: tempfile::TempDir,
+    // Keep admission until the last worker has dropped the staging directory.
+    reservation: StagingReservation,
+}
+
 impl crate::server::Server {
+    pub(crate) async fn reserve_staging(
+        &self,
+        repository: &crate::repository::Repository,
+        bytes: u64,
+        cancel: &CancellationToken,
+    ) -> Result<StagingReservation, Error> {
+        let upload = self.reserve_upload(repository, bytes.max(1)).await?;
+        let mut reservation = self.local_staging.reserve(bytes, cancel)?;
+        reservation.upload = upload;
+        Ok(reservation)
+    }
+
     pub(crate) async fn stage_upload(
         &self,
         repository: &crate::repository::Repository,
         bytes: u64,
         cancel: &CancellationToken,
     ) -> Result<StagingDirectory, Error> {
-        let upload = self.reserve_upload(repository, bytes.max(1)).await?;
-        let mut directory = self.local_staging.create(bytes, cancel).await?;
-        directory.upload = upload;
-        Ok(directory)
+        let reservation = self.reserve_staging(repository, bytes, cancel).await?;
+        self.local_staging.open(reservation, cancel).await
     }
 
     pub(crate) async fn resize_upload(
         &self,
-        directory: &StagingDirectory,
+        reservation: &StagingReservation,
         bytes: u64,
     ) -> Result<(), Error> {
-        if let Some(upload) = &directory.upload {
+        if let Some(upload) = &reservation.upload {
             upload.resize(bytes.max(1)).await?;
         }
-        self.local_staging.resize(directory, bytes)
+        self.local_staging.resize(reservation, bytes)
     }
 }
 
 impl StagingDirectory {
-    pub(crate) fn reserved_bytes(&self) -> u64 {
-        self._reservation.bytes()
+    pub(crate) fn reservation(&self) -> &StagingReservation {
+        &self.reservation
     }
 
     pub(crate) fn path(&self) -> &Path {

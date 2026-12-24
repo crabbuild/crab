@@ -94,7 +94,7 @@ impl Owner {
     }
 
     /// Prepare the next move of `main`. `padding` sizes its leaf.
-    async fn prepare(&self, plan: u8, padding: usize) -> (Submission, Bytes) {
+    async fn prepare(&self, plan: u8, padding: usize) -> (Group, Bytes) {
         // This fixture's empty root lacks the branch that the first push moves.
         let old = self.tip(MAIN).unwrap_or_else(|| "0".repeat(40));
         let edit = CapsuleRefEdit::new(MAIN, Some(old), Some(oid(plan)), None);
@@ -102,7 +102,7 @@ impl Owner {
     }
 
     /// Prepare changes of refs to the given values.
-    async fn change(&self, plan: u8, refs: &[(&str, Option<u8>)]) -> Submission {
+    async fn change(&self, plan: u8, refs: &[(&str, Option<u8>)]) -> Group {
         let edits = refs.iter().map(|(name, value)| {
             let value = value.map(oid);
             CapsuleRefEdit::new(*name, self.tip(name), value, None)
@@ -115,7 +115,7 @@ impl Owner {
         plan: u8,
         edits: Vec<CapsuleRefEdit>,
         padding: usize,
-    ) -> (Submission, Bytes) {
+    ) -> (Group, Bytes) {
         let mut current = self.heads.clone();
         for edit in &edits {
             if let Some(old) = edit.expected_old()
@@ -148,57 +148,93 @@ impl Owner {
             &transaction,
             capsule,
             &current,
+            &BTreeMap::new(),
         )
         .await
         .unwrap();
         let leaf = encode_leaf(&logged.leaf);
         let submission = Submission {
-            session: self.session,
-            opened: self.opened,
-            epoch: self.epoch,
             authority: Authority::begin(),
-            policy: PolicyVersion {
-                protections: 0,
-                rulesets: 0,
-            },
             request: request(plan),
             transaction,
             entry: Entry {
                 placement: 1,
-                publication: logged.publication,
-                heads: logged.heads,
+                accepted: logged.accepted,
                 chunks: leaf.len(),
             },
             leaf,
             hints: Hints::default(),
             closure: None,
             webhooks: None,
-            applied: self.applied,
         };
-        (submission, logged.leaf)
+        (self.group(vec![submission]), logged.leaf)
     }
 
-    async fn append(&self, mut submission: Submission) -> Outcome {
+    fn group(&self, pushes: Vec<Submission>) -> Group {
+        Group {
+            session: self.session,
+            opened: self.opened,
+            epoch: self.epoch,
+            policy: PolicyVersion {
+                protections: 0,
+                rulesets: 0,
+            },
+            auto_merge: false,
+            applied: self.applied,
+            pushes,
+        }
+    }
+
+    /// Append one push.
+    async fn append(&self, mut group: Group) -> Outcome {
         // Tests may prepare an entry long before they append it.
-        submission.authority = Authority::begin();
-        self.write::<Append>(submission).await
+        group.pushes[0].authority = Authority::begin();
+        let outcomes = self.write::<Append>(group).await;
+        let [outcome] = outcomes.as_slice() else {
+            panic!("expected one outcome: {outcomes:?}");
+        };
+        outcome.clone()
     }
 
     async fn accept(&mut self, plan: u8) -> u64 {
-        let (submission, _) = self.prepare(plan, 64).await;
-        self.commit(submission).await
+        let (push, _) = self.prepare(plan, 64).await;
+        self.commit(push).await
+    }
+
+    /// Accept a push that adds one more branch.
+    async fn create(&mut self) -> u64 {
+        let name = format!("refs/heads/topic-{}", self.heads.len());
+        let create = self.change(1, &[(&name, Some(1))]).await;
+        self.commit(create).await
     }
 
     /// Append an entry that has to be accepted, and show its refs.
-    async fn commit(&mut self, submission: Submission) -> u64 {
-        let heads = submission.entry.heads.clone();
-        let Outcome::Accepted { sequence } = self.append(submission).await else {
+    async fn commit(&mut self, push: Group) -> u64 {
+        let accepted = push.pushes[0].entry.accepted.clone();
+        let Outcome::Accepted { sequence } = self.append(push).await else {
             panic!("the append was not accepted");
         };
-        let heads = heads.into_iter().map(|accepted| accepted.head);
-        self.heads
-            .extend(heads.map(|head| (head.ref_name().to_owned(), head)));
+        for moved in &accepted.refs {
+            let shown = self.heads.get(&moved.name);
+            let shown = shown.map(|head| head.visible(&BTreeSet::new()));
+            let root = self.root.record().root();
+            let head = CapsuleRefHead::accepted(root, shown, &accepted, moved).unwrap();
+            self.heads.insert(moved.name.clone(), head);
+        }
         sequence
+    }
+
+    /// Leaf documents that the log still has for one entry.
+    async fn leaf(&self, sequence: u64) -> Vec<String> {
+        let mut chunks = Vec::new();
+        loop {
+            let skip = chunks.len();
+            let page = self.read::<Leaf>(LeafInput { sequence, skip }).await;
+            if page.is_empty() {
+                return chunks;
+            }
+            chunks.extend(page);
+        }
     }
 
     async fn settle(&self, epoch: u64, applied: u64) -> Option<State> {
@@ -229,7 +265,7 @@ impl Owner {
     }
 
     /// Accept a direct decision, then record its completion.
-    async fn decide(&self) -> bool {
+    async fn decide(&self, granted: Option<Authority>) -> bool {
         let decision = Decision {
             attempt: Uuid::now_v7(),
             epoch: self.epoch,
@@ -248,7 +284,8 @@ impl Owner {
         };
         let attempt = decision.attempt;
         let client = &self.cell.client;
-        let command = client.command::<Decide>(self.cell.target, identity(), decision);
+        let input = (granted, decision);
+        let command = client.command::<Decide>(self.cell.target, identity(), input);
         if !command.await.unwrap().output {
             return false;
         }
@@ -267,46 +304,66 @@ impl Owner {
 async fn an_accepted_entry_keeps_its_exact_leaf_until_the_origin_has_it() {
     let owner = Owner::start().await;
     // More than one page of leaf documents.
-    let (submission, leaf) = owner.prepare(1, (CHUNKS_PER_PAGE + 1) * CHUNK).await;
-    let publication = submission.entry.publication.clone();
-    let chunks = submission.entry.chunks;
+    let (push, leaf) = owner.prepare(1, (CHUNKS_PER_PAGE + 1) * CHUNK).await;
+    let Entry {
+        accepted, chunks, ..
+    } = push.pushes[0].entry.clone();
     assert!(chunks > CHUNKS_PER_PAGE);
-    assert_eq!(
-        owner.append(submission).await,
-        Outcome::Accepted { sequence: 1 }
-    );
+    assert_eq!(owner.append(push).await, Outcome::Accepted { sequence: 1 });
 
     let page = owner.load(0).await;
     assert!(!page.state.is_settled());
     let [(1, entry)] = page.entries.as_slice() else {
         panic!("expected the accepted entry");
     };
-    assert_eq!(entry.publication, publication);
-    let mut stored = Vec::new();
-    while stored.len() < chunks {
-        let input = LeafInput {
-            sequence: 1,
-            skip: stored.len(),
-        };
-        let query = owner
-            .cell
-            .client
-            .query::<Leaf>(owner.cell.target, None, input);
-        stored.extend(query.await.unwrap().output);
-    }
-    assert_eq!(decode_leaf(&publication, &stored).unwrap(), leaf);
+    assert_eq!(entry.accepted, accepted);
+    let stored = owner.leaf(1).await;
+    assert_eq!(stored.len(), chunks);
+    assert_eq!(decode_leaf(&accepted.leaf, &stored).unwrap(), leaf);
 
-    assert!(owner.settle(owner.epoch, 1).await.unwrap().is_settled());
+    assert!(owner.settle(owner.epoch, 1).await.unwrap().has_ended());
     assert!(owner.load(0).await.entries.is_empty());
-    let input = LeafInput {
-        sequence: 1,
-        skip: 0,
-    };
-    let query = owner
-        .cell
-        .client
-        .query::<Leaf>(owner.cell.target, None, input);
-    assert!(query.await.unwrap().output.is_empty());
+    assert!(owner.leaf(1).await.is_empty());
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_deletes_only_a_few_installed_entries() {
+    let mut owner = Owner::start().await;
+    let installed = 2 * APPEND_TRIM + 1;
+    for sequence in 1..=installed {
+        assert_eq!(owner.create().await, sequence);
+    }
+    owner.applied = installed;
+    for deleted in [APPEND_TRIM, 2 * APPEND_TRIM, installed] {
+        let last = owner.create().await;
+        assert!(owner.leaf(deleted).await.is_empty());
+        let kept = owner.leaf(deleted + 1).await;
+        assert!(!kept.is_empty(), "entry {}", deleted + 1);
+        // Waiting for deletion does not make an installed entry pending again.
+        let page = owner.load(0).await;
+        let pending = page.entries.iter().map(|(sequence, _)| *sequence);
+        assert!(pending.eq(installed + 1..=last));
+    }
+    let state = owner.settle(owner.epoch, installed + 3).await.unwrap();
+    assert!(state.has_ended());
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_only_after_its_last_entry_is_deleted() {
+    let mut owner = Owner::start().await;
+    let last = SETTLE_TRIM + 1;
+    for sequence in 1..=last {
+        assert_eq!(owner.create().await, sequence);
+    }
+    let state = owner.settle(owner.epoch, last).await.unwrap();
+    assert!(state.is_settled() && !state.has_ended());
+    assert_eq!(state.session, owner.session);
+    assert!(!owner.leaf(last).await.is_empty());
+    let state = owner.settle(owner.epoch, last).await.unwrap();
+    assert!(state.has_ended());
+    assert!(owner.leaf(last).await.is_empty());
     fixtures::close(&owner._server).await;
 }
 
@@ -321,27 +378,21 @@ async fn an_entry_changes_several_refs_together() {
     owner.commit(mixed).await;
 
     let page = owner.load(0).await;
-    let shown = |entry: &Entry| {
-        let heads = entry.heads.iter().map(|accepted| {
-            let shown = accepted.head.visible(&BTreeSet::new());
-            (
-                accepted.head.ref_name().to_owned(),
-                shown.oid().map(str::to_owned),
-            )
-        });
-        heads.collect::<Vec<_>>()
+    let [(1, first), (2, second)] = page.entries.as_slice() else {
+        panic!("expected both entries");
     };
+    let first = first.accepted.transaction_id().unwrap();
+    // A ref that moved before names the entry that it replaces.
     let expected = [
-        ("refs/heads/next".to_owned(), Some(oid(1))),
-        (topic.to_owned(), None),
-        (tag.to_owned(), Some(oid(3))),
+        ("refs/heads/next", Some(oid(1)), None),
+        (topic, None, Some(first)),
+        (tag, Some(oid(3)), Some(first)),
     ];
-    assert_eq!(shown(&page.entries[1].1), expected);
-    // Both later heads name the entry that they replace.
-    let first = &page.entries[0].1.publication.transaction_id;
-    for accepted in &page.entries[1].1.heads[1..] {
-        assert_eq!(accepted.predecessor.as_ref(), Some(first));
-    }
+    let moved = second.accepted.refs.iter().map(|moved| {
+        let predecessor = moved.predecessor.as_deref();
+        (moved.name.as_str(), moved.oid.clone(), predecessor)
+    });
+    assert!(moved.eq(expected));
     fixtures::close(&owner._server).await;
 }
 
@@ -355,12 +406,17 @@ async fn an_entry_must_describe_exactly_its_own_refs() {
     let too_many = owner.change(1, &refs).await;
     let foreign = owner.change(1, &[("refs/notes/commits", Some(1))]).await;
     let mut swapped = owner.change(1, &refs[..2]).await;
-    swapped.entry.heads.swap(0, 1);
+    swapped.pushes[0].entry.accepted.refs.swap(0, 1);
     let mut missing = owner.change(1, &refs[..2]).await;
-    missing.entry.heads.pop();
-    for submission in [too_many, foreign, swapped, missing] {
+    missing.pushes[0].entry.accepted.refs.pop();
+    let mut other = owner.change(1, &refs[..1]).await;
+    other.pushes[0].entry.accepted.refs[0].oid = Some(oid(2));
+    for mut group in [too_many, foreign, swapped, missing, other] {
+        // A push that fits its description does not go in without the others.
+        let fitting = owner.change(1, &[("refs/heads/other", Some(1))]).await;
+        group.pushes.splice(..0, fitting.pushes);
         let client = &owner.cell.client;
-        let command = client.command::<Append>(owner.cell.target, identity(), submission);
+        let command = client.command::<Append>(owner.cell.target, identity(), group);
         assert!(command.await.is_err());
     }
     assert!(owner.load(0).await.state.is_settled());
@@ -375,14 +431,14 @@ async fn a_repeated_request_finds_its_latest_transaction() {
     let mut owner = Owner::start().await;
     let topic = "refs/heads/topic";
     let create = owner.change(1, &[(topic, Some(1))]).await;
-    let first = create.transaction.clone();
+    let first = create.pushes[0].transaction.clone();
     owner.commit(create).await;
     assert_eq!(owner.read::<FindRequest>(request(1)).await, Some(first));
     let delete = owner.change(2, &[(topic, None)]).await;
     owner.commit(delete).await;
     // The same bytes from the client are a new push once the branch is gone.
     let again = owner.change(1, &[(topic, Some(1))]).await;
-    let latest = again.transaction.clone();
+    let latest = again.pushes[0].transaction.clone();
     assert_eq!(owner.commit(again).await, 3);
     // The receipt outlives the entry that it names.
     owner.settle(owner.epoch, 3).await.unwrap();
@@ -402,7 +458,7 @@ async fn settling_records_installed_entries_and_ends_a_drained_session() {
     // Another epoch can neither advance nor end this log.
     assert_eq!(owner.settle(owner.epoch + 1, 2).await, None);
     let state = owner.settle(owner.epoch, 2).await.unwrap();
-    assert!(state.session.is_nil() && state.is_settled());
+    assert!(state.has_ended());
     let (late, _) = owner.prepare(3, 64).await;
     assert_eq!(owner.append(late).await, Outcome::Stale);
     owner.reopen().await;
@@ -431,11 +487,11 @@ async fn only_the_latest_session_can_extend_the_log() {
 async fn a_direct_decision_waits_for_installed_entries_and_ends_the_session() {
     let mut owner = Owner::start().await;
     owner.accept(1).await;
-    assert!(!owner.decide().await);
+    assert!(!owner.decide(None).await);
     owner.settle(owner.epoch, 1).await.unwrap();
     // This session saw the settled log but has not appended to it.
     owner.reopen().await;
-    assert!(owner.decide().await);
+    assert!(owner.decide(None).await);
     let (late, _) = owner.prepare(2, 64).await;
     assert_eq!(owner.append(late).await, Outcome::Stale);
     // The decision took a position, so a new session starts after it.
@@ -452,6 +508,9 @@ async fn a_policy_change_rejects_an_append() {
     let (mut newer, _) = owner.prepare(1, 64).await;
     newer.policy.rulesets += 1;
     assert_eq!(owner.append(newer).await, Outcome::Policy);
+    let (mut merges, _) = owner.prepare(1, 64).await;
+    merges.auto_merge = true;
+    assert_eq!(owner.append(merges).await, Outcome::Policy);
     let (archived, _) = owner.prepare(1, 64).await;
     let command = owner.cell.client.command::<ReplaceRepositoryLifecycle>(
         owner.cell.target,
@@ -470,10 +529,69 @@ async fn a_policy_change_rejects_an_append() {
 async fn a_push_cannot_commit_after_a_reported_access_change() {
     let owner = Owner::start().await;
     let (push, _) = owner.prepare(1, 64).await;
+    let granted = push.pushes[0].authority;
     // Whoever changes access or organization policy waits this long to report it.
     Authority::settled().await;
-    assert_eq!(owner.write::<Append>(push).await, Outcome::Expired);
+    assert_eq!(owner.write::<Append>(push).await, [Outcome::Expired]);
     assert!(owner.load(0).await.state.is_settled());
+    assert!(!owner.decide(Some(granted)).await);
+    // A decision that is still pending would refuse this one.
+    assert!(owner.decide(Some(Authority::begin())).await);
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_commits_every_push_that_is_still_authorized() {
+    let mut owner = Owner::start().await;
+    let branch = async |name| owner.change(1, &[(name, Some(1))]).await.pushes;
+    let mut pushes = branch("refs/heads/late").await;
+    let soon = Authority::clock() + GROUP_TIME / 2;
+    pushes[0].authority = Authority(soon.as_millis() as u64);
+    pushes.extend(branch("refs/heads/one").await);
+    pushes.extend(branch("refs/heads/two").await);
+    let outcomes = owner.write::<Append>(owner.group(pushes)).await;
+    let accepted = [1, 2].map(|sequence| Outcome::Accepted { sequence });
+    assert_eq!(outcomes[0], Outcome::Expired);
+    assert_eq!(outcomes[1..], accepted);
+
+    let page = owner.load(0).await;
+    let entries = page.entries.iter();
+    let entries = entries.map(|(sequence, entry)| (*sequence, &*entry.accepted.refs[0].name));
+    assert!(entries.eq([(1, "refs/heads/one"), (2, "refs/heads/two")]));
+    for sequence in 1..=2 {
+        assert_eq!(owner.leaf(sequence).await.len(), 1);
+    }
+    // The next group deletes both, and a later session continues behind them.
+    owner.reopen().await;
+    owner.applied = 2;
+    assert_eq!(owner.create().await, 3);
+    assert!(owner.leaf(1).await.is_empty() && owner.leaf(2).await.is_empty());
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_has_a_limited_number_of_pushes() {
+    let owner = Owner::start().await;
+    let group = async |count: usize| {
+        let mut pushes = Vec::new();
+        for number in 0..count {
+            let name = format!("refs/heads/topic-{number}");
+            pushes.extend(owner.change(1, &[(&name, Some(1))]).await.pushes);
+        }
+        for push in &mut pushes {
+            push.authority = Authority::begin();
+        }
+        owner.group(pushes)
+    };
+    for count in [0, MAX_GROUP + 1] {
+        let group = group(count).await;
+        let client = &owner.cell.client;
+        let command = client.command::<Append>(owner.cell.target, identity(), group);
+        assert!(command.await.is_err());
+    }
+    let outcomes = owner.write::<Append>(group(MAX_GROUP).await).await;
+    let accepted = (1..=MAX_GROUP as u64).map(|sequence| Outcome::Accepted { sequence });
+    assert!(outcomes.into_iter().eq(accepted));
     fixtures::close(&owner._server).await;
 }
 
@@ -504,7 +622,8 @@ async fn deliveries_and_issue_closures_commit_only_with_their_push() {
     };
     assert!(owner.write::<webhooks::Configure>(hook).await);
     let push = async || {
-        let (mut push, _) = owner.prepare(1, 64).await;
+        let (mut group, _) = owner.prepare(1, 64).await;
+        let push = &mut group.pushes[0];
         let edit = &push.transaction.edits()[0];
         let after = edit.new_oid().unwrap().to_owned();
         push.closure = Some(commits::Reservation {
@@ -519,7 +638,7 @@ async fn deliveries_and_issue_closures_commit_only_with_their_push() {
             cross: None,
         });
         push.webhooks = Some(Vec::new());
-        push
+        group
     };
     let effects = async || {
         let deliveries = owner.read::<webhooks::View>(()).await.deliveries;
@@ -573,7 +692,7 @@ async fn created_and_deleted_refs_queue_their_own_events() {
         (2, [(topic, None), (tag, Some(2))]),
     ] {
         let mut push = owner.change(plan, &refs).await;
-        push.webhooks = Some(Vec::new());
+        push.pushes[0].webhooks = Some(Vec::new());
         owner.commit(push).await;
     }
     let deliveries = owner.read::<webhooks::View>(()).await.deliveries;
@@ -604,20 +723,24 @@ async fn created_and_deleted_refs_queue_their_own_events() {
 }
 
 #[test]
-fn a_leaf_must_match_its_publication() {
+fn a_leaf_must_match_its_pointer() {
     // Chunks must differ, or their order would not matter.
     let mut leaf = vec![7; CHUNK];
     leaf.push(8);
     let leaf = Bytes::from(leaf);
-    let publication = CoordinatedCapsulePublication {
-        base_root_digest: "1".repeat(64),
-        transaction_id: "2".repeat(64),
-        activation_id: "3".repeat(64),
-        run_hash: blake3::hash(&leaf).to_hex().to_string(),
-        run_size: leaf.len() as u64,
-    };
+    let pointer = CapsulePointer::new(
+        blake3::hash(&leaf).to_hex().to_string(),
+        leaf.len() as u64,
+        1,
+        leaf.len() as u64 - 1,
+        "3".repeat(64),
+        0,
+        vec!["2".repeat(64)],
+        "1".repeat(64),
+    )
+    .unwrap();
     let mut chunks = encode_leaf(&leaf);
-    assert_eq!(decode_leaf(&publication, &chunks).unwrap(), leaf);
+    assert_eq!(decode_leaf(&pointer, &chunks).unwrap(), leaf);
     chunks.swap(0, 1);
-    assert!(decode_leaf(&publication, &chunks).is_err());
+    assert!(decode_leaf(&pointer, &chunks).is_err());
 }

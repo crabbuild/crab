@@ -22,8 +22,9 @@ use crate::{
     cells::{
         Address,
         organization::teams::{GetRepositoryTeamAccess, RepositoryTeamAccess, RepositoryTeams},
+        recent,
     },
-    repository::Repository,
+    repository::{Repository, settings::Authority},
     server::Server,
 };
 
@@ -1320,6 +1321,27 @@ pub(crate) async fn membership(
         });
     }
     catalog_membership(server, principal, repo).await
+}
+
+/// Membership for a push, and how long the push may rely on it.
+///
+/// Pushes share what they read. A refusal always rests on reads of its own.
+pub(crate) async fn push_membership(
+    server: &Server,
+    principal: &Principal,
+    repo: &Repository,
+) -> Result<(Membership, Authority)> {
+    // Access to a fork spans two catalog partitions that have to agree.
+    if repo.forked_from.is_none() {
+        let (current, until) = recent::authorize(membership(server, principal, repo)).await;
+        if let Ok(current) = current
+            && current.principal.can_write(repo.id)
+        {
+            return Ok((current, until));
+        }
+    }
+    let until = Authority::begin();
+    Ok((membership(server, principal, repo).await?, until))
 }
 
 pub(crate) async fn catalog_membership(

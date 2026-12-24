@@ -54,6 +54,7 @@ fn oidc_groups_union_exact_current_grants_without_exceeding_the_token_scope() {
             .can_admin(id)
     );
     let git = Principal::git(Arc::new(GitToken {
+        key: [1; 32],
         repository_id: id,
         session,
         owner: config.owner.clone(),
@@ -114,6 +115,7 @@ fn repository_administration_stays_out_of_write_scoped_git_tokens() {
     assert!(browser.can_admin(Uuid::from_u128(1)));
 
     let git = Principal::git(Arc::new(GitToken {
+        key: [1; 32],
         repository_id: uuid::Uuid::from_u128(1),
         session,
         owner: repository.owner.clone(),
@@ -170,6 +172,7 @@ fn triage_manages_collaboration_without_code_write_or_repository_administration(
         );
     }
     let token = Principal::git(Arc::new(GitToken {
+        key: [1; 32],
         repository_id: uuid::Uuid::from_u128(1),
         session: active_session(),
         owner: "team".into(),
@@ -223,6 +226,7 @@ fn a_matching_subject_from_another_issuer_never_receives_a_repository_grant() {
 #[test]
 fn a_write_token_cannot_raise_a_triage_member_to_code_write_access() {
     let principal = Principal::git(Arc::new(GitToken {
+        key: [1; 32],
         repository_id: uuid::Uuid::from_u128(1),
         session: active_session(),
         owner: "team".into(),
@@ -267,6 +271,7 @@ fn revoking_a_session_invalidates_its_already_admitted_grant() {
 #[test]
 fn a_token_cannot_resolve_new_scope_for_a_repository_that_reuses_its_name() {
     let principal = Principal::git(Arc::new(GitToken {
+        key: [1; 32],
         repository_id: Uuid::from_u128(1),
         session: active_session(),
         owner: "team".into(),

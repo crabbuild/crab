@@ -285,8 +285,7 @@ impl Repository {
         layout: StoreLayout<Store>,
         identity: RepositoryIdentity,
     ) -> Self {
-        let push_log = PushLog::new(layout);
-        let layout = push_log.layout().clone();
+        let push_log = PushLog::new(layout.clone());
         Self {
             id,
             created_at_ms: None,
@@ -328,8 +327,6 @@ impl Repository {
     pub(crate) fn continuing(mut self, previous: Option<&Self>) -> Self {
         if let Some(previous) = previous.filter(|previous| previous.identity == self.identity) {
             self.push_log = Arc::clone(&previous.push_log);
-            self.layout = self.push_log.layout().clone();
-            self.store = self.layout.store().clone();
         }
         self
     }
@@ -339,7 +336,7 @@ impl Repository {
         read_layout: Option<(StoreLayout<Store>, RepositoryIdentity)>,
     ) -> Self {
         self.edge_reads = read_layout.map(|(layout, identity)| EdgeReads {
-            layout: self.push_log.overlay(&layout),
+            layout,
             identity,
             pinned: Mutex::new(None),
         });
@@ -564,7 +561,7 @@ impl Repository {
         &self,
         names: &std::collections::BTreeSet<String>,
     ) -> Result<crab_read::capsule_protocol::CapsuleRefView> {
-        if let Some(live) = self.push_log.capture() {
+        if let Some(live) = self.push_log.capture()? {
             return Ok(live.selected_ref_view(names)?);
         }
         let root = crab_metadata::capsule_protocol::load_root(&self.layout)
@@ -620,7 +617,7 @@ impl Repository {
         &self,
         layout: &StoreLayout<Store>,
     ) -> Result<crab_read::capsule_protocol::CapsuleRepositoryCapture> {
-        if let Some(live) = self.push_log.capture() {
+        if let Some(live) = self.push_log.capture()? {
             return Ok(live.with_layout(layout.clone()));
         }
         // Ref authority comes from origin even when immutable reads use CDN.
@@ -640,7 +637,7 @@ impl Repository {
     }
 
     pub(crate) async fn default_ref(&self) -> Result<String> {
-        if let Some(live) = self.push_log.capture() {
+        if let Some(live) = self.push_log.capture()? {
             return Ok(live.root_snapshot().record().root().head().to_owned());
         }
         let root = crab_metadata::capsule_protocol::load_root(&self.layout)
@@ -691,6 +688,41 @@ impl Repository {
             Self::repository_for_view(&view, layout, identity, server, options, cancellation)
                 .await?;
         Ok((view, repository))
+    }
+
+    /// Open the repository for a client that asks for `wants`.
+    ///
+    /// A push can take away what the client listed a moment ago. The view before that
+    /// push then still answers, as stock Git would.
+    pub(crate) async fn open_listed_repository(
+        &self,
+        server: &Server,
+        wants: &[gix_hash::ObjectId],
+        options: RepositoryOptions,
+        cancellation: &CancellationToken,
+    ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
+        let opened = self
+            .open_capsule_read_repository(server, options, cancellation)
+            .await?;
+        let Some(listed) = self.push_log.listed(wants) else {
+            return Ok(opened);
+        };
+        let wants = wants
+            .iter()
+            .filter_map(|want| want.as_slice().try_into().ok());
+        let visible = opened.0.git_visibility().await?;
+        let visible = visible.contains_any(&wants.collect::<Vec<_>>()).await;
+        if !visible
+            .map_err(crab_read::ReadError::from)?
+            .contains(&false)
+        {
+            return Ok(opened);
+        }
+        let (layout, identity) = (&self.layout, &self.identity);
+        let repository =
+            Self::repository_for_view(&listed, layout, identity, server, options, cancellation)
+                .await?;
+        Ok((listed, repository))
     }
 
     pub(crate) async fn repository_for_view(

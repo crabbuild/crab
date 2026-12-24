@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::{
     Address, Error, Result,
     application::{self, Mutation, MutationIdentity, Read},
+    recent::Recent,
     timing::{self, CommandTiming},
 };
 pub(super) const REQUEST_BUDGET: Duration = Duration::from_secs(30);
@@ -22,8 +23,18 @@ pub(crate) struct CellClient {
     // HTTP handlers only need its bounded admission and cancellation contract.
     ingress: Arc<dyn Ingress>,
     owner: Arc<application::LocalOwner>,
+    recent: Arc<Recent>,
     #[cfg(test)]
-    commands: Arc<std::sync::atomic::AtomicUsize>,
+    sent: Arc<std::sync::Mutex<Vec<Sent>>>,
+}
+
+/// One request that a [`CellClient`] sent. An answer from memory sends none.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sent {
+    pub target: Address,
+    pub operation: u32,
+    pub is_mutation: bool,
 }
 
 trait Ingress: Send + Sync {
@@ -81,8 +92,9 @@ impl CellClient {
         Self {
             ingress: Arc::new(ingress),
             owner,
+            recent: Arc::default(),
             #[cfg(test)]
-            commands: Arc::default(),
+            sent: Arc::default(),
         }
     }
 
@@ -182,9 +194,10 @@ impl CellClient {
         }
     }
 
+    /// Requests that this client has sent so far.
     #[cfg(test)]
-    pub(crate) fn command_count(&self) -> usize {
-        self.commands.load(std::sync::atomic::Ordering::Relaxed)
+    pub(crate) fn sent(&self) -> Vec<Sent> {
+        self.sent.lock().unwrap().clone()
     }
 
     pub(crate) async fn command<C: Mutation>(
@@ -206,9 +219,6 @@ impl CellClient {
         if target.class() != C::CLASS {
             return Err(Error::Invalid("command belongs to another Cell authority"));
         }
-        #[cfg(test)]
-        self.commands
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (reply, timing) = self
             .call(target, C::ID, Some(identity), input, None, REQUEST_BUDGET)
             .await?;
@@ -288,6 +298,42 @@ impl CellClient {
         if bytes.len() > 4 * 1024 * 1024 {
             return Err(Error::Invalid("Cell request exceeds its byte limit"));
         }
+        let is_mutation = request.mutation.is_some();
+        // Every future that awaits a Cell would otherwise embed several copies.
+        let send = Box::pin(async {
+            #[cfg(test)]
+            self.sent.lock().unwrap().push(Sent {
+                target,
+                operation,
+                is_mutation,
+            });
+            let started = std::time::Instant::now();
+            let result = self.send(target, bytes.clone(), is_mutation, budget).await;
+            tracing::debug!(
+                class = ?target.class(),
+                operation,
+                is_mutation,
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                failed = result.is_err(),
+                "Cell request completed"
+            );
+            result
+        });
+        if is_mutation || minimum.is_some() || !Recent::applies() {
+            return send.await;
+        }
+        let ask = async { Ok(send.await?.0) };
+        let reply = self.recent.answer(bytes.clone(), ask).await?;
+        Ok((reply, CommandTiming::default()))
+    }
+
+    async fn send(
+        &self,
+        target: Address,
+        bytes: bytes::Bytes,
+        is_mutation: bool,
+        budget: Duration,
+    ) -> Result<(application::Reply, CommandTiming)> {
         let attempt = || async {
             let request = Request::post(format!("http://crab{}", target.path()))
                 .header("content-type", "application/json")
@@ -321,9 +367,7 @@ impl CellClient {
             // Cellar cannot replay ambiguous peer failures. Crab's atomic receipt
             // permits one identical mutation retry, within the original deadline,
             // without duplicating a write whose response was lost during handoff.
-            if matches!(result, Err(Error::Unavailable))
-                && mutation.is_some()
-                && !self.ingress.is_closed()
+            if matches!(result, Err(Error::Unavailable)) && is_mutation && !self.ingress.is_closed()
             {
                 return attempt().await;
             }
@@ -344,10 +388,10 @@ impl CellClient {
                 | Error::IndexUnavailable
                 | Error::StaleSearch),
             )) => Err(error),
-            Ok(Err(source)) if mutation.is_some() => Err(Error::Pending {
+            Ok(Err(source)) if is_mutation => Err(Error::Pending {
                 source: Box::new(source),
             }),
-            Err(source) if mutation.is_some() => Err(Error::Pending {
+            Err(source) if is_mutation => Err(Error::Pending {
                 source: Box::new(source),
             }),
             Ok(Err(error)) => Err(error),

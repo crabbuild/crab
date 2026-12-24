@@ -2,7 +2,7 @@ use super::{
     AuthError, AuthState, Authentication, GROUP_SESSION_LIFETIME, IdentitySessionMarker, Key,
     Session, StoredSession, VerifiedSession, hex_key, now_epoch, principal::group_access,
 };
-use crate::RepositoryGroup;
+use crate::{RepositoryGroup, cells::repository::git_log::Authority};
 use crab_storage::StorageError;
 use futures_util::{FutureExt, StreamExt, future::Shared};
 use object_store::path::Path as ObjectPath;
@@ -21,6 +21,13 @@ const CHECK_REUSE: Duration = Duration::from_secs(2);
 pub(super) async fn revocation_settled() {
     // The margin covers clocks that run at slightly different rates.
     tokio::time::sleep(CHECK_REUSE + CHECK_REUSE / 10).await;
+    // The last push that passed such a check still has this long to commit.
+    Authority::settled().await;
+}
+
+/// Whether a request may rely on a check that `started` before its first read.
+pub(super) fn is_current(started: Instant) -> bool {
+    started.elapsed() < CHECK_REUSE
 }
 
 /// A credential that passed its durable checks.
@@ -32,7 +39,7 @@ pub(super) struct Checked<T> {
 
 impl<T> Checked<T> {
     pub(super) fn is_current(&self) -> bool {
-        self.started.elapsed() < CHECK_REUSE
+        is_current(self.started)
     }
 }
 

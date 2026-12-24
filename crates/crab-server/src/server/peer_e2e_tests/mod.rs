@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::{
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -36,7 +37,20 @@ use cellar::{
     sdk::{NodeOutcome, ShutdownMode},
 };
 
+/// How a host differs from a new node of ordinary size.
+#[derive(Clone, Copy, Default)]
+struct HostOptions {
+    /// Cells that it keeps open at a time. Without a number, its memory decides.
+    open_cells: Option<usize>,
+    /// Where peers reached this node before it ended.
+    address: Option<SocketAddr>,
+    /// How long it relies on an owner's last answer, if not as long as in production.
+    recent: Option<std::time::Duration>,
+}
+
 pub(crate) struct Host {
+    /// Where peers reach this node.
+    address: SocketAddr,
     cells: crate::cells::runtime::RunningCells,
     transport: crate::peer::PeerTransport,
     stop: CancellationToken,
@@ -70,7 +84,11 @@ impl Host {
         root: Option<crate::storage_root::StorageRoot>,
     ) -> Self {
         let catalog = root.map(|root| (root, None));
-        Self::configured(directory, name, files, buckets, durability, catalog).await
+        let options = HostOptions::default();
+        Self::configured(
+            directory, name, files, buckets, durability, catalog, options,
+        )
+        .await
     }
 
     /// Create `team/{name}`. Other hosts learn of it when they refresh.
@@ -104,20 +122,22 @@ impl Host {
             crate::storage_root::StorageRoot,
             Option<(&crate::tests::http::Harness, u64)>,
         )>,
+        options: HostOptions,
     ) -> Self {
-        let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let management = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let internal = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut cells = files.config(
-            url::Url::parse(&format!("https://{}", management.local_addr().unwrap())).unwrap(),
-        );
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let public = tokio::net::TcpListener::bind(any).await.unwrap();
+        let management = options.address.unwrap_or(any);
+        let management = tokio::net::TcpListener::bind(management).await.unwrap();
+        let internal = tokio::net::TcpListener::bind(any).await.unwrap();
+        let address = management.local_addr().unwrap();
+        let mut cells = files.config(url::Url::parse(&format!("https://{address}")).unwrap());
         cells.peer_tls_server_name = Some("localhost".into());
         cells.data_dir = directory.join(name);
         cells.durability = durability;
         let tls = crate::peer::tls::LoadedPeerTls::load(&cells).unwrap();
         let config = crate::Config {
             listen: public.local_addr().unwrap(),
-            management_listen: management.local_addr().unwrap(),
+            management_listen: address,
             storage: crate::StorageConfig {
                 #[cfg(feature = "provider-cdn")]
                 cdn: Default::default(),
@@ -141,14 +161,26 @@ impl Host {
         let transport = crate::peer::PeerTransport::start(&tls).await.unwrap();
         let work = tokio_util::task::TaskTracker::new();
         let stop = CancellationToken::new();
-        let peers =
+        let mut peers =
             crate::peer::incoming(internal.local_addr().unwrap(), work.clone(), stop.clone())
                 .unwrap();
-        let budget = crate::server::capacity::CellRuntimeBudget::from_resources(
+        let open = Arc::new(tokio::sync::SetOnce::new());
+        let opening = crate::peer::while_opening(peers.clone(), open.clone());
+        let stopped = stop.clone();
+        let management = tokio::spawn(async move {
+            axum::serve(
+                tls.listener(management),
+                opening.into_make_service_with_connect_info::<crate::peer::tls::PeerTlsIdentity>(),
+            )
+            .with_graceful_shutdown(stopped.cancelled_owned())
+            .await
+        });
+        let mut budget = crate::server::capacity::CellRuntimeBudget::from_resources(
             crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes)
                 .unwrap(),
         )
         .unwrap();
+        budget.max_active_cells = options.open_cells.unwrap_or(budget.max_active_cells);
         let cells = crate::cells::runtime::start_with_buckets(
             &config,
             public.local_addr().unwrap(),
@@ -165,16 +197,12 @@ impl Host {
         let origin = format!("http://{}", public.local_addr().unwrap());
         let owner_requests = Arc::new(AtomicUsize::new(0));
         let lose_partial = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut peers = peers;
         let (server, public, reserved) = if let Some((root, fixture)) = root {
             let catalog = match fixture {
                 Some((h, _)) => h.server.catalog.clone().unwrap(),
                 None => crate::catalog::CatalogStore::with_cells(root, cells.client.clone()),
             };
-            let (document, _) = catalog.load().await.unwrap();
-            let repositories = crate::repository::catalog::materialize(&catalog, document)
-                .await
-                .unwrap();
+            let repositories = super::load_repositories(&catalog).await.unwrap();
             let mut server =
                 super::Server::for_test(repositories.into(), catalog.root().store.clone(), 4);
             if let Some((h, memory_bytes)) = fixture {
@@ -185,10 +213,12 @@ impl Host {
             server.catalog = Some(catalog);
             server.cells = Some(cells.client.clone());
             server.catalog_healthy.store(true, Ordering::Release);
-            server.owner_routing = Some(super::http::owner::Routing::new(
+            let recent = options.recent.unwrap_or(super::http::owner::RECENT);
+            let routing = super::http::owner::Routing::new(
                 cells.owner.clone(),
                 transport.stream_http.clone(),
-            ));
+            );
+            server.owner_routing = Some(routing.with_recent(recent));
             {
                 server.node_healthy.store(true, Ordering::Release);
                 server.iceberg.fleet = Some(crate::iceberg::scheduler::Fleet::new(
@@ -244,16 +274,9 @@ impl Host {
         } else {
             (None, None, Some(public))
         };
-        let stopped = stop.clone();
-        let management = tokio::spawn(async move {
-            axum::serve(
-                tls.listener(management),
-                peers.into_make_service_with_connect_info::<crate::peer::tls::PeerTlsIdentity>(),
-            )
-            .with_graceful_shutdown(stopped.cancelled_owned())
-            .await
-        });
+        open.set(peers).unwrap();
         Self {
+            address,
             cells,
             transport,
             stop,
@@ -266,6 +289,14 @@ impl Host {
             owner_requests,
             lose_partial,
         }
+    }
+
+    /// End as a crash does: nothing is handed over, and the lease of the node runs out.
+    async fn crash(self) {
+        self.stop.cancel();
+        self.cells.node.cancel().await.unwrap();
+        self.management.abort();
+        let _ = self.management.await;
     }
 
     pub(crate) async fn stop(self, mode: ShutdownMode) {
@@ -656,6 +687,7 @@ pub(crate) async fn query_cluster_on(
                     harness.server.catalog.as_ref().unwrap().root().clone(),
                     Some((&harness, memory)),
                 )),
+                HostOptions::default(),
             )
             .await,
         );

@@ -1,0 +1,234 @@
+use std::sync::Arc;
+
+use axum::{
+    body::{Body, to_bytes},
+    http::StatusCode,
+    response::Response,
+};
+use crab_remote_git::PackSpace as _;
+use futures_util::future::join_all;
+use tower::ServiceExt as _;
+
+use super::*;
+use crate::{
+    git::shallow_fetch_tests::{LARGE, eventually, large_history, serve, upload_pack},
+    server::{Server, http::router},
+    tests::{git::success, server as fixtures},
+};
+
+/// Ask for the history of `tip` as Git clients do, with a reply that is multiplexed
+/// throughout. `depth` is a packet, or nothing for all history.
+async fn clone(server: &Arc<Server>, tip: &str, depth: &str) -> Response {
+    let request =
+        format!("0012command=fetch\n00010011sideband-all\n0032want {tip}\n{depth}0009done\n0000");
+    let request = upload_pack(Body::from(request));
+    router(Arc::clone(server)).oneshot(request).await.unwrap()
+}
+
+/// Read a whole reply and return its pack.
+async fn pack(reply: Response) -> Vec<u8> {
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+    let mut data = Vec::new();
+    let mut rest: &[u8] = &body;
+    while !rest.is_empty() {
+        let length = std::str::from_utf8(&rest[..4]).unwrap();
+        let length = usize::from_str_radix(length, 16).unwrap().max(4);
+        let (packet, others) = rest.split_at(length);
+        match packet.get(4) {
+            Some(1) => data.extend(&packet[5..]),
+            Some(3) => panic!("{}", String::from_utf8_lossy(&packet[5..])),
+            _ => {}
+        }
+        rest = others;
+    }
+    let header = data.windows(4).position(|bytes| bytes == b"PACK").unwrap();
+    data.split_off(header)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identical_clones_share_one_pack() {
+    let server = fixtures::fixture().await;
+    let tip = large_history(&server).await;
+    let disk = server.local_staging.available_bytes();
+    let replies = join_all((0..16).map(|_| clone(&server, &tip, ""))).await;
+    let packs = join_all(replies.into_iter().map(pack)).await;
+    let first = &packs[0];
+    assert!(first.len() > LARGE);
+    assert!(packs.iter().all(|pack| pack == first));
+
+    // One file served them all, and stays for the next one.
+    let shared = first.len() as u64;
+    assert_eq!(server.local_staging.available_bytes(), disk - shared);
+    assert_eq!(&pack(clone(&server, &tip, "").await).await, first);
+    assert_eq!(server.local_staging.available_bytes(), disk - shared);
+    eventually(|| {
+        server.clones.drop_oldest();
+        server.local_staging.available_bytes() == disk
+    })
+    .await;
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_pack_is_only_for_clients_that_see_its_commit() {
+    let server = fixtures::fixture().await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    success(path, &["init", "-b", "main"]).await;
+    for branch in ["main", "hidden"] {
+        success(path, &["checkout", "-B", branch]).await;
+        success(path, &["commit", "--allow-empty", "-m", branch]).await;
+        success(path, &["push", &url, branch]).await;
+    }
+    let tip = success(path, &["rev-parse", "hidden"]).await;
+    pack(clone(&server, &tip, "").await).await;
+    success(path, &["push", &url, ":hidden"]).await;
+    // A client that listed the branch just before its deletion still gets it.
+    pack(clone(&server, &tip, "").await).await;
+    let repository = server.repositories.get(&("team".into(), "repo".into()));
+    repository.unwrap().push_log.forget_replaced();
+    let refused = clone(&server, &tip, "").await;
+    assert!(refused.status().is_client_error(), "{}", refused.status());
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_client_builds_a_pack_whose_first_client_left() {
+    let server = fixtures::fixture().await;
+    let tip = large_history(&server).await;
+    let slots = server.transfer_admission.local_capacity();
+    let is_building = || server.transfer_admission.available_permits() == slots - 1;
+    let space = &server.local_staging;
+    assert!(space.try_acquire(space.capacity()));
+    let first = clone(&server, &tip, "").await;
+    let others = join_all((0..slots).map(|_| clone(&server, &tip, ""))).await;
+    eventually(is_building).await;
+    drop(first);
+    space.release(space.capacity());
+    for pack in join_all(others.into_iter().map(pack)).await {
+        assert!(pack.len() > LARGE);
+    }
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_packs_give_way_to_new_ones() {
+    let server = fixtures::fixture().await;
+    let tip = large_history(&server).await;
+    let space = &server.local_staging;
+    let disk = space.available_bytes();
+    let kept = pack(clone(&server, &tip, "").await).await;
+    // Less stays free than any pack of this history takes.
+    let rest = space.capacity() - kept.len() as u64 - LARGE as u64 / 2;
+    assert!(space.try_acquire(rest));
+    let shallow = pack(clone(&server, &tip, "000cdeepen 1").await).await;
+    assert_eq!(space.available_bytes(), disk - rest - shallow.len() as u64);
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_takes_the_disk_of_a_kept_pack() {
+    let server = fixtures::fixture().await;
+    let tip = large_history(&server).await;
+    let kept = pack(clone(&server, &tip, "").await).await;
+    let space = &server.local_staging;
+    eventually(|| space.available_bytes() == 8 * 1024 * 1024 * 1024 - kept.len() as u64).await;
+    let push = space.reserve(space.available_bytes() + 1, &server.cancellation);
+    assert_eq!(space.available_bytes(), kept.len() as u64 - 1);
+    drop(push.unwrap());
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_stays_while_a_client_downloads_it() {
+    let server = fixtures::fixture().await;
+    let tip = large_history(&server).await;
+    let disk = server.local_staging.available_bytes();
+    let unread = clone(&server, &tip, "").await;
+    let read = pack(clone(&server, &tip, "").await).await;
+    assert!(!server.clones.drop_oldest());
+    assert_eq!(pack(unread).await, read);
+    eventually(|| server.clones.drop_oldest()).await;
+    assert_eq!(server.local_staging.available_bytes(), disk);
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_a_partial_clone_needs_is_not_kept() {
+    let server = fixtures::fixture().await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    success(path, &["init", "-b", "main"]).await;
+    std::fs::write(path.join("file"), "content").unwrap();
+    success(path, &["add", "file"]).await;
+    success(path, &["commit", "-m", "file"]).await;
+    success(path, &["push", &url, "main"]).await;
+    let file = success(path, &["rev-parse", "HEAD:file"]).await;
+    pack(clone(&server, &file, "").await).await;
+    assert!(server.clones.entries().is_empty());
+    let commit = success(path, &["rev-parse", "HEAD"]).await;
+    pack(clone(&server, &commit, "").await).await;
+    assert_eq!(server.clones.entries().len(), 1);
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+fn key() -> Key {
+    Key {
+        repository: RepositoryIdentity::new("provider", "repository", 1).unwrap(),
+        wants: Vec::new(),
+        deepen: None,
+        deepen_since: None,
+        filter: UploadPackFilter::None,
+        tags: None,
+    }
+}
+
+#[tokio::test]
+async fn others_wait_until_the_first_client_builds_or_leaves() {
+    let (clones, metrics) = (Arc::new(Clones::default()), Metrics::new().unwrap());
+    let [first, second] = std::array::from_fn(|_| clones.join(key(), &metrics));
+    let open = CancellationToken::new();
+    let build = second.pack(&open, async { Err(GitError::Busy) });
+    tokio::pin!(build);
+    assert!(futures_util::poll!(&mut build).is_pending());
+    drop(first);
+    assert!(matches!(build.await, Err(GitError::Busy)));
+}
+
+#[tokio::test]
+async fn clients_share_a_failure_unless_it_is_one_of_their_own() {
+    let (clones, metrics) = (Arc::new(Clones::default()), Metrics::new().unwrap());
+    let [first, second, third, fourth] = std::array::from_fn(|_| clones.join(key(), &metrics));
+    let open = CancellationToken::new();
+    let left = CancellationToken::new();
+    left.cancel();
+
+    let result = first.pack(&left, async { Err(GitError::NotFound) }).await;
+    assert!(matches!(result, Err(GitError::NotFound)));
+    let result = second.pack(&open, async { Err(GitError::Busy) }).await;
+    assert!(matches!(result, Err(GitError::Busy)));
+    let result = third.pack(&open, async { Err(GitError::NotFound) }).await;
+    assert!(matches!(result, Err(GitError::Shared(_))));
+    let result = fourth.pack(&open, async { Err(GitError::Busy) }).await;
+    let Err(GitError::Shared(error)) = result else {
+        panic!("a waiting client takes the third one's failure");
+    };
+    assert!(matches!(*error, GitError::NotFound));
+
+    // The next client tries again.
+    assert!(clones.join(key(), &metrics).is_first);
+}

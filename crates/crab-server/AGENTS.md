@@ -105,6 +105,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | --- | --- |
 | `src/cells/runtime.rs` | Native runtime. |
 | `src/cells/client.rs` | Authority-checked `CellClient` and target-bound read receipts. `src/cells/timing.rs` measures local SQL command phases outside durable receipts. |
+| `src/cells/recent.rs` | Access answers that pushes of the same moment share, and the time that each may still rely on one. |
 | `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
@@ -457,7 +458,7 @@ These are the cross-path rules. Read them before changing any owner above.
 
 ### Credentials
 
-- A successful check of a Git or personal access token may serve the same process for `auth::state::CHECK_REUSE`. Check expiry, local revocation and a personal token's secret on every use. Every durable revocation awaits `revocation_settled` before it reports success. Never reuse a failed check, a browser session or an S3 key.
+- A successful check of a Git or personal access token may serve the same process for `auth::state::CHECK_REUSE`. Check expiry, local revocation and a personal token's secret on every use. Every durable revocation awaits `revocation_settled` before it reports success. A push asks `Principal::is_admitted` again right before it commits. Never reuse a failed check, a browser session or an S3 key.
 - Personal access tokens are issued, listed, and revoked from a browser session only. Verification uses the account revision pinned at issuance.
 - Personal access tokens carry no OIDC group evidence. Without `repo` scope they hold no member grant.
 - The boundary accepts personal access tokens only in the `Authorization` header of GitHub API requests and as the Basic password on Git transport. The Hugging Face listener accepts them as Bearer credentials on its own port.
@@ -476,7 +477,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Git receive validation, publication outcome, and protocol acknowledgement are distinct steps. Trace validate/publish and fault tests before changing error mapping. Source: `crates/crab-server/src/git/receive/mod.rs`.
 - A push of one to eight branches or tags commits in the push log. Its receipt, webhooks, pull request updates, issue closures and push hints commit in that same `Append`. Every other ref write is a direct publication. See [the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
 - A direct publication, and every other writer that holds ref leases, starts with `fence::hold_refs` or `Fence::start_for`. Both settle the log first. Writing the origin beside an open session forks the ref chain.
-- Read refs, roots and leaves of a managed repository through `push_log.capture()` or its layout. The origin alone lacks accepted pushes until the worker installs them.
+- Read refs, roots and leaves of a managed repository through `push_log.capture()` and what derives from it. `Repository.layout` is the origin alone. It lacks accepted pushes until the worker installs them, and names them by run afterwards.
 - Only the owner shows an accepted push before the origin has it. Background work that acts on refs runs on the owner, through `Server::owned_repositories` or `local_repository_owner`. A handler that decides something from another repository's refs calls `Server::catch_up` on it first. Forks need neither: their pushes are direct and they open no session.
 - The push log worker never overwrites a head that it did not expect and never drops an accepted push. It keeps the entry and retries. Recovery reads every page of the log before it installs, because the origin can already show a head from any of them.
 - Pushes and reads of an open push log session continue one opened Git view. Take it from `PushLog::git_view` or `Turn::git_view`, and never change a view in place.
@@ -499,7 +500,11 @@ These are the cross-path rules. Read them before changing any owner above.
 
 - Classic branch protection and active branch rulesets can require merge queues.
 - A logged push holds none of these leases. The Cell checks the repository's own policy version in the append. Access and organization policy bind it by time instead: it must execute within `git_log::AUTHORITY_TTL` of starting to read them.
+- Pushes share access reads only inside `cells::recent::authorize`, through `app::push_membership`. Lower the push's own authority to the one that comes back. Never refuse a push, start a direct publication or serve a fork on a shared answer: read again.
+- Send the Repository Cell only the `Append` of a push to an open session. The Cell answers nothing until its earlier commits are durable, so every other request waits for them. Keep what a push needs from that Cell in the session, and compare it in the append.
 - So every change that can refuse a push awaits `settings::Authority::settled()` once it is durable, after it releases its lease and before it reports success. Add that wait to any new command that removes access or tightens policy.
+- The policy lease covers neither a credential nor the collaborators of a repository, and a direct publication can spend minutes storing its capsule. `fence::admit` therefore reads both again right before the decision, which has the same time limit as an append.
+- Keep the refs that a direct publication replaces (`PushLog::replace`) only once it holds the publication turn. A view from before can lack a push that a client already lists.
 - Classic protection transitions share the branch ref lease with direct publication.
 - Ruleset settings and final direct branch publication share a repository or organization policy lease, taken after any ref leases.
 - Default-branch changes hold the same policy lease, because they affect ruleset matching.
@@ -778,7 +783,7 @@ These are the cross-path rules. Read them before changing any owner above.
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `src/git/receive/push_log/mod.rs`, `src/cells/repository/git_log.rs`, `crates/crab-write/src/capsule_protocol/logged.rs` |
+| HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `src/git/receive/push_log/mod.rs`, `src/cells/repository/git_log.rs`, `crates/crab-write/src/capsule_protocol/logged/mod.rs` |
 | Content reads | `crates/crab-server/src/api/contents/mod.rs` | `crates/crab-remote-git/src/snapshot/mod.rs` |
 | Auth or routing | `crates/crab-server/src/server/http/mod.rs` | `crates/crab-server/src/server/http/boundary.rs`, `src/auth/mod.rs` |
 | Read readiness | `crates/crab-server/src/repository/mod.rs` | `src/server/background.rs`, `src/repository/maintenance.rs`, `crates/crab-write/src/generation/mod.rs` |

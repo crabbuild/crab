@@ -15,7 +15,7 @@ pub(crate) mod visibility;
 pub(crate) use rename::Rename;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
 #[cfg(test)]
@@ -1066,6 +1066,7 @@ pub struct CatalogStore {
     root: StorageRoot,
     backend: CatalogBackend,
     cellar_latest: Arc<RwLock<Option<cellar::Loaded>>>,
+    names: Arc<Mutex<cellar::Names>>,
     #[cfg(test)]
     path: object_store::path::Path,
     #[cfg(test)]
@@ -1140,6 +1141,7 @@ impl CatalogStore {
             root,
             backend: CatalogBackend::Fixture,
             cellar_latest: Default::default(),
+            names: Default::default(),
             path,
             latest: Arc::new(RwLock::new(None)),
         }
@@ -1154,6 +1156,7 @@ impl CatalogStore {
             root,
             backend: CatalogBackend::Cellar(client),
             cellar_latest: Default::default(),
+            names: Default::default(),
         }
     }
 

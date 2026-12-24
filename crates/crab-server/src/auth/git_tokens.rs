@@ -179,6 +179,7 @@ impl Authentication {
             return None;
         }
         let token = Arc::new(GitToken {
+            key: token_key,
             repository_id: record.repository_id,
             session,
             owner: record.owner,
@@ -269,11 +270,7 @@ impl Authentication {
         });
     }
 
-    pub(super) async fn store_git_token(
-        &self,
-        token_key: Key,
-        token: Arc<GitToken>,
-    ) -> Result<(), AuthError> {
+    pub(super) async fn store_git_token(&self, token: Arc<GitToken>) -> Result<(), AuthError> {
         let state = &self.state;
         let (marker, etag) = self.capture_git_attachment(&token.session).await?;
         let record = StoredGitToken {
@@ -292,11 +289,11 @@ impl Authentication {
         let digest = *blake3::hash(&body).as_bytes();
         state
             .store
-            .create_strict(&state.path("git-tokens", &token_key), body)
+            .create_strict(&state.path("git-tokens", &token.key), body)
             .await?;
         // A failed/uncertain attachment may have committed. The marker scanner
         // retains authoritative descriptors; never delete its evidence here.
-        self.attach_git_child(marker, etag, token_key, &record, digest)
+        self.attach_git_child(marker, etag, token.key, &record, digest)
             .await
     }
 }
@@ -336,21 +333,19 @@ pub(crate) async fn issue_git_token(
     }
     let token = format!("crab_git_{}", CsrfToken::new_random_len(32).secret());
     let expires_in = session.expires_at.saturating_sub(now_epoch()?);
-    auth.store_git_token(
-        key(&token),
-        Arc::new(GitToken {
-            repository_id: repository.id,
-            session: Arc::clone(session),
-            owner: repository.config.owner.clone(),
-            repository: repository.config.name.clone(),
-            access: match request.access {
-                GitTokenAccess::Read => RepositoryAccess::Read,
-                GitTokenAccess::Write => RepositoryAccess::Write,
-            },
-            close_related_issues: request.close_related_issues,
-            revoked: AtomicBool::new(false),
-        }),
-    )
+    auth.store_git_token(Arc::new(GitToken {
+        key: key(&token),
+        repository_id: repository.id,
+        session: Arc::clone(session),
+        owner: repository.config.owner.clone(),
+        repository: repository.config.name.clone(),
+        access: match request.access {
+            GitTokenAccess::Read => RepositoryAccess::Read,
+            GitTokenAccess::Write => RepositoryAccess::Write,
+        },
+        close_related_issues: request.close_related_issues,
+        revoked: AtomicBool::new(false),
+    }))
     .await?;
     Ok(Json(
         json!({"username":"crab","token":token,"expires_in":expires_in,

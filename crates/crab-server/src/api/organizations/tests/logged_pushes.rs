@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::OwnedRwLockWriteGuard;
 
 use super::*;
 use crate::{
@@ -22,6 +22,7 @@ struct Fixture {
     requests: Arc<Requests>,
     root: String,
     alice: String,
+    bob: String,
     repo: Arc<Repository>,
     _local: tempfile::TempDir,
     checkout: PathBuf,
@@ -33,8 +34,7 @@ impl Fixture {
     async fn start() -> Self {
         let requests = Arc::new(Requests::default());
         let store = crab_storage::Store::new(requests.clone());
-        let h = Harness::new_with_store_and_prefix(false, false, store, "organization-push").await;
-        h.initialize_directory().await;
+        let h = Harness::with_ci_key_store("organization-push", store).await;
         let (organization, _, member) = crate::tests::http::organizations::bootstrap(&h).await;
         let root = format!("/api/organizations/{organization}");
         let alice = h.login().await;
@@ -83,6 +83,7 @@ impl Fixture {
             requests,
             root,
             alice,
+            bob,
             _local: local,
             checkout,
             remote: remote.into(),
@@ -104,6 +105,24 @@ impl Fixture {
         success(&self.checkout, &["push", &self.remote, refspec]).await;
     }
 
+    /// The repository's address with a new personal token of Bob, and the token's path.
+    async fn personal_token(&self) -> (String, String) {
+        let session = self.h.json("/api/session", &self.bob).await;
+        let create = json!({
+            "name": "laptop", "scopes": ["repo"], "expires_in_days": 1,
+            "request_id": Uuid::now_v7(), "expected_sign_in_id": session["sign_in_id"],
+        });
+        let path = "/api/personal-access-tokens";
+        let created = self.h.write(Method::POST, path, &self.bob, create).await;
+        let created: Value = created.error_for_status().unwrap().json().await.unwrap();
+        self.h.drain_account_audit().await;
+        let token = &created["credential"];
+        let mut remote = url::Url::parse(&self.remote).unwrap();
+        remote.set_password(token["token"].as_str()).unwrap();
+        let path = format!("{path}/{}", token["id"].as_str().unwrap());
+        (remote.into(), path)
+    }
+
     /// Bob's push must fail and change nothing.
     async fn refused(&self, refspec: &str) {
         let refused = git(&self.checkout, &["push", &self.remote, refspec]).await;
@@ -112,7 +131,7 @@ impl Fixture {
 
     /// Tip that Alice's server shows, whether or not the origin has it.
     fn tip(&self, name: &str) -> Option<String> {
-        let shown = self.repo.push_log.capture().unwrap();
+        let shown = self.repo.push_log.capture().unwrap().unwrap();
         shown.ref_view().unwrap().refs().get(name).cloned()
     }
 
@@ -178,14 +197,14 @@ async fn a_delayed_push_obeys_a_rule_that_was_reported_before_it_commits() {
     // Open the log, so that both pushes wait in it with their access checked.
     fixture.commit("second").await;
     fixture.push("HEAD:refs/heads/main").await;
-    let waiting = async |held: &OwnedMutexGuard<()>| {
-        // The log and this guard hold the other two.
-        while Arc::strong_count(OwnedMutexGuard::mutex(held)) < 3 {
+    let waiting = async |held: &OwnedRwLockWriteGuard<()>| {
+        // This guard holds the other one.
+        while Arc::strong_count(OwnedRwLockWriteGuard::rwlock(held)) < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
 
-    let held = fixture.repo.push_log.hold_names().await;
+    let held = fixture.repo.push_log.hold("refs/heads/allowed").await;
     let push = fixture.push("HEAD:refs/heads/allowed");
     let delay = async {
         waiting(&held).await;
@@ -195,7 +214,7 @@ async fn a_delayed_push_obeys_a_rule_that_was_reported_before_it_commits() {
     // Waiting outlasts the first check. The same rules still allow the push.
     tokio::join!(push, delay);
 
-    let held = fixture.repo.push_log.hold_names().await;
+    let held = fixture.repo.push_log.hold(TOPIC).await;
     let push = fixture.refused("HEAD:refs/heads/topic");
     let change = async {
         waiting(&held).await;
@@ -204,5 +223,70 @@ async fn a_delayed_push_obeys_a_rule_that_was_reported_before_it_commits() {
     };
     tokio::join!(push, change);
     assert_eq!(fixture.tip(TOPIC), None);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checked_push_obeys_a_rule_that_was_reported_before_it_commits() {
+    let fixture = Fixture::start().await;
+    fixture.commit("second").await;
+    fixture.push("HEAD:refs/heads/main").await;
+    // This push has its access checked for the last time when the change begins.
+    let change = fixture.forbid_new_branches();
+    let push = fixture.refused("HEAD:refs/heads/topic");
+    tokio::join!(push, fixture.repo.push_log.gather(1, change));
+    assert_eq!(fixture.tip(TOPIC), None);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delayed_push_needs_its_token_until_it_commits() {
+    let fixture = Fixture::start().await;
+    // Open the log, so that the first push waits in it.
+    fixture.commit("second").await;
+    fixture.push("HEAD:refs/heads/main").await;
+    let push = async |remote: &str, refspecs: &[&str]| {
+        let push = [&["push", remote], refspecs].concat();
+        git(&fixture.checkout, &push).await.status.success()
+    };
+    let revoke = async |path: &str| {
+        let revoked = fixture
+            .h
+            .write(Method::DELETE, path, &fixture.bob, json!({}));
+        revoked.await.error_for_status().unwrap();
+    };
+
+    let (remote, token) = fixture.personal_token().await;
+    let held = fixture.repo.push_log.hold(TOPIC).await;
+    let revocation = async {
+        while Arc::strong_count(OwnedRwLockWriteGuard::rwlock(&held)) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        revoke(&token).await;
+        drop(held);
+    };
+    let (accepted, ()) = tokio::join!(push(&remote, &["HEAD:refs/heads/topic"]), revocation);
+    assert!(!accepted);
+    assert_eq!(fixture.tip(TOPIC), None);
+
+    // A push of many refs publishes to storage directly, after uploading its objects.
+    let (remote, token) = fixture.personal_token().await;
+    fixture.commit("third").await;
+    let refs: Vec<_> = (0..9)
+        .map(|n| format!("HEAD:refs/heads/many-{n}"))
+        .collect();
+    let refs: Vec<_> = refs.iter().map(String::as_str).collect();
+    fixture.repo.push_log.flushed().await;
+    fixture.requests.take();
+    fixture.requests.hold("/v2/capsules/");
+    let revocation = async {
+        fixture.requests.arrival("PUT", "/v2/capsules/").await;
+        revoke(&token).await;
+        fixture.requests.release();
+    };
+    let (accepted, ()) = tokio::join!(push(&remote, &refs), revocation);
+    assert!(!accepted);
+    let origin = fixture.requests.refs(&fixture.repo).await;
+    assert!(!origin.keys().any(|name| name.contains("many-")));
     fixture.close().await;
 }

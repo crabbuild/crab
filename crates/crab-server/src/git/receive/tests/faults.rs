@@ -451,6 +451,7 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
                             crab_remote::prepare::Options {
                                 inspect_visible_tip: None,
                                 subtree: None,
+                                borrow_closures: false,
                                 layout: leased_repo.layout.clone(),
                                 graph: crab_git::receive_plan::GraphLimits {
                                     max_ref_updates: 16,

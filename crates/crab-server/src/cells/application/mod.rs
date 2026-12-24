@@ -316,7 +316,7 @@ pub(crate) struct Request {
     pub minimum: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reply {
     pub revision: u64,
@@ -534,7 +534,7 @@ impl Cell for ApplicationCell {
                 ));
             }
             let storage = context.storage()?;
-            storage.sql_cursor("PRAGMA foreign_keys = ON", &[])?;
+            enforce_foreign_keys(&storage)?;
             let now_ms = super::unix_now_ms()?;
             let measured = self.class == repository::CLASS
                 && request.operation == repository::iceberg_query::Change::ID
@@ -644,6 +644,21 @@ impl Cell for ApplicationCell {
             Ok(Output::Http(response))
         })
     }
+}
+
+/// SQLite expires every prepared statement of a connection that sets this, so
+/// setting it on each call would make each call compile all of its SQL again.
+fn enforce_foreign_keys(storage: &Storage) -> Result<()> {
+    let enforced = storage
+        .sql_cursor("PRAGMA foreign_keys", &[])
+        .and_then(|mut cursor| cursor.next_raw())
+        .map_err(Error::sdk)?;
+    if enforced.as_deref() != Some(&[SqlValue::Integer(1)]) {
+        storage
+            .sql_cursor("PRAGMA foreign_keys = ON", &[])
+            .map_err(Error::sdk)?;
+    }
+    Ok(())
 }
 
 fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {

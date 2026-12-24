@@ -117,7 +117,7 @@ impl SpoolWriter {
         if next > self.reserved {
             let desired = next.max(self.reserved.saturating_add(local_disk::RESERVATION_GROWTH));
             local_staging
-                .resize(&self.staging, desired)
+                .resize(self.staging.reservation(), desired)
                 .map_err(map_staging_err)?;
             self.reserved = desired;
         }

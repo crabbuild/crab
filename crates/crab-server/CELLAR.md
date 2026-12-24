@@ -1,7 +1,7 @@
 # Native Cellar runtime
 
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
-published [`cellar-main = 0.3.0`](https://crates.io/crates/cellar-main/0.3.0)
+published [`cellar-main = 0.4.0`](https://crates.io/crates/cellar-main/0.4.0)
 SDK, imported as `cellar`.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
@@ -37,15 +37,15 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   qualification gates remain.
 - The upgrade uses published crates. It has no dependency patches or vendored
   changes.
-- Cellar 0.3.0 serializes reload capture with checkpoint work. Reload therefore
+- Cellar 0.4.0 serializes reload capture with checkpoint work. Reload therefore
   keeps only the database position already uploaded to object storage.
 - A detached effect uses one cancellation-aware join. Node renewal
   timeouts distinguish preparation from a submitted conditional write.
   A submitted write may commit after timeout. Cellar must reconcile it
   before relying on the new lease.
 - Update and drain all peers together. Mixed Cellar runtime versions are not
-  qualified. Rollback against state written by 0.3.0 is not qualified.
-- Cellar 0.3.0 signs its internal `/do/`, `/cell/` and `/evict/` routes with the
+  qualified. Rollback against state written by 0.4.0 is not qualified.
+- Cellar 0.4.0 signs its internal `/do/`, `/cell/` and `/evict/` routes with the
   fleet key and hides handler errors from clients. Crab calls none of those
   routes and keeps `expose_errors` off.
 
@@ -161,16 +161,50 @@ storage and Cellar, including fresh `docker exec` administration processes.
 The managed profiles keep their explicit identity, preparation and durability
 configuration.
 
+### Fleet durability
+
+With `cells.durability = "fleet"`, a commit is durable once every follower of its
+Cell has the log entry on disk. A Cell has two followers, or one while no third
+node runs, and no commit waits for object storage. A node without a follower, and
+`"object"`, wait for a write to the bucket.
+
+[`runtime.rs`](src/cells/runtime.rs) changes three of Cellar's defaults:
+
+| Setting | Value | Reason |
+|---|---|---|
+| `ordered_streams` | On | A follower writes the entries that arrive together with one flush. The default sends one entry at a time, so every push to a busy repository waits for the flushes of all pushes before it. |
+| `window` | 8 appends, 8 MiB | Bounds what one Cell has in flight to a follower. |
+| `truncate_pages` | 4,096 (16 MiB) | Truncating the write-ahead log captures the whole database and holds up every append. A busy repository writes the default of 512 pages about once a second. |
+
+Upgrade every node together when these settings change.
+
+Followers hold a commit on disk until the bucket has it, too. A graceful stop waits
+for the bucket, so all nodes can stop together for an upgrade.
+
+After a crash, a node first recovers its old log. If the log acknowledged commits
+through followers, that takes the copy of one of them:
+
+- Keep `cells.data_dir` on a disk that survives a restart. A Kubernetes `emptyDir`
+  survives a crashed container, but not a lost Pod.
+- If no follower has its copy any more, acknowledged commits may be missing. Cellar
+  then refuses to start the node. It logs `recovery remains blocked` and writes
+  `log/NODE.eEPOCH.loss.json` below its root in the bucket.
+- Cellar 0.4.0 refuses too much in one case. If all followers of a log crash while
+  they write the same append, it rejects each copy, although the commit was never
+  acknowledged and nothing is missing. This takes a crash of the whole fleet under
+  load.
+- Where all disks can fail at once, use `"object"`.
+
 ### Object storage layout
 
 - Cellar objects live below `storage.url/.crab/cellar/`.
 - Crab's Azure URL shape is `az://ACCOUNT/CONTAINER/PREFIX`. The adapter passes
   the account to Cellar separately.
 - S3 endpoint precedence follows `crab-storage`.
-- Cellar 0.3.0 requires path-style S3 for explicit endpoints and
+- Cellar 0.4.0 requires path-style S3 for explicit endpoints and
   virtual-hosted S3 otherwise. Contradictory addressing settings fail
   configuration.
-- Azure authentication is limited to Cellar 0.3.0's supported credential
+- Azure authentication is limited to Cellar 0.4.0's supported credential
   families and public-cloud restrictions.
 
 Production startup opens separate native storage transports for ordinary work
@@ -2356,8 +2390,14 @@ Cellar owns routing, leases, activation, replication, recovery and eviction.
 
 ### Start and serve
 
-A node verifies every repository Cell before it serves public traffic. See
-[Startup verification](#startup-verification).
+A node answers Cellar's peer requests from the first moment of its start
+([`while_opening`](src/peer/mod.rs)). Another node may need its copy of a log to
+recover. If nodes that crashed together answered only after their own recovery, they
+would wait for each other, and none could start.
+
+It then verifies every repository Cell before it serves public traffic. See
+[Startup verification](#startup-verification). After a crash, both steps wait up to
+30 seconds for the leases of nodes that no longer run.
 
 ### Native domain liveness
 
@@ -2459,7 +2499,7 @@ in [Preparation commands](#preparation-commands).
 ### Disk limits
 
 - `local_disk_limit_bytes` bounds the Crab staging envelope.
-- Cellar 0.3.0 has no injected shared disk budget. Put its cache on a filesystem
+- Cellar 0.4.0 has no injected shared disk budget. Put its cache on a filesystem
   with an appropriate quota.
 - Physical free-space checks still guard staging admission.
 - Staging reserves 20% of available disk, at least 1 GiB, for filesystem and

@@ -28,12 +28,12 @@ defines the transaction boundary.
    [Repository materialization](../src/repository/catalog.rs), [Typed address](../src/cells/address.rs),
    [Repository schema bootstrap](../src/cells/repository/schema.rs)
 3. **Route and persist the Cell.** Each `crab-server` process starts one native
-   node from the published `cellar-main = 0.3.0` SDK. Cellar routes a request to
+   node from the published `cellar-main = 0.4.0` SDK. Cellar routes a request to
    the active owner, which may be on another server reached through private
    mTLS. It manages ownership leases, activation, recovery, and the local
    SQLite/LTX state. The durable Cellar namespace sits below
    `storage.url/.crab/cellar/`. The catalog uses that same Cellar namespace. [Runtime composition](../src/cells/runtime.rs),
-   [Native runtime contract](../CELLAR.md#runtime-and-persistence), [Pinned Cellar release](https://crates.io/crates/cellar-main/0.3.0)
+   [Native runtime contract](../CELLAR.md#runtime-and-persistence), [Pinned Cellar release](https://crates.io/crates/cellar-main/0.4.0)
 
 Crab explicitly prepares a pending repository's Cell before catalog readiness.
 Serving nodes prepare new repositories through the active Cellar runtime.
@@ -173,13 +173,18 @@ grants. Cellar resolves live node ownership from the repository UUID.
    [HTTP admission](../src/server/http/boundary.rs), [Repository Cell address](../src/cells/address.rs)
 2. **Dispatch to the current owner.** Cellar routes the UUID-addressed request
    to the leased `Repository` owner. The ingress node takes the local path
-   when it owns the Cell or forwards over private mTLS to the owner node. It
-   asks the last owner that it knows and falls back to Cellar's routing. The
-   private dispatch binds the authenticated principal and operation to the
-   target UUID. The owner checks that binding, its live Cell authority, and
-   current credential and access policy before executing. Private dispatch
-   re-enters the same admission boundary and accepts a forwarded request only
-   on the owner. [Grant composition](../src/app.rs), [Pinned Cellar dispatch](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/runtime/cells/dispatch.rs)
+   when it owns the Cell or forwards over private mTLS to the owner node. An
+   owner that answered within the last 250 ms gets a small request at once. The
+   ingress node asks an older one for a new proof first, and falls back to
+   Cellar's routing. The private dispatch binds the authenticated principal and
+   operation to the target UUID. The owner checks that binding, its live Cell
+   authority, and current credential and access policy before executing. A peer
+   that is no longer the owner refuses the request before it starts, and the
+   ingress node sends it to the next owner. Private dispatch re-enters the same
+   admission boundary and accepts a forwarded request only on the owner. The
+   commit of a push checks the owner's epoch, so an owner that answered within
+   250 ms skips the check before it. If it refuses the push, it first proves
+   that it is still the owner. [Grant composition](../src/app.rs), [Pinned Cellar dispatch](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/runtime/cells/dispatch.rs)
 3. **Execute and relay.** The repository owner runs the scoped Crab handlers
    for collaboration, browser reads, Git, LFS, and the repository-specific
    S3 API. It uses the Repository Cell for collaboration transactions and the
@@ -221,8 +226,12 @@ updates and symbolic HEAD.
 [S3 object routing](../src/s3/mod.rs),
 [Git publication leases](../src/git/receive/publish.rs)
 
-**Git publication and recovery.** A smart Git push, browser or API-generated
-ref update, or mirror ref sync stages an immutable capsule under the existing ref
+**Git publication and recovery.** Most smart Git pushes commit in the Repository
+Cell and reach the provider afterwards. See
+[Log branch and tag pushes in the Cell](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
+
+Other pushes, browser or API-generated ref updates and mirror ref syncs write the
+provider themselves. They stage an immutable capsule under the existing ref
 leases. Through the GC writer fences those leases already hold, the publisher
 creates recovery pins in both GC domains. It then asks the Repository Cell to
 authorize that exact capsule under its captured owner epoch.

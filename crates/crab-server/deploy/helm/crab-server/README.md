@@ -1,6 +1,6 @@
 # Deploy Crab for a team on Kubernetes
 
-> Native Cellar 0.3.0 profiles are under qualification. Protected provider/fault
+> Native Cellar 0.4.0 profiles are under qualification. Protected provider/fault
 > evidence and published image/chart releases remain pending. See
 > [the migration guide](../../../CELLAR.md).
 
@@ -16,7 +16,9 @@ disruption budgets and network policy. Ingress and autoscaling are optional.
 
 ## Understand the deployment
 
-Every pod reads one durable catalog and its repositories from the same object-storage root. Pods keep no authoritative state on their scratch volumes.
+Every pod reads one durable catalog and its repositories from the same object-storage root.
+
+A push is on the scratch volumes of its pod and up to two others when it succeeds, and reaches that storage a moment later. Losing one pod loses nothing. Stop pods gracefully: force-deleting all of them at once can lose the latest pushes and keep the next ones from starting. See [Fleet durability](../../../CELLAR.md#fleet-durability).
 
 ```text
 Browser, Git or LFS → HTTPS ingress → ClusterIP Service

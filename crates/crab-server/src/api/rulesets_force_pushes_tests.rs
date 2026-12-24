@@ -70,7 +70,7 @@ async fn force_pushes_recheck_rules_and_locked_paths_before_publication() {
     let push = git::git(path, &undo);
     tokio::pin!(push);
     tokio::select! {
-        () = requests.arrival("lfs/locks") => (),
+        _ = requests.arrival("LIST", "lfs/locks") => (),
         output = &mut push => panic!("push finished before the policy change: {:?}", output.status),
     }
     save(1, vec![allow.clone(), block.clone()]).await;

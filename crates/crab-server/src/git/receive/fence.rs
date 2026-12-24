@@ -8,13 +8,23 @@ use crab_write::capsule_protocol::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{ReceiveError, Result, publish::TTL, push_log::Direct};
+use super::{
+    ReceiveError, Result,
+    publish::{TTL, readmit, writer},
+    push_log::Direct,
+};
 use crate::{
     auth::Principal,
-    cells::{Error as CellError, repository::git_publication},
+    cells::{
+        Error as CellError,
+        repository::{git_log::Authority, git_publication},
+    },
     repository::Repository,
     server::Server,
 };
+
+/// How often a publication asks for a decision before its access was too old for each one.
+pub(super) const DECISION_ATTEMPTS: usize = 5;
 
 pub(crate) enum Proposal {
     Capsule(Box<crab_write::capsule_protocol::PublicationCandidate>),
@@ -31,6 +41,8 @@ pub(crate) struct Fence {
     pub(super) epoch: u64,
     pub(super) preflight: Option<Box<crate::repository::settings::RefPolicy>>,
     pub(super) policy: Option<git_publication::PolicyVersion>,
+    /// Whose access has to be current when the Cell decides. Only a push has one.
+    pub(super) pusher: Option<Principal>,
     attempt: Uuid,
     pub(super) ticket: Option<super::batch::Ticket>,
     /// Keeps pushes off the log until this publication has ended.
@@ -62,6 +74,34 @@ async fn owner_epoch(
         return Err(unavailable());
     }
     Ok(Some(proof.epoch))
+}
+
+/// Prove that this server owned the repository when it refused a push.
+///
+/// A server that lost it can show outdated refs, and its refusal would be wrong. An
+/// accepted push needs no such check, because its commit proves the owner.
+pub(super) async fn confirm_owner(server: &Server, principal: &Principal) -> Result<()> {
+    match principal.repository_owner() {
+        Some(owner) => Ok(owner.confirm(server).await.map_err(authority)?),
+        None => Ok(()),
+    }
+}
+
+/// Read the access of a push again, and until when its decision may rely on it.
+///
+/// Storing a capsule can take minutes. No push may commit after the end of its access
+/// was reported.
+pub(super) async fn admit(
+    server: &Server,
+    repo: &Repository,
+    pusher: Option<&Principal>,
+) -> Result<Option<Authority>> {
+    let Some(pusher) = pusher else {
+        return Ok(None);
+    };
+    readmit(server, pusher).await?;
+    let (_, granted) = writer(server, pusher, repo).await?;
+    Ok(Some(granted))
 }
 
 /// Keep logged pushes off the branches that the caller is about to lease.
@@ -134,6 +174,7 @@ impl Fence {
             epoch,
             preflight,
             policy: None,
+            pusher: None,
             attempt: Uuid::now_v7(),
             ticket: None,
             _direct: Some(direct),
@@ -179,7 +220,6 @@ impl Fence {
             .cells()
             .ok_or_else(|| authority(CellError::Unavailable))?;
         let pin = self.pin(repo);
-        let identity = crate::app::mutation_identity().map_err(authority)?;
         let billing_owner = match (&server.billing, repo.owning_organization()) {
             (Some(billing), Some(organization)) => {
                 let enrolled = billing
@@ -238,30 +278,39 @@ impl Fence {
             billing_sequence: None,
             billing_activation: None,
         };
-        let grouped = group.is_some();
-        let accepted = match group {
-            Some((ticket, prepared, hints)) => {
-                ticket
-                    .submit(
-                        git_publication::Member {
-                            hints,
-                            transaction: prepared.transaction().clone(),
-                            decision,
-                        },
-                        prepared,
-                        writers.clone(),
-                    )
-                    .await?
+        if let Some((ticket, prepared, hints)) = group {
+            let member = git_publication::Member {
+                hints,
+                transaction: prepared.transaction().clone(),
+                decision,
+            };
+            let pusher = self.pusher.clone();
+            return ticket
+                .submit(member, prepared, writers.clone(), pusher)
+                .await;
+        }
+        let mut accepted = false;
+        for _ in 0..DECISION_ATTEMPTS {
+            let granted = match admit(server, repo, self.pusher.as_ref()).await {
+                Ok(granted) => granted,
+                Err(error) => {
+                    retire_fenced_pin(repo, pin).await;
+                    return Err(authority(error));
+                }
+            };
+            let identity = crate::app::mutation_identity().map_err(authority)?;
+            let input = (granted, decision.clone());
+            accepted = client
+                .command::<git_publication::Decide>(repo.id, identity, input)
+                .await
+                .map_err(authority)?
+                .output;
+            // A refusal may only mean that the Cell was too busy to decide in time.
+            if accepted || granted.is_none_or(Authority::is_current) {
+                break;
             }
-            None => {
-                client
-                    .command::<git_publication::Decide>(repo.id, identity, decision)
-                    .await
-                    .map_err(authority)?
-                    .output
-            }
-        };
-        if !accepted && !grouped {
+        }
+        if !accepted {
             retire_fenced_pin(repo, pin).await;
         }
         Ok(accepted)
@@ -336,6 +385,7 @@ pub(crate) async fn retarget(
         epoch: parent.epoch,
         preflight: None,
         policy: None,
+        pusher: None,
         attempt: Uuid::now_v7(),
         ticket: None,
         _direct: None,

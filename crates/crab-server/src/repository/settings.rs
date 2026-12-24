@@ -1,4 +1,8 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -383,6 +387,11 @@ pub(crate) struct RefPolicy {
     rulesets: Rulesets,
     inherited: Rulesets,
     organization: Option<uuid::Uuid>,
+    /// Both rulesets compiled. One policy checks many pushes, and compiling a
+    /// glob costs more than the rest of a check.
+    active: OnceLock<(ActiveRulesets, ActiveRulesets)>,
+    /// The last policy that [`with_inherited`] made from this one.
+    combined: Mutex<Option<Arc<RefPolicy>>>,
 }
 
 pub(crate) async fn inherited_rulesets(server: &Server, repo: &Repository) -> Result<Rulesets> {
@@ -483,15 +492,11 @@ pub(crate) fn assemble_ref_policy(
     rulesets: Rulesets,
     inherited: Rulesets,
 ) -> Result<RefPolicy> {
-    Ok(RefPolicy {
-        protections: match classic {
-            Some(settings) => branch_protections(settings)?,
-            None => BranchProtections::configured(&repo.config.protected_branches),
-        },
-        rulesets,
-        inherited,
-        organization: repo.organization,
-    })
+    let protections = match classic {
+        Some(settings) => branch_protections(settings)?,
+        None => BranchProtections::configured(&repo.config.protected_branches),
+    };
+    Ok(RefPolicy::new(protections, rulesets, inherited, repo))
 }
 
 /// Combine a repository's own rules with the current ones of its organization.
@@ -503,28 +508,34 @@ pub(crate) async fn with_inherited(
     if repo.organization.is_none() {
         return Ok(local);
     }
-    Ok(Arc::new(RefPolicy {
-        protections: local.protections.clone(),
-        rulesets: local.rulesets.clone(),
-        inherited: inherited_rulesets(server, repo).await?,
-        organization: repo.organization,
-    }))
+    let inherited = inherited_rulesets(server, repo).await?;
+    let mut last = local
+        .combined
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(policy) = last.as_ref().filter(|last| last.inherited == inherited) {
+        return Ok(Arc::clone(policy));
+    }
+    let (protections, rulesets) = (local.protections.clone(), local.rulesets.clone());
+    let policy = Arc::new(RefPolicy::new(protections, rulesets, inherited, repo));
+    *last = Some(Arc::clone(&policy));
+    Ok(policy)
 }
 
 pub(crate) async fn import_ref_policy(server: &Server, repo: &Repository) -> Result<RefPolicy> {
     // The quarantine has no repository Cell until its refs have been verified.
     // Organization policy already exists and applies to the pinned destination.
-    Ok(RefPolicy {
-        protections: BranchProtections::configured(&[]),
-        rulesets: Rulesets::default(),
-        inherited: inherited_rulesets(server, repo).await?,
-        organization: repo.organization,
-    })
+    Ok(RefPolicy::new(
+        BranchProtections::configured(&[]),
+        Rulesets::default(),
+        inherited_rulesets(server, repo).await?,
+        repo,
+    ))
 }
 
 pub(crate) struct MatchingRulesets<'a> {
-    local: ActiveRulesets<'a>,
-    inherited: ActiveRulesets<'a>,
+    local: &'a ActiveRulesets,
+    inherited: &'a ActiveRulesets,
     organization: Option<uuid::Uuid>,
 }
 
@@ -576,6 +587,22 @@ pub(crate) struct MergePolicy {
 }
 
 impl RefPolicy {
+    fn new(
+        protections: BranchProtections,
+        rulesets: Rulesets,
+        inherited: Rulesets,
+        repo: &Repository,
+    ) -> Self {
+        Self {
+            protections,
+            rulesets,
+            inherited,
+            organization: repo.organization,
+            active: OnceLock::new(),
+            combined: Mutex::default(),
+        }
+    }
+
     pub(crate) fn version(&self) -> crate::cells::repository::git_publication::PolicyVersion {
         crate::cells::repository::git_publication::PolicyVersion {
             protections: self.protections.version,
@@ -651,9 +678,17 @@ impl RefPolicy {
     }
 
     pub(crate) fn active(&self) -> Result<MatchingRulesets<'_>> {
+        let (local, inherited) = match self.active.get() {
+            Some(active) => active,
+            None => {
+                let compile = |rules| ActiveRulesets::new(rules).map_err(Error::Cell);
+                let active = (compile(&self.rulesets)?, compile(&self.inherited)?);
+                self.active.get_or_init(|| active)
+            }
+        };
         Ok(MatchingRulesets {
-            local: ActiveRulesets::new(&self.rulesets).map_err(Error::Cell)?,
-            inherited: ActiveRulesets::new(&self.inherited).map_err(Error::Cell)?,
+            local,
+            inherited,
             organization: self.organization,
         })
     }

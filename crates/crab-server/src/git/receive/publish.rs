@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Cursor},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -28,8 +28,9 @@ use crate::{
     cells::repository::{
         collaboration::links::{commits, keywords},
         git_log::Authority,
-        git_publication::Head,
+        git_publication::{Head, Hints},
     },
+    local_disk::StagingReservation,
     repository::{MaintenanceTrigger, Repository, commit_closures, settings},
     server::{Server, webhooks},
 };
@@ -44,6 +45,9 @@ const MAX_RECEIVE_STORAGE_REQUESTS: u64 = 6_000_000;
 /// Pushes of one logged branch that make its next checkpoint urgent. This leaves
 /// maintenance time to finish before the log has to stop taking them.
 const LOGGED_CHECKPOINT: u32 = 128;
+/// Pushes of all logged branches that do the same. Preparing the next push costs a
+/// little for each of them.
+const LOGGED_CHECKPOINTS: u64 = 1024;
 
 pub(crate) fn repository_options(server: &Server) -> crate::Result<RepositoryOptions> {
     let mut operation = server.options.operation_limits();
@@ -184,21 +188,51 @@ pub(super) struct PackPublication {
     pub content: Option<crab_remote::prepare::PreparedContent>,
 }
 
+/// The request of a push. Its publication can start over and read it again.
+pub(super) enum Body {
+    Memory(axum::body::Bytes),
+    File(tempfile::TempPath),
+}
+
+pub(super) type Pack = Box<dyn BufRead + Send>;
+
 struct ReceiveInput {
     source_view: Option<(
         uuid::Uuid,
         Arc<crab_read::capsule_protocol::CapsuleRepositoryView>,
     )>,
-    pack: Option<BufReader<std::fs::File>>,
+    pack: Option<Pack>,
     plan_id: Option<String>,
     publication: Publication,
     visibility_bases: BTreeMap<String, (String, gix_hash::ObjectId)>,
     defer_readiness: bool,
     wire: bool,
     native_repeat: Option<Box<NativeRepeat>>,
-    /// The push log could not decide this request.
-    direct: bool,
+    route: Route,
     content: Option<crab_remote::prepare::PreparedContent>,
+}
+
+/// How a request may reach the repository. Another run of it can take another route.
+#[derive(Clone)]
+enum Route {
+    /// Through the push log, if that takes the request.
+    Log {
+        /// Whether the closure of a new tip may build on the tips of other refs.
+        borrows: bool,
+        /// Other refs that must not move meanwhile, because an earlier run lost them.
+        hold: BTreeSet<String>,
+    },
+    /// The push log could not decide this request.
+    Direct,
+}
+
+impl Default for Route {
+    fn default() -> Self {
+        Self::Log {
+            borrows: true,
+            hold: BTreeSet::new(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -239,7 +273,7 @@ struct PublishAttempt<'a> {
     batch: Option<super::batch::Candidate<'a>>,
     fence: Option<Fence>,
     log: Option<Turn>,
-    directory: Arc<crate::local_disk::StagingDirectory>,
+    staging: Arc<StagingReservation>,
     plan_id: Option<String>,
     stack: Option<crate::api::stacked_pulls::Stack>,
     native_deletions: Option<crate::api::stacked_pulls::native::Deletions>,
@@ -259,15 +293,14 @@ pub(super) async fn run(
     server: &Server,
     principal: &Principal,
     key: &(String, String),
-    directory: crate::local_disk::StagingDirectory,
-    body_digest: [u8; 32],
+    staging: StagingReservation,
+    (body, body_digest): (Body, [u8; 32]),
     defer_readiness: bool,
     waiting: tokio::sync::oneshot::Sender<()>,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
-    let directory = Arc::new(directory);
-    let path = directory.path().join("receive");
-    let mut parsed = read_native_request(path.clone(), defer_readiness).await?;
+    let staging = Arc::new(staging);
+    let mut parsed = read_native_request(&body, defer_readiness).await?;
     let (request, _) = &parsed;
     if request.updates.is_empty() {
         return Ok(vec![]);
@@ -279,7 +312,7 @@ pub(super) async fn run(
     }
     let original = native_plan_id(key, principal, body_digest)?;
     let mut native_repeat: Option<Box<NativeRepeat>> = None;
-    let mut direct = false;
+    let mut route = Route::default();
     loop {
         let (request, input) = parsed;
         let first = native_repeat.is_none();
@@ -290,7 +323,7 @@ pub(super) async fn run(
             server,
             principal,
             key,
-            Arc::clone(&directory),
+            Arc::clone(&staging),
             request,
             ReceiveInput {
                 source_view: principal
@@ -303,15 +336,25 @@ pub(super) async fn run(
                 defer_readiness,
                 wire: true,
                 native_repeat: native_repeat.take(),
-                direct,
+                route: route.clone(),
                 content: None,
             },
             cancel,
         )
         .await
         {
-            Err(ReceiveError::NativeRepeat(repeat)) if first => native_repeat = Some(repeat),
-            Err(ReceiveError::Direct) if !direct => {}
+            Err(ReceiveError::NativeRepeat(repeat)) if first => {
+                native_repeat = Some(repeat);
+                route = Route::Direct;
+            }
+            Err(ReceiveError::Direct) if !matches!(route, Route::Direct) => route = Route::Direct,
+            // The log names refs to hold only once, and then none without `borrows`.
+            Err(ReceiveError::Moved(hold)) if matches!(route, Route::Log { borrows: true, .. }) => {
+                route = Route::Log {
+                    borrows: hold.is_some(),
+                    hold: hold.unwrap_or_default(),
+                };
+            }
             Ok(report) if sideband => {
                 let mut reply = Vec::with_capacity(report.len() + 16);
                 receive_wire::sideband(&mut reply, &report)?;
@@ -319,17 +362,15 @@ pub(super) async fn run(
             }
             result => return result,
         }
-        direct = true;
-        parsed = read_native_request(path.clone(), defer_readiness).await?;
+        parsed = read_native_request(&body, defer_readiness).await?;
     }
 }
 
 async fn read_native_request(
-    path: std::path::PathBuf,
+    body: &Body,
     defer_readiness: bool,
-) -> Result<(receive_wire::ReceiveRequest, BufReader<std::fs::File>)> {
-    let (mut request, input) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let mut input = BufReader::new(std::fs::File::open(path)?);
+) -> Result<(receive_wire::ReceiveRequest, Pack)> {
+    let read = move |mut input: Pack| -> Result<_> {
         let request = if defer_readiness {
             receive_wire::read_request_with_limits(
                 &mut input,
@@ -345,8 +386,17 @@ async fn read_native_request(
             return Err(ReceiveError::Request("Unexpected data after receive probe"));
         }
         Ok((request, input))
-    })
-    .await??;
+    };
+    let (mut request, input) = match body {
+        Body::Memory(bytes) => read(Box::new(Cursor::new(bytes.clone())))?,
+        Body::File(path) => {
+            let path = path.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                read(Box::new(BufReader::new(std::fs::File::open(path)?)))
+            })
+            .await??
+        }
+    };
     if defer_readiness {
         // The loopback importer owns both ends of this exchange.  Always emit
         // a terminal receive-pack report so a client that omitted the
@@ -364,7 +414,7 @@ pub(crate) async fn publish_existing_objects(
     publication: Publication,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let directory = server.local_staging.create(1, cancel).await?;
+    let staging = server.local_staging.reserve(1, cancel)?;
     let request = receive_wire::ReceiveRequest {
         updates: vec![update],
         report_status: false,
@@ -374,7 +424,7 @@ pub(crate) async fn publish_existing_objects(
         server,
         principal,
         key,
-        Arc::new(directory),
+        Arc::new(staging),
         request,
         ReceiveInput {
             source_view: None,
@@ -385,7 +435,7 @@ pub(crate) async fn publish_existing_objects(
             defer_readiness: false,
             wire: false,
             native_repeat: None,
-            direct: false,
+            route: Route::default(),
             content: None,
         },
         cancel,
@@ -489,8 +539,8 @@ pub(super) async fn publish_pack(
     server: &Server,
     principal: &Principal,
     key: &(String, String),
-    directory: crate::local_disk::StagingDirectory,
-    pack: BufReader<std::fs::File>,
+    staging: StagingReservation,
+    pack: Pack,
     update: crab_git::receive_plan::RefUpdate,
     publication: PackPublication,
     cancel: &CancellationToken,
@@ -508,7 +558,7 @@ pub(super) async fn publish_pack(
         server,
         principal,
         key,
-        Arc::new(directory),
+        Arc::new(staging),
         request,
         ReceiveInput {
             source_view: publication.source_view,
@@ -519,7 +569,7 @@ pub(super) async fn publish_pack(
             defer_readiness: false,
             wire: false,
             native_repeat: None,
-            direct: false,
+            route: Route::default(),
             content: publication.content,
         },
         cancel,
@@ -548,7 +598,7 @@ async fn run_request(
     server: &Server,
     principal: &Principal,
     key: &(String, String),
-    directory: Arc<crate::local_disk::StagingDirectory>,
+    staging: Arc<StagingReservation>,
     request: receive_wire::ReceiveRequest,
     input: ReceiveInput,
     cancel: &CancellationToken,
@@ -581,10 +631,7 @@ async fn run_request(
     {
         return Ok(vec![]);
     }
-    let current = crate::app::membership(server, principal, &entry).await?;
-    if !current.principal.can_write(entry.id) {
-        return Err(ReceiveError::Forbidden);
-    }
+    let (access, _) = writer(server, principal, &entry).await?;
     let loggable = input.wire
         && matches!(input.publication, Publication::NativePush)
         && principal.import_grant().is_none()
@@ -595,7 +642,7 @@ async fn run_request(
     let log = if loggable
         // The direct path reserves billed storage before it publishes.
         && (entry.organization.is_none() || server.billing.is_none())
-        && !input.direct
+        && let Route::Log { hold, .. } = &input.route
         && !input.defer_readiness
         && entry.mirror.is_none()
         && fits_push_log(&request.updates)
@@ -605,7 +652,8 @@ async fn run_request(
     {
         let refs = request.updates.iter().map(|update| update.name.clone());
         let log = &entry.push_log;
-        log.enter(server, &entry, epoch, refs.collect(), wire.clone(), cancel)
+        let refs = refs.collect();
+        log.enter(server, &entry, epoch, refs, hold, wire.clone(), cancel)
             .await?
     } else {
         None
@@ -623,7 +671,11 @@ async fn run_request(
         } else {
             Some(publication_turn(&entry, cancel).await?)
         };
-        Fence::start_for(server, Some(principal), &entry, cancel, native).await?
+        let mut fence = Fence::start_for(server, Some(principal), &entry, cancel, native).await?;
+        if let Some(fence) = &mut fence {
+            fence.pusher = Some(principal.clone());
+        }
+        fence
     };
     let stack = if let (Publication::PullBranch(edit), [update]) =
         (&input.publication, request.updates.as_slice())
@@ -662,7 +714,7 @@ async fn run_request(
             if consider_repeat {
                 require_fresh_native_attempt(&entry, &request).await?;
             }
-            let trigger = maintenance_after(&entry, &request.updates);
+            let trigger = maintenance_after(&entry, &request.updates, false);
             return report_committed(server, &entry, &request, Some(trigger)).await;
         }
         match crate::api::stacked_pulls::native::plan(server, &entry, &request.updates, plan).await
@@ -672,7 +724,9 @@ async fn run_request(
                 return Err(ReceiveError::Direct);
             }
             Ok(deletions) => Some(deletions),
-            Err(error) => return report_rejection(&request, error.into()),
+            Err(error) => {
+                return report_rejection(server, principal, &request, error.into()).await;
+            }
         }
     } else {
         None
@@ -710,7 +764,7 @@ async fn run_request(
         batch,
         fence,
         log,
-        directory,
+        staging,
         plan_id: plan_id.clone(),
         stack,
         native_deletions,
@@ -724,13 +778,18 @@ async fn run_request(
         ));
         return match published.await {
             Ok(bytes) => Ok(bytes),
-            // The log's rules can be older than a change that allows this push.
+            // The log's rules and shared access can be older than a change that
+            // allows this push.
             Err(ReceiveError::Protected | ReceiveError::RefRule(_) | ReceiveError::Graph(_))
-                if settings::load_ref_policy(server, &entry).await?.version() != version =>
+                if settings::load_ref_policy(server, &entry).await?.version() != version
+                    || crate::app::membership(server, principal, &entry)
+                        .await?
+                        .bypass_context(entry.id)
+                        != access.bypass_context(entry.id) =>
             {
                 Err(ReceiveError::Direct)
             }
-            Err(error) => report_rejection(&request, error),
+            Err(error) => report_rejection(server, principal, &request, error).await,
         };
     }
     let names: Vec<_> = request
@@ -959,12 +1018,14 @@ async fn run_request(
     };
     match result {
         Ok(bytes) => Ok(bytes),
-        Err(error) => report_rejection(request, error),
+        Err(error) => report_rejection(server, principal, request, error).await,
     }
 }
 
 /// Tell Git why its push was refused. Errors that prove no refusal pass through.
-fn report_rejection(
+async fn report_rejection(
+    server: &Server,
+    principal: &Principal,
     request: &receive_wire::ReceiveRequest,
     error: ReceiveError,
 ) -> Result<Vec<u8>> {
@@ -1002,6 +1063,7 @@ fn report_rejection(
         _ => return Err(error),
     };
     tracing::warn!(?error, "Git push refused");
+    super::fence::confirm_owner(server, principal).await?;
     let mut bytes = Vec::new();
     receive_wire::report(&mut bytes, &request.updates, unpack, Some(&reason))?;
     Ok(bytes)
@@ -1059,6 +1121,14 @@ fn updated_default<'a>(
 }
 
 impl RefMutation<'_> {
+    /// Values that the updated refs no longer reach.
+    fn replaced(&self) -> Vec<gix_hash::ObjectId> {
+        let updates = self.updates.iter();
+        let replaced = updates
+            .filter(|update| update.new.is_none() || self.rewritten_refs.contains(&update.name));
+        replaced.filter_map(|update| update.old).collect()
+    }
+
     fn linear_violation(&self, update: &crab_git::receive_plan::RefUpdate) -> Option<&'static str> {
         update.new?;
         match self.linear_history.as_ref()?.get(&update.name) {
@@ -1172,13 +1242,17 @@ pub(super) struct Authorization<'a> {
 
 impl Authorization<'_> {
     /// Read access and organization policy again and apply them with `rules`.
-    pub(super) async fn check(&self, rules: Arc<settings::RefPolicy>) -> Result<Authority> {
-        let granted = Authority::begin();
+    ///
+    /// Also renew what `hints` tell about the access of the push.
+    pub(super) async fn check(
+        &self,
+        rules: Arc<settings::RefPolicy>,
+        auto_merge: bool,
+        hints: &mut Hints,
+    ) -> Result<Authority> {
         let (server, entry) = (self.server, self.entry);
-        let current = crate::app::membership(server, self.principal, entry).await?;
-        if !current.principal.can_write(entry.id) {
-            return Err(ReceiveError::Forbidden);
-        }
+        readmit(server, self.principal).await?;
+        let (current, granted) = writer(server, self.principal, entry).await?;
         let policy = settings::with_inherited(server, entry, rules).await?;
         let teams = policy.organization_teams(server, &current).await?;
         let actor = current
@@ -1186,8 +1260,56 @@ impl Authorization<'_> {
             .organization_teams(teams.as_deref());
         self.mutation
             .check_policy(&policy, &self.default_ref, actor)?;
-        Ok(granted)
+        let Some(attribution) = &mut hints.attribution else {
+            return Ok(granted);
+        };
+        let until = super::push_attribution::authorize(
+            server,
+            entry,
+            self.principal,
+            attribution,
+            Some(auto_merge),
+        );
+        Ok(granted.min(until.await))
     }
+}
+
+/// Refuse a push whose credential was revoked while the server worked on it.
+pub(super) async fn readmit(server: &Server, principal: &Principal) -> Result<()> {
+    if principal.is_admitted(server).await {
+        Ok(())
+    } else {
+        Err(ReceiveError::Forbidden)
+    }
+}
+
+/// Current membership of a principal that can write, and how long the commit of a
+/// push may rely on it. A direct publication also reads it under its leases.
+pub(super) async fn writer(
+    server: &Server,
+    principal: &Principal,
+    entry: &Repository,
+) -> Result<(crate::app::Membership, Authority)> {
+    let (current, until) = crate::app::push_membership(server, principal, entry).await?;
+    if !current.principal.can_write(entry.id) {
+        return Err(ReceiveError::Forbidden);
+    }
+    Ok((current, until))
+}
+
+/// Keep what a publication replaces for clients that listed it.
+///
+/// Take the publication turn first. Another push could otherwise commit between this view
+/// and the publication, and no kept view would have all refs that such a client saw.
+async fn keep_replaced(entry: &Repository, mutation: &RefMutation<'_>) -> Result<()> {
+    let replaced = mutation.replaced();
+    if !replaced.is_empty() {
+        // The origin shows the update before this process learns that it committed.
+        entry
+            .push_log
+            .replace(replaced, entry.open_git_view().await?);
+    }
+    Ok(())
 }
 
 async fn publish_attempt(
@@ -1201,10 +1323,7 @@ async fn publish_attempt(
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
     check_cancelled(cancel)?;
-    let current = crate::app::membership(server, principal, entry).await?;
-    if !current.principal.can_write(entry.id) {
-        return Err(ReceiveError::Forbidden);
-    }
+    let (current, _) = writer(server, principal, entry).await?;
     if let Publication::PullBranch(edit) = &input.publication
         && committed_pull_branch(server, entry, &request.updates, edit).await?
     {
@@ -1231,7 +1350,7 @@ async fn publish_attempt(
         })
         && committed_request(server, entry, &request.updates, plan).await?
     {
-        let trigger = maintenance_after(entry, &request.updates);
+        let trigger = maintenance_after(entry, &request.updates, logged);
         return report_committed(server, entry, request, Some(trigger)).await;
     }
     // Maintenance checkpoints a logged branch long before one checkpoint can no
@@ -1381,13 +1500,15 @@ async fn publish_attempt(
             return Err(ReceiveError::BranchChanged);
         }
         let visibility = view.git_visibility_index().await?;
-        super::fork_merge::restore_pack(&repository, &visibility, commit, cancel).await?
+        let space = server.local_staging.for_own_packs();
+        let git = repository.clone().with_pack_space(space);
+        super::fork_merge::restore_pack(&git, &visibility, commit, cancel).await?
     } else {
         None
     };
-    let pack = match restored_pack.as_ref() {
+    let pack: Option<Pack> = match restored_pack.as_ref() {
         Some(pack) if pack.size() <= super::MAX_BODY => {
-            Some(BufReader::new(std::fs::File::open(pack.path())?))
+            Some(Box::new(BufReader::new(std::fs::File::open(pack.path())?)))
         }
         Some(_) => return Err(ReceiveError::TooLarge),
         None => input.pack,
@@ -1468,6 +1589,8 @@ async fn publish_attempt(
         .map(|update| update.name.clone())
         .collect();
     let visibility_bases = input.visibility_bases;
+    // Only the log keeps another ref's tip until this push is in place.
+    let borrows = logged && matches!(input.route, Route::Log { borrows: true, .. });
     let default_branch = repository
         .refs()
         .head
@@ -1511,6 +1634,7 @@ async fn publish_attempt(
         linear_refs,
     );
     options.subtree = Some(crate::iceberg::publication_observer(server, entry));
+    options.borrow_closures = borrows;
     let closing_issues = Arc::new(Mutex::new((BTreeMap::new(), BTreeMap::new())));
     let observe_qualified = entry.organization.is_some()
         && current
@@ -1550,9 +1674,7 @@ async fn publish_attempt(
             });
         (update.name.clone(), observe)
     });
-    let scratch = server
-        .local_staging
-        .scratch(Arc::clone(&attempt.directory))?;
+    let scratch = server.local_staging.scratch(Arc::clone(&attempt.staging));
     let prepared = match crab_remote::prepare::prepare_capsule_with_commit_observer(
         repository.clone(),
         view.git_visibility().await?,
@@ -1570,7 +1692,7 @@ async fn publish_attempt(
         Ok(prepared) => prepared,
         // The caller first checks that the log's rules are current.
         Err(error) if logged => return Err(error),
-        Err(error) => return report_rejection(request, error),
+        Err(error) => return report_rejection(server, principal, request, error).await,
     };
     let prepared = match &input.publication {
         Publication::FileCommand(file) => prepared
@@ -1635,14 +1757,19 @@ async fn publish_attempt(
     let plan = attempt.plan_id.as_deref();
     let outcome = if logged {
         Box::pin(async move {
-            // A lock change waits for this push, or this push sees it.
-            let locks = if changed_path_hashes.is_empty() {
-                None
-            } else {
-                Some(entry.push_log.lfs_locks(entry, cancel).await?)
-            };
-            if let Some((_, locks)) = locks.as_deref().and_then(Option::as_ref) {
-                check_locks(principal, &changed_path_hashes, locks)?;
+            let mut locks = None;
+            if let Some(turn) = &mut mutation.log {
+                let lenders = artifacts.lenders();
+                let lenders = lenders.map(|(_, lender)| lender.to_owned());
+                turn.hold(lenders.collect(), cancel).await?;
+                // A lock change waits for this push, or this push sees it.
+                if !changed_path_hashes.is_empty() {
+                    let read = entry.push_log.lfs_locks(entry, turn.epoch(), cancel);
+                    locks = Some(read.await?);
+                }
+            }
+            if let Some(locks) = locks.as_deref().and_then(Option::as_ref) {
+                check_locks(principal, &changed_path_hashes, &locks.records)?;
             }
             commit_authorized(server, principal, entry, artifacts, mutation, plan, cancel).await
         })
@@ -1655,6 +1782,7 @@ async fn publish_attempt(
             candidate.run(server, entry, cancel, move |ticket, locks, scoped| {
                 Box::pin(async move {
                     check_locks(principal, &changed_path_hashes, &locks)?;
+                    keep_replaced(entry, &mutation).await?;
                     if let Some(fence) = &mut mutation.fence {
                         fence.ticket = Some(ticket);
                     }
@@ -1666,6 +1794,7 @@ async fn publish_attempt(
         .await
     } else {
         let _turn = publication_turn(entry, cancel).await?;
+        keep_replaced(entry, &mutation).await?;
         if changed_path_hashes.is_empty() {
             commit_prepared(server, principal, entry, artifacts, mutation, plan, cancel).await
         } else {
@@ -1698,6 +1827,7 @@ async fn publish_attempt(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(ReceiveError::Locked) if request.report_status => {
+            super::fence::confirm_owner(server, principal).await?;
             let mut bytes = Vec::new();
             receive_wire::report(
                 &mut bytes,
@@ -1710,31 +1840,39 @@ async fn publish_attempt(
         Err(error) => return Err(error),
     };
     if let crab_remote::prepare::CapsuleCommitOutcome::Indeterminate { source, .. } = outcome {
-        // Storage admission precedes the publication pin. Only this typed
-        // refusal proves no decision was dispatched to the Repository Cell.
-        if let crab_write::WriteError::PublicationAuthority(error) = source.as_ref()
-            && matches!(
-                error.downcast_ref::<crate::billing::Error>(),
-                Some(crate::billing::Error::StorageLimit)
-            )
-        {
-            return Err(ReceiveError::RefRule("Organization storage limit exceeded"));
-        }
+        // Storage admission and the last check of access precede the decision. Only
+        // these typed refusals prove that the Repository Cell accepted none.
+        let source = match *source {
+            crab_write::WriteError::PublicationAuthority(error) => {
+                if matches!(
+                    error.downcast_ref::<crate::billing::Error>(),
+                    Some(crate::billing::Error::StorageLimit)
+                ) {
+                    return Err(ReceiveError::RefRule("Organization storage limit exceeded"));
+                }
+                match error.downcast::<ReceiveError>() {
+                    Ok(refused) => return Err(*refused),
+                    Err(error) => crab_write::WriteError::PublicationAuthority(error),
+                }
+            }
+            source => source,
+        };
         // The deterministic native plan can recover a committed receipt after
         // transport loss, but an absent receipt is not proof of rejection.
-        return Err(ReceiveError::Write(*source));
+        return Err(ReceiveError::Write(source));
     }
     let urgent = logged
-        && request
-            .updates
-            .iter()
-            .any(|update| view.ref_capsule_count(&update.name) + 1 >= LOGGED_CHECKPOINT);
+        && (view.capsule_count()? + 1 >= LOGGED_CHECKPOINTS
+            || request
+                .updates
+                .iter()
+                .any(|update| view.ref_capsule_count(&update.name) + 1 >= LOGGED_CHECKPOINT));
     let trigger = if defer_readiness {
         None
     } else if urgent {
         Some(MaintenanceTrigger::Checkpoint)
     } else {
-        Some(maintenance_after(entry, &request.updates))
+        Some(maintenance_after(entry, &request.updates, logged))
     };
     let bytes = report_committed(server, entry, request, trigger).await?;
     // Imports, cross-repository copies and initial HEAD retargets can
@@ -1767,16 +1905,20 @@ async fn recover_native_plan(
         require_fresh_native_attempt(entry, request).await?;
     }
     let trigger = (!matches!(recovery, Recovery::DeferReadiness))
-        .then(|| maintenance_after(entry, &request.updates));
+        .then(|| maintenance_after(entry, &request.updates, false));
     report_committed(server, entry, request, trigger).await
 }
 
 /// Maintenance that a publication of these refs needs.
+///
+/// Logged pushes come too often for a rebuild each. A reader that needs an index of
+/// new refs asks for its repair.
 fn maintenance_after<'a>(
     entry: &Repository,
     updates: &[crab_git::receive_plan::RefUpdate],
+    logged: bool,
 ) -> MaintenanceTrigger<'a> {
-    if entry.owning_organization().is_none() && is_branch_update(updates) {
+    if logged || (entry.owning_organization().is_none() && is_branch_update(updates)) {
         MaintenanceTrigger::BranchMove
     } else {
         MaintenanceTrigger::Repair
@@ -2116,11 +2258,18 @@ async fn commit_authorized(
     // Pack preparation can outlive a grant. Revalidate while the ref lease is
     // held so a permission downgrade cannot use an earlier request snapshot.
     // A logged push holds no lease. It has to commit before `granted` expires.
-    let granted = Authority::begin();
-    let current = crate::app::membership(server, principal, entry).await?;
-    if !current.principal.can_write(entry.id) {
-        return Err(ReceiveError::Forbidden);
-    }
+    // A revocation waits for both, so check the credential before `granted` starts.
+    readmit(server, principal).await?;
+    let (current, mut granted) = if log.is_some() {
+        writer(server, principal, entry).await?
+    } else {
+        let granted = Authority::begin();
+        let current = crate::app::membership(server, principal, entry).await?;
+        if !current.principal.can_write(entry.id) {
+            return Err(ReceiveError::Forbidden);
+        }
+        (current, granted)
+    };
     let upstream = match mutation.publication {
         Publication::ForkSync { source, .. } => Some(source.as_ref()),
         Publication::BranchUpdate(branch) => branch.upstream.as_deref(),
@@ -2308,7 +2457,7 @@ async fn commit_authorized(
             }
         }
     }
-    let mut hints = crate::cells::repository::git_publication::Hints::default();
+    let mut hints = Hints::default();
     if let Some(plan) = plan_id
         && matches!(
             mutation.publication,
@@ -2329,22 +2478,25 @@ async fn commit_authorized(
         hints.recent = super::recent_pushes::candidate(&identity, plan, mutation.updates, default);
     }
     if let Some(plan) = plan_id {
-        match Box::pin(super::push_attribution::prepare(
+        match super::push_attribution::prepare(
             server,
-            entry,
             principal,
             &mut artifacts,
             plan,
             mutation.previous,
             mutation.updates,
-        ))
-        .await
-        {
+        ) {
             Ok(attribution) => hints.attribution = attribution,
             Err(error) => {
                 tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not prepared")
             }
         }
+    }
+    if let Some(attribution) = &mut hints.attribution {
+        let auto_merge = log.as_ref().map(Turn::auto_merge);
+        let until =
+            super::push_attribution::authorize(server, entry, principal, attribution, auto_merge);
+        granted = granted.min(Box::pin(until).await);
     }
     // Other publication paths have no group command. Persist their hints
     // before visibility so a lost response cannot erase a successful push.
@@ -2376,6 +2528,7 @@ async fn commit_authorized(
         let authorization = &authorization;
         let webhooks = webhooks::audience(server, entry);
         let heads = turn.current()?;
+        let replaced = mutation.replaced();
         let mut appended = None;
         let slot = &mut appended;
         let outcome = Box::pin(artifacts.commit_logged(
@@ -2389,6 +2542,7 @@ async fn commit_authorized(
                     hints,
                     closure,
                     webhooks,
+                    replaced,
                 };
                 let commit = turn
                     .append(server, entry, push, cancel, authorization, granted)
@@ -2405,6 +2559,7 @@ async fn commit_authorized(
         .await;
         match appended {
             Some(Ok(Commit::Direct)) => return Err(ReceiveError::Direct),
+            Some(Ok(Commit::Moved(hold))) => return Err(ReceiveError::Moved(hold)),
             Some(Err(error)) => return Err(error),
             Some(Ok(Commit::Accepted)) | None => {}
         }

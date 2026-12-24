@@ -61,7 +61,7 @@ pub(super) async fn sweep_git_publications(server: Arc<Server>) -> Result<()> {
                 // pins to that turn or the next sweep after an interrupted commit.
                 // An open push log has already recovered both and holds a pin.
                 if let Some(repo) = server.repositories.by_id(id)
-                    && repo.push_log.capture().is_none()
+                    && !repo.push_log.is_open()
                     && repo.git_publication.try_lock().is_ok()
                     && let Err(error) = crate::git::receive::fence::recover_on_owner(
                         &server,

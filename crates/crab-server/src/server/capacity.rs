@@ -118,6 +118,11 @@ impl CellCapacityReport {
             .clamp(4, 64)
     }
 
+    /// Memory for pushes that the owner accepted and keeps for its readers.
+    pub(super) fn leaf_memory_bytes(&self) -> u64 {
+        self.resources.memory_bytes / 8
+    }
+
     pub(super) fn dataset_projection_slots(&self) -> usize {
         let by_memory = (self.resources.memory_bytes / 2) / DATASET_PROJECTION_MEMORY_BYTES;
         self.resources

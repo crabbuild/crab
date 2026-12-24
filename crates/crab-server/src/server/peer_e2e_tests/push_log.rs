@@ -1,22 +1,29 @@
 //! Native pushes that the Repository Cell commits before the origin has them.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use crab_lfs::LfsLockManager;
+use crab_remote::checkpoint::publish_capsule_checkpoint;
+use crab_remote_git::OperationKind;
 use crab_storage::{Store, StoreLayout, VerifiedReadCache};
-use crab_write::capsule_protocol::{InstalledHeads, install_logged, open_root};
+use crab_write::capsule_protocol::{InstalledHeads, LogEntry, install_logged, open_root};
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Bucket, Host, ShutdownMode};
+use super::{Bucket, Host, HostOptions, ShutdownMode};
 use crate::{
+    CellDurabilityMode,
     cells::{
         Address,
+        application::REPOSITORY_OWNER,
+        catalog::{Partition, transaction::ReadView},
         repository::{
             GetRepositoryLifecycle, ReplaceRepositoryLifecycle, ReplaceRepositoryLifecycleInput,
             git_log,
@@ -38,37 +45,70 @@ const REPOSITORY: &str = "push-log/team/repo/";
 const REFS: &str = "push-log/team/repo/v2/r";
 const LEAVES: &str = "/v2/capsules/";
 const HEADS: &str = "/v2/refs/heads/";
+/// Cell operation that commits pushes.
+const APPEND: u32 = <git_log::Append as crate::cells::application::Mutation>::ID;
+/// Cell operation that finds out whether names of repositories changed.
+const NAMES: u32 = <ReadView as crate::cells::application::Read>::ID;
 
 /// Repository servers that share one Cell bucket and one object store.
 struct Fleet {
     local: tempfile::TempDir,
     files: IdentityFiles,
     cells: Bucket,
+    durability: CellDurabilityMode,
+    options: HostOptions,
 }
 
 impl Fleet {
     fn new() -> Self {
+        Self::with_durability(CellDurabilityMode::Object)
+    }
+
+    fn with_options(options: HostOptions) -> Self {
+        Self {
+            options,
+            ..Self::new()
+        }
+    }
+
+    fn with_durability(durability: CellDurabilityMode) -> Self {
         let local = tempfile::tempdir().unwrap();
         let cells = Bucket::open_dev(&local.path().join("cellar.sqlite")).unwrap();
         Self {
             files: IdentityFiles::generate(),
             local,
             cells,
+            durability,
+            options: HostOptions::default(),
         }
     }
 
     async fn start(&self, name: &str, requests: &Arc<Requests>) -> Host {
+        self.start_at(None, name, requests).await
+    }
+
+    /// Start a node, or start it again at the address that it had.
+    async fn start_at(
+        &self,
+        address: Option<SocketAddr>,
+        name: &str,
+        requests: &Arc<Requests>,
+    ) -> Host {
         // The server's own store also reuses verified reads of one bound target.
         let store = Store::new(requests.clone())
             .with_target_identity([7; 32])
             .with_verified_read_cache(VerifiedReadCache::new(1 << 20));
-        Host::start_with_catalog(
+        Host::configured(
             self.local.path(),
             name,
             &self.files,
             (self.cells.clone(), self.cells.clone()),
-            crate::CellDurabilityMode::Object,
-            Some(StorageRoot::memory(store, "push-log")),
+            self.durability,
+            Some((StorageRoot::memory(store, "push-log"), None)),
+            HostOptions {
+                address,
+                ..self.options
+            },
         )
         .await
     }
@@ -84,10 +124,34 @@ impl Fleet {
         success(&path, &["push", &url(host), "main"]).await;
         (server.repositories.by_id(record.id).unwrap(), path)
     }
+
+    /// Open other Cells until a node gives up the repository's to have room for them.
+    /// Then the repository is in another owner epoch.
+    async fn crowd_out(&self, host: &Host, repository: Uuid) {
+        let client = &host.cells.client;
+        let owner = client.repository_owner(repository).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while client.repository_owner(repository).await.unwrap().epoch == owner.epoch {
+            assert!(
+                Instant::now() < deadline,
+                "the repository's Cell stays open"
+            );
+            for _ in 0..self.options.open_cells.unwrap() {
+                client.repository_owner(Uuid::now_v7()).await.unwrap();
+            }
+        }
+    }
 }
 
 fn url(host: &Host) -> String {
     format!("{}/git/team/repo.git", host.origin)
+}
+
+async fn push(path: &Path, remote: &str, updates: impl IntoIterator<Item = String>) {
+    let updates = updates.into_iter().collect::<Vec<_>>();
+    let mut push = vec!["push", remote];
+    push.extend(updates.iter().map(String::as_str));
+    success(path, &push).await;
 }
 
 /// Commit `text` as the file of the same name.
@@ -106,6 +170,20 @@ async fn remote_tip(path: &Path, host: &Host, branch: &str) -> String {
         .to_owned()
 }
 
+/// The tip of `main` once this node has taken over the repository.
+async fn tip_after_takeover(path: &Path, host: &Host) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let refs = git(path, &["ls-remote", &url(host), "refs/heads/main"]).await;
+        if refs.status.success() {
+            let refs = String::from_utf8(refs.stdout).unwrap();
+            return refs.split_whitespace().next().unwrap().to_owned();
+        }
+        assert!(Instant::now() < deadline, "nobody took over the repository");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 async fn origin_tip(requests: &Requests, repo: &Repository, branch: &str) -> Option<String> {
     requests.refs(repo).await.remove(branch)
 }
@@ -116,6 +194,45 @@ async fn wait_for_origin(requests: &Requests, repo: &Repository, branch: &str, o
         assert!(Instant::now() < deadline, "the origin never showed {oid}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Keep checkpoints and their projections from running until this is dropped.
+async fn pause_maintenance(host: &Host, repo: &Repository) -> tokio::sync::OwnedSemaphorePermit {
+    while repo.maintenance_running().await {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let admission = Arc::clone(&host.server.as_ref().unwrap().maintenance_admission);
+    let permits = u32::try_from(admission.available_permits()).unwrap();
+    admission.acquire_many_owned(permits).await.unwrap()
+}
+
+/// Fold what the origin has into a checkpoint, however little that is.
+async fn checkpoint(repo: &Repository) {
+    repo.push_log.flushed().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let published = publish_capsule_checkpoint(&repo.layout, 1, u64::MAX, &cancel);
+    published.await.unwrap();
+    repo.push_log.rebase().await;
+}
+
+/// Let pushes rewrite every branch, as a team does for its topic branches.
+async fn allow_force_pushes(host: &Host, repo: &Repository) {
+    let rule = json!({
+        "id": Uuid::now_v7(), "name": "Allow rewrites", "target": "branch",
+        "enforcement": "active", "include": ["**"], "exclude": [], "force_pushes": "allow",
+        "restrict_creations": false, "restrict_deletions": false,
+        "require_pull_request": false, "required_approvals": 0,
+        "required_code_owner_reviews": false, "required_checks": [], "required_integrations": [],
+    });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = http
+        .put(format!("{}/api/repos/team/repo/rulesets", host.origin))
+        .header("x-crab-repository-id", repo.id.to_string())
+        .json(&json!({"expected_version": 0, "rulesets": [rule]}));
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -148,9 +265,22 @@ async fn a_push_is_readable_before_the_origin_has_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_owner_installs_pushes_that_a_lost_owner_accepted() {
-    let fleet = Fleet::new();
+    lose_owner(Fleet::new()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_only_nodes_have_survives_its_owner() {
+    lose_owner(Fleet::with_durability(CellDurabilityMode::Fleet)).await;
+}
+
+async fn lose_owner(fleet: Fleet) {
     let requests = Arc::new(Requests::default());
     let first = fleet.start("lost-owner", &requests).await;
+    // An owner copies its commits to two other nodes if there are any.
+    let follower = match fleet.durability {
+        CellDurabilityMode::Fleet => Some(fleet.start("follower", &requests.peer()).await),
+        CellDurabilityMode::Object => None,
+    };
     let (repo, path) = fleet.repository(&first).await;
     requests.hold(LEAVES);
     commit(&path, "second").await;
@@ -161,8 +291,12 @@ async fn the_next_owner_installs_pushes_that_a_lost_owner_accepted() {
     // This owner never drains its worker, which stays blocked in an upload.
     let other = requests.peer();
     let second = fleet.start("next-owner", &other).await;
-    first.stop(ShutdownMode::Handoff).await;
-    assert_eq!(remote_tip(&path, &second, "refs/heads/main").await, third);
+    match fleet.durability {
+        // Only the follower can tell what this owner accepted last.
+        CellDurabilityMode::Fleet => first.crash().await,
+        CellDurabilityMode::Object => first.stop(ShutdownMode::Handoff).await,
+    }
+    assert_eq!(tip_after_takeover(&path, &second).await, third);
     // Recovery finished before that read, so the bucket alone proves the push.
     let origin = origin_tip(&other, &repo, "refs/heads/main").await;
     assert_eq!(origin.as_deref(), Some(third.as_str()));
@@ -179,6 +313,101 @@ async fn the_next_owner_installs_pushes_that_a_lost_owner_accepted() {
     success(&path, &["push", &url(&second), "main"]).await;
     wait_for_origin(&other, &repo, "refs/heads/main", &fifth).await;
     second.stop(ShutdownMode::Preserve).await;
+    if let Some(follower) = follower {
+        follower.stop(ShutdownMode::Preserve).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_that_crash_together_recover_each_others_pushes() {
+    let fleet = Fleet::with_durability(CellDurabilityMode::Fleet);
+    let requests = Arc::new(Requests::default());
+    let start = async |index: usize, address: Option<SocketAddr>, requests: &Arc<Requests>| {
+        let name = format!("node-{index}");
+        fleet.start_at(address, &name, requests).await
+    };
+    let owner = start(0, None, &requests).await;
+    let hosts = join_all([1, 2].map(async |index| start(index, None, &requests.peer()).await));
+    let hosts = std::iter::once(owner)
+        .chain(hosts.await)
+        .collect::<Vec<_>>();
+    let (repo, path) = fleet.repository(&hosts[0]).await;
+    let mut first = success(&path, &["rev-parse", "HEAD"]).await;
+    // Once other nodes acknowledge its pushes, the owner cannot recover alone.
+    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let needs_others = async || {
+        let lease = domain.run(fleet.cells.get("nodes/node-0.json")).await;
+        let lease = lease.unwrap().unwrap().unwrap();
+        let lease: Value = serde_json::from_slice(&lease.0).unwrap();
+        lease["log"]["may_have_fleet_acks"] == true
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut pushes = 0;
+    while !needs_others().await {
+        assert!(Instant::now() < deadline, "no other node confirmed a push");
+        pushes += 1;
+        first = commit(&path, &format!("earlier-{pushes}")).await;
+        success(&path, &["push", &url(&hosts[0]), "main"]).await;
+    }
+    wait_for_origin(&requests, &repo, "refs/heads/main", &first).await;
+    requests.hold(LEAVES);
+    let second = commit(&path, "second").await;
+    success(&path, &["push", &url(&hosts[0]), "main"]).await;
+
+    let addresses = hosts.iter().map(|host| host.address).collect::<Vec<_>>();
+    join_all(hosts.into_iter().map(Host::crash)).await;
+    let origin = origin_tip(&requests, &repo, "refs/heads/main").await;
+    assert_eq!(origin.as_deref(), Some(first.as_str()));
+    let other = requests.peer();
+    let addresses = addresses.into_iter().enumerate();
+    let hosts = addresses.map(async |(index, address)| start(index, Some(address), &other).await);
+    let hosts = join_all(hosts).await;
+    for host in &hosts {
+        assert_eq!(tip_after_takeover(&path, host).await, second);
+    }
+    let third = commit(&path, "third").await;
+    success(&path, &["push", &url(&hosts[2]), "main"]).await;
+    wait_for_origin(&other, &repo, "refs/heads/main", &third).await;
+    requests.release();
+    join_all(
+        hosts
+            .into_iter()
+            .map(|host| host.stop(ShutdownMode::Preserve)),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_request_reads_the_origin_while_it_lacks_pushes_of_a_lost_session() {
+    let mut fleet = Fleet::new();
+    fleet.options.open_cells = Some(8);
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    requests.refuse(LEAVES);
+    let second = commit(&path, "second").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    let owner = host.cells.client.repository_owner(repo.id).await.unwrap();
+    fleet.crowd_out(&host, repo.id).await;
+
+    // A new request finds the next epoch and cannot recover the push yet. One that
+    // began before has no session left.
+    let shown = git(&path, &["ls-remote", &url(&host)]).await;
+    assert!(!shown.status.success());
+    let tip = async || repo.ref_oid("refs/heads/main").await;
+    assert!(matches!(tip().await, Err(crate::Error::RepositoryOwner(_))));
+    repo.push_log.caught_up(owner.epoch);
+    assert!(tip().await.is_err());
+
+    requests.release();
+    assert_eq!(remote_tip(&path, &host, "refs/heads/main").await, second);
+    let origin = origin_tip(&requests, &repo, "refs/heads/main").await;
+    assert_eq!(origin.as_deref(), Some(second.as_str()));
+    assert_eq!(tip().await.unwrap(), Some(second));
+    let third = commit(&path, "third").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    assert_eq!(tip().await.unwrap(), Some(third));
+    host.stop(ShutdownMode::Preserve).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -194,18 +423,24 @@ async fn recovery_continues_from_a_head_on_any_page_of_the_log() {
         success(&path, &["push", &url(&first), "main"]).await;
     }
     // The lost owner wrote its newest head and stopped before it told the log.
-    let mut entries: Vec<(u64, git_log::Entry)> = Vec::new();
+    let mut entries = Vec::new();
+    let mut after = 0;
     loop {
-        let after = entries.last().map_or(0, |(sequence, _)| *sequence);
-        let query = first
-            .cells
-            .client
-            .query::<git_log::Load>(repo.id, None, after);
+        let client = &first.cells.client;
+        let query = client.query::<git_log::Load>(repo.id, None, after);
         let page = query.await.unwrap().output;
-        if page.entries.is_empty() {
+        let Some((last, _)) = page.entries.last() else {
             break;
+        };
+        after = *last;
+        for (sequence, entry) in page.entries {
+            // These leaves are small enough for one page of documents.
+            let input = git_log::LeafInput { sequence, skip: 0 };
+            let query = client.query::<git_log::Leaf>(repo.id, None, input);
+            let chunks = query.await.unwrap().output;
+            let leaf = git_log::decode_leaf(&entry.accepted.leaf, &chunks).unwrap();
+            entries.push((entry.accepted, leaf));
         }
-        entries.extend(page.entries);
     }
     assert!(entries.len() > git_log::PAGE);
     let origin = StoreLayout::with_global_prefix(
@@ -214,9 +449,15 @@ async fn recovery_continues_from_a_head_on_any_page_of_the_log() {
         repo.layout.global_prefix().to_owned(),
     );
     let root = open_root(&origin).await.unwrap();
-    let heads: Vec<_> = entries.iter().map(|(_, entry)| &*entry.heads).collect();
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(accepted, leaf)| LogEntry {
+            accepted,
+            leaf: Some(leaf),
+        })
+        .collect();
     let mut installed = InstalledHeads::default();
-    install_logged(&origin, root.record().root(), &heads, &mut installed)
+    install_logged(&origin, root.record().root(), &entries, &mut installed)
         .await
         .unwrap();
 
@@ -487,15 +728,6 @@ async fn slow_pushes_and_clones_start_their_replies_early() {
     let refspec = format!("HEAD:{notes}");
     success(&path, &["push", &url(&first), &refspec]).await;
     let tip = success(&path, &["rev-parse", "HEAD"]).await;
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let post = async |host: &Host, service: &str, body: String| {
-        let request = http
-            .post(format!("{}/{service}", url(host)))
-            .header("content-type", format!("application/x-{service}-request"))
-            .header("git-protocol", "version=2")
-            .body(body);
-        request.send().await.unwrap()
-    };
     let packet = |line: &str| format!("{:04x}{line}", line.len() + 4);
 
     // The log takes only branches and tags. This deletion waits for them.
@@ -592,6 +824,26 @@ async fn a_new_lfs_lock_stops_the_next_push() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_push_sees_the_locks_that_another_owner_added() {
+    let mut fleet = Fleet::new();
+    fleet.options.open_cells = Some(8);
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    // This push leaves its view of the active locks behind.
+    commit(&path, "second").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    let locks = LfsLockManager::lfs(repo.store.clone(), &repo.config.prefix);
+    locks.lock("third", "somebody-else").await.unwrap();
+    fleet.crowd_out(&host, repo.id).await;
+    commit(&path, "third").await;
+    let rejected = git(&path, &["push", &url(&host), "main"]).await;
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("locked"), "{stderr}");
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_branch_rule_binds_the_next_push() {
     let fleet = Fleet::new();
     let requests = Arc::new(Requests::default());
@@ -638,6 +890,62 @@ async fn pushes_wait_for_held_branches_and_then_publish_directly() {
     let origin = origin_tip(&requests, &repo, "refs/heads/main").await;
     assert_eq!(origin.as_deref(), Some(second.as_str()));
     drop(held);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_finds_no_memory_is_published_directly() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    commit(&path, "second").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    let full = host.server.as_ref().unwrap().leaf_memory.fill();
+    let third = commit(&path, "third").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    // Nobody waited for the worker.
+    let origin = origin_tip(&requests, &repo, "refs/heads/main").await;
+    assert_eq!(origin.as_deref(), Some(third.as_str()));
+    // The log takes pushes again once there is room.
+    drop(full);
+    requests.hold(HEADS);
+    let fourth = commit(&path, "fourth").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    assert_eq!(remote_tip(&path, &host, "refs/heads/main").await, fourth);
+    requests.release();
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_full_of_large_pushes_takes_the_next_one_directly() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    let push_large = async |number: usize| {
+        // The owner stores leaves above 1 MiB itself.
+        let bytes = (0..=1 << 20).map(|_| rand::random::<u8>());
+        std::fs::write(path.join("large"), bytes.collect::<Vec<_>>()).unwrap();
+        let tip = commit(&path, &format!("push-{number}")).await;
+        success(&path, &["push", &url(&host), "main"]).await;
+        tip
+    };
+    requests.hold(HEADS);
+    for number in 0..24 {
+        push_large(number).await;
+    }
+    requests.release();
+    let last = push_large(24).await;
+    // Nobody waited for the worker.
+    let origin = origin_tip(&requests, &repo, "refs/heads/main").await;
+    assert_eq!(origin.as_deref(), Some(last.as_str()));
+    let clone = fleet.local.path().join("clone");
+    success(&path, &["clone", &url(&host), clone.to_str().unwrap()]).await;
+    assert_eq!(success(&clone, &["rev-parse", "HEAD"]).await, last);
+    success(&clone, &["fsck", "--strict"]).await;
+    drop(maintenance);
     host.stop(ShutdownMode::Preserve).await;
 }
 
@@ -690,11 +998,8 @@ async fn a_steady_push_leaves_its_repository_writes_to_the_worker() {
     let requests = Arc::new(Requests::default());
     let host = fleet.start("owner", &requests).await;
     let (repo, path) = fleet.repository(&host).await;
-    let server = host.server.as_ref().unwrap();
     // Checkpoints have their own budget.
-    let permits = u32::try_from(server.maintenance_admission.available_permits()).unwrap();
-    let maintenance = server.maintenance_admission.clone();
-    let maintenance = maintenance.acquire_many_owned(permits).await.unwrap();
+    let maintenance = pause_maintenance(&host, &repo).await;
     let second = commit(&path, "second").await;
     success(&path, &["push", &url(&host), "main"]).await;
     wait_for_origin(&requests, &repo, "refs/heads/main", &second).await;
@@ -711,7 +1016,538 @@ async fn a_steady_push_leaves_its_repository_writes_to_the_worker() {
     writes.retain(|(verb, path)| *verb == "PUT" && path.starts_with(REPOSITORY));
     // One leaf and one head.
     assert_eq!(writes.len(), 2, "{writes:#?}");
+
+    // Pushes that arrive while the worker writes share the next run and head.
+    requests.hold(LEAVES);
+    let fourth = commit(&path, "fourth").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    requests.arrival("PUT", LEAVES).await;
+    let mut last = fourth;
+    for text in ["fifth", "sixth", "seventh", "eighth"] {
+        last = commit(&path, text).await;
+        success(&path, &["push", &url(&host), "main"]).await;
+    }
+    requests.take();
+    requests.release();
+    wait_for_origin(&requests, &repo, "refs/heads/main", &last).await;
+    let mut writes = requests.take();
+    writes.retain(|(verb, path)| *verb == "PUT" && path.starts_with(REPOSITORY));
+    // The head of the held push, then one run and one head for four more.
+    assert_eq!(writes.len(), 3, "{writes:#?}");
     drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+/// Bytes that the latest push of a branch stores, however the origin groups them.
+async fn last_leaf(repo: &Repository, branch: &str) -> u64 {
+    let refs = repo.push_log.capture().unwrap().unwrap();
+    let head = refs.committed_ref_head(branch).unwrap().unwrap();
+    let runs = head.visible(&BTreeSet::new()).frontier();
+    runs.last().unwrap().size()
+}
+
+/// Every ref must reach exactly the objects that Git finds from its tip.
+async fn assert_closures(repo: &Repository, path: &Path) {
+    let view = repo.open_git_view().await.unwrap();
+    let closures = view.git_visibility_index().await.unwrap().ref_closures();
+    for (name, tip) in view.refs() {
+        let args = ["rev-list", "--objects", "--no-object-names", tip];
+        let objects = success(path, &args).await;
+        let objects = objects.lines().map(str::to_owned).collect::<BTreeSet<_>>();
+        assert!(closures[name].iter().eq(&objects), "{name}");
+    }
+    assert_eq!(closures.len(), view.refs().len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_and_rewritten_branches_store_only_what_they_change() {
+    /// Far below the list of every object, which takes 20 bytes for each.
+    const SMALL: u64 = 12 * 1024;
+    const FILES: usize = 1_500;
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    allow_force_pushes(&host, &repo).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    for file in 0..FILES {
+        let directory = path.join(format!("d{}", file / 100));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("f{file}")), file.to_string()).unwrap();
+    }
+    let push = async |refspec: &str| success(&path, &["push", &remote, refspec]).await;
+    let base = commit(&path, "base").await;
+    push("main").await;
+    // The history of a branch is known from the first push after a complete one.
+    let mut tips = vec![base];
+    for text in ["second", "third", "fourth"] {
+        tips.push(commit(&path, text).await);
+        push("main").await;
+    }
+
+    let mut leaves = Vec::new();
+    let mut pushed = async |what: &str, branch: &str, refspec: &str| {
+        push(refspec).await;
+        let bytes = last_leaf(&repo, &format!("refs/{branch}")).await;
+        leaves.push((what.to_owned(), bytes));
+    };
+    pushed("same tip", "heads/same", "HEAD:refs/heads/same").await;
+    let older = format!("{}:refs/heads/older", tips[1]);
+    pushed("older commit", "heads/older", &older).await;
+    let tag = format!("{}:refs/tags/v1", tips[2]);
+    pushed("tag of an older commit", "tags/v1", &tag).await;
+    success(&path, &["switch", "-c", "feature"]).await;
+    commit(&path, "feature").await;
+    pushed("new branch", "heads/feature", "feature").await;
+    success(&path, &["commit", "--amend", "-m", "amended"]).await;
+    pushed("amend", "heads/feature", "+feature").await;
+    success(&path, &["switch", "main"]).await;
+    commit(&path, "fifth").await;
+    push("main").await;
+    success(&path, &["rebase", "main", "feature"]).await;
+    pushed("rebase", "heads/feature", "+feature").await;
+    success(&path, &["merge", "--no-ff", "-m", "merge", &tips[1]]).await;
+    success(&path, &["switch", "main"]).await;
+    success(&path, &["merge", "--no-ff", "-m", "merge", "feature"]).await;
+    pushed("merge", "heads/main", "main").await;
+    assert!(leaves.iter().all(|(_, bytes)| *bytes < SMALL), "{leaves:?}");
+    assert_closures(&repo, &path).await;
+
+    // A checkpoint folds these closures, and later branches build on it.
+    checkpoint(&repo).await;
+    success(&path, &["switch", "-c", "later", &tips[3]]).await;
+    commit(&path, "later").await;
+    push("later").await;
+    assert_closures(&repo, &path).await;
+    let clone = fleet.local.path().join("clone");
+    let args = ["clone", "--mirror", &remote, clone.to_str().unwrap()];
+    success(&path, &args).await;
+    success(&clone, &["fsck", "--strict"]).await;
+    drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_branch_follows_the_branch_that_it_builds_on() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    commit(&path, "second").await;
+    success(&path, &["push", &remote, "main"]).await;
+    let other = fleet.local.path().join("other");
+    success(&path, &["clone", &remote, other.to_str().unwrap()]).await;
+    // A quick push starts over while `main` waits for it, a slow one without `main`.
+    for (round, delay) in [0, 700].into_iter().enumerate() {
+        let branch = format!("feature-{round}");
+        success(&path, &["switch", "-c", &branch]).await;
+        let feature = commit(&path, &branch).await;
+        // The push builds on the tip of `main`, and then cannot enter the log.
+        let held = repo.push_log.hold(&format!("refs/heads/{branch}")).await;
+        let args = ["push", &remote, &branch];
+        let push = success(&path, &args);
+        let moved = async {
+            // This guard holds the other one.
+            while Arc::strong_count(tokio::sync::OwnedRwLockWriteGuard::rwlock(&held)) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let next = commit(&other, &format!("main-{round}")).await;
+            success(&other, &["push", &remote, "main"]).await;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            drop(held);
+            next
+        };
+        let (_, main) = tokio::join!(push, moved);
+        let tip = async |branch: &str| remote_tip(&path, &host, branch).await;
+        assert_eq!(tip("refs/heads/main").await, main);
+        assert_eq!(tip(&format!("refs/heads/{branch}")).await, feature);
+        success(&path, &["fetch", &remote, "main"]).await;
+        assert_closures(&repo, &path).await;
+        // The next round builds on the tip that `main` has by now.
+        success(&path, &["reset", "--hard", "FETCH_HEAD"]).await;
+    }
+    repo.push_log.flushed().await;
+    let clone = fleet.local.path().join("clone");
+    success(&path, &["clone", &remote, clone.to_str().unwrap()]).await;
+    success(&clone, &["fsck", "--strict"]).await;
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_owner_installs_branches_whose_base_moved_or_went_away() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let first = fleet.start("lost-owner", &requests).await;
+    let (repo, path) = fleet.repository(&first).await;
+    let remote = url(&first);
+    let push = async |refspecs: &[&str]| {
+        let args = [&["push", remote.as_str()], refspecs].concat();
+        success(&path, &args).await
+    };
+    commit(&path, "second").await;
+    push(&["main"]).await;
+    requests.hold(LEAVES);
+    // `feature` builds on `main`, which moves on before the origin has either.
+    success(&path, &["switch", "-c", "feature"]).await;
+    commit(&path, "feature").await;
+    push(&["feature"]).await;
+    success(&path, &["switch", "main"]).await;
+    let main = commit(&path, "third").await;
+    push(&["main"]).await;
+    // A rename builds on the branch that it deletes, and `topic` on the new name.
+    push(&["feature:refs/heads/renamed", ":refs/heads/feature"]).await;
+    success(&path, &["switch", "-c", "topic", "feature"]).await;
+    let topic = commit(&path, "topic").await;
+    push(&["topic"]).await;
+    push(&[":refs/heads/renamed"]).await;
+
+    let other = requests.peer();
+    let second = fleet.start("next-owner", &other).await;
+    first.stop(ShutdownMode::Handoff).await;
+    // Recovery finishes before this read, so the origin alone proves the pushes.
+    assert_eq!(remote_tip(&path, &second, "refs/heads/topic").await, topic);
+    let server = second.server.as_ref().unwrap();
+    let repo = server.repositories.by_id(repo.id).unwrap();
+    let refs = [("refs/heads/main", main), ("refs/heads/topic", topic)];
+    let refs = BTreeMap::from(refs.map(|(name, oid)| (name.to_owned(), oid)));
+    assert_eq!(other.refs(&repo).await, refs);
+    assert_closures(&repo, &path).await;
+    let clone = fleet.local.path().join("clone");
+    let args = ["clone", "--mirror", &url(&second), clone.to_str().unwrap()];
+    success(&path, &args).await;
+    success(&clone, &["fsck", "--strict"]).await;
+    requests.release();
+    second.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branches_from_a_busy_branch_keep_their_exact_history() {
+    const WRITERS: usize = 4;
+    const ROUNDS: usize = 5;
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    allow_force_pushes(&host, &repo).await;
+    commit(&path, "second").await;
+    success(&path, &["push", &remote, "main"]).await;
+    let writer = async |index: usize| {
+        let clone = fleet.local.path().join(format!("writer-{index}"));
+        success(&path, &["clone", &remote, clone.to_str().unwrap()]).await;
+        for round in 0..ROUNDS {
+            if index == 0 {
+                // Everyone else builds on a branch that keeps moving.
+                for part in 0..3 {
+                    commit(&clone, &format!("main-{round}-{part}")).await;
+                    success(&clone, &["push", &remote, "main"]).await;
+                }
+                continue;
+            }
+            success(&clone, &["fetch", &remote, "main"]).await;
+            success(&clone, &["switch", "--detach", "FETCH_HEAD"]).await;
+            let branch = format!("HEAD:refs/heads/writer-{index}-{round}");
+            commit(&clone, &format!("writer-{index}-{round}")).await;
+            success(&clone, &["push", &remote, &branch]).await;
+            success(&clone, &["commit", "--amend", "-m", "amended"]).await;
+            success(&clone, &["push", &remote, &format!("+{branch}")]).await;
+        }
+    };
+    let follower = async {
+        let clone = fleet.local.path().join("follower");
+        success(&path, &["clone", &remote, clone.to_str().unwrap()]).await;
+        for _ in 0..4 * ROUNDS {
+            // Git refuses a pack that leaves out what the client lacks.
+            success(&clone, &["fetch", "origin"]).await;
+        }
+        success(&clone, &["fsck", "--strict"]).await;
+    };
+    let writers = futures_util::future::join_all((0..WRITERS).map(writer));
+    futures_util::future::join(writers, follower).await;
+    let mirror = fleet.local.path().join("mirror");
+    let args = ["clone", "--mirror", &remote, mirror.to_str().unwrap()];
+    success(&path, &args).await;
+    success(&mirror, &["fsck", "--strict"]).await;
+    assert_closures(&repo, &mirror).await;
+    let shown = success(&path, &["ls-remote", "--heads", &remote]).await;
+    assert_eq!(shown.lines().count(), 1 + (WRITERS - 1) * ROUNDS);
+    // The origin alone has the same refs and histories.
+    repo.push_log.flushed().await;
+    let origin = repo.push_log.capture().unwrap().unwrap();
+    assert_eq!(
+        &requests.refs(&repo).await,
+        origin.ref_view().unwrap().refs()
+    );
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+/// Git lists refs and asks for their values in two requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_gets_what_it_listed_just_before_a_push_replaced_it() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    allow_force_pushes(&host, &repo).await;
+    // The log leaves pushes of more refs to the direct path.
+    let names = (0..=git_log::MAX_REFS).map(|number| format!("refs/heads/many-{number}"));
+    let names = names.collect::<Vec<_>>();
+    let mut listed = Vec::new();
+    for branch in ["amended", "deleted", "many"] {
+        success(&path, &["switch", "--create", branch, "main"]).await;
+        listed.push(commit(&path, branch).await);
+        success(&path, &["push", &remote, branch]).await;
+    }
+    let created = names.iter().map(|name| format!("many:{name}"));
+    push(&path, &remote, created.chain([":many".to_owned()])).await;
+
+    success(&path, &["switch", "amended"]).await;
+    success(&path, &["commit", "--amend", "-m", "again"]).await;
+    success(&path, &["push", "--force", &remote, "amended"]).await;
+    success(&path, &["push", &remote, ":deleted"]).await;
+    push(&path, &remote, names.iter().map(|name| format!(":{name}"))).await;
+    for depth in ["--depth=1", "--depth=2147483647"] {
+        let client = fleet.local.path().join(depth);
+        success(&path, &["init", client.to_str().unwrap()]).await;
+        let mut fetch = vec!["fetch", depth, &remote];
+        fetch.extend(listed.iter().map(String::as_str));
+        success(&client, &fetch).await;
+        success(&client, &["fsck", "--strict"]).await;
+    }
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_gets_what_it_listed_while_a_large_push_waited() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (_, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    success(&path, &["switch", "--create", "old"]).await;
+    let old = commit(&path, "old").await;
+    // The log leaves pushes of more refs to the direct path.
+    let update = |tip: &str, topic: &str| {
+        let refs = (0..=git_log::MAX_REFS).map(|number| format!("refs/heads/{topic}-{number}"));
+        let updates = refs.map(|name| format!("{tip}:{name}"));
+        push(&path, &remote, updates.collect::<Vec<_>>())
+    };
+    update("old", "old").await;
+    success(&path, &["switch", "main"]).await;
+    let next = commit(&path, "next").await;
+
+    requests.take();
+    requests.hold(LEAVES);
+    let deletion = async {
+        requests.arrival("PUT", LEAVES).await;
+        let released = async {
+            // By now the deletion waits for the other push to end.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            requests.release();
+        };
+        tokio::join!(update("", "old"), released);
+    };
+    tokio::join!(update("main", "next"), deletion);
+    // A client can have listed both right before the deletion.
+    let client = fleet.local.path().join("client");
+    success(&path, &["init", client.to_str().unwrap()]).await;
+    success(&client, &["fetch", &remote, &old, &next]).await;
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_reader_keeps_its_leaves_when_the_view_moves_to_the_origin() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let server = host.server.as_ref().unwrap();
+    requests.hold(LEAVES);
+    commit(&path, "second").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    requests.arrival("PUT", LEAVES).await;
+    // These share a run, so the origin never gets them under their own paths.
+    for text in ["third", "fourth"] {
+        commit(&path, text).await;
+        success(&path, &["push", &url(&host), "main"]).await;
+    }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let opened = repo.open_capsule_repository(server, server.options, &cancel);
+    let (_, repository) = opened.await.unwrap();
+    let leaves = || {
+        let capture = repo.push_log.capture().unwrap().unwrap();
+        capture.layout().store().pending_objects().cloned().unwrap()
+    };
+    let before = leaves();
+    requests.release();
+    checkpoint(&repo).await;
+    assert_ne!(leaves(), before);
+
+    let blob = success(&path, &["rev-parse", "HEAD:third"]).await;
+    let blob = gix_hash::ObjectId::from_hex(blob.as_bytes()).unwrap();
+    let operation = repository.operation(OperationKind::Repository, &cancel);
+    let operation = operation.await.unwrap();
+    let object = operation.read_object(blob).await;
+    let object = operation.finish(object).await.unwrap();
+    assert_eq!(&object.data[..], b"third");
+    let clone = fleet.local.path().join("clone");
+    success(&path, &["clone", &url(&host), clone.to_str().unwrap()]).await;
+    success(&clone, &["fsck", "--strict"]).await;
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+/// The Cell holds back every answer, also to a read, until all of its earlier
+/// commits are durable. Each further request would wait for the pushes before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steady_push_asks_its_cells_only_what_it_cannot_know() {
+    let fleet = Fleet::with_options(HostOptions {
+        recent: Some(Duration::from_secs(60)),
+        ..HostOptions::default()
+    });
+    let requests = Arc::new(Requests::default());
+    let owner = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&owner).await;
+    let ingress = fleet.start("ingress", &requests.peer()).await;
+    let maintenance = pause_maintenance(&owner, &repo).await;
+    commit(&path, "second").await;
+    success(&path, &["push", &url(&ingress), "main"]).await;
+    commit(&path, "third").await;
+    let cells = [&owner, &ingress].map(|host| host.server.as_ref().unwrap().cells().unwrap());
+    let before = cells.each_ref().map(|cells| cells.sent().len());
+    success(&path, &["push", &url(&ingress), "main"]).await;
+    let operations = |node: usize, target: fn(&Address) -> bool| {
+        let sent = cells[node].sent().split_off(before[node]);
+        let sent = sent.iter().filter(|sent| target(&sent.target));
+        sent.map(|sent| sent.operation).collect::<Vec<_>>()
+    };
+    // The owner proves itself to a client that lists the refs. The push needs no
+    // other proof than its commit.
+    let is_repository = |target: &Address| matches!(target, Address::Repository(_));
+    assert_eq!(operations(0, is_repository), [REPOSITORY_OWNER, APPEND]);
+    assert_eq!(operations(1, is_repository), [0; 0]);
+    // Each HTTP request checks that the name still belongs to the repository. It
+    // reads the names themselves only after one of them changed.
+    let is_name = |target: &Address| matches!(target, Address::Catalog(Partition::Names(_)));
+    assert_eq!(operations(0, is_name), [NAMES; 2]);
+    assert_eq!(operations(1, is_name), [NAMES; 2]);
+    drop(maintenance);
+    ingress.stop(ShutdownMode::Preserve).await;
+    owner.stop(ShutdownMode::Preserve).await;
+}
+
+/// Send one Git request without the discovery that precedes it.
+async fn post(host: &Host, service: &str, body: String) -> reqwest::Response {
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = http
+        .post(format!("{}/{service}", url(host)))
+        .header("content-type", format!("application/x-{service}-request"))
+        .header("git-protocol", "version=2")
+        .body(body);
+    request.send().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_the_last_owner_refuses_reaches_the_current_one() {
+    let fleet = Fleet::with_options(HostOptions {
+        open_cells: Some(8),
+        recent: Some(Duration::from_secs(60)),
+        ..HostOptions::default()
+    });
+    let requests = Arc::new(Requests::default());
+    let owner = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&owner).await;
+    let ingress = fleet.start("ingress", &requests.peer()).await;
+    let first = success(&path, &["rev-parse", "HEAD"]).await;
+    assert_eq!(remote_tip(&path, &ingress, "refs/heads/main").await, first);
+
+    fleet.crowd_out(&owner, repo.id).await;
+    let before = owner.owner_requests.load(Ordering::Relaxed);
+    let command = "0014command=ls-refs\n00010000".to_owned();
+    let refs = post(&ingress, "git-upload-pack", command).await;
+    let (status, refs) = (refs.status(), refs.text().await.unwrap());
+    assert!(refs.contains(&first), "{status}: {refs}");
+    // The ingress sent the same body twice.
+    let sent = owner.owner_requests.load(Ordering::Relaxed) - before;
+    assert_eq!(sent, 2);
+
+    fleet.crowd_out(&owner, repo.id).await;
+    let second = commit(&path, "second").await;
+    success(&path, &["push", &url(&ingress), "main"]).await;
+    assert_eq!(remote_tip(&path, &ingress, "refs/heads/main").await, second);
+    ingress.stop(ShutdownMode::Preserve).await;
+    owner.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_lost_a_repository_refuses_no_push_to_it() {
+    let fleet = Fleet::with_options(HostOptions {
+        open_cells: Some(8),
+        recent: Some(Duration::from_secs(60)),
+        ..HostOptions::default()
+    });
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let tip = commit(&path, "second").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    // This branch does not exist, so its owner refuses to delete it.
+    let command = format!("{tip} {} refs/heads/topic\0report-status", "0".repeat(40));
+    let command = format!("{:04x}{command}0000", command.len() + 4);
+    let delete = async || {
+        let reply = post(&host, "git-receive-pack", command.clone()).await;
+        (reply.status().as_u16(), reply.text().await.unwrap())
+    };
+    let refused = delete().await;
+    assert!(refused.1.contains("ng refs/heads/topic"), "{refused:?}");
+
+    fleet.crowd_out(&host, repo.id).await;
+    // Another owner could have the branch by now.
+    let lost = delete().await;
+    assert_eq!(lost.0, 503, "{lost:?}");
+    assert_eq!(delete().await, refused);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_that_arrive_together_share_one_append() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    commit(&path, "second").await;
+    success(&path, &["push", &remote, "main"]).await;
+    let server = host.server.as_ref().unwrap();
+    let count = server.receive_admission.local_capacity();
+    let mut tips = BTreeMap::new();
+    for number in 0..count {
+        let branch = format!("topic-{number}");
+        success(&path, &["switch", "--create", &branch, "main"]).await;
+        let tip = commit(&path, &branch).await;
+        tips.insert(format!("refs/heads/{branch}"), tip);
+    }
+
+    let cells = server.cells().unwrap();
+    let before = cells.sent().len();
+    let pushes = tips.keys().map(async |name| {
+        success(&path, &["push", &remote, name]).await;
+    });
+    let ready = std::future::ready(());
+    tokio::join!(repo.push_log.gather(count, ready), join_all(pushes));
+    let sent = cells.sent().split_off(before);
+    let appends = sent
+        .iter()
+        .filter(|sent| sent.target == Address::Repository(repo.id) && sent.operation == APPEND);
+    assert_eq!(appends.count(), 1);
+
+    assert_closures(&repo, &path).await;
+    for (name, tip) in &tips {
+        assert_eq!(remote_tip(&path, &host, name).await, *tip);
+        wait_for_origin(&requests, &repo, name, tip).await;
+    }
     host.stop(ShutdownMode::Preserve).await;
 }
 
@@ -723,9 +1559,9 @@ async fn frequent_fetches_find_refs_without_the_origin() {
     let (repo, path) = fleet.repository(&host).await;
     let tip = success(&path, &["rev-parse", "HEAD"]).await;
     // The first branch of an empty repository was published directly.
-    assert!(repo.push_log.capture().is_none());
+    assert!(!repo.push_log.is_open());
     let deadline = Instant::now() + Duration::from_secs(20);
-    while repo.push_log.capture().is_none() {
+    while !repo.push_log.is_open() {
         assert!(Instant::now() < deadline, "reads never opened the log");
         assert_eq!(remote_tip(&path, &host, "refs/heads/main").await, tip);
     }
@@ -737,6 +1573,42 @@ async fn frequent_fetches_find_refs_without_the_origin() {
     cloned.expect("a clone waited for refs from the origin");
     assert_eq!(success(&clone, &["rev-parse", "HEAD"]).await, tip);
     requests.release();
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+/// The owner's open view holds the leaves and closures that such a fetch needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_of_new_commits_needs_nothing_from_the_origin() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    let remote = url(&host);
+    commit(&path, "second").await;
+    success(&path, &["push", &remote, "main"]).await;
+    let clone = fleet.local.path().join("clone");
+    success(&path, &["clone", &remote, clone.to_str().unwrap()]).await;
+    let third = commit(&path, "third").await;
+    success(&path, &["push", &remote, "main"]).await;
+    // Someone starts a branch from an older commit.
+    success(&path, &["switch", "--create", "topic", "HEAD~1"]).await;
+    let topic = commit(&path, "topic").await;
+    success(&path, &["push", &remote, "topic"]).await;
+    // The client's own commit is unknown to the server.
+    commit(&clone, "local").await;
+
+    requests.hold(REPOSITORY);
+    requests.hold_reads(REPOSITORY);
+    let fetched = success(&clone, &["fetch", "origin"]);
+    let fetched = tokio::time::timeout(Duration::from_secs(20), fetched).await;
+    fetched.expect("a fetch waited for the origin");
+    for (branch, tip) in [("origin/main", third), ("origin/topic", topic)] {
+        assert_eq!(success(&clone, &["rev-parse", branch]).await, tip);
+    }
+    success(&clone, &["fsck", "--strict"]).await;
+    requests.release();
+    drop(maintenance);
     host.stop(ShutdownMode::Preserve).await;
 }
 
@@ -903,9 +1775,9 @@ async fn a_node_that_lost_a_repository_drops_its_live_view() {
     success(&path, &["push", &url(&host), "main"]).await;
     let proof = host.cells.client.repository_owner(repo.id).await.unwrap();
     repo.push_log.leave(proof.epoch).await.unwrap();
-    assert!(repo.push_log.capture().is_some());
+    assert!(repo.push_log.is_open());
     repo.push_log.leave(proof.epoch + 1).await.unwrap();
-    assert!(repo.push_log.capture().is_none());
+    assert!(!repo.push_log.is_open());
     host.stop(ShutdownMode::Preserve).await;
 }
 
@@ -1063,6 +1935,28 @@ async fn a_fork_replaces_its_pull_request_branch_away_from_the_upstream_owner() 
     assert_eq!(updated["commit"], refs.split_whitespace().next().unwrap());
     host.stop(ShutdownMode::Preserve).await;
     upstream.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_alone_keep_no_pushes_in_memory() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    commit(&path, "second").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    let leaves = || {
+        let capture = repo.push_log.capture().unwrap()?;
+        capture.layout().store().pending_objects().cloned()
+    };
+    let pushed = leaves().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while leaves().is_none_or(|leaves| leaves == pushed) {
+        assert!(Instant::now() < deadline);
+        success(&path, &["ls-remote", &url(&host)]).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    host.stop(ShutdownMode::Preserve).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

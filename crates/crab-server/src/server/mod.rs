@@ -4,8 +4,12 @@ use crate::{
     Config, Result,
     auth::Authentication,
     catalog::CatalogStore,
+    git::{clones::Clones, receive::push_log::LeafMemory},
     git_import,
-    repository::{Repository, catalog::RepositorySet},
+    repository::{
+        Repository,
+        catalog::{RepositoryIndex, RepositorySet},
+    },
     transfer_admission::{ProjectionAdmission, TransferAdmission},
 };
 use axum::serve::ListenerExt as _;
@@ -44,6 +48,10 @@ const DATASET_REQUEST_CAPACITY: usize = DATASET_READ_CAPACITY + 32;
 const APP_ADMISSION_CAPACITY: usize = 8;
 const MAINTENANCE_ADMISSION_CAPACITY: usize = 2;
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(110);
+/// How long a start waits for Cells whose owner ended without handing them over. Other
+/// nodes take them once its lease has expired and its log is recovered.
+const TAKEOVER_PATIENCE: Duration =
+    Duration::from_secs(3 * crate::cells::runtime::SERVING_LEASE.as_secs());
 /// Catalog pages that one background pass may search for repositories of this node.
 const OWNER_PAGES: usize = 4;
 const OWNER_LOOKUPS: usize = 8;
@@ -100,10 +108,12 @@ pub(crate) struct Server {
     pub(crate) git_bodies: Semaphore,
     pub(crate) transfer_admission: TransferAdmission,
     pub(crate) receive_admission: TransferAdmission,
+    pub(crate) leaf_memory: LeafMemory,
     pub(crate) dataset_projections: ProjectionAdmission,
     /// Memory budget for buffered Hub writes and package registry uploads.
     pub(crate) hub_writes: crate::huggingface::WriteAdmission,
     pub(crate) local_staging: crate::local_disk::LocalStaging,
+    pub(crate) clones: Arc<Clones>,
     #[cfg(feature = "provider-cdn")]
     pub(crate) lfs_read_cache: Option<crab_cache_store::lfs::LfsPayloadCache>,
     pub(crate) content_retention: crab_coordination::read_retention_runtime::ReadRetentionSession,
@@ -143,12 +153,15 @@ impl Server {
         transfers: usize,
     ) -> Self {
         let metrics = crate::metrics::Metrics::new().unwrap();
-        let runtime = RemoteGitRuntime::new(Default::default(), Arc::new(metrics.clone())).unwrap();
         let package_storage = Some(crate::packages::PackageStorageRoot::new(
             store.clone(),
             "test".into(),
         ));
-        let local_staging = crate::local_disk::LocalStaging::for_test();
+        let clones = Arc::new(Clones::default());
+        let local_staging = crate::local_disk::LocalStaging::for_test().with_clones(&clones);
+        let runtime = RemoteGitRuntime::new(Default::default(), Arc::new(metrics.clone()))
+            .unwrap()
+            .with_pack_space(Arc::new(local_staging.clone()));
         let iceberg =
             crate::iceberg::State::new(local_staging.test_cache_root(), &capacity::for_test());
         #[cfg(feature = "provider-cdn")]
@@ -186,7 +199,9 @@ impl Server {
             git_bodies: Semaphore::new(transfers),
             transfer_admission: TransferAdmission::new(transfers),
             receive_admission: TransferAdmission::new(transfers),
+            leaf_memory: LeafMemory::new(capacity::for_test().leaf_memory_bytes()),
             local_staging,
+            clones,
             #[cfg(feature = "provider-cdn")]
             lfs_read_cache,
             content_retention: Default::default(),
@@ -265,7 +280,9 @@ impl Server {
         if routing.is_local(&proof) {
             return Ok(());
         }
-        routing.flush(&proof.node, repo.id).await
+        routing.flush(&proof.node, repo.id).await?;
+        repo.push_log.caught_up(proof.epoch);
+        Ok(())
     }
 
     /// Next repositories of a background pass that this node owns.
@@ -614,6 +631,7 @@ pub async fn serve(config: Config) -> Result<()> {
         .data_dir
         .join("sessions")
         .join(Uuid::now_v7().to_string());
+    let clones = Arc::new(Clones::default());
     let local_staging = crate::local_disk::LocalStaging::new_with_restart_inventory(
         session_dir.join("transfers"),
         budget.local_disk(),
@@ -623,7 +641,8 @@ pub async fn serve(config: Config) -> Result<()> {
     )
     .map_err(|source| crate::Error::LocalStaging {
         source: Box::new(source),
-    })?;
+    })?
+    .with_clones(&clones);
     if let Some((bytes, sessions)) = local_staging.restart_inventory_usage() {
         tracing::info!(
             retained_bytes = bytes,
@@ -632,12 +651,7 @@ pub async fn serve(config: Config) -> Result<()> {
         );
     }
     let options = RepositoryOptions::new(
-        ObjectLimits {
-            max_packed_entry_bytes: MAX_BLOB_BYTES,
-            max_inflated_entry_bytes: MAX_BLOB_BYTES,
-            max_object_bytes: MAX_BLOB_BYTES,
-            ..Default::default()
-        },
+        ObjectLimits::for_objects_of(MAX_BLOB_BYTES),
         OperationLimits {
             max_duration: Duration::from_secs(5 * 60),
             max_logical_objects: 5_000_000,
@@ -660,10 +674,10 @@ pub async fn serve(config: Config) -> Result<()> {
         None => None,
     };
     let metrics = crate::metrics::Metrics::new()?;
-    let runtime = Arc::new(RemoteGitRuntime::new(
-        capacity.read_runtime(),
-        Arc::new(metrics.clone()),
-    )?);
+    let runtime = Arc::new(
+        RemoteGitRuntime::new(capacity.read_runtime(), Arc::new(metrics.clone()))?
+            .with_pack_space(Arc::new(local_staging.clone())),
+    );
     let tls = crate::peer::tls::LoadedPeerTls::load(&config.cells)?;
     let node_name = config.cell_node_name();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
@@ -689,6 +703,18 @@ pub async fn serve(config: Config) -> Result<()> {
         management_shutdown.clone(),
     )?;
     let transport = crate::peer::PeerTransport::start(&tls).await?;
+    // Other nodes need this one before it is open, see `while_opening`.
+    let management_open = Arc::new(tokio::sync::SetOnce::new());
+    let management = crate::peer::while_opening(incoming.clone(), management_open.clone());
+    let stopped = management_shutdown.clone();
+    let mut management_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(
+            tls.listener(management_listener),
+            management.into_make_service_with_connect_info::<crate::peer::tls::PeerTlsIdentity>(),
+        )
+        .with_graceful_shutdown(stopped.cancelled_owned())
+        .await
+    }));
     let started = crate::cells::runtime::start(
         &config,
         public_address,
@@ -707,13 +733,7 @@ pub async fn serve(config: Config) -> Result<()> {
         }
     };
     let catalog = CatalogStore::with_cells(root, started.client.clone());
-    let repositories = async {
-        catalog.flush_membership_audit().await?;
-        let (document, _) = catalog.load().await?;
-        crate::repository::catalog::materialize(&catalog, document).await
-    }
-    .await;
-    let repositories = match repositories {
+    let repositories = match load_repositories(&catalog).await {
         Ok(repositories) => repositories,
         Err(error) => {
             let stopped = started
@@ -796,9 +816,11 @@ pub async fn serve(config: Config) -> Result<()> {
         git_bodies: Semaphore::new(transfers),
         transfer_admission: TransferAdmission::new(transfers),
         receive_admission: TransferAdmission::new(transfers),
+        leaf_memory: LeafMemory::new(capacity.leaf_memory_bytes()),
         dataset_projections,
         hub_writes: crate::huggingface::WriteAdmission::new(capacity.hub_write_budget_mib()),
         local_staging,
+        clones,
         #[cfg(feature = "provider-cdn")]
         lfs_read_cache,
         content_retention: Default::default(),
@@ -842,15 +864,9 @@ pub async fn serve(config: Config) -> Result<()> {
         huggingface_app.clone(),
     ));
     let management = management.merge(crate::iceberg::scheduler::router(server.clone()));
-    let stopped = management_shutdown.clone();
-    let mut management_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        axum::serve(
-            tls.listener(management_listener),
-            management.into_make_service_with_connect_info::<crate::peer::tls::PeerTlsIdentity>(),
-        )
-        .with_graceful_shutdown(stopped.cancelled_owned())
-        .await
-    }));
+    management_open
+        .set(management)
+        .map_err(|_| crate::Error::Config("management listener was opened twice"))?;
     // The hosted gateway owns its listeners, limits, and drain. This
     // lifecycle starts it, stops when it fails, and awaits its drain.
     let mut s3_gateway = s3_gateway.map(|gateway| {
@@ -885,8 +901,7 @@ pub async fn serve(config: Config) -> Result<()> {
                 .iter()
                 .map(|repository| repository.id)
                 .collect(),
-            // Another stopped node may own some of them until its lease expires.
-            crate::cells::runtime::SERVING_LEASE * 3,
+            TAKEOVER_PATIENCE,
         );
         let shutdown = shutdown_signal();
         tokio::pin!(recovery, shutdown);
@@ -1144,6 +1159,27 @@ pub async fn serve(config: Config) -> Result<()> {
         .await
         .map_err(|_| crate::Error::ShutdownTimeout)?;
     primary.and(cleaned)
+}
+
+/// Read the repositories, and wait for the catalog if its owner has just ended.
+async fn load_repositories(catalog: &CatalogStore) -> Result<RepositoryIndex> {
+    let read = async || {
+        catalog.flush_membership_audit().await?;
+        let (document, _) = catalog.load().await?;
+        crate::repository::catalog::materialize(catalog, document).await
+    };
+    let deadline = tokio::time::Instant::now() + TAKEOVER_PATIENCE;
+    loop {
+        match read().await {
+            Err(crate::Error::Catalog(crate::catalog::CatalogError::Cell(
+                crate::cells::Error::Unavailable,
+            ))) if tokio::time::Instant::now() < deadline => {
+                tracing::info!("the repository catalog has no reachable owner yet");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            repositories => return repositories,
+        }
+    }
 }
 
 /// A hosted listener task's completion, or never while it is not running.

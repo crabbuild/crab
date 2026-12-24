@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{ConnectInfo, Path, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
@@ -21,6 +21,7 @@ use crate::{
     cells::{
         CellClient,
         application::{OwnerNode, OwnerProof},
+        runtime::SERVING_LEASE,
     },
     peer::tls::PeerTlsIdentity,
     repository::Repository,
@@ -30,12 +31,24 @@ use crate::{
 const PATH: &str = "/internal/repository-owner";
 const ROUTE: &str = "x-crab-peer-repository";
 const TARGET: &str = "x-crab-peer-target";
+/// Marks the reply of a peer that did not start the request, because it cannot prove
+/// that it owns the repository.
+const REFUSED: &str = "x-crab-peer-refused";
 /// How long a peer may take to confirm that it still owns a repository.
 const ASK_BUDGET: Duration = Duration::from_secs(1);
 /// How long a peer may take to install the pushes that it accepted.
 const FLUSH_BUDGET: Duration = Duration::from_secs(30);
 /// Owners to remember before starting over.
-const KNOWN_PEERS: usize = 16 * 1024;
+const KNOWN_OWNERS: usize = 16 * 1024;
+/// How long an owner's last answer makes another lookup unnecessary. Nothing rests on
+/// it alone: the owner checks each request on arrival, or each push when it commits.
+pub(crate) const RECENT: Duration = Duration::from_millis(250);
+/// Largest body to keep, so that another owner can get the whole request.
+const MAX_KEPT_BODY: usize = 64 * 1024;
+/// How long a client may take to send such a body.
+const BODY_BUDGET: Duration = Duration::from_secs(60);
+/// How long to wait for a reply before checking that its peer still runs.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -62,11 +75,31 @@ pub(crate) fn is_forwarded(request: &Request) -> bool {
 pub(crate) struct Admission {
     repository: Uuid,
     proof: OwnerProof,
+    /// Whether the repository's Cell gave this proof to this request.
+    confirmed: bool,
 }
 
 impl Admission {
     pub(crate) fn new(repository: Uuid, proof: OwnerProof) -> Self {
-        Self { repository, proof }
+        Self {
+            repository,
+            proof,
+            confirmed: true,
+        }
+    }
+
+    /// Check the proof unless it was made for this request.
+    pub(crate) async fn confirm(&self, server: &Server) -> crate::cells::Result<()> {
+        if self.confirmed {
+            return Ok(());
+        }
+        let owner = self.verify(server).await;
+        if owner.is_err()
+            && let Some(routing) = &server.owner_routing
+        {
+            routing.known().remove(&self.repository);
+        }
+        owner
     }
 
     pub(crate) fn epoch_for(&self, repository: Uuid) -> Option<u64> {
@@ -135,8 +168,15 @@ pub(crate) struct Routing {
     queries: QueryOwners,
     node: OwnerNode,
     client: reqwest::Client,
-    /// Peers that owned a repository when it was last requested here.
-    peers: Mutex<HashMap<Uuid, OwnerNode>>,
+    /// Owners of the repositories that were last requested here.
+    known: Mutex<HashMap<Uuid, Known>>,
+    recent: Duration,
+}
+
+struct Known {
+    proof: OwnerProof,
+    /// When the owner last answered.
+    at: Instant,
 }
 
 impl Routing {
@@ -145,8 +185,15 @@ impl Routing {
             node,
             client,
             queries: QueryOwners::default(),
-            peers: Mutex::default(),
+            known: Mutex::default(),
+            recent: RECENT,
         }
+    }
+
+    /// Use an owner's last answer for this long.
+    #[cfg(test)]
+    pub(crate) fn with_recent(self, recent: Duration) -> Self {
+        Self { recent, ..self }
     }
 
     pub(crate) fn is_local(&self, proof: &OwnerProof) -> bool {
@@ -163,28 +210,89 @@ impl Routing {
         client: &CellClient,
         repository: Uuid,
     ) -> crate::cells::Result<OwnerProof> {
-        let known = self.peers().get(&repository).cloned();
-        let confirmed = match known {
+        let known = self
+            .known()
+            .get(&repository)
+            .map(|known| known.proof.node.clone());
+        let confirmed = match known.filter(|node| *node != self.node) {
             Some(peer) => self.ask(&peer, repository).await,
             None => None,
         };
         let proof = match confirmed {
             Some(proof) => proof,
             None => {
-                self.peers().remove(&repository);
+                self.known().remove(&repository);
                 client.repository_owner(repository).await?
             }
         };
-        let mut peers = self.peers();
-        if self.is_local(&proof) {
-            peers.remove(&repository);
-        } else {
-            if peers.len() >= KNOWN_PEERS {
-                peers.clear();
-            }
-            peers.insert(repository, proof.node.clone());
-        }
+        self.remember(repository, proof.clone());
         Ok(proof)
+    }
+
+    pub(crate) fn remember(&self, repository: Uuid, proof: OwnerProof) {
+        let mut known = self.known();
+        if known.len() >= KNOWN_OWNERS {
+            known.clear();
+        }
+        let at = Instant::now();
+        known.insert(repository, Known { proof, at });
+    }
+
+    /// The owner, if it answered a moment ago.
+    fn recent(&self, repository: Uuid) -> Option<OwnerProof> {
+        let known = self.known();
+        let known = known.get(&repository)?;
+        (known.at.elapsed() < self.recent).then(|| known.proof.clone())
+    }
+
+    /// Send a request to an owner that did not confirm its proof for it. The request
+    /// comes back if that peer did not take it.
+    async fn send(&self, binding: Binding, request: Request) -> Result<Response, Request> {
+        let size = http_body::Body::size_hint(request.body()).exact();
+        if size.is_none_or(|size| size > MAX_KEPT_BODY as u64) {
+            return Err(request);
+        }
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, MAX_KEPT_BODY);
+        let Ok(Ok(body)) = tokio::time::timeout(BODY_BUDGET, body).await else {
+            return Ok(StatusCode::REQUEST_TIMEOUT.into_response());
+        };
+        let copy = || Request::from_parts(parts.clone(), Body::from(body.clone()));
+        let repository = binding.repository;
+        match forward(self, &binding, copy()).await {
+            Ok(Some(response)) => {
+                if let Some(known) = self.known().get_mut(&repository)
+                    && known.proof == binding.proof
+                {
+                    known.at = Instant::now();
+                }
+                return Ok(response);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%repository, %error, "Repository owner transport failed");
+                // The peer may have run the request, and only a read can run again.
+                if !is_read(&parts) {
+                    return Ok(unavailable());
+                }
+            }
+        }
+        self.known().remove(&repository);
+        Err(copy())
+    }
+
+    /// Wait until a peer answers nothing for `limit`. A request can take longer, so this
+    /// asks for something that needs no Cell.
+    async fn silence(&self, peer: &OwnerNode, limit: Duration) {
+        let url = format!("http://{}{PATH}", peer.advertise);
+        let mut heard = Instant::now();
+        while heard.elapsed() < limit {
+            tokio::time::sleep(PATIENCE).await;
+            let answer = self.client.head(&url).timeout(limit).send();
+            if answer.await.is_ok() {
+                heard = Instant::now();
+            }
+        }
     }
 
     /// Prove which node owns a repository, and drop any outdated live view of it here.
@@ -226,13 +334,25 @@ impl Routing {
         serde_json::from_slice(&answer.ok()?).ok()
     }
 
-    fn peers(&self) -> MutexGuard<'_, HashMap<Uuid, OwnerNode>> {
-        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    fn known(&self) -> MutexGuard<'_, HashMap<Uuid, Known>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 fn unreachable(source: impl std::error::Error + Send + Sync + 'static) -> crate::Error {
     crate::Error::RepositoryOwner(Box::new(source))
+}
+
+/// Whether a request can run twice.
+fn is_read(request: &Parts) -> bool {
+    let tail = crate::git::transport_tail(request.uri.path());
+    matches!(request.method, Method::GET | Method::HEAD)
+        || request.method == Method::POST && tail == Some("git-upload-pack")
+}
+
+fn is_push(request: &Request) -> bool {
+    let tail = crate::git::transport_tail(request.uri().path());
+    request.method() == Method::POST && tail == Some("git-receive-pack")
 }
 
 pub(crate) enum Dispatch {
@@ -246,7 +366,7 @@ pub(crate) async fn dispatch(
     repository: Option<Uuid>,
     surface: Surface,
 ) -> Dispatch {
-    let forwarded = request.extensions().get::<Forwarded>();
+    let forwarded = request.extensions().get::<Forwarded>().cloned();
     let Some(repo) = repository else {
         return if forwarded.is_some() {
             Dispatch::Response(StatusCode::NOT_FOUND.into_response())
@@ -261,18 +381,44 @@ pub(crate) async fn dispatch(
             Dispatch::Local(request)
         };
     };
-    if forwarded
-        .is_some_and(|forwarded| forwarded.0.repository != repo || forwarded.0.surface != surface)
-    {
+    let expected = forwarded.as_ref().map(|forwarded| &*forwarded.0);
+    if expected.is_some_and(|binding| binding.repository != repo || binding.surface != surface) {
         return Dispatch::Response(StatusCode::NOT_FOUND.into_response());
     }
     let Some(client) = server.cells() else {
         return Dispatch::Response(unavailable());
     };
+    let recent = routing.recent(repo);
+    if let Some(proof) = &recent
+        && expected.is_none()
+        && !routing.is_local(proof)
+    {
+        let binding = Binding {
+            repository: repo,
+            proof: proof.clone(),
+            surface,
+        };
+        request = match routing.send(binding, request).await {
+            Ok(response) => return Dispatch::Response(response),
+            Err(request) => request,
+        };
+    }
+    // The commit of a push proves the owner in the Cell. A push that fails asks then.
+    let assumed = recent.filter(|proof| {
+        routing.is_local(proof)
+            && expected.is_none_or(|binding| binding.proof == *proof)
+            && surface == Surface::Public
+            && is_push(&request)
+    });
+    let confirmed = assumed.is_none();
     let started = Instant::now();
-    let proof = if forwarded.is_some() {
+    let proof = if let Some(proof) = assumed {
+        Ok(proof)
+    } else if expected.is_some() {
         // Only this node's own Cell can prove that it is still the owner.
-        client.repository_owner(repo).await.map_err(Arc::new)
+        let proof = client.repository_owner(repo).await;
+        let proof = proof.inspect(|proof| routing.remember(repo, proof.clone()));
+        proof.map_err(Arc::new)
     } else if surface == Surface::Public && crate::iceberg::browser::is_query(&request) {
         let lookup = routing.owner(&client, repo);
         routing.queries.confirm(repo, lookup).await
@@ -283,22 +429,29 @@ pub(crate) async fn dispatch(
         Ok(proof) => proof,
         Err(error) => {
             tracing::warn!(repository = %repo, %error, "Repository owner could not be confirmed");
-            return Dispatch::Response(unavailable());
+            let response = if expected.is_some() {
+                refused()
+            } else {
+                unavailable()
+            };
+            return Dispatch::Response(response);
         }
     };
     let local = routing.is_local(&proof);
-    tracing::debug!(
-        repository = %repo,
-        local,
-        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-        "Repository owner confirmed"
-    );
-    if let Some(forwarded) = forwarded {
+    if confirmed {
+        tracing::debug!(
+            repository = %repo,
+            local,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "Repository owner confirmed"
+        );
+    }
+    if let Some(binding) = expected {
         // Every forwarded request re-enters the public boundary. Binding the
         // proof to this process and epoch prevents forwarding loops and stale
         // owners from starting a handler after a handoff.
-        if !local || forwarded.0.proof != proof {
-            return Dispatch::Response(unavailable());
+        if !local || binding.proof != proof {
+            return Dispatch::Response(refused());
         }
         tracing::debug!(
             event = "repository_owner_request",
@@ -317,9 +470,11 @@ pub(crate) async fn dispatch(
             tracing::warn!(repository = %repo, %error, "Accepted Git pushes are not installed yet");
             return Dispatch::Response(unavailable());
         }
-        request
-            .extensions_mut()
-            .insert(Arc::new(Admission::new(repo, proof)));
+        let admission = Admission {
+            confirmed,
+            ..Admission::new(repo, proof)
+        };
+        request.extensions_mut().insert(Arc::new(admission));
         return Dispatch::Local(request);
     }
     let binding = Binding {
@@ -327,14 +482,18 @@ pub(crate) async fn dispatch(
         proof,
         surface,
     };
-    Dispatch::Response(
-        forward(routing, binding, request)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(repository = %repo, %error, "Repository owner transport failed");
-                unavailable()
-            }),
-    )
+    let response = match forward(routing, &binding, request).await {
+        Ok(Some(response)) => response,
+        Ok(None) => {
+            tracing::warn!(repository = %repo, "Repository moved while its owner was asked");
+            unavailable()
+        }
+        Err(error) => {
+            tracing::warn!(repository = %repo, %error, "Repository owner transport failed");
+            unavailable()
+        }
+    };
+    Dispatch::Response(response)
 }
 
 fn unavailable() -> Response {
@@ -345,7 +504,21 @@ fn unavailable() -> Response {
         .into_response()
 }
 
-async fn forward(routing: &Routing, binding: Binding, request: Request) -> crate::Result<Response> {
+/// Answer a peer's request that this node did not start.
+fn refused() -> Response {
+    let mut response = unavailable();
+    let headers = response.headers_mut();
+    headers.insert(REFUSED, HeaderValue::from_static("1"));
+    response
+}
+
+/// Relay a request to the peer in its binding. Without a response, that peer did not
+/// start the request.
+async fn forward(
+    routing: &Routing,
+    binding: &Binding,
+    request: Request,
+) -> crate::Result<Option<Response>> {
     let (mut parts, body) = request.into_parts();
     let target = parts
         .uri
@@ -353,7 +526,7 @@ async fn forward(routing: &Routing, binding: Binding, request: Request) -> crate
         .map_or("/", |value| value.as_str());
     let target = HeaderValue::from_str(target)
         .map_err(|_| crate::Error::Config("repository request target cannot be forwarded"))?;
-    let token = serde_json::to_string(&binding)?;
+    let token = serde_json::to_string(binding)?;
     end_to_end(&mut parts.headers);
     let endpoint = format!("http://{}{PATH}", binding.proof.node.advertise);
     let mut request = routing
@@ -367,20 +540,32 @@ async fn forward(routing: &Routing, binding: Binding, request: Request) -> crate
     }
     // The body is streamed once. A transport error can occur after admission,
     // so retry belongs to the client and its operation-specific receipt.
-    let response = request
-        .send()
-        .await
-        .map_err(|source| crate::Error::PeerTls {
-            context: "repository owner HTTP dispatch",
-            source: Box::new(source.without_url()),
-        })?;
+    let lost = |source: Box<dyn std::error::Error + Send + Sync>| crate::Error::PeerTls {
+        context: "repository owner HTTP dispatch",
+        source,
+    };
+    let answer = tokio::select! {
+        answer = request.send() => answer,
+        // After that long, the peer has lost its lease and all repositories.
+        () = routing.silence(&binding.proof.node, SERVING_LEASE) => {
+            return Err(lost("the owner stopped answering".into()));
+        }
+    };
+    let response = match answer {
+        Ok(response) => response,
+        Err(error) if error.is_connect() => return Ok(None),
+        Err(error) => return Err(lost(Box::new(error.without_url()))),
+    };
     let mut headers = response.headers().clone();
+    if headers.contains_key(REFUSED) {
+        return Ok(None);
+    }
     end_to_end(&mut headers);
     let status = response.status();
     let mut response = Response::new(Body::from_stream(response.bytes_stream()));
     *response.headers_mut() = headers;
     *response.status_mut() = status;
-    Ok(response)
+    Ok(Some(response))
 }
 
 fn end_to_end(headers: &mut HeaderMap) {
@@ -561,6 +746,32 @@ mod tests {
         assert_eq!(other.unwrap().epoch, 2);
         assert_eq!(late.unwrap().epoch, 3);
         assert_eq!(probes.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn only_a_peer_that_answers_nothing_loses_its_requests() {
+        let node = |listener: &tokio::net::TcpListener| OwnerNode {
+            name: "peer".into(),
+            advertise: listener.local_addr().unwrap().to_string(),
+            generation: "one".into(),
+        };
+        let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+        let (busy, frozen) = (bind().await.unwrap(), bind().await.unwrap());
+        let (busy_node, frozen_node) = (node(&busy), node(&frozen));
+        let refuse = || async { StatusCode::BAD_REQUEST };
+        let answers = axum::serve(busy, Router::new().route(PATH, any(refuse)));
+        let answers = tokio::spawn(answers.into_future());
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let routing = Routing::new(busy_node.clone(), client);
+        let limit = Duration::from_millis(500);
+        let silence = async |node: &OwnerNode| {
+            let silence = routing.silence(node, limit);
+            tokio::time::timeout(PATIENCE * 3, silence).await.is_ok()
+        };
+        let (busy, frozen) = tokio::join!(silence(&busy_node), silence(&frozen_node));
+        assert_eq!((busy, frozen), (false, true));
+        answers.abort();
     }
 
     #[tokio::test(start_paused = true)]

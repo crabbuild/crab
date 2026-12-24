@@ -4,11 +4,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::cells::{
-    Result,
+    Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
 };
 
-const MAX_TRANSITIONS: usize = 128;
+/// Pushes of one ref that stay attributable.
+const MAX_TRANSITIONS: u64 = 128;
+/// Largest page that a Cell transaction lists.
+const PAGE: usize = 51;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct RefVersion {
@@ -51,26 +54,50 @@ pub(crate) struct Attribution {
     pub predecessors: BTreeMap<String, Option<String>>,
 }
 
+/// One push of one ref in a document of its own. A single list of them would
+/// make every push rewrite all earlier ones.
 #[derive(Deserialize, Serialize)]
 struct Transition {
+    epoch: String,
     transaction: String,
     previous: Option<String>,
     authority: Option<Authority>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    actor: Option<Actor>,
+    /// Hexadecimal [`Actor`].
+    actor: String,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Journal {
-    epoch: String,
-    transitions: Vec<Transition>,
-}
-
-fn key(reference: &str) -> String {
+fn prefix(reference: &str) -> String {
     format!(
-        "collaboration/v1/push-attribution/{}",
+        "collaboration/v1/push-attribution/{}/",
         blake3::hash(reference.as_bytes())
     )
+}
+
+fn sequence(prefix: &str, key: &str) -> Result<u64> {
+    key.strip_prefix(prefix)
+        .and_then(|sequence| sequence.parse().ok())
+        .ok_or(Error::Invalid("invalid push attribution key"))
+}
+
+/// Visit the retained pushes of a ref, newest first, until one gives the answer.
+fn find<T>(
+    context: &Transaction<'_>,
+    reference: &str,
+    mut visit: impl FnMut(Transition) -> Option<T>,
+) -> Result<Option<T>> {
+    let prefix = prefix(reference);
+    let mut before = None;
+    loop {
+        let page = context.documents::<Transition>(&prefix, before.as_deref(), PAGE)?;
+        let more = page.len() == PAGE;
+        before = page.last().map(|(key, _)| key.clone());
+        if let Some(found) = page.into_iter().find_map(|(_, link)| visit(link)) {
+            return Ok(Some(found));
+        }
+        if !more {
+            return Ok(None);
+        }
+    }
 }
 
 pub(crate) struct Record;
@@ -82,42 +109,32 @@ impl Mutation for Record {
     type Output = ();
 
     fn execute(context: &mut Transaction<'_>, input: Attribution) -> Result<MutationResult<()>> {
+        let RefVersion { epoch, transaction } = &input.publication;
         for (reference, previous) in input.predecessors {
-            let key = key(&reference);
-            let mut journal = context
-                .document::<Journal>(&key)?
-                .filter(|journal| journal.epoch == input.publication.epoch)
-                .unwrap_or_else(|| Journal {
-                    epoch: input.publication.epoch.clone(),
-                    transitions: Vec::new(),
-                });
-            // A repeated Cell command cannot rebind this Git attempt to a
-            // different predecessor or authorization.
-            if journal
-                .transitions
-                .iter()
-                .any(|link| link.transaction == input.publication.transaction)
-            {
-                continue;
-            }
-            journal.transitions.push(Transition {
-                transaction: input.publication.transaction.clone(),
+            let prefix = prefix(&reference);
+            let newest = context.documents::<Transition>(&prefix, None, 1)?.pop();
+            let next = match newest {
+                // Each attempt has its own transaction. A repeated command
+                // must not record one twice.
+                Some((_, link)) if link.transaction == *transaction => continue,
+                Some((key, _)) => sequence(&prefix, &key)?.saturating_add(1),
+                None => 0,
+            };
+            let link = Transition {
+                epoch: epoch.clone(),
+                transaction: transaction.clone(),
                 previous,
                 authority: input.authority,
-                actor: Some(input.actor),
-            });
-            if journal.transitions.len() > MAX_TRANSITIONS {
-                let previous = journal
-                    .transitions
-                    .last()
-                    .and_then(|link| link.previous.as_ref());
-                let first = &journal.transitions[0].transaction;
+                actor: blake3::Hash::from(input.actor).to_hex().to_string(),
+            };
+            context.put_document(&format!("{prefix}{next:020}"), &link)?;
+            for (key, old) in context.documents_after::<Transition>(&prefix, None, 2)? {
+                let expired = sequence(&prefix, &key)?.saturating_add(MAX_TRANSITIONS) <= next;
                 // Failed attempts must not evict the last proven publication.
-                journal
-                    .transitions
-                    .remove(usize::from(previous == Some(first)));
+                if expired && link.previous.as_ref() != Some(&old.transaction) {
+                    context.delete_document(&key)?;
+                }
             }
-            context.put_document(&key, &journal)?;
         }
         Ok(MutationResult::Success(()))
     }
@@ -138,16 +155,16 @@ impl Read for Latest {
     type Output = Option<Actor>;
 
     fn execute(context: &mut Transaction<'_>, input: LatestInput) -> Result<Self::Output> {
-        Ok(context
-            .document::<Journal>(&key(&input.reference))?
-            .filter(|journal| journal.epoch == input.visible.epoch)
-            .and_then(|journal| {
-                journal
-                    .transitions
-                    .into_iter()
-                    .find(|link| link.transaction == input.visible.transaction)
+        let RefVersion { epoch, transaction } = &input.visible;
+        let actor = find(context, &input.reference, |link| {
+            (link.transaction == *transaction && link.epoch == *epoch).then_some(link.actor)
+        })?;
+        actor
+            .map(|actor| match blake3::Hash::from_hex(&actor) {
+                Ok(actor) => Ok(*actor.as_bytes()),
+                Err(_) => Err(Error::Invalid("invalid push actor")),
             })
-            .and_then(|link| link.actor))
+            .transpose()
     }
 }
 
@@ -168,36 +185,30 @@ impl Read for Verify {
     type Output = bool;
 
     fn execute(context: &mut Transaction<'_>, input: VerifyInput) -> Result<bool> {
-        let Some(journal) =
-            context
-                .document::<Journal>(&key(&input.reference))?
-                .filter(|journal| {
-                    journal.epoch == input.visible.epoch && journal.epoch == input.previous.epoch
-                })
-        else {
+        if input.visible.epoch != input.previous.epoch {
             return Ok(false);
-        };
-        let links: BTreeMap<_, _> = journal
-            .transitions
-            .iter()
-            .map(|link| (link.transaction.as_str(), link))
-            .collect();
-        let mut visible = input.visible.transaction.as_str();
+        }
         // The live Git head proves the last transaction; each link captured
         // its committed predecessor under the same ref lease as publication.
-        for _ in 0..links.len() {
-            let Some(link) = links
-                .get(visible)
-                .filter(|link| link.authority == Some(input.authority))
-                .and_then(|link| link.previous.as_deref())
-            else {
-                return Ok(false);
-            };
-            visible = link;
-            if visible == input.previous.transaction {
-                return Ok(true);
+        // A predecessor is therefore always the older record.
+        let mut visible = input.visible.transaction;
+        let follows = find(context, &input.reference, |link| {
+            if link.transaction != visible || link.epoch != input.visible.epoch {
+                return None;
             }
-        }
-        Ok(false)
+            match link.previous {
+                Some(previous) if link.authority == Some(input.authority) => {
+                    let found = previous == input.previous.transaction;
+                    visible = previous;
+                    found.then_some(true)
+                }
+                _ => Some(false),
+            }
+        })?;
+        Ok(follows.unwrap_or(false))
     }
 }
+
+#[cfg(test)]
+#[path = "push_attribution_tests.rs"]
+mod tests;

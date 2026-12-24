@@ -179,7 +179,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let git_tail = crate::git::transport_tail(request.uri().path());
     let git_request = git_tail.is_some();
     let git_read = matches!(git_tail, Some("git-upload-pack" | "info/lfs/objects/batch"));
-    let git_push = git_tail == Some("git-receive-pack");
+    let git_push = git_tail == Some("git-receive-pack")
+        || (git_tail == Some("info/refs")
+            && request.uri().query() == Some("service=git-receive-pack"));
     let machine_request =
         crate::api::pipelines::machine_path(request.method(), request.uri().path())
             || crate::auth::scim::machine_path(request.uri().path())
@@ -407,7 +409,13 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                 let current = if principal.is_local() && server.billing.is_none() {
                     true
                 } else {
-                    match app::membership(&server, &principal, &repository).await {
+                    let current = if git_push {
+                        let access = app::push_membership(&server, &principal, &repository);
+                        access.await.map(|(current, _)| current)
+                    } else {
+                        app::membership(&server, &principal, &repository).await
+                    };
+                    match current {
                         Ok(current) => {
                             principal = current.principal;
                             true

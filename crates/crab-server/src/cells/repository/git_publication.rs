@@ -2,6 +2,7 @@ use crab_coordination::write_coordinator::CoordinatedCapsulePublication;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::git_log::Authority;
 use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
@@ -30,6 +31,7 @@ pub(crate) struct Admission {
     pub(crate) cleanup: Option<Cleanup>,
     pub(crate) protections: Option<super::BranchProtectionSettings>,
     pub(crate) rulesets: super::rulesets::Rulesets,
+    pub(crate) auto_merge: bool,
     pub(crate) recent: Vec<String>,
 }
 
@@ -49,6 +51,7 @@ impl Read for Admit {
             cleanup: context.document(CLEANUP)?,
             protections,
             rulesets,
+            auto_merge: super::settings::merge_methods::load(context)?.auto_merge,
             recent: context.document(RECENT)?.unwrap_or_default(),
         })
     }
@@ -127,17 +130,20 @@ pub(crate) struct Decide;
 impl Mutation for Decide {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 490;
-    type Input = Decision;
+    type Input = (Option<Authority>, Decision);
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, decision: Decision) -> Result<MutationResult<bool>> {
-        decide(context, vec![decision], Vec::new())
+    fn execute(
+        context: &mut Transaction<'_>,
+        (granted, decision): Self::Input,
+    ) -> Result<MutationResult<bool>> {
+        decide(context, granted, vec![decision], Vec::new())
     }
 }
 
 pub(crate) const MAX_BATCH: usize = crab_metadata::capsule_protocol::MAX_CAPSULE_GROUP_SIZE;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Member {
     pub(crate) hints: Hints,
@@ -196,10 +202,13 @@ pub(crate) struct DecideBatch;
 impl Mutation for DecideBatch {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 513;
-    type Input = Vec<Member>;
+    type Input = (Option<Authority>, Vec<Member>);
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, batch: Vec<Member>) -> Result<MutationResult<bool>> {
+    fn execute(
+        context: &mut Transaction<'_>,
+        (granted, batch): Self::Input,
+    ) -> Result<MutationResult<bool>> {
         if !(1..=MAX_BATCH).contains(&batch.len()) {
             return Err(Error::Invalid("invalid Git publication batch size"));
         }
@@ -242,7 +251,7 @@ impl Mutation for DecideBatch {
             }
         }
         let (members, hints) = batch.into_iter().map(|m| (m.decision, m.hints)).unzip();
-        decide(context, members, hints)
+        decide(context, granted, members, hints)
     }
 }
 
@@ -290,6 +299,7 @@ pub(super) fn current_policy(context: &mut Transaction<'_>) -> Result<Option<Pol
 
 fn decide(
     context: &mut Transaction<'_>,
+    granted: Option<Authority>,
     members: Vec<Decision>,
     hints: Vec<Hints>,
 ) -> Result<MutationResult<bool>> {
@@ -339,6 +349,10 @@ fn decide(
     save(context, &members)?;
     for hint in hints {
         hint.record(context);
+    }
+    // Everything above took time too, and only the commit makes it count.
+    if granted.is_some_and(|granted| !granted.is_current()) {
+        return Ok(MutationResult::Rejected(false));
     }
     Ok(MutationResult::Success(true))
 }
