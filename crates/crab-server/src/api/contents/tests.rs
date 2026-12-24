@@ -309,6 +309,9 @@ async fn seed_files(h: &crate::tests::http::Harness) -> (String, String, tempfil
         )
         .await
     );
+    // Tests that disturb the bucket next must not hit the write that this push left.
+    let repo = &h.server.repositories.values()[0];
+    repo.push_log.flushed().await;
     (cookie, head, directory)
 }
 

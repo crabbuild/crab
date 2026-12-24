@@ -570,29 +570,61 @@ impl PushLog {
     ///
     /// Opening costs about as many requests as one fetch, so a single clone does not
     /// pay for it. Reads use the origin until the session is open.
-    ///
-    /// Forks never open one. Their upstream's owner reads them to merge, and a session
-    /// left over from owning the fork could show it an outdated head.
     pub(crate) fn read(self: &Arc<Self>, server: &Arc<Server>, repo: &Arc<Repository>, epoch: u64) {
-        if repo.forked_from.is_some() {
-            return;
-        }
         {
             let mut reads = lock(&self.reads);
             reads.rotate_left(1);
             reads[FREQUENT_READS - 1] = Some(Instant::now());
             let frequent = reads[0].is_some_and(|read| read.elapsed() < IDLE);
-            let live = self.live.borrow();
-            if !frequent || live.session.is_some() || live.direct > 0 {
+            if !frequent || !self.can_open(repo) {
                 return;
             }
             // Do not repeat an attempt that fails with every read.
             *reads = Default::default();
         }
+        self.open_early(server, repo, epoch, false);
+    }
+
+    /// Open a session once a client asks for the refs to push to.
+    ///
+    /// The client needs a moment to build its request, and opening takes several
+    /// requests to storage one after another.
+    pub(crate) fn expect_push(
+        self: &Arc<Self>,
+        server: &Arc<Server>,
+        repo: &Arc<Repository>,
+        epoch: u64,
+    ) {
+        if self.can_open(repo) {
+            self.open_early(server, repo, epoch, true);
+        }
+    }
+
+    /// Forks never open a session. Their upstream's owner reads them to merge, and one
+    /// left over from owning the fork could show it an outdated head.
+    fn can_open(&self, repo: &Repository) -> bool {
+        let live = self.live.borrow();
+        repo.forked_from.is_none() && live.session.is_none() && live.direct == 0
+    }
+
+    fn open_early(
+        self: &Arc<Self>,
+        server: &Arc<Server>,
+        repo: &Arc<Repository>,
+        epoch: u64,
+        push: bool,
+    ) {
         let (log, repo) = (Arc::clone(self), Arc::clone(repo));
         let opener = Arc::clone(server);
         server.receives.spawn(async move {
-            if let Err(error) = log.open(&opener, &repo, epoch).await {
+            let opened = async {
+                if log.open(&opener, &repo, epoch).await? && push {
+                    // The push checks the paths that it changes against these.
+                    drop(log.lfs_locks(&repo, epoch, &opener.cancellation).await?);
+                }
+                Ok::<_, ReceiveError>(())
+            };
+            if let Err(error) = opened.await {
                 tracing::debug!(repository = %repo.id, %error, "Git push log stayed closed");
             }
         });

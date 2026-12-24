@@ -89,7 +89,7 @@ async fn a_shared_pack_is_only_for_clients_that_see_its_commit() {
     // A client that listed the branch just before its deletion still gets it.
     pack(clone(&server, &tip, "").await).await;
     let repository = server.repositories.get(&("team".into(), "repo".into()));
-    repository.unwrap().push_log.forget_replaced();
+    repository.unwrap().forget_listed();
     let refused = clone(&server, &tip, "").await;
     assert!(refused.status().is_client_error(), "{}", refused.status());
     stop.cancel();

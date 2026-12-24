@@ -1043,7 +1043,7 @@ before the reply. Only Cellar's own durability remains.
 | Publication | Path |
 | --- | --- |
 | Git pushes that change up to 256 branches or tags | Log |
-| Other ref namespaces, more than 256 refs, ref names above 125 bytes, the first branch of a repository | Direct |
+| Other ref namespaces, more than 256 refs, ref names above 125 bytes, a first branch that has to become the default one | Direct |
 | Merges, browser edits, ref APIs and S3 or Hub writes | Direct |
 | Forks, mirrors, imports and organizations under billing | Direct |
 | Deletions that retarget stacked pull requests, issue closures in other repositories | Direct |
@@ -1137,9 +1137,14 @@ own from the entry's facts, and only the worker builds those of the origin. See
 #### Read from the live view
 
 Fetches, clones and ref lists on the owner read refs from the open view instead
-of object storage. A push opens it. Three Git reads within ten seconds open it
-too, because opening costs about as many requests as one fetch. It closes ten
-seconds after the last push or Git read.
+of object storage. It opens as soon as a client asks for the refs to push to,
+while that client still builds its request. Three Git reads within ten seconds
+open it too, because opening costs about as many requests as one fetch. It
+closes ten seconds after the last push or Git read.
+
+A client lists refs and asks for their commits in two requests. While the view
+is closed, the second one uses the refs that a client listed within the last ten
+seconds, if they name every commit that it wants.
 
 Each request proves the current owner before it reads. Only that owner can
 accept a push, so the view was complete when the proof was made. A node that

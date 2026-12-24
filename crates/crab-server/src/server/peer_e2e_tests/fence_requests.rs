@@ -1,6 +1,8 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
+use crab_coordination::PublicationPin;
 use crab_storage::Store;
+use futures_util::StreamExt;
 
 use super::{Bucket, Host, ShutdownMode};
 use crate::{
@@ -71,6 +73,14 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
     success(path, &["commit", "-am", "second"]).await;
     // The owner would log this push. Another direct publication sends it here.
     let _direct = fence::hold_refs(server, &repo).await.unwrap();
+    // The log that took the first push closes first, and then retires its own pins.
+    let bucket = requests.bucket();
+    for domain in [repo.layout.global_prefix(), repo.layout.repo_prefix()] {
+        let pins = || PublicationPin::repositories(bucket.inner(), domain).unwrap();
+        while pins().next().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
     requests.take();
 
     success(path, &["push", &url, "main"]).await;

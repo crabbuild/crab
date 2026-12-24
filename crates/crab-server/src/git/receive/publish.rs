@@ -99,6 +99,15 @@ fn fits_push_log(updates: &[crab_git::receive_plan::RefUpdate]) -> bool {
         })
 }
 
+/// Whether this repository's push log can take pushes of the principal at all.
+pub(super) fn may_use_log(server: &Server, principal: &Principal, entry: &Repository) -> bool {
+    principal.import_grant().is_none()
+        && entry.forked_from.is_none()
+        && entry.mirror.is_none()
+        // The direct path reserves billed storage before it publishes.
+        && (entry.organization.is_none() || server.billing.is_none())
+}
+
 fn native_plan_id(
     key: &(String, String),
     principal: &Principal,
@@ -632,19 +641,17 @@ async fn run_request(
         return Ok(vec![]);
     }
     let (access, _) = writer(server, principal, &entry).await?;
-    let loggable = input.wire
-        && matches!(input.publication, Publication::NativePush)
-        && principal.import_grant().is_none()
-        && entry.forked_from.is_none();
+    let pushed = input.wire && matches!(input.publication, Publication::NativePush);
     // Inherited organization policy and import grants have separate
     // authorities and cannot be captured by a single Repository Cell read.
-    let native = loggable && entry.organization.is_none();
-    let log = if loggable
-        // The direct path reserves billed storage before it publishes.
-        && (entry.organization.is_none() || server.billing.is_none())
+    let native = pushed
+        && principal.import_grant().is_none()
+        && entry.forked_from.is_none()
+        && entry.organization.is_none();
+    let log = if pushed
+        && may_use_log(server, principal, &entry)
         && let Route::Log { hold, .. } = &input.route
         && !input.defer_readiness
-        && entry.mirror.is_none()
         && fits_push_log(&request.updates)
         && let Some(wire) = &input.plan_id
         && let Some(owner) = principal.repository_owner()
@@ -1514,10 +1521,6 @@ async fn publish_attempt(
         None => input.pack,
     };
     let has_branch = refs.keys().any(|name| name.starts_with("refs/heads/"));
-    if logged && !has_branch {
-        // The first branch can also become the default one, which moves the root.
-        return Err(ReceiveError::Direct);
-    }
     principal.identity().ok_or(ReceiveError::Forbidden)?;
     let initial_head = (!defer_readiness && !has_branch)
         .then(|| {
@@ -1535,6 +1538,12 @@ async fn publish_attempt(
                 update.name.clone(),
             )
         });
+    if logged && initial_head.is_some() {
+        // This branch becomes the default one, which moves the root. The log then takes
+        // only first pushes that create the default branch. They wait for each other, so
+        // the second one is bound by the rules for a repository with branches.
+        return Err(ReceiveError::Direct);
+    }
     let closing_ref = tracks_issue_closures(server, principal, &request.updates)
         .then(|| updated_default(&request.updates, view.head()))
         .flatten();

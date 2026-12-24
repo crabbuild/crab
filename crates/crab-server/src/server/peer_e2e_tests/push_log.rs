@@ -115,13 +115,21 @@ impl Fleet {
 
     /// Create `team/repo` and a checkout whose `main` it already has.
     async fn repository(&self, host: &Host) -> (Arc<Repository>, PathBuf) {
+        let (repo, path) = self.empty_repository(host).await;
+        success(&path, &["push", &url(host), "main"]).await;
+        // The origin has this push in any case, so no later one shares its run.
+        repo.push_log.flushed().await;
+        (repo, path)
+    }
+
+    /// Create `team/repo` and a checkout with a first commit.
+    async fn empty_repository(&self, host: &Host) -> (Arc<Repository>, PathBuf) {
         let record = host.create_repository("repo").await;
         let server = host.server.as_ref().unwrap();
         let path = self.local.path().join("checkout");
         std::fs::create_dir(&path).unwrap();
         success(&path, &["init", "--initial-branch=main", "."]).await;
         commit(&path, "first").await;
-        success(&path, &["push", &url(host), "main"]).await;
         (server.repositories.by_id(record.id).unwrap(), path)
     }
 
@@ -188,6 +196,12 @@ async fn origin_tip(requests: &Requests, repo: &Repository, branch: &str) -> Opt
     requests.refs(repo).await.remove(branch)
 }
 
+/// End the open session. The log doesn't take notes, so they are published directly.
+async fn close_log(host: &Host, repo: &Repository, path: &Path) {
+    push(path, &url(host), ["HEAD:refs/notes/builds".to_owned()]).await;
+    assert!(!repo.push_log.is_open());
+}
+
 async fn wait_for_origin(requests: &Requests, repo: &Repository, branch: &str, oid: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while origin_tip(requests, repo, branch).await.as_deref() != Some(oid) {
@@ -233,6 +247,22 @@ async fn allow_force_pushes(host: &Host, repo: &Repository) {
     let status = response.status();
     let body = response.text().await.unwrap();
     assert!(status.is_success(), "{status}: {body}");
+}
+
+/// Let only pull requests with an approval change these branches.
+async fn protect(host: &Host, repo: &Repository, version: u64, branches: &[&str]) {
+    let rules = branches
+        .iter()
+        .map(|branch| json!({"branch": branch, "required_approvals": 1, "required_checks": []}));
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = http
+        .put(format!(
+            "{}/api/repos/team/repo/settings/branch-protections",
+            host.origin
+        ))
+        .header("x-crab-repository-id", repo.id.to_string())
+        .json(&json!({"expected_version": version, "rules": rules.collect::<Vec<_>>()}));
+    request.send().await.unwrap().error_for_status().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -850,28 +880,16 @@ async fn a_new_branch_rule_binds_the_next_push() {
     let host = fleet.start("owner", &requests).await;
     let (repo, path) = fleet.repository(&host).await;
     let remote = url(&host);
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let protect = async |version: u64, rules: Value| {
-        let address = format!(
-            "{}/api/repos/team/repo/settings/branch-protections",
-            host.origin
-        );
-        let body = json!({"expected_version": version, "rules": rules});
-        let request = http.put(address).json(&body);
-        let request = request.header("x-crab-repository-id", repo.id.to_string());
-        request.send().await.unwrap().error_for_status().unwrap();
-    };
     // This push leaves a session open that still has the old rules.
     let second = commit(&path, "second").await;
     success(&path, &["push", &remote, "main"]).await;
-    let rule = json!({"branch": "main", "required_approvals": 1, "required_checks": []});
-    protect(0, json!([rule])).await;
+    protect(&host, &repo, 0, &["main"]).await;
     commit(&path, "third").await;
     let refused = git(&path, &["push", &remote, "main"]).await;
     assert!(!refused.status.success());
     assert_eq!(remote_tip(&path, &host, "refs/heads/main").await, second);
     success(&path, &["push", &remote, "HEAD:refs/heads/topic"]).await;
-    protect(1, json!([])).await;
+    protect(&host, &repo, 1, &[]).await;
     success(&path, &["push", &remote, "main"]).await;
     host.stop(ShutdownMode::Preserve).await;
 }
@@ -1603,8 +1621,7 @@ async fn frequent_fetches_find_refs_without_the_origin() {
     let host = fleet.start("owner", &requests).await;
     let (repo, path) = fleet.repository(&host).await;
     let tip = success(&path, &["rev-parse", "HEAD"]).await;
-    // The first branch of an empty repository was published directly.
-    assert!(!repo.push_log.is_open());
+    close_log(&host, &repo, &path).await;
     let deadline = Instant::now() + Duration::from_secs(20);
     while !repo.push_log.is_open() {
         assert!(Instant::now() < deadline, "reads never opened the log");
@@ -1618,6 +1635,97 @@ async fn frequent_fetches_find_refs_without_the_origin() {
     cloned.expect("a clone waited for refs from the origin");
     assert_eq!(success(&clone, &["rev-parse", "HEAD"]).await, tip);
     requests.release();
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_for_the_refs_to_push_to_opens_the_log() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    close_log(&host, &repo, &path).await;
+    let remote = url(&host);
+    success(&path, &["push", "--dry-run", &remote, "HEAD:topic"]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !repo.push_log.is_open() {
+        assert!(Instant::now() < deadline, "the log stayed closed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+/// Only a first branch that becomes the default one also changes the root.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_push_to_the_default_branch_leaves_its_ref_to_the_worker() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.empty_repository(&host).await;
+    let remote = url(&host);
+    let args = ["push", remote.as_str(), "main"];
+    requests.hold(HEADS);
+    let first = tokio::time::timeout(Duration::from_secs(20), success(&path, &args)).await;
+    first.expect("the first push waited for its ref at the origin");
+    let tip = success(&path, &["rev-parse", "HEAD"]).await;
+    assert_eq!(remote_tip(&path, &host, "refs/heads/main").await, tip);
+    requests.release();
+    wait_for_origin(&requests, &repo, "refs/heads/main", &tip).await;
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+/// A protected branch can only be created while the repository has no branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_beside_the_first_one_creates_no_protected_branch() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.empty_repository(&host).await;
+    protect(&host, &repo, 0, &["main", "release"]).await;
+    let remote = url(&host);
+    let held = repo.push_log.hold("refs/heads/main").await;
+    let first = ["push", &remote, "main"];
+    let second = async {
+        // The first push passed the rules and is about to commit.
+        while Arc::strong_count(tokio::sync::OwnedRwLockWriteGuard::rwlock(&held)) < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let push = ["push", &remote, "main", "main:release"];
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(held);
+        };
+        tokio::join!(git(&path, &push), release).0
+    };
+    let (_, second) = tokio::join!(success(&path, &first), second);
+    assert!(!second.status.success());
+    let tip = success(&path, &["rev-parse", "HEAD"]).await;
+    assert_eq!(remote_tip(&path, &host, "refs/heads/main").await, tip);
+    assert_eq!(remote_tip(&path, &host, "refs/heads/release").await, "");
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+/// A client lists the refs and asks for their values in two requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_from_a_quiet_repository_reads_its_refs_once() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    let clone = fleet.local.path().join("clone");
+    let source = path.to_str().unwrap();
+    success(&path, &["clone", source, clone.to_str().unwrap()]).await;
+    let second = commit(&path, "second").await;
+    push(&path, &url(&host), ["main".to_owned()]).await;
+    close_log(&host, &repo, &path).await;
+    requests.take();
+    success(&clone, &["fetch", &url(&host), "main"]).await;
+    assert_eq!(success(&clone, &["rev-parse", "FETCH_HEAD"]).await, second);
+    let requests = requests.take();
+    let roots = requests.iter().filter(|(_, key)| key.ends_with("/v2/root"));
+    assert_eq!(roots.count(), 1, "{requests:?}");
+    drop(maintenance);
     host.stop(ShutdownMode::Preserve).await;
 }
 

@@ -89,7 +89,6 @@ impl Fixture {
             remote: remote.into(),
             h,
         };
-        // The first branch of an empty repository does not use the log.
         fixture.commit("first").await;
         fixture.push("HEAD:refs/heads/main").await;
         fixture

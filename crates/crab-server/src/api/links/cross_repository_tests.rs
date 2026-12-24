@@ -374,6 +374,8 @@ async fn cross_repository_closure_recovers_after_issue_transfer_and_branch_movem
         "request_id":Uuid::now_v7(),"version":opened["version"],"method":"squash",
         "base_oid":opened["base_oid"],"head_oid":opened["head_oid"],
     });
+    // The write that the last push left must not hit the fault.
+    repository.push_log.flushed().await;
     disconnect(true);
     let _reply = pull
         .write(&h, Method::POST, "/pulls/1/merge", &alice, merge.clone())

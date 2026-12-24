@@ -12,11 +12,12 @@ use crate::{
     RepositoryConfig, Result, cells::repository::projection::SourceIdentity,
     git::receive::push_log::PushLog, server::Server,
 };
-use crab_read::capsule_protocol::CapsuleRepositoryView;
-use crab_remote_git::{RemoteGitRepository, RepositoryIdentity, RepositoryOptions};
+use crab_read::capsule_protocol::{CapsuleRepositoryCapture, CapsuleRepositoryView};
+use crab_remote_git::{RemoteGitRepository, RepositoryIdentity, RepositoryOptions, RepositoryRefs};
 use crab_storage::{Store, StoreLayout};
 use std::{
-    sync::Arc,
+    collections::HashSet,
+    sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, OnceCell};
@@ -31,6 +32,8 @@ pub(crate) const GIT_VIEW_LIMITS: crab_read::capsule_protocol::CapsuleReadLimits
         max_frontier_bytes: 2 * 1024 * 1024 * 1024,
     };
 pub(crate) const BROWSE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a fetch can use the refs that a client listed before it.
+const LISTED: Duration = Duration::from_secs(10);
 /// Entries in the browser's first directory request, the only early-attributed page.
 pub(crate) const FIRST_PAGE_ENTRIES: usize = 100;
 
@@ -57,6 +60,15 @@ impl BrowseProbes {
         *self.0.borrow()
     }
 }
+
+/// The origin's refs as clients have listed them.
+struct Listed {
+    at: Instant,
+    refs: Arc<RepositoryRefs>,
+    capture: CapsuleRepositoryCapture,
+}
+
+type LastListed = std::sync::Mutex<Option<Listed>>;
 
 struct PendingCapture<T>(Mutex<Option<Arc<OnceCell<Arc<T>>>>>);
 
@@ -112,7 +124,8 @@ pub(crate) struct Repository {
     pub(crate) layout: StoreLayout<Store>,
     edge_reads: Option<EdgeReads>,
     pub(crate) identity: RepositoryIdentity,
-    pending_advertisement: PendingCapture<crab_remote_git::RepositoryRefs>,
+    pending_advertisement: PendingCapture<RepositoryRefs>,
+    listed: Arc<LastListed>,
     pending_push: PendingCapture<CapsuleRepositoryView>,
     pub(crate) git_publication: Mutex<()>,
     pub(crate) retired_git_pin: tokio::sync::watch::Sender<Option<Uuid>>,
@@ -308,6 +321,7 @@ impl Repository {
             layout,
             identity,
             pending_advertisement: PendingCapture(Mutex::new(None)),
+            listed: Default::default(),
             pending_push: PendingCapture(Mutex::new(None)),
             git_publication: Mutex::new(()),
             retired_git_pin: Default::default(),
@@ -581,18 +595,58 @@ impl Repository {
         )
     }
 
-    pub(crate) async fn advertised_refs(&self) -> Result<Arc<crab_remote_git::RepositoryRefs>> {
+    pub(crate) async fn advertised_refs(&self) -> Result<Arc<RepositoryRefs>> {
         self.pending_advertisement
             .capture(Duration::ZERO, async {
-                let view = self.open_ref_view().await?;
-                let refs = crab_remote_git::RepositoryRefs::from_maps(
-                    view.head(),
-                    view.refs(),
-                    view.peeled_refs(),
-                )?;
-                Ok(Arc::new(refs))
+                let capture = self.capture(&self.layout).await?;
+                let view = capture.ref_view()?;
+                let refs = RepositoryRefs::from_maps(view.head(), view.refs(), view.peeled_refs())?;
+                let refs = Arc::new(refs);
+                self.keep_listed(capture, &refs);
+                Ok(refs)
             })
             .await
+    }
+
+    /// Keep these refs for the fetch that usually follows their list.
+    fn keep_listed(&self, capture: CapsuleRepositoryCapture, refs: &Arc<RepositoryRefs>) {
+        if self.push_log.is_open() {
+            // Its view needs no requests and has the latest pushes.
+            return;
+        }
+        let at = Instant::now();
+        *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Listed {
+            at,
+            refs: Arc::clone(refs),
+            capture,
+        });
+        let listed = Arc::downgrade(&self.listed);
+        tokio::spawn(async move {
+            tokio::time::sleep(LISTED).await;
+            if let Some(listed) = listed.upgrade() {
+                let mut listed = listed.lock().unwrap_or_else(PoisonError::into_inner);
+                listed.take_if(|listed| listed.at <= at);
+            }
+        });
+    }
+
+    /// The refs that a client listed within [`LISTED`], if they have each of `wants`.
+    fn listed(&self, wants: &[gix_hash::ObjectId]) -> Option<CapsuleRepositoryCapture> {
+        if wants.is_empty() || self.push_log.is_open() {
+            return None;
+        }
+        let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+        let listed = listed.as_ref()?;
+        let tips = listed.refs.entries.iter().map(|entry| entry.target);
+        let tips = tips.collect::<HashSet<_>>();
+        let complete = wants.iter().all(|want| tips.contains(want));
+        complete.then(|| listed.capture.with_layout(self.read_layout().clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_listed(&self) {
+        *self.listed.lock().unwrap() = None;
+        self.push_log.forget_replaced();
     }
 
     pub(crate) async fn push_view(&self) -> Result<Arc<CapsuleRepositoryView>> {
@@ -613,10 +667,7 @@ impl Repository {
     }
 
     /// Capture current refs. Immutable payloads are read through `layout`.
-    async fn capture(
-        &self,
-        layout: &StoreLayout<Store>,
-    ) -> Result<crab_read::capsule_protocol::CapsuleRepositoryCapture> {
+    async fn capture(&self, layout: &StoreLayout<Store>) -> Result<CapsuleRepositoryCapture> {
         if let Some(live) = self.push_log.capture()? {
             return Ok(live.with_layout(layout.clone()));
         }
@@ -626,14 +677,8 @@ impl Repository {
             .map_err(|source| crate::Error::Settings {
                 source: Box::new(source),
             })?;
-        Ok(
-            crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(
-                layout.clone(),
-                root,
-                Some(&self.git_activations),
-            )
-            .await?,
-        )
+        let recent = Some(&self.git_activations);
+        Ok(CapsuleRepositoryCapture::capture(layout.clone(), root, recent).await?)
     }
 
     pub(crate) async fn default_ref(&self) -> Result<String> {
@@ -701,6 +746,17 @@ impl Repository {
         options: RepositoryOptions,
         cancellation: &CancellationToken,
     ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
+        if let Some(capture) = self.listed(wants) {
+            let (layout, identity) = match &self.edge_reads {
+                Some(reader) => (&reader.layout, &reader.identity),
+                None => (&self.layout, &self.identity),
+            };
+            let view = Arc::new(capture.git_view(GIT_VIEW_LIMITS).await?);
+            let repository =
+                Self::repository_for_view(&view, layout, identity, server, options, cancellation)
+                    .await?;
+            return Ok((view, repository));
+        }
         let opened = self
             .open_capsule_read_repository(server, options, cancellation)
             .await?;

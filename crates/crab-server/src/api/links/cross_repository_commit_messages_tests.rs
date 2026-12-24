@@ -165,6 +165,8 @@ async fn squash_message_closure_recovers_the_published_commit_without_creating_a
         "base_oid":pull["base_oid"],"head_oid":pull["head_oid"],
         "message":format!("Ship the service\n\nFixes {}#1", &issue.path()[1..])
     });
+    // The write that the last push left must not hit the fault.
+    repository.push_log.flushed().await;
     disconnect(true);
     let _reply = source
         .write(&h, Method::POST, "/pulls/1/merge", &alice, merge.clone())

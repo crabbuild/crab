@@ -677,7 +677,7 @@ fn target(
 }
 
 pub(crate) async fn advertise(
-    server: &Server,
+    server: &Arc<Server>,
     principal: &Principal,
     owner: &str,
     name: &str,
@@ -697,6 +697,12 @@ pub(crate) async fn advertise(
         && !grant.active(server).await
     {
         return Err(ReceiveError::NotFound);
+    }
+    if publish::may_use_log(server, principal, &entry)
+        && let Some(owner) = principal.repository_owner()
+        && let Some(epoch) = owner.epoch_for(entry.id)
+    {
+        entry.push_log.expect_push(server, &entry, epoch);
     }
     let advertised = entry.advertised_refs().await?;
     let refs = Arc::unwrap_or_clone(advertised)
