@@ -385,7 +385,9 @@ test("draft creation, reload, readiness and conversion expose truthful merge con
 }) => {
   const state = await setup(page, false);
   await page.goto("/team/project/compare/main...feature");
-  await page.getByLabel("Title", { exact: true }).fill("Draft proposal");
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill("Draft proposal");
   await page.getByRole("button", { name: "Choose pull request mode" }).click();
   await page
     .getByRole("menuitemradio", { name: "Create draft pull request" })
