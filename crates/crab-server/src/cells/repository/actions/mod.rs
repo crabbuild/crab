@@ -840,16 +840,15 @@ impl Admit {
             {
                 entry.claim(ctx, policy, None)?;
             }
-            // Only ready legs can displace pending work. A skipped job or a leg
-            // still waiting for dependencies or max-parallel owns no queue slot.
-            // Nor does a run behind its own group. Two runs could otherwise each
-            // hold the group that the other needs.
+            // Only ready legs can displace pending work. A leg still waiting for
+            // dependencies or max-parallel owns no queue slot. Nor does a run
+            // behind its own group. Two runs could otherwise each hold the group
+            // that the other needs.
             for (i, policy) in admission.job_groups {
-                let state = admission.states.get(i);
                 let ready = live && entry.stop.is_none() && entry.behind(None).is_none();
-                if state == Some(&"queued") && ready {
+                if ready && admission.states.get(i) == Some(&"queued") {
                     entry.claim(ctx, &policy, Some(i))?;
-                } else if matches!(state, Some(&("queued" | "blocked"))) {
+                } else {
                     entry.unclaimed.insert(i, policy);
                 }
             }

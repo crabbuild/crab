@@ -56,6 +56,7 @@ pub(crate) struct Concurrency {
 pub(crate) struct Admission {
     pub states: Vec<&'static str>,
     pub concurrency: Option<Concurrency>,
+    /// The groups of the jobs that can still start.
     pub job_groups: BTreeMap<usize, Concurrency>,
 }
 
@@ -119,6 +120,7 @@ impl Plan {
             },
             |_, _| {},
         )?;
+        job_groups.retain(|&job, _| matches!(states.get(job), Some(&("queued" | "blocked"))));
         Ok(Admission {
             states,
             concurrency,
