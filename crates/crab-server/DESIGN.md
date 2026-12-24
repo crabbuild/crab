@@ -676,6 +676,7 @@ A closure is everything that one commit or tag reaches, and it never changes. A 
 Walk backward from the new tip until every path ends at a recorded tip.
 Which known closure is close to what the walk found?
   ├─ The ref's own previous one → list the difference
+  ├─ A new tip of the same push → list the difference and name that tip
   ├─ Another ref's current one  → list the difference and name its tip
   └─ None                       → list the full closure
 ```
@@ -685,11 +686,14 @@ Which known closure is close to what the walk found?
 | Fast-forward | New objects |
 | Branch or tag at an existing tip | Nothing but the tip |
 | New branch, amend or rebase | New objects, and those that the known closure has beyond it |
+| Several tags or branches along one history | That history once, then the steps from one ref to the next |
 | History that no ref shares | Every reachable object |
 
 The difference is exact in both directions. An object too many would let a fetch skip what its client lacks, and one too few would break a clone. Membership in the union of unrelated refs is no proof, because the new tip may not reach all of them.
 
-Only a [logged push](#build-on-another-branch) uses another ref's closure. A direct publication lists the full one instead, because the other ref can move or disappear before anyone reads the evidence.
+Refs of one push become visible together, so each can build on another one's new tip. The planner takes refs that move first, then new ones from the oldest commit to the newest.
+
+Only a [logged push](#build-on-another-branch) uses the closure of a ref that it does not move. A direct publication lists the full one instead, because the other ref can move or disappear before anyone reads the evidence.
 
 Native Git receive requires an active allow rule for non-fast-forward branch
 updates. A generated pull request head rebase can replace the exact leased
@@ -1030,8 +1034,8 @@ before the reply. Only Cellar's own durability remains.
 
 | Publication | Path |
 | --- | --- |
-| Git pushes that change one to eight branches or tags | Log |
-| Other ref namespaces, more than eight refs, ref names above 125 bytes, the first branch of a repository | Direct |
+| Git pushes that change up to 256 branches or tags | Log |
+| Other ref namespaces, more than 256 refs, ref names above 125 bytes, the first branch of a repository | Direct |
 | Merges, browser edits, ref APIs and S3 or Hub writes | Direct |
 | Forks, mirrors, imports and organizations under billing | Direct |
 | Deletions that retarget stacked pull requests, issue closures in other repositories | Direct |
@@ -1095,7 +1099,8 @@ which list what a push packs and what its refs show. See
 A Cell runs one request after another, and each has to become durable. The owner
 keeps up to four [appends](src/git/receive/push_log/appends.rs) on their way.
 Pushes that find all four taken go together in the next one, up to 32 pushes and
-2 MiB of leaves.
+2 MiB. Each ref counts as 8 KiB beside the leaves, so an append changes at most
+256 refs.
 
 | In one append | What happens |
 | --- | --- |

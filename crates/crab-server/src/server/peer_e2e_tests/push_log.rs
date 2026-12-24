@@ -1129,6 +1129,53 @@ async fn new_and_rewritten_branches_store_only_what_they_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tags_of_one_push_share_their_history_and_leave_their_writes_to_the_worker() {
+    const TAGS: usize = 60;
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    let maintenance = pause_maintenance(&host, &repo).await;
+    for number in 0..TAGS {
+        commit(&path, &format!("file-{number}")).await;
+        success(&path, &["tag", &format!("v{number}")]).await;
+    }
+    let before = requests.refs(&repo).await;
+    requests.hold(LEAVES);
+    success(&path, &["push", &remote, "main", "--tags"]).await;
+    // The client has its answer, and the origin has nothing of this push yet.
+    assert_eq!(requests.refs(&repo).await, before);
+    let clone = fleet.local.path().join("clone");
+    let args = ["clone", "--mirror", &remote, clone.to_str().unwrap()];
+    success(&path, &args).await;
+    success(&clone, &["fsck", "--strict"]).await;
+    let refs = success(&clone, &["for-each-ref"]).await;
+    assert_eq!(refs, success(&path, &["for-each-ref"]).await);
+    assert_closures(&repo, &path).await;
+
+    requests.release();
+    repo.push_log.flushed().await;
+    let origin = requests.refs(&repo).await;
+    assert_eq!(origin.len(), 1 + TAGS);
+    // The branch lists its 180 new objects, the first tag those that the branch has
+    // beyond it, and each other tag little more than its commit. Listing the history of
+    // every tag would take more than 5,000 names.
+    let view = repo.open_view().await.unwrap();
+    let evidence = view
+        .capsules()
+        .iter()
+        .filter_map(|capsule| capsule.visibility_delta().unwrap());
+    let listed = evidence
+        .flat_map(|evidence| evidence.edits().clone().into_values())
+        .map(|edit| edit.added.len() + edit.removed.len())
+        .sum::<usize>();
+    assert!(listed < 1_000, "{listed}");
+    drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_branch_follows_the_branch_that_it_builds_on() {
     let fleet = Fleet::new();
     let requests = Arc::new(Requests::default());
@@ -1292,23 +1339,22 @@ async fn a_client_gets_what_it_listed_just_before_a_push_replaced_it() {
     let (repo, path) = fleet.repository(&host).await;
     let remote = url(&host);
     allow_force_pushes(&host, &repo).await;
-    // The log leaves pushes of more refs to the direct path.
-    let names = (0..=git_log::MAX_REFS).map(|number| format!("refs/heads/many-{number}"));
-    let names = names.collect::<Vec<_>>();
+    // The log leaves branches with such long names to the direct path.
+    let long = format!("refs/heads/{}", "n".repeat(115));
     let mut listed = Vec::new();
-    for branch in ["amended", "deleted", "many"] {
+    for branch in ["amended", "deleted", "renamed"] {
         success(&path, &["switch", "--create", branch, "main"]).await;
         listed.push(commit(&path, branch).await);
         success(&path, &["push", &remote, branch]).await;
     }
-    let created = names.iter().map(|name| format!("many:{name}"));
-    push(&path, &remote, created.chain([":many".to_owned()])).await;
+    let rename = [format!("renamed:{long}"), ":renamed".to_owned()];
+    push(&path, &remote, rename).await;
 
     success(&path, &["switch", "amended"]).await;
     success(&path, &["commit", "--amend", "-m", "again"]).await;
     success(&path, &["push", "--force", &remote, "amended"]).await;
     success(&path, &["push", &remote, ":deleted"]).await;
-    push(&path, &remote, names.iter().map(|name| format!(":{name}"))).await;
+    push(&path, &remote, [format!(":{long}")]).await;
     for depth in ["--depth=1", "--depth=2147483647"] {
         let client = fleet.local.path().join(depth);
         success(&path, &["init", client.to_str().unwrap()]).await;
@@ -1321,7 +1367,7 @@ async fn a_client_gets_what_it_listed_just_before_a_push_replaced_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_gets_what_it_listed_while_a_large_push_waited() {
+async fn a_client_gets_what_it_listed_while_a_direct_push_waited() {
     let fleet = Fleet::new();
     let requests = Arc::new(Requests::default());
     let host = fleet.start("owner", &requests).await;
@@ -1329,11 +1375,10 @@ async fn a_client_gets_what_it_listed_while_a_large_push_waited() {
     let remote = url(&host);
     success(&path, &["switch", "--create", "old"]).await;
     let old = commit(&path, "old").await;
-    // The log leaves pushes of more refs to the direct path.
+    // The log leaves branches with such long names to the direct path.
     let update = |tip: &str, topic: &str| {
-        let refs = (0..=git_log::MAX_REFS).map(|number| format!("refs/heads/{topic}-{number}"));
-        let updates = refs.map(|name| format!("{tip}:{name}"));
-        push(&path, &remote, updates.collect::<Vec<_>>())
+        let name = format!("refs/heads/{topic}-{}", "n".repeat(115));
+        push(&path, &remote, [format!("{tip}:{name}")])
     };
     update("old", "old").await;
     success(&path, &["switch", "main"]).await;

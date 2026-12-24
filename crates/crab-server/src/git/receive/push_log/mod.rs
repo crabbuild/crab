@@ -66,7 +66,7 @@ use crate::{
     },
     server::Server,
 };
-use appends::Appends;
+use appends::{Appends, REF_BYTES};
 use worker::{IDLE, Installer, Worker};
 
 /// Accepted work that may wait for the origin before a push has to wait for room.
@@ -407,7 +407,9 @@ impl Session {
         if alone {
             return Ok(send(vec![push]).await?.pop());
         }
-        let bytes = push.leaf.iter().map(String::len).sum();
+        let text = push.leaf.iter().map(String::len).sum::<usize>();
+        let refs = push.transaction.edits().len();
+        let bytes = text + refs * REF_BYTES;
         self.appends.commit(push, bytes, send).await
     }
 }
@@ -1262,6 +1264,9 @@ impl Turn {
             accepted,
             chunks: chunks.len(),
         };
+        if !entry.fits() {
+            return Ok(Commit::Direct);
+        }
         let lenders = entry.accepted.refs.iter();
         let lenders = lenders
             .filter_map(|moved| moved.lender.clone())

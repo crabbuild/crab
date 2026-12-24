@@ -269,13 +269,12 @@ async fn a_delayed_push_needs_its_token_until_it_commits() {
     assert!(!accepted);
     assert_eq!(fixture.tip(TOPIC), None);
 
-    // A push of many refs publishes to storage directly, after uploading its objects.
+    // The log doesn't take such a long name. The push publishes to storage directly,
+    // after uploading its objects.
     let (remote, token) = fixture.personal_token().await;
     fixture.commit("third").await;
-    let refs: Vec<_> = (0..9)
-        .map(|n| format!("HEAD:refs/heads/many-{n}"))
-        .collect();
-    let refs: Vec<_> = refs.iter().map(String::as_str).collect();
+    let long = format!("HEAD:refs/heads/long-{}", "n".repeat(115));
+    let refs = [long.as_str()];
     fixture.repo.push_log.flushed().await;
     fixture.requests.take();
     fixture.requests.hold("/v2/capsules/");
@@ -287,6 +286,6 @@ async fn a_delayed_push_needs_its_token_until_it_commits() {
     let (accepted, ()) = tokio::join!(push(&remote, &refs), revocation);
     assert!(!accepted);
     let origin = fixture.requests.refs(&fixture.repo).await;
-    assert!(!origin.keys().any(|name| name.contains("many-")));
+    assert!(!origin.keys().any(|name| name.contains("long-")));
     fixture.close().await;
 }

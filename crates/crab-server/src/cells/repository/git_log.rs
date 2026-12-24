@@ -26,7 +26,9 @@ use super::{
 };
 use crate::cells::{
     Error, Result,
-    application::{Mutation, MutationResult, Read, Transaction},
+    application::{
+        MAX_DOCUMENT_BYTES, MAX_RESULT_BYTES, Mutation, MutationResult, Read, Transaction,
+    },
 };
 
 const STATE: &str = "git/log/state";
@@ -47,8 +49,9 @@ pub(crate) const MAX_PENDING: u64 = 2048;
 const APPEND_TRIM: u64 = 4;
 /// Installed entries that one [`Settle`] deletes.
 const SETTLE_TRIM: u64 = 256;
-/// Refs that one entry can change. This bounds its document and a page of entries.
-pub(crate) const MAX_REFS: usize = 8;
+/// Refs that one entry can change. The entry then fits into a document even with the
+/// longest names that the origin can hold, unless [`Entry::fits`] finds many quotes.
+pub(crate) const MAX_REFS: usize = 256;
 /// Pushes that one [`Append`] can commit. This bounds how long it holds up the Cell.
 pub(crate) const MAX_GROUP: usize = 32;
 /// How long a client can repeat a push and learn that it already committed.
@@ -183,6 +186,13 @@ pub(crate) struct Entry {
     pub(crate) accepted: AcceptedPublication,
     /// Leaf documents beside this entry. Zero means that the origin has the leaf.
     pub(crate) chunks: usize,
+}
+
+impl Entry {
+    /// Whether a document can hold this entry. The other documents of a push always fit.
+    pub(crate) fn fits(&self) -> bool {
+        serde_json::to_vec(self).is_ok_and(|json| json.len() <= MAX_DOCUMENT_BYTES)
+    }
 }
 
 /// Latest publication of one client request.
@@ -527,7 +537,9 @@ pub(crate) struct Page {
 /// Load uninstalled entries after a sequence. A short page is the last one.
 pub(crate) struct Load;
 
-pub(crate) const PAGE: usize = 51;
+/// A result has to hold this many entries of any size, or nobody can recover the log.
+pub(crate) const PAGE: usize = 15;
+const _: () = assert!(PAGE * MAX_DOCUMENT_BYTES < MAX_RESULT_BYTES);
 
 impl Read for Load {
     const CLASS: &'static str = super::CLASS;

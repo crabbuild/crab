@@ -427,6 +427,37 @@ async fn an_entry_must_describe_exactly_its_own_refs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_page_holds_the_largest_entries_that_the_log_takes() {
+    let owner = Owner::start().await;
+    // A push that moves as many refs as it can, with every field of an entry in use.
+    let largest = async |plan: u8, fill: &str| {
+        let edits = (0..MAX_REFS).map(|number| {
+            let name = format!("refs/tags/{plan:03}/{number:03}{}", fill.repeat(108));
+            assert_eq!(name.len(), 125);
+            CapsuleRefEdit::new(name, None, Some(oid(1)), Some(oid(2)))
+        });
+        let (mut group, _) = owner.prepare_edits(plan, edits.collect(), 64).await;
+        for moved in &mut group.pushes[0].entry.accepted.refs {
+            moved.predecessor = Some("a".repeat(64));
+            moved.lender = Some(moved.name.clone());
+        }
+        group
+    };
+    for plan in 0..=PAGE as u8 {
+        let push = largest(plan, "n").await;
+        assert!(push.pushes[0].entry.fits());
+        let sequence = u64::from(plan) + 1;
+        assert_eq!(owner.append(push).await, Outcome::Accepted { sequence });
+    }
+    let page = owner.load(0).await;
+    assert_eq!(page.entries.len(), PAGE);
+    assert_eq!(owner.load(PAGE as u64).await.entries.len(), 1);
+    // JSON needs two bytes for a quote, so such a push has to go to the origin directly.
+    assert!(!largest(0, "\"").await.pushes[0].entry.fits());
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_request_finds_its_latest_transaction() {
     let mut owner = Owner::start().await;
     let topic = "refs/heads/topic";

@@ -475,7 +475,7 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Git receive and publication
 
 - Git receive validation, publication outcome, and protocol acknowledgement are distinct steps. Trace validate/publish and fault tests before changing error mapping. Source: `crates/crab-server/src/git/receive/mod.rs`.
-- A push of one to eight branches or tags commits in the push log. Its receipt, webhooks, pull request updates, issue closures and push hints commit in that same `Append`. Every other ref write is a direct publication. See [the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
+- A push of up to 256 branches or tags commits in the push log. Its receipt, webhooks, pull request updates, issue closures and push hints commit in that same `Append`. Every other ref write is a direct publication. See [the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
 - A direct publication, and every other writer that holds ref leases, starts with `fence::hold_refs` or `Fence::start_for`. Both settle the log first. Writing the origin beside an open session forks the ref chain.
 - Read refs, roots and leaves of a managed repository through `push_log.capture()` and what derives from it. `Repository.layout` is the origin alone. It lacks accepted pushes until the worker installs them, and names them by run afterwards.
 - Only the owner shows an accepted push before the origin has it. Background work that acts on refs runs on the owner, through `Server::owned_repositories` or `local_repository_owner`. A handler that decides something from another repository's refs calls `Server::catch_up` on it first. Forks need neither: their pushes are direct and they open no session.
