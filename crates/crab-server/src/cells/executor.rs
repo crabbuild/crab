@@ -22,6 +22,8 @@ pub(super) const SANDBOX_LIFE: std::time::Duration =
     std::time::Duration::from_secs((crate::actions::plan::MAX_MINUTES + 10) * 60);
 // Each request includes the writer and base64 data inside Cellar's 256 KiB envelope.
 pub(super) const CHUNK_BYTES: usize = 128 * 1024;
+// A step of 48 KiB, the state of its job and the file table of an artifact.
+const STEP_BYTES: usize = 96 * 1024;
 
 // Both the parent and the ledger compare all immutable Cellar fields.
 // A name can be reused after deletion and never identifies a generation alone.
@@ -415,7 +417,7 @@ pub(super) fn resume(
             .ok_or_else(|| std::io::Error::other("Missing Actions command"))?;
         let mut bytes = serde_json::to_vec(&step)?;
         bytes.push(b'\n');
-        if saved["index"] != index || bytes.len() > 65536 {
+        if saved["index"] != index || bytes.len() > STEP_BYTES {
             return Err(std::io::Error::other("Invalid Actions step").into());
         }
         let next = index + 1;

@@ -95,7 +95,7 @@ impl Context<'_> {
         // status call. A quoted function name must not change that default.
         let evaluate = |value, saw_status: bool| {
             let unsuccessful = if self.step.is_some() {
-                self.runtime.is_some_and(|r| r.failed)
+                self.runtime.is_some_and(super::Observation::failing)
             } else {
                 !self.succeeded()
             };
@@ -208,7 +208,14 @@ impl Context<'_> {
     }
 
     fn lookup(&self, token: &str) -> Check<Operand> {
+        // The local action around a step has inputs and a folder of its own.
+        let call = self.runtime.and_then(|runtime| runtime.calls.last());
         if let Some(name) = token.strip_prefix("github.") {
+            if name == "action_path"
+                && let Some(call) = call
+            {
+                return Ok(Some(call.path.as_str().into()));
+            }
             return github(self.github, name);
         }
         if token == "needs.*.result" {
@@ -237,7 +244,8 @@ impl Context<'_> {
             (Some("inputs"), None) => {
                 // A mapping is the declared type of an input that waits for
                 // the run.
-                return property(self.inputs, key).map(|v| (!v.is_object()).then(|| v.clone()));
+                let inputs = call.map_or(self.inputs, |call| &call.inputs);
+                return property(inputs, key).map(|v| (!v.is_object()).then(|| v.clone()));
             }
             (Some("matrix"), None) => self
                 .matrix
@@ -372,7 +380,9 @@ pub(super) type Scope = (String, String);
 // Only positive patterns add files. A scope selects a superset, never a
 // substitute for ordered glob evaluation on the server. A computed pattern
 // requires a full inventory.
-pub(super) fn hash_scopes(value: &Value) -> Option<BTreeSet<Scope>> {
+pub(super) fn hash_scopes<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+) -> Option<BTreeSet<Scope>> {
     fn visit(node: &SpannedExpr<'_>, out: &mut BTreeSet<Scope>) -> Option<()> {
         match &node.inner {
             Expr::Call(call) if matches!(call.func, Function::HashFiles) => {
@@ -427,7 +437,9 @@ pub(super) fn hash_scopes(value: &Value) -> Option<BTreeSet<Scope>> {
         Some(())
     }
     let mut out = BTreeSet::new();
-    collect(value, &mut out)?;
+    for value in values {
+        collect(value, &mut out)?;
+    }
     Some(out)
 }
 
@@ -533,8 +545,8 @@ impl<'a> Evaluation<'a> {
                         // Revoked jobs cannot request another step, even for always().
                         return Ok(self.context.runtime.map(|r| {
                             Value::Bool(match call.func {
-                                Success => !r.failed,
-                                Failure => r.failed,
+                                Success => !r.failing(),
+                                Failure => r.failing(),
                                 _ => false,
                             })
                         }));

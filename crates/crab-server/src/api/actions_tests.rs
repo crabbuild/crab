@@ -233,8 +233,8 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
             matrix.replace("actions/checkout@v4", "./local"),
             Some((
                 "- uses: ./local",
-                "expected a pinned action",
-                "Local step actions",
+                "a local action needs the commit in the workspace",
+                "Start the job with actions/checkout",
             )),
         ),
         (
@@ -288,6 +288,60 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
         );
     }
     assert_eq!(h.json(RUNS, &alice).await, json!({"runs":[],"next":null}));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_reads_the_local_actions_of_its_commit() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let write = |file: &str, text: &str| {
+        let file = path.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    let plan = async || {
+        git::success(path, &["add", "--all", "."]).await;
+        git::success(path, &["commit", "-m", "actions"]).await;
+        assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+        let route = format!("{ROUTE}/ci.yml/plan");
+        let event = json!({"event":"push","branch":"main"});
+        let response = h.write(Method::POST, &route, &alice, event).await;
+        let ok = response.status() == StatusCode::OK;
+        let body = response.json::<Value>().await.unwrap();
+        assert_eq!(ok, body["reason"].is_null(), "{body}");
+        body
+    };
+    let steps = |steps: &str| format!("runs:\n  using: composite\n  steps:\n    - {steps}\n");
+    write(
+        ".github/workflows/ci.yml",
+        "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: ./tools/greet\n",
+    );
+    write("tools/greet/action.yml", &steps("uses: ./tools/print"));
+    let print = "tools/print/action.yaml";
+    write(print, &steps("{run: echo one, shell: bash}"));
+    let first = plan().await;
+    write(print, &steps("{run: echo two, shell: bash}"));
+    let second = plan().await;
+    assert_ne!(first["plan_digest"], second["plan_digest"]);
+    write(print, &steps("run: echo two"));
+    let problem = plan().await;
+    assert_eq!(problem["path"], print);
+    assert_eq!(problem["line"], 4);
+    assert_eq!(problem["reason"], "missing shell");
+    std::fs::remove_file(path.join(print)).unwrap();
+    let problem = plan().await;
+    assert_eq!(problem["path"], "tools/greet/action.yml");
+    assert_eq!(problem["reason"], "unavailable action file");
     h.close().await;
 }
 
@@ -4764,7 +4818,7 @@ async fn events_without_a_run_report_their_reason() {
     assert_eq!(checks["checks_satisfied"], false);
     assert_eq!(
         checks["checks"][0]["description"],
-        "No workflow run: the pull request changes the workflow or a workflow it calls. Merge the workflow change first. Pull requests run the base branch definition."
+        "No workflow run: the pull request changes the workflow, or a workflow or local action it uses. Merge the workflow change first. Pull requests run the base branch definition."
     );
     assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]));
     close_with_worker(h, worker).await;

@@ -504,6 +504,38 @@ without a branch. The remote `origin` names the address of the repository if
 Crab knows its public address. A job has no credentials for it, and it reaches
 the server only as an [approved server](#network-access).
 
+### Local actions
+
+A step can use a composite action of the same repository. Its path starts with
+`./`, and `actions/checkout` must be the first step of the job:
+
+```yaml
+steps:
+  - uses: actions/checkout@v7
+  - id: setup
+    uses: ./.github/actions/setup
+    with:
+      lane: blue
+  - run: echo "${{ steps.setup.outputs.version }}"
+```
+
+Crab reads `action.yml`, or else `action.yaml`, from this folder of the commit.
+
+| Topic | Rule |
+| --- | --- |
+| Log and limits | Each step of an action has its own place in the log, such as `setup / Install`. It counts toward the 32 steps of the job |
+| `run` | Needs its own `shell`, `bash` or `sh`. The `defaults.run` of the workflow do not apply |
+| `uses` | The [supported actions](#supported-actions) other than checkout, and more local actions. Workflows and actions can use each other up to ten levels deep |
+| Expressions | `inputs`, `steps` and `success()` or `failure()` belong to the action. `job.status` stays that of the job. `needs` is not available |
+| Files | `${{ github.action_path }}` and `GITHUB_ACTION_PATH` name the folder of the action |
+
+The signed approval covers the file of each local action. A changed action
+needs a new approval, and a pull request that changes one starts no run. An
+action does not start if an earlier step changed its file in the workspace.
+
+Local JavaScript and Docker actions return 422, and so does `timeout-minutes` on
+a step that uses a local action.
+
 ### Planning conditions
 
 The Rust planner reads one YAML document from the captured commit. It
@@ -907,9 +939,9 @@ the text can change.
 | --- | --- | --- |
 | `filtered` | The event, branch, activity or path filters do not match | Check the filters under `on` |
 | `unsupported` | Crab cannot run part of the workflow. `source` has its `path` and `line` | Follow `remediation` |
-| `executor` | A job has steps that the executor cannot run | Use at most 32 steps. Put `actions/checkout` first and allow `contents: read` |
+| `executor` | A job has steps that the executor cannot run | Use at most 32 steps, with those of local actions. Put `actions/checkout` first and allow `contents: read` |
 | `unapproved` | No current signed approval covers the plan | Ask the administrator to sign it again |
-| `definition` | The pull request changes the workflow or one that it calls | Merge the workflow change first |
+| `definition` | The pull request changes the workflow, or a workflow or local action that it uses | Merge that change first |
 | `conflict` | The pull request conflicts with its base | Resolve the conflict and push |
 | `comparison` | The changed paths have no proven base or exceed the limits | Change fewer files at once or remove the path filters |
 | `merge_limit` | The test merge exceeds the read limits | Update the head branch from its base, or split the pull request |

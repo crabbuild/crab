@@ -693,19 +693,53 @@ impl PrepareStep {
             .map_err(Error::Invalid)
     }
 
-    // The inner error is the workflow's own and fails the job.
-    pub(super) fn outcome(
-        self,
-        ctx: &Transaction<'_>,
-    ) -> Result<std::result::Result<Outcome, &'static str>> {
+    /// Closes the local actions that end with this step, and the job after its
+    /// last step.
+    pub(super) fn finish(self, ctx: &Transaction<'_>, last: bool) -> Result<Finished> {
+        let mut finished = Finished {
+            observation: self.observation.clone(),
+            ..Default::default()
+        };
+        if self.observation.calls.is_empty() && !last {
+            return Ok(finished);
+        }
         let (plan, changes) = self.load(ctx)?;
-        Ok(plan
-            .job_outputs(&changes, self.job, &self.observation)
-            .map(|outputs| Outcome {
-                failed: self.observation.failed,
-                outputs,
-            }))
+        let (mut observation, reason) = plan
+            .settle(&changes, self.job, self.step, &self.observation)
+            .map_err(Error::Invalid)?;
+        finished.problem =
+            reason.map(|reason| format!("The action could not pass on its outputs: {reason}."));
+        if last {
+            let outputs = plan.job_outputs(&changes, self.job, &observation);
+            // As on GitHub, a broken output fails the job.
+            if let Err(reason) = outputs
+                && !observation.failed
+            {
+                let problem = format!("A job output could not be evaluated: {reason}.");
+                finished.problem.get_or_insert(problem);
+            }
+            finished.outcome = Some(Outcome {
+                failed: observation.failed || outputs.is_err(),
+                outputs: outputs.unwrap_or_default(),
+            });
+        }
+        // The outputs of an action can take the room of the inventory. The next
+        // hashFiles call then fails, as when the runner had to leave it out.
+        if serde_json::to_vec(&observation)?.len() > super::executor::OBSERVATION_BYTES {
+            observation.files = None;
+        }
+        finished.observation = observation;
+        Ok(finished)
     }
+}
+
+/// What a step leaves to the next one, or to the job after the last one.
+#[derive(Default)]
+pub(super) struct Finished {
+    pub observation: crate::actions::plan::Observation,
+    pub outcome: Option<Outcome>,
+    /// Why the workflow's own expressions failed. The log shows it.
+    pub problem: Option<String>,
 }
 
 pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -> Result<Value> {

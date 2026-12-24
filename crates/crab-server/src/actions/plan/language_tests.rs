@@ -353,7 +353,6 @@ fn diagnostic_tracks_the_actual_mapping_not_script_or_comment_text() {
 fn calling(files: &[(&str, &str)]) -> Result<Plan, Diagnostic> {
     let path = |name: &str| format!(".github/workflows/{name}.yml");
     let discovery = Discovery {
-        diagnostic: None,
         workflows: files
             .iter()
             .map(|(name, source)| super::super::Workflow {
@@ -363,6 +362,7 @@ fn calling(files: &[(&str, &str)]) -> Result<Plan, Diagnostic> {
                 source: Some((*source).into()),
             })
             .collect(),
+        ..Default::default()
     };
     manual(&discovery, &path("ci"), Fields::new(), "refs/heads/main")
 }
@@ -660,13 +660,13 @@ fn compare_with_github_actions_language_services() {
     for (i, source) in workflows.iter().enumerate() {
         let path = ".github/workflows/ci.yml";
         let discovery = Discovery {
-            diagnostic: None,
             workflows: vec![super::super::Workflow {
                 path: path.into(),
                 oid: "a".repeat(40),
                 diagnostic: None,
                 source: Some((*source).into()),
             }],
+            ..Default::default()
         };
         let event = if *source == rerun || *source == cache {
             Event::WorkflowDispatch {
@@ -923,7 +923,7 @@ fn inventory_covers_nested_expressions_and_falls_back_for_dynamic_patterns() {
     });
     let scope = |start: &str, end: &str| (start.to_owned(), end.to_owned());
     assert_eq!(
-        condition::hash_scopes(&request).unwrap(),
+        condition::hash_scopes([&request]).unwrap(),
         [
             scope("", ".lock"),
             scope("a/b.txt", ""),
@@ -933,9 +933,9 @@ fn inventory_covers_nested_expressions_and_falls_back_for_dynamic_patterns() {
         ]
         .into()
     );
-    assert!(condition::hash_scopes(&json!({"if":"hashFiles(env.PATH)"})).is_none());
+    assert!(condition::hash_scopes([&json!({"if":"hashFiles(env.PATH)"})]).is_none());
     assert_eq!(
-        condition::hash_scopes(&json!({"run":"echo"})),
+        condition::hash_scopes([&json!({"run":"echo"})]),
         Some([].into())
     );
 }

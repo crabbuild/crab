@@ -4632,6 +4632,15 @@ index it in place, which verifies every object. The disk must also hold the
 worktree, block rounding, index and job outputs. After recording submit
 intent, later observations do no Git work.
 
+Local composite actions run without a nested runner. The planner reads their
+files from the commit, checks their steps with the inputs of each call and keeps
+the files in the plan, so its digest covers them. Their steps then run in place
+of the step that uses them. The parent evaluates the inputs before the first of
+these steps and the outputs after the last one. In between, the runner keeps the
+inputs, step results and status of each open action beside those of the job, in
+the same 16 KiB. The [evaluator](../../../crates/crab-server/src/actions/plan/composite.rs)
+compares the file in the workspace with the plan before an action starts.
+
 The [Git push test](../../../crates/crab-server/src/api/pulls/tests/candidate.rs)
 verified that writers cannot create a source ref in the reserved event tree
 or block it by creating an ancestor. A neighboring ref succeeded. This
@@ -4886,9 +4895,9 @@ It adds no per-file object requests.
 - Run checkout at the declared step. Bind the exact SHA and PR merge parents,
   verify HEAD and qualify post-job credential retirement.
 - Deliver the independently installable catalog, Ubuntu images, Node tools,
-  job contexts, read-only identity, local action resolution, broader artifact
-  support and production-scale cache services. Qualify the section 4 action set with all GitHub access
-  denied, including a cold setup and an upgrade.
+  job contexts, read-only identity, broader artifact support and
+  production-scale cache services. Qualify the section 4 action set with all
+  GitHub access denied, including a cold setup and an upgrade.
 - Release retention and admission only through the recorded cleanup ordering.
 
 **Exit gate:** manual dispatch of an unchanged private workflow checks out

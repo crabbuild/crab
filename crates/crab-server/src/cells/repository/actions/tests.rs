@@ -830,7 +830,7 @@ fn refusals(ctx: &mut Transaction<'_>, workflow: Uuid) -> Result<()> {
     let refused = Err(Some(skips::Reason::Definition));
     let plans = [(PATH.into(), refused)].into();
     answer(ctx, event, oid('c'), Some(parents.clone()), plans)?;
-    let expected = "No workflow run: the pull request changes the workflow or a workflow it calls. Merge the workflow change first. Pull requests run the base branch definition.";
+    let expected = "No workflow run: the pull request changes the workflow, or a workflow or local action it uses. Merge the workflow change first. Pull requests run the base branch definition.";
     assert_eq!(blocked(ctx)?, expected);
     remove_root(ctx, &unused)
 }

@@ -1,0 +1,578 @@
+use super::super::{Discovery, manual};
+use super::*;
+use serde_json::json;
+
+const CI: &str = ".github/workflows/ci.yml";
+
+fn discovery(files: &[(&str, &str)]) -> Discovery {
+    let (workflows, actions): (Vec<_>, Vec<_>) = files
+        .iter()
+        .partition(|(path, _)| path.starts_with(".github/workflows/"));
+    Discovery {
+        workflows: workflows
+            .into_iter()
+            .map(|(path, source)| crate::actions::Workflow {
+                path: (*path).into(),
+                oid: "a".repeat(40),
+                diagnostic: None,
+                source: Some((*source).into()),
+            })
+            .collect(),
+        actions: actions
+            .into_iter()
+            .map(|(path, source)| ((*path).into(), (*source).into()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn planned(files: &[(&str, &str)]) -> Result<Plan, super::super::Diagnostic> {
+    manual(&discovery(files), CI, Fields::new(), "refs/heads/main")
+}
+
+// A workflow whose job has these steps after its checkout.
+fn workflow(steps: &str) -> String {
+    let steps = steps.replace('\n', "\n      ");
+    format!(
+        "on: workflow_dispatch\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      {steps}\n"
+    )
+}
+
+// Prepares the steps of a job as the host does, and reports as the runner does.
+struct Job {
+    plan: Plan,
+    seen: Observation,
+    index: usize,
+}
+
+impl Job {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let plan = planned(files).unwrap();
+        assert!(plan.supports_executor());
+        let files = plan.sources.iter();
+        let files = files.map(|(path, text)| (path.clone(), Sha256::digest(text).into()));
+        let seen = Observation {
+            files: Some(files.collect()),
+            ..Default::default()
+        };
+        let mut job = Self {
+            plan,
+            seen,
+            index: 0,
+        };
+        // The checkout.
+        job.step(0, &[]);
+        job
+    }
+
+    // The instruction for the next step, and why outputs could not be passed on.
+    fn step(&mut self, exit: i32, outputs: &[(&str, &str)]) -> (Value, Option<&'static str>) {
+        let index = self.index;
+        let changes = BTreeMap::new();
+        let instruction = self
+            .plan
+            .prepare_step(&changes, 0, index, &self.seen)
+            .unwrap();
+        // The names of the steps stay on the host.
+        let labels = json!(instruction.labels);
+        let mut instruction = serde_json::to_value(instruction).unwrap();
+        instruction["labels"] = labels;
+        if let Some(state) = instruction.get("state") {
+            self.seen.failed = state["failed"].as_bool().unwrap();
+            self.seen.steps = serde_json::from_value(state["steps"].clone()).unwrap();
+            let calls = state.get("calls").cloned().unwrap_or_else(|| json!([]));
+            self.seen.calls = serde_json::from_value(calls).unwrap();
+        }
+        let step = &instruction["step"];
+        let failed = exit != 0 || !instruction["error"].is_null();
+        let outcome = match (step.is_null(), failed) {
+            (true, _) => "skipped",
+            (false, true) => "failure",
+            (false, false) => "success",
+        };
+        let tolerated = step["continue-on-error"] == true;
+        let conclusion = if tolerated { "success" } else { outcome };
+        let result = Step {
+            outcome: outcome.into(),
+            conclusion: conclusion.into(),
+            outputs: outputs
+                .iter()
+                .map(|(name, value)| ((*name).into(), (*value).into()))
+                .collect(),
+        };
+        let (steps, status) = match self.seen.calls.last_mut() {
+            Some(call) => (&mut call.steps, &mut call.failed),
+            None => (&mut self.seen.steps, &mut self.seen.failed),
+        };
+        *status |= conclusion == "failure";
+        if let Some(id) = instruction["id"].as_str() {
+            steps.insert(id.into(), result);
+        }
+        let (seen, reason) = self.plan.settle(&changes, 0, index, &self.seen).unwrap();
+        self.seen = seen;
+        self.index += 1;
+        (instruction, reason)
+    }
+
+    // The commands of all later steps, each of which ends with success.
+    fn commands(&mut self) -> Vec<Value> {
+        let left = self.plan.layout(&self.document()).unwrap().steps.len() - self.index;
+        (0..left)
+            .map(|_| self.step(0, &[]).0["step"]["run"].clone())
+            .collect()
+    }
+
+    fn document(&self) -> Value {
+        let doc = source::parse(&self.plan.sources[CI], &mut None).unwrap().0;
+        doc["jobs"]["build"].clone()
+    }
+
+    fn outcome(&self, id: &str) -> [&str; 2] {
+        let step = &self.seen.steps[id];
+        [&step.outcome, &step.conclusion]
+    }
+}
+
+const GREET: &str = r#"name: Greet
+description: Says hello
+author: Crab
+branding: {icon: sun}
+inputs:
+  name: {description: Who, required: true}
+  greeting: {default: "Hello on ${{ github.ref_name }}"}
+  count: {}
+outputs:
+  text: {description: The text, value: "${{ steps.say.outputs.text }}!"}
+  level: {value: "${{ env.LEVEL }}"}
+runs:
+  using: Composite
+  steps:
+    - id: say
+      shell: bash
+      env: {TEXT: "${{ inputs.greeting }}, ${{ inputs.NAME }} x${{ inputs.count }}"}
+      run: ${{ github.action_path }}/say.sh
+    - name: Report
+      if: inputs.count == '3'
+      shell: sh
+      working-directory: ${{ github.action_path }}
+      run: echo ${{ env.LEVEL }} ${{ env.LATE }} ${{ env.TEXT }}.
+"#;
+
+#[test]
+fn an_action_sees_its_inputs_and_passes_on_its_outputs() {
+    let caller = r#"on: workflow_dispatch
+env: {LEVEL: workflow, BASE: workflow}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults: {run: {shell: sh, working-directory: web}}
+    outputs: {text: "${{ steps.greet.outputs.text }}"}
+    steps:
+      - uses: actions/checkout@v4
+      - id: greet
+        name: Greet
+        uses: ./.github/actions/greet/
+        with: {Name: World, count: 3, other: ignored}
+        env: {LEVEL: "call-${{ env.BASE }}"}
+      - run: echo ${{ steps.greet.outputs.text }} ${{ steps.greet.outputs.level }} ${{ env.LEVEL }}
+"#;
+    let file = ".github/actions/greet/action.yml";
+    let mut job = Job::new(&[(CI, caller), (file, GREET)]);
+    let (say, _) = job.step(0, &[("text", "Hello")]);
+    assert_eq!(
+        say["labels"],
+        json!([
+            "actions/checkout@v4",
+            "Greet / say",
+            "Greet / Report",
+            "Run shell command"
+        ])
+    );
+    assert_eq!((&say["id"], &say["count"]), (&json!("say"), &json!(4)));
+    assert_eq!(
+        say["step"],
+        json!({
+            "id": "say",
+            "shell": "bash",
+            "run": "/tmp/job/workspace/.github/actions/greet/say.sh",
+            "action_path": "/tmp/job/workspace/.github/actions/greet",
+            "env": {
+                "BASE": "workflow",
+                "LEVEL": "call-workflow",
+                "TEXT": "Hello on main, World x3",
+            },
+        })
+    );
+    // What a step writes to GITHUB_ENV never replaces the env of the call.
+    for name in ["LEVEL", "LATE"] {
+        job.seen.env.insert(name.into(), "late".into());
+    }
+    let (report, _) = job.step(0, &[]);
+    assert_eq!(report["step"]["run"], "echo call-workflow late .");
+    assert_eq!(report["step"]["shell"], "sh");
+    let path = ".github/actions/greet";
+    assert_eq!(report["step"]["working-directory"], path);
+    assert!(job.seen.calls.is_empty());
+    let (after, _) = job.step(0, &[]);
+    assert_eq!(after["step"]["run"], "echo Hello! call-workflow late");
+    assert_eq!(after["step"]["working-directory"], "web");
+    assert!(after["step"].get("action_path").is_none());
+    let outputs = job.plan.job_outputs(&BTreeMap::new(), 0, &job.seen);
+    assert_eq!(outputs.unwrap()["text"], "Hello!");
+}
+
+const STATUS: &str = r#"runs:
+  using: composite
+  steps:
+    - {id: first, shell: sh, run: echo first}
+    - {shell: sh, run: echo default}
+    - {if: failure(), shell: sh, run: "echo failed ${{ job.status }} ${{ steps.first.outcome }}"}
+    - {if: always(), shell: sh, run: echo always}
+"#;
+
+#[test]
+fn the_status_inside_an_action_is_its_own() {
+    let steps = |options: &str| {
+        workflow(&format!(
+            "- {{id: call, uses: ./status, {options}}}\n- run: echo next\n- {{if: failure(), run: echo cleanup}}"
+        ))
+    };
+    let run = |options: &str, exit: i32| {
+        let mut job = Job::new(&[(CI, &steps(options)), ("status/action.yaml", STATUS)]);
+        let mut commands = vec![job.step(exit, &[]).0["step"]["run"].clone()];
+        commands.extend(job.commands());
+        let commands = commands
+            .iter()
+            .map(|c| c.as_str().unwrap_or("-").to_owned());
+        let outcome = job.outcome("call").map(str::to_owned);
+        (commands.collect::<Vec<_>>(), outcome, job.seen.failed)
+    };
+    let owned = |list: [&str; 2]| list.map(str::to_owned);
+    assert_eq!(
+        run("name: Call", 0),
+        (
+            [
+                "echo first",
+                "echo default",
+                "-",
+                "echo always",
+                "echo next",
+                "-"
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            owned(["success", "success"]),
+            false
+        )
+    );
+    // The job still counts as successful while the action cleans up.
+    let failed = "echo failed success failure";
+    assert_eq!(
+        run("name: Call", 1),
+        (
+            [
+                "echo first",
+                "-",
+                failed,
+                "echo always",
+                "-",
+                "echo cleanup"
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            owned(["failure", "failure"]),
+            true
+        )
+    );
+    assert_eq!(
+        run("continue-on-error: true", 1),
+        (
+            ["echo first", "-", failed, "echo always", "echo next", "-"]
+                .map(str::to_owned)
+                .to_vec(),
+            owned(["failure", "success"]),
+            false
+        )
+    );
+    // Not even always() runs a step of an action that was skipped.
+    assert_eq!(
+        run("if: github.ref_name == 'other'", 0),
+        (
+            ["-", "-", "-", "-", "echo next", "-"]
+                .map(str::to_owned)
+                .to_vec(),
+            owned(["skipped", "skipped"]),
+            false
+        )
+    );
+}
+
+#[test]
+fn a_failed_job_does_not_fail_the_steps_of_a_cleanup_action() {
+    let steps = "- run: exit 1\n- {if: always(), uses: ./status}";
+    let mut job = Job::new(&[(CI, &workflow(steps)), ("status/action.yml", STATUS)]);
+    job.step(1, &[]);
+    let commands = job.commands();
+    let expected = json!(["echo first", "echo default", null, "echo always"]);
+    assert_eq!(json!(commands), expected);
+    assert!(job.seen.failed);
+}
+
+#[test]
+fn nested_actions_keep_their_steps_and_inputs_apart() {
+    let outer = r#"inputs: {who: {default: nobody}}
+outputs: {all: {value: "${{ steps.a.outputs.x }}-${{ steps.b.outputs.x }}"}}
+runs:
+  using: composite
+  steps:
+    - {id: a, shell: sh, run: "echo outer ${{ inputs.who }}"}
+    - {id: b, uses: ./inner, with: {who: "${{ steps.a.outputs.x }}"}}
+    - {shell: sh, run: "echo ${{ steps.b.outputs.x }} ${{ inputs.who }} ${{ github.action_path }}"}
+"#;
+    let inner = r#"inputs: {who: {}, twice: {default: "${{ runner.os }}"}}
+outputs: {x: {value: "<${{ steps.a.outputs.x }}>"}}
+runs:
+  using: composite
+  steps:
+    - {id: a, shell: sh, run: "echo inner ${{ inputs.who }} ${{ inputs.twice }}"}
+"#;
+    let steps = "- {id: a, run: echo job}\n- {id: b, uses: ./outer, with: {who: me}}\n- run: echo ${{ steps.a.outputs.x }} ${{ steps.b.outputs.all }}";
+    let mut job = Job::new(&[
+        (CI, &workflow(steps)),
+        ("outer/action.yml", outer),
+        ("inner/action.yml", inner),
+    ]);
+    job.seen.runner.insert("os".into(), "Linux".into());
+    let mut commands = Vec::new();
+    for outputs in [&[("x", "1")][..], &[("x", "2")], &[("x", "3")], &[], &[]] {
+        let (instruction, reason) = job.step(0, outputs);
+        assert_eq!(reason, None);
+        commands.push(instruction["step"]["run"].clone());
+        if commands.len() == 3 {
+            assert_eq!(instruction["labels"][3], "./outer / ./inner / a");
+        }
+    }
+    let expected = json!([
+        "echo job",
+        "echo outer me",
+        "echo inner 2 Linux",
+        "echo <3> me /tmp/job/workspace/outer",
+        "echo 1 2-<3>",
+    ]);
+    assert_eq!(json!(commands), expected);
+}
+
+#[test]
+fn an_action_runs_only_as_it_was_planned() {
+    let steps = "- {id: call, uses: ./status, continue-on-error: true}\n- run: echo next";
+    let files: &[(&str, &str)] = &[(CI, &workflow(steps)), ("status/action.yml", STATUS)];
+    let changed = [("status/action.yml".to_owned(), [1; 32])];
+    for (files_seen, reason) in [
+        (None, "its file could not be read"),
+        (Some([].into()), "its file is missing in the workspace"),
+        (
+            Some(changed.into()),
+            "its file has changed since the checkout",
+        ),
+    ] {
+        let mut job = Job::new(files);
+        job.seen.files = files_seen;
+        let (first, _) = job.step(0, &[]);
+        assert_eq!(
+            first["error"],
+            format!("This action could not start: {reason}.")
+        );
+        assert_eq!(first["step"], json!({}));
+        let rest = job.commands();
+        assert_eq!(json!(rest), json!([null, null, null, "echo next"]));
+        assert_eq!(job.outcome("call"), ["failure", "success"]);
+    }
+    // The runner must look at the file right before the action starts.
+    let plan = planned(files).unwrap();
+    let checkout = plan
+        .prepare_step(&BTreeMap::new(), 0, 0, &Observation::default())
+        .unwrap();
+    let checkout = serde_json::to_value(checkout).unwrap();
+    assert_eq!(checkout["file_scope"], json!([["status/action.yml", ""]]));
+}
+
+#[test]
+fn what_an_action_receives_and_returns_stays_within_the_state_of_the_job() {
+    let echo = r#"inputs: {text: {}}
+outputs: {text: {value: "${{ inputs.text }}${{ steps.a.outputs.x }}"}, copy: {value: "${{ steps.a.outputs.x }}"}}
+runs: {using: composite, steps: [{id: a, shell: sh, run: echo a}, {if: always(), shell: sh, run: echo b}]}
+"#;
+    let steps = "- {id: big, run: echo big}\n- {id: call, uses: ./echo, with: {text: \"${{ steps.big.outputs.x }}\"}}\n- {if: always(), run: \"echo ${{ steps.call.outcome }}[${{ steps.call.outputs.text }}]\"}";
+    let files: &[(&str, &str)] = &[(CI, &workflow(steps)), ("echo/action.yml", echo)];
+    // A value that fits in one place does not fit in two.
+    let mut job = Job::new(files);
+    job.step(0, &[("x", &"x".repeat(9000))]);
+    let (first, _) = job.step(0, &[]);
+    assert_eq!(
+        first["error"],
+        "This action could not start: its inputs and environment exceed 16 KiB."
+    );
+    assert_eq!(json!(job.commands()), json!([null, "echo failure[]"]));
+
+    let mut job = Job::new(files);
+    job.step(0, &[("x", "")]);
+    job.step(0, &[("x", &"x".repeat(4000))]);
+    let (_, reason) = job.step(0, &[]);
+    assert_eq!(reason, None);
+    let (last, _) = job.step(0, &[]);
+    let expected = format!("echo success[{}]", "x".repeat(4000));
+    assert_eq!(last["step"]["run"], expected);
+
+    let mut job = Job::new(files);
+    job.step(0, &[("x", "")]);
+    job.step(0, &[("x", &"x".repeat(9000))]);
+    let (_, reason) = job.step(0, &[]);
+    assert_eq!(reason, Some("the outputs of its steps exceed 16 KiB"));
+    assert_eq!(json!(job.commands()), json!(["echo failure[]"]));
+}
+
+#[test]
+fn an_action_belongs_to_the_approved_plan() {
+    let steps = workflow("- uses: ./status");
+    let action = "status/action.yml";
+    let plan = planned(&[(CI, &steps), (action, STATUS)]).unwrap();
+    let changed = STATUS.replace("echo first", "echo other");
+    let other = planned(&[(CI, &steps), (action, &changed)]).unwrap();
+    assert_ne!(plan.digest().unwrap(), other.digest().unwrap());
+    let trusted = |files: &[(&str, &str)]| plan.matches_definitions(&discovery(files));
+    assert!(trusted(&[(CI, &steps), (action, STATUS)]));
+    assert!(!trusted(&[(CI, &steps), (action, &changed)]));
+    // The first name wins, so a new file can replace an action.
+    assert!(!trusted(&[(CI, &steps), ("status/action.yaml", STATUS)]));
+    let encoded = serde_json::to_vec(&plan).unwrap();
+    let restored: Plan = serde_json::from_slice(&encoded).unwrap();
+    assert!(restored.supports_executor());
+    assert_eq!(restored.digest().unwrap(), plan.digest().unwrap());
+}
+
+#[test]
+fn planning_names_the_file_and_line_of_a_problem_in_an_action() {
+    let action = |steps: &str| format!("runs:\n  using: composite\n  steps:\n    {steps}\n");
+    let caller = |step: &str| workflow(&format!("- {step}"));
+    let local = "uses: ./a";
+    let refused = |workflow: String, action: String| {
+        let files: &[(&str, &str)] = &[(CI, &workflow), ("a/action.yml", &action)];
+        let problem = planned(files).err().unwrap();
+        (problem.path, problem.line, problem.reason.into_owned())
+    };
+    let inside = |line, reason: &str| ("a/action.yml".to_owned(), Some(line), reason.to_owned());
+    for (steps, line, reason) in [
+        ("- run: echo", 4, "missing shell"),
+        ("- {run: echo, shell: pwsh}", 4, "unsupported shell"),
+        (
+            "- {run: echo, shell: sh, timeout-minutes: 1}",
+            4,
+            "unknown or unsupported workflow key",
+        ),
+        (
+            "- uses: actions/checkout@v4",
+            4,
+            "unsupported checkout in a local action",
+        ),
+        ("- uses: ./a", 4, "recursive or excessive action calls"),
+        ("- uses: ./missing", 4, "unavailable action file"),
+        (
+            "- {run: \"echo ${{ secrets.KEY }}\", shell: sh}",
+            4,
+            "unsupported condition or undeclared dependency",
+        ),
+        (
+            "- {run: \"echo ${{ inputs.unknown }}\", shell: sh}",
+            4,
+            "unknown condition variable",
+        ),
+    ] {
+        assert_eq!(
+            refused(caller(local), action(steps)),
+            inside(line, reason),
+            "{steps}"
+        );
+    }
+    let step = "- {run: echo, shell: sh}";
+    for (action, line, reason) in [
+        (
+            "runs: {using: node20, main: index.js}".into(),
+            1,
+            "unsupported kind of local action",
+        ),
+        ("name: none".into(), 1, "unsupported kind of local action"),
+        (
+            format!("inputs: {{'a b': {{}}}}\n{}", action(step)),
+            1,
+            "invalid input of a local action",
+        ),
+        (
+            format!("{}outputs: {{x: {{}}}}\n", action(step)),
+            5,
+            "invalid output of a local action",
+        ),
+    ] {
+        assert_eq!(refused(caller(local), action), inside(line, reason));
+    }
+    let at_call = |reason: &str| (CI.to_owned(), Some(7), reason.to_owned());
+    for (step, reason) in [
+        ("uses: ./b", "unavailable action file"),
+        ("uses: ./../a", "expected a pinned action"),
+        (
+            "{uses: ./a, timeout-minutes: 5}",
+            "unsupported timeout for a local action",
+        ),
+        ("{uses: ./a, shell: sh}", "invalid run or uses step"),
+    ] {
+        assert_eq!(
+            refused(caller(step), action("- {run: echo, shell: sh}")),
+            at_call(reason),
+            "{step}"
+        );
+    }
+    // Without the commit there is no file to run.
+    let bare = workflow("- uses: ./a").replace("- uses: actions/checkout@v4", "- run: echo");
+    let reason = "a local action needs the commit in the workspace";
+    assert_eq!(refused(bare, action(step)), at_call(reason));
+}
+
+#[test]
+fn a_job_counts_the_steps_of_its_actions() {
+    let five = format!(
+        "runs: {{using: composite, steps: [{}]}}",
+        ["{run: echo, shell: sh}"; 5].join(",")
+    );
+    let plan = |calls: usize| {
+        let steps = workflow(&["- uses: ./five"; 13][..calls].join("\n"));
+        planned(&[(CI, &steps), ("five/action.yml", &five)])
+    };
+    assert!(plan(6).unwrap().supports_executor());
+    assert!(!plan(7).unwrap().supports_executor());
+    assert_eq!(plan(13).err().unwrap().reason, "invalid step count");
+}
+
+#[test]
+fn only_local_paths_name_an_action() {
+    for (uses, folder) in [
+        ("./", Some("")),
+        ("./.", Some("")),
+        ("./a/./b/", Some("a/b")),
+        ("./.github/workflows/x.yml", Some(".github/workflows/x.yml")),
+        ("./../a", None),
+        ("./.git/a", None),
+        ("a/b@v1", None),
+        ("docker://a", None),
+    ] {
+        assert_eq!(target(uses).as_deref(), folder, "{uses}");
+    }
+    assert_eq!(files(""), ["action.yml", "action.yaml"]);
+    assert_eq!(files("a/b"), ["a/b/action.yml", "a/b/action.yaml"]);
+    let source = r#"jobs:
+  call: {uses: ./.github/workflows/x.yml}
+  build: {steps: [{uses: actions/checkout@v4}, {uses: ./a}, {run: echo ./b}]}
+runs: {steps: [{uses: ./c/}]}
+"#;
+    let found: Vec<_> = uses(source).into_iter().collect();
+    assert_eq!(found, [".github/workflows/x.yml", "a", "c"]);
+    assert!(uses("jobs: [./a").is_empty());
+}

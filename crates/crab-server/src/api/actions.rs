@@ -107,7 +107,13 @@ async fn inspect(
             .map_err(crate::Error::from)?;
         let outcome = async {
             let snapshot = git.snapshot(&revision, &operation).await?;
-            let discovery = actions::discover(&snapshot, &operation).await?;
+            let mut discovery = actions::discover(&snapshot, &operation).await?;
+            if let Some((filename, _)) = &preview {
+                let path = format!(".github/workflows/{filename}");
+                discovery
+                    .load_actions([&path], &snapshot, &operation)
+                    .await?;
+            }
             Ok((Some(snapshot.commit_oid().to_string()), discovery))
         }
         .await;
@@ -363,17 +369,18 @@ pub(super) async fn dispatch(
             return Ok(None);
         }
         let paths = default.paths();
-        if selected == head.name {
-            return Ok(Some((paths, default, snapshot.commit(&operation).await?)));
-        }
-        let selected = git
-            .snapshot(&Revision::Reference(selected.into()), &operation)
+        let (snapshot, mut discovery) = if selected == head.name {
+            (snapshot, default)
+        } else {
+            let revision = Revision::Reference(selected.into());
+            let snapshot = git.snapshot(&revision, &operation).await?;
+            let discovery = actions::discover(&snapshot, &operation).await?;
+            (snapshot, discovery)
+        };
+        discovery
+            .load_actions([&path], &snapshot, &operation)
             .await?;
-        Ok(Some((
-            paths,
-            actions::discover(&selected, &operation).await?,
-            selected.commit(&operation).await?,
-        )))
+        Ok(Some((paths, discovery, snapshot.commit(&operation).await?)))
     }
     .await;
     let (paths, discovery, revision) = operation

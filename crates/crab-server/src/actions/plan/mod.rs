@@ -3,6 +3,8 @@ pub(crate) mod artifact;
 pub(crate) mod cache;
 mod catalog;
 pub(crate) use catalog::digest as inventory_digest;
+mod composite;
+pub(crate) use composite::{files as action_files, uses as local_uses};
 mod condition;
 mod event;
 mod inputs;
@@ -24,6 +26,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    rc::Rc,
 };
 
 type Fields = Map<String, Value>;
@@ -184,12 +187,9 @@ impl Plan {
     }
 
     pub(crate) fn matches_definitions(&self, trusted: &Discovery) -> bool {
+        let mut sources = self.sources.iter();
         trusted.diagnostic.is_none()
-            && self.sources.iter().all(|(path, source)| {
-                trusted.workflows.iter().any(|workflow| {
-                    workflow.path == *path && workflow.source.as_ref() == Some(source)
-                })
-            })
+            && sources.all(|(path, source)| trusted.source(path) == Some(source))
     }
 
     pub(crate) fn digest(&self) -> crate::cells::Result<String> {
@@ -428,196 +428,119 @@ pub(crate) fn artifact_path(path: &str) -> bool {
         && path.split('/').count() <= 16
 }
 
+// GitHub knows no timeout for the steps of a local action.
+const STEP_KEYS: [&str; 11] = [
+    "timeout-minutes",
+    "id",
+    "name",
+    "if",
+    "env",
+    "uses",
+    "with",
+    "run",
+    "shell",
+    "working-directory",
+    "continue-on-error",
+];
+
 // The planning catalog only describes the inputs exercised offline. A pin is
 // evidence of a required artifact, never authority to run an unsigned bundle.
-fn steps(
-    job: &Fields,
-    pins: &mut BTreeMap<String, catalog::Pin>,
-    inherited: usize,
-    context: &condition::Context<'_>,
-    location: &source::Location,
+fn native(
+    action: &str,
+    step: &Fields,
+    scope: &condition::Context<'_>,
+    loc: &source::Location,
     line: &mut Option<usize>,
-) -> Check<()> {
-    let steps = job
-        .get("steps")
-        .and_then(Value::as_array)
-        .ok_or("missing job steps")?;
-    if !(1..=64).contains(&steps.len()) {
-        return Err("invalid step count");
+) -> Check<catalog::Pin> {
+    let (name, archive) = catalog::resolve(action)?;
+    let inputs = loc.at("with");
+    if step.contains_key("with") {
+        *line = Some(inputs.line);
     }
-    let mut ids = BTreeSet::new();
-    for (i, step) in steps.iter().enumerate() {
-        let loc = location.at("steps").at(&i.to_string());
-        *line = Some(loc.line);
-        let step = fields(
-            step,
-            &[
-                "id",
-                "name",
-                "if",
-                "env",
-                "uses",
-                "with",
-                "run",
-                "shell",
-                "working-directory",
-                "continue-on-error",
-                "timeout-minutes",
-            ],
-        )?;
-        // Only earlier step IDs exist at this boundary. Validate the expression
-        // now and leave its final outcome to the step runner.
-        let scope = condition::Context {
-            step: Some(&ids),
-            ..*context
-        };
-        if inherited + environment(step, &scope)? > 32768 {
-            return Err("environment exceeds 32 KiB");
+    let args = values(step.get("with"))?;
+    let cache = cache::Action::step(action);
+    if cache.is_some() && !(args.contains_key("path") && args.contains_key("key")) {
+        return Err("missing cache path or key");
+    }
+    if name == "upload-artifact" && !args.contains_key("path") {
+        return Err("missing artifact path");
+    }
+    if name == "download-artifact" && !args.contains_key("name") {
+        return Err("missing artifact name");
+    }
+    if name == "setup-node" && args.is_empty() {
+        return Err("missing node-version");
+    }
+    for (key, raw) in args {
+        *line = Some(inputs.at(&key).line);
+        // These inputs can depend on the admitted attempt or
+        // previous steps. The transfer revalidates expanded values.
+        if let Some(cache) = cache {
+            cache.validate(&key, scope.template(&raw)?.as_ref())?;
+            continue;
         }
-        if let Some(name) = step.get("name") {
-            scope.template(name)?;
-        }
-        *line = Some(loc.at("if").line);
-        scope.condition(step.get("if"))?;
-        *line = Some(loc.line);
-        if let Some(v) = step.get("timeout-minutes")
-            && !matches!(scope.resolve(v)?.as_u64(), Some(1..=MAX_MINUTES))
-        {
-            return Err("invalid step timeout");
-        }
-        if let Some(v) = step.get("continue-on-error")
-            && !scope.resolve(v)?.is_boolean()
-        {
-            return Err("invalid step continue-on-error");
-        }
-        match (step.get("uses"), step.get("run")) {
-            (None, Some(Value::String(cmd)))
-                if !cmd.trim().is_empty()
-                    && cmd.len() <= 16 * 1024
-                    && !step.contains_key("with") =>
-            {
-                run_options(step, &scope)?;
-                *line = Some(loc.at("run").line);
-                scope.template(&step["run"])?;
+        match (name, key.as_str()) {
+            ("upload-artifact", "retention-days") => {
+                if let Some(value) = scope.template(&raw)? {
+                    artifact::retention_days(&value)?;
+                }
+                continue;
             }
-            (Some(Value::String(action)), None)
-                if !step.contains_key("shell") && !step.contains_key("working-directory") =>
-            {
-                *line = Some(loc.at("uses").line);
-                let (name, archive) = catalog::resolve(action)?;
-                let inputs = loc.at("with");
-                if step.contains_key("with") {
-                    *line = Some(inputs.line);
+            ("upload-artifact" | "download-artifact", "name") => {
+                if let Some(value) = scope.template(&raw)?
+                    && !value.as_str().is_some_and(artifact::valid_name)
+                {
+                    return Err("invalid artifact name");
                 }
-                let args = values(step.get("with"))?;
-                let cache = cache::Action::step(action);
-                if cache.is_some() && !(args.contains_key("path") && args.contains_key("key")) {
-                    return Err("missing cache path or key");
-                }
-                if name == "upload-artifact" && !args.contains_key("path") {
-                    return Err("missing artifact path");
-                }
-                if name == "download-artifact" && !args.contains_key("name") {
-                    return Err("missing artifact name");
-                }
-                if name == "setup-node" && args.is_empty() {
-                    return Err("missing node-version");
-                }
-                for (key, raw) in args {
-                    *line = Some(inputs.at(&key).line);
-                    // These inputs can depend on the admitted attempt or
-                    // previous steps. The transfer revalidates expanded values.
-                    if let Some(cache) = cache {
-                        cache.validate(&key, scope.template(&raw)?.as_ref())?;
-                        continue;
-                    }
-                    match (name, key.as_str()) {
-                        ("upload-artifact", "retention-days") => {
-                            if let Some(value) = scope.template(&raw)? {
-                                artifact::retention_days(&value)?;
-                            }
-                            continue;
-                        }
-                        ("upload-artifact" | "download-artifact", "name") => {
-                            if let Some(value) = scope.template(&raw)?
-                                && !value.as_str().is_some_and(artifact::valid_name)
-                            {
-                                return Err("invalid artifact name");
-                            }
-                            continue;
-                        }
-                        ("upload-artifact" | "download-artifact", "path") => {
-                            if let Some(value) = scope.template(&raw)? {
-                                let path = value.as_str().ok_or("invalid artifact path")?;
-                                if name == "upload-artifact" {
-                                    artifact::Upload::parse(path)?;
-                                } else {
-                                    artifact::destination(path)?;
-                                }
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    let value = scope.resolve(&raw)?;
-                    match (name, key.as_str()) {
-                        ("upload-artifact", "if-no-files-found")
-                            if matches!(value.as_str(), Some("ignore" | "warn" | "error")) => {}
-                        ("upload-artifact", "include-hidden-files")
-                            if value.is_boolean() || value == "true" || value == "false" => {}
-                        ("upload-artifact" | "download-artifact", _) => {
-                            return Err("unsupported artifact input");
-                        }
-                        ("checkout", "persist-credentials") => {
-                            if !(value.is_boolean() || value == "true" || value == "false") {
-                                return Err("invalid persist-credentials");
-                            }
-                        }
-                        ("checkout", "path") => {
-                            if !value.as_str().is_some_and(workspace_directory) {
-                                return Err("invalid checkout path");
-                            }
-                        }
-                        ("checkout", "fetch-depth") => {
-                            fetch_depth(&value).ok_or("invalid fetch-depth")?;
-                        }
-                        ("checkout", _) => return Err("unsupported checkout input"),
-                        ("setup-node", "node-version") => {
-                            if value != 22 && value != "22" && value != "22.x" {
-                                return Err("unsupported node-version");
-                            }
-                        }
-                        // Later majors cache packages unless a workflow opts out.
-                        ("setup-node", "package-manager-cache")
-                            if value == false || value == "false" => {}
-                        _ => return Err("unsupported setup-node input"),
-                    }
-                }
-                pins.insert(action.clone(), archive);
+                continue;
             }
-            _ => return Err("invalid run or uses step"),
+            ("upload-artifact" | "download-artifact", "path") => {
+                if let Some(value) = scope.template(&raw)? {
+                    let path = value.as_str().ok_or("invalid artifact path")?;
+                    if name == "upload-artifact" {
+                        artifact::Upload::parse(path)?;
+                    } else {
+                        artifact::destination(path)?;
+                    }
+                }
+                continue;
+            }
+            _ => {}
         }
-        *line = Some(loc.at("id").line);
-        if let Some(id) = step.get("id")
-            && !id
-                .as_str()
-                .is_some_and(|s| identifier(s) && ids.insert(s.to_ascii_lowercase()))
-        {
-            return Err("invalid or duplicate step ID");
+        let value = scope.resolve(&raw)?;
+        match (name, key.as_str()) {
+            ("upload-artifact", "if-no-files-found")
+                if matches!(value.as_str(), Some("ignore" | "warn" | "error")) => {}
+            ("upload-artifact", "include-hidden-files")
+                if value.is_boolean() || value == "true" || value == "false" => {}
+            ("upload-artifact" | "download-artifact", _) => {
+                return Err("unsupported artifact input");
+            }
+            ("checkout", "persist-credentials") => {
+                if !(value.is_boolean() || value == "true" || value == "false") {
+                    return Err("invalid persist-credentials");
+                }
+            }
+            ("checkout", "path") => {
+                if !value.as_str().is_some_and(workspace_directory) {
+                    return Err("invalid checkout path");
+                }
+            }
+            ("checkout", "fetch-depth") => {
+                fetch_depth(&value).ok_or("invalid fetch-depth")?;
+            }
+            ("checkout", _) => return Err("unsupported checkout input"),
+            ("setup-node", "node-version") => {
+                if value != 22 && value != "22" && value != "22.x" {
+                    return Err("unsupported node-version");
+                }
+            }
+            // Later majors cache packages unless a workflow opts out.
+            ("setup-node", "package-manager-cache") if value == false || value == "false" => {}
+            _ => return Err("unsupported setup-node input"),
         }
     }
-    *line = Some(location.at("outputs").line);
-    let output_scope = condition::Context {
-        step: Some(&ids),
-        ..*context
-    };
-    for (name, value) in values(job.get("outputs"))? {
-        if !identifier(&name) || !value.is_string() {
-            return Err("invalid job output");
-        }
-        output_scope.template(&value)?;
-    }
-    Ok(())
+    Ok(archive)
 }
 
 struct Builder<'a> {
@@ -630,6 +553,12 @@ struct Builder<'a> {
     edges: usize,
     calls: usize,
     line: Option<usize>,
+    // Definitions of local actions. Many steps can use the same one.
+    actions: BTreeMap<String, Rc<(Value, source::Location)>>,
+    // The steps of the current job, with those of its local actions.
+    steps: usize,
+    // Local actions come from the commit that the first step checks out.
+    checked_out: bool,
 }
 
 pub(crate) fn manual(
@@ -713,6 +642,9 @@ fn build(
         edges: 0,
         calls: 0,
         line: None,
+        actions: BTreeMap::new(),
+        steps: 0,
+        checked_out: false,
     };
     if let Err(reason) = builder
         .visit(path, "", arguments, &[], true)
@@ -748,7 +680,26 @@ fn build(
                     "Check the step ID in steps.<id>.outputs.<name> or declare the job in needs before using needs.<job>.outputs.<name>."
                 }
                 "expected a pinned action" => {
-                    "Use owner/action@revision from the server catalog. Local step actions and Docker URLs are unsupported."
+                    "Use owner/action@revision from the server catalog, or ./folder for a local action. Docker URLs are unsupported."
+                }
+                "unavailable action file" => {
+                    "Commit an action.yml or action.yaml of up to 64 KiB to this folder. Planning reads up to 64 local actions and workflows."
+                }
+                "a local action needs the commit in the workspace" => {
+                    "Start the job with actions/checkout, without a path."
+                }
+                "unsupported kind of local action" => {
+                    "Local actions must have runs.using: composite. Crab runs no local JavaScript or Docker actions."
+                }
+                "missing shell" => "Set shell to bash or sh for each run step of a local action.",
+                "unsupported timeout for a local action" => {
+                    "Set timeout-minutes on the job or on other steps."
+                }
+                "unsupported checkout in a local action" => {
+                    "Use actions/checkout as the first step of the job."
+                }
+                "recursive or excessive action calls" => {
+                    "Remove the cycle. Workflows and local actions can use each other up to ten levels deep."
                 }
                 "action absent from catalog" => {
                     "Ask the administrator for a Crab Server release that supports this action. Crab never downloads missing actions from GitHub."
@@ -818,6 +769,138 @@ fn build(
 }
 
 impl Builder<'_> {
+    // The steps and outputs of one leg of a job.
+    fn job(
+        &mut self,
+        job: &Fields,
+        inherited: usize,
+        context: &condition::Context<'_>,
+        location: &source::Location,
+    ) -> Check<()> {
+        let steps = job
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or("missing job steps")?;
+        self.steps = 0;
+        self.checked_out = steps.first().is_some_and(|step| {
+            let uses = step["uses"].as_str().unwrap_or_default();
+            uses.starts_with("actions/checkout@") && step["with"]["path"].is_null()
+        });
+        let ids = self.steps(steps, inherited, context, location.at("steps"), false)?;
+        self.line = Some(location.at("outputs").line);
+        let output_scope = condition::Context {
+            step: Some(&ids),
+            ..*context
+        };
+        for (name, value) in values(job.get("outputs"))? {
+            if !identifier(&name) || !value.is_string() {
+                return Err("invalid job output");
+            }
+            output_scope.template(&value)?;
+        }
+        Ok(())
+    }
+
+    // The steps of a job or of a local action. Returns their IDs.
+    fn steps(
+        &mut self,
+        steps: &[Value],
+        inherited: usize,
+        context: &condition::Context<'_>,
+        location: &source::Location,
+        local: bool,
+    ) -> Check<BTreeSet<String>> {
+        if steps.is_empty() {
+            return Err("invalid step count");
+        }
+        let mut ids = BTreeSet::new();
+        for (i, step) in steps.iter().enumerate() {
+            let loc = location.at(&i.to_string());
+            self.line = Some(loc.line);
+            let step = fields(step, &STEP_KEYS[usize::from(local)..])?;
+            // Only earlier step IDs exist at this boundary. Validate the expression
+            // now and leave its final outcome to the step runner.
+            let scope = condition::Context {
+                step: Some(&ids),
+                ..*context
+            };
+            let inherited = inherited + environment(step, &scope)?;
+            if inherited > 32768 {
+                return Err("environment exceeds 32 KiB");
+            }
+            if let Some(name) = step.get("name") {
+                scope.template(name)?;
+            }
+            self.line = Some(loc.at("if").line);
+            scope.condition(step.get("if"))?;
+            self.line = Some(loc.line);
+            if let Some(v) = step.get("timeout-minutes")
+                && !matches!(scope.resolve(v)?.as_u64(), Some(1..=MAX_MINUTES))
+            {
+                return Err("invalid step timeout");
+            }
+            if let Some(v) = step.get("continue-on-error")
+                && !scope.resolve(v)?.is_boolean()
+            {
+                return Err("invalid step continue-on-error");
+            }
+            self.work(step, inherited, &scope, loc, local)?;
+            self.line = Some(loc.at("id").line);
+            if let Some(id) = step.get("id")
+                && !id
+                    .as_str()
+                    .is_some_and(|s| identifier(s) && ids.insert(s.to_ascii_lowercase()))
+            {
+                return Err("invalid or duplicate step ID");
+            }
+        }
+        Ok(ids)
+    }
+
+    // The command or action of a step.
+    fn work(
+        &mut self,
+        step: &Fields,
+        inherited: usize,
+        scope: &condition::Context<'_>,
+        loc: &source::Location,
+        local: bool,
+    ) -> Check<()> {
+        match (step.get("uses"), step.get("run")) {
+            (None, Some(Value::String(cmd)))
+                if !cmd.trim().is_empty()
+                    && cmd.len() <= 16 * 1024
+                    && !step.contains_key("with") =>
+            {
+                if local && !step.contains_key("shell") {
+                    return Err("missing shell");
+                }
+                run_options(step, scope)?;
+                self.line = Some(loc.at("run").line);
+                scope.template(&step["run"])?;
+            }
+            (Some(Value::String(action)), None)
+                if !step.contains_key("shell") && !step.contains_key("working-directory") =>
+            {
+                self.line = Some(loc.at("uses").line);
+                if let Some(folder) = composite::target(action) {
+                    return self.action(step, &folder, inherited, scope, loc);
+                }
+                if local && action.starts_with("actions/checkout@") {
+                    return Err("unsupported checkout in a local action");
+                }
+                let pin = native(action, step, scope, loc, &mut self.line)?;
+                self.plan.pins.insert(action.clone(), pin);
+            }
+            _ => return Err("invalid run or uses step"),
+        }
+        self.steps += 1;
+        if self.steps > 64 {
+            return Err("invalid step count");
+        }
+        Ok(())
+    }
+
     fn visit(
         &mut self,
         path: &str,
@@ -1110,14 +1193,7 @@ impl Builder<'_> {
                     self.line = Some(location.at("defaults").line);
                     defaults(job, &scope)?;
                     self.line = Some(location.at("env").line);
-                    steps(
-                        job,
-                        &mut self.plan.pins,
-                        globals + environment(job, &scope)?,
-                        &scope,
-                        location,
-                        &mut self.line,
-                    )?;
+                    self.job(job, globals + environment(job, &scope)?, &scope, location)?;
                     ranges.push(start..start + 1);
                     if let Some(raw) = job.get("concurrency") {
                         self.line = Some(location.at("concurrency").line);
@@ -1209,13 +1285,13 @@ pub(crate) fn fixture_event(source: &str, event: Event) -> Result<Plan, Diagnost
 #[cfg(test)]
 pub(crate) fn fixture_at(path: &str, source: &str, event: Event) -> Result<Plan, Diagnostic> {
     let d = Discovery {
-        diagnostic: None,
         workflows: vec![super::Workflow {
             path: path.into(),
             oid: "a".repeat(40),
             diagnostic: None,
             source: Some(source.into()),
         }],
+        ..Default::default()
     };
     preview(&d, path, event, "refs/heads/main")
 }

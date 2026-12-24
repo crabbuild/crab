@@ -354,7 +354,10 @@ async fn plan_push(server: &Server, repo: &Repository, pending: &Pending) -> Res
     // replaced or deleted this branch. Never substitute the current tip.
     let outcome = async {
         let snapshot = git.snapshot_retained(commit, &operation).await?;
-        let discovery = actions::discover(&snapshot, &operation).await?;
+        let mut discovery = actions::discover(&snapshot, &operation).await?;
+        discovery
+            .load_actions(&paths, &snapshot, &operation)
+            .await?;
         let revision = actions::RevisionInfo::from_commit(&snapshot.commit(&operation).await?);
         Ok((snapshot, discovery, revision))
     }

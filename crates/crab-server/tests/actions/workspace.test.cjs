@@ -694,6 +694,34 @@ test("a failed step, a skip and cleanup share one workspace and preserve the fai
     assert.deepEqual(last.env, { V: "1" });
 });
 
+test("a step inside a local action reports to that action until the host closes it", () => {
+    const result = text => ({ outcome: "success", conclusion: "success", outputs: { x: text } });
+    const call = { path: "/workspace/tool", inputs: { a: "1" }, env: {}, steps: { ["__proto__"]: result("own") },
+        failed: false, closed: false, tolerated: false };
+    const action = { action_path: call.path };
+    const output = collect({ id: "same", run: 'echo x=job >> "$GITHUB_OUTPUT"' }, 60000, [
+        { id: "same", step: { run: 'echo "x=$GITHUB_ACTION_PATH" >> "$GITHUB_OUTPUT"; echo V=1 >> "$GITHUB_ENV"; exit 3', ...action },
+            state: { failed: false, steps: { same: result("job") }, calls: [call] } },
+        { id: "next", step: null },
+        { id: "after", step: { run: 'echo "x=[$GITHUB_ACTION_PATH]" >> "$GITHUB_OUTPUT"' },
+            state: { failed: true, steps: { same: result("job"), call: result("done") } } },
+    ]);
+    assert.equal(output.status, 0, output.stderr);
+    const [first, inside, skipped, after] = records(output);
+    assert.equal(first.calls, undefined);
+    const steps = { ["__proto__"]: result("own"),
+        same: { outcome: "failure", conclusion: "failure", outputs: { x: call.path } } };
+    for (const [page, more] of [[inside, {}], [skipped, { next: { outcome: "skipped", conclusion: "skipped", outputs: {} } }]]) {
+        assert.equal(page.failed, false);
+        assert.deepEqual(page.steps, { same: result("job") });
+        assert.deepEqual(page.calls, [{ ...call, failed: true, steps: { ...steps, ...more } }]);
+        assert.deepEqual(page.env, { V: "1" });
+    }
+    assert.equal(after.failed, true);
+    assert.equal(after.calls, undefined);
+    assert.deepEqual(after.steps, { same: result("job"), call: result("done"), after: result("[]") });
+});
+
 test("run directories are literal, step-local and relative to the shared workspace", () => {
     const directory = "ui/app $(false)";
     const result = collect({ run: "mkdir -p 'ui/app $(false)'" }, 60000, [

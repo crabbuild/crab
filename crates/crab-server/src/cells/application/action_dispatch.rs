@@ -622,38 +622,30 @@ async fn advance(
     }
     let mut log =
         take(if partial { "chunk" } else { "log" }).ok_or(Error::Invalid("Missing Actions log"))?;
-    let observation = (!partial)
-        .then(|| serde_json::from_value::<Observation>(progress.observation))
-        .transpose()?;
     let next = progress.index + 1;
-    let mut outcome = None;
-    if let Some(observation) = observation.as_ref().filter(|_| next == count) {
+    let mut finished = None;
+    if !partial {
         let request = actions::PrepareStep {
             run: run.clone(),
             job,
             step: progress.index,
-            observation: observation.clone(),
+            observation: serde_json::from_value(progress.observation)?,
         };
-        let evaluated = storage
-            .transaction_sync(|s| Ok(request.outcome(&Transaction::alarm(s, unix_now_ms()?))?))
+        let now = unix_now_ms()?;
+        let mut step = storage
+            .transaction_sync(|s| Ok(request.finish(&Transaction::alarm(s, now), next == count)?))
             .map_err(Error::sdk)?;
-        outcome = Some(evaluated.unwrap_or_else(|reason| {
-            // As on GitHub, a broken output fails the job. The last page is
-            // still open here and can name the reason.
-            if !observation.failed {
-                progress.error = Some(format!("A job output could not be evaluated: {reason}."));
-                log["exit"] = 1.into();
-            }
-            Outcome {
-                failed: true,
-                ..Default::default()
-            }
-        }));
+        // The page of this step is still open and can name the reason.
+        if let Some(problem) = step.problem.take() {
+            progress.error.get_or_insert(problem);
+            log["exit"] = 1.into();
+        }
+        finished = Some(step);
     }
     record.seal = next == count && progress.exit == Some(0) && !partial;
     record.error = progress.error.as_deref();
     publish_page(context, host, &record, log, progress.remainder).await?;
-    let Some(observation) = observation else {
+    let Some(finished) = finished else {
         return Ok(Look::Moved);
     };
     if let Some(exit) = progress.exit
@@ -663,8 +655,8 @@ async fn advance(
         stopped(context, host, &permit, lease, &first.labels, end).await?;
         return Ok(Look::Done);
     }
-    let Some(outcome) = outcome else {
-        let instruction = prepare(next, observation)?;
+    let Some(outcome) = finished.outcome else {
+        let instruction = prepare(next, finished.observation)?;
         if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
             || lease.until <= unix_now_ms()?
         {

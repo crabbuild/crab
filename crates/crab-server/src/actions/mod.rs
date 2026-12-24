@@ -6,6 +6,7 @@ use crab_remote_git::{
     RemoteGitSnapshot, Result,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 // Capture display data while the verified commit is in the reader's operation
 // cache. History must never reopen a pack or expose an author's email.
@@ -52,6 +53,7 @@ pub(crate) struct Planned {
 }
 
 pub(crate) const MAX_FILES: usize = 32;
+const MAX_ACTIONS: usize = 64;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_TOTAL_BYTES: u64 = 1024 * 1024;
 
@@ -74,6 +76,9 @@ struct Workflow {
 pub(crate) struct Discovery {
     workflows: Vec<Workflow>,
     diagnostic: Option<&'static str>,
+    /// The definitions of local actions that `load_actions` read, by path.
+    #[serde(skip)]
+    actions: BTreeMap<String, String>,
 }
 
 impl Discovery {
@@ -85,17 +90,81 @@ impl Discovery {
                 .any(|w| w.path == path && w.source.is_some())
     }
 
-    pub(crate) fn paths(&self) -> std::collections::BTreeSet<String> {
+    pub(crate) fn paths(&self) -> BTreeSet<String> {
         self.workflows.iter().map(|w| w.path.clone()).collect()
+    }
+
+    /// The text of a workflow or a local action.
+    fn source(&self, path: &str) -> Option<&String> {
+        let workflow = self.workflows.iter().find(|w| w.path == path);
+        workflow.map_or_else(|| self.actions.get(path), |w| w.source.as_ref())
+    }
+
+    /// Reads the local actions that these workflows use, also through each
+    /// other. Planning names those that are missing or cannot be read.
+    pub(crate) async fn load_actions(
+        &mut self,
+        paths: impl IntoIterator<Item = &String>,
+        snapshot: &RemoteGitSnapshot,
+        operation: &OperationContext,
+    ) -> Result<()> {
+        let sources = paths.into_iter().filter_map(|path| self.source(path));
+        let mut pending: Vec<_> = sources.flat_map(|s| plan::local_uses(s)).collect();
+        let mut seen = BTreeSet::new();
+        while let Some(used) = pending.pop() {
+            if seen.len() == MAX_ACTIONS || !seen.insert(used.clone()) {
+                continue;
+            }
+            if let Some(workflow) = self.source(&used) {
+                pending.extend(plan::local_uses(workflow));
+                continue;
+            }
+            for path in plan::action_files(&used) {
+                if let Some(source) = small_text(&path, snapshot, operation).await? {
+                    pending.extend(plan::local_uses(&source));
+                    self.actions.insert(path, source);
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn refused(reason: &'static str) -> Self {
         // A partial listing must never look like a workflow was deleted.
         Self {
-            workflows: Vec::new(),
             diagnostic: Some(reason),
+            ..Self::default()
         }
     }
+}
+
+// A file that holds text and has the size of a definition.
+async fn small_text(
+    path: &str,
+    snapshot: &RemoteGitSnapshot,
+    operation: &OperationContext,
+) -> Result<Option<String>> {
+    let path = GitPath::new(path.as_bytes().to_vec())?;
+    let entry = match snapshot.entry(&path, operation).await {
+        Err(Error::PathComponentNotTree { .. }) => None,
+        other => other?,
+    };
+    let Some(entry) = entry.filter(|entry| entry.kind == EntryKind::Blob) else {
+        return Ok(None);
+    };
+    if operation.read_object_metadata(entry.oid).await?.size > MAX_FILE_BYTES {
+        return Ok(None);
+    }
+    Ok(text(snapshot.read_blob(&path, operation).await?))
+}
+
+fn text(blob: crab_remote_git::Blob) -> Option<String> {
+    let ordinary = blob.metadata.classification == ContentClassification::OrdinaryGit
+        && !blob.bytes.contains(&0);
+    ordinary
+        .then(|| std::str::from_utf8(&blob.bytes).ok().map(str::to_owned))
+        .flatten()
 }
 
 /// Lets the validation of an update report whether it keeps every workflow file.
@@ -111,9 +180,9 @@ pub(crate) fn directory(reference: &str) -> crab_git::receive_plan::WatchedDirec
 pub(crate) async fn published_paths(
     snapshot: &RemoteGitSnapshot,
     operation: &OperationContext,
-) -> Result<Option<std::collections::BTreeSet<String>>> {
+) -> Result<Option<BTreeSet<String>>> {
     let directory = GitPath::new(b".github/workflows".to_vec())?;
-    let mut paths = std::collections::BTreeSet::new();
+    let mut paths = BTreeSet::new();
     let page = match snapshot
         .list_directory(&directory, &PageRequest::new(128, None)?, operation)
         .await
@@ -196,14 +265,8 @@ pub(crate) async fn discover(
     let mut workflows = Vec::with_capacity(entries.len());
     for (path, mut workflow) in entries {
         if workflow.diagnostic.is_none() {
-            let blob = snapshot.read_blob(&path, operation).await?;
-            if blob.metadata.classification != ContentClassification::OrdinaryGit
-                || blob.bytes.contains(&0)
-            {
-                workflow.diagnostic = Some("not_git_text");
-            } else if let Ok(source) = std::str::from_utf8(&blob.bytes) {
-                workflow.source = Some(source.to_owned());
-            } else {
+            workflow.source = text(snapshot.read_blob(&path, operation).await?);
+            if workflow.source.is_none() {
                 workflow.diagnostic = Some("not_git_text");
             }
         }
@@ -211,6 +274,6 @@ pub(crate) async fn discover(
     }
     Ok(Discovery {
         workflows,
-        diagnostic: None,
+        ..Discovery::default()
     })
 }

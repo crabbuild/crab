@@ -329,7 +329,7 @@ impl Transfer<'_> {
         let files = tokio::task::spawn_blocking(move || offsets(bytes))
             .await
             .map_err(Error::sdk)??;
-        // Large offset tables would crowd out step inputs in the 64 KiB
+        // Large offset tables would crowd out step inputs in the 96 KiB
         // resume frame. Bind the separately staged table to this instruction.
         let index = serde_json::to_vec(&files)?;
         let files = if index.len() > 8 * 1024 {

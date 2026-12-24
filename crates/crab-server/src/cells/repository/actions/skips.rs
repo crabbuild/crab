@@ -162,13 +162,13 @@ impl Reason {
             ),
             Reason::Definition => (
                 "definition",
-                "the pull request changes the workflow or a workflow it calls",
+                "the pull request changes the workflow, or a workflow or local action it uses",
                 "Merge the workflow change first. Pull requests run the base branch definition.",
             ),
             Reason::Executor => (
                 "executor",
                 "a job has steps that the executor cannot run",
-                "Use at most 32 steps per job. Put actions/checkout first and allow contents: read.",
+                "Use at most 32 steps per job, with those of local actions. Put actions/checkout first and allow contents: read.",
             ),
             Reason::Unapproved => (
                 "unapproved",

@@ -175,7 +175,7 @@ async function receive(index) {
     for (;;) {
         remaining();
         if (fs.existsSync(slot)) {
-            const data = read(slot, 65536);
+            const data = read(slot, 96 * 1024);
             if (data.at(-1) === 10) return JSON.parse(data);
         }
         // Keep the event loop running for output of background processes.
@@ -551,6 +551,7 @@ async function execute(step, index, output, environment, artifact) {
     }
     // As on GitHub, a workflow can replace CI but none of the other defaults.
     const env = { ...process.env, CI: "true", ...network, ...step.env, ...first.github_env,
+        ...(step.action_path ? { GITHUB_ACTION_PATH: step.action_path } : {}),
         GITHUB_ACTIONS: "true", GITHUB_WORKSPACE: workspace,
         RUNNER_OS: runner.os, RUNNER_ARCH: runner.arch, RUNNER_ENVIRONMENT: runner.environment,
         RUNNER_TEMP: runnerTemp, RUNNER_TOOL_CACHE: "/probe/cache/tool_cache",
@@ -596,16 +597,20 @@ async function execute(step, index, output, environment, artifact) {
 }
 
 async function collect() {
-    let failed = false;
     let env = {};
-    const steps = Object.create(null);
+    let state = { failed: false, steps: {} };
     // The host reserves room for the outcomes of later named steps.
-    const fits = (steps, env, reserve) => reserve +
-        Buffer.byteLength(JSON.stringify({ failed, steps, env, runner, files: null })) <= STATE_BYTES;
+    const fits = (env, reserve) => reserve +
+        Buffer.byteLength(JSON.stringify({ ...state, env, runner, files: null })) <= STATE_BYTES;
     requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 32);
     for (let index = 0; index < first.count; index++) {
-        const { step, id, file_scope, artifact, error, reserve = 0 } =
+        const { step, id, file_scope, artifact, error, reserve = 0, state: turned = state } =
             index === 0 ? first : await receive(index);
+        // The host opens and closes local actions. A step reports to the last
+        // one that is open, or else to the job.
+        state = turned;
+        const scope = state.calls?.at(-1) ?? state;
+        const steps = scope.steps = Object.assign(Object.create(null), scope.steps);
         totals = { stdout: 0, stderr: 0 };
         // Every later step keeps a page. Few steps print much, so each can fill
         // half of the others.
@@ -634,8 +639,8 @@ async function collect() {
                     requireValid(!Object.keys(values).some(key => /^(GITHUB_|RUNNER_|NODE_OPTIONS$)/i.test(key)));
                     return [entries(output), { ...env, ...values }];
                 });
-                const result = { outcome: "success", conclusion: "success", outputs: found };
-                allow(fits(id ? { ...steps, [id]: result } : steps, next, reserve), "state");
+                if (id) steps[id] = { outcome: "success", conclusion: "success", outputs: found };
+                allow(fits(next, reserve), "state");
                 outputs = found;
                 env = next;
             } catch (error) {
@@ -648,15 +653,15 @@ async function collect() {
             }
             const outcome = log.exit === 0 ? "success" : "failure";
             const conclusion = log.exit !== 0 && !step["continue-on-error"] ? "failure" : "success";
-            failed ||= conclusion === "failure";
+            scope.failed ||= conclusion === "failure";
             if (id) steps[id] = { outcome, conclusion, outputs };
         }
         // Missing evidence fails the next hashFiles call. Never send part of it.
         try { inventory(file_scope); } catch { files = null; }
-        const observation = { failed, steps, env, runner, files, file_scope };
+        const observation = { ...state, env, runner, files, file_scope };
         if (Buffer.byteLength(JSON.stringify(observation)) > 32768) observation.files = null;
         remaining();
-        requireValid(fits(steps, env, 0));
+        requireValid(fits(env, 0));
         emit({ ...observation, log });
         pages++;
         log = undefined;

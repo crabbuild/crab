@@ -253,8 +253,11 @@ async fn plan_merge(
     let result = async {
         let merged = git.snapshot_retained(merge, &op).await?;
         let target = git.snapshot_retained(base, &op).await?;
-        let discovery = actions::discover(&merged, &op).await?;
-        let trusted = actions::discover(&target, &op).await?;
+        let mut discovery = actions::discover(&merged, &op).await?;
+        let mut trusted = actions::discover(&target, &op).await?;
+        let paths = pending.workflows.keys();
+        discovery.load_actions(paths.clone(), &merged, &op).await?;
+        trusted.load_actions(paths, &target, &op).await?;
         let revision = actions::RevisionInfo::from_commit(&merged.commit(&op).await?);
         Ok((discovery, trusted, revision))
     }
