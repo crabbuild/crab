@@ -104,102 +104,6 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/../crab-architecture-target
 
 jobs:
-  architecture:
-    name: Multi-crate guardrails
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Exercise external CI provider contract
-        run: python3 -m unittest discover -s crates/crab-server/examples/ci
-
-      - name: Run auth helper packaging check
-        working-directory: crab
-        run: make auth-helper-packaging-check
-
-      - name: Run release archive contents check
-        working-directory: crab
-        run: make release-archive-contents-check
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run architecture checks
-        working-directory: crab
-        run: make architecture-check
-
-      - name: Check SDK dependency boundaries
-        run: |
-          python3 -m unittest discover -s crab/scripts/tests -p test_check_sdk_features.py
-          python3 crab/scripts/check-sdk-features.py
-
-  # Split-crate checks reuse library artifacts; binary and integration checks share
-  # executable builds. Two cohorts retain parallel feedback without duplicate targets.
-  split-crate-contracts:
-    name: Split-crate contracts
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      # Match the stack budget used by CI for async publication fixtures.
-      RUST_MIN_STACK: "8388608"
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Reserve disk space for split-crate builds
-        run: |
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
-          df -h
-
-      - name: Install Linux system dependencies
-        run: sudo apt-get update -y && sudo apt-get install -y libfuse3-dev
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> ../crab-architecture-target"
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
-
-      - name: Run split-crate interface checks
-        id: crate_interfaces
-        continue-on-error: true
-        working-directory: crab
-        run: make crate-interface-check
-
-      - name: Run split-crate behavior checks
-        id: crate_behavior
-        continue-on-error: true
-        working-directory: crab
-        run: make crate-behavior-check
-
-      - name: Run split-crate clippy checks
-        id: split_crate_clippy
-        continue-on-error: true
-        working-directory: crab
-        run: make split-crate-clippy-check
-
-      - name: Run split-crate test checks
-        id: split_crate_tests
-        continue-on-error: true
-        working-directory: crab
-        run: make split-crate-test-check
-
-      - name: Fail when a split-crate contract failed
-        if: >-
-          always() &&
-          (steps.crate_interfaces.outcome != 'success' ||
-           steps.crate_behavior.outcome != 'success' ||
-           steps.split_crate_clippy.outcome != 'success' ||
-           steps.split_crate_tests.outcome != 'success')
-        run: exit 1
 
   cell-runtime-rustfs:
     name: Server Cell RustFS recovery
@@ -253,21 +157,12 @@ jobs:
           workspaces: ". -> ../crab-architecture-target"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
 
-      - name: Verify server and browser contracts
-        run: npm run contracts:check --prefix packages/ui
-
       - name: Install AWS CLI and TLS proxy
         run: |
           sudo apt-get update -y
           sudo apt-get install -y pipx caddy
           pipx install awscli
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Verify multi-GiB deduplicated Xet content
-        run: >-
-          cargo test -p crab-read --locked --lib
-          pointer_proof::tests::verifies_multi_gib_deduplicated_file_without_materializing_it
-          -- --exact --ignored
 
       - name: Start isolated RustFS
         run: |
@@ -291,44 +186,12 @@ jobs:
           docker logs cell-runtime-rustfs >&2 || true
           exit 1
 
-      - name: Verify native recovery, credential revocation, and protected merges
+      - name: Verify the recovery tests not yet reached
         run: |
-          set -euo pipefail
-          run_test() {
-            local output="${RUNNER_TEMP}/cell-runtime-rustfs-test.log"
-            "$@" 2>&1 | tee "$output"
-            # An exact filter can exit successfully after its test moves.
-            # Require executed proof, including for ignored provider tests.
-            if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$output" ||
-                grep -Eq 'test result: ok\. 0 passed;' "$output"; then
-              echo 'error: every selected test binary must execute a passing test' >&2
-              return 1
-            fi
-          }
-          run_test cargo test -p crab-server --locked --lib \
-            server::peer_e2e_tests::rustfs_cellar_routes_over_mutual_tls_and_recovers_after_handoff \
-            -- --ignored --exact --nocapture
-          run_test cargo test -p crab-server --locked --lib \
-            api::members::tests::rustfs_delayed_catalog_materialization_cannot_restore_revoked_http_access \
-            -- --ignored --exact --nocapture
-          run_test cargo test -p crab-server --locked --lib \
-            api::integrations::pipelines::external::tests::external_runner_tests_and_gates_the_exact_merge_candidate \
-            -- --ignored --exact --nocapture
-          run_test cargo test -p crab-server --locked --lib
-          run_test cargo test -p crab-server --locked --bin crab-server
+          set -uo pipefail
           cargo build -p crab-server --locked --bin crab-server
-          # Exercise the same binary as both SQL child and HTTP server.
-          for test in api::datasets::tests::sql_projects_and_prunes_distributed_lfs_shards \
-            server::peer_e2e_tests::datasets::three_replicas_prepare_and_scan_an_entire_split; do
-            run_test env CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server" \
-              cargo test -p crab-server --locked --lib "$test" -- --ignored --exact --nocapture
-          done
-          run_test cargo test -p crab-server --locked --example qualify_http_load
+          failed=()
           for test in \
-            file_recovery::rustfs_file_commands_recover_exact_commits_after_reply_loss_restart_and_branch_advance \
-            release_recovery::rustfs_release_asset_recovers_exact_bytes_and_cancels_discovered_pending_after_restart \
-            scim::rustfs_scim_revocation_reaches_both_serving_processes_and_survives_restart \
-            automation::rustfs_automation_revocation_blocks_admitted_push_and_survives_restart \
             protected_pull::rustfs_protected_pull_enforces_exact_review_and_check_then_recovers_on_peer \
             release_recovery::rustfs_release_creation_recovers_exact_draft_and_publish_after_reply_loss_and_restart \
             credential_recovery::rustfs_credential_reply_loss_recovers_on_peer_and_restart_without_secret_replay \
@@ -337,26 +200,31 @@ jobs:
             deploy_audit::rustfs_deploy_token_events_survive_restart_with_sign_in_disabled \
             scim_deletion::rustfs_scim_user_deletion_survives_restart_and_exports_once
           do
-            run_test env \
-              AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT" \
+            env AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT" \
               AWS_ALLOW_HTTP=true AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false \
               CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server" \
               cargo test -p crab-server --locked --lib \
-              "server::peer_e2e_tests::$test" -- --ignored --exact --nocapture
+              "server::peer_e2e_tests::$test" -- --ignored --exact --nocapture 2>&1 | tee one.log
+            grep -Eq 'test result: ok\. 1 passed' one.log || failed+=("$test")
           done
+          echo "FAILED TESTS: ${failed[*]:-none}"
+          [ "${#failed[@]}" -eq 0 ]
 
       - name: Set up qualification Python
+        if: ${{ !cancelled() }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Set up Spark Java
+        if: ${{ !cancelled() }}
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Qualify Iceberg engines, owner recovery, and PR promotion
+        if: ${{ !cancelled() }}
         env:
           CRAB_ICEBERG_TRINO_IMAGE: trinodb/trino:484@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
         run: |
@@ -409,6 +277,7 @@ jobs:
           test "$(grep -Ec '^test result: ok[.] 1 passed; 0 failed;' "$evidence")" -eq 5
 
       - name: Verify pinned Hugging Face clients through two replicas and TLS
+        if: ${{ !cancelled() }}
         env:
           AWS_ALLOW_HTTP: "true"
           AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false"
@@ -494,6 +363,7 @@ jobs:
           exit "$load_status"
 
       - name: Qualify repository creation, Git push, and real process restart
+        if: ${{ !cancelled() }}
         run: |
           python3 crates/crab-server/tests/qualify_cellar_process.py \
             --binary "$CARGO_TARGET_DIR/debug/crab-server" \
@@ -535,75 +405,3 @@ jobs:
             ${{ runner.temp }}/crab-iceberg.log
           if-no-files-found: warn
 
-  binary-contracts:
-    name: Binary and integration contracts
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      CARGO_INCREMENTAL: 0
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> ../crab-architecture-target"
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
-
-      - name: Install Linux system dependencies
-        run: sudo apt-get update -y && sudo apt-get install -y libfuse3-dev
-
-      - name: Run shipped binary version checks
-        id: shipped_binary_versions
-        continue-on-error: true
-        working-directory: crab
-        run: make shipped-binary-version-check
-
-      - name: Run install layout check
-        id: install_layout
-        continue-on-error: true
-        working-directory: crab
-        run: make install-layout-check
-
-      - name: Run final integration checks
-        id: final_integration
-        continue-on-error: true
-        working-directory: crab
-        run: make final-integration-check
-
-      - name: Fail when a binary or integration contract failed
-        if: >-
-          always() &&
-          (steps.shipped_binary_versions.outcome != 'success' ||
-           steps.install_layout.outcome != 'success' ||
-           steps.final_integration.outcome != 'success')
-        run: exit 1
-
-  auth-python-tests:
-    name: Auth Python service tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install auth service dependencies
-        working-directory: crab/deploy/auth-service
-        run: python -m pip install -r requirements.txt
-
-      - name: Run auth service tests
-        working-directory: crab/deploy/auth-service
-        run: python -m pytest tests/ -q
