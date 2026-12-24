@@ -410,7 +410,7 @@ pub(crate) async fn test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
 ) -> RunningCells {
-    start_test_node(directory, public_address, None, None).await
+    start_test_node(directory, public_address, None, None, None).await
 }
 
 #[cfg(test)]
@@ -419,7 +419,18 @@ pub(crate) async fn test_node_with_application(
     public_address: SocketAddr,
     application: Arc<dyn cellar::sdk::Application>,
 ) -> RunningCells {
-    start_test_node(directory, public_address, Some(application), None).await
+    start_test_node(directory, public_address, Some(application), None, None).await
+}
+
+#[cfg(test)]
+pub(super) async fn full_test_node(
+    directory: &std::path::Path,
+    public_address: SocketAddr,
+    application: Arc<dyn cellar::sdk::Application>,
+    max_active_cells: usize,
+) -> RunningCells {
+    let limit = Some(max_active_cells);
+    start_test_node(directory, public_address, Some(application), None, limit).await
 }
 
 #[cfg(test)]
@@ -428,6 +439,7 @@ async fn start_test_node(
     public_address: SocketAddr,
     application: Option<Arc<dyn cellar::sdk::Application>>,
     actions_executor: Option<crate::ActionsExecutorConfig>,
+    max_active_cells: Option<usize>,
 ) -> RunningCells {
     let internal = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = internal.local_addr().unwrap();
@@ -467,12 +479,15 @@ async fn start_test_node(
     };
     let bucket = Bucket::open_dev(&directory.join("objects.sqlite")).unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let budget = crate::server::capacity::CellCapacityReport::from_resources(
+    let mut budget = crate::server::capacity::CellCapacityReport::from_resources(
         crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes).unwrap(),
         config.cells.local_action_slots(),
     )
     .unwrap()
     .admission;
+    if let Some(limit) = max_active_cells {
+        budget.max_active_cells = limit;
+    }
     start_with_buckets(
         &config,
         public_address,
@@ -519,7 +534,7 @@ impl TestRuntime {
         let engine = executor
             .as_ref()
             .is_some_and(|executor| executor.placement == crate::ActionsPlacement::Local);
-        let started = start_test_node(directory.path(), public_address, None, executor).await;
+        let started = start_test_node(directory.path(), public_address, None, executor, None).await;
         (
             Arc::new(Self {
                 #[cfg(target_os = "linux")]
