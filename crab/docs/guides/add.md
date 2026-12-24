@@ -35,7 +35,7 @@ Git's object database and publishes them in the index — unless
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `patterns` | Yes | One or more glob patterns to match files (e.g. `*.safetensors`, `models/`) |
+| `patterns` | Yes | One or more glob patterns to match files (e.g. `*.safetensors`, `models/`). `.` is the current directory; other patterns are relative to the repository root. |
 
 ## Options
 

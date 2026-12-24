@@ -38,6 +38,7 @@ use crab::core::config::Config;
 use crab::core::context::AppContext;
 use crab::core::error::{CrabError, Result};
 use crab::core::output::{ErrorInfo, JsonlStream, OutputMode, emit_error_json};
+use crab::core::pattern::scope_current_directory;
 use crab::git::remote_helper::{StdIo, run_remote_helper};
 use crab_remote::local::DIRECT_CDN_CHECKOUT_BINDING_ENV;
 
@@ -3512,7 +3513,7 @@ async fn run_cli_stub(
             let _span = tracing::info_span!("add").entered();
             let mode = OutputMode::from_flags(json, jsonl);
             let args = crab::cmd::add::AddArgs {
-                patterns,
+                patterns: scope_current_directory(patterns)?,
                 jobs,
                 dry_run,
                 skip_git_add,
@@ -3528,7 +3529,7 @@ async fn run_cli_stub(
         }) => {
             let _span = tracing::info_span!("reset").entered();
             let args = crab::cmd::reset::ResetArgs {
-                patterns,
+                patterns: scope_current_directory(patterns)?,
                 dry_run,
                 sync,
             };
@@ -4297,7 +4298,7 @@ async fn run_cli_stub(
 
             let mode = OutputMode::from_flags(json, jsonl);
             let args = crab::cmd::hydrate::HydrateArgs {
-                patterns,
+                patterns: scope_current_directory(patterns)?,
                 include,
                 exclude,
                 all,
@@ -4394,7 +4395,7 @@ async fn run_cli_stub(
             let _span = tracing::info_span!("dehydrate").entered();
             let mode = OutputMode::from_flags(json, jsonl);
             let args = crab::cmd::dehydrate::DehydrateArgs {
-                patterns,
+                patterns: scope_current_directory(patterns)?,
                 all,
                 ignore_profiles,
                 mode,
@@ -4648,7 +4649,7 @@ async fn run_cli_stub(
                 patterns
             };
             let args = crab::cmd::ship::ShipArgs {
-                patterns: effective_patterns,
+                patterns: scope_current_directory(effective_patterns)?,
                 message,
                 jobs,
                 remote,
@@ -4674,7 +4675,7 @@ async fn run_cli_stub(
             let _span = tracing::info_span!("adopt").entered();
             let mode = OutputMode::from_flags(json, false);
             let args = crab::cmd::adopt::AdoptArgs {
-                patterns: pattern,
+                patterns: scope_current_directory(pattern)?,
                 rewrite_history,
                 force,
                 dry_run,
@@ -4689,7 +4690,7 @@ async fn run_cli_stub(
             let _span = tracing::info_span!("unadopt").entered();
             let mode = OutputMode::from_flags(json, false);
             let args = crab::cmd::unadopt::UnadoptArgs {
-                patterns: pattern,
+                patterns: scope_current_directory(pattern)?,
                 mode,
             };
             crab::cmd::unadopt::run_unadopt(&args, &cancel).await?;
