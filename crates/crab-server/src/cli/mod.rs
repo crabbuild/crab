@@ -1066,7 +1066,7 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
             rebuild_search(config, &owner, &name).await?
         }
         CellsCommand::Runtime => serde_json::to_vec(&serde_json::json!({
-            "runtime": "cellar", "version": env!("CRAB_CELLAR_VERSION"),
+            "runtime": "cellar", "version": crab_server::CELLAR_VERSION,
             "build": {
                 "source_revision": env!("CRAB_SERVICE_SOURCE_SHA"),
                 "target": env!("CRAB_SERVICE_TARGET"),

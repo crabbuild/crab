@@ -1455,6 +1455,8 @@ fn assert_failed_smudge_preserves_the_next_request(source: LfsStoreSource) {
         None,
         None,
         Arc::new(std::sync::Mutex::new(None)),
+        #[cfg(unix)]
+        None,
     )
     .unwrap();
     let mut expected = Vec::new();

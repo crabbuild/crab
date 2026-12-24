@@ -33,6 +33,7 @@ mod transfer_admission;
 mod ui_build_tests;
 
 pub use billing::BillingConfig;
+pub use cells::CELLAR_VERSION;
 #[doc(hidden)]
 pub use cells::actions_guard;
 pub use cells::directory::DirectoryState;

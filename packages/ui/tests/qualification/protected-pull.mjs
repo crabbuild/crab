@@ -37,7 +37,7 @@ try {
   switch (action) {
     case "create": {
       await page
-        .getByLabel("Title", { exact: true })
+        .getByRole("textbox", { name: "Title", exact: true })
         .fill("Protect the deploy branch");
       const submitted = page.waitForResponse((response) =>
         post(response.request(), api),

@@ -67,7 +67,9 @@ export class GitWorkspace {
         if (error) reject(Object.assign(new Error(stderr.toString().trim() || error.message), { code: error.code }));
         else resolve(stdout);
       });
-      child.stdin?.on("error", reject);
+      // Git can exit before this write lands, even an empty one. Its exit status
+      // decides the result; rejecting on EPIPE would fail commands that worked.
+      child.stdin?.on("error", () => {});
       child.stdin?.end(input);
     });
   }

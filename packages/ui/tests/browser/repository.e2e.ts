@@ -8627,9 +8627,9 @@ test("protected file edits create a review branch and open the exact comparison"
   await expect(page.getByRole("combobox", { name: "compare:" })).toHaveText(
     "docs/readme-review",
   );
-  await expect(page.getByLabel("Title", { exact: true })).toHaveValue(
-    "Propose README update",
-  );
+  await expect(
+    page.getByRole("textbox", { name: "Title", exact: true }),
+  ).toHaveValue("Propose README update");
 });
 
 test("branch file actions edit and delete through reviewable commit pages", async ({

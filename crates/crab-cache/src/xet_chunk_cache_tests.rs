@@ -25,6 +25,10 @@ mod read_repair;
 #[path = "xet_chunk_cache_namespaces_tests.rs"]
 mod namespaces;
 
+#[cfg(unix)]
+#[path = "xet_chunk_cache_concurrent_publication_tests.rs"]
+mod concurrent_publication;
+
 fn test_key() -> Key {
     Key {
         prefix: "repo".to_owned(),

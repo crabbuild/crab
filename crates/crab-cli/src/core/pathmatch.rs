@@ -106,7 +106,7 @@ fn build_search(patterns: &[String]) -> Result<Option<std::sync::Mutex<Search>>>
     let mut parsed: Vec<Pattern> = Vec::with_capacity(patterns.len());
     for raw in patterns {
         match gix_pathspec::parse(raw.as_bytes(), defaults) {
-            Ok(p) => parsed.push(p),
+            Ok(p) => parsed.push(root_as_everything(p, defaults)),
             Err(err) => {
                 return Err(CrabError::Configuration {
                     key: raw.clone(),
@@ -125,6 +125,20 @@ fn build_search(patterns: &[String]) -> Result<Option<std::sync::Mutex<Search>>>
 
     debug!(patterns = patterns.len(), "compiled pathspec filter");
     Ok(Some(std::sync::Mutex::new(search)))
+}
+
+/// Git reads `.` and `./` as "everything under here". gix keeps the literal
+/// `.` as a required path prefix, which only dot files would satisfy, so swap a
+/// spec that normalizes to the root for the match-all spec `:`.
+fn root_as_everything(pattern: Pattern, defaults: gix_pathspec::Defaults) -> Pattern {
+    let mut probe = pattern.clone();
+    let names_root = probe.normalize(Path::new(""), Path::new("")).is_ok()
+        && probe.is_nil()
+        && !probe.is_excluded();
+    match gix_pathspec::parse(b":", defaults) {
+        Ok(everything) if names_root => everything,
+        _ => pattern,
+    }
 }
 
 /// Run `path` through a pathspec search and report whether any pattern

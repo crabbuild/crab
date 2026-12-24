@@ -1,5 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Version of the Cellar runtime this server links, as reported to operators.
+pub const CELLAR_VERSION: &str = env!("CRAB_CELLAR_VERSION");
+
 pub(crate) mod action_artifacts;
 pub(crate) mod action_logs;
 pub(crate) mod action_output;
