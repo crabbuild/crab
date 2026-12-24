@@ -43,7 +43,9 @@ test("pull creation and review navigation preserve GitHub-style controls", async
   await expectNoAccessibilityViolations(page);
   await expect(page.getByLabel("base:")).toHaveText("main");
   await expect(page.getByLabel("compare:")).toHaveText("feature/docs");
-  await page.getByLabel("Title", { exact: true }).fill("Document the feature");
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill("Document the feature");
   const pullForm = page.getByRole("form", { name: "Create discussion" });
   const description = pullForm.getByRole("textbox", {
     name: "Description",
@@ -295,7 +297,7 @@ test("compare across forks preserves the draft and submits the selected fork com
     return route.fulfill({ status: 201, json: { number: 2 } });
   });
   await page.goto("/team/project/compare");
-  const title = page.getByLabel("Title", { exact: true });
+  const title = page.getByRole("textbox", { name: "Title", exact: true });
   const description = page.getByRole("textbox", {
     name: "Description",
     exact: true,
@@ -970,7 +972,9 @@ test("review conversations and ambiguous merge recovery preserve the pull workfl
   test.setTimeout(60_000);
   const { react, reactionWrites, lifecycle } = await mockPullRequest(page);
   await page.goto("/team/project/compare/main...feature%2Fdocs");
-  await page.getByLabel("Title", { exact: true }).fill("Document the feature");
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill("Document the feature");
   await page
     .getByRole("textbox", { name: "Description", exact: true })
     .fill("This explains the **new behavior**.");
