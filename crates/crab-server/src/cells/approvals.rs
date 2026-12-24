@@ -11,7 +11,7 @@ use super::{
     },
     unix_now_ms,
 };
-use crate::actions::plan::{Cron, runner_label};
+use crate::actions::plan::{Cron, TagPattern, runner_label};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -82,6 +82,8 @@ struct TrustedBranch {
     /// The cron lines of the workflow at which the server starts it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     schedule: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<TagPattern>,
     push_plan_digest: Option<String>,
     merge_group_plan_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,7 +103,7 @@ fn plan(digest: &str) -> bool {
 
 impl TrustedBranch {
     fn on_git(&self) -> bool {
-        self.on_push || self.on_pull_request
+        self.on_push || self.on_pull_request || !self.tags.is_empty()
     }
 }
 
@@ -147,6 +149,10 @@ impl Approval {
                     .into_iter()
                     .flatten();
                 plans.all(|digest| plan(digest) && (digest == ANY || reviewed.insert(digest)))
+                    // Tags can point outside the branch history. Never let a
+                    // branch approval (even "any") authorize those writers.
+                    && (branch.tags.is_empty() || (branch.tags.len() <= 16
+                        && !branch.on_push && !branch.on_pull_request && lines.is_empty()))
                     && push.is_some() == combined
                     && timed.is_some() == (branch.on_git() && !lines.is_empty())
                     && lines.len() <= MAX_TIMES
@@ -180,6 +186,14 @@ impl Approval {
         // Match the captured full ref, never a prefix or a live branch lookup.
         // Reject mixed provenance even when both events have signed plans.
         match (&run.push, &run.pull) {
+            (Some(_), None) if !branch.tags.is_empty() => {
+                let tag = run.reference.strip_prefix("refs/tags/")?;
+                branch
+                    .tags
+                    .iter()
+                    .any(|p| p.matches(tag))
+                    .then_some(&self.plan_digest)
+            }
             (Some(_), None) if branch.on_push && run.reference == branch.reference => {
                 if branch.on_pull_request {
                     branch.push_plan_digest.as_deref()
@@ -378,6 +392,7 @@ fn policies(approvals: &BTreeMap<String, Approval>) -> BTreeMap<Uuid, Arc<Policy
             include_updates: branch.include_updates,
             merge_group: branch.merge_group_plan_digest.is_some(),
             schedule: branch.schedule.clone(),
+            tags: branch.tags.clone(),
             expires_ms: approval.expires_ms,
         });
     }

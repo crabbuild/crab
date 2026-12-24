@@ -326,6 +326,7 @@ function WorkflowForm({
       : "push",
   );
   const [branch, setBranch] = useState("");
+  const [tag, setTag] = useState("");
   const [activity, setActivity] = useState("opened");
   const [paths, setPaths] = useState("");
   const manual = event === "workflow_dispatch";
@@ -389,6 +390,13 @@ function WorkflowForm({
         }
         request = { path, body };
       }
+    } else if (event === "tag") {
+      if (action !== "plan") return;
+      if (!tag.trim()) {
+        setError("Enter a tag name.");
+        return;
+      }
+      body = { event, tag };
     } else if (event === "schedule") {
       if (action !== "plan") return;
       body = { event };
@@ -516,6 +524,7 @@ function WorkflowForm({
                 ? { workflow_dispatch: "Manual dispatch" }
                 : {}),
               push: "Push preview",
+              tag: "Tag push preview",
               pull_request: "Pull request preview",
               merge_group: "Merge queue preview",
               schedule: "Schedule preview",
@@ -610,6 +619,19 @@ function WorkflowForm({
               branch.
             </p>
           )
+        ) : event === "tag" ? (
+          <label className="grid gap-1">
+            Pushed tag
+            <Input
+              value={tag}
+              placeholder="v1.0.0"
+              spellCheck={false}
+              onChange={(e) => {
+                resetPreview();
+                setTag(e.target.value);
+              }}
+            />
+          </label>
         ) : event === "schedule" ? null : (
           <>
             {form && "invalid" in form && (

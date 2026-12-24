@@ -1,5 +1,5 @@
 //! Derive private capture edits from an authenticated public branch update.
-use super::{ReceiveError, Result, publish::Publication};
+use super::{ReceiveError, Result, fence::Fence, publish::Publication};
 use crate::{
     auth::Principal,
     cells::{
@@ -44,61 +44,79 @@ pub(super) async fn capture(
     publication: &Publication,
     updates: &[RefUpdate],
     plan: &str,
-) -> Result<Option<Box<Push>>> {
+    fence: &mut Fence,
+) -> Result<()> {
     let Some(policy) = server.actions_policy(repo.id) else {
-        return Ok(None);
+        return Ok(());
     };
     if repo.ownership_epoch != policy.epoch || principal.import_grant().is_some() {
-        return Ok(None);
+        return Ok(());
     }
-    let Some(update) = updates
-        .iter()
-        .find(|u| u.name == policy.reference && u.old != u.new)
-    else {
-        return Ok(None);
-    };
-    let Some(target) = update.new else {
-        return Ok(None);
-    };
     let now = crate::cells::unix_now_ms().map_err(crate::Error::from)?;
-    let workflows = policy.select(now, |workflow| workflow.on_push);
-    if workflows.is_empty() {
-        return Ok(None);
-    }
-    let actor = principal.identity().ok_or(ReceiveError::Forbidden)?;
-    // Pull request events also need this state and start no run without it.
-    // Refusing here would stop every update of the branch, merges included,
-    // until an operator prepares the repository.
-    if ask::<GetState>(server, repo, ()).await? != LifecycleStatus::Ready {
-        tracing::warn!(repository = %repo.id, reference = %update.name, "Branch update starts no workflow run until an operator prepares the Actions state");
-        return Ok(None);
-    }
-    Ok(Some(Box::new(Push {
-        binding: Binding {
-            repository: repo.id,
-            owner_epoch: repo.ownership_epoch,
-            actor: IdentityKey {
-                issuer: actor.issuer,
-                subject: actor.subject,
+    let changed = updates.iter().filter(|u| u.old != u.new && u.new.is_some());
+    // GitHub suppresses tag events for a bulk push. The branch event of
+    // the same publication is independent of this limit.
+    let tags = matches!(publication, Publication::NativePush)
+        && changed
+            .clone()
+            .filter(|u| u.name.starts_with("refs/tags/"))
+            .take(4)
+            .count()
+            <= 3;
+    for update in changed {
+        let workflows = if update.name == policy.reference {
+            policy.select(now, |workflow| workflow.on_push)
+        } else if tags && let Some(tag) = update.name.strip_prefix("refs/tags/") {
+            policy.select(now, |w| w.tags.iter().any(|p| p.matches(tag)))
+        } else {
+            continue;
+        };
+        let Some(target) = update.new.filter(|_| !workflows.is_empty()) else {
+            continue;
+        };
+        // One readiness check covers all events of this publication.
+        if fence.push.is_none()
+            && fence.observed.tags.is_empty()
+            && ask::<GetState>(server, repo, ()).await? != LifecycleStatus::Ready
+        {
+            tracing::warn!(repository = %repo.id, reference = %update.name, "Push starts no workflow run until an operator prepares the Actions state");
+            return Ok(());
+        }
+        let actor = principal.identity().ok_or(ReceiveError::Forbidden)?;
+        let push = Push {
+            binding: Binding {
+                repository: repo.id,
+                owner_epoch: repo.ownership_epoch,
+                actor: IdentityKey {
+                    issuer: actor.issuer,
+                    subject: actor.subject,
+                },
+                submission: event(repo.id, plan, &update.name),
+                fingerprint: push::digest(&workflows),
             },
-            submission: event(repo.id, plan, &update.name),
-            fingerprint: push::digest(&workflows),
-        },
-        origin: Origin {
-            plan: plan.into(),
-            previous: update.old.map(|oid| oid.to_string()),
-            comparison: None,
-        },
-        reference: update.name.clone(),
-        commit: target.to_string(),
-        workflows,
-        // These two report a refusal to the author of the change. A merge or
-        // another command would stay unfinished if its runs could refuse it.
-        refusable: matches!(
-            publication,
-            Publication::NativePush | Publication::FileCommand(_)
-        ),
-    })))
+            origin: Origin {
+                plan: plan.into(),
+                previous: update.old.map(|oid| oid.to_string()),
+                comparison: None,
+            },
+            reference: update.name.clone(),
+            commit: target.to_string(),
+            tag_oid: None,
+            workflows,
+            // These two report a refusal to the author of the change. A merge or
+            // another command would stay unfinished if its runs could refuse it.
+            refusable: matches!(
+                publication,
+                Publication::NativePush | Publication::FileCommand(_)
+            ),
+        };
+        if update.name == policy.reference {
+            fence.push = Some(Box::new(push));
+        } else {
+            fence.observed.tags.push(push);
+        }
+    }
+    Ok(())
 }
 
 async fn ask<R: Read>(server: &Server, repo: &Repository, input: R::Input) -> Result<R::Output> {
@@ -113,8 +131,17 @@ async fn ask<R: Read>(server: &Server, repo: &Repository, input: R::Input) -> Re
 
 // The publication decision checks the queue again, but only this refusal can
 // name the reason. It also comes before the upload.
-pub(super) async fn check_queue(server: &Server, repo: &Repository, push: &Push) -> Result<()> {
-    if push.refusable && ask::<QueueFull>(server, repo, push.workflows.len()).await? {
+pub(super) async fn check_queue(server: &Server, repo: &Repository, fence: &Fence) -> Result<()> {
+    let events = fence
+        .push
+        .as_deref()
+        .into_iter()
+        .chain(&fence.observed.tags);
+    let count = events
+        .filter(|p| p.refusable)
+        .map(|p| p.workflows.len())
+        .sum();
+    if count > 0 && ask::<QueueFull>(server, repo, count).await? {
         return Err(ReceiveError::ActionsQueueFull);
     }
     Ok(())
@@ -203,9 +230,8 @@ pub(super) fn record_base(push: &mut Push, plan: &ValidatedRefUpdates) {
 
 /// Returns the updates of branches that keep the commits of push events.
 ///
-/// The Cell named `held` before this publication took its leases. Only this
-/// process publishes while it owns the Cell, so no other branch than the
-/// trusted one can have joined since.
+/// The Cell named `held` before this publication took its leases. A trusted
+/// branch or tag can have gained a holder while waiting for those leases.
 pub(super) fn relied_on<'a>(
     server: &Server,
     repo: &Repository,
@@ -213,14 +239,25 @@ pub(super) fn relied_on<'a>(
     updates: &'a [RefUpdate],
 ) -> Vec<&'a RefUpdate> {
     let trusted = server.actions_policy(repo.id);
-    let trusted = trusted.filter(|policy| policy.workflows.iter().any(|w| w.on_push));
+    let protected = |name: &str| {
+        trusted.as_ref().is_some_and(|policy| {
+            if name == policy.reference {
+                return policy.workflows.iter().any(|w| w.on_push);
+            }
+            name.strip_prefix("refs/tags/").is_some_and(|tag| {
+                policy
+                    .workflows
+                    .iter()
+                    .any(|w| w.tags.iter().any(|p| p.matches(tag)))
+            })
+        })
+    };
     updates
         .iter()
         .filter(|update| {
             update.old.is_some()
                 && update.old != update.new
-                && (held.contains(&update.name)
-                    || trusted.as_ref().is_some_and(|p| p.reference == update.name))
+                && (held.contains(&update.name) || protected(&update.name))
         })
         .collect()
 }
@@ -263,7 +300,7 @@ pub(crate) async fn confirm_push(repo: &Repository, push: &Push, transaction: &s
     let moved = receipt.transaction().edits().iter().any(|edit| {
         edit.ref_name() == push.reference
             && edit.expected_old() == push.origin.previous.as_deref()
-            && edit.new_oid() == Some(push.commit.as_str())
+            && edit.new_oid() == Some(push.tag_oid.as_deref().unwrap_or(&push.commit))
     });
     if !moved || receipt.transaction().id()? != transaction {
         return Err(ReceiveError::BranchChanged);

@@ -3539,6 +3539,68 @@ async fn ended(h: &Harness, alice: &str, count: usize) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn public_tag_events_need_signed_patterns_and_keep_the_peeled_commit() {
+    use crate::actions::plan::{Event, fixture_at};
+    use crate::tests::actions::signed;
+    use ed25519_dalek::SigningKey;
+
+    let keys = tempfile::tempdir().unwrap();
+    let dir = keys.path().to_owned();
+    let mut h = Harness::with_executor(memory(), move |repo, epoch| crate::ActionsExecutorConfig {
+        placement: crate::ActionsPlacement::Remote,
+        ..signed(
+            &dir,
+            &SigningKey::from_bytes(&ISSUER),
+            &SigningKey::from_bytes(&rand::random()),
+            ["v1", "v2"].map(|tag| {
+                let event = Event::Tag { tag: tag.into() };
+                let plan = fixture_at(CI, SKIPPED, event).unwrap();
+                json!({
+                    "repository":repo,"owner_epoch":epoch,"plan_digest":plan.digest().unwrap(),
+                    "trusted_branch":{"reference":"refs/heads/main","path":CI,"tags":["v*"]},
+                    "image":format!("sha256:{}","5".repeat(64)),
+                    "fence_image":format!("sha256:{}","6".repeat(64)),
+                    "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
+                })
+            }),
+        )
+    })
+    .await;
+    let alice = h.login().await;
+    let repo = h.server.repositories.values()[0].clone();
+    h.publish(repo.id).await;
+    assert!(
+        crate::actions::imports::is_public(&h.server, &repo)
+            .await
+            .unwrap()
+    );
+    let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
+    checkout.commit(CI, SKIPPED).await;
+    checkout.push("main").await;
+    let commit = checkout.commit("release", "contents").await;
+    checkout.git(&["tag", "-a", "v1", "-m", "release"]).await;
+    checkout.git(&["tag", "v2"]).await;
+    checkout.git(&["tag", "other"]).await;
+    checkout.push("--tags").await;
+    // The worker must verify the original receipt after the annotated
+    // tag is gone, even though the run names its commit instead.
+    checkout.push(":refs/tags/v1").await;
+    let worker = start_output_worker(&mut h);
+    ended(&h, &alice, 2).await;
+    let history = h.json(RUNS, &alice).await;
+    let mut refs = Vec::new();
+    for entry in history["runs"].as_array().unwrap() {
+        let path = format!("{RUNS}/{}", entry["id"].as_str().unwrap());
+        let run = h.json(&path, &alice).await["run"].take();
+        assert_eq!(run["commit"], commit);
+        refs.push(run["reference"].as_str().unwrap().to_owned());
+    }
+    refs.sort();
+    assert_eq!(refs, ["refs/tags/v1", "refs/tags/v2"]);
+    close_with_worker(h, worker).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn automatic_run_reruns_the_commit_and_plan_of_its_event() {
     let keys = tempfile::tempdir().unwrap();
     let store =

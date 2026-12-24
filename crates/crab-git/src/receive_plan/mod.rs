@@ -118,6 +118,7 @@ pub enum BranchBase {
 pub struct ValidatedRefUpdates {
     refs: BTreeMap<String, ObjectId>,
     peeled: BTreeMap<String, ObjectId>,
+    tag_commits: BTreeMap<String, ObjectId>,
     pointers: Vec<PointerDependency>,
     changed_path_hashes: BTreeSet<[u8; 32]>,
     creation_bases: BTreeMap<String, BranchBase>,
@@ -135,6 +136,11 @@ impl ValidatedRefUpdates {
     /// Returns peeled targets for changed refs whose targets are annotated tags.
     pub fn peeled(&self) -> &BTreeMap<String, ObjectId> {
         &self.peeled
+    }
+
+    /// Returns the commit behind a changed lightweight or annotated tag, if any.
+    pub fn tag_commit(&self, reference: &str) -> Option<ObjectId> {
+        self.tag_commits.get(reference).copied()
     }
 
     /// Returns pointers in inspected objects, including imported thin-pack bases.
@@ -390,6 +396,7 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
     }
     validator.connected(roots)?;
     let mut peeled = BTreeMap::new();
+    let mut tag_commits = BTreeMap::new();
     let mut linear_history = BTreeMap::new();
     let mut rewritten_refs = BTreeSet::new();
     let mut keeps_watched_directory = false;
@@ -409,7 +416,7 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
         }
         let mut current = new;
         let mut seen = HashSet::new();
-        loop {
+        let kind = loop {
             validator.step()?;
             if !seen.insert(current) {
                 return Err(ReceivePlanError::Invalid {
@@ -419,7 +426,7 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
             }
             let node = validator.load(current)?;
             if node.kind != Kind::Tag {
-                break;
+                break node.kind;
             }
             current = node
                 .links
@@ -429,11 +436,14 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
                     reason: "tag has no target",
                 })?
                 .0;
+        };
+        if kind == Kind::Commit && update.name.starts_with("refs/tags/") {
+            tag_commits.insert(update.name.clone(), current);
         }
         if current != new {
             peeled.insert(update.name.clone(), current);
         }
-        if validator.source.subtree().is_some() && validator.load(current)?.kind == Kind::Commit {
+        if validator.source.subtree().is_some() && kind == Kind::Commit {
             let tree = validator.commit_tree(current)?;
             validator.inspect_subtree(tree, &mut inspected_trees)?;
         }
@@ -463,6 +473,7 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
     Ok(ValidatedRefUpdates {
         refs,
         peeled,
+        tag_commits,
         pointers: validator
             .pointers
             .into_iter()

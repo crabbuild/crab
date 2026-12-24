@@ -371,11 +371,15 @@ async fn plan_push(server: &Server, repo: &Repository, pending: &Pending) -> Res
         .map(|oid| oid.map(|oid| parse(oid)).transpose())
         .transpose()
         .map_err(|_| Error::Conflict)?;
-    let branch = push
+    let namespace = if push.tag_oid.is_some() {
+        "refs/tags/"
+    } else {
+        "refs/heads/"
+    };
+    let name = push
         .reference
-        .strip_prefix("refs/heads/")
-        .ok_or(Error::Conflict)?
-        .to_owned();
+        .strip_prefix(namespace)
+        .ok_or(Error::Conflict)?;
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let (_, git) = repo
@@ -419,9 +423,14 @@ async fn plan_push(server: &Server, repo: &Repository, pending: &Pending) -> Res
         reference: push.reference.clone(),
         full_name: repo.full_name(),
     };
-    let event = |changed_paths| plan::Event::Push {
-        branch: branch.clone(),
-        changed_paths,
+    let event = |changed_paths| match push.tag_oid {
+        Some(_) => plan::Event::Tag {
+            tag: name.to_owned(),
+        },
+        None => plan::Event::Push {
+            branch: name.to_owned(),
+            changed_paths,
+        },
     };
     plans.extend(source.plan(paths, event, changed).await?);
     Ok(plans)

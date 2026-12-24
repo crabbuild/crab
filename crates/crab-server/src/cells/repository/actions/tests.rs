@@ -259,6 +259,7 @@ fn updated(ctx: &Transaction<'_>, repository: Uuid, commit: String) -> push::Pus
         },
         reference: BRANCH.into(),
         commit,
+        tag_oid: None,
         workflows,
         refusable: true,
     }
@@ -1849,6 +1850,7 @@ fn observe(
 
     let attempt = decision.attempt;
     let observed = Observed {
+        tags: vec![],
         pulls: None,
         continuity,
     };
@@ -1966,6 +1968,7 @@ fn shared(ctx: &mut Transaction<'_>, repository: Uuid, workflow: Uuid) -> Result
                 transaction,
                 decision,
                 observed: Observed {
+                    tags: vec![],
                     pulls: Some(refresh::Changes {
                         reference: BRANCH.into(),
                         base: after.clone(),

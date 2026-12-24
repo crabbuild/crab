@@ -24,6 +24,10 @@ pub(crate) struct Push {
     pub origin: Origin,
     pub reference: String,
     pub commit: String,
+    // Only tag events carry this field. The receipt names the original
+    // object, while checkout and checks use its peeled commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_oid: Option<String>,
     pub workflows: Workflows,
     /// A full queue refuses this publication. Any other one completes and only
     /// loses its runs.
@@ -79,6 +83,7 @@ pub(crate) struct Workflow {
     pub merge_group: bool,
     /// The cron lines that start it.
     pub schedule: Vec<String>,
+    pub tags: Vec<crate::actions::plan::TagPattern>,
     pub expires_ms: i64,
 }
 
@@ -200,7 +205,9 @@ pub(in crate::cells::repository) fn published(
     }
     let mut lines = vec![lines::enter(ctx, &push.reference)?];
     // After a rewrite only the closed line still has the previous tip.
-    if let Some(&previous) = closed.get(&push.reference) {
+    if push.tag_oid.is_none()
+        && let Some(&previous) = closed.get(&push.reference)
+    {
         lines::hold(ctx, previous)?;
         lines.push(previous);
     }
@@ -350,7 +357,10 @@ impl Mutation for Resolve {
         let reasons: BTreeMap<_, _> = reasons.collect();
         // Nothing keeps the previous tip of a rewritten branch until then, and
         // path filters need it.
-        if reasons.values().any(skips::Reason::unapproved) && pending.lines.len() == 1 {
+        if push.tag_oid.is_none()
+            && reasons.values().any(skips::Reason::unapproved)
+            && pending.lines.len() == 1
+        {
             let policy = pull::configured(ctx)?;
             let unapproved = Unapproved {
                 push: Push {

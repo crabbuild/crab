@@ -264,6 +264,10 @@ impl Source {
         if reference.starts_with("refs/heads/") {
             refs.extend(fetched(reference).map(|name| (name, commit)));
             refs.insert(reference.to_owned(), commit);
+        } else if reference.starts_with("refs/tags/") {
+            // Pin even a moved or deleted tag to the captured commit. A
+            // shallow pack contains no annotated tag object.
+            refs.insert(reference.to_owned(), commit);
         } else if let Some(pull) = reference.strip_prefix("refs/pull/") {
             refs.insert(format!("refs/remotes/pull/{pull}"), commit);
         }

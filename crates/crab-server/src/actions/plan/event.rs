@@ -18,6 +18,9 @@ pub(crate) enum Event {
     Schedule {
         cron: Option<String>,
     },
+    Tag {
+        tag: String,
+    },
     Push {
         branch: String,
         changed_paths: Option<Vec<String>>,
@@ -45,6 +48,7 @@ impl Event {
                     None => !lines.is_empty(),
                 });
             }
+            Self::Tag { tag } => ("push", tag, &None, None),
             Self::Push {
                 branch,
                 changed_paths,
@@ -56,7 +60,9 @@ impl Event {
                 changed_paths,
             } => ("pull_request", base, changed_paths, Some(activity.as_str())),
         };
-        if crab_git::validate_push_refname(&format!("refs/heads/{branch}")).is_err() {
+        let tag = matches!(self, Self::Tag { .. });
+        let namespace = if tag { "tags" } else { "heads" };
+        if crab_git::validate_push_refname(&format!("refs/{namespace}/{branch}")).is_err() {
             return Err("invalid event branch");
         }
         let options = match on {
@@ -93,12 +99,26 @@ impl Event {
                 return Ok(false);
             }
         } else {
-            // Crab starts no run for a tag. A push that is filtered by tags
-            // alone selects no branch.
+            // Filters on just one namespace exclude the other. Tag pushes
+            // never evaluate changed paths.
             let filtered = |[kind, ignored]: [&str; 2]| {
                 options.get(kind).or_else(|| options.get(ignored)).is_some()
             };
-            if filtered(["tags", "tags-ignore"]) && !filtered(["branches", "branches-ignore"]) {
+            let tags = filtered(["tags", "tags-ignore"]);
+            let branches = filtered(["branches", "branches-ignore"]);
+            if tag {
+                return if branches && !tags {
+                    Ok(false)
+                } else {
+                    filter(
+                        options,
+                        "tags",
+                        "tags-ignore",
+                        Some(std::slice::from_ref(branch)),
+                    )
+                };
+            }
+            if tags && !branches {
                 return Ok(false);
             }
         }
@@ -174,6 +194,40 @@ pub(super) fn compile(pattern: &str) -> Check<Pattern<'_>> {
         return Err("unsupported event glob");
     }
     compile_filter(pattern)
+}
+
+/// A signed, positive tag pattern. Compile once when loading the approval.
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct TagPattern(String, Option<Regex>);
+
+impl TryFrom<String> for TagPattern {
+    type Error = &'static str;
+
+    fn try_from(raw: String) -> Check<Self> {
+        if raw.starts_with('!') {
+            return Err("tag approvals use positive patterns");
+        }
+        let glob = match compile_filter(&raw)? {
+            Pattern::Literal(_) => None,
+            Pattern::Glob(regex) => Some(regex),
+        };
+        Ok(Self(raw, glob))
+    }
+}
+
+impl From<TagPattern> for String {
+    fn from(pattern: TagPattern) -> Self {
+        pattern.0
+    }
+}
+
+impl TagPattern {
+    pub(crate) fn matches(&self, tag: &str) -> bool {
+        self.1
+            .as_ref()
+            .map_or_else(|| self.0 == tag, |glob| glob.is_match(tag))
+    }
 }
 
 fn compile_filter(pattern: &str) -> Check<Pattern<'_>> {
@@ -296,6 +350,22 @@ mod tests {
             "?", "+a", "a??", "a?+", "[", "[]", "[^a]", "[a", "a]", "a\\*",
         ] {
             assert!(matches(pattern, "a").is_err(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn tag_filters_never_need_a_path_comparison() {
+        let tag = Event::Tag { tag: "v2.0".into() };
+        for (options, expected) in [
+            (json!({"branches":["**"]}), false),
+            (json!({"tags":["v*"],"paths":["docs/**"]}), true),
+            (json!({"tags":["v*", "!v2.*"]}), false),
+            (
+                json!({"tags-ignore":["rc*"],"branches-ignore":["main"]}),
+                true,
+            ),
+        ] {
+            assert_eq!(tag.matches(&json!({"push":options})).unwrap(), expected);
         }
     }
 

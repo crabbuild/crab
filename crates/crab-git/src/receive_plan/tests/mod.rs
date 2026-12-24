@@ -152,6 +152,8 @@ fn preserves_exact_fast_forward_and_annotated_tag_ids_using_committed_frontier()
         || false,
     )
     .unwrap();
+    assert_eq!(plan.tag_commit("refs/tags/v1"), Some(new));
+    assert_eq!(plan.tag_commit("refs/heads/main"), None);
     assert_eq!(
         plan.refs(),
         &BTreeMap::from([

@@ -616,13 +616,14 @@ async fn run_request(
     let mut tips = BTreeMap::new();
     if let (Some(fence), Some(plan)) = (&mut fence, plan_id.as_deref()) {
         tips = super::action_push::previous_tips(&entry, plan, &relied_on);
-        fence.push = super::action_push::capture(
+        super::action_push::capture(
             server,
             &entry,
             principal,
             &input.publication,
             &request.updates,
             plan,
+            fence,
         )
         .await?;
     }
@@ -1302,8 +1303,10 @@ async fn publish_attempt(
         .bypass_context(entry.id)
         .organization_teams(organization_teams.as_deref());
     mutation.check_policy(&policy, view.head(), actor)?;
-    if let Some(push) = mutation.fence.as_ref().and_then(|f| f.push.as_deref()) {
-        super::action_push::check_queue(server, entry, push).await?;
+    if let Some(fence) = &mutation.fence
+        && fence.observed.tags.is_empty()
+    {
+        super::action_push::check_queue(server, entry, fence).await?;
     }
     let active = policy.active()?;
     let linear_refs = request
@@ -1480,6 +1483,18 @@ async fn publish_attempt(
         let (updates, plan) = (&request.updates, prepared.plan());
         if let Some(push) = &mut fence.push {
             action_push::record_base(push, plan);
+        }
+        if !fence.observed.tags.is_empty() {
+            // Validation already walked the tag chain. Trees and blobs start
+            // no run and must not consume a queue place.
+            fence.observed.tags.retain_mut(|event| {
+                let Some(commit) = plan.tag_commit(&event.reference) else {
+                    return false;
+                };
+                event.tag_oid = Some(std::mem::replace(&mut event.commit, commit.to_string()));
+                true
+            });
+            action_push::check_queue(server, entry, fence).await?;
         }
         fence.kept = attempt.tips;
         fence

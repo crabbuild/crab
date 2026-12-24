@@ -1766,6 +1766,7 @@ async fn exercise_group(recover: bool) {
             },
             reference: format!("refs/heads/topic-{branch}"),
             commit: format!("{commit:040x}"),
+            tag_oid: None,
             workflows: Default::default(),
             refusable: false,
         }));

@@ -318,8 +318,8 @@ profile. Never give a job the Docker socket or host keys.
    This trusts **all code pushed to that branch**, including changes to
    scripts and dependencies that the workflow runs. Use only with trusted
    writers. The grant follows the exact ref name even after branch
-   recreation. It never grants a required check. No globs or tags are
-   accepted. The signed plan still binds workflow contents, local calls,
+   recreation. It never grants a required check. The branch reference
+   accepts no globs or tags. The signed plan still binds workflow contents, local calls,
    inputs, ref, event, matrix and action pins.
 
    For automatic execution, preview the push event instead with
@@ -338,6 +338,15 @@ profile. Never give a job the Docker socket or host keys.
    list in the preview. Automatic runs derive the actual paths from Git.
    See
    [trusted branch pushes](docs/checks.md#trusted-branch-pushes).
+
+   For [tag pushes](docs/checks.md#pushed-tags), sign a separate approval.
+   **Every writer of a matching tag can select commits outside the branch.**
+   Preview `{"event":"tag","tag":"v1.0.0"}`, review the source and sign
+   its `plan_digest` with
+   `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","tags":["v*"]}`.
+   Keep the trusted branch for workflow identity. Use up to 16 positive
+   patterns against short tag names. Each exact digest covers only the
+   previewed tag name. Leave out branch, PR and schedule triggers.
 
    To test newly opened same-repository pull requests, preview
    `{"event":"pull_request","base":"main","activity":"opened"}`

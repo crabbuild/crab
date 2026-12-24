@@ -20,7 +20,7 @@ mod script;
 pub(crate) use runtime::{Instruction, MAX_STEPS, Observation};
 pub(crate) use schedule::{Change, Outcome};
 mod source;
-pub(crate) use event::{Event, MAX_CHANGED_PATHS};
+pub(crate) use event::{Event, MAX_CHANGED_PATHS, TagPattern};
 
 use super::Discovery;
 use serde::{Deserialize, Serialize};
@@ -707,6 +707,7 @@ pub(crate) fn preview(
     let github = match event {
         Event::WorkflowDispatch { inputs } => return manual(discovery, path, inputs, default_ref),
         Event::Push { ref branch, .. } => branch_context("push", &format!("refs/heads/{branch}")),
+        Event::Tag { ref tag } => branch_context("push", &format!("refs/tags/{tag}")),
         Event::Schedule { .. } => branch_context("schedule", default_ref),
         Event::MergeGroup { ref base } => Fields::from_iter([
             ("event_name".into(), Value::from("merge_group")),
@@ -725,7 +726,10 @@ pub(crate) fn preview(
 }
 
 fn branch(reference: &str) -> &str {
-    reference.strip_prefix("refs/heads/").unwrap_or(reference)
+    reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/tags/"))
+        .unwrap_or(reference)
 }
 
 fn branch_context(event: &str, reference: &str) -> Fields {
@@ -743,8 +747,12 @@ fn build(
     preview: Option<&Event>,
     mut github: Fields,
 ) -> Result<Plan, Diagnostic> {
-    // Crab starts no run for a tag.
-    github.insert("ref_type".into(), "branch".into());
+    let kind = if matches!(preview, Some(Event::Tag { .. })) {
+        "tag"
+    } else {
+        "branch"
+    };
+    github.insert("ref_type".into(), kind.into());
     let plan = Plan {
         sources: BTreeMap::new(),
         pins: BTreeMap::new(),

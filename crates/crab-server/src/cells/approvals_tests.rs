@@ -224,6 +224,12 @@ fn every_event_of_a_trusted_branch_needs_a_plan_of_its_own() {
         (json!({"reference":"refs/heads/*"}), false),
         (json!({"path":".github/workflows/nested/ci.yml"}), false),
         (json!({"path":".github/workflows/ci.txt"}), false),
+        (json!({"tags":["v*"]}), true),
+        (json!({"tags":["!v*"]}), false),
+        (json!({"tags":["v["]}), false),
+        (json!({"tags":["v*"],"on_push":true}), false),
+        (json!({"tags":["v*"],"schedule":["0 0 * * *"]}), false),
+        (json!({"tags":vec!["v*"; 17]}), false),
         (json!({"schedule":["0 0 * * *"]}), true),
         (json!({"schedule":["0 0 30 2 *"]}), false),
         (json!({"schedule":["invalid"]}), false),
@@ -285,6 +291,21 @@ fn every_event_of_a_trusted_branch_needs_a_plan_of_its_own() {
     let mut neither = manual();
     neither.as_object_mut().unwrap().remove("commit");
     assert!(accept(&neither).is_err());
+}
+
+#[test]
+fn tag_approvals_never_cover_branch_pushes_or_manual_runs() {
+    let (_, tag) = accept(&trusted(json!({"tags":["v*"]}))).unwrap();
+    let (_, branch) = accept(&trusted(json!({"on_push":true}))).unwrap();
+    let mut pushed = run(Start::Push);
+    pushed.plan_digest = tag.plan_digest.clone();
+    assert!(!tag.covers(&pushed, NOW));
+    assert!(!tag.covers(&run(Start::Request), NOW));
+    pushed.reference = "refs/tags/rc1".into();
+    assert!(!tag.covers(&pushed, NOW));
+    pushed.reference = "refs/tags/v1".into();
+    assert!(tag.covers(&pushed, NOW));
+    assert!(!branch.covers(&pushed, NOW));
 }
 
 #[test]

@@ -441,8 +441,9 @@ Each branch or path filter accepts up to 256 patterns, including up to
 64 with wildcards. Use literal names, `*`, `**`, `?`, `+`, sets such as `[0-9]`
 and ordered `!` exclusions. They [select the same names as on GitHub](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#filter-pattern-cheat-sheet).
 Each pattern is limited to 256 bytes after removing the exclusion prefix.
-A push workflow that filters only by `tags` starts no run for a branch. Crab
-starts no run for a pushed tag.
+A push workflow that filters only by `tags` starts no run for a branch.
+To preview a [tag push](#pushed-tags), send `{"event":"tag","tag":"v1.0.0"}`.
+Branch-only filters exclude tags. Path filters do not apply to tags.
 To review a manual dispatch on the default branch, send
 `{"event":"workflow_dispatch","inputs":{"lane":"blue"}}`. Omit `inputs`
 when the workflow needs none. This uses the same input validation,
@@ -882,8 +883,31 @@ comparison exceeds its read budget, a path is not UTF-8 or more than
 300 file names changed. It never runs against a truncated list.
 Workflows without path filters do not require a comparison.
 
-Automatic push capture excludes imports, tags and branch deletion.
+Automatic push capture excludes imports and ref deletion.
 Direct object-store writes bypass the server.
+
+### Pushed tags
+
+1. Define the workflow on the default branch and the release commit.
+   To select version tags, use `on: {push: {tags: ['v*']}}`.
+2. In **Actions**, choose **Tag push preview** and enter the short tag
+   name. Have the operator [sign the tag approval](../CELLAR.md#actions-executor-enrollment).
+3. Push the lightweight or annotated tag with Git. Open **Actions** and
+   verify the push run shows `refs/tags/<name>` and the tagged commit.
+
+Crab checks out the commit with a detached HEAD. The job sees
+`github.ref_type` set to `tag`, the short `github.ref_name` and a commit
+SHA even for annotated tags. Tags pointing to trees or blobs start no run.
+Like [GitHub](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push),
+a push of more than three tags starts no tag runs.
+
+### Public repositories
+
+The same signed scopes apply to private and public repositories.
+Making a repository public grants no authority to start a job.
+Trust every same-repository writer whose commits the approval selects.
+Pull requests from forks never start jobs. A merge into a trusted branch
+can start its own push run. Jobs receive no credentials or write token.
 
 ### Pull request openings
 

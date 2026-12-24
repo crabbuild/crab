@@ -145,6 +145,8 @@ pub(crate) struct Head {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Observed {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tags: Vec<super::actions::push::Push>,
     pub(crate) pulls: Option<super::actions::refresh::Changes>,
     pub(crate) continuity: Option<super::actions::publication::Continuity>,
 }
@@ -272,11 +274,22 @@ fn pending(context: &Transaction<'_>) -> Result<Vec<Decision>> {
     }
 }
 
+// Keep the persisted Decision unchanged. Only one publication can be
+// pending, and tag updates never join a grouped branch publication.
+const TAG_EVENTS: &str = "actions/v1/publication-tags";
+
+fn tag_events(context: &Transaction<'_>) -> Result<Vec<super::actions::push::Push>> {
+    Ok(context.document(TAG_EVENTS)?.unwrap_or_default())
+}
+
 // Recovery completes a pending push event only after its caller has read this.
 fn interest(context: &Transaction<'_>, pending: &[Decision]) -> Result<Interest> {
     let mut held = super::actions::lines::held(context)?;
     let events = pending.iter().filter_map(|decision| decision.push.as_ref());
     held.extend(events.map(|push| push.reference.clone()));
+    if !pending.is_empty() {
+        held.extend(tag_events(context)?.into_iter().map(|push| push.reference));
+    }
     let workflows = super::actions::publication::tracked(context)?;
     Ok(Interest { held, workflows })
 }
@@ -306,6 +319,13 @@ fn release(context: &mut Transaction<'_>, members: Vec<Decision>) -> Result<()> 
         // Earlier events rely on the replaced tip. The new one starts another
         // line and only compares with that tip.
         let closed = lines::close(context, &transaction, member.kept)?;
+        let tags = tag_events(context)?;
+        if !tags.is_empty() {
+            for tag in tags {
+                push::published(context, tag, transaction.clone(), &closed)?;
+            }
+            context.delete_document(TAG_EVENTS)?;
+        }
         if let Some(event) = member.push {
             push::published(context, *event, transaction, &closed)?;
         }
@@ -375,6 +395,17 @@ fn decide(
             && !super::actions::push::reserve(context, push)?
         {
             return Ok(MutationResult::Rejected(false));
+        }
+        if !observed.tags.is_empty() {
+            if !capsule || members.len() != 1 || observed.tags.len() > 3 {
+                return Err(Error::RequestConflict);
+            }
+            for tag in &observed.tags {
+                if !super::actions::push::reserve(context, tag)? {
+                    return Ok(MutationResult::Rejected(false));
+                }
+            }
+            context.put_document(TAG_EVENTS, &observed.tags)?;
         }
         if let Some(changes) = observed.pulls.filter(|_| capsule) {
             super::actions::refresh::capture(context, decision.attempt, changes)?;
