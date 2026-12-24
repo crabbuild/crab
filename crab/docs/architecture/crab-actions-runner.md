@@ -5300,10 +5300,8 @@ output readers on this profile still need qualification.
 - Exercise native workflow revocation, policy sweeps and ambiguous
   publication across host loss. Preserve the separate candidate proof
   through final Git publication and qualify concurrent required workflows.
-- Qualify reruns of automatic checks and queue candidates in signed Linux
-  runs and offer them on the run page. List cache entries in the browser.
-  Qualify downloads from the live browser through expiration and access
-  revocation.
+- Qualify reruns of queue candidates in signed Linux runs. Qualify downloads
+  from the live browser through expiration and access revocation.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
 - Stop storing a complete object list per PR event, queue candidate and

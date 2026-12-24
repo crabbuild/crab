@@ -108,8 +108,12 @@ export function InputFields({
             required={required}
             // Radix reserves the empty string for its placeholder. A workflow
             // may legitimately offer an empty choice, so use option positions.
+            // A required choice starts unselected even if it offers an empty
+            // option. Showing that option would hide that nothing was chosen.
             value={
-              options.includes(current) ? String(options.indexOf(current)) : ""
+              options.includes(current) && (!required || edits.has(name))
+                ? String(options.indexOf(current))
+                : ""
             }
             onValueChange={(value) => {
               if (value)

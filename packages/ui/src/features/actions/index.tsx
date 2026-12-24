@@ -1,4 +1,6 @@
 import { Artifacts, useArtifactDownload, type Artifact } from "./artifacts";
+import { Caches } from "./caches";
+import { Skipped } from "./skipped";
 import { Database } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -151,6 +153,9 @@ interface Detail {
   jobs?: Job[];
   artifacts?: Artifact[];
   executor_jobs?: string[];
+  waiting_for?: string | null;
+  waiting_jobs?: Record<string, string>;
+  superseded_by?: string | null;
   reused_jobs?: Record<string, number>;
   finished_ms?: number;
   execution_enabled: boolean;
@@ -1054,36 +1059,7 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
         {filters.storage === "artifacts" ? (
           <Artifacts repo={repo} before={before} />
         ) : filters.storage === "caches" ? (
-          <section className="grid min-w-0 content-start gap-3">
-            <h2 className="flex h-8 items-center gap-2 text-lg font-semibold">
-              <Database className="size-5" />
-              Caches
-            </h2>
-            <Empty className="border border-solid">
-              <EmptyHeader>
-                <EmptyMedia variant="icon">
-                  <Database />
-                </EmptyMedia>
-                <EmptyTitle>Dependency caching is unavailable</EmptyTitle>
-                <EmptyDescription>
-                  This server’s action catalog does not support{" "}
-                  <code>actions/cache</code>. There are no dependency cache
-                  entries to manage here.
-                </EmptyDescription>
-              </EmptyHeader>
-              <Button asChild variant="outline">
-                <Link
-                  href={repoHref(repo, {
-                    view: "actions",
-                    storage: "artifacts",
-                  })}
-                >
-                  <Package />
-                  Browse workflow artifacts
-                </Link>
-              </Button>
-            </Empty>
-          </section>
+          <Caches repo={repo} csrf={csrf} before={before} />
         ) : (
           <section className="grid min-w-0 gap-3">
             <div className="flex min-h-8 items-center justify-between gap-2">
@@ -1170,6 +1146,9 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                   Dispatch requires write access to an active repository.
                 </p>
               ))}
+            {!before && !filters.narrowed && (
+              <Skipped repo={repo} workflow={selectedPath} />
+            )}
             <div className="min-w-0">
               <RunFilters filters={filters} />
               <Result state={history}>
@@ -1425,7 +1404,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
       if (!lifetime.current()) return;
       if (response.status === 409) {
         setError(
-          "Cannot rerun this attempt. Check the latest attempt, source retention and executor approval.",
+          "Cannot rerun this attempt. Check the latest attempt, source retention and executor approval. A newer push or pull request event can also replace this run.",
         );
       } else if (response.status === 403) {
         setError("Write access is required to rerun this workflow.");
@@ -1571,7 +1550,9 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
           <ArrowLeft className="size-4" aria-hidden />
           {filters.storage === "artifacts"
             ? "All artifacts"
-            : "All workflow runs"}
+            : filters.storage === "caches"
+              ? "All caches"
+              : "All workflow runs"}
         </Link>
         <Result state={detail}>
           {(data) => {
@@ -1593,19 +1574,20 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                 ["failure", "timed_out", "invalid_workflow"].includes(j.state),
               ) ?? [];
             const write = repo.access === "write";
-            const manual =
+            // The check limit ends a run before its plan reaches an attempt.
+            const rerunnable =
               write &&
               !repo.archived &&
               historical === undefined &&
               !active(data.status) &&
-              !data.run.pull &&
-              !data.run.push;
+              data.status !== "check_limit";
             const retained =
               data.source === "retained" &&
               data.run.source_expires_ms > Date.now();
             const origin = selected
               ? data.reused_jobs?.[selected.id]
               : undefined;
+            const holder = selected && data.waiting_jobs?.[selected.id];
             return (
               <div className="grid min-w-0 grid-cols-1 gap-5">
                 <header className="flex min-w-0 flex-wrap items-start justify-between gap-4 border-b pb-5">
@@ -1691,7 +1673,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                       </Button>
                     )}
 
-                    {manual &&
+                    {rerunnable &&
                       (retained ? (
                         <div className="flex flex-wrap gap-2">
                           {data.status === "failure" &&
@@ -1745,6 +1727,24 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   <p role="alert" className="rounded-md bg-muted p-3 text-sm">
                     This commit already has 100 checks. No jobs started. Push a
                     new commit to run the workflow.
+                  </p>
+                )}
+                {data.waiting_for && (
+                  <p className="rounded-md bg-muted p-3 text-sm">
+                    Waiting for{" "}
+                    <Link href={filters.run(data.waiting_for)}>
+                      another run
+                    </Link>{" "}
+                    in the same concurrency group.
+                  </p>
+                )}
+                {data.superseded_by && (
+                  <p className="rounded-md bg-muted p-3 text-sm">
+                    Replaced by{" "}
+                    <Link href={filters.run(data.superseded_by)}>
+                      a newer run
+                    </Link>{" "}
+                    in the same concurrency group.
                   </p>
                 )}
                 {!data.execution_enabled && data.status === "queued" && (
@@ -2018,7 +2018,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                             <Link2 data-icon="inline-start" />
                             Copy job link
                           </Button>
-                          {manual &&
+                          {rerunnable &&
                             retained &&
                             ["success", "failure"].includes(data.status) &&
                             ["success", "failure"].includes(selected.state) && (
@@ -2081,6 +2081,17 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                       {origin && (
                         <p className="text-sm text-muted-foreground">
                           Reused from attempt {origin}
+                        </p>
+                      )}
+                      {holder && (
+                        <p className="text-sm text-muted-foreground">
+                          Waiting for{" "}
+                          {holder === id ? (
+                            "another job of this run"
+                          ) : (
+                            <Link href={filters.run(holder)}>another run</Link>
+                          )}{" "}
+                          in the same concurrency group.
                         </p>
                       )}
                       {!write ? (

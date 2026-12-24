@@ -51,6 +51,15 @@ interface Stream {
   times_ms?: number[] | null;
   bytes: number;
 }
+interface LogStep {
+  index: number;
+  recorded_ms?: number | null;
+  part: number;
+  stdout: Stream;
+  stderr: Stream;
+  exit: number | null;
+  partial: boolean;
+}
 export interface LogPage {
   expires_ms?: number | null;
   expired?: boolean;
@@ -62,15 +71,9 @@ export interface LogPage {
   complete: boolean;
   eof: boolean;
   next: number;
-  step: {
-    index: number;
-    recorded_ms?: number | null;
-    part: number;
-    stdout: Stream;
-    stderr: Stream;
-    exit: number | null;
-    partial: boolean;
-  } | null;
+  step: LogStep | null;
+  /** The lines so far of a page that is not complete. */
+  open?: (LogStep & { label: string | null }) | null;
 }
 
 // Before the first flush, 404 means no output yet. Return a value so
@@ -153,7 +156,9 @@ export function Logs({
   // Keep only the last populated page while waiting for its successor.
   // A refusal or expiry must replace the previous output immediately.
   const waiting =
-    previous && (log.loading || (current?.step === null && !current.expired));
+    previous &&
+    (log.loading ||
+      (current?.step === null && !current.open && !current.expired));
   const visible = waiting ? { ...log, data: previous, loading: false } : log;
   return (
     <Result state={visible}>
@@ -223,11 +228,13 @@ export function Logs({
                 href={(n) => pageLink(n, true)}
               />
             )}
-            {page.step ? (
+            {(page.step ?? page.open) ? (
               <StepLog
-                key={page.step.index}
+                key={(page.step ?? page.open)!.index}
                 page={page}
-                step={page.step}
+                step={(page.step ?? page.open)!}
+                running={live && !page.step}
+                following={!!previous}
                 jump={jump}
                 pinned={pinned}
                 pageHref={pageLink(page.cursor, true)}
@@ -266,7 +273,7 @@ export function Logs({
                 Next
                 <ChevronRight data-icon="inline-end" />
               </Button>
-              {live && !page.eof && page.step && (
+              {live && !page.eof && (page.step ?? page.open) && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -295,6 +302,8 @@ export function Logs({
 function StepLog({
   page,
   step,
+  running,
+  following,
   selectedLine,
   pinned,
   pageHref,
@@ -302,7 +311,9 @@ function StepLog({
   jump,
 }: {
   page: LogPage;
-  step: NonNullable<LogPage["step"]>;
+  step: LogStep;
+  running: boolean;
+  following: boolean;
   jump: (cursor: number) => void;
   selectedLine?: number;
   pinned: string;
@@ -347,6 +358,15 @@ function StepLog({
   useEffect(() => {
     if (search) highlighted.current?.scrollIntoView({ block: "nearest" });
   }, [currentLine, search]);
+  const output = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (following && !search)
+      output.current?.scrollTo({ top: output.current.scrollHeight });
+  }, [following, search, step.part, lines.length]);
+  // A step appears in the manifest with its first complete page.
+  const steps = [...(page.steps ?? [])];
+  if (!steps.some(([index]) => index === step.index))
+    steps.push([step.index, page.cursor]);
   function download() {
     saveText(
       [pageText(lines)],
@@ -355,7 +375,7 @@ function StepLog({
   }
   return (
     <div className="min-w-0 divide-y overflow-hidden rounded-lg border bg-background text-sm text-foreground">
-      {(page.steps ?? [[step.index, page.cursor]]).map(([index, cursor]) =>
+      {steps.map(([index, cursor]) =>
         index === step.index ? (
           <Disclosure
             expanded
@@ -368,12 +388,15 @@ function StepLog({
             )}
             summary={
               <>
-                {page.labels?.[index] && (
-                  <span className="mr-2">{page.labels[index]}</span>
+                {(page.labels?.[index] ?? page.open?.label) && (
+                  <span className="mr-2">
+                    {page.labels?.[index] ?? page.open?.label}
+                  </span>
                 )}
                 <span className="text-xs">
                   Step {step.index + 1} · Part {step.part + 1}
                   {step.exit != null && ` · Exit ${step.exit}`}
+                  {running && " · Running"}
                 </span>
               </>
             }
@@ -483,6 +506,7 @@ function StepLog({
               </p>
             )}
             <div
+              ref={output}
               className={cn(
                 "min-w-0 overflow-auto py-2 font-mono text-xs leading-6",
                 expanded ? "max-h-[68vh]" : "max-h-96",

@@ -12,7 +12,9 @@ import { useRequestLifetime } from "@/lib/request-lifetime";
 import { sourceError } from "./annotation";
 import type { LogPage } from "./logs";
 
-export function linesOf(step: NonNullable<LogPage["step"]>) {
+export function linesOf(
+  step: Pick<NonNullable<LogPage["step"]>, "stdout" | "stderr">,
+) {
   const lines = [step.stdout, step.stderr].flatMap((stream, err) =>
     stream.lines.map((text, index) => ({
       line: (err ? "stderr  " : "") + text,

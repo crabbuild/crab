@@ -989,6 +989,11 @@ test("native Actions previews typed inputs, preserves defaults and rejects missi
                 required: true,
                 options: ["ubuntu-latest", "ubuntu-24.04"],
               },
+              channel: {
+                type: "choice",
+                required: true,
+                options: ["", "beta"],
+              },
               lint: { type: "boolean", default: true },
               copies: { type: "number", default: "1" },
               label: {
@@ -1027,6 +1032,14 @@ test("native Actions previews typed inputs, preserves defaults and rejects missi
     "Enter a value for runner",
   );
   await chooseSelectOption(page.getByLabel(/^runner/), "ubuntu-24.04");
+  const channel = page.getByLabel(/^channel/);
+  await expect(channel).toHaveText("Select a value");
+  await preview.click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Enter a value for channel",
+  );
+  await chooseSelectOption(channel, "");
+  await expect(channel).toHaveText("(empty)");
   for (const invalid of ["9007199254740993", "1e-400"]) {
     await page.getByLabel("copies", { exact: true }).fill(invalid);
     await preview.click();
@@ -1045,6 +1058,7 @@ test("native Actions previews typed inputs, preserves defaults and rejects missi
       event: "workflow_dispatch",
       inputs: {
         runner: "ubuntu-24.04",
+        channel: "",
         copies: -1.5,
         lint: false,
         label: "  release  ",
@@ -1784,6 +1798,114 @@ test("native Actions waits for the first log, follows new parts and stops at exp
   await expect(page.getByText("These logs have expired.")).toBeVisible();
   await expect(page.getByText("lint passed")).toHaveCount(0);
   expect(cursors).toEqual([0, 0, 0, 1, 0, 1, 1, 1]);
+});
+
+test("a running step shows its lines before its log page is complete", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97034";
+  const run = "**/api/repos/team/project/actions/runs/" + id;
+  const stream = (lines: string[]) => ({
+    bytes: 1,
+    lines,
+    times_ms: lines.map((_, index) => index + 1),
+  });
+  const step = (index: number, lines: string[], exit: number | null) => ({
+    index,
+    part: 0,
+    partial: false,
+    exit,
+    recorded_ms: 1,
+    stdout: stream(lines),
+    stderr: stream([]),
+  });
+  // Each entry answers one read. The last one stays.
+  const compiling = {
+    step: null,
+    open: { ...step(0, ["compiling"], null), label: "Build" },
+  };
+  const linking = {
+    step: null,
+    open: { ...step(0, ["compiling", "linking"], null), label: "Build" },
+  };
+  const built = { step: step(0, ["compiling", "linking"], 0), open: null };
+  const testing = {
+    step: null,
+    open: { ...step(1, ["12 tests"], null), label: "Test" },
+  };
+  const answers = { "0": [compiling, linking, built], "1": [testing] };
+  let active = true;
+  await page.route(run + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          key: { run: id, attempt: 1 },
+          path: ".github/workflows/ci.yml",
+          reference: "refs/heads/main",
+          commit: oid,
+          queued_ms: Date.now(),
+        },
+        status: active ? "queued" : "cancelled",
+        execution_enabled: true,
+        executor_jobs: active ? ["build"] : [],
+        jobs: [
+          {
+            id: "build",
+            state: active ? "queued" : "cancelled",
+            runner: "ubuntu-latest",
+            needs: [],
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(run + "/jobs/build/logs?*", (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get("cursor") as
+      | "0"
+      | "1";
+    const queue = answers[cursor];
+    const answer = queue.length > 1 ? queue.shift()! : queue[0];
+    return route.fulfill({
+      json: {
+        cursor: Number(cursor),
+        next: Number(cursor) + (answer.step ? 1 : 0),
+        complete: false,
+        eof: false,
+        steps: cursor === "1" || answer.step ? [[0, 0]] : [],
+        labels: cursor === "1" || answer.step ? ["Build"] : [],
+        ...answer,
+      },
+    });
+  });
+  await page.goto("/team/project/actions/runs/" + id);
+  await expect(page.getByText("Step 1 · Part 1 · Running")).toBeVisible();
+  await expect(page.getByText("Build", { exact: true })).toBeVisible();
+  await expect(page.getByText("compiling", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Next", exact: true }),
+  ).toBeDisabled();
+  await page.getByRole("button", { name: "Follow output" }).click();
+  // Every read of an unfinished page adds its new lines.
+  await expect(page.getByText("linking", { exact: true })).toBeVisible({
+    timeout: 10000,
+  });
+  // A reader who follows the output moves on with the job.
+  await expect(page.getByText("Step 2 · Part 1 · Running")).toBeVisible({
+    timeout: 10000,
+  });
+  await expect(page.getByText("12 tests", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: /Build Step 1/ }),
+  ).toBeVisible();
+  // A job that ends early keeps the lines of its last page.
+  active = false;
+  await expect(
+    page.getByText("The job stopped before all output was collected."),
+  ).toBeVisible({ timeout: 20000 });
+  await expect(page.getByText("12 tests", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("Step 2 · Part 1", { exact: true }),
+  ).toBeVisible();
 });
 
 test("all repository tabs fit a phone and arrow keys only move focus", async ({
@@ -11836,6 +11958,7 @@ test("native Actions re-runs failures and navigates original logs through the jo
           key: { run: id, attempt },
           queued_ms: Date.now(),
           source_expires_ms: Date.now() + 60000,
+          push: { previous: null },
         },
         status: attempt === 1 ? "failure" : "queued",
         revision: {
@@ -12489,7 +12612,7 @@ test("native Actions re-runs one matrix leg with a distinct scoped retry receipt
   expect(calls[1]).toBe(calls[0]);
 });
 
-test("native Actions browses and downloads attempt-specific artifacts and reports cache availability", async ({
+test("native Actions browses and downloads attempt-specific artifacts", async ({
   page,
 }) => {
   const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
@@ -12537,8 +12660,182 @@ test("native Actions browses and downloads attempt-specific artifacts and report
   const incoming = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download test-report.zip" }).click();
   expect((await incoming).suggestedFilename()).toBe("test-report.zip");
+});
+
+test("native Actions lists dependency caches and removes one for later jobs", async ({
+  page,
+}) => {
+  const base = "**/api/repos/team/project/actions";
+  const run = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  let caches = ["npm-linux", "cargo-linux"].map((key, i) => ({
+    id: "c" + i,
+    key,
+    bytes: 2048,
+    last_used_ms: Date.now(),
+    expires_ms: Date.now() + 86400000,
+    run: i
+      ? null
+      : {
+          id: run,
+          attempt: 2,
+          path: ".github/workflows/build.yml",
+          event: "push",
+          reference: "refs/heads/main",
+        },
+  }));
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({ json: { workflows: [], dispatch_forms: {}, commit: oid } }),
+  );
+  await page.route(base + "/caches?*", (route) => {
+    const before = new URL(route.request().url()).searchParams.get("before");
+    return route.fulfill({
+      json: {
+        caches: before ? [] : caches,
+        next: before ? null : 7,
+        usage: {
+          entries: caches.length,
+          bytes: 2048 * caches.length,
+          max_entries: 512,
+          max_bytes: 5 * 1024 ** 3,
+        },
+      },
+    });
+  });
+  await page.route(base + "/caches/c0?*", (route) => {
+    expect(route.request().method()).toBe("DELETE");
+    caches = caches.slice(1);
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto("/team/project/actions");
   await page.getByRole("link", { name: "Caches", exact: true }).click();
+  await expect(page.getByText("2 of 512 entries · 4 KB of 5 GB")).toBeVisible();
   await expect(
-    page.getByText("Dependency caching is unavailable"),
+    page.getByRole("link", { name: "build.yml · Push · main" }),
+  ).toHaveAttribute("href", new RegExp(`${run}.*attempt=2`));
+  await page.getByLabel("Search caches on this page").fill("cargo");
+  await expect(page.getByText("npm-linux", { exact: true })).toBeHidden();
+  await page.getByLabel("Search caches on this page").fill("");
+  await page.getByRole("button", { name: "Remove cache npm-linux" }).click();
+  await page.getByRole("button", { name: "Remove cache", exact: true }).click();
+  await expect(page.getByText("1 of 512 entries · 2 KB of 5 GB")).toBeVisible();
+  await expect(page.getByText("npm-linux", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("cargo-linux", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "Older caches" }).click();
+  await expect(page.getByText("No saved caches")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Newest caches" })).toBeVisible();
+});
+
+test("native Actions explains recent events that started no run", async ({
+  page,
+}) => {
+  const base = "**/api/repos/team/project/actions";
+  const path = ".github/workflows/ci.yml";
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({
+      json: {
+        workflows: [{ path, diagnostic: null }],
+        dispatch_forms: {},
+        commit: oid,
+      },
+    }),
+  );
+  await page.route(base + "/runs?*", (route) =>
+    route.fulfill({ json: { runs: [], next: null } }),
+  );
+  await page.route(base + "/skipped?*", (route) =>
+    route.fulfill({
+      json: {
+        events: [
+          {
+            id: "e0",
+            trigger: "push",
+            path,
+            reference: "refs/heads/release",
+            commit: oid,
+            pull: null,
+            skipped_ms: Date.now(),
+            code: "unsupported",
+            reason: "job containers are unsupported",
+            remediation: "Remove container.",
+            source: { path: ".github/workflows/reused.yml", line: 12 },
+          },
+          {
+            id: "e1",
+            trigger: "pull_request",
+            path,
+            reference: "refs/heads/main",
+            commit: pathOid,
+            pull: 7,
+            skipped_ms: Date.now(),
+            code: "conflict",
+            reason: "the pull request conflicts with its base branch",
+            remediation: "Resolve the conflict and push the head branch.",
+            source: null,
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto("/team/project/actions");
+  const list = page.getByRole("list", { name: "Events without a run" });
+  await expect(list).toBeHidden();
+  await page
+    .getByRole("button", { name: "2 recent events started no run" })
+    .click();
+  await expect(list).toContainText("job containers are unsupported");
+  await expect(
+    list.getByRole("link", { name: ".github/workflows/reused.yml:12" }),
+  ).toHaveAttribute("href", /reused\.yml.*#L12$/);
+  await expect(list.getByRole("link", { name: "#7" })).toHaveAttribute(
+    "href",
+    /\/pull\/7$/,
+  );
+  await expect(list).toContainText("Resolve the conflict");
+  await page.goto("/team/project/actions?branch=main");
+  await expect(page.getByText("No matching runs on this page.")).toBeVisible();
+  await expect(page.getByText(/started no run/)).toHaveCount(0);
+});
+
+test("native Actions names the run that holds or replaced a concurrency group", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  const other = "01941d40-a8b2-74ee-b639-8d0671d97037";
+  const base = "**/api/repos/team/project/actions/runs/";
+  await page.route(base + "*", (route) => {
+    const waiting = new URL(route.request().url()).pathname.endsWith(id);
+    return route.fulfill({
+      json: {
+        run: {
+          path: ".github/workflows/deploy.yml",
+          reference: "refs/heads/main",
+          commit: oid,
+          key: { run: waiting ? id : other, attempt: 1 },
+          queued_ms: Date.now(),
+          source_expires_ms: Date.now() + 60000,
+          push: { previous: null },
+        },
+        status: waiting ? "pending" : "cancelled",
+        waiting_for: waiting ? other : null,
+        waiting_jobs: waiting ? {} : { deploy: other },
+        superseded_by: waiting ? null : id,
+        execution_enabled: true,
+        source: "retained",
+        jobs: [
+          { id: "deploy", state: "queued", runner: "ubuntu-latest", needs: [] },
+        ],
+      },
+    });
+  });
+  await page.goto("/team/project/actions/runs/" + id);
+  await expect(
+    page.getByText("Waiting for another run in the same concurrency group."),
   ).toBeVisible();
+  await page.getByRole("link", { name: "another run" }).click();
+  await expect(page).toHaveURL(new RegExp(other));
+  await expect(
+    page.getByText("Waiting for another job of this run"),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "a newer run" }).click();
+  await expect(page).toHaveURL(new RegExp(id));
 });

@@ -856,9 +856,11 @@ retirement receipt, which can follow the job detail update.
 ### Find out why no run started
 
 Crab records a reason when a push or pull request covered by the signed
-approval starts no run. Repository readers can list recent ones with
-`GET /api/repos/{owner}/{name}/actions/skipped`. If the workflow is
-required, the pull request's merge panel also shows the reason.
+approval starts no run. **Actions** shows recent ones above the run list to
+everyone who can read the repository. If the workflow is required, the pull
+request's merge panel also shows the reason.
+
+Scripts read them from `GET /api/repos/{owner}/{name}/actions/skipped`.
 
 Each entry in `events` has an `id`, `trigger`, workflow `path`, `reference`,
 `commit`, `pull` number or null, `skipped_ms`, `code`, `reason` and
@@ -1066,14 +1068,14 @@ steps:
 
 #### Rerun or cancel a workflow
 
-1. In **Actions**, open a completed manual run and choose **Re-run jobs**.
+1. In **Actions**, open a completed run and choose **Re-run jobs**.
    Write access and retained source are required. A run with execution
    disabled stays disabled.
 2. Check that the attempt number increased and the commit stayed the same.
    Use **Previous attempt** and **Latest attempt** to compare job results.
    Both attempts share the original source expiration date.
 
-For a failed manual run, **Re-run failed jobs** retries the failed jobs
+For a failed run, **Re-run failed jobs** retries the failed jobs
 and their dependents, including downstream cleanup steps. Other successful
 jobs keep their evaluated outputs and link to the original logs. Their
 sealed artifacts retain the original expiry. Choose **Re-run jobs** if
@@ -1109,10 +1111,9 @@ the branch moved. It refuses a new attempt while cleanup is outstanding,
 after source expiry or if workflow identity, catalog or required executor
 approval changed.
 
-Writers can rerun push, pull request and merge group runs through the same
-API. The run page offers its rerun buttons only for manual runs. The new
-attempt reports through the original check. Crab returns 409 once the run
-no longer owns that check, so an old result cannot replace a newer one.
+A new attempt of a push, pull request or merge group run reports through the
+original check. Crab returns 409 once the run no longer owns that check, so an
+old result cannot replace a newer one.
 
 | Run | A rerun is refused after |
 | --- | --- |
@@ -1297,7 +1298,8 @@ after retirement. Deletion closes the entry to new readers. Quota remains
 charged through retries until storage deletion and billing cleanup succeed.
 If no entry is safe to evict, a new save may be skipped at the hard limit.
 
-Writers can list saved entries with
+Writers can see and remove saved entries under **Caches** in **Actions**, or
+list them with
 `GET /api/repos/{owner}/{name}/actions/caches`. Each entry in `caches` has an
 `id`, `key`, ZIP `bytes`, `last_used_ms`, `expires_ms` and the `run` that saved
 it, or null if that run is gone. `usage` counts every reservation toward the
@@ -1309,8 +1311,7 @@ step output that logs redact.
 To save a key again before it expires, remove its entry with
 `DELETE /api/repos/{owner}/{name}/actions/caches/{id}`. HTTP 204 means later
 jobs miss and can save the key. Restores that already selected the entry
-finish normally. Repeating the request returns 404. The **Caches** page in the
-browser does not list entries yet.
+finish normally. Repeating the request returns 404.
 
 #### Execution logs
 
@@ -1319,7 +1320,9 @@ Use the plus and minus buttons to zoom and the percentage to reset.
 Job durations measure the time from executor claim through release.
 **Annotations** links each failed job to its workflow definition at the
 run commit when the source position is available. Choose **View logs** to
-inspect a job. For repository writers, visible error commands such as
+inspect a job. The log of a running step gains its new lines within seconds.
+Choose **Follow output** to stay at its end. For repository writers, visible
+error commands such as
 `::error file=src/lib.rs,line=12,col=4::Unexpected value` link to the
 reported source line in the same revision. Only a repository-relative
 path and a positive line number produce a link. A reported location is

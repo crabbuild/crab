@@ -20,7 +20,7 @@ import {
 import { navigate, useLocation } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 
-const events = new Map(
+export const events = new Map(
   Object.entries({
     "": "All events",
     push: "Push",
@@ -39,6 +39,7 @@ const statuses = new Map(
     failure: "Failure",
     cancelled: "Cancelled",
     cancelling: "Cancelling",
+    skipped: "Skipped",
     timed_out: "Timed out",
     invalid_workflow: "Invalid workflow",
     check_limit: "Check limit",
@@ -91,6 +92,9 @@ export function useFilters(repo: Parameters<typeof repoHref>[0]) {
       : href({ before }),
     href,
     active: Object.values(values).some(Boolean),
+    narrowed: Object.entries(values).some(
+      ([key, value]) => key !== "workflow" && value,
+    ),
     clear: repoHref(repo, { view: "actions" }),
   };
 }
