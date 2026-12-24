@@ -76,6 +76,7 @@ jobs:
       source_sha: ${{ steps.release.outputs.source_sha }}
       source_short_sha: ${{ steps.release.outputs.source_short_sha }}
       prerelease: ${{ steps.release.outputs.prerelease }}
+      desktop: ${{ steps.release.outputs.desktop }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -90,6 +91,7 @@ jobs:
         shell: bash
         env:
           REQUESTED_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          DESKTOP_SIGNING: ${{ secrets.MAC_CSC_LINK != '' || secrets.WIN_CSC_LINK != '' }}
         run: |
           set -euo pipefail
 
@@ -158,9 +160,18 @@ jobs:
             exit 1
           fi
 
+          # A prerelease ships desktop installers only once signing is configured.
+          # A stable release always builds them, so a missing secret fails it.
+          desktop=true
+          if [ "$prerelease" = true ] && [ "$DESKTOP_SIGNING" != true ]; then
+            desktop=false
+            echo "::notice::Desktop signing is not configured. $tag is published without desktop installers."
+          fi
+
           source_sha="$(git rev-parse HEAD)"
           source_short_sha="$(git rev-parse --short HEAD)"
           {
+            echo "desktop=$desktop"
             echo "prerelease=$prerelease"
             echo "tag=$tag"
             echo "version=$version"
@@ -178,6 +189,7 @@ jobs:
   desktop:
     name: Build desktop release
     needs: prepare
+    if: needs.prepare.outputs.desktop == 'true'
     uses: ./.github/workflows/desktop.yml
     with:
       release: true
@@ -1469,7 +1481,7 @@ jobs:
   publish:
     name: Publish release
     needs: [prepare, build, desktop, protocol-v2-release-gate, protocol-v2-git-compatibility-release-gate, protocol-v2-aws-release-gate, protocol-v2-platform-release-gate]
-    if: ${{ always() && needs.prepare.result == 'success' && needs.build.result == 'success' && needs.desktop.result == 'success' && needs.protocol-v2-release-gate.result == 'success' && needs.protocol-v2-git-compatibility-release-gate.result == 'success' && (needs.protocol-v2-aws-release-gate.result == 'success' || needs.protocol-v2-aws-release-gate.result == 'skipped') && (needs.protocol-v2-platform-release-gate.result == 'success' || needs.protocol-v2-platform-release-gate.result == 'skipped') }}
+    if: ${{ always() && needs.prepare.result == 'success' && needs.build.result == 'success' && (needs.desktop.result == 'success' || (needs.prepare.outputs.desktop == 'false' && needs.desktop.result == 'skipped')) && needs.protocol-v2-release-gate.result == 'success' && needs.protocol-v2-git-compatibility-release-gate.result == 'success' && (needs.protocol-v2-aws-release-gate.result == 'success' || needs.protocol-v2-aws-release-gate.result == 'skipped') && (needs.protocol-v2-platform-release-gate.result == 'success' || needs.protocol-v2-platform-release-gate.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -1486,37 +1498,45 @@ jobs:
           merge-multiple: true
 
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        if: needs.prepare.outputs.desktop == 'true'
         with:
           name: Crab-desktop-macOS-ARM64
           path: desktop-input/mac-arm64
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        if: needs.prepare.outputs.desktop == 'true'
         with:
           name: Crab-desktop-macOS-X64
           path: desktop-input/mac-x64
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        if: needs.prepare.outputs.desktop == 'true'
         with:
           name: Crab-desktop-Windows-X64
           path: desktop-input/windows-x64
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        if: needs.prepare.outputs.desktop == 'true'
         with:
           name: Crab-desktop-Linux-X64
           path: desktop-input/linux-x64
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: needs.prepare.outputs.desktop == 'true'
         with:
           node-version-file: packages/desktop/.nvmrc
           cache: npm
           cache-dependency-path: packages/desktop/package-lock.json
       - name: Install release metadata dependencies
+        if: needs.prepare.outputs.desktop == 'true'
         working-directory: packages/desktop
         # The YAML parser is a build dependency and does not ship in Crab.
         run: npm ci --include=dev --ignore-scripts
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        if: needs.prepare.outputs.desktop == 'true'
         with:
           pattern: Crab-remote-runtime-*
           path: desktop-input/remote-runtimes
           merge-multiple: true
       - name: Verify and assemble desktop release assets
+        if: needs.prepare.outputs.desktop == 'true'
         env:
           DESKTOP_UPDATE_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATE_PUBLIC_KEY }}
           DESKTOP_UPDATE_PRIVATE_KEY: ${{ secrets.DESKTOP_UPDATE_PRIVATE_KEY }}
@@ -1599,6 +1619,7 @@ jobs:
           VERSION="${{ needs.prepare.outputs.version }}"
           SOURCE_SHA="${{ needs.prepare.outputs.source_sha }}"
           PRERELEASE="${{ needs.prepare.outputs.prerelease }}"
+          DESKTOP="${{ needs.prepare.outputs.desktop }}"
           # GitHub CLI's commit guard compares default-branch HEAD, not this tag.
           # Require the prepared commit locally and at the published tag instead.
           tag_source="$(git ls-remote origin "refs/tags/$TAG^{}" | cut -f1)"
@@ -1607,7 +1628,9 @@ jobs:
             exit 1
           fi
           FILES=(dist/crab-*.tar.gz dist/crab-*.zip dist/SHA256SUMS.txt)
-          FILES+=(dist/desktop/*)
+          if [ "$DESKTOP" = true ]; then
+            FILES+=(dist/desktop/*)
+          fi
           existing="$(gh release view "$TAG" --repo "$RELEASE_REPO" --json isDraft --jq .isDraft 2>/dev/null || true)"
           if [ "$existing" = "false" ]; then
             echo "::error::Release $TAG is already published and cannot be replaced." >&2
@@ -1645,11 +1668,13 @@ jobs:
 
           # Cross-platform SSH clients need both executables and the manifest.
           # Check GitHub's stored bytes against the assembled list before publishing.
-          grep -- '-runtime-' dist/desktop/SHA256SUMS-desktop.txt | sort > "$RUNNER_TEMP/expected-runtimes"
-          gh release view "$TAG" --repo "$RELEASE_REPO" --json assets \
-            --jq '.assets[] | select(.state == "uploaded" and (.name | contains("-runtime-"))) | (.digest | ltrimstr("sha256:")) + "  " + .name' \
-            | sort > "$RUNNER_TEMP/uploaded-runtimes"
-          diff -u "$RUNNER_TEMP/expected-runtimes" "$RUNNER_TEMP/uploaded-runtimes"
+          if [ "$DESKTOP" = true ]; then
+            grep -- '-runtime-' dist/desktop/SHA256SUMS-desktop.txt | sort > "$RUNNER_TEMP/expected-runtimes"
+            gh release view "$TAG" --repo "$RELEASE_REPO" --json assets \
+              --jq '.assets[] | select(.state == "uploaded" and (.name | contains("-runtime-"))) | (.digest | ltrimstr("sha256:")) + "  " + .name' \
+              | sort > "$RUNNER_TEMP/uploaded-runtimes"
+            diff -u "$RUNNER_TEMP/expected-runtimes" "$RUNNER_TEMP/uploaded-runtimes"
+          fi
 
           if [ "$PRERELEASE" = true ]; then
             gh release edit "$TAG" --repo "$RELEASE_REPO" --draft=false --prerelease --latest=false

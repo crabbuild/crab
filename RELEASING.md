@@ -25,6 +25,8 @@ The steps below apply to the CLI. Local release tooling only builds artifacts.
 - The release workflow builds six native archives: ARM64 and x86_64 for macOS,
   Linux, and Windows. It executes the packaged CLI, validates archive layouts,
   generates `SHA256SUMS.txt`, and records build-provenance attestations.
+- Desktop installers are signed. A stable release fails without the signing
+  secrets. A prerelease publishes without installers until they are configured.
 - Self-contained RustFS, native workflow, NFS feature, partial-clone, rollback,
   and Git compatibility gates must pass before publication.
 - Retained enterprise, native NFS, and live AWS/cross-platform evidence are
