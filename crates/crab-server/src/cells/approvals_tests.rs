@@ -178,6 +178,9 @@ fn a_server_uses_only_approvals_that_match_it() {
         ("actions", vec![json!(Uuid::from_u128(9)); 16].into(), true),
         ("actions", vec![json!(Uuid::from_u128(9)); 17].into(), false),
         ("actions", json!([Uuid::nil()]), false),
+        ("runner_labels", vec![json!("big"); 16].into(), true),
+        ("runner_labels", vec![json!("big"); 17].into(), false),
+        ("runner_labels", json!(["macOS"]), false),
         ("unknown", json!(true), false),
     ] {
         assert_eq!(accepted(field, value.clone()), expected, "{field}: {value}");
@@ -379,9 +382,28 @@ fn a_renewal_keeps_the_name_of_an_approval() {
     pushed.plan_digest = digest('1');
     for documents in [[&first, &renewed], [&renewed, &first]] {
         let approvals = approvals(&documents.map(Clone::clone));
-        assert_eq!(approvals.approve(&pushed, NOW), Some((id(&first), END)));
+        let approved = approvals.approve(&pushed, &BTreeSet::new(), NOW);
+        assert_eq!(approved, Some((id(&first), END)));
         assert_eq!(approvals.ids().count(), 1);
     }
+}
+
+#[test]
+fn only_an_approval_that_names_its_labels_covers_a_run() {
+    let mut pushed = run(Start::Push);
+    pushed.plan_digest = digest('1');
+    let plain = trusted(json!({"on_push":true}));
+    let mut naming = plain.clone();
+    naming["runner_labels"] = json!(["Ubuntu-22.04", "big"]);
+    naming["expires_ms"] = (END - 1).into();
+    let approvals = approvals(&[plain, naming]);
+    let ends = |labels: &[&'static str]| {
+        let labels = labels.iter().copied().collect();
+        approvals.approve(&pushed, &labels, NOW).map(|(_, end)| end)
+    };
+    assert_eq!(ends(&[]), Some(END));
+    assert_eq!(ends(&["big", "ubuntu-22.04"]), Some(END - 1));
+    assert_eq!(ends(&["big", "other"]), None);
 }
 
 #[test]

@@ -5,7 +5,7 @@ use super::{
     actions::Run,
     approvals::{Directory, Terms, hex},
 };
-use crate::ActionsExecutorConfig;
+use crate::{ActionsExecutorConfig, actions::plan::Plan};
 use cellar::sdk::{Application, DeploymentGraph, ExternalNodeServices};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
 use serde::Deserialize;
@@ -184,9 +184,11 @@ impl Enrollment {
         })
     }
 
-    /// The approval that covers this run for the longest time, and its end.
-    pub fn approve(&self, run: &Run, now: i64) -> Option<(String, i64)> {
-        self.approvals.current().approve(run, now)
+    /// The approval that covers this run of a plan for the longest time, and
+    /// its end.
+    pub fn approve(&self, run: &Run, plan: &Plan, now: i64) -> Option<(String, i64)> {
+        let approvals = self.approvals.current();
+        approvals.approve(run, &plan.labels(), now)
     }
 
     /// When the approval of this run ends, if it still covers the run.

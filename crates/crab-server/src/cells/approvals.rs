@@ -11,6 +11,7 @@ use super::{
     },
     unix_now_ms,
 };
+use crate::actions::plan::runner_label;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -52,6 +53,8 @@ struct Approval {
     network: Vec<Endpoint>,
     #[serde(default)]
     actions: Vec<Uuid>,
+    #[serde(default)]
+    runner_labels: Vec<String>,
     repository: Uuid,
     owner_epoch: u32,
     commit: Option<String>,
@@ -109,6 +112,12 @@ impl Approval {
             && run.owner_epoch == self.owner_epoch
             && plan.is_some_and(|plan| plan == ANY || plan == run.plan_digest)
             && self.expires_ms > now
+    }
+
+    // Labels have no case.
+    fn names(&self, label: &str) -> bool {
+        let mut labels = self.runner_labels.iter();
+        labels.any(|known| known.eq_ignore_ascii_case(label))
     }
 
     fn valid_source(&self) -> bool {
@@ -254,6 +263,14 @@ impl Terms {
                 "actions takes the IDs of up to 16 private repositories",
             ),
             (
+                approval.runner_labels.len() <= 16
+                    && approval
+                        .runner_labels
+                        .iter()
+                        .all(|label| runner_label(label)),
+                "runner_labels takes up to 16 labels, none of Windows or macOS",
+            ),
+            (
                 !approval.repository.is_nil() && approval.valid_source(),
                 "its commit or trusted branch does not match its events and plan digests",
             ),
@@ -375,9 +392,16 @@ impl Approvals {
         self.approvals.keys()
     }
 
-    /// The approval that covers this run for the longest time, and its end.
-    pub(super) fn approve(&self, run: &Run, now: i64) -> Option<(String, i64)> {
-        let covering = self.approvals.iter().filter(|(_, a)| a.covers(run, now));
+    /// The approval that covers this run for the longest time, and its end. It
+    /// must also name these labels of the runner.
+    pub(super) fn approve(
+        &self,
+        run: &Run,
+        labels: &BTreeSet<&str>,
+        now: i64,
+    ) -> Option<(String, i64)> {
+        let covers = |a: &Approval| a.covers(run, now) && labels.iter().all(|label| a.names(label));
+        let covering = self.approvals.iter().filter(|(_, a)| covers(a));
         let (id, approval) = covering.max_by_key(|(_, a)| a.expires_ms)?;
         Some((id.clone(), approval.expires_ms))
     }

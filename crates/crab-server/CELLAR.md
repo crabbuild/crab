@@ -303,6 +303,7 @@ profile. Never give a job the Docker socket or host keys.
    | `log_text` | Optional boolean. `true` shows [all output](docs/checks.md#execution-logs) to everyone who can write to the repository. Cannot be combined with `log_lines`. Defaults to `false`. |
    | `network` | Optional list of up to 16 [servers that the jobs can reach](#network-access-for-jobs). Defaults to none. |
    | `actions` | Optional list of up to 16 private repositories whose [actions the jobs can use](#actions-of-private-repositories). Defaults to none. |
+   | `runner_labels` | Optional list of up to 16 further [runner labels](#runner-labels). Defaults to none. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
    | `plan_digest` | Reviewed 64-digit plan digest. For a trusted branch also [`any`](#approve-every-version-of-a-workflow). |
    | `commit` or `trusted_branch` | Exactly one source scope. Use the reviewed 40-digit lowercase Git ID for a single commit. |
@@ -470,8 +471,8 @@ all versions of one file instead. Use `any` in place of a digest:
 **Whoever can change this file on the trusted branch then decides which jobs run
 and which steps they have.** A manual run can also use any inputs. The approval
 still fixes the file, the branch, the events, the servers that jobs can reach,
-the runner image and the visible log text. A pull request still runs the version
-of its base branch, not its own.
+the runner image and its labels, and the visible log text. A pull request still
+runs the version of its base branch, not its own.
 
 #### Tools for jobs
 
@@ -506,6 +507,20 @@ longer `PATH`. Only `HOME` and `TMPDIR` belong to the job.
 a changed one could report a failed job as successful. Keep `/probe` as released.
 A server with sandboxes does not start if the image sets an entrypoint or another
 user. Rebuild the image for each release.
+
+#### Runner labels
+
+A server has one runner image. Jobs for `ubuntu-latest` and `ubuntu-24.04` run
+in it, because the released image is an Ubuntu 24.04. To run jobs with other
+labels there too, name up to 16 labels in the approval of the workflow:
+
+```json
+"runner_labels": ["ubuntu-22.04", "self-hosted"]
+```
+
+The preview of a plan lists the labels that it needs as `runner_labels`. The
+image, processors, memory and disk of a job stay the same, so first check that
+its commands work there. Crab refuses labels for Windows and macOS.
 
 #### Network access for jobs
 

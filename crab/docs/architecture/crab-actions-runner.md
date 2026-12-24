@@ -4702,7 +4702,8 @@ reviewer sees what a workflow expects. Write permissions stay refused.
 A `strategy` and `runs-on` can contain any expression over values that are known
 before the run. `actions/setup-node` starts the original program in the image
 like any JavaScript action, so it takes all inputs. Without a network it finds
-only Node 22.
+only Node 22. Labels other than `ubuntu-latest` and `ubuntu-24.04` need an
+approval that names them, because no release promises them for its image.
 
 A survey on 2026-12-24 planned the 312 workflow files of 61 public projects for
 a push, a pull request and a manual run with the inputs that it requires. It
@@ -4715,6 +4716,7 @@ treated the definitions of those 68 actions as imported:
 | With JavaScript actions | 276 | 27 |
 | With the rules of GitHub above | 265 | 39 |
 | With all of setup-node and these expressions | 265 | 44 |
+| With approved runner labels | 265 | 49 |
 
 Workflows for pushed tags alone no longer count. The most frequent first reasons
 for a refusal are now commits of native actions (96 files) and write permissions

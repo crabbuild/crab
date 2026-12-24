@@ -37,7 +37,7 @@ const SHARED_GROUP: &str = "a job cannot share its own workflow group";
 /// The longest time that a workflow can give a job or step. As on GitHub, it
 /// can ask for more, but it gets no more.
 pub(crate) const MAX_MINUTES: u64 = 60;
-/// The labels of the runner image.
+/// The labels that a release promises for its runner image.
 const LABELS: [&str; 2] = ["ubuntu-latest", "ubuntu-24.04"];
 
 #[derive(Deserialize, Serialize)]
@@ -85,6 +85,12 @@ pub(crate) fn conclusion(states: &[&str]) -> Option<&'static str> {
 }
 
 impl Plan {
+    /// The labels that an approval must name, because no release promises them.
+    pub(crate) fn labels(&self) -> BTreeSet<&str> {
+        let labels = self.jobs.iter().flat_map(|job| job.runner.split(", "));
+        labels.filter(|label| !LABELS.contains(label)).collect()
+    }
+
     /// Adds the values that only an admitted run has. Never write them back,
     /// because the operator approved the digest of the plan without them.
     pub(crate) fn bind(&mut self, run: &crate::cells::actions::Run) {
@@ -630,13 +636,25 @@ fn native(
     Ok(archive)
 }
 
-// The label of `runs-on`. A list has to name just one.
+// The labels of `runs-on`. One runner has to have them all.
 fn runner(labels: &Value) -> Option<String> {
-    let label = match labels {
-        Value::Array(labels) if labels.len() == 1 => labels[0].as_str()?,
-        label => label.as_str()?,
+    let labels = match labels {
+        Value::Array(labels) => labels.as_slice(),
+        label => std::slice::from_ref(label),
     };
-    LABELS.contains(&label).then(|| label.to_owned())
+    let labels = labels
+        .iter()
+        .map(|label| label.as_str().filter(|l| runner_label(l)));
+    let labels: Vec<_> = labels.collect::<Option<_>>()?;
+    (1..=16).contains(&labels.len()).then(|| labels.join(", "))
+}
+
+/// Whether a Linux runner could have this label.
+pub(crate) fn runner_label(label: &str) -> bool {
+    let name = label.to_ascii_lowercase();
+    (1..=100).contains(&name.len())
+        && !name.contains(|c: char| c == ',' || c.is_whitespace() || c.is_control())
+        && !["windows", "macos"].iter().any(|os| name.starts_with(os))
 }
 
 struct Builder<'a> {
@@ -774,7 +792,7 @@ fn build(
                     "Use workspace paths of up to 256 bytes with *, ** and ! exclusions. Avoid ?, + and [] and empty, .. or .git components."
                 }
                 "unsupported runner label" => {
-                    "Select ubuntu-latest or ubuntu-24.04 for every matrix leg."
+                    "Crab has Linux runners only. Use ubuntu-latest, ubuntu-24.04 or up to 16 other labels that the signed approval names, but no runner group."
                 }
                 "invalid output reference" => {
                     "Check the step ID in steps.<id>.outputs.<name> or declare the job in needs before using needs.<job>.outputs.<name>."
@@ -1542,6 +1560,11 @@ jobs:
         let leg = |node: u8| vec![node.into(), "main".into(), Value::from("arm")];
         assert_eq!(legs, [leg(20), leg(22)]);
         assert_eq!(plan.jobs[0].runner, "ubuntu-24.04");
+        assert!(plan.labels().is_empty());
+        let own = source.replace("runs-on:", "runs-on:\n      - self-hosted\n      - big");
+        let plan = fixture(&own).unwrap();
+        assert_eq!(plan.jobs[0].runner, "self-hosted, big, ubuntu-24.04");
+        assert!(plan.labels().into_iter().eq(["big", "self-hosted"]));
         for (from, to, reason) in [
             // A second leg selects a runner that Crab lacks.
             (

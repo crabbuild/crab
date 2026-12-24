@@ -756,7 +756,7 @@ impl Admit {
             deadline_ms: now + RUN_MS,
         };
         if let Some(host) = ctx.executor
-            && let Some((enrollment, expires_ms)) = host.approve(&run, now)
+            && let Some((enrollment, expires_ms)) = host.approve(&run, &plan, now)
             && plan.supports_executor()
         {
             run.enrollment = Some(enrollment);

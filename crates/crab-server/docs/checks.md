@@ -454,6 +454,7 @@ The response includes `repository`, `owner_epoch`, the definition
 event with no match returns an empty job list and a null digest.
 `shared_actions` lists each [action of another repository](#actions-of-other-repositories)
 with the ID of its `repository`, its `commit` and whether it is `private`.
+`runner_labels` lists the [runner labels](#runner-labels) that an approval must name.
 `unset` names each secret, variable and token that the workflow reads but that
 Crab does not have. They are [empty in a run](#values-of-a-run).
 Preview always reports `execution_enabled: false`. Review the source
@@ -502,6 +503,16 @@ job image contains. Set `node-version` or `node-version-file`.
 | `cache` | A warning in the log. Use [`actions/cache`](#dependency-caches) instead |
 
 Newer releases also cache packages without being asked. Crab never does.
+
+### Runner labels
+
+All jobs run in the Linux image of the server. A job for `ubuntu-latest` or
+`ubuntu-24.04` needs nothing else. For any other label, such as `ubuntu-22.04`
+or `[self-hosted, big]`, the
+[signed approval must name it](../CELLAR.md#runner-labels).
+
+Labels for Windows and macOS return 422, and so do runner groups. Crab then
+runs no job of this workflow, because the missing ones would go unnoticed.
 
 ### Checkout and history
 
@@ -1039,7 +1050,7 @@ the text can change.
 | `filtered` | The event, branch, activity or path filters do not match | Check the filters under `on` |
 | `unsupported` | Crab cannot run part of the workflow. `source` has its `path` and `line` | Follow `remediation` |
 | `executor` | A job has steps that the executor cannot run | Use at most 48 steps, with those of composite actions and `post` programs. Put `actions/checkout` first and allow `contents: read` |
-| `unapproved` | No current signed approval covers the plan | Ask the administrator to sign it again |
+| `unapproved` | No current signed approval covers the plan and its [runner labels](#runner-labels) | Ask the administrator to sign it again |
 | `definition` | The pull request changes the workflow, or a workflow or local action that it uses | Merge that change first |
 | `conflict` | The pull request conflicts with its base | Resolve the conflict and push |
 | `comparison` | The changed paths have no proven base or exceed the limits | Change fewer files at once or remove the path filters |

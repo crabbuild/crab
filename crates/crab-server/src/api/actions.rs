@@ -147,12 +147,13 @@ async fn inspect(
                     .then(|| plan.digest())
                     .transpose()
                     .map_err(Error::Cell)?;
-                // An approval names the private repositories among these.
+                // An approval names the labels and the private repositories.
                 let shared = imports::describe(server, &plan).await?;
                 Json(json!({
                     "repository":repo.id, "owner_epoch":repo.ownership_epoch,
                     "commit":commit, "matched":matched, "plan_digest":digest,
                     "jobs":plan.jobs, "shared_actions":shared, "unset":plan.unset(),
+                    "runner_labels":plan.labels(),
                     "execution_enabled":false
                 }))
                 .into_response()

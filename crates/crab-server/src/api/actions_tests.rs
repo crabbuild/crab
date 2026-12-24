@@ -3718,7 +3718,7 @@ async fn an_operator_approves_a_new_workflow_version_without_a_restart() {
 // Jobs of a repository can use a private action once an approval names its
 // repository, whoever starts them.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_operator_lets_a_repository_use_private_actions() {
+async fn an_operator_lets_a_repository_use_private_actions_and_runner_labels() {
     use ed25519_dalek::SigningKey;
 
     let keys = tempfile::tempdir().unwrap();
@@ -3732,6 +3732,7 @@ async fn an_operator_lets_a_repository_use_private_actions() {
     let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
     let source = SKIPPED
         .replace("{run: exit}", "{uses: team/tools/lint@v1}")
+        .replace("ubuntu-latest", "ubuntu-22.04")
         .replace("push,", "push, workflow_dispatch,");
     let commit = checkout.commit(CI, &source).await;
     checkout.push("main").await;
@@ -3758,6 +3759,15 @@ async fn an_operator_lets_a_repository_use_private_actions() {
     let mut next: Value = serde_json::from_slice(&current).unwrap();
     let issuer = SigningKey::from_bytes(&ISSUER);
     next["actions"] = json!([id]);
+    crate::tests::actions::approve(&approvals, "policy-0", &issuer, &next);
+    h.executor.clone().unwrap().approvals.reload().await;
+    refused("unapproved").await;
+    let route = format!("{ROUTE}/ci.yml/plan");
+    let event = json!({"event":"push","branch":"main"});
+    let plan = h.write(Method::POST, &route, &alice, event).await;
+    let plan = plan.json::<Value>().await.unwrap();
+    assert_eq!(plan["runner_labels"], json!(["ubuntu-22.04"]));
+    next["runner_labels"] = plan["runner_labels"].clone();
     crate::tests::actions::approve(&approvals, "policy-0", &issuer, &next);
     h.executor.clone().unwrap().approvals.reload().await;
     let pushed = ended(&h, &alice, 1).await;
