@@ -7,9 +7,12 @@ integration surfaces should be recorded here before release.
 
 ## 2.0.0-alpha.2 - 2026-12-23
 
-The second Crab v2 alpha. Download the CLI archive or desktop installer from
-the GitHub prerelease, or use the new container images. Stable updates and
-Homebrew remain on the current stable release.
+The second Crab v2 alpha. Download the CLI archive from the GitHub prerelease,
+or use the new container images. Stable updates and Homebrew remain on the
+current stable release.
+
+This alpha has no desktop installers. The alpha.1 installers remain available,
+but they cannot read a repository after the format upgrade below.
 
 ### Before You Upgrade
 
@@ -67,6 +70,8 @@ Homebrew remain on the current stable release.
 - Linux release binaries require glibc 2.39 (Ubuntu 24.04).
 
 ### Desktop
+
+These changes ship as source in this alpha.
 
 - Replaced Electron with a native shell on the system WebView, with a Ghostty
   terminal and a smaller packaged runtime. Saved SSH hosts and preferences
