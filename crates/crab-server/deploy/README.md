@@ -245,13 +245,20 @@ Colima startup, bucket creation, peer certificate initialization and the
 HTTP/mTLS remote-owner publication/recovery test. Full GA fleet measurements
 remain a separate gate.
 
-The dependency images are version- and digest-pinned. `RUSTFS_IMAGE`,
-`AWS_CLI_IMAGE`, and `CADDY_IMAGE` exist for controlled mirrors; keep them
-pinned when overriding. To use a prebuilt server image, set
-`CRAB_SERVER_IMAGE` to its manifest digest and add `--no-build` to `up`:
+The server image and both Compose proxies share the Dockerfile's Caddy build,
+which carries the `golang.org/x/net` fix for
+[GO-2026-6860](https://pkg.go.dev/vuln/GO-2026-6860); the official Caddy
+2.11.9 image does not. The Cloudflare image reuses the server image's binary.
+
+The dependency images are version- and digest-pinned. `RUSTFS_IMAGE` and
+`AWS_CLI_IMAGE` exist for controlled mirrors. `CADDY_IMAGE` selects a prebuilt
+image of the Dockerfile's `proxy` target. Keep overrides pinned. To use prebuilt
+images, set both `CRAB_SERVER_IMAGE` and `CADDY_IMAGE` to their manifest digests
+and add `--no-build` to `up`:
 
 ```sh
 CRAB_SERVER_IMAGE=ghcr.io/crabbuild/crab-server@sha256:qualified_digest_here \
+CADDY_IMAGE=your-registry/crab-server-caddy@sha256:proxy_digest_here \
   docker compose --file crates/crab-server/deploy/compose.yaml \
     up --detach --no-build --wait
 ```
@@ -299,8 +306,8 @@ before admitting public traffic.
 The owner can create repositories and manage
 membership from the organization page after signing in.
 
-The first build needs 16 GiB of memory available to Docker. With a compatible
-prebuilt image, set `CRAB_SERVER_IMAGE` and pass `--no-build`.
+The first build needs 16 GiB of memory available to Docker. With compatible
+prebuilt images, set `CRAB_SERVER_IMAGE` and `CADDY_IMAGE` and pass `--no-build`.
 
 ### Use a local HTTPS name
 

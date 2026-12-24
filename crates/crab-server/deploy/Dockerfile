@@ -31,10 +31,14 @@ RUN --mount=type=cache,id=crab-server-registry,target=/usr/local/cargo/registry,
     GIT_SHA="$GIT_SHA" cargo build --release --locked --jobs 1 -p crab-server --features provider-cdn \
     && install -D target/release/crab-server /out/crab-server
 
-FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS proxy
+FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS proxy-builder
 
 # Pin both the Go standard library and Caddy's upstream x/net security update.
-RUN GOTOOLCHAIN=go1.27.5 xcaddy build fd83c543f05e457c00a92f38a7cddf6e72470dee
+RUN GOTOOLCHAIN=go1.27.5 xcaddy build fd83c543f05e457c00a92f38a7cddf6e72470dee --output /usr/bin/caddy
+
+# Compose proxies build this target so they run the same patched binary.
+FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 AS proxy
+COPY --from=proxy-builder /usr/bin/caddy /usr/bin/caddy
 
 FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
 
