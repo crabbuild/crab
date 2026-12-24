@@ -921,6 +921,13 @@ fn merged_pushes_to_one_large_file_keep_its_delta_chains_short() -> Result<(), R
     let repository = root.path().join("repository");
     std::fs::create_dir(&repository).unwrap();
     git_with_stdin(&["init", "-q", repository.to_str().unwrap()], b"");
+    for (key, value) in [
+        ("user.name", "Crab Test"),
+        ("user.email", "crab@example.invalid"),
+    ] {
+        let repository = repository.to_str().unwrap();
+        git_with_stdin(&["-C", repository, "config", key, value], b"");
+    }
     let mut lines = (0..12_000)
         .map(|line| format!("Line {line}: deterministic content for delta compression\n"))
         .collect::<Vec<_>>();

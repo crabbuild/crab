@@ -1137,11 +1137,16 @@ async fn merge_group(
         cancel,
         compressed_only,
     } = policy;
-    let selected = group
-        .iter()
-        .flat_map(|source| source.members())
-        .map(|member| member.pack().blake3().to_owned())
-        .collect::<BTreeSet<_>>();
+    // Installation can join small packs, so their files don't tell what it reads.
+    let mut pack_bytes_read = 0_u64;
+    let mut selected = BTreeSet::new();
+    for member in group.iter().flat_map(|source| source.members()) {
+        if selected.insert(member.pack().blake3().to_owned()) {
+            pack_bytes_read = pack_bytes_read
+                .checked_add(member.pack().length())
+                .ok_or(CheckpointError::AccountingOverflow)?;
+        }
+    }
     if selected.is_empty() {
         return Err(CheckpointError::Repack(
             crab_git::repack::RepackError::SourceIntegrity {
@@ -1191,11 +1196,6 @@ async fn merge_group(
     {
         return Err(CheckpointError::MaintenanceRequiresRewrite);
     }
-    let pack_bytes_read = sources_for_repack.iter().try_fold(0_u64, |total, source| {
-        total
-            .checked_add(source.size)
-            .ok_or(CheckpointError::AccountingOverflow)
-    })?;
     // Compressed concatenation preserves REF_DELTA streams. Re-verify their
     // admitted external source/dependency bytes in a fixed-size buffer instead
     // of reconstructing historical objects that this strategy does not consume.
