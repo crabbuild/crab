@@ -426,7 +426,7 @@ looks in a row agree, without a restart. Make the same change on every peer.
 
 | Change | Effect |
 | --- | --- |
-| A new approval | Its runs can start. If it includes pull request updates, the open pull requests are tested again. |
+| A new approval | Its runs can start. Crab runs the last push that no approval covered. If the new one includes pull request updates, it also tests the open pull requests again. |
 | The same document with another `expires_ms` | Unfinished runs and results stay valid. |
 | Any other change of a document, or its removal | Unfinished runs of the old approval end as `cancelled` and lose their sandboxes. The runs of other approvals stay. |
 
@@ -440,10 +440,14 @@ To change a workflow without a gap:
 3. Merge the change. Its push already runs under the new approval.
 4. Remove the old approval.
 
-A push without an approval of its plan starts no run, also not once an operator
-approves it later. Crab [lists it](docs/checks.md#find-out-why-no-run-started)
-as `unapproved`. The server log warns about an approval that has expired when
-the server reads it.
+A push without an approval of its plan starts no run. Crab
+[lists it](docs/checks.md#find-out-why-no-run-started) as `unapproved` and runs
+it once an approval covers it, if its commit is still the tip of the branch.
+A push that replaced commits of the branch needs another push instead.
+
+A push starts nothing and is not listed if no current approval names its
+workflow file. The server log warns about an approval that has expired when the
+server reads it.
 
 A Kubernetes ConfigMap can hold the directory. Mount it without `subPath`,
 because Kubernetes does not update such a mount.

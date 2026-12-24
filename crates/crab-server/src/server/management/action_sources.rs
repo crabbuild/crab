@@ -6,7 +6,7 @@ use crate::{
         captures::Unconfirmed,
         lines::{Removed, Unused},
         publication::{Deleted, Owned},
-        push::{Comparison, Pending, Resolve, Work},
+        push::{Comparison, Names, Pending, Resolve, Work},
         refresh::Approved,
         skips::{self, Plans, Reason},
     },
@@ -108,8 +108,8 @@ pub(crate) async fn run(
     }
 }
 
-/// Tells each repository which approvals test the updates of its pull requests,
-/// at the start of the server and after every change. An expiry is a change too.
+/// Tells each repository its current approvals, at the start of the server and
+/// after every change. An expiry is a change too.
 pub(crate) async fn report(server: Arc<Server>) -> crate::Result<()> {
     let mut approvals = server.actions_approvals.clone();
     let mut reported = BTreeMap::new();
@@ -120,8 +120,9 @@ pub(crate) async fn report(server: Arc<Server>) -> crate::Result<()> {
             if waiting.is_empty() {
                 let approvals = approvals.borrow_and_update();
                 let policies = approvals.policies();
-                let mut current: BTreeMap<_, _> = reported.keys().map(|id| (*id, None)).collect();
-                current.extend(policies.map(|p| (p.repository, p.updates(now))));
+                let known = reported.keys();
+                let mut current: BTreeMap<_, _> = known.map(|id| (*id, Names::default())).collect();
+                current.extend(policies.map(|p| (p.repository, p.names(now))));
                 // A deleted repository has no open pull request to test.
                 current.retain(|id, names| {
                     reported.get(id) != Some(names) && server.repositories.by_id(*id).is_some()
@@ -156,7 +157,7 @@ pub(crate) async fn report(server: Arc<Server>) -> crate::Result<()> {
 }
 
 // Whether the owner of the Repository Cell uses the same approvals.
-async fn approve(server: &Server, repository: Uuid, names: Option<String>) -> Result<bool> {
+async fn approve(server: &Server, repository: Uuid, names: Names) -> Result<bool> {
     let repo = server.repositories.by_id(repository);
     let repo = repo.ok_or(Error::NotFound)?;
     let cell = app::repository_cell(server, &repo)?;

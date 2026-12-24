@@ -2,6 +2,7 @@
 use super::*;
 
 const WAKE: &str = "actions/v1/push-wake/";
+pub(super) const UNAPPROVED: &str = "actions/v1/unapproved-push";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Origin {
@@ -79,6 +80,15 @@ pub(crate) struct Workflow {
     pub expires_ms: i64,
 }
 
+/// Names the current approvals of a repository by what they start. A renewal
+/// keeps a name unless the approval has expired meanwhile.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Names {
+    pub pushes: Option<String>,
+    /// Every update of a pull request.
+    pub updates: Option<String>,
+}
+
 impl Policy {
     /// The workflows with a current approval that an event selects.
     pub(crate) fn select(&self, now: i64, event: impl Fn(&Workflow) -> bool) -> Workflows {
@@ -89,13 +99,17 @@ impl Policy {
             .collect()
     }
 
-    /// Names the current approvals that test every update of a pull request.
-    /// A renewal keeps the name unless the approval has expired meanwhile.
-    pub(crate) fn updates(&self, now: i64) -> Option<String> {
-        let updates = self.workflows.iter();
-        let updates = updates.filter(|w| w.include_updates && w.expires_ms > now);
-        let approvals: BTreeSet<_> = updates.map(|w| &w.enrollment).collect();
-        (!approvals.is_empty()).then(|| digest(approvals))
+    pub(crate) fn names(&self, now: i64) -> Names {
+        let named = |event: fn(&Workflow) -> bool| {
+            let selected = self.workflows.iter();
+            let selected = selected.filter(|w| w.expires_ms > now && event(w));
+            let approvals: BTreeSet<_> = selected.map(|w| &w.enrollment).collect();
+            (!approvals.is_empty()).then(|| digest(approvals))
+        };
+        Names {
+            pushes: named(|w| w.on_push),
+            updates: named(|w| w.include_updates),
+        }
     }
 }
 
@@ -208,6 +222,42 @@ pub(in crate::cells::repository) fn published(
     schedule(ctx)
 }
 
+/// The last push that lacked an approval for one of its workflows.
+#[derive(Deserialize, Serialize)]
+pub(super) struct Unapproved {
+    // Only the workflows that got no run.
+    push: Push,
+    transaction: String,
+    /// The approvals that did not cover it.
+    pub approvals: Option<String>,
+}
+
+/// Plans that push again once other approvals could cover it. A branch that
+/// has moved since has a newer push.
+pub(super) fn approved(ctx: &mut Transaction<'_>, policy: &Policy) -> Result<()> {
+    let approvals = policy.names(ctx.now_ms()).pushes;
+    let last = ctx.document::<Unapproved>(UNAPPROVED)?;
+    let Some(last) = last.filter(|last| approvals.is_some() && last.approvals != approvals) else {
+        return Ok(());
+    };
+    ctx.delete_document(UNAPPROVED)?;
+    let push = last.push;
+    let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+    let registry = ledger.registry.as_ref();
+    let current = registry.filter(|r| r.epoch == push.binding.owner_epoch);
+    let tip = current.and_then(|r| r.head.as_ref());
+    // Publishers keep the replaced tips of the trusted branch only.
+    if policy.reference != push.reference
+        || tip.is_none_or(|(name, oid)| *name != push.reference || *oid != push.commit)
+    {
+        return Ok(());
+    }
+    ledger.queued += push.workflows.len();
+    ctx.put_document(STATE, &ledger)?;
+    skips::retract(ctx, push.binding.submission)?;
+    published(ctx, push, last.transaction, &BTreeMap::new())
+}
+
 pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
     Ok(ctx
         .documents_after(WAKE, None, 1)?
@@ -291,7 +341,24 @@ impl Mutation for Resolve {
         let refused = event.start(ctx, &push.workflows, &pending.workflows, input.plans)?;
         let refused = refused.into_iter();
         let reasons = refused.filter_map(|(path, reason)| Some((path, reason?)));
-        push.skip(ctx, reasons.collect())?;
+        let reasons: BTreeMap<_, _> = reasons.collect();
+        let mut missing = reasons.values();
+        let missing = missing.any(|r| matches!(r, skips::Reason::Unapproved));
+        // Nothing keeps the previous tip of a rewritten branch until then, and
+        // path filters need it.
+        if missing && pending.lines.len() == 1 {
+            let policy = pull::configured(ctx)?;
+            let unapproved = Unapproved {
+                push: Push {
+                    workflows: reasons.keys().cloned().collect(),
+                    ..push.clone()
+                },
+                transaction: pending.transaction.clone(),
+                approvals: policy.and_then(|p| p.names(ctx.now_ms()).pushes),
+            };
+            ctx.put_document(UNAPPROVED, &unapproved)?;
+        }
+        push.skip(ctx, reasons)?;
         for line in pending.lines {
             lines::leave(ctx, line)?;
         }

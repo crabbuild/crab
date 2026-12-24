@@ -431,10 +431,15 @@ fn an_event_starts_only_the_workflows_that_are_approved_for_it() {
         let approvals = approvals(&[trusted(branch)]);
         let policy = approvals.policy(Uuid::from_u128(1)).unwrap();
         let starts = |event: fn(&Workflow) -> bool| !policy.select(NOW, event).is_empty();
+        let pushes = starts(|workflow| workflow.on_push);
         let updates = starts(|workflow| workflow.include_updates);
-        assert_eq!(policy.updates(NOW).is_some(), updates);
+        let names = policy.names(NOW);
+        assert_eq!(
+            (names.pushes.is_some(), names.updates.is_some()),
+            (pushes, updates)
+        );
         [
-            starts(|workflow| workflow.on_push),
+            pushes,
             starts(|workflow| workflow.on_pull_request),
             updates,
             starts(|workflow| workflow.merge_group),
@@ -460,8 +465,8 @@ fn a_repository_starts_a_limited_number_of_workflows() {
 }
 
 #[test]
-fn updates_name_the_current_approvals_only() {
-    let updates = |ends: &[i64]| {
+fn only_current_approvals_have_a_name() {
+    let updates = |ends: &[i64], now| {
         let documents: Vec<_> = ends
             .iter()
             .zip(["ci", "lint"])
@@ -473,15 +478,16 @@ fn updates_name_the_current_approvals_only() {
                 document
             })
             .collect();
-        approvals(&documents).policy(Uuid::from_u128(1)).unwrap()
+        let policy = approvals(&documents).policy(Uuid::from_u128(1)).unwrap();
+        policy.names(now).updates
     };
-    let both = updates(&[END, END]);
-    let one = updates(&[END]);
-    assert!(one.updates(NOW).is_some());
-    assert_eq!(one.updates(END), None);
-    assert_ne!(both.updates(NOW), one.updates(NOW));
-    assert_eq!(updates(&[END - 1, END - 2]).updates(NOW), both.updates(NOW));
-    assert_eq!(updates(&[END, NOW]).updates(NOW), one.updates(NOW));
+    let both = updates(&[END, END], NOW);
+    let one = updates(&[END], NOW);
+    assert!(one.is_some());
+    assert_eq!(updates(&[END], END), None);
+    assert_ne!(both, one);
+    assert_eq!(updates(&[END - 1, END - 2], NOW), both);
+    assert_eq!(updates(&[END, NOW], NOW), one);
 }
 
 async fn directory(path: &Path) -> Directory {

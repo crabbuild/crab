@@ -953,8 +953,10 @@ the text can change.
 | `archived` | The repository is archived | Unarchive it, then push or reopen the pull request |
 
 Once the administrator adds a new approval, Crab tests the open pull
-requests again if it [includes updates](#pull-request-openings). It does not
-repeat a skipped push. The next push to the branch starts a run.
+requests again if it [includes updates](#pull-request-openings). It also runs
+the last push that it skipped as `unapproved`, unless the branch has moved
+since. A push that replaced commits of the branch is not repeated. Push again
+to start its run.
 
 Crab keeps the last 50 pushes and the latest reason for up to 50 pull
 requests. The list leaves out events that a newer one replaced, forks, and

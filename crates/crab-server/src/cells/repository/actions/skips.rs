@@ -15,6 +15,16 @@ fn pull_key(number: u64) -> String {
     format!("{PULLS}{number:016x}")
 }
 
+fn push_key(event: Uuid) -> String {
+    format!("{PUSHES}{event}")
+}
+
+/// Drops the reasons of a push that is planned again.
+pub(super) fn retract(ctx: &Transaction<'_>, event: Uuid) -> Result<()> {
+    ctx.delete_document(&push_key(event))?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) enum Reason {
     Archived,
@@ -89,7 +99,7 @@ impl Skip {
         // latest reason for each, and never let them displace a push.
         let (prefix, key) = match self.pull {
             Some(number) => (PULLS, pull_key(number)),
-            None => (PUSHES, format!("{PUSHES}{}", self.event)),
+            None => (PUSHES, push_key(self.event)),
         };
         let kept = ctx.documents::<Self>(prefix, None, MAX_SKIPS)?;
         if kept.len() == MAX_SKIPS

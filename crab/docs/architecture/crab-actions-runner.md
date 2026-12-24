@@ -5263,6 +5263,14 @@ still has the former approvals, the server logs a warning and repeats the report
 every 30 seconds. It compares digests in memory, so an unchanged one costs no
 request.
 
+The same report carries a digest of the current approvals for pushes. The
+Repository keeps the last push that it skipped as `unapproved`, with the digest
+of that time. Another digest plans it again under its own event ID, so it still
+gets one run per workflow at most. It has to be the head of the trusted branch
+in the same ownership epoch, because publishers keep the replaced commits of
+that branch only. A push that rewrote the branch is not kept, because nothing
+retains the commit that it would be compared with.
+
 The [selection owner](../../../crates/crab-server/src/cells/repository/actions/gate.rs)
 resolves the latest reservation, immutable submission and matching run,
 current registry identity, active signed plan and native check owner.
@@ -5456,8 +5464,6 @@ output readers on this profile still need qualification.
   ref capture lists it. The checkpoint caches at most 16,384 heads and 8 MiB.
   This changes a released storage protocol.
 - Add settings mutation and expiration/collection.
-- Run the default branch commit that a push skipped as `unapproved` once an
-  approval covers it. Until then, only its next push starts a run.
 - Show why a run ended when its approval was replaced or its repository was
   transferred. It reads `cancelled` like a request by a writer.
 

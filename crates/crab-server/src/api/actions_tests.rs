@@ -1,4 +1,5 @@
 use crate::cells::repository::actions::{
+    push::Names,
     refresh::Approved,
     tests::{Rely, SetQueue, Settle},
 };
@@ -3555,7 +3556,8 @@ async fn refreshed(h: &Harness, alice: &str) -> Value {
 }
 
 // No approval covers the new version of a workflow that the base branch gets.
-// Once an operator approves it, the open pull request needs no further push.
+// Once an operator approves it, neither that push nor the open pull request
+// needs another one.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operator_approves_a_new_workflow_version_without_a_restart() {
     use ed25519_dalek::SigningKey;
@@ -3606,10 +3608,15 @@ async fn an_operator_approves_a_new_workflow_version_without_a_restart() {
     let run = refreshed(&h, &alice).await;
     assert_eq!(run["pull"]["base_oid"], moved);
     assert_ne!(run["enrollment"], opened["enrollment"]);
-    checkout.commit("base", "again").await;
-    checkout.push("main").await;
-    // The push has a run, and the pull request gets one for its new base.
-    ended(&h, &alice, 5).await;
+    ended(&h, &alice, 4).await;
+    let runs = h.json(RUNS, &alice).await["runs"].take();
+    let pushes = runs.as_array().unwrap().iter();
+    let mut pushes = pushes.filter(|run| run["trigger"] == "push");
+    assert!(pushes.any(|run| run["commit"] == moved), "{runs}");
+    let skipped = "/api/repos/team/private/actions/skipped";
+    let left = h.json(skipped, &alice).await["events"].take();
+    let left: Vec<_> = left.as_array().unwrap().iter().collect();
+    assert!(left.iter().all(|event| event["trigger"] == "pull_request"));
     close_with_worker(h, worker).await;
 }
 
@@ -3636,7 +3643,8 @@ async fn open_pull_requests_are_tested_again_once_their_approval_returns() {
     let cells = h.server.cells().unwrap();
     let repo = h.server.repositories.values()[0].id;
     let request = crate::app::mutation_identity().unwrap();
-    let ended = cells.command::<Approved>(repo, request, None).await;
+    let ended = cells.command::<Approved>(repo, request, Names::default());
+    let ended = ended.await;
     assert!(ended.unwrap().output);
     std::fs::rename(&away, &approval).unwrap();
     host.approvals.reload().await;

@@ -1233,8 +1233,8 @@ fn approved(ctx: &mut Transaction<'_>) -> Result<()> {
 
 // Whether this server uses the approvals that another one names, and whether it
 // tests the open pull requests again.
-fn named(ctx: &mut Transaction<'_>, updates: &Option<String>) -> Result<(bool, bool)> {
-    let answer = refresh::Approved::execute(ctx, updates.clone())?;
+fn named(ctx: &mut Transaction<'_>, names: &push::Names) -> Result<(bool, bool)> {
+    let answer = refresh::Approved::execute(ctx, names.clone())?;
     let MutationResult::Success(same) = answer else {
         panic!("the report was rejected");
     };
@@ -1246,9 +1246,11 @@ fn named(ctx: &mut Transaction<'_>, updates: &Option<String>) -> Result<(bool, b
 fn renewed(ctx: &mut Transaction<'_>) -> Result<()> {
     let pull = open(ctx)?;
     let opened = latest(ctx, &pull)?;
-    let current = approved_by(ctx).updates(ctx.now_ms());
-    assert!(current.is_some());
-    for unknown in [Some("f".repeat(64)), None] {
+    let current = approved_by(ctx).names(ctx.now_ms());
+    assert!(current.updates.is_some());
+    for updates in [Some("f".repeat(64)), None] {
+        let pushes = current.pushes.clone();
+        let unknown = push::Names { pushes, updates };
         assert_eq!(named(ctx, &unknown)?, (false, false));
     }
     assert_eq!(named(ctx, &current)?, (true, true));
@@ -1292,6 +1294,35 @@ fn unapproved(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     let skips = skips::List::execute(ctx, 1)?;
     assert!(matches!(&skips[..], [skip] if skip.event == event
         && matches!(skip.reasons[PATH], skips::Reason::Unapproved)));
+
+    // Only other approvals can cover it, and only while it is the tip.
+    let current = approved_by(ctx).names(ctx.now_ms());
+    named(ctx, &current)?;
+    assert_eq!(push::next(ctx)?, None);
+    let other = |ctx: &mut Transaction<'_>| {
+        let mut last: push::Unapproved = ctx.document(push::UNAPPROVED)?.unwrap();
+        last.approvals = None;
+        ctx.put_document(push::UNAPPROVED, &last)?;
+        named(ctx, &current)?;
+        assert!(
+            ctx.document::<push::Unapproved>(push::UNAPPROVED)?
+                .is_none()
+        );
+        Ok::<_, Error>(push::next(ctx)?.map(|(_, id)| id))
+    };
+    assert_eq!(other(ctx)?, Some(event));
+    assert_eq!(state(ctx)?.unwrap().queued, 1);
+    assert!(skips::List::execute(ctx, 1)?.is_empty());
+    start(ctx, event, on_push(GROUPED))?;
+    assert_eq!(skips::List::execute(ctx, 1)?.len(), 1);
+    assert_eq!(other(ctx)?, Some(event));
+    start(ctx, event, push_plan())?;
+    assert_eq!(receipt(ctx, event)?.run.commit, oid('a'));
+    assert!(skips::List::execute(ctx, 1)?.is_empty());
+
+    let event = announce(ctx, repository, oid('b'))?;
+    start(ctx, event, on_push(GROUPED))?;
+    assert_eq!(other(ctx)?, None);
     Ok(())
 }
 

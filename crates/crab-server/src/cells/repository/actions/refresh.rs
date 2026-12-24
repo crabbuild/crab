@@ -58,10 +58,8 @@ fn captured(attempt: Uuid) -> String {
 
 // What tests the updates of pull requests into this branch now.
 fn policy(ctx: &Transaction<'_>, reference: &str) -> Result<Option<Arc<push::Policy>>> {
-    Ok(
-        pull::policy(ctx)?
-            .filter(|p| p.reference == reference && p.updates(ctx.now_ms()).is_some()),
-    )
+    let tests = |p: &push::Policy| p.names(ctx.now_ms()).updates.is_some();
+    Ok(pull::policy(ctx)?.filter(|p| p.reference == reference && tests(p)))
 }
 
 fn high_water(ctx: &Transaction<'_>, reference: SqlValue) -> Result<u64> {
@@ -179,30 +177,37 @@ pub(in crate::cells::repository) fn requirements_changed(ctx: &Transaction<'_>) 
     sweep(ctx, id)
 }
 
-/// Tests the open pull requests again if a server has other approvals now.
+/// Tests the open pull requests and an unapproved push again if a server has
+/// other approvals now.
 ///
 /// A result counts only under the approval of its run, and no other event asks
-/// for a new one. The input names the approvals as `Policy::updates` does.
-/// Answers whether the server that owns this Cell uses the same ones. Until
-/// then, it could not start these runs.
+/// for a new one. Answers whether the server that owns this Cell uses the same
+/// approvals. Until then, it could not start these runs.
 pub(crate) struct Approved;
 
 impl Mutation for Approved {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6129;
-    type Input = Option<String>;
+    type Input = push::Names;
     type Output = bool;
 
-    fn execute(ctx: &mut Transaction<'_>, named: Self::Input) -> Result<MutationResult<bool>> {
-        let updates = pull::configured(ctx)?.and_then(|p| p.updates(ctx.now_ms()));
-        let same = updates == named;
-        if same && updates.is_none() {
+    fn execute(ctx: &mut Transaction<'_>, named: push::Names) -> Result<MutationResult<bool>> {
+        let policy = pull::configured(ctx)?;
+        let names = policy.as_ref().map(|p| p.names(ctx.now_ms()));
+        let names = names.unwrap_or_default();
+        if names != named {
+            return Ok(MutationResult::Success(false));
+        }
+        if let Some(policy) = policy {
+            push::approved(ctx, &policy)?;
+        }
+        if names.updates.is_none() {
             // Updates start no run now. A renewal has to test what they miss.
             ctx.delete_document(APPROVAL)?;
-        } else if same && ctx.document::<String>(APPROVAL)? != updates {
+        } else if ctx.document::<String>(APPROVAL)? != names.updates {
             sweep(ctx, Uuid::now_v7())?;
         }
-        Ok(MutationResult::Success(same))
+        Ok(MutationResult::Success(true))
     }
 }
 
@@ -233,7 +238,7 @@ fn sweep(ctx: &Transaction<'_>, id: Uuid) -> Result<()> {
 }
 
 fn start(ctx: &Transaction<'_>, branch: &push::Policy, sweep: Sweep) -> Result<()> {
-    if let Some(approvals) = branch.updates(ctx.now_ms()) {
+    if let Some(approvals) = branch.names(ctx.now_ms()).updates {
         ctx.put_document(APPROVAL, &approvals)?;
     }
     if sweep.through == 0 {
