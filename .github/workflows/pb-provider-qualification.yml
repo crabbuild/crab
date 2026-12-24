@@ -262,7 +262,8 @@ jobs:
   evidence-contract:
     name: Evidence contract
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # Cold debug builds of both CDN services can take 35 minutes on a slow runner.
+    timeout-minutes: 60
     steps:
       - name: Validate CDN dispatch options
         if: github.event_name == 'workflow_dispatch' && inputs.cdn_cache_reuse && !inputs.cdn_transport
