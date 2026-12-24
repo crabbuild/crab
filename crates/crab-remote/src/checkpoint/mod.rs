@@ -918,7 +918,12 @@ async fn publish_layered_sources(
         view.root().root().require_current_format()?;
     }
     let started = Instant::now();
-    let visibility_index = view.git_visibility_index().await?;
+    let mut visibility_index = view.git_visibility_index().await?;
+    if upgrade_epoch.is_some() {
+        // The first format's steps can repeat objects that the older tip had.
+        // The closure of that tip, derived from such a step, would lack them.
+        visibility_index.forget_history();
+    }
     checkpoint_phase("visibility_index", started);
     let generation = view.root().root().generation();
     let root_digest = view.root().digest();

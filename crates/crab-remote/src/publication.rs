@@ -780,6 +780,7 @@ impl Upload {
 /// One pin pair covers every entry the owner has not installed at the origin. It
 /// also lets a later owner epoch discover that log. Drain [`Self::acquire`] and
 /// [`Self::release`]: a dropped future can leave pins that only a new epoch reaps.
+#[derive(Clone)]
 pub struct LogPin(Arc<Upload>);
 
 impl LogPin {

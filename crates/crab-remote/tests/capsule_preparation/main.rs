@@ -314,6 +314,7 @@ async fn prepare_update(
         crab_remote::prepare::Options {
             inspect_visible_tip: None,
             subtree: None,
+            borrow_closures: false,
             layout: layout.clone(),
             graph: crab_git::receive_plan::GraphLimits {
                 max_ref_updates: 16,
@@ -1070,21 +1071,20 @@ async fn a_logged_commit_leaves_its_refs_to_the_log_owner() {
         committed,
         crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
     ));
-    let accepted = accepted.unwrap();
-    let leaf = layout.capsule_path(&accepted.publication.run_hash);
+    let logged: crab_write::capsule_protocol::LoggedPublication = accepted.unwrap();
+    let leaf = layout.capsule_path(logged.accepted.leaf.hash());
     let origin = async || capture().await.ref_view().unwrap().refs()[main].clone();
     assert!(layout.store().head(&leaf).await.is_err());
     assert_eq!(origin().await, first.trim());
 
-    layout
-        .store()
-        .put_if_absent(&leaf, accepted.leaf)
-        .await
-        .unwrap();
+    let entry = crab_write::capsule_protocol::LogEntry {
+        accepted: &logged.accepted,
+        leaf: Some(&logged.leaf),
+    };
     crab_write::capsule_protocol::install_logged(
         &layout,
         capture().await.root_snapshot().record().root(),
-        &[&accepted.heads],
+        &[entry],
         &mut Default::default(),
     )
     .await

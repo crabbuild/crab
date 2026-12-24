@@ -4,9 +4,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
+    panic::AssertUnwindSafe,
     path::Path,
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -14,17 +18,22 @@ use crab_git::{
     incoming_pack::{ReceiveLimits, ScratchSpace},
     receive_plan::{GraphLimits, RefPolicy, RefUpdate},
 };
-use crab_read::capsule_protocol::{
-    CapsuleReadLimits, CapsuleRepositoryCapture, CapsuleRepositoryView,
+use crab_metadata::capsule_protocol::VisibilityReconciliation;
+use crab_read::{
+    FetchNegotiation, FetchSelection,
+    capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture, CapsuleRepositoryView},
 };
 use crab_remote::checkpoint::maintain_capsule_repository;
 use crab_remote_git::{
-    ObjectLimits, OperationLimits, RemoteGitRuntime, RepositoryIdentity, RepositoryOptions,
+    ObjectLimits, OperationKind, OperationLimits, RemoteGitRepository, RemoteGitRuntime,
+    RepositoryIdentity, RepositoryOptions,
 };
 use crab_storage::{
-    StorageObservation, StorageObserver, StorageOperation, Store, StoreLayout, VerifiedReadCache,
+    PendingObjects, StorageObservation, StorageObserver, StorageOperation, Store, StoreLayout,
+    VerifiedReadCache,
 };
-use crab_write::capsule_protocol::{InstalledHeads, install_logged};
+use crab_write::capsule_protocol::{InstalledHeads, LogEntry, LoggedPublication, install_logged};
+use futures_util::FutureExt;
 use gix_hash::ObjectId;
 use tokio_util::sync::CancellationToken;
 
@@ -73,6 +82,24 @@ fn git(directory: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
     output.stdout
 }
 
+/// Import marked commits into a new repository, and list them by mark.
+fn import(directory: &Path, stream: &[u8]) -> Vec<ObjectId> {
+    git(directory, &["init", "--bare", "--quiet", "."], b"");
+    let args = ["fast-import", "--quiet", "--export-marks=marks"];
+    git(directory, &args, stream);
+    let marks = std::fs::read_to_string(directory.join("marks")).unwrap();
+    let mut commits = marks
+        .lines()
+        .map(|line| {
+            let (mark, oid) = line.split_once(' ').unwrap();
+            let mark = mark[1..].parse::<usize>().unwrap();
+            (mark, ObjectId::from_hex(oid.as_bytes()).unwrap())
+        })
+        .collect::<Vec<_>>();
+    commits.sort_unstable_by_key(|(mark, _)| *mark);
+    commits.into_iter().map(|(_, commit)| commit).collect()
+}
+
 /// One base commit with `files` files, then `pushes` commits spread over `branches`.
 fn history(
     directory: &Path,
@@ -80,7 +107,6 @@ fn history(
     branches: usize,
     pushes: usize,
 ) -> (ObjectId, Vec<ObjectId>) {
-    git(directory, &["init", "--bare", "--quiet", "."], b"");
     let mut stream = Vec::new();
     writeln!(
         stream,
@@ -106,22 +132,7 @@ fn history(
         writeln!(stream, "M 100644 inline perf/{branch}/{push:06}").unwrap();
         writeln!(stream, "data {}\n{content}", content.len()).unwrap();
     }
-    git(
-        directory,
-        &["fast-import", "--quiet", "--export-marks=marks"],
-        &stream,
-    );
-    let marks = std::fs::read_to_string(directory.join("marks")).unwrap();
-    let mut commits = marks
-        .lines()
-        .map(|line| {
-            let (mark, oid) = line.split_once(' ').unwrap();
-            let mark = mark[1..].parse::<usize>().unwrap();
-            (mark, ObjectId::from_hex(oid.as_bytes()).unwrap())
-        })
-        .collect::<Vec<_>>();
-    commits.sort_unstable();
-    let mut commits = commits.into_iter().map(|(_, oid)| oid);
+    let mut commits = import(directory, &stream).into_iter();
     (commits.next().unwrap(), commits.collect())
 }
 
@@ -161,12 +172,20 @@ impl Times {
 
 /// The owner of one repository's push log.
 struct Session {
+    /// The origin alone. Only the capture and its views read accepted leaves.
     layout: StoreLayout<Store>,
     runtime: Arc<RemoteGitRuntime>,
     capture: CapsuleRepositoryCapture,
     /// The last opened view. Each push continues it, as the server does.
     view: Option<CapsuleRepositoryView>,
+    /// Accepted pushes that the origin lacks.
+    waiting: Vec<LoggedPublication>,
     installed: InstalledHeads,
+    /// Whether evidence may build on another ref's current tip.
+    borrows: bool,
+    /// Refs whose evidence did.
+    borrowed: usize,
+    plans: u64,
     times: Times,
 }
 
@@ -181,7 +200,11 @@ impl Session {
             runtime: Arc::new(RemoteGitRuntime::default()),
             layout,
             view: None,
+            waiting: Vec::new(),
             installed: InstalledHeads::default(),
+            borrows: true,
+            borrowed: 0,
+            plans: 0,
             times: Times::default(),
         }
     }
@@ -194,13 +217,57 @@ impl Session {
         .unwrap()
     }
 
-    /// Fold every push into a checkpoint and capture the new root.
-    async fn checkpoint(&mut self) {
-        let cancel = CancellationToken::new();
-        maintain_capsule_repository(&self.layout, 1, LIMIT, LIMIT, &cancel)
+    async fn repository(&self, view: &CapsuleRepositoryView) -> RemoteGitRepository {
+        repository(&self.layout, &self.runtime, view).await
+    }
+
+    /// Bring every accepted push to the origin.
+    async fn install(&mut self) {
+        self.install_first(self.waiting.len()).await;
+    }
+
+    async fn install_first(&mut self, count: usize) {
+        let entries = self.waiting[..count].iter().map(|logged| LogEntry {
+            accepted: &logged.accepted,
+            leaf: Some(&logged.leaf),
+        });
+        let entries = entries.collect::<Vec<_>>();
+        let root = self.capture.root_snapshot().record().root();
+        install_logged(&self.layout, root, &entries, &mut self.installed)
             .await
             .unwrap();
+        self.waiting.drain(..count);
+    }
+
+    async fn show(&mut self, logged: &LoggedPublication) {
+        let layout = self.capture.layout();
+        let path = layout.capsule_path(logged.accepted.leaf.hash());
+        let pending = layout.store().pending_objects().unwrap();
+        pending.insert(&path, logged.leaf.clone()).await.unwrap();
+        let next = self.capture.with_accepted([&logged.accepted]);
+        self.capture = next.await.unwrap();
+    }
+
+    /// Capture the origin and show the pushes that it lacks.
+    async fn rebase(&mut self) {
         self.capture = capture(&self.layout).await;
+        self.view = Some(self.capture.git_view(LIMITS).await.unwrap());
+        for logged in std::mem::take(&mut self.waiting) {
+            self.show(&logged).await;
+            self.waiting.push(logged);
+        }
+    }
+
+    /// Fold every push into a checkpoint and capture the new root.
+    async fn checkpoint(&mut self) {
+        self.install().await;
+        self.checkpoint_origin().await;
+    }
+
+    /// Fold what the origin has into a checkpoint, while later pushes still wait.
+    async fn checkpoint_origin(&mut self) {
+        maintain(&self.layout).await;
+        self.rebase().await;
     }
 
     async fn push(&mut self, directory: &Path, updates: Vec<RefUpdate>) {
@@ -224,25 +291,9 @@ impl Session {
         let started = Instant::now();
         let view = self.open().await;
         self.times.add("1 view", started);
-        let options = RepositoryOptions::new(
-            ObjectLimits::default(),
-            OperationLimits {
-                max_logical_objects: 100_000_000,
-                max_storage_requests: 1_000_000,
-                ..OperationLimits::default()
-            },
-        )
-        .unwrap();
-        let repository = view.git_repository_from_store(
-            self.layout.clone(),
-            RepositoryIdentity::new("memory", "push-cost", 1).unwrap(),
-            Arc::clone(&self.runtime),
-            options,
-            LIMIT,
-            &cancel,
-            None,
-        );
-        let repository = self.times.of("2 repository", repository).await.unwrap();
+        let started = Instant::now();
+        let repository = self.repository(&view).await;
+        self.times.add("2 repository", started);
         let proof = view.git_visibility();
         let proof = self.times.of("3 proof", proof).await.unwrap();
         let prepared = crab_remote::prepare::prepare_capsule(
@@ -256,6 +307,7 @@ impl Session {
             crab_remote::prepare::Options {
                 inspect_visible_tip: None,
                 subtree: None,
+                borrow_closures: self.borrows,
                 layout: self.layout.clone(),
                 graph: GRAPH,
                 pack: PACK,
@@ -295,7 +347,9 @@ impl Session {
             }
         }
         let mut accepted = None;
-        let plan = "a".repeat(64);
+        // The server also draws a new plan for each push.
+        self.plans += 1;
+        let plan = blake3::hash(&self.plans.to_le_bytes()).to_hex();
         let commit = artifacts.commit_logged(&plan, &heads, &cancel, |_, logged| {
             accepted = Some(logged);
             std::future::ready(Ok(()))
@@ -306,36 +360,61 @@ impl Session {
             crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
         ));
         let accepted = accepted.unwrap();
-        let leaf = self.layout.capsule_path(&accepted.publication.run_hash);
-        self.layout
-            .store()
-            .put_if_absent(&leaf, accepted.leaf)
-            .await
-            .unwrap();
-        let capture = self.capture.with_accepted(&accepted.heads);
-        self.capture = self.times.of("7 accept", capture).await.unwrap();
+        let refs = accepted.accepted.refs.iter();
+        self.borrowed += refs.filter(|moved| moved.lender.is_some()).count();
+        let started = Instant::now();
+        self.show(&accepted).await;
+        self.times.add("7 accept", started);
         let started = Instant::now();
         self.view = Some(view);
         self.times.add("8 keep view", started);
-        // The log's owner installs heads later, outside any push.
-        install_logged(
-            &self.layout,
-            self.capture.root_snapshot().record().root(),
-            &[&accepted.heads],
-            &mut self.installed,
-        )
-        .await
-        .unwrap();
+        self.waiting.push(accepted);
     }
 }
 
+async fn repository(
+    layout: &StoreLayout<Store>,
+    runtime: &Arc<RemoteGitRuntime>,
+    view: &CapsuleRepositoryView,
+) -> RemoteGitRepository {
+    let limits = OperationLimits {
+        max_logical_objects: 100_000_000,
+        max_storage_requests: 1_000_000,
+        ..OperationLimits::default()
+    };
+    view.git_repository_from_store(
+        layout.clone(),
+        RepositoryIdentity::new("memory", "push-cost", 1).unwrap(),
+        Arc::clone(runtime),
+        RepositoryOptions::new(ObjectLimits::default(), limits).unwrap(),
+        LIMIT,
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+/// Capture the origin's refs for views that also read leaves of their own.
 async fn capture(layout: &StoreLayout<Store>) -> CapsuleRepositoryCapture {
     let root = crab_write::capsule_protocol::open_root(layout)
         .await
         .unwrap();
-    CapsuleRepositoryCapture::capture(layout.clone(), root, None)
+    // A test that observes these reads brings a store with such leaves.
+    let layout = match layout.store().pending_objects() {
+        Some(_) => layout.clone(),
+        None => layout.with_pending_objects(&PendingObjects::default()),
+    };
+    CapsuleRepositoryCapture::capture(layout, root, None)
         .await
         .unwrap()
+}
+
+async fn maintain(layout: &StoreLayout<Store>) {
+    let cancel = CancellationToken::new();
+    maintain_capsule_repository(layout, 1, LIMIT, LIMIT, &cancel)
+        .await
+        .unwrap();
 }
 
 /// Repeatable choices for random histories.
@@ -360,6 +439,7 @@ struct Developer {
     directory: tempfile::TempDir,
     random: Random,
     commits: Vec<ObjectId>,
+    tags: Vec<ObjectId>,
     parents: BTreeMap<ObjectId, Vec<ObjectId>>,
 }
 
@@ -371,11 +451,13 @@ impl Developer {
             directory,
             random: Random(seed),
             commits: Vec::new(),
+            tags: Vec::new(),
             parents: BTreeMap::new(),
         }
     }
 
-    /// Commit a few changes. Contents repeat, so reverts and renames occur.
+    /// Commit a few changes, or a whole older state again. Contents repeat, so
+    /// single files move and return too.
     fn commit(&mut self, parents: Vec<ObjectId>) -> ObjectId {
         let number = self.commits.len();
         let message = format!("commit {number}");
@@ -385,7 +467,15 @@ impl Developer {
             let relation = if position == 0 { "from" } else { "merge" };
             stream.push_str(&format!("{relation} {parent}\n"));
         }
-        for _ in 0..=self.random.below(3) {
+        let mut changes = 1 + self.random.below(3);
+        if !self.commits.is_empty() && self.random.below(5) == 0 {
+            let older = format!("{}^{{tree}}", self.random.pick(&self.commits));
+            let tree = git(self.directory.path(), &["rev-parse", &older], b"");
+            let tree = String::from_utf8(tree).unwrap();
+            stream.push_str(&format!("M 040000 {} \"\"\n", tree.trim_end()));
+            changes = 0;
+        }
+        for _ in 0..changes {
             let file = format!("d{}/f{}", self.random.below(4), self.random.below(8));
             if self.random.below(5) == 0 {
                 stream.push_str(&format!("D {file}\n"));
@@ -406,13 +496,26 @@ impl Developer {
         commit
     }
 
+    /// Tag a commit, or an older tag.
     fn tag(&mut self, name: &str) -> ObjectId {
-        let target = self.random.pick(&self.commits);
+        let (kind, target) = match self.random.below(3) {
+            0 if !self.tags.is_empty() => ("tag", self.random.pick(&self.tags)),
+            _ => ("commit", self.random.pick(&self.commits)),
+        };
         let number = self.random.below(1000);
         let tag =
-            format!("object {target}\ntype commit\ntag {name}\ntagger {PERSON}\n\n{number}\n");
+            format!("object {target}\ntype {kind}\ntag {name}\ntagger {PERSON}\n\n{number}\n");
         let tag = git(self.directory.path(), &["mktag"], tag.as_bytes());
-        ObjectId::from_hex(tag.trim_ascii_end()).unwrap()
+        let tag = ObjectId::from_hex(tag.trim_ascii_end()).unwrap();
+        self.tags.push(tag);
+        tag
+    }
+
+    /// Merge more commits than a plan compares, some of them more than once.
+    fn merge_many(&mut self, old: ObjectId) -> ObjectId {
+        let mut parents = vec![old];
+        parents.extend((0..24).map(|_| self.random.pick(&self.commits)));
+        self.commit(parents)
     }
 
     /// Choose where a push moves `name`. `None` deletes it.
@@ -432,13 +535,14 @@ impl Developer {
                 _ => any,
             });
         };
-        Some(match self.random.below(10) {
+        Some(match self.random.below(11) {
             0 if name != MAIN => return None,
             1 => any,
             2 => self.commit(vec![old, any]),
             3 => self.commit(Vec::new()),
             // Rewrite the last commit, or the last two of them as one.
             4 | 5 => self.commit(self.parents[&old].clone()),
+            6 => self.merge_many(old),
             _ => {
                 let next = self.commit(vec![old]);
                 match self.random.below(3) {
@@ -451,10 +555,33 @@ impl Developer {
 
     /// Every object that Git reaches from `tip`, in object ID order.
     fn reachable(&self, tip: &str) -> Vec<String> {
-        let args = ["rev-list", "--objects", "--no-object-names", tip];
-        let objects = String::from_utf8(git(self.directory.path(), &args, b"")).unwrap();
-        let objects = objects.lines().map(str::to_owned).collect::<BTreeSet<_>>();
-        objects.into_iter().collect()
+        let tip = ObjectId::from_hex(tip.as_bytes()).unwrap();
+        let objects = self.closure([&tip]).into_iter();
+        objects.map(|oid| oid.to_string()).collect()
+    }
+
+    /// Every object that Git reaches from any of `tips`.
+    fn closure<'a>(&self, tips: impl IntoIterator<Item = &'a ObjectId>) -> BTreeSet<ObjectId> {
+        self.missing(tips, &[])
+    }
+
+    /// The objects that Git sends for `tips` to a client that has `held`.
+    fn missing<'a>(
+        &self,
+        tips: impl IntoIterator<Item = &'a ObjectId>,
+        held: &[ObjectId],
+    ) -> BTreeSet<ObjectId> {
+        let args = ["rev-list", "--objects", "--no-object-names", "--stdin"];
+        let tips = tips.into_iter().map(|tip| format!("{tip}\n"));
+        let held = held.iter().map(|have| format!("^{have}\n"));
+        let revisions = tips.chain(held).collect::<String>();
+        let objects = git(self.directory.path(), &args, revisions.as_bytes());
+        let objects = objects
+            .split(|byte| *byte == b'\n')
+            .filter(|oid| !oid.is_empty());
+        objects
+            .map(|oid| ObjectId::from_hex(oid).unwrap())
+            .collect()
     }
 }
 
@@ -470,8 +597,17 @@ async fn assert_view(session: &Session, developer: &Developer, step: &str) {
         "{step}"
     );
     assert_eq!(view.git_snapshot().unwrap(), fresh.git_snapshot().unwrap());
-    assert_eq!(view.capsule_run_pointers(), fresh.capsule_run_pointers());
-    assert_eq!(view.capsule_run_sources(), fresh.capsule_run_sources());
+    // A continued view lists runs as they arrived, a fresh one by ref name.
+    let runs = |view: &CapsuleRepositoryView| {
+        let pointers = view.capsule_run_pointers().iter().cloned();
+        let sources = view.capsule_run_sources().iter().cloned();
+        let mut runs = (pointers.collect::<Vec<_>>(), sources.collect::<Vec<_>>());
+        runs.0.sort_by(|left, right| left.hash().cmp(right.hash()));
+        runs.1
+            .sort_by(|left, right| left.object_hash().cmp(right.object_hash()));
+        runs
+    };
+    assert_eq!(runs(&view), runs(&fresh), "{step}");
     let transactions = |view: &CapsuleRepositoryView| {
         let controls = view.capsule_controls().iter();
         controls
@@ -480,30 +616,200 @@ async fn assert_view(session: &Session, developer: &Developer, step: &str) {
     };
     assert_eq!(transactions(&view), transactions(&fresh), "{step}");
     let names = fresh.refs().keys().cloned().collect::<Vec<_>>();
-    assert_eq!(
-        view.tip_bound_transitions(&names).await.unwrap(),
-        fresh.tip_bound_transitions(&names).await.unwrap(),
-        "{step}"
-    );
-    // The complete index applies every control in the view's own order.
-    let index = view.git_visibility_index().await.unwrap().ref_closures();
-    let proof = view.git_visibility().await.unwrap();
-    for (name, tip) in fresh.refs() {
+    // Fetch planning walks these steps by object ID, whatever their order.
+    let mut steps = view.tip_bound_transitions(&names).await.unwrap();
+    let mut expected = fresh.tip_bound_transitions(&names).await.unwrap();
+    for steps in steps.values_mut().chain(expected.values_mut()) {
+        steps.sort_by_cached_key(|step| format!("{step:?}"));
+    }
+    assert_eq!(steps, expected, "{step}");
+    for name in &names {
         assert_eq!(view.ref_capsule_count(name), fresh.ref_capsule_count(name));
         assert_eq!(
             view.ref_frontier_bytes(name),
             fresh.ref_frontier_bytes(name)
         );
+    }
+    assert_closures(&view, developer, step).await;
+}
+
+/// Both forms of a view's closures must hold exactly what Git reaches.
+async fn assert_closures(view: &CapsuleRepositoryView, developer: &Developer, step: &str) {
+    // The complete index applies every control in the view's own order.
+    let index = view.git_visibility_index().await.unwrap().ref_closures();
+    let VisibilityReconciliation::Paged(closures) = view.git_visibility().await.unwrap() else {
+        panic!("a Git view reads its closures by page");
+    };
+    for (name, tip) in view.refs() {
         let expected = developer.reachable(tip);
         assert_eq!(index[name], expected, "{step}: {name}");
-        let objects = proof.objects_in_ref(name).await.unwrap().unwrap();
+        let closure = closures.closure(name).unwrap();
+        let objects = closures.objects_in(closure).await.unwrap();
         let objects = objects.iter().map(|oid| ObjectId::from(*oid).to_string());
         assert!(objects.eq(expected), "{step}: {name}");
     }
-    assert_eq!(index.len(), names.len(), "{step}");
+    assert_eq!(index.len(), view.refs().len(), "{step}");
 }
 
-async fn random_pushes(seed: u64, steps: usize) {
+/// How many objects planned fetches send, and how many Git itself would send.
+#[derive(Clone, Copy, Default)]
+struct Fetched {
+    planned: usize,
+    stock: usize,
+}
+
+/// Some client's fetch must bring all that it lacks and nothing that it cannot see.
+async fn assert_fetch(session: &Session, developer: &mut Developer, step: &str) -> Fetched {
+    let cancel = CancellationToken::new();
+    let view = session.open().await;
+    let repository = session.repository(&view).await;
+    let VisibilityReconciliation::Paged(closures) = view.git_visibility().await.unwrap() else {
+        panic!("a Git view reads its closures by page");
+    };
+    let mut refs = repository.refs().clone();
+    if developer.random.below(4) == 0 {
+        refs.entries.retain(|_| developer.random.below(3) > 0);
+    }
+    let mut targets = Vec::new();
+    for reference in &refs.entries {
+        targets.extend([Some(reference.target), reference.peeled]);
+    }
+    let targets = targets.into_iter().flatten().collect::<Vec<_>>();
+    if targets.is_empty() {
+        return Fetched::default();
+    }
+    let visible = developer.closure(&targets);
+    let reachable = visible.iter().copied().collect::<Vec<_>>();
+    let mut wants = Vec::new();
+    for _ in 0..=developer.random.below(3) {
+        let targets = match developer.random.below(6) {
+            0 => &reachable,
+            _ => &targets,
+        };
+        wants.push(developer.random.pick(targets));
+    }
+    let mut haves = Vec::new();
+    for _ in 0..developer.random.below(6) {
+        let have = match developer.random.below(8) {
+            0 => developer.random.pick(&reachable),
+            1..=3 => developer.random.pick(&targets),
+            _ => developer.random.pick(&developer.commits),
+        };
+        if !haves.contains(&have) {
+            haves.push(have);
+        }
+    }
+    let common = haves.iter().filter(|have| visible.contains(*have));
+    let common = common.copied().collect::<Vec<_>>();
+
+    let step = format!("{step}: fetch {wants:?} with {haves:?}");
+    let mut negotiation = FetchNegotiation::open(&closures, &refs, &wants, &haves, &cancel)
+        .await
+        .unwrap();
+    // A request without `done` asks this first.
+    if developer.random.below(2) == 0 {
+        let reaches = |want| {
+            let closure = developer.closure([want]);
+            common.iter().any(|have| closure.contains(have))
+        };
+        let is_ready = negotiation.is_ready().await.unwrap();
+        assert!(is_ready || !wants.iter().all(reaches), "{step}");
+        assert!(!is_ready || !common.is_empty(), "{step}");
+    }
+    if developer.random.below(4) == 0 {
+        assert_eq!(negotiation.common_haves().await.unwrap(), common, "{step}");
+    }
+    let include_tags = developer.random.below(2) == 0;
+    let selection = negotiation.plan(&repository, include_tags).await.unwrap();
+    assert_eq!(selection.is_none(), common.is_empty(), "{step}");
+    let plan = match selection {
+        Some(FetchSelection::Planned(plan)) => plan,
+        Some(FetchSelection::Native(_)) => panic!("{step}: no history here is long"),
+        None => return Fetched::default(),
+    };
+    let sent = plan.object_ids.iter().copied().collect::<BTreeSet<_>>();
+    assert_eq!(sent.len(), plan.object_ids.len(), "{step}");
+    let held = developer.closure(&common);
+    for tag in &refs.entries {
+        if include_tags && tag.peeled.is_some_and(|peeled| sent.contains(&peeled)) {
+            assert!(sent.contains(&tag.target), "{step}: {}", tag.name);
+            wants.push(tag.target);
+        }
+    }
+    let wanted = developer.closure(&wants);
+    let lacked = &(&wanted - &held) - &sent;
+    assert!(lacked.is_empty(), "{step}: it lacks {lacked:?}");
+    let hidden = &sent - &wanted;
+    assert!(hidden.is_empty(), "{step}: it also gets {hidden:?}");
+    Fetched {
+        planned: sent.len(),
+        stock: developer.missing(&wants, &common).len(),
+    }
+}
+
+/// Open what the origin shows by itself, without the pushes that it lacks.
+async fn open_origin(session: &Session) -> CapsuleRepositoryView {
+    let root = crab_write::capsule_protocol::open_root(&session.layout);
+    let root = root.await.unwrap();
+    let origin = CapsuleRepositoryCapture::capture(session.layout.clone(), root, None);
+    origin.await.unwrap().git_view(LIMITS).await.unwrap()
+}
+
+/// A server that has nothing but the origin must read all that its refs reach.
+async fn assert_readable(session: &Session, developer: &Developer, step: &str) {
+    let origin = open_origin(session).await;
+    let tips = origin.refs().values();
+    let tips = tips.map(|tip| ObjectId::from_hex(tip.as_bytes()).unwrap());
+    let objects = developer.closure(&tips.collect::<Vec<_>>());
+    let objects = objects.into_iter().collect::<Vec<_>>();
+    if objects.is_empty() {
+        return;
+    }
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let repository = repository(&session.layout, &runtime, &origin).await;
+    let cancel = CancellationToken::new();
+    let operation = repository.operation(OperationKind::Content, &cancel);
+    let operation = operation.await.unwrap();
+    // This verifies each object against its ID.
+    let read = operation.read_objects(&objects).await;
+    if let Err(error) = operation.finish(read).await {
+        panic!("{step}: {error:?}");
+    }
+    runtime.shutdown().await;
+}
+
+/// The origin must show the same state, whatever runs it holds the pushes in.
+async fn assert_origin(session: &Session, step: &str) {
+    let origin = open_origin(session).await;
+    let view = session.open().await;
+    // This names the root, refs, transactions and packs.
+    assert_eq!(
+        origin.git_snapshot().unwrap(),
+        view.git_snapshot().unwrap(),
+        "{step}"
+    );
+    let index = origin.git_visibility_index().await.unwrap().ref_closures();
+    let shown = view.git_visibility_index().await.unwrap().ref_closures();
+    assert_eq!(index, shown, "{step}");
+}
+
+/// Ends the owner's process right before one of its writes.
+struct Crash(AtomicUsize);
+
+impl StorageObserver for Crash {
+    fn started(&self, operation: StorageOperation) {
+        if operation == StorageOperation::Put {
+            let left = self.0.fetch_sub(1, Ordering::Relaxed);
+            assert_ne!(left, 0, "the process ends before this write");
+        }
+    }
+
+    fn finished(&self, _observation: StorageObservation) {}
+}
+
+/// Push and fetch random history. Also returns how many refs built on the tip of
+/// another one.
+async fn random_pushes(seed: u64, steps: usize) -> (usize, Fetched) {
     let names = [
         MAIN,
         "refs/heads/feature",
@@ -513,9 +819,23 @@ async fn random_pushes(seed: u64, steps: usize) {
         "refs/tags/v2",
     ];
     let mut developer = Developer::new(seed);
-    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let crash = Arc::new(Crash(AtomicUsize::new(usize::MAX)));
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(crash.clone());
     let mut session = Session::new(store).await;
+    if seed.is_multiple_of(4) {
+        // A search for known tips asks only some refs. These names come first.
+        let first = developer.commit(Vec::new());
+        let updates = (0..15).map(|number| RefUpdate {
+            name: format!("refs/heads/a{number}"),
+            old: None,
+            new: Some(first),
+        });
+        let updates = updates.collect();
+        session.push(developer.directory.path(), updates).await;
+    }
     let mut tips = BTreeMap::new();
+    let mut fetched = Fetched::default();
     for step in 0..steps {
         let step = format!("seed {seed}, step {step}");
         let mut updates = BTreeMap::new();
@@ -546,14 +866,73 @@ async fn random_pushes(seed: u64, steps: usize) {
             };
         }
         let updates = updates.into_values().collect();
+        session.borrows = developer.random.below(5) > 0;
         session.push(developer.directory.path(), updates).await;
         let view = session.view.clone();
         assert_view(&session, &developer, &step).await;
+        for _ in 0..setting("FETCHES", 2) {
+            let fetch = assert_fetch(&session, &mut developer, &step).await;
+            fetched.planned += fetch.planned;
+            fetched.stock += fetch.stock;
+        }
         // Continue from views of different ages.
         session.view = view.filter(|_| developer.random.below(6) > 0);
-        match developer.random.below(12) {
+        match developer.random.below(16) {
             0 => session.checkpoint().await,
+            // The origin has only some pushes, and then a checkpoint of those.
+            6..=8 => {
+                let count = developer.random.below(session.waiting.len() + 1);
+                session.install_first(count).await;
+                let origin = open_origin(&session).await;
+                assert_closures(&origin, &developer, &format!("{step}, {count} installed")).await;
+                if developer.random.below(3) > 0 {
+                    session.checkpoint_origin().await;
+                    assert_view(&session, &developer, &format!("{step}, checkpoint")).await;
+                }
+            }
+            // Another owner takes over in the middle of an installation.
+            9 => {
+                let writes = developer.random.below(2 * session.waiting.len() + 2);
+                crash.0.store(writes, Ordering::Relaxed);
+                let entries = session.waiting.iter().map(|logged| LogEntry {
+                    accepted: &logged.accepted,
+                    leaf: Some(&logged.leaf),
+                });
+                let entries = entries.collect::<Vec<_>>();
+                let root = session.capture.root_snapshot().record().root();
+                let mut installed = InstalledHeads::default();
+                let work = install_logged(&session.layout, root, &entries, &mut installed);
+                let _ = AssertUnwindSafe(work).catch_unwind().await;
+                crash.0.store(usize::MAX, Ordering::Relaxed);
+                let crashed = format!("{step}, {writes} writes");
+                let origin = open_origin(&session).await;
+                assert_closures(&origin, &developer, &crashed).await;
+                assert_readable(&session, &developer, &crashed).await;
+                // Maintenance can run while the owner installs pushes.
+                if developer.random.below(2) == 0 {
+                    maintain(&session.layout).await;
+                    assert_readable(&session, &developer, &crashed).await;
+                }
+                session.installed = InstalledHeads::default();
+                session.install().await;
+                session.rebase().await;
+                assert_origin(&session, &step).await;
+                assert_readable(&session, &developer, &step).await;
+            }
+            2..=4 => {
+                session.install().await;
+                assert_origin(&session, &step).await;
+            }
+            5 => {
+                let previous = session.view.clone();
+                session.rebase().await;
+                // Its leaves are not those of the new capture, so it supplies nothing.
+                if developer.random.below(2) == 0 {
+                    session.view = previous;
+                }
+            }
             1 => {
+                session.install().await;
                 let root = session.capture.root_snapshot().clone();
                 let head = root.record().root().head().to_owned();
                 let next = developer.random.pick(&names[..4]);
@@ -561,14 +940,18 @@ async fn random_pushes(seed: u64, steps: usize) {
                     crab_write::capsule_protocol::retarget_head(&session.layout, root, &head, next)
                         .await
                         .unwrap();
-                    session.capture = capture(&session.layout).await;
+                    session.rebase().await;
                 }
             }
             _ => {}
         }
     }
-    assert_view(&session, &developer, &format!("seed {seed}, end")).await;
+    let end = format!("seed {seed}, end");
+    assert_view(&session, &developer, &end).await;
+    session.install().await;
+    assert_origin(&session, &end).await;
     session.runtime.shutdown().await;
+    (session.borrowed, fetched)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -578,9 +961,19 @@ async fn a_continued_view_equals_a_fresh_one_and_git_itself() {
     let histories = (first..first + setting("SEEDS", 4) as u64)
         .map(|seed| tokio::spawn(random_pushes(seed, steps)))
         .collect::<Vec<_>>();
+    let count = histories.len();
+    let (mut borrowed, mut fetched) = (0, Fetched::default());
     for history in histories {
-        history.await.unwrap();
+        let (refs, fetches) = history.await.unwrap();
+        borrowed += refs;
+        fetched.planned += fetches.planned;
+        fetched.stock += fetches.stock;
     }
+    println!("{borrowed} of the refs in {count} histories built on another one");
+    assert!(borrowed >= count);
+    let Fetched { planned, stock } = fetched;
+    println!("fetches send {planned} objects, and Git itself sends {stock}");
+    assert!(planned * 20 < stock * 21);
 }
 
 #[derive(Default)]
@@ -600,7 +993,9 @@ async fn a_push_reads_only_the_one_before_it() {
     let directory = tempfile::tempdir().unwrap();
     let (base, commits) = history(directory.path(), 2_000, 1, 12);
     let reads = Arc::new(Reads::default());
+    // Observe reads of accepted leaves too, which cost a push time as well.
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_pending_objects(PendingObjects::default())
         .with_storage_observer(reads.clone());
     let mut session = Session::new(store).await;
     let create = RefUpdate {
@@ -637,6 +1032,337 @@ async fn a_push_reads_only_the_one_before_it() {
         assert!(read.len() <= 3 && bytes < 8 * 1024, "{read:?}");
         session.view = Some(view);
     }
+    session.runtime.shutdown().await;
+}
+
+/// Plan a fetch of the default branch's client. Returns the number of objects that
+/// it brings, with the storage reads and bytes that the plan took.
+async fn plan_fetch(
+    session: &Session,
+    reads: &Reads,
+    want: ObjectId,
+    haves: &[ObjectId],
+) -> (usize, usize, u64) {
+    let cancel = CancellationToken::new();
+    let view = session.open().await;
+    let repository = session.repository(&view).await;
+    let VisibilityReconciliation::Paged(closures) = view.git_visibility().await.unwrap() else {
+        panic!("a Git view reads its closures by page");
+    };
+    reads.0.lock().unwrap().clear();
+    let refs = repository.refs();
+    let mut negotiation = FetchNegotiation::open(&closures, refs, &[want], haves, &cancel)
+        .await
+        .unwrap();
+    assert!(negotiation.is_ready().await.unwrap());
+    let selection = negotiation.plan(&repository, true).await.unwrap();
+    let Some(FetchSelection::Planned(plan)) = selection else {
+        panic!("a short history needs no native Git");
+    };
+    let read = std::mem::take(&mut *reads.0.lock().unwrap());
+    let bytes = read.iter().map(|(_, bytes)| bytes).sum();
+    (plan.object_ids.len(), read.len(), bytes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_reads_only_what_its_client_lacks() {
+    let directory = tempfile::tempdir().unwrap();
+    let (base, commits) = history(directory.path(), 2_000, 2, 16);
+    let commits = commits
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&[main, topic]| (main, topic));
+    let (main, topic): (Vec<_>, Vec<_>) = commits.unzip();
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_pending_objects(PendingObjects::default())
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let push = async |session: &mut Session, name: &str, old, new| {
+        let name = name.to_owned();
+        let new = Some(new);
+        let update = RefUpdate { name, old, new };
+        session.push(directory.path(), vec![update]).await;
+    };
+    let mut old = None;
+    for new in std::iter::once(base).chain(main[..4].iter().copied()) {
+        push(&mut session, MAIN, old, new).await;
+        old = Some(new);
+    }
+    session.checkpoint().await;
+    for new in &main[4..] {
+        push(&mut session, MAIN, old, *new).await;
+        old = Some(*new);
+    }
+    push(&mut session, "refs/heads/topic", None, topic[1]).await;
+    let tip = main[7];
+
+    // One commit with its three trees and its file. The view's leaves tell it.
+    let last = plan_fetch(&session, &reads, tip, &[main[6]]).await;
+    assert_eq!(last, (5, 0, 0));
+    // The client goes back in its history until it names a commit of the new branch.
+    let new_branch = plan_fetch(&session, &reads, topic[1], &[tip, base]).await;
+    assert_eq!(new_branch, (10, 0, 0));
+    // The checkpoint recorded the client's older tip. The pushes since read those pages.
+    let older = plan_fetch(&session, &reads, tip, &[main[1]]).await;
+    assert_eq!(older, (30, 0, 0));
+    // No recorded change leads from one checkpoint closure to another.
+    session.checkpoint().await;
+    let haves = [tip, base];
+    let (objects, requests, bytes) = plan_fetch(&session, &reads, topic[1], &haves).await;
+    println!("branch in a checkpoint: {requests} requests, {bytes} bytes");
+    assert_eq!(objects, 10);
+    assert!(requests <= 16 && bytes < 256 * 1024);
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_of_large_directories_shares_its_memory() {
+    const COMMITS: usize = 64;
+    let directory = tempfile::tempdir().unwrap();
+    let mut stream = format!("commit {MAIN}\nmark :1\ncommitter {PERSON}\ndata 4\nbase\n");
+    for file in 0..4_000 {
+        stream.push_str(&format!("M 100644 inline file-{file:06}\ndata 4\nsame\n"));
+    }
+    for commit in 0..COMMITS {
+        let mark = commit + 2;
+        stream.push_str(&format!(
+            "commit {MAIN}\nmark :{mark}\ncommitter {PERSON}\n"
+        ));
+        let content = format!("content {commit:06}");
+        let size = content.len();
+        stream.push_str(&format!(
+            "data 4\nnext\nM 100644 inline file-{commit:06}\ndata {size}\n{content}\n"
+        ));
+    }
+    let commits = import(directory.path(), stream.as_bytes());
+    let (base, tip) = (commits[0], commits[COMMITS]);
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let create = RefUpdate {
+        name: MAIN.to_owned(),
+        old: None,
+        new: Some(tip),
+    };
+    session.push(directory.path(), vec![create]).await;
+    // The directories that the plan compares have 8 MB together.
+    let memory = session.runtime.snapshot().await.resident_capacity_bytes;
+    let others = session.runtime.reserve_bytes(memory - 4 * 1024 * 1024);
+    let _others = others.await.unwrap();
+    let (objects, ..) = plan_fetch(&session, &reads, tip, &[base]).await;
+    // Each commit has its own directory and file.
+    assert_eq!(objects, 3 * COMMITS);
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_brings_the_files_that_reverted_states_share() {
+    const COMMITS: usize = 8;
+    // The IDs of the commits decide which of them the plan looks at first.
+    for history in 0..8 {
+        let directory = tempfile::tempdir().unwrap();
+        let mut stream = format!("commit {MAIN}\nmark :1\ncommitter {PERSON}\ndata 1\n{history}\n");
+        stream.push_str("M 100644 inline base\ndata 4\nbase\n");
+        for commit in 0..COMMITS {
+            let mark = commit + 2;
+            stream.push_str(&format!(
+                "commit {MAIN}\nmark :{mark}\ncommitter {PERSON}\n"
+            ));
+            stream.push_str("data 4\nnext\nM 100644 inline d/kept\ndata 4\nkept\n");
+            // Every second commit takes back the one before it.
+            let state = commit % 2;
+            stream.push_str(&format!("M 100644 inline d/state\ndata 1\n{state}\n"));
+        }
+        let commits = import(directory.path(), stream.as_bytes());
+        let (base, tip) = (commits[0], commits[COMMITS]);
+        let reads = Arc::new(Reads::default());
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_storage_observer(reads.clone());
+        let mut session = Session::new(store).await;
+        let create = RefUpdate {
+            name: MAIN.to_owned(),
+            old: None,
+            new: Some(tip),
+        };
+        session.push(directory.path(), vec![create]).await;
+        // Nothing recorded the client's commit, so the plan walks back to it.
+        let (objects, ..) = plan_fetch(&session, &reads, tip, &[base]).await;
+        // Two states of both trees, and three files.
+        assert_eq!(objects, COMMITS + 4 + 3);
+        session.runtime.shutdown().await;
+    }
+}
+
+fn writes(reads: &Reads) -> Vec<(StorageOperation, u64)> {
+    let mut requests = std::mem::take(&mut *reads.0.lock().unwrap());
+    requests.retain(|(operation, _)| *operation == StorageOperation::Put);
+    requests
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_branch_costs_the_origin_two_writes_for_many_pushes() {
+    /// As many publications as one run holds.
+    const PUSHES: usize = 64;
+    let directory = tempfile::tempdir().unwrap();
+    let (base, commits) = history(directory.path(), 2_000, 1, PUSHES);
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let mut old = None;
+    for new in std::iter::once(base).chain(commits) {
+        let name = MAIN.to_owned();
+        let new = Some(new);
+        let update = RefUpdate { name, old, new };
+        session.push(directory.path(), vec![update]).await;
+        if old.is_none() {
+            session.checkpoint().await;
+            writes(&reads);
+        }
+        old = new;
+    }
+    // Nothing of a logged push waits for the origin.
+    assert_eq!(writes(&reads), []);
+    let leaves: u64 = session.waiting.iter().map(|w| w.leaf.len() as u64).sum();
+    session.install().await;
+    assert_eq!(writes(&reads).len(), 2);
+    assert_origin(&session, "one run").await;
+    session.rebase().await;
+    let view = session.open().await;
+    let [run] = view.capsule_run_pointers() else {
+        panic!("expected one run");
+    };
+    println!(
+        "{PUSHES} leaves of {leaves} bytes share a run of {}",
+        run.size()
+    );
+    // Maintenance and clones read runs up to this size with one request.
+    assert!(run.size() <= 1024 * 1024 && run.size() < leaves * 5 / 4);
+    session.checkpoint().await;
+    assert_origin(&session, "checkpoint").await;
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_can_return_to_an_earlier_push_within_one_run() {
+    let mut developer = Developer::new(7);
+    let base = developer.commit(Vec::new());
+    let next = developer.commit(vec![base]);
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let mut session = Session::new(store).await;
+    let mut push = async |name: &str, old, new| {
+        let name = name.to_owned();
+        let update = RefUpdate { name, old, new };
+        session.push(developer.directory.path(), vec![update]).await;
+    };
+    push(MAIN, None, Some(base)).await;
+    let topic = "refs/heads/topic";
+    // The client sends the same pack again, because the deletion dropped its objects.
+    for _ in 0..3 {
+        push(topic, None, Some(next)).await;
+        push(topic, Some(next), None).await;
+    }
+    push(topic, None, Some(next)).await;
+    let packs = session.waiting.iter().map(|logged| logged.leaf.len());
+    assert_eq!(packs.count(), 8);
+    session.install().await;
+    assert_origin(&session, "one run").await;
+    session.rebase().await;
+    assert_view(&session, &developer, "rebased").await;
+    session.checkpoint().await;
+    assert_view(&session, &developer, "checkpoint").await;
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_can_start_inside_the_history_of_the_last_of_many_branches() {
+    let mut developer = Developer::new(7);
+    let base = developer.commit(Vec::new());
+    let older = developer.commit(vec![base]);
+    let newer = developer.commit(vec![older]);
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let mut session = Session::new(store).await;
+    let create = |name: &str, new| RefUpdate {
+        name: name.to_owned(),
+        old: None,
+        new: Some(new),
+    };
+    let directory = developer.directory.path();
+    session.push(directory, vec![create(MAIN, base)]).await;
+    let others = (0..15).map(|number| create(&format!("refs/heads/a{number}"), base));
+    let topic = create("refs/heads/topic", newer);
+    session
+        .push(directory, others.chain([topic]).collect())
+        .await;
+    // No push recorded this commit, and only the last branch reaches it.
+    let again = create("refs/heads/again", older);
+    session.push(directory, vec![again]).await;
+    assert_view(&session, &developer, "many branches").await;
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_file_stays_cheap_to_read_after_many_pushes() {
+    const PUSHES: usize = 40;
+    const BLOCK: usize = 32;
+    let directory = tempfile::tempdir().unwrap();
+    // Too large for a push that stores its objects in full.
+    let mut content = (0..40 * 1024_u32)
+        .flat_map(|block| *blake3::hash(&block.to_le_bytes()).as_bytes())
+        .collect::<Vec<_>>();
+    let mut stream = Vec::new();
+    for push in 0..PUSHES {
+        let changed = blake3::hash(format!("push {push}").as_bytes());
+        let offset = push * 997 * BLOCK;
+        content[offset..offset + BLOCK].copy_from_slice(changed.as_bytes());
+        writeln!(stream, "commit {MAIN}\nmark :{}", push + 1).unwrap();
+        writeln!(stream, "committer {PERSON}\ndata 4\npush").unwrap();
+        let length = content.len();
+        writeln!(stream, "M 100644 inline large\ndata {length}").unwrap();
+        stream.extend_from_slice(&content);
+        stream.push(b'\n');
+    }
+    let commits = import(directory.path(), &stream);
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let mut old = None;
+    for (push, new) in commits.iter().copied().enumerate() {
+        let name = MAIN.to_owned();
+        let new = Some(new);
+        let update = RefUpdate { name, old, new };
+        session.push(directory.path(), vec![update]).await;
+        old = new;
+        if push % 9 == 8 {
+            session.checkpoint().await;
+        }
+    }
+    session.checkpoint().await;
+
+    let view = session.open().await;
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let repository = repository(&session.layout, &runtime, &view).await;
+    for commit in [commits[PUSHES - 1], commits[PUSHES / 2], commits[0]] {
+        let file = format!("{commit}:large");
+        let file = git(directory.path(), &["rev-parse", &file], b"");
+        let file = ObjectId::from_hex(file.trim_ascii_end()).unwrap();
+        reads.0.lock().unwrap().clear();
+        let cancel = CancellationToken::new();
+        let operation = repository.operation(OperationKind::Content, &cancel);
+        let operation = operation.await.unwrap();
+        let read = operation.read_object(file).await;
+        operation.finish(read).await.unwrap();
+        let read = std::mem::take(&mut *reads.0.lock().unwrap());
+        let bytes = read.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        println!("{} requests, {bytes} bytes", read.len());
+        // One full copy, and few deltas on top of it.
+        assert!(read.len() <= 24 && bytes < 2 * content.len() as u64);
+    }
+    runtime.shutdown().await;
     session.runtime.shutdown().await;
 }
 
@@ -678,6 +1404,10 @@ async fn push_preparation_cost() {
         };
         session.push(directory.path(), vec![update]).await;
         tips[branch] = commit;
+        // The log's worker does this beside the pushes.
+        if push % 64 == 63 {
+            session.install().await;
+        }
     }
     println!("{files} files, {branches} branches, last 50 of {pushes} pushes");
     session.times.report(50);

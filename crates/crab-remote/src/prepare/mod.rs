@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::File,
-    io::{BufRead, BufReader},
+    io::BufRead,
     path::PathBuf,
     sync::{
         Arc,
@@ -12,16 +11,18 @@ use std::{
 
 use bytes::Bytes;
 use crab_git::{
-    incoming_pack::{self, BaseObject, IncomingPack, PreparedPack, ReceiveLimits, ScratchSpace},
+    incoming_pack::{
+        self, BaseObject, IncomingPack, PreparedPack, ReceiveLimits, ScratchBody, ScratchSpace,
+    },
     receive_plan::{
         self, GraphLimits, GraphSource, ReceivedGraph, RefPolicy, RefUpdate, RefVisibility,
-        ValidatedRefUpdates, VisibilitySource,
+        ValidatedRefUpdates,
     },
 };
 use crab_metadata::{
     capsule_protocol::{
-        FileCatalogEntry, PointerCatalog, PointerCatalogLookup, ShardCatalogEntry,
-        VisibilityReconciliation, XorbCatalogEntry, XorbChunkEntry,
+        CapturedVisibility, FileCatalogEntry, PointerCatalog, PointerCatalogLookup,
+        ShardCatalogEntry, VisibilityReconciliation, XorbCatalogEntry, XorbChunkEntry,
     },
     git_visibility::GitVisibilityEdit,
 };
@@ -32,7 +33,10 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 mod capsule;
+mod evidence;
 mod native;
+
+use evidence::Known;
 
 pub use crab_write::capsule_protocol::PublicationDecision;
 #[cfg(feature = "local")]
@@ -93,6 +97,12 @@ pub struct Options<P> {
     /// Inspect this tip's changed paths even if it already has a visibility proof.
     pub inspect_visible_tip: Option<ObjectId>,
     pub subtree: Option<receive_plan::SubtreeObserver>,
+    /// Let evidence build on another ref's current tip instead of copying its closure.
+    ///
+    /// Only [`CapsuleArtifacts::commit_logged`] publishes such evidence. Its log must
+    /// reject a push after the other ref moved, and [`CapsuleArtifacts::lenders`]
+    /// names those refs.
+    pub borrow_closures: bool,
 }
 
 /// Validated ref edits and immutable pack/visibility preparation.
@@ -101,6 +111,7 @@ pub struct Prepared {
     layout: crab_storage::StoreLayout<crab_storage::Store>,
     plan: ValidatedRefUpdates,
     visibility: BTreeMap<String, GitVisibilityEdit>,
+    lenders: BTreeMap<String, String>,
     pack: Option<PreparedPack>,
     content: Option<PreparedContent>,
     updates: Vec<RefUpdate>,
@@ -612,6 +623,8 @@ pub struct CapsuleArtifacts {
     origins: HashMap<crab_xet::hash::MerkleHash, crab_metadata::receipts::OriginReceipt>,
     attempt: Option<crab_metadata::capsule_protocol::CapsuleTransaction>,
     changes_namespace: bool,
+    /// The other ref whose current tip the evidence of an edited ref builds on.
+    lenders: BTreeMap<String, String>,
 }
 
 /// Proven or unresolved result after attempting capsule visibility publication.
@@ -903,18 +916,30 @@ impl Prepared {
         let binding = self
             .pack_binding()
             .ok_or(Error::Request("prepared pack identity disappeared"))?;
-        self.layout
-            .store()
-            .put_multipart_file_retry(
-                &self.layout.capsule_plan_recovery_pack_path(plan_id),
-                pack.pack_path(),
-                binding.size(),
-                *pack.content_hash().as_bytes(),
-                8 * 1024 * 1024,
-                cancel,
-                None,
-            )
-            .await?;
+        let store = self.layout.store();
+        let path = self.layout.capsule_plan_recovery_pack_path(plan_id);
+        let part_size = 8 * 1024 * 1024;
+        match pack.body() {
+            ScratchBody::Memory(bytes) => {
+                store
+                    .put_multipart_retry(&path, bytes.clone(), part_size, cancel, None)
+                    .await?;
+            }
+            ScratchBody::File(file) => {
+                let hash = *pack.content_hash().as_bytes();
+                store
+                    .put_multipart_file_retry(
+                        &path,
+                        file,
+                        binding.size(),
+                        hash,
+                        part_size,
+                        cancel,
+                        None,
+                    )
+                    .await?;
+            }
+        }
         Ok(Some(binding))
     }
 
@@ -974,7 +999,7 @@ struct Source<'a> {
     operation: &'a OperationContext,
     literals: BTreeMap<String, u64>,
     /// Closures of exactly the refs in `base`, or `None` without any.
-    proof: Option<VisibilityReconciliation>,
+    proof: Option<Arc<CapturedVisibility>>,
     base: &'a BTreeMap<String, ObjectId>,
     /// One ref for each tip.
     tips: HashMap<ObjectId, &'a str>,
@@ -982,7 +1007,8 @@ struct Source<'a> {
     likely: Vec<&'a str>,
     /// Whether a ref reaches each object that was asked about.
     visible: HashMap<ObjectId, bool>,
-    prior: Option<(String, ObjectId)>,
+    /// Where the current walk ends. None of them reaches another one.
+    priors: Vec<Known>,
     inspect_visible_tip: Option<ObjectId>,
     subtree: Option<receive_plan::SubtreeObserver>,
     handle: tokio::runtime::Handle,
@@ -1006,7 +1032,7 @@ impl Source<'_> {
     /// Answer the remaining questions about closures from memory.
     fn load_checkpoint(&mut self) -> Result<()> {
         if let Some(mut proof) = self.proof.take() {
-            self.wait(proof.load_checkpoint())?;
+            self.wait(Arc::make_mut(&mut proof).load_checkpoint())?;
             self.proof = Some(proof);
         }
         Ok(())
@@ -1050,40 +1076,10 @@ impl Source<'_> {
 
     /// Tell which objects the ref `name` reaches.
     fn in_ref(&self, name: &str, oids: &[ObjectId]) -> Result<Vec<bool>> {
-        let Some(proof) = &self.proof else {
-            return Ok(vec![false; oids.len()]);
-        };
-        let mut found = Vec::with_capacity(oids.len());
-        for oids in oids.chunks(QUESTION) {
-            found.extend(self.wait(proof.contains_in_ref(name, &raw(oids)?))?);
+        match self.known(name) {
+            Some(known) => self.in_closure(known, oids),
+            None => Ok(vec![false; oids.len()]),
         }
-        Ok(found)
-    }
-
-    fn prior_objects(&mut self, maximum: usize) -> Result<Vec<String>> {
-        // Listing a closure reads the whole checkpoint, so later refs reuse it.
-        self.load_checkpoint()?;
-        let Some((name, _)) = &self.prior else {
-            return Err(Error::Request("Additive visibility has no captured base"));
-        };
-        let proof = self
-            .proof
-            .as_ref()
-            .ok_or(Error::Request("Visibility base has no captured proof"))?;
-        let objects = self
-            .wait(proof.objects_in_ref(name))?
-            .ok_or(Error::Request(
-                "Visibility base is absent from its captured proof",
-            ))?;
-        if objects.len() > maximum {
-            return Err(Error::Request(
-                "Visibility base exceeds the graph object limit",
-            ));
-        }
-        Ok(objects
-            .iter()
-            .map(|oid| ObjectId::Sha1(*oid).to_string())
-            .collect())
     }
 }
 
@@ -1171,19 +1167,6 @@ impl GraphSource for Source<'_> {
     }
 }
 
-impl VisibilitySource for Source<'_> {
-    fn prior_tip(&self) -> Option<ObjectId> {
-        self.prior.as_ref().map(|(_, oid)| *oid)
-    }
-
-    fn in_prior_closure(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<bool>> {
-        let Some((name, _)) = &self.prior else {
-            return Ok(vec![false; oids.len()]);
-        };
-        Ok(self.in_ref(name, oids)?)
-    }
-}
-
 /// Validate an incoming graph against a repository opened from one capsule view.
 ///
 /// The caller retains that exact authenticated view and passes it to
@@ -1194,7 +1177,7 @@ pub async fn prepare_capsule(
     repository: RemoteGitRepository,
     visibility: impl Into<VisibilityReconciliation>,
     space: ScratchSpace,
-    input: Option<BufReader<File>>,
+    input: Option<impl BufRead + Send + 'static>,
     updates: Vec<RefUpdate>,
     visibility_bases: BTreeMap<String, (String, ObjectId)>,
     cancel: &CancellationToken,
@@ -1223,7 +1206,7 @@ pub async fn prepare_capsule_with_commit_observer(
     repository: RemoteGitRepository,
     visibility: impl Into<VisibilityReconciliation>,
     space: ScratchSpace,
-    input: Option<BufReader<File>>,
+    input: Option<impl BufRead + Send + 'static>,
     updates: Vec<RefUpdate>,
     visibility_bases: BTreeMap<String, (String, ObjectId)>,
     cancel: &CancellationToken,
@@ -1234,8 +1217,10 @@ pub async fn prepare_capsule_with_commit_observer(
     let inspect_visible_tip = options.inspect_visible_tip;
     let bases = visibility_bases.values().map(|(name, _)| name);
     let names = updates.iter().map(|update| &update.name).chain(bases);
+    let store = options.layout.store().clone();
     with_source(
         &repository,
+        &store,
         visibility.into(),
         names.cloned().collect(),
         inspect_visible_tip,
@@ -1243,12 +1228,12 @@ pub async fn prepare_capsule_with_commit_observer(
         move |source, base, flag, cancel| {
             source.subtree = options.subtree;
             let incoming = match input {
-                None => IncomingPack::empty(&space)?,
+                None => IncomingPack::empty(&space),
                 Some(mut input) => {
                     if input.fill_buf()?.is_empty()
                         && updates.iter().all(|update| update.new.is_none())
                     {
-                        IncomingPack::empty(&space)?
+                        IncomingPack::empty(&space)
                     } else {
                         incoming_pack::quarantine(
                             input,
@@ -1260,7 +1245,7 @@ pub async fn prepare_capsule_with_commit_observer(
                     }
                 }
             };
-            let (plan, visibility) = plan_refs(
+            let (plan, visibility, lenders) = plan_refs(
                 &incoming,
                 base,
                 &updates,
@@ -1269,6 +1254,7 @@ pub async fn prepare_capsule_with_commit_observer(
                 &options.policy,
                 options.graph,
                 &mut commit_observer,
+                options.borrow_closures,
                 cancel,
             )?;
             for dependency in plan.pointers() {
@@ -1338,6 +1324,7 @@ pub async fn prepare_capsule_with_commit_observer(
                 layout: options.layout,
                 plan,
                 visibility,
+                lenders,
                 pack,
                 content: None,
                 captured_literals: source.literals.clone(),
@@ -1364,15 +1351,17 @@ pub async fn plan_verified(
     cancel: &CancellationToken,
     options: Options<impl Fn(&str) -> RefPolicy + Send + 'static>,
 ) -> Result<(ValidatedRefUpdates, BTreeMap<String, GitVisibilityEdit>)> {
+    let store = options.layout.store().clone();
     with_source(
         &repository,
+        &store,
         visibility.into(),
         updates.iter().map(|update| update.name.clone()).collect(),
         options.inspect_visible_tip,
         cancel,
         move |source, base, _, cancel| {
             source.subtree = options.subtree;
-            plan_refs(
+            let (plan, visibility, _) = plan_refs(
                 &received,
                 base,
                 &updates,
@@ -1381,8 +1370,10 @@ pub async fn plan_verified(
                 &options.policy,
                 options.graph,
                 &mut None,
+                false,
                 cancel,
-            )
+            )?;
+            Ok((plan, visibility))
         },
     )
     .await
@@ -1395,6 +1386,7 @@ pub async fn plan_verified(
 /// scratch space, leases, and fences afterwards.
 async fn with_source<T: Send + 'static>(
     repository: &RemoteGitRepository,
+    store: &crab_storage::Store,
     visibility: VisibilityReconciliation,
     mut likely: Vec<String>,
     inspect_visible_tip: Option<ObjectId>,
@@ -1414,15 +1406,28 @@ async fn with_source<T: Send + 'static>(
         .iter()
         .map(|reference| (reference.name.clone(), reference.target))
         .collect();
+    let head = repository.refs().head.as_ref();
+    let head = head.map(|head| head.name.clone());
     // A new ref usually starts from the default branch.
-    likely.extend(repository.refs().head.iter().map(|head| head.name.clone()));
-    let proof = (!base.is_empty()).then_some(visibility);
+    likely.extend(head.clone());
     // Closures of other refs would authorize objects that this repository hides.
-    if proof.as_ref().is_some_and(|proof| !proof.covers(&base)) {
+    if !base.is_empty() && !visibility.covers(&base) {
         return Err(Error::Request(
             "Visibility proof differs from the repository refs",
         ));
     }
+    let proof = match visibility {
+        _ if base.is_empty() => None,
+        VisibilityReconciliation::Paged(proof) => Some(proof),
+        VisibilityReconciliation::Complete(index) => {
+            let tips = base
+                .iter()
+                .map(|(name, tip)| (name.clone(), tip.to_string()))
+                .collect();
+            let proof = CapturedVisibility::new(store.clone(), index, &tips)?;
+            Some(Arc::new(proof))
+        }
+    };
     let operation = repository
         .operation(OperationKind::Repository, cancel)
         .await?;
@@ -1444,18 +1449,25 @@ async fn with_source<T: Send + 'static>(
     let span = tracing::Span::current();
     let work = tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
+        // Name another ref than the default branch where both share a tip. That
+        // branch moves most often, so evidence should rarely build on it.
+        let mut tips = base
+            .iter()
+            .filter(|(name, _)| Some(*name) != head.as_ref())
+            .map(|(name, tip)| (*tip, name.as_str()))
+            .collect::<HashMap<_, _>>();
+        if let Some((name, tip)) = head.as_ref().and_then(|head| base.get_key_value(head)) {
+            tips.entry(*tip).or_insert(name);
+        }
         let mut source = Source {
             operation: &operation,
             literals,
             proof,
             base: &base,
-            tips: base
-                .iter()
-                .map(|(name, tip)| (*tip, name.as_str()))
-                .collect(),
+            tips,
             likely: likely.iter().map(String::as_str).collect(),
             visible: HashMap::new(),
-            prior: None,
+            priors: Vec::new(),
             inspect_visible_tip,
             subtree: None,
             handle: handle.clone(),
@@ -1484,6 +1496,14 @@ async fn with_source<T: Send + 'static>(
     work?
 }
 
+/// The validated updates, the evidence for every new tip, and the ref that each
+/// borrowed closure comes from.
+type RefPlan = (
+    ValidatedRefUpdates,
+    BTreeMap<String, GitVisibilityEdit>,
+    BTreeMap<String, String>,
+);
+
 /// Validate one ref batch and plan exact visibility evidence for every new tip.
 #[expect(
     clippy::too_many_arguments,
@@ -1498,8 +1518,9 @@ fn plan_refs<R: receive_plan::Received>(
     policy: &impl Fn(&str) -> RefPolicy,
     limits: GraphLimits,
     commit_observer: &mut Option<(String, Box<receive_plan::CommitObserver<'static>>)>,
+    borrow_closures: bool,
     cancel: &CancellationToken,
-) -> Result<(ValidatedRefUpdates, BTreeMap<String, GitVisibilityEdit>)> {
+) -> Result<RefPlan> {
     let started = Instant::now();
     let mut received = ReceivedGraph::new(incoming);
     let plan =
@@ -1515,6 +1536,7 @@ fn plan_refs<R: receive_plan::Received>(
     );
     let started = Instant::now();
     let mut visibility = BTreeMap::new();
+    let mut lenders = BTreeMap::new();
     let mut count = 0usize;
     for update in updates {
         let Some(new) = update.new else {
@@ -1530,36 +1552,24 @@ fn plan_refs<R: receive_plan::Received>(
                 "Visibility base changed during receive admission; retry",
             ));
         }
-        source.prior = match (observer.is_some(), visibility_bases.get(&update.name)) {
+        let own = update.old.and(source.known(&update.name));
+        source.priors = match (observer.is_some(), visibility_bases.get(&update.name)) {
             // Commit observation compares with this exact ref. A graph
             // borrowed from another ref can include newly published commits.
-            (true, _) => update.old.map(|old| (update.name.clone(), old)),
-            (false, Some((name, tip))) => Some((name.clone(), *tip)),
-            (false, None) => match update.old {
-                Some(old) if !plan.rewritten_refs().contains(&update.name) => {
-                    Some((update.name.clone(), old))
-                }
-                // A new or rewritten ref usually starts at another proven
-                // tip; borrowing that closure avoids walking all committed
-                // history. Otherwise keep the old tip, which a forward-moved
-                // tag still reaches. Planning reuses either only once reached.
-                old => {
-                    let frontier =
-                        received.frontier(new, limits.max_graph_steps, || cancel.is_cancelled())?;
-                    base.iter()
-                        .find(|(_, tip)| frontier.contains(*tip))
-                        .map(|(name, tip)| (name.clone(), *tip))
-                        .or_else(|| old.map(|old| (update.name.clone(), old)))
-                }
-            },
+            (true, _) => own.into_iter().collect(),
+            (false, Some((name, _))) => source.known(name).into_iter().collect(),
+            (false, None) => {
+                let kept = own.filter(|_| !plan.rewritten_refs().contains(&update.name));
+                source.nearest_tips(&mut received, &update.name, new, kept, limits)?
+            }
         };
         // Later views reject evidence whose base closure lacks its own tip.
-        if let Some((name, tip)) = &source.prior
-            && source.in_ref(name, &[*tip])?.contains(&false)
-        {
-            return Err(Error::Request(
-                "Visibility base is absent from its captured proof",
-            ));
+        for prior in &source.priors {
+            if source.in_closure(*prior, &[prior.tip])?.contains(&false) {
+                return Err(Error::Request(
+                    "Visibility base is absent from its captured proof",
+                ));
+            }
         }
         let proof = receive_plan::plan_visibility_with_commits(
             &mut received,
@@ -1570,37 +1580,19 @@ fn plan_refs<R: receive_plan::Received>(
             observer.map(|(_, observe)| observe.as_mut()),
         )?;
         let evidence = match proof {
-            RefVisibility::Additive { added, .. }
-                if update.old.is_none()
-                    || source
-                        .prior
-                        .as_ref()
-                        .is_some_and(|(name, _)| name != &update.name) =>
-            {
-                // A different ref can disappear before canonical replay.
-                // Copy its pinned closure into replacement evidence so an
-                // acknowledged ref never borrows that mutable lifetime.
-                let mut objects = source.prior_objects(limits.max_graph_steps)?;
-                objects.extend(added.into_iter().map(|oid| oid.to_string()));
-                GitVisibilityEdit::from_replacement_objects(
-                    update.old.map(|oid| oid.to_string()),
-                    new.to_string(),
-                    objects,
-                )
+            RefVisibility::Additive { added } => {
+                let described =
+                    source.describe(&mut received, update, new, added, borrow_closures, limits)?;
+                lenders.extend(described.lender.map(|lender| (update.name.clone(), lender)));
+                described.edit
             }
-            RefVisibility::Additive { base, added } => GitVisibilityEdit::from_delta_objects(
-                Some(base.to_string()),
-                new.to_string(),
-                added.into_iter().map(|oid| oid.to_string()).collect(),
-                vec![],
-            ),
             RefVisibility::Replacement { objects } => GitVisibilityEdit::from_replacement_objects(
                 update.old.map(|oid| oid.to_string()),
                 new.to_string(),
-                objects.into_iter().map(|oid| oid.to_string()).collect(),
+                evidence::hex(objects),
             ),
         };
-        count = count.saturating_add(evidence.added.len());
+        count = count.saturating_add(evidence.added.len() + evidence.removed.len());
         if count > limits.max_graph_steps {
             return Err(Error::Request(
                 "Combined ref visibility exceeds the graph object limit",
@@ -1615,5 +1607,5 @@ fn plan_refs<R: receive_plan::Received>(
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git receive phase completed"
     );
-    Ok((plan, visibility))
+    Ok((plan, visibility, lenders))
 }

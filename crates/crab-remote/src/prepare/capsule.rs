@@ -270,12 +270,10 @@ impl Prepared {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let (pack_bytes, index, reverse_index, locator) = tokio::try_join!(
-                tokio::fs::read(pack.pack_path()),
-                tokio::fs::read(pack.index_path()),
-                tokio::fs::read(pack.reverse_path()),
-                tokio::fs::read(pack.kinds_path()),
-            )?;
+            let body = match pack.body() {
+                ScratchBody::Memory(bytes) => bytes.clone(),
+                ScratchBody::File(path) => tokio::fs::read(path).await?.into(),
+            };
             let external_delta_bases = pack
                 .external_delta_bases()
                 .iter()
@@ -283,10 +281,10 @@ impl Prepared {
                 .collect();
             packs.push(
                 crab_metadata::capsule_protocol::CapsuleGitPack::new_with_external_delta_bases(
-                    Bytes::from(pack_bytes),
-                    Bytes::from(index),
-                    Bytes::from(reverse_index),
-                    Bytes::from(locator),
+                    body,
+                    pack.index().clone(),
+                    pack.reverse_index().clone(),
+                    pack.kinds().clone(),
                     pack.git_sha1().to_string(),
                     u64::from(pack.object_count()),
                     external_delta_bases,
@@ -337,6 +335,7 @@ impl Prepared {
             pointer_delta,
             origins,
             changes_namespace,
+            lenders: self.lenders.clone(),
         })
     }
 }
@@ -467,6 +466,22 @@ async fn verify_shared_objects(
 }
 
 impl CapsuleArtifacts {
+    /// The refs whose current tips the evidence of other refs builds on.
+    pub fn lenders(&self) -> impl Iterator<Item = (&str, &str)> {
+        let lenders = self.lenders.iter();
+        lenders.map(|(name, lender)| (name.as_str(), lender.as_str()))
+    }
+
+    /// Nothing but a log keeps another ref's tip while a publication builds on it.
+    fn require_own_evidence(&self) -> Result<()> {
+        if self.lenders.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Request(
+            "evidence that builds on another ref requires a publication log",
+        ))
+    }
+
     /// Bind these artifacts to a fresh attempt at a stable publication plan.
     ///
     /// The caller may reserve evidence for this exact attempt before commit.
@@ -551,6 +566,7 @@ impl CapsuleArtifacts {
         ref_updates: Vec<crab_auth::PushRefUpdate>,
         cancel: &CancellationToken,
     ) -> Result<crate::protected::ProtectedCapsulePushPlan> {
+        self.require_own_evidence()?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -631,6 +647,7 @@ impl CapsuleArtifacts {
         cancel: &CancellationToken,
         authority: Option<crab_write::capsule_protocol::PublicationAuthority<'_>>,
     ) -> Result<CapsuleCommitOutcome> {
+        self.require_own_evidence()?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -718,6 +735,7 @@ impl CapsuleArtifacts {
     where
         Fut: Future<Output = crab_write::Result<()>>,
     {
+        self.require_own_evidence()?;
         if self.changes_namespace || cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -767,6 +785,7 @@ impl CapsuleArtifacts {
             &transaction,
             capsule,
             current,
+            &self.lenders,
         )
         .await?;
         if cancel.is_cancelled() {

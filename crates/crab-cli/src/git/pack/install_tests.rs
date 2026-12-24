@@ -178,17 +178,12 @@ async fn supervised_full_and_external_thin_installs_preserve_object_bytes() {
         let expected_base = base.to_string();
         assert_eq!(written.stdout.trim_ascii(), expected_base.as_bytes());
         let pack_dir = destination.join("objects/pack");
+        let source = fixture.path().join("prepared.pack");
+        std::fs::write(&source, prepared.body().read().unwrap()).unwrap();
         let installed = if thin {
-            install_thin_pack_file_locally_with_timeout(
-                &pack_dir,
-                prepared.pack_path(),
-                "fixture",
-                0,
-            )
-            .await
+            install_thin_pack_file_locally_with_timeout(&pack_dir, &source, "fixture", 0).await
         } else {
-            install_pack_file_locally_with_timeout(&pack_dir, prepared.pack_path(), "fixture", 0)
-                .await
+            install_pack_file_locally_with_timeout(&pack_dir, &source, "fixture", 0).await
         }
         .unwrap();
         let output = git_output(

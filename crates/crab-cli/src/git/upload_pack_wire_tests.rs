@@ -546,7 +546,7 @@ async fn generated_pack_coordination_reserves_and_releases_read_admission() {
 fn upload_pack_profile_covers_the_supported_visibility_generation() {
     let options = upload_pack_repository_options().expect("valid upload-pack limits");
 
-    assert_eq!(options.object_limits().max_object_bytes, 128 * MIB);
+    assert_eq!(options.object_limits().max_object_bytes, 256 * MIB);
     assert_eq!(
         options.operation_limits().max_logical_objects,
         crab_metadata::git_visibility::MAX_GIT_VISIBILITY_OBJECTS
