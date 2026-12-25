@@ -9,6 +9,8 @@ COPY packages/ui/index.html packages/ui/tsconfig.json packages/ui/vite.config.ts
 COPY packages/web/crab.optimized.svg packages/web/crab.optimized.svg
 COPY packages/ui/src/ packages/ui/src/
 RUN npm run build --prefix packages/ui
+COPY crates/crab-server/deploy/playground/build.cjs packages/ui/
+RUN node packages/ui/build.cjs
 
 FROM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS builder
 
@@ -65,7 +67,10 @@ RUN apt-get update \
         mount \
         util-linux \
         util-linux-extra \
+        curl \
         git \
+        git-lfs \
+        jq \
         openssl \
         libpam-modules=1.5.2-6+deb12u3 \
         libpam-modules-bin=1.5.2-6+deb12u3 \
@@ -84,6 +89,8 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifi
 COPY --from=proxy /usr/bin/caddy /usr/local/bin/caddy
 COPY --chmod=0644 crates/crab-server/deploy/compose.Caddyfile /etc/crab/container.Caddyfile
 COPY --chmod=0644 crates/crab-server/deploy/demo.sh /etc/crab/demo.sh
+COPY --from=frontend /build/samples/ /etc/crab/samples/
+COPY packages/ui/src/features/home/lagoon.svg /etc/crab/samples/
 COPY --chmod=0755 crates/crab-server/deploy/entrypoint.sh /usr/local/bin/crab-server-entrypoint
 
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \

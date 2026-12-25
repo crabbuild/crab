@@ -36,6 +36,7 @@ import type { AvatarConfig, OwnProfile, Session } from "@/lib/contracts";
 import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
 import crabMark from "../../../../web/crab.optimized.svg";
+import { Playground, type PlaygroundInfo } from "./playground";
 import { HomeRail } from "./rail";
 import {
   HomeSidebar,
@@ -131,6 +132,30 @@ export function HomeDashboard({
   const repositoryCatalog = useRequest<CatalogPage>(`/api/repos?${repoParams}`);
   const repositories = repositoryCatalog.data?.repositories ?? [];
 
+  const local =
+    session.mode === "local" &&
+    context.kind === "personal" &&
+    activeTab === "home";
+  const playground = useRequest<PlaygroundInfo>(
+    local ? "/-/playground.json" : null,
+  );
+  // Replays add owners. Keep the current walkthrough reachable even when
+  // older repositories fill the dashboard's first catalog page.
+  const owner = playground.data?.owner;
+  const paged = owner && repositoryCatalog.data?.next;
+  const samplePage = useRequest<CatalogPage>(
+    paged
+      ? "/api/repos?q=" + encodeURIComponent(owner + "/") + "&limit=4"
+      : null,
+  );
+  const personalPage = useRequest<CatalogPage>(
+    paged ? "/api/repos?q=local%2F+archived%3Afalse&limit=1" : null,
+  );
+  const samples = (samplePage.data?.repositories ?? repositories).filter(
+    (r) => !r.archived && r.owner === playground.data?.owner,
+  );
+  const hello = samples.find((r) => r.name === "hello");
+  const datasets = samples.find((r) => r.name === "datasets");
   const accountName =
     ownProfile.data?.profile?.name ?? session.user?.name ?? "Developer";
   const accountHandle = ownProfile.data?.profile?.handle;
@@ -170,6 +195,7 @@ export function HomeDashboard({
   return (
     <div className="home-shell">
       <HomeSidebar
+        showPinTip={!hello || !datasets}
         accountName={accountName}
         accountHandle={accountHandle}
         accountAvatar={
@@ -199,6 +225,26 @@ export function HomeDashboard({
         <div className="home-main">
           {activeTab === "home" ? (
             <>
+              {local &&
+                repositoryCatalog.data &&
+                !repositoryCatalog.error &&
+                !playground.loading &&
+                (playground.data && hello && datasets ? (
+                  <Playground
+                    key={hello.id}
+                    info={playground.data}
+                    hello={hello}
+                    datasets={datasets}
+                    samples={samples}
+                    personal={(
+                      personalPage.data?.repositories ?? repositories
+                    ).find((r) => r.owner === "local" && !r.archived)}
+                  />
+                ) : (
+                  <LocalGuide
+                    repo={repositories.find((repo) => !repo.archived)}
+                  />
+                ))}
               <HomeCommandHero
                 greetingName={greetingName}
                 repositories={repositories}
@@ -211,14 +257,6 @@ export function HomeDashboard({
                 importHref={importHref}
               />
               {compact && topRepositories}
-              {session.mode === "local" &&
-                context.kind === "personal" &&
-                repositoryCatalog.data &&
-                !repositoryCatalog.error && (
-                  <LocalGuide
-                    repo={repositories.find((repo) => !repo.archived)}
-                  />
-                )}
               <HomeWorkSection kind="pull" scopeOwner={scopeOwner} />
               <HomeWorkSection kind="issue" scopeOwner={scopeOwner} />
             </>

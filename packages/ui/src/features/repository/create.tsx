@@ -301,7 +301,12 @@ function RepositoryForm({
   const [visibility, setVisibility] = useState(
     attempt?.visibility ?? destination.visibilities[0],
   );
-  const [addReadme, setAddReadme] = useState(attempt?.add_readme ?? false);
+  const [addReadme, setAddReadme] = useState(() =>
+    attempt
+      ? !!attempt.add_readme
+      : account === "local" &&
+        new URLSearchParams(location.search).get("readme") === "1",
+  );
   const [gitignoreTemplate, setGitignoreTemplate] = useState(
     attempt?.gitignore_template,
   );
@@ -794,7 +799,7 @@ export function NewRepository({
           A repository contains all project files, including the revision
           history. Already have a project repository elsewhere?{" "}
           <Link
-            href="/-/repositories"
+            href="/-/repositories/import"
             className="font-medium text-foreground underline underline-offset-4"
           >
             Import a repository.

@@ -1,61 +1,51 @@
 ---
 title: "Try Crab Server locally"
-description: "Build Crab Server with Docker Compose, clone the demo repository and see your first commit in the browser."
+description: "Start Crab Playground with Docker Compose, query a survey and merge your first change in the browser."
 ---
 
 # Try Crab Server locally
 
-You need Git with a configured author identity and Docker Compose v2. The demo includes a private RustFS object store. You can leave your cloud account and Crab CLI out of this setup.
+Crab Playground bundles Crab Server, its browser UI and a private RustFS object store. You need Docker running Linux containers on AMD64 or ARM64 and Docker Compose v5.8.1 or newer. You can finish the walkthrough without Git, a cloud account or the Crab CLI.
 
-**Keep this demo on your machine.** It trusts local requests. Use the [team deployment guide](/docs/server/deployment) before giving other people access.
+**Keep this demo on your machine.** It trusts local requests. Use test data only. Read the [team deployment guide](/docs/server/deployment) before giving other people access.
 
 ## Start the demo
 
 <DocsPathDiagram
   id="local-demo"
-  title="Where to check your first commit"
-  caption="The browser and Git use the same local server. Leave Compose running through the push."
+  title="Your first five minutes"
+  caption="The dashboard tracks your progress. Skip the walkthrough and resume it in the same browser."
   steps={[
-    { label: "Start Compose", detail: "crab/hello", tone: "control" },
-    { label: "Push with Git", detail: "main branch", tone: "git" },
-    { label: "Refresh the browser", detail: "Open README.md", tone: "safe" },
+    { label: "Start Compose", detail: "Local server", tone: "control" },
+    { label: "Query a survey", detail: "Data Studio", tone: "git" },
+    { label: "Merge a change", detail: "crab/hello", tone: "safe" },
   ]}
 />
 
-Run these commands in a new working directory. If you already have the source, run just the Compose command from the repository root.
-
-**If port 8788 is busy**, set `CRAB_SERVER_PORT` to a free port before starting Compose and substitute it in both URLs.
+After the alpha.3 package is published, run this command in an empty directory. Check your Compose version with `docker compose version`. If port 8788 is busy, set `CRAB_SERVER_PORT` to a free port and substitute it in the browser URL.
 
 ```sh
-git clone https://github.com/crabbuild/crab.git
-cd crab
-docker compose --file crates/crab-server/deploy/compose.yaml up --detach --build --wait
+docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
 ```
 
-The first run builds the server from source, starts storage and creates the `crab/hello` repository. Open [crab/hello](http://127.0.0.1:8788/crab/hello) to see the repository.
+The rolling tag follows the newest tested alpha. To stay on alpha.3, use `:playground-2.0.0-alpha.3`. To review the package prompts first, omit `--yes`.
+
+1. Open the [dashboard](http://127.0.0.1:8788/). Select **Open survey** and **Run query**. The six observations add up to 20 at Harbour, 10 at Lagoon and 18 at Reef.
+2. Return to the dashboard. Choose **New issue** and record the busiest site.
+3. Choose **Compare sample** and open a pull request. Merge it, then open `observations.csv` in [crab/hello](http://127.0.0.1:8788/crab/hello). You should see `Lagoon,4` on `main`.
 
 ## Publish your first commit
 
-From the same directory, clone with Git and push a README. An empty repository warning is expected on the first clone.
+Choose **Edit the README** on the dashboard. Change the text, enter a commit message and select **Create a new branch**. Name the branch, choose **Propose changes** and open a pull request. Merge it and refresh the repository to see your edit on `main`.
 
-```sh
-git -c protocol.version=2 clone http://127.0.0.1:8788/git/crab/hello.git
-cd hello
-echo 'Hello from Crab Server' > README.md
-git add README.md
-git commit -m "Add a README"
-git push origin HEAD:refs/heads/main
-cd ..
-```
-
-Refresh the repository in the browser. Select `main` and open `README.md`. You should see **Hello from Crab Server** and the commit you just pushed.
+To start your own project, choose **Start with README** and give the repository a name. To explore more examples, open `crab/models` for Git LFS weights or compare the two versions of the illustration in `crab/gallery`.
 
 ## Stop the demo
 
-Run this from the Crab source root. Compose keeps the volumes so your commit is still there the next time you start the stack.
+Stop the default project with the following command. Its volumes retain your repositories and issues. Repeat the launch command to resume.
 
 ```sh
-docker compose --file crates/crab-server/deploy/compose.yaml down
+docker compose -p crab-demo down
 ```
 
-See the [Compose guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md#start-locally-with-docker-compose) for repository management and configuration.
+For fresh samples without deleting your work, open **Playground settings** and run the replay command. See the [Compose guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md#try-a-published-image) for startup help and other local setups.

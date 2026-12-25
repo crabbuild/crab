@@ -28,6 +28,19 @@ url="$origin/git/crab/hello.git"
 api="$origin/api/repos/crab/hello"
 curl -fsS "$origin/crab/hello" | grep -F '<div id="root">' >/dev/null
 repo=$(curl -fsS "$origin/api/repos" | jq -er '.repositories[] | select(.owner=="crab" and .name=="hello") | .id')
+curl -fsS "$origin/-/playground.json" | jq -e '.owner=="crab" and .free_kib > 0'
+survey="$origin/api/repos/crab/datasets"
+rev=$(curl -fsS "$survey/refs" | jq -er .head.oid)
+curl -fsS "$survey/datasets/splits?rev=$rev" | jq -e '.splits[0].files == ["survey.parquet"]'
+curl -fsS "$survey/issues/1" | jq -e '.title=="Compare survey sites"'
+curl -fsS "$survey/pulls/1" | jq -e '.state=="open"'
+git clone --quiet "$origin/git/crab/gallery.git" "$work/gallery"
+git -C "$work/gallery" diff --name-only HEAD~ HEAD | grep -Fx lagoon.svg
+git clone --quiet "$origin/git/crab/models.git" "$work/models"
+git -C "$work/models" lfs pull
+git -C "$work/models" show HEAD:classifier.safetensors | git lfs pointer --check --stdin
+git -C "$work/models" lfs fsck
+test "$(wc -c < "$work/models/classifier.safetensors")" -eq 104
 
 git clone --quiet "$url" "$work/push"
 git -C "$work/push" show origin/sample:observations.csv | grep -Fx 'Lagoon,4'
@@ -51,4 +64,11 @@ git clone --quiet "$url" "$work/clone"
 git -C "$work/clone" lfs pull
 cmp "$work/push/example.bin" "$work/clone/example.bin"
 test "$(git -C "$work/clone" rev-parse HEAD)" = "$(git -C "$work/push" rev-parse HEAD)"
+
+# Replay must create an independent walkthrough, even after edits and a restart.
+"${compose[@]}" exec -T server bash /etc/crab/demo.sh replay | grep -F "Ready. Open $origin/"
+owner=$(curl -fsS "$origin/-/playground.json" | jq -er '.owner | select(startswith("crab-"))')
+curl -fsS "$origin/api/repos/$owner/datasets/pulls/1" | jq -e '.state=="open"'
+test "$(git ls-remote "$url" refs/heads/main | cut -f1)" = "$(git -C "$work/push" rev-parse HEAD)"
+curl -fsS "$api/issues/$issue" | jq -e '.title == "Check persistence"'
 echo "Quickstart with ${CRAB_SERVER_IMAGE:-$source_file} succeeded."

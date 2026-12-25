@@ -47,8 +47,9 @@ From a source checkout, run this instead with Compose 2.30+.
 docker compose up -d --wait
 ```
 
-Open [crab/hello](http://127.0.0.1:8788/crab/hello). Preview
-`observations.csv`, then compare `sample` with `main` to open a pull request.
+Open the [dashboard](http://127.0.0.1:8788/) and choose **Open survey**.
+Run the query to see 20 sightings at Harbour. Follow the walkthrough to
+merge a change in `crab/hello` and create your own repository.
 `docker compose -p crab-demo down` stops the demo and keeps your work.
 
 The [quickstart guide](crates/crab-server/deploy/README.md#try-a-published-image)
