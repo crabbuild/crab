@@ -17,6 +17,7 @@ export interface PullSummary {
   author: DiscussionAuthor;
   base_ref: string;
   head_ref: string;
+  head_repository?: { id: string; owner: string; name: string } | null;
   created_at: number;
   closed_at: number | null;
   merged_at: number | null;
@@ -70,7 +71,6 @@ export interface PullRequest extends PullSummary {
   base_revision?: number | null;
   can_change_base?: boolean;
   head_oid: string;
-  head_repository?: { id: string; owner: string; name: string } | null;
   original_base_oid: string | null;
   original_head_oid: string | null;
   can_manage: boolean;
