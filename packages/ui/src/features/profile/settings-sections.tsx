@@ -387,9 +387,9 @@ interface GitToken {
 }
 
 export function GitAccessSettingsPanel({ session }: { session: Session }) {
-  const catalog = useRequest<{ repositories: Repository[] }>(
-    session.user ? "/api/repos?limit=50" : null,
-  );
+  const catalog = useRequest<{
+    repositories: Pick<Repository, "id" | "owner" | "name">[];
+  }>(session.user ? "/api/repos?limit=50" : null);
   const repositories = catalog.data?.repositories ?? [];
   const [token, setToken] = useState<GitToken>();
   const [selected, setSelected] = useState("");
@@ -401,8 +401,18 @@ export function GitAccessSettingsPanel({ session }: { session: Session }) {
 
   const credentialKey =
     `credential.${window.location.origin}.useHttpPath`.replaceAll("'", "'\\''");
-  const repository = repositories.find(
+  const choice = repositories.find(
     (repo) => `${repo.owner}/${repo.name}` === selected,
+  );
+  // Browse rows omit access and organization. Resolve just the selected
+  // repository and reject a replacement at the same address.
+  const details = useRequest<{ repositories: Repository[] }>(
+    choice
+      ? `/api/repos?${new URLSearchParams({ owner: choice.owner, name: choice.name })}`
+      : null,
+  );
+  const repository = details.data?.repositories.find(
+    (repo) => repo.id === choice?.id,
   );
   const requestedAccess =
     repository?.access === "write" && !repository.archived ? access : "read";
@@ -427,24 +437,38 @@ export function GitAccessSettingsPanel({ session }: { session: Session }) {
     setRevealed(false);
     setMessage(undefined);
     try {
-      const response = await lifetime.fetch("/api/git-token", {
-        method,
-        headers: {
-          "X-CSRF-Token": session.csrf ?? "",
-          "Content-Type": "application/json",
-        },
-        body:
-          method === "POST" && repository
-            ? JSON.stringify({
-                owner: repository.owner,
-                repository: repository.name,
-                access: requestedAccess,
-                ...(canCloseRelatedIssues && closeRelatedIssues
-                  ? { close_related_issues: true }
-                  : {}),
-              })
-            : undefined,
-      });
+      const send = () =>
+        lifetime.fetch("/api/git-token", {
+          method,
+          headers: {
+            "X-CSRF-Token": session.csrf ?? "",
+            "Content-Type": "application/json",
+          },
+          body:
+            method === "POST" && repository
+              ? JSON.stringify({
+                  owner: repository.owner,
+                  repository: repository.name,
+                  access: requestedAccess,
+                  ...(canCloseRelatedIssues && closeRelatedIssues
+                    ? { close_related_issues: true }
+                    : {}),
+                })
+              : undefined,
+        });
+      let response = await send();
+      // A pending sign-in audit rejects issuance before creating a token.
+      // Never replay a transport failure or an uncertain credential write.
+      for (const seconds of [1, 2, 4, 8]) {
+        if (method !== "POST" || response.status !== 503) break;
+        const failure = await lifetime.read(() => response.json());
+        if (failure.error?.code !== "security_audit_pending") break;
+        setMessage("Waiting for the sign-in audit to finish…");
+        await lifetime.read(
+          () => new Promise((resolve) => setTimeout(resolve, seconds * 1000)),
+        );
+        response = await send();
+      }
       if (!response.ok) {
         throw new Error("Could not update Git access. Reload and try again.");
       }
@@ -453,6 +477,7 @@ export function GitAccessSettingsPanel({ session }: { session: Session }) {
           ? ((await lifetime.read(() => response.json())) as GitToken)
           : undefined;
       lifetime.check();
+      setMessage(undefined);
       setToken(issued);
       if (method === "DELETE") {
         setMessage("Tokens from this sign-in have been revoked.");
@@ -552,6 +577,11 @@ export function GitAccessSettingsPanel({ session }: { session: Session }) {
             </div>
           </div>
 
+          {(catalog.error || (choice && !details.loading && !repository)) && (
+            <p role="alert">
+              Could not load repository access. Reload and try again.
+            </p>
+          )}
           {canCloseRelatedIssues && (
             <label className="flex items-center gap-2 text-sm">
               <Checkbox

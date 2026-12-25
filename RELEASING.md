@@ -9,6 +9,14 @@ The CLI and repository HTTP server have separate release workflows.
   published. It pushes `ghcr.io/crabbuild/crab` from the release archives and,
   for prereleases only, an unqualified `ghcr.io/crabbuild/crab-server`
   evaluation image built from the tag. Run it manually with `tag` to retry.
+  Starting with alpha.3, the prerelease workflow also publishes Crab Playground
+  under `ghcr.io/crabbuild/crab-server:playground-<version>` after the server
+  manifest is available. It pins the multi-platform digests and runs the
+  [quickstart](crates/crab-server/deploy/README.md#try-a-published-image)
+  anonymously from an empty directory. Only the newest numbered alpha can
+  advance `:playground` after this check passes. The rolling tag points to
+  the same Compose manifest as `:playground-<version>`. Beta, RC and older
+  alpha rebuilds leave it unchanged. Keep checkout-only mounts out of the package.
 - `.github/workflows/http-server-release.yml` handles `crab-server-v*` tags.
   Qualified server releases are disabled pending [native Cellar qualification](crates/crab-server/CELLAR.md).
   A CLI release does not require a server tag or a server version bump.

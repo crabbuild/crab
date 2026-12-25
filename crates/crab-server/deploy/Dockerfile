@@ -83,6 +83,7 @@ COPY --from=builder /out/crab-server /usr/local/bin/crab-server
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=proxy /usr/bin/caddy /usr/local/bin/caddy
 COPY --chmod=0644 crates/crab-server/deploy/compose.Caddyfile /etc/crab/container.Caddyfile
+COPY --chmod=0644 crates/crab-server/deploy/demo.sh /etc/crab/demo.sh
 COPY --chmod=0755 crates/crab-server/deploy/entrypoint.sh /usr/local/bin/crab-server-entrypoint
 
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
