@@ -1,0 +1,4 @@
+{
+  "baseline": { "correct": 718, "total": 1000, "example_40_25": "shore" },
+  "classifier": { "correct": 950, "total": 1000, "example_40_25": "fiddler" }
+}

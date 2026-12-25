@@ -95,15 +95,21 @@ and use disposable data.
 
 ### Explore the sample repositories
 
-The Playground image builds these fixtures locally. No external datasets,
-cloud account or Git installation are required to browse them.
+Fresh **Blue Planet** samples in a locally built image connect four repositories.
+The original alpha.3 samples have a smaller survey and one model. Rebuilding does
+not modify existing repositories. Use replay to try new materials after upgrading.
 
-| Repository | Try this |
-| --- | --- |
-| [crab/hello](http://127.0.0.1:8788/crab/hello) | Merge the lagoon observation from `sample` into `main`. |
-| [crab/datasets](http://127.0.0.1:8788/crab/datasets/datasets) | Query the six survey rows in Data Studio, answer issue #1 and review the open pull request. |
-| [crab/models](http://127.0.0.1:8788/crab/models) | Inspect a small Safetensors model stored in Git LFS. |
-| [crab/gallery](http://127.0.0.1:8788/crab/gallery) | Compare the sunrise illustration across two commits. |
+| Repository | Investigation | Check your result |
+| --- | --- | --- |
+| [crab/hello](http://127.0.0.1:8788/crab/hello) | Merge `sample`, then compare `second-count`. | Three stations, 23 morning sightings and a disagreement about Lagoon. |
+| [crab/datasets](http://127.0.0.1:8788/crab/datasets/datasets) | Compare CSV with Parquet, then run `queries/quality.sql` in **expedition → train**. | 80 of 8,000 readings lack a temperature. |
+| [crab/models](http://127.0.0.1:8788/crab/models) | Compare the two Git LFS checkpoints and review pull request #1. | The revised rule gets 950 of 1,000 test cases right. |
+| [crab/gallery](http://127.0.0.1:8788/crab/gallery) | Compare `draft-v1` and `main`. Check the chart against the survey. | Harbour leads Reef by two for the full day. |
+
+The browser exercises use bundled synthetic data. To reproduce the scores in
+a clone of **models**, run `git lfs pull` and `python3 evaluate.py`. The evaluator
+reads both weight matrices and checks its predictions against `metrics.json`.
+It uses only the Python standard library.
 
 To repeat the walkthrough, run the following while Playground is running.
 It creates a fresh owner with four new repositories. Previous work stays
@@ -140,7 +146,7 @@ image. Version `2.0.0-alpha.2` predates the dashboard checklist and the
 run `CRAB_SERVER_IMAGE=crab-server:local docker compose up -d --wait`.
 
 To verify Git, Git LFS and persistence with the locally built Playground image, run the following from
-the repository root with Git LFS, curl, jq and uuidgen installed. It uses a
+the repository root with Git LFS, Python 3, curl, jq and uuidgen installed. It uses a
 separate project and deletes only its own test volumes.
 
 ```sh

@@ -90,6 +90,7 @@ COPY --from=proxy /usr/bin/caddy /usr/local/bin/caddy
 COPY --chmod=0644 crates/crab-server/deploy/compose.Caddyfile /etc/crab/container.Caddyfile
 COPY --chmod=0644 crates/crab-server/deploy/demo.sh /etc/crab/demo.sh
 COPY --from=frontend /build/samples/ /etc/crab/samples/
+COPY crates/crab-server/deploy/playground/kit/ /etc/crab/samples/
 COPY packages/ui/src/features/home/lagoon.svg /etc/crab/samples/
 COPY --chmod=0755 crates/crab-server/deploy/entrypoint.sh /usr/local/bin/crab-server-entrypoint
 
