@@ -10,7 +10,6 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { preserveOutsideFocus } from "@/components/ui/use-overlay-state";
 import { type Change, type Repository } from "@/lib/api";
 import { useBrowserPreference } from "@/lib/browser-preference";
 import { type CodeThemes } from "@/lib/code-theme";
@@ -544,11 +543,7 @@ export function ChangeWorkspace({
               <SettingsIcon aria-hidden="true" />
             </Button>
           </PopoverTrigger>
-          <PopoverContent
-            align="end"
-            className="diff-settings-popover w-72"
-            onCloseAutoFocus={preserveOutsideFocus}
-          >
+          <PopoverContent align="end" className="diff-settings-popover w-72">
             <div className="diff-settings-section">
               <span className="diff-settings-label">Diff view</span>
               <ToggleGroup
