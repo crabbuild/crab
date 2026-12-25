@@ -56,9 +56,8 @@ for (const view of ["issues", "pulls"] as const) {
     await page.goto(`/team/project/${view}`);
     const rows = page.locator(".issue-list li");
     await expect(rows).toHaveCount(4);
-    await expect(rows.nth(0)).toContainText(
-      "#1 opened 2 minutes ago by Alice · Draft",
-    );
+    await expect(rows.nth(0)).toContainText("#1 opened 2 minutes ago by Alice");
+    await expect(rows.nth(0)).toContainText("Draft");
     await expect(rows.nth(1)).toContainText(
       "#2 by Alice was closed 10 minutes ago",
     );

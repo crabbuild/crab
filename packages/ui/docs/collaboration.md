@@ -104,11 +104,18 @@ from moderation to the menu or hidden-comment disclosure.
 To stack two pull requests, open the first from `docs` into `main`. Open the
 second from `guide` into `docs`. The second PR now builds on the first.
 
-1. Open **Pull requests**. **Stacked pull requests** groups open PRs on the
-   current results page. Expand or collapse the tree without changing the list.
-2. Select a tree row, or choose **View stack** on an open PR. **Current**
-   marks the PR you are reviewing. Each row shows its source and target.
-3. Follow a child to review the next change, or its parent to review the base.
+1. Open **Pull requests**. When results on this page form a stack,
+   **Tree** groups each parent with its children. **List** restores the
+   original sort order. The browser remembers your choice.
+2. Select the PR count beside a root to collapse or expand that stack.
+   Bulk selection and **J** / **K** navigation follow visible rows.
+3. Press **Enter** on a title to open the PR. In the tree, the number
+   after a target branch opens its parent. **Current** marks the selected
+   PR on the detail page. Choose **View stack** there to reopen the tree.
+
+Check and review badges describe the source commit. To check merge
+requirements, use the eye button to preview one PR. **Files** opens its
+diff directly. Public read-only views omit the merge preview.
 
 The [tree](../src/features/pull-requests/stack-tree.tsx) matches target
 branches to unique local source branches. Forks can be children. Cycles

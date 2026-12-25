@@ -8,7 +8,7 @@ import {
   EmptyDescription,
 } from "@/components/ui/empty";
 import { Link } from "@/components/navigation/link";
-import { PageStacks } from "@/features/pull-requests/stack-tree";
+import { useStackList } from "@/features/pull-requests/stack-list";
 import { Result, RequestWidget } from "@/components/request/result";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
@@ -45,12 +45,18 @@ export function DiscussionResults({
   const page = useRequest<DiscussionPage<DiscussionItem>>(
     endpoint(repo, view, { ...filters, before }),
   );
+  const scope = url.pathname + url.search;
+  const layout = useStackList(
+    page.data?.items ?? [],
+    view === "pulls",
+    repo.id + scope,
+  );
   const bulk = useBulkEdit(
     repo,
     csrf,
-    page.data?.items ?? [],
+    layout.visible,
     page.data?.repository_id,
-    url.pathname + url.search,
+    scope,
     () => {
       if (before) navigate(href(filters));
       else page.retry();
@@ -61,7 +67,10 @@ export function DiscussionResults({
     selectable || bulk.selected.length ? (
       <BulkCheckbox
         bulk={bulk}
-        count={page.data?.items.length ?? 0}
+        count={layout.visible.length}
+        filtered={
+          layout.tree && layout.visible.length !== page.data?.items.length
+        }
         disabled={!selectable || page.loading}
         loading={page.loading}
       />
@@ -109,18 +118,30 @@ export function DiscussionResults({
           <Result state={{ ...page, timing: undefined }}>
             {(data) => (
               <>
-                {view === "pulls" && (
-                  <PageStacks
-                    repo={repo}
-                    pulls={data.items.filter((item) => item.kind === "pull")}
-                  />
+                {layout.toolbar && (
+                  <div inert={!!bulk.selected.length}>{layout.toolbar}</div>
                 )}
                 {data.items.length ? (
-                  <ul className="issue-list" data-density={density}>
-                    {data.items.map((item) => (
+                  <ul
+                    ref={layout.list}
+                    className="issue-list"
+                    data-density={density}
+                    data-pulls={view === "pulls" || undefined}
+                    aria-label={
+                      layout.tree ? "Stacked pull requests" : undefined
+                    }
+                  >
+                    {layout.visible.map((item) => (
                       <DiscussionRow
                         key={`${item.kind}:${item.number}`}
                         item={item}
+                        stack={
+                          layout.tree
+                            ? layout.positions.get(item.number)
+                            : undefined
+                        }
+                        selecting={!!bulk.selected.length}
+                        pullList={view === "pulls"}
                         repo={repo}
                         selection={
                           selectable || bulk.selected.length

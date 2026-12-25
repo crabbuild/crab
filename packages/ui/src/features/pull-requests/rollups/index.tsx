@@ -11,7 +11,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Link } from "@/components/navigation/link";
-import { cn } from "@/lib/utils";
+import { Badge } from "@/components/ui/badge";
 import { repoHref } from "@/lib/repository-route";
 import type { Repository } from "@/lib/api";
 
@@ -83,19 +83,22 @@ export function PullRollups({
               className="inline-flex items-center gap-1"
               aria-label={`${passed} of ${total} checks completed without failure on pull request #${rollup.number}`}
             >
-              <Icon
-                size={14}
-                className={cn(
+              <Badge
+                variant={
                   checks.failed
-                    ? "text-destructive"
+                    ? "destructive"
                     : checks.pending
-                      ? "text-(--warning)"
-                      : "text-(--success)",
-                )}
-              />
-              <span className="underline decoration-dotted underline-offset-2">
-                {passed}/{total}
-              </span>
+                      ? "warning"
+                      : "success"
+                }
+              >
+                <Icon size={14} />
+                {checks.failed
+                  ? `${checks.failed} failed`
+                  : checks.pending
+                    ? `${checks.pending} pending`
+                    : `${passed}/${total} checks`}
+              </Badge>
             </Link>
           </TooltipTrigger>
           <TooltipContent>{details}</TooltipContent>
@@ -109,8 +112,20 @@ export function PullRollups({
               className="inline-flex items-center gap-1"
               aria-label={`${reviewLabel} on pull request #${rollup.number}`}
             >
-              <GitPullRequestIcon size={14} />
-              {reviewLabel}
+              <Badge
+                variant={
+                  reviews.changes_requested
+                    ? "destructive"
+                    : reviews.requested
+                      ? "info"
+                      : reviews.approved
+                        ? "success"
+                        : "secondary"
+                }
+              >
+                <GitPullRequestIcon size={14} />
+                {reviewLabel}
+              </Badge>
             </Link>
           </TooltipTrigger>
           <TooltipContent>{reviewDetails}</TooltipContent>

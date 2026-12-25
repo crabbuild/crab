@@ -16,9 +16,9 @@ type Pull = Pick<
   rollup?: PullListItem["rollup"];
 };
 
-export interface StackNode {
-  pull: Pull;
-  children: StackNode[];
+export interface StackNode<T extends Pull = Pull> {
+  pull: T;
+  children: StackNode<T>[];
 }
 
 // A fork can target a local branch, but its own branch cannot be a local
@@ -29,9 +29,9 @@ export function localHead(pull: Pull) {
   return pull.head_repository || missing ? "" : pull.head_ref;
 }
 
-export function stacks(pulls: Pull[]) {
-  const nodes: StackNode[] = [];
-  const heads = new Map<string, StackNode | null>();
+export function stacks<T extends Pull>(pulls: T[]) {
+  const nodes: StackNode<T>[] = [];
+  const heads = new Map<string, StackNode<T> | null>();
   for (const pull of pulls) {
     if (pull.state !== "open" || !pull.head_ref) continue;
     const node = { pull, children: [] };
@@ -41,7 +41,7 @@ export function stacks(pulls: Pull[]) {
     // Leave that edge out rather than guessing which PR is the parent.
     if (head) heads.set(head, heads.has(head) ? null : node);
   }
-  const roots: StackNode[] = [];
+  const roots: StackNode<T>[] = [];
   // Keep siblings in the same order across list sorts and entry points.
   nodes.sort((a, b) => a.pull.number - b.pull.number);
   for (const node of nodes) {

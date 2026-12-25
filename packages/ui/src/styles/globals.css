@@ -3004,6 +3004,7 @@ html:has(.change-workspace-full) {
   font-variant-numeric: tabular-nums;
 }
 .pull-overview-card {
+  container: pull-overview / inline-size;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--background);
@@ -3083,6 +3084,18 @@ html:has(.change-workspace-full) {
 }
 .pull-overview-metric:last-child {
   border-right: 0;
+}
+@container pull-overview (max-width: 40rem) {
+  .pull-overview-metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pull-overview-metric {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .pull-overview-metric:last-child {
+    border-bottom: 0;
+  }
 }
 .pull-overview-metric:hover {
   background: color-mix(in srgb, var(--muted) 55%, transparent);
@@ -3634,16 +3647,6 @@ html:has(.change-workspace-full) {
   .pull-detail-wide .pull-context-bar {
     padding-inline: var(--page-gutter);
   }
-  .pull-overview-metrics {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .pull-overview-metric {
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
-  .pull-overview-metric:last-child {
-    border-bottom: 0;
-  }
   .pull-commit-actions .oid {
     display: none;
   }
@@ -4190,10 +4193,128 @@ body:has([data-discussion-filter]) {
 }
 .issue-list li {
   --discussion-title-line: 1.5rem;
+  --row-gap: --spacing(3);
+  --row-y: --spacing(4.5);
+  --indent: --spacing(8);
   display: flex;
-  gap: --spacing(3);
-  padding: --spacing(4.5) --spacing(5);
+  gap: var(--row-gap);
+  padding: var(--row-y) --spacing(5);
   border-bottom: 1px solid var(--border);
+}
+.discussion-row-main,
+.discussion-details {
+  display: contents;
+}
+.issue-list[data-pulls] li {
+  align-items: flex-start;
+}
+.issue-list[data-pulls] .discussion-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: --spacing(2.5);
+  min-width: 0;
+}
+.issue-list[data-pulls] .pull-branches {
+  min-width: 0;
+}
+.pull-row-rollups {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  align-self: center;
+  gap: --spacing(2);
+  max-width: 32%;
+  font-size: var(--text-xs);
+}
+.pull-row-rollups:empty {
+  display: none;
+}
+.pull-row-actions {
+  display: flex;
+  align-self: center;
+  gap: --spacing(1);
+}
+.issue-list[data-pulls] li:has(.issue-link:focus-visible) {
+  background: color-mix(in srgb, var(--info) 6%, transparent);
+  box-shadow: inset 3px 0 var(--info);
+}
+.pull-tree-lines {
+  position: relative;
+  display: flex;
+  align-self: stretch;
+  flex-shrink: 0;
+  margin-block: calc(-1 * var(--row-y)) calc(-1 * var(--row-y) - 1px);
+  margin-inline-end: calc(-1 * var(--row-gap));
+  pointer-events: none;
+  --joint: calc(var(--row-y) + var(--discussion-title-line) / 2);
+}
+.pull-tree-lines > span {
+  position: relative;
+  width: var(--indent);
+}
+.pull-tree-lines > [data-more]::before,
+.pull-tree-lines > :last-child::after,
+.pull-tree-lines[data-children]::after {
+  content: "";
+  border-inline-start: 1px solid var(--input);
+}
+.pull-tree-lines > [data-more]::before,
+.pull-tree-lines > :last-child::after {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: --spacing(2);
+}
+.pull-tree-lines > :last-child::after {
+  height: var(--joint);
+  width: calc(var(--indent) - --spacing(3));
+  border-bottom: 1px solid var(--input);
+  border-end-start-radius: var(--radius-md);
+}
+.pull-tree-lines[data-children]::after {
+  position: absolute;
+  inset-inline-start: calc(100% + --spacing(2));
+  top: calc(var(--joint) + --spacing(3));
+  bottom: 0;
+}
+
+@container discussion-list (max-width: 40rem) {
+  .issue-list[data-pulls] li {
+    --indent: --spacing(5);
+  }
+  .issue-list[data-pulls] .discussion-row-main {
+    display: block;
+    flex: 1;
+    min-width: 0;
+  }
+  .pull-row-rollups {
+    justify-content: flex-start;
+    max-width: 100%;
+    margin-top: --spacing(1.5);
+  }
+  .pull-row-actions {
+    align-self: flex-start;
+    flex-direction: column-reverse;
+  }
+  .pull-row-actions a {
+    width: --spacing(7);
+    padding: 0;
+  }
+  .pull-row-actions a span {
+    display: none;
+  }
+}
+@container discussion-list (min-width: 44rem) {
+  .issue-list[data-pulls][data-density="compact"] .discussion-details {
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    align-items: center;
+    overflow: hidden;
+  }
+  .issue-list[data-density="compact"] .pull-tree-lines {
+    --joint: 50%;
+  }
 }
 .discussion-row-content {
   flex: 1;
@@ -4246,8 +4367,9 @@ body:has([data-discussion-filter]) {
 }
 .issue-list[data-density="default"] li {
   --discussion-title-line: 1.25rem;
-  padding: --spacing(2.5) --spacing(4);
-  gap: --spacing(2.5);
+  --row-gap: --spacing(2.5);
+  --row-y: --spacing(2.5);
+  padding-inline: --spacing(4);
 }
 .issue-list[data-density="default"] .discussion-row-title {
   font-size: var(--text-sm);
@@ -4257,8 +4379,9 @@ body:has([data-discussion-filter]) {
 }
 .issue-list[data-density="compact"] li {
   --discussion-title-line: 1.25rem;
-  padding: --spacing(2) --spacing(3);
-  gap: --spacing(2);
+  --row-y: --spacing(2);
+  --row-gap: --spacing(2);
+  padding-inline: --spacing(3);
 }
 .issue-list[data-density="compact"] .discussion-row-title {
   font-size: var(--text-sm);
@@ -4290,17 +4413,19 @@ body:has([data-discussion-filter]) {
 }
 @container discussion-list (max-width: 40rem) {
   .issue-list[data-density="comfortable"] li {
-    padding: --spacing(3.5);
+    --row-y: --spacing(3.5);
+    padding-inline: --spacing(3.5);
   }
   .issue-list[data-density="default"] li {
-    padding: --spacing(2.5) --spacing(3);
-    gap: --spacing(2);
+    --row-gap: --spacing(2);
+    padding-inline: --spacing(3);
   }
 }
 @container discussion-list (min-width: 44rem) {
   .issue-list[data-density="compact"] li {
+    --row-y: --spacing(1.5);
     align-items: center;
-    padding: --spacing(1.5) --spacing(4);
+    padding-inline: --spacing(4);
   }
   .issue-list[data-density="compact"] .discussion-row-checkbox,
   .issue-list[data-density="compact"] .discussion-row-status {

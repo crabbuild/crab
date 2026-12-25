@@ -1,5 +1,11 @@
 import { PullRollups } from "@/features/pull-requests/rollups";
-import { CircleSlashIcon } from "lucide-react";
+import {
+  StackToggle,
+  type StackPosition,
+} from "@/features/pull-requests/stack-list";
+import { PullRowActions } from "@/features/pull-requests/row-actions";
+import { Badge } from "@/components/ui/badge";
+import { ArrowRight, CircleSlashIcon } from "lucide-react";
 import { IssueClosedIcon, IssueOpenedIcon } from "@primer/octicons-react";
 import { Link } from "@/components/navigation/link";
 import { LabelBadges } from "@/features/labels/selection";
@@ -26,7 +32,13 @@ export function DiscussionRow({
   item,
   repo,
   selection,
+  stack,
+  selecting,
+  pullList,
 }: {
+  stack?: StackPosition;
+  selecting?: boolean;
+  pullList?: boolean;
   item: DiscussionItem;
   repo: Repository;
   selection?: {
@@ -49,10 +61,15 @@ export function DiscussionRow({
         : item.state_reason === "not_planned"
           ? CircleSlashIcon
           : IssueClosedIcon;
+  const pull = pullList && item.kind === "pull" ? item : undefined;
   const href = repoHref(
     repo,
     item.kind === "pull"
-      ? { view: "pulls", pull: String(item.number) }
+      ? {
+          view: "pulls",
+          pull: String(item.number),
+          stack: stack ? "1" : undefined,
+        }
       : { view: "issues", issue: String(item.number) },
   );
   return (
@@ -72,6 +89,17 @@ export function DiscussionRow({
           }}
         />
       )}
+      {stack && (
+        <span
+          className="pull-tree-lines"
+          data-children={stack.expanded || undefined}
+          aria-hidden="true"
+        >
+          {stack.lines.map((more, index) => (
+            <span key={index} data-more={more || undefined} />
+          ))}
+        </span>
+      )}
       <span
         className={`discussion-row-status ${item.kind === "pull" ? "pull" : "issue"}-status-icon ${status}`}
         role="img"
@@ -79,59 +107,105 @@ export function DiscussionRow({
       >
         <Icon />
       </span>
-      <div className="discussion-row-content">
-        <div className="discussion-row-title">
-          <Link className="issue-link" href={href} title={item.title}>
-            {item.title}
-          </Link>
-          {item.kind === "issue" && item.blocked && (
-            <span className="ms-2 inline-flex">
-              <BlockedBadge />
-            </span>
-          )}
-          {item.kind === "issue" && item.issue_type && (
-            <span className="ms-2 inline-flex max-w-full">
-              <IssueTypeBadge type={item.issue_type} />
-            </span>
-          )}
-          <LabelBadges labels={item.labels} />
-        </div>
-        <p className="discussion-row-meta muted">
-          {item.state === "open" ? (
-            <>
-              #{item.number} opened <RelativeTime value={item.created_at} /> by{" "}
-              <Author author={item.author} />
-            </>
-          ) : (
-            <>
-              #{item.number} by <Author author={item.author} /> was{" "}
-              {item.state === "merged" ? "merged" : "closed"}{" "}
-              <RelativeTime
-                value={
-                  item.kind === "pull" && item.state === "merged"
-                    ? item.merged_at
-                    : item.closed_at
-                }
+      <div className="discussion-row-main">
+        <div className="discussion-row-content">
+          <div className="discussion-row-title">
+            <Link className="issue-link" href={href} title={item.title}>
+              {item.title}
+            </Link>
+            {stack?.size && (
+              <StackToggle
+                position={stack}
+                number={item.number}
+                disabled={!!selecting}
               />
-            </>
-          )}
-          {item.kind === "pull" && item.draft && " · Draft"}
-          {item.kind === "pull" && item.rollup && (
-            <span className="ml-2 inline-flex flex-wrap items-center gap-2">
-              <PullRollups repo={repo} rollup={item.rollup} />
-            </span>
-          )}
-        </p>
-        {item.kind === "pull" && item.head_ref && (
-          <p className="pull-branches muted">
-            <code>{branch(item.head_ref)}</code>
-            <span>into</span>
-            <code>{branch(item.base_ref)}</code>
-          </p>
+            )}
+            {pull?.draft && (
+              <Badge className="ms-2 align-middle" variant="secondary">
+                Draft
+              </Badge>
+            )}
+            {item.kind === "issue" && item.blocked && (
+              <span className="ms-2 inline-flex">
+                <BlockedBadge />
+              </span>
+            )}
+            {item.kind === "issue" && item.issue_type && (
+              <span className="ms-2 inline-flex max-w-full">
+                <IssueTypeBadge type={item.issue_type} />
+              </span>
+            )}
+            <LabelBadges labels={item.labels} />
+          </div>
+          <div className="discussion-details">
+            <p className="discussion-row-meta muted">
+              {item.state === "open" ? (
+                <>
+                  #{item.number} opened <RelativeTime value={item.created_at} />{" "}
+                  by <Author author={item.author} />
+                </>
+              ) : (
+                <>
+                  #{item.number} by <Author author={item.author} /> was{" "}
+                  {item.state === "merged" ? "merged" : "closed"}{" "}
+                  <RelativeTime
+                    value={
+                      item.kind === "pull" && item.state === "merged"
+                        ? item.merged_at
+                        : item.closed_at
+                    }
+                  />
+                </>
+              )}
+              {item.kind === "pull" && !pull && item.draft && " · Draft"}
+              {!pull && item.kind === "pull" && item.rollup && (
+                <span className="ml-2 inline-flex flex-wrap items-center gap-2">
+                  <PullRollups repo={repo} rollup={item.rollup} />
+                </span>
+              )}
+            </p>
+            {item.kind === "pull" && item.head_ref && (
+              <p className="pull-branches muted">
+                <code>
+                  {item.head_repository &&
+                    `${item.head_repository.owner}/${item.head_repository.name}:`}
+                  {branch(item.head_ref)}
+                </code>
+                {pull ? (
+                  <>
+                    <ArrowRight className="size-3" aria-hidden="true" />
+                    <span className="sr-only">into</span>
+                  </>
+                ) : (
+                  <span>into</span>
+                )}
+                <code>{branch(item.base_ref)}</code>
+                {stack?.parent && (
+                  <Link
+                    className="text-muted-foreground hover:underline"
+                    aria-label={`Parent pull request #${stack.parent}`}
+                    href={repoHref(repo, {
+                      view: "pulls",
+                      pull: String(stack.parent),
+                      stack: "1",
+                    })}
+                  >
+                    #{stack.parent}
+                  </Link>
+                )}
+              </p>
+            )}
+          </div>
+        </div>
+        {pull?.rollup && (
+          <span className="pull-row-rollups">
+            <PullRollups repo={repo} rollup={pull.rollup} />
+          </span>
         )}
       </div>
       <AssigneeAvatars assignees={item.assignees} />
       <DiscussionCommentCount count={item.comment_count} href={href} />
+      {pull?.head_ref && <PullRowActions repo={repo} number={pull.number} />}
     </li>
   );
 }

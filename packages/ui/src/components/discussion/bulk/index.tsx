@@ -204,11 +204,13 @@ type Controller = ReturnType<typeof useBulkEdit>;
 export function BulkCheckbox({
   bulk,
   count,
+  filtered,
   disabled,
   loading,
 }: {
   bulk: Controller;
   count: number;
+  filtered: boolean;
   disabled: boolean;
   loading: boolean;
 }) {
@@ -217,7 +219,11 @@ export function BulkCheckbox({
     <Checkbox
       ref={focus}
       className="mx-1"
-      aria-label="Select all items on this page"
+      aria-label={
+        filtered
+          ? "Select all visible pull requests"
+          : "Select all items on this page"
+      }
       disabled={disabled || bulk.locked || bulk.identityChanged || !count}
       checked={
         bulk.selected.length

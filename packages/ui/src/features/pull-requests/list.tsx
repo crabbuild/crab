@@ -48,7 +48,6 @@ export function PullList({
           )}
         </div>
       </div>
-      <p className="muted">Review and discuss changes between branches.</p>
       <DiscussionSearch
         repo={repo}
         label="Search pulls"
