@@ -10,10 +10,6 @@ pub(super) fn validate_input(input: &ChangeInput) -> Result<FileEdit, Error> {
         return Err(Error::Input("File content must be 900 KiB or smaller"));
     }
     validate_message(input.message())?;
-    parse_oid(
-        input.expected_head(),
-        "Expected head must be a full SHA-1 commit ID",
-    )?;
     Ok(FileEdit {
         path,
         track_lfs: false,

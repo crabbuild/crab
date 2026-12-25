@@ -1,5 +1,5 @@
 import { maxFiles, maxInlineBytes, maxInlineTotal } from "./upload";
-import { parseFileDraft, type FileDraftCheckpoint } from "./draft";
+import { UNBORN_HEAD, parseFileDraft, type FileDraftCheckpoint } from "./draft";
 import type { Repository } from "@/lib/api";
 import { submissionJournal } from "@/lib/submission-journal";
 
@@ -81,7 +81,8 @@ function metadata(v: Record<string, unknown>) {
     uuid(v.request_id) &&
     typeof v.branch === "string" &&
     v.branch.startsWith("refs/heads/") &&
-    oid(v.expected_head) &&
+    (oid(v.expected_head) ||
+      (v.expected_head === UNBORN_HEAD && v.new_branch === undefined)) &&
     (v.new_branch === undefined ||
       (typeof v.new_branch === "string" && !!v.new_branch)) &&
     typeof v.message === "string"
@@ -132,7 +133,10 @@ export const fileJournal = submissionJournal<FileIntent>(
       !repo.name ||
       !keys(repo, ["id", "owner", "name"]) ||
       !object(body) ||
-      !metadata(body)
+      !metadata(body) ||
+      (body.expected_head === UNBORN_HEAD &&
+        value.kind !== "upload" &&
+        !(value.kind === "text" && value.method === "POST"))
     )
       throw invalid();
     const common = [

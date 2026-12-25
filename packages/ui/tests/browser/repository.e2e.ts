@@ -8917,6 +8917,36 @@ test("issues follow the GitHub list hierarchy in both themes and on mobile", asy
   }
 });
 
+test("an empty repository allows the first branch before pull request protection applies", async ({
+  page,
+}) => {
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/refs",
+    (route) =>
+      route.fulfill({
+        json: {
+          head: null,
+          unborn_head: "refs/heads/main",
+          refs: [],
+          generation: 1,
+        },
+      }),
+  );
+  await page.goto("/team/project/new/main?scenario=protected");
+  await expect(page.getByLabel("File name")).toHaveValue("README.md");
+  await page.getByRole("button", { name: "Commit changes…" }).click();
+  await expect(page.getByText("First commit on main")).toBeVisible();
+  await expect(page.getByLabel("New branch name")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Commit changes", exact: true }),
+  ).toBeVisible();
+  await page.goto("/team/project/upload/main?scenario=protected");
+  await expect(page.getByText("First commit on main")).toBeVisible();
+  await expect(page.getByLabel("New branch name")).toHaveCount(0);
+  await page.goto("/team/project/new/other");
+  await expect(page.getByLabel("File content")).toHaveCount(0);
+});
+
 test("tag-only repositories browse files without inventing a default branch", async ({
   page,
 }) => {

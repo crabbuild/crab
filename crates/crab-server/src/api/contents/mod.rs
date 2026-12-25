@@ -582,10 +582,19 @@ async fn change(
     validate_branch(input.branch())?;
     validate_message(input.message())?;
     let publication_branch = publication_branch(input.branch(), input.new_branch())?;
-    let expected = parse_oid(
-        input.expected_head(),
-        "Expected head must be a full SHA-1 commit ID",
-    )?;
+    // Git's null old ID explicitly requests creation. Missing or malformed
+    // expectations must never silently turn an edit into a first commit.
+    let expected = if input.expected_head() == "0000000000000000000000000000000000000000"
+        && matches!(input, ChangeInput::Create(_) | ChangeInput::Upload(_))
+        && input.new_branch().is_none()
+    {
+        None
+    } else {
+        Some(parse_oid(
+            input.expected_head(),
+            "Expected head must be a full SHA-1 commit ID",
+        )?)
+    };
     let (path, upload) = match &input {
         ChangeInput::Upload(i) => (None, Some(validate_upload(&i.files, &repo.store)?)),
         _ => (Some(validate_input(&input)?), None),
@@ -619,7 +628,7 @@ async fn change(
             &serde_json::to_vec(&(
                 input.kind(),
                 input.branch(),
-                expected.to_string(),
+                input.expected_head().to_ascii_lowercase(),
                 &publication_branch,
                 input.expected_blob().map(|s| s.to_ascii_lowercase()),
                 path.as_ref().map(|_| input.path_hex().to_ascii_lowercase()),
@@ -678,13 +687,12 @@ async fn change(
     }
     let cancel = server.cancellation.child_token();
     let repository = repo.open_current(&server, server.options, &cancel).await?;
-    let head = repository
-        .refs()
-        .entries
-        .iter()
-        .find(|r| r.name == input.branch())
-        .map(|r| r.target);
-    if head != Some(expected) {
+    let refs = repository.refs();
+    let matches_head = match expected {
+        Some(oid) => refs.find(input.branch()).is_some_and(|r| r.target == oid),
+        None => refs.is_empty() && refs.unborn_head.as_deref() == Some(input.branch()),
+    };
+    if !matches_head {
         return Err(if record.intended.is_some() {
             Error::Uncertain(None)
         } else {
@@ -736,9 +744,10 @@ async fn change(
         BuildOutcome::Unchanged => return Err(Error::Unchanged),
         BuildOutcome::NotDirectory => return Err(Error::NotDirectory),
     };
+    let old = expected.filter(|_| publication_branch == input.branch());
     let intended = commands::Intended {
         reference: publication_branch.clone(),
-        old: (publication_branch == input.branch()).then(|| expected.to_string()),
+        old: old.map(|oid| oid.to_string()),
         new: built.oid.to_string(),
         plan_id: record.binding.plan().map_err(app::Error::Cell)?,
     };
@@ -777,11 +786,11 @@ async fn change(
         (owner, name),
         crab_git::receive_plan::RefUpdate {
             name: frozen.reference.clone(),
-            old: (publication_branch == input.branch()).then_some(expected),
+            old,
             new: Some(built.oid),
         },
         built.objects,
-        visibility_base(input.branch(), &publication_branch, expected),
+        expected.and_then(|oid| visibility_base(input.branch(), &publication_branch, oid)),
         receive::FilePublication {
             binding: record.binding.clone(),
             intended: frozen.clone(),

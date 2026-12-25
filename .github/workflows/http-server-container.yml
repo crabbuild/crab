@@ -817,6 +817,14 @@ jobs:
           trap '"${demo[@]}" down --volumes; "${users[@]}" down --volumes' EXIT
           "${demo[@]}" up -d --wait --wait-timeout 240
           node packages/ui/scripts/smoke-local-demo.mjs
+          node packages/ui/scripts/smoke-empty-repository.mjs
+          for name in first-readme first-upload; do
+            git clone --quiet "http://127.0.0.1:8788/git/local/$name.git" "$RUNNER_TEMP/$name"
+            test "$(git -C "$RUNNER_TEMP/$name" rev-list --count HEAD)" = 1
+          done
+          grep -Fx '# Written in Crab' "$RUNNER_TEMP/first-readme/README.md"
+          grep -Fx 'one' "$RUNNER_TEMP/first-upload/one.txt"
+          grep -Fx 'two' "$RUNNER_TEMP/first-upload/two.txt"
           git clone --quiet http://127.0.0.1:8788/git/crab/hello.git "$RUNNER_TEMP/merged-demo"
           grep -Fx 'Lagoon,4' "$RUNNER_TEMP/merged-demo/observations.csv"
           "${demo[@]}" down
