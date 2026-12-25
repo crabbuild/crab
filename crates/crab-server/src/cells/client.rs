@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::{
     Address, Error, Result,
     application::{self, Mutation, MutationIdentity, Read},
+    catalog::transaction::ReadView,
     loaded::{Publications, Publishing},
     recent::Recent,
     timing::{self, CommandTiming},
@@ -363,11 +364,26 @@ impl CellClient {
             );
             result
         });
-        if is_mutation || minimum.is_some() || !Recent::applies() {
+        if is_mutation || minimum.is_some() {
             return send.await;
         }
-        let ask = async { Ok(send.await?.0) };
-        let reply = self.recent.answer(bytes.clone(), ask).await?;
+        let reply = if Recent::applies() {
+            self.recent
+                .answer(bytes.clone(), async { Ok(send.await?.0) })
+                .await?
+        } else if let Address::Catalog(partition) = target
+            && operation == ReadView::ID
+        {
+            // Queue time counts against the original request deadline.
+            let read = self
+                .recent
+                .catalog_view(partition, async { Ok(send.await?.0) });
+            tokio::time::timeout(budget, read)
+                .await
+                .map_err(Error::sdk)??
+        } else {
+            return send.await;
+        };
         Ok((reply, CommandTiming::default()))
     }
 
@@ -392,7 +408,10 @@ impl CellClient {
                 let timing = CommandTiming::read(start, response.headers()).unwrap_or_default();
                 let status = response.status();
                 let headers = response.headers();
-                let overloaded = headers.contains_key("x-cellar-overload");
+                let overload = headers.get("x-cellar-overload");
+                let overloaded = overload.is_some();
+                let refused = status == StatusCode::SERVICE_UNAVAILABLE
+                    && overload.is_some_and(|value| value == "cell");
                 let retry_after = headers.contains_key(axum::http::header::RETRY_AFTER);
                 let bytes = axum::body::to_bytes(Body::new(response.into_body()), 2 * 1024 * 1024)
                     .await
@@ -431,26 +450,23 @@ impl CellClient {
                 {
                     return result;
                 }
-                match (is_mutation, snapshot) {
-                    // The atomic receipt protects a mutation whose reply was lost.
-                    (true, _) => {}
-                    // Let a recovering owner settle. A 500 comes from work that
-                    // Cellar does before the handler: a checkpoint can hold the
-                    // database lock then. Explicit admission refusals must reach
-                    // the caller without adding load to a saturated node.
-                    (_, true)
-                        if matches!(
-                            status,
-                            StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR
-                        ) && !overloaded
-                            && !retry_after =>
-                    {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        if self.ingress.is_closed() {
-                            return result;
-                        }
+                // Cellar refuses a full Cell before dispatch. Respect its one-second
+                // Retry-After. Actions snapshots keep their narrower retry policy.
+                let recovering = snapshot
+                    && matches!(
+                        status,
+                        StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR
+                    )
+                    && !overloaded
+                    && !retry_after;
+                if recovering || (refused && !snapshot) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if self.ingress.is_closed() {
+                        return result;
                     }
-                    _ => return result,
+                } else if !is_mutation {
+                    // Only a mutation has a receipt for an ambiguous failure.
+                    return result;
                 }
                 first = false;
             }

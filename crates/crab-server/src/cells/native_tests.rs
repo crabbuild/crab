@@ -6,6 +6,72 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_lookups_can_overlap_64_outstanding_repository_calls() {
+    use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output, Registry};
+    use tokio::sync::Barrier;
+
+    struct BusyRepository {
+        inner: Arc<dyn Cell>,
+        entered: Barrier,
+    }
+
+    impl Cell for BusyRepository {
+        fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
+            Box::pin(async move {
+                // Keep the first 64 slots occupied until the next proof reaches
+                // the same Cell, independently of disk and scheduler speed.
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.entered.wait())
+                    .await?;
+                self.inner.clone().invoke(context, event).await
+            })
+        }
+    }
+
+    let owner = application::OwnerNode {
+        name: "one".into(),
+        advertise: "localhost".into(),
+        generation: "one".into(),
+    };
+    let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
+    let host = application::RepositoryHost {
+        publications: Default::default(),
+        executor: None,
+        local: application::LocalOwner::new(owner.clone()),
+        source_work,
+    };
+    let cells = application::compiled(Some(Arc::new(host))).unwrap();
+    let worker = cells.clone();
+    let mut registry = Registry::new(move |context, event| worker.clone().invoke(context, event));
+    for &(_, class) in runtime::CELL_BINDINGS {
+        let cells = cells.clone();
+        registry = registry
+            .cell(class, move |context, identity| {
+                let inner = cells.create_cell(context, identity)?;
+                Ok(Arc::new(BusyRepository {
+                    inner,
+                    entered: Barrier::new(65),
+                }))
+            })
+            .unwrap();
+    }
+    let local = tempfile::TempDir::new().unwrap();
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let started = runtime::test_node_with_application(
+        local.path(),
+        public.local_addr().unwrap(),
+        Arc::new(registry),
+    )
+    .await;
+    let repository = Uuid::now_v7();
+    let calls = (0..65).map(|_| started.client.repository_owner(repository));
+    let proofs = futures_util::future::join_all(calls).await;
+    stop(started.node).await;
+    for proof in proofs {
+        assert_eq!(proof.unwrap().node, owner);
+    }
+}
+
 fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Application> {
     let application = application::compiled(None).unwrap();
     let cells = application.clone();

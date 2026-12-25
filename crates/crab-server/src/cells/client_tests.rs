@@ -1,62 +1,252 @@
 use super::*;
 use crate::cells::repository::{GetIssue, actions::Lookup};
+use axum::http::Response;
+use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::time::Instant;
 
-struct Refusal {
-    status: StatusCode,
-    header: Option<&'static str>,
+#[derive(Default)]
+struct Script {
+    replies: Mutex<std::collections::VecDeque<IngressResponse>>,
+    bodies: Arc<Mutex<Vec<Bytes>>>,
     closed: AtomicBool,
-    calls: AtomicUsize,
 }
 
-impl Ingress for Refusal {
+impl Ingress for Script {
     fn close_admission(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        self.closed.store(true, Ordering::Release);
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        self.closed.load(Ordering::Acquire)
     }
 
-    fn call(&self, _: Request<Body>) -> Pin<Box<dyn Future<Output = IngressResponse> + Send>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let body = Full::new(bytes::Bytes::new())
-            .map_err(|never| match never {})
-            .boxed_unsync();
-        let mut response = IngressResponse::new(body);
-        *response.status_mut() = self.status;
-        if let Some(header) = self.header {
-            response.headers_mut().insert(header, "1".parse().unwrap());
-        }
-        Box::pin(std::future::ready(response))
+    fn call(
+        &self,
+        request: Request<Body>,
+    ) -> Pin<Box<dyn Future<Output = IngressResponse> + Send>> {
+        let bodies = self.bodies.clone();
+        let response = self.replies.lock().unwrap().pop_front().unwrap();
+        Box::pin(async move {
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            bodies.lock().unwrap().push(body);
+            response
+        })
     }
 }
 
-fn refusing(status: StatusCode, header: Option<&'static str>) -> (CellClient, Arc<Refusal>) {
-    let ingress = Arc::new(Refusal {
-        status,
-        header,
-        closed: AtomicBool::new(false),
-        calls: AtomicUsize::new(0),
-    });
-    (
-        CellClient {
-            ingress: ingress.clone(),
-            publications: Arc::default(),
-            sent: Arc::default(),
-            recent: Arc::default(),
-            owner: application::LocalOwner::new(application::OwnerNode {
-                name: "test".into(),
-                advertise: "localhost".into(),
-                generation: "1".into(),
-            }),
-        },
-        ingress,
-    )
+fn reply(status: StatusCode, marker: Option<&str>) -> IngressResponse {
+    let mut response = Response::builder().status(status);
+    if let Some(marker) = marker {
+        response = response
+            .header("x-cellar-overload", marker)
+            .header("retry-after", "1");
+    }
+    let body = Bytes::from_static(br#"{"revision":1,"rejected":false,"output":null}"#);
+    response
+        .body(
+            Full::new(body)
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .unwrap()
 }
 
-#[tokio::test]
+fn fixture(replies: Vec<IngressResponse>) -> (CellClient, Arc<Script>) {
+    let script = Arc::new(Script::default());
+    *script.replies.lock().unwrap() = replies.into();
+    let client = CellClient {
+        ingress: script.clone(),
+        publications: Arc::default(),
+        owner: application::LocalOwner::new(application::OwnerNode {
+            name: "one".into(),
+            advertise: "localhost".into(),
+            generation: "one".into(),
+        }),
+        recent: Arc::default(),
+        sent: Arc::default(),
+    };
+    (client, script)
+}
+
+fn refused() -> IngressResponse {
+    reply(StatusCode::SERVICE_UNAVAILABLE, Some("cell"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_readers_share_only_the_next_undispatched_view() {
+    use crate::cells::catalog::Partition;
+    let (client, script) = fixture((0..6).map(|_| reply(StatusCode::OK, None)).collect());
+    let partition = Partition::Rows(1);
+    let target = Address::Catalog(partition);
+    let read = |target, minimum| {
+        client.call(
+            target,
+            ReadView::ID,
+            Delivery::Once,
+            (),
+            minimum,
+            REQUEST_BUDGET,
+        )
+    };
+    let mut active = Box::pin(
+        client
+            .recent
+            .catalog_view(partition, std::future::pending()),
+    );
+    assert!(futures_util::poll!(&mut active).is_pending());
+
+    let mut batch = Box::pin(futures_util::future::join_all(
+        (0..64).map(|_| read(target, None)),
+    ));
+    assert!(futures_util::poll!(&mut batch).is_pending());
+    assert!(script.bodies.lock().unwrap().is_empty());
+    read(Address::Catalog(Partition::Rows(2)), None)
+        .await
+        .unwrap();
+    read(target, Some(1)).await.unwrap();
+    let (push, _) = crate::cells::recent::authorize(read(target, None)).await;
+    push.unwrap();
+    assert_eq!(script.bodies.lock().unwrap().len(), 3);
+
+    drop(active);
+    for result in batch.await {
+        assert_eq!(result.unwrap().0.revision, 1);
+    }
+    assert_eq!(script.bodies.lock().unwrap().len(), 4);
+    read(target, None).await.unwrap();
+    let identity = MutationIdentity {
+        request_id: Uuid::now_v7(),
+        issued_at_ms: 1,
+        expires_at_ms: 60_001,
+    };
+    client
+        .call(
+            target,
+            ReadView::ID,
+            Delivery::Mutation(identity),
+            (),
+            None,
+            REQUEST_BUDGET,
+        )
+        .await
+        .unwrap();
+    assert_eq!(script.bodies.lock().unwrap().len(), 6);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_catalog_reader_that_times_out_in_queue_sends_nothing() {
+    let (client, script) = fixture(vec![reply(StatusCode::OK, None)]);
+    let partition = crate::cells::catalog::Partition::Rows(1);
+    let mut active = Box::pin(
+        client
+            .recent
+            .catalog_view(partition, std::future::pending()),
+    );
+    assert!(futures_util::poll!(&mut active).is_pending());
+    let read = || {
+        client.call(
+            Address::Catalog(partition),
+            ReadView::ID,
+            Delivery::Once,
+            (),
+            None,
+            REQUEST_BUDGET,
+        )
+    };
+    assert!(matches!(read().await, Err(Error::Runtime { .. })));
+    assert!(script.bodies.lock().unwrap().is_empty());
+    drop(active);
+    read().await.unwrap();
+    assert_eq!(script.bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cell_refusal_delays_one_identical_retry() {
+    for mutation in [false, true] {
+        let (client, script) = fixture(vec![refused(), reply(StatusCode::OK, None)]);
+        let start = Instant::now();
+        let request = Bytes::from_static(b"same submission");
+        client
+            .send(
+                Address::Repository(Uuid::now_v7()),
+                request.clone(),
+                mutation,
+                false,
+                1,
+                REQUEST_BUDGET,
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        assert_eq!(*script.bodies.lock().unwrap(), [request.clone(), request]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_cell_overload_retries_a_read() {
+    for marker in [None, Some("application")] {
+        let (client, _) = fixture(vec![reply(StatusCode::SERVICE_UNAVAILABLE, marker)]);
+        let result = client
+            .send(
+                Address::Directory,
+                Bytes::new(),
+                false,
+                false,
+                1,
+                REQUEST_BUDGET,
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Unavailable)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_refusal_leaves_a_mutation_pending() {
+    let (client, _) = fixture(vec![refused(), refused()]);
+    let result = client
+        .send(
+            Address::Directory,
+            Bytes::new(),
+            true,
+            false,
+            1,
+            REQUEST_BUDGET,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Pending { .. })));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_does_not_extend_the_deadline_or_reopen_admission() {
+    let (client, _) = fixture(vec![refused()]);
+    let budget = Duration::from_millis(100);
+    let result = client
+        .send(Address::Directory, Bytes::new(), false, false, 1, budget)
+        .await;
+    assert!(matches!(result, Err(Error::Runtime { .. })));
+    let (client, _) = fixture(vec![refused()]);
+    let close = async {
+        tokio::time::sleep(budget).await;
+        client.close_admission();
+    };
+    let send = client.send(
+        Address::Directory,
+        Bytes::new(),
+        false,
+        false,
+        1,
+        REQUEST_BUDGET,
+    );
+    let (result, ()) = tokio::join!(send, close);
+    assert!(matches!(result, Err(Error::Unavailable)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn snapshot_only_retries_one_unmarked_failure_of_its_cell() {
     for (status, header, attempts) in [
         (503, None, 2),
@@ -66,7 +256,14 @@ async fn snapshot_only_retries_one_unmarked_failure_of_its_cell() {
         (502, None, 1),
         (403, None, 1),
     ] {
-        let (client, ingress) = refusing(StatusCode::from_u16(status).unwrap(), header);
+        let responses = (0..2).map(|_| {
+            let mut response = reply(StatusCode::from_u16(status).unwrap(), None);
+            if let Some(header) = header {
+                response.headers_mut().insert(header, "1".parse().unwrap());
+            }
+            response
+        });
+        let (client, ingress) = fixture(responses.collect());
         let result = client
             .query::<Lookup>(Uuid::now_v7(), None, Uuid::now_v7())
             .await;
@@ -76,31 +273,40 @@ async fn snapshot_only_retries_one_unmarked_failure_of_its_cell() {
             assert!(matches!(result, Err(Error::Unavailable)));
         }
         assert_eq!(
-            ingress.calls.load(Ordering::SeqCst),
+            ingress.bodies.lock().unwrap().len(),
             attempts,
             "{status} {header:?}"
         );
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ordinary_read_keeps_native_routing_policy() {
-    let (client, ingress) = refusing(StatusCode::SERVICE_UNAVAILABLE, None);
+    let (client, ingress) = fixture(vec![reply(StatusCode::SERVICE_UNAVAILABLE, None)]);
     let result = client.query::<GetIssue>(Uuid::now_v7(), None, 1).await;
     assert!(matches!(result, Err(Error::Unavailable)));
-    assert_eq!(ingress.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ingress.bodies.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn closing_admission_during_backoff_prevents_replay() {
-    let (client, ingress) = refusing(StatusCode::SERVICE_UNAVAILABLE, None);
+    let (client, ingress) = fixture(vec![reply(StatusCode::SERVICE_UNAVAILABLE, None)]);
     let query = client.query::<Lookup>(Uuid::now_v7(), None, Uuid::now_v7());
     let shutdown = async {
         tokio::task::yield_now().await;
-        assert_eq!(ingress.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ingress.bodies.lock().unwrap().len(), 1);
         client.close_admission();
     };
     let (result, ()) = tokio::join!(query, shutdown);
     assert!(matches!(result, Err(Error::Unavailable)));
-    assert_eq!(ingress.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ingress.bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn actions_snapshot_propagates_cell_refusal_without_replay() {
+    let (client, _) = fixture(vec![refused()]);
+    let result = client
+        .query::<Lookup>(Uuid::now_v7(), None, Uuid::now_v7())
+        .await;
+    assert!(matches!(result, Err(Error::Unavailable)));
 }
