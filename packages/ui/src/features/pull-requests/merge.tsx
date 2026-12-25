@@ -245,9 +245,9 @@ export function MergePanel({
             {!!pull.merge.bypass_rulesets?.length && (
               <p>Ruleset bypass used.</p>
             )}
+            {headBranch}
           </div>
         </div>
-        {headBranch}
       </section>
     );
   if (pull.state === "closed")
@@ -268,9 +268,9 @@ export function MergePanel({
                 ? "Reopen it before merging these commits."
                 : "Restore the missing branch before reopening this pull request."}
             </p>
+            {headBranch}
           </div>
         </div>
-        {headBranch}
       </section>
     );
   if (pull.draft)
