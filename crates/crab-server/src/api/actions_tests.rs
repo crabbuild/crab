@@ -599,7 +599,18 @@ jobs:
     click("Re-run jobs").await;
     browser.run(&["wait", "--text", "Attempt 2"]).await;
     browser.run(&["wait", "--text", "ubuntu-24.04"]).await;
-    click("Previous attempt").await;
+    click("Attempt 2").await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "menuitemradio",
+            "click",
+            "--name",
+            "Attempt 1",
+            "--exact",
+        ])
+        .await;
     browser.run(&["wait", "--text", "Attempt 1"]).await;
     click("Latest attempt").await;
     browser.run(&["wait", "--text", "Attempt 2"]).await;

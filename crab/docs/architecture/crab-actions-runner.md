@@ -1,20 +1,97 @@
 # Crab Actions: Cellar sandbox runner design and implementation plan
 
-Status: Phases 0–5 work from end to end on one ARM64 Linux host. A push, a
-same-repository pull request, a merge queue candidate or a manual dispatch runs
-its unchanged workflow in gVisor sandboxes, and a required check gates the merge.
-Nothing runs until an operator signs an
+Phases 0–5 work from end to end on one ARM64 Linux host. Crab Server runs
+unchanged workflows in gVisor sandboxes on branch and tag pushes,
+same-repository pull requests, merge queue candidates, manual dispatches
+and UTC schedules. Required checks gate merges. Public and private
+repositories both require an operator to sign an
 [approval](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment) of
 the workflow. The [workflow guide](../../../crates/crab-server/docs/checks.md#inspect-native-workflow-sources)
 lists what a workflow can use.
 
-Phase 6 is in progress:
+### Phase 6 progress
 
 | Part | State |
 | --- | --- |
-| Shared and JavaScript actions, computed matrices, further runner labels, caches of the base branch | Implemented and covered by automated tests. No trial through a server in real sandboxes yet |
-| Schedules, then pushed tags, forks and public repositories | Open |
-| AMD64, several hosts, production keys and media, an upgrade between two builds | Not qualified |
+| Shared and JavaScript actions, original setup-node, computed matrices, extra runner labels, 48 steps and base-branch caches | Passed on ARM64 Linux with gVisor at `7f6245c754f` |
+| Upgrades from `2436c91f158` to `7f6245c754f` and from there to `41ff33f4fe0` | Each passed with two unfinished runs on the same storage |
+| UTC schedules and pushed tags | Passed on ARM64 Linux with gVisor at `41ff33f4fe0` |
+| Signed public same-repository CI | Push and open PR refresh passed on ARM64 Linux with gVisor at `2c1bc733dc5` |
+| Fork pull requests | Disabled |
+| AMD64, several hosts, simultaneous server versions and production media or keys | Not qualified |
+
+### ARM64 qualification on 2026-12-24
+
+At `7f6245c754f`, all 15 Linux sandbox tests and 13 recovery trials
+passed. Both upgrades retained completed runs, checks, logs and artifacts,
+cancelled unfinished runs and refused an old rerun with HTTP 409. After
+reapproval, a new pull request restored the base branch's cache, passed
+its required check and merged.
+
+At `41ff33f4fe0`, a signed `* * * * *` schedule appeared at the next
+UTC minute, 11.9 s after readiness. The job verified the trusted branch tip
+and printed the expected checkout marker. A Git push with an annotated
+release tag and an unrelated tag started only the approved job. It verified
+the tag ref, detached checkout and commit SHA.
+
+In Chromium, both previews showed the plan digest. The event filter
+isolated the schedule. The run page showed its UTC line and the cache
+page linked separate entries to the schedule and tag. The log showed
+output before the step ended. A second tag outside the reviewed plan
+appeared under events without a run.
+
+At `2c1bc733dc5`, the HTTP test made the repository public with a PR
+open. The next base push ran the approved workflow and refreshed the
+PR's test merge. Both reported successful checks. The full combined
+test recorded 1,285 GETs (513 range reads), 126 HEADs, 248 PUTs, 135 LISTs
+and 20 DELETEs. It read 1,340,913 bytes and wrote 130,748 bytes.
+
+The tag deletion regression covers a push with both lightweight and
+annotated tags. The server retains the original tag object for receipt
+verification and its peeled commit for checkout and browse indexing.
+The retained ref copies both IDs from the pinned Git snapshot.
+
+All 15 Linux sandbox tests passed together on repeat at `2c1bc733dc5`.
+Each left zero containers. On the first pass, a node lease expired during
+manual dispatch (HTTP 503) and the PR opening test received unexpected
+work. Both passed in isolation before the full repeat. The lease failure
+left an exited container that the operator removed. The cause of the
+unexpected work remains open.
+
+### Storage and timing
+
+At `7f6245c754f`, the small push and run took 8.5 s on repeat and used
+431 GET, 195 PUT, 44 LIST, 27 DELETE and 6 HEAD. The proxy counted 753,099 bytes
+sent and 461,555 received. With concurrent builds on the shared host,
+the first trial took 35.7 s and used 516 GET, 234 PUT, 57 LIST, 32 DELETE
+and 6 HEAD requests. Both include background work and run-page reads.
+
+The first run at `41ff33f4fe0` took 29.2 s (514 GET, 233 PUT, 55 LIST,
+32 DELETE and 6 HEAD). Two repeats per build under concurrent compilation
+showed overlapping times. These samples include idle traffic and polling.
+
+| Push through completion under load | Time | GET | PUT | LIST | DELETE | HEAD | Bytes sent | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `7f6245c754f` | 22.2 s | 475 | 216 | 47 | 30 | 6 | 808,511 | 504,768 |
+| `7f6245c754f` | 18.6 s | 465 | 212 | 46 | 30 | 6 | 790,134 | 494,075 |
+| `41ff33f4fe0` | 22.2 s | 456 | 210 | 48 | 29 | 6 | 785,844 | 491,948 |
+| `41ff33f4fe0` | 20.6 s | 458 | 212 | 47 | 30 | 6 | 780,985 | 490,549 |
+
+| Median of 15 Git pushes on repeat at `7f6245c754f` | Actions off | Actions on |
+| --- | ---: | ---: |
+| Approved branch | 0.220 s | 0.292 s |
+| Other branch | 0.235 s | 0.300 s |
+| Approved branch, 30 ms extra per storage request | 1.761 s | 1.883 s |
+| Other branch, 30 ms extra per storage request | 1.788 s | 2.198 s |
+
+### Integration after the Repository Cell publication change
+
+Integrate separately after [#1027](https://github.com/crabbuild/crab/pull/1027)
+lands. Carry eligible branch events in the same `Append` as the ref update.
+Keep publications needing a private root on the direct path. Preserve the
+event's receipt, queue reservation and loaded Repository Cell through
+publication. Repeat mixed branch and tag pushes, deletion before planning,
+lost replies, recovery under load and request-count checks on both paths.
 
 The sections below keep earlier decisions and measurements with their dates.
 
