@@ -35,6 +35,7 @@ class Traffic:
         self.requests = []
         self.receives = 0
         self.http_errors = Counter()
+        self.git_server_errors = Counter()
         self.storage_ms = []
         self.storage_at = []
         self.git_ms = []
@@ -57,7 +58,10 @@ class Traffic:
                 timings = {"proxy": 1000 * event["duration"]}
                 path = urlsplit(event["request"]["uri"]).path
                 if path.endswith(("/info/refs", "/git-receive-pack", "/git-upload-pack")):
-                    self.git_ms.append((path.rsplit("/", 1)[1], timings["proxy"]))
+                    operation = path.rsplit("/", 1)[1]
+                    self.git_ms.append((operation, timings["proxy"]))
+                    if event["status"] >= 500:
+                        self.git_server_errors[f'{operation} {event["status"]}'] += 1
                 for value in event.get("resp_headers", {}).get("Server-Timing", []):
                     for key, ms in re.findall(r"(\w+);dur=([\d.]+)", value):
                         timings[key] = float(ms)
