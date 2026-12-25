@@ -70,8 +70,12 @@ and use disposable data.
    Compose's prompts before startup.
 
    ```sh
-   docker compose -f oci://ghcr.io/crabbuild/crab-server:playground-2.0.0-alpha.3 up -d --wait --yes
+   docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
    ```
+
+   The `:playground` tag follows the latest tested alpha. Run the command
+   again to pick up a new release. Running containers do not update on
+   their own. To stay on alpha.3, use `:playground-2.0.0-alpha.3`.
 
    From a checkout, this shorter command uses the rolling `:alpha` server
    image and the local seed script. It needs Compose 2.30+.

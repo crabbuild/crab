@@ -32,12 +32,14 @@ Developers use familiar clients without needing bucket credentials or the Crab C
 Docker Compose starts Crab Server, its web UI and a private RustFS store.
 Keep this single-operator demo on loopback and use test data only.
 
-Once Crab Playground for alpha.3 is published, start it from an empty directory with
-Docker Compose v5.8.1 or newer. The versioned package pins its images.
+Starting with alpha.3, run the latest Crab Playground alpha from an empty
+directory with Docker Compose v5.8.1 or newer.
 
 ```sh
-docker compose -f oci://ghcr.io/crabbuild/crab-server:playground-2.0.0-alpha.3 up -d --wait --yes
+docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
 ```
+
+To stay on one release, use `:playground-2.0.0-alpha.3` instead.
 
 From a source checkout, run this instead with Compose 2.30+.
 

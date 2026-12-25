@@ -225,3 +225,38 @@ jobs:
           unset CRAB_SERVER_IMAGE
           docker compose -f "oci://$playground" config --images | grep -F "$SERVER_IMAGE:${TAG#v}@sha256:"
           "$GITHUB_WORKSPACE/$deploy/smoke-quickstart.sh" "oci://$playground"
+
+  playground:
+    name: Promote the latest Playground alpha
+    needs: demo
+    if: contains(inputs.tag, '-alpha.')
+    # Different release tags build concurrently. Serialize the comparison and tag update.
+    concurrency: crab-playground-alpha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Alias the tested Compose manifest without wrapping it in an image index
+        run: |
+          set -euo pipefail
+          candidate="playground-${TAG#v}"
+          latest=$(skopeo list-tags "docker://$SERVER_IMAGE" | jq -r '.Tags[]' |
+            grep -E '^playground-[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$' | sort -V | tail -1)
+          if [[ "$candidate" != "$latest" ]]; then
+            echo "Skipping $candidate because the newest alpha package is $latest."
+            exit 0
+          fi
+          docker buildx imagetools create --prefer-index=false \
+            --tag "$SERVER_IMAGE:playground" "$SERVER_IMAGE:$candidate"
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
+          mkdir -p "$DOCKER_CONFIG"
+          docker compose -f "oci://$SERVER_IMAGE:playground" config --images |
+            grep -F "$SERVER_IMAGE:${TAG#v}@sha256:"
