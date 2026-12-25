@@ -31,8 +31,6 @@ export function usePullComparison(
 export function ChangeComparison({
   state,
   repo,
-  rev,
-  base,
   theme,
   codeThemes,
   sticky = false,
@@ -46,8 +44,6 @@ export function ChangeComparison({
 }: {
   state: ReturnType<typeof useRequest<Changes>>;
   repo: Pick<Repository, "owner" | "name">;
-  rev: string;
-  base?: string;
   theme: "light" | "dark";
   codeThemes: CodeThemes;
   sticky?: boolean;
@@ -70,8 +66,8 @@ export function ChangeComparison({
           key={`${review?.preferenceScope ?? "comparison"}:${value.base ?? "root"}:${value.commit}`}
           changes={value.changes}
           repo={repo}
-          rev={rev}
-          base={base}
+          rev={value.commit}
+          base={value.base ?? undefined}
           theme={theme}
           codeThemes={codeThemes}
           sticky={sticky}

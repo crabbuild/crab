@@ -576,8 +576,6 @@ export function PullReviewThreads({
       <ChangeComparison
         state={displayedComparison}
         repo={comparisonRepo}
-        base={preview?.base}
-        rev={preview?.commit ?? ""}
         theme={theme}
         codeThemes={codeThemes}
         fullScreen

@@ -72,8 +72,9 @@ Pick the start that fits:
 
 | Goal | Path |
 | --- | --- |
-| Try a published alpha image | [Quickstart stack](deploy/README.md#try-a-published-image) |
-| Try it locally in one command | Docker Compose, below |
+| Start a published alpha with sample data | [Quickstart stack](deploy/README.md#try-a-published-image) |
+| Test permissions with four local accounts | [Local sign-in](deploy/README.md#test-with-local-users) |
+| Build and test this checkout | Docker Compose, below |
 | Set up your own single-host Git server and first organization | [Guided Docker setup](deploy/README.md#set-up-your-own-server-on-one-host) |
 | Run one private container with your S3 bucket | [Single-container quick start](deploy/README.md#run-one-container-with-your-aws-bucket) |
 | Deploy for a team on EKS, GKE, AKS, or ECS | [Deployment profiles](deploy/README.md) |

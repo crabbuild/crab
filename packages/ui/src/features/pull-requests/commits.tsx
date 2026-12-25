@@ -271,7 +271,6 @@ function SavedCommit({
           <ChangeComparison
             state={commit}
             repo={repo}
-            rev={summary.commit}
             theme={theme}
             codeThemes={codeThemes}
             fileAction={`${resource}/file`}

@@ -1,0 +1,6 @@
+services:
+  server:
+    volumes:
+      - ./demo.sh:/etc/crab/demo.sh:ro
+    post_start:
+      - command: ["/bin/bash", "/etc/crab/demo.sh"]

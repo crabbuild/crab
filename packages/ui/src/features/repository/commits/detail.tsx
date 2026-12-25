@@ -31,7 +31,6 @@ export function CommitView({
       <ChangeComparison
         state={changes}
         repo={repo}
-        rev={rev}
         theme={theme}
         codeThemes={codeThemes}
         sticky
