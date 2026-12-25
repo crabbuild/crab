@@ -45,6 +45,11 @@ pub(super) async fn refresh(server: &Server, page: Page) -> Result<()> {
     let cell = app::repository_cell(server, &repo)?;
     let mut names = BTreeSet::from([sweep.reference.clone()]);
     names.extend(page.heads.iter().map(|(_, name)| name.clone()));
+    // Resolving a stale page discards the sweep, so it must see the
+    // accepted base even when the owner has not answered the push yet.
+    repo.push_log
+        .published(server, &repo, &sweep.reference)
+        .await?;
     let live = repo.ref_view_for_refs(&names).await?;
     let current = repo.ownership_epoch == sweep.epoch
         && live.head() == sweep.reference

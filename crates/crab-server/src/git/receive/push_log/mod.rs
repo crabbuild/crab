@@ -649,6 +649,19 @@ impl PushLog {
         });
     }
 
+    /// An alarm can deliver an event after Append commits but before Slot::accept
+    /// updates the owner's view. Wait for that writer before checking ownership
+    /// and recovering any uninstalled entries left by a handoff.
+    pub(crate) async fn published(
+        &self,
+        server: &Server,
+        repo: &Repository,
+        reference: &str,
+    ) -> crate::Result<()> {
+        drop(self.tips.of(reference).read_owned().await);
+        server.catch_up(repo).await
+    }
+
     /// Time of the latest Git read since the session was requested.
     fn last_read(&self) -> Option<Instant> {
         lock(&self.reads)[FREQUENT_READS - 1]

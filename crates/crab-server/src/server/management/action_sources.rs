@@ -316,7 +316,9 @@ async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
     if pending.logged {
         // The Cell committed the event with the refs. Its log can still be
         // ahead of storage after a handoff, and the wire receipt can expire.
-        server.catch_up(&repo).await?;
+        repo.push_log
+            .published(server, &repo, &pending.push.reference)
+            .await?;
     } else {
         confirm_push(&repo, &pending.push, &pending.transaction)
             .await

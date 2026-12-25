@@ -3572,12 +3572,24 @@ async fn public_tag_events_need_signed_patterns_and_keep_the_peeled_commit() {
             &dir,
             &SigningKey::from_bytes(&ISSUER),
             &SigningKey::from_bytes(&rand::random()),
-            ["v1", "v2"].map(|tag| {
-                let event = Event::Tag { tag: tag.into() };
+            [None, Some("v1"), Some("v2")].map(|tag| {
+                let (event, trusted) = match tag {
+                    Some(tag) => (
+                        Event::Tag { tag: tag.into() },
+                        json!({"reference":"refs/heads/main","path":CI,"tags":["v*"]}),
+                    ),
+                    None => (
+                        Event::Push {
+                            branch: "main".into(),
+                            changed_paths: None,
+                        },
+                        json!({"reference":"refs/heads/main","path":CI,"on_push":true}),
+                    ),
+                };
                 let plan = fixture_at(CI, SKIPPED, event).unwrap();
                 json!({
                     "repository":repo,"owner_epoch":epoch,"plan_digest":plan.digest().unwrap(),
-                    "trusted_branch":{"reference":"refs/heads/main","path":CI,"tags":["v*"]},
+                    "trusted_branch":trusted,
                     "image":format!("sha256:{}","5".repeat(64)),
                     "fence_image":format!("sha256:{}","6".repeat(64)),
                     "expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
@@ -3595,28 +3607,46 @@ async fn public_tag_events_need_signed_patterns_and_keep_the_peeled_commit() {
             .unwrap()
     );
     let checkout = Checkout::new(&h, enable_pushes(&h, &alice).await).await;
-    checkout.commit(CI, SKIPPED).await;
+    let first = checkout.commit(CI, SKIPPED).await;
     checkout.push("main").await;
     let commit = checkout.commit("release", "contents").await;
     checkout.git(&["tag", "-a", "v1", "-m", "release"]).await;
     checkout.git(&["tag", "v2"]).await;
     checkout.git(&["tag", "other"]).await;
-    checkout.push("--tags").await;
-    // The worker must verify the original receipt after the annotated
-    // tag is gone, even though the run names its commit instead.
+    let cells = h.server.cells().unwrap();
+    let next = async || {
+        let log = cells
+            .query::<crate::cells::repository::git_log::Load>(repo.id, None, 0)
+            .await
+            .unwrap();
+        log.output.state.next
+    };
+    let before = next().await;
+    let args = ["push", &checkout.remote, "main", "--tags"];
+    let pushed = git::output_with_http_token(checkout.dir.path(), &checkout.token, &args).await;
+    assert!(pushed.status.success());
+    assert_eq!(next().await, before + 1);
+    // Delete the annotated tag before planning. The event still names its
+    // peeled commit, retained by the direct publication that deleted the tag.
+    let tag = checkout.git(&["rev-parse", "refs/tags/v1"]).await;
     checkout.push(":refs/tags/v1").await;
+    assert_eq!(kept_commits(&repo).await, [tag]);
     let worker = start_output_worker(&mut h);
-    ended(&h, &alice, 2).await;
+    ended(&h, &alice, 4).await;
     let history = h.json(RUNS, &alice).await;
     let mut refs = Vec::new();
     for entry in history["runs"].as_array().unwrap() {
         let path = format!("{RUNS}/{}", entry["id"].as_str().unwrap());
         let run = h.json(&path, &alice).await["run"].take();
-        assert_eq!(run["commit"], commit);
-        refs.push(run["reference"].as_str().unwrap().to_owned());
+        if run["commit"] == first {
+            assert_eq!(run["reference"], "refs/heads/main");
+        } else {
+            assert_eq!(run["commit"], commit);
+            refs.push(run["reference"].as_str().unwrap().to_owned());
+        }
     }
     refs.sort();
-    assert_eq!(refs, ["refs/tags/v1", "refs/tags/v2"]);
+    assert_eq!(refs, ["refs/heads/main", "refs/tags/v1", "refs/tags/v2"]);
     close_with_worker(h, worker).await;
 }
 
@@ -4347,6 +4377,13 @@ async fn overlapping_pushes_test_the_comparison_that_both_leave() {
     ended(&h, &alice, 2).await;
     h.server.finish_maintenance().await.unwrap();
 
+    // This ordering requires a provider ref lease. A logged push can
+    // publish a valid intermediate comparison while the head is paused.
+    let repo = h.server.repositories.values()[0].clone();
+    let direct = crate::git::receive::fence::hold_refs(&h.server, &repo)
+        .await
+        .unwrap()
+        .unwrap();
     let (head, resume, pushing) = checkout.hold_push(&h, &origin, "topic").await;
     // The paused push leases its branch, so the moved base is not tested yet.
     checkout.git(&["switch", "main"]).await;
@@ -4355,6 +4392,7 @@ async fn overlapping_pushes_test_the_comparison_that_both_leave() {
     ended(&h, &alice, 3).await;
     resume.send(()).unwrap();
     assert!(pushing.await.status.success());
+    drop(direct);
 
     let tested = async {
         loop {

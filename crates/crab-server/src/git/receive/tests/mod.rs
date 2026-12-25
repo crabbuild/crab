@@ -219,9 +219,7 @@ async fn action_source_serializes_with_git_before_taking_the_policy_lease() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_publishes_while_a_full_server_makes_room_for_other_cells() {
-    use crate::cells::{
-        approvals::Approvals, repository::actions::push::Policy, runtime::TestRuntime,
-    };
+    use crate::cells::runtime::TestRuntime;
     use uuid::Uuid;
 
     let (store, gate) = faults::hold_ref_lease("full/team/repo", "refs/heads/main");
@@ -235,13 +233,11 @@ async fn a_push_publishes_while_a_full_server_makes_room_for_other_cells() {
     let owner = client.repository_owner(repo.id).await.unwrap();
     let state = Arc::get_mut(&mut server).unwrap();
     state.route_test_repository_owners(owner.node);
-    // The Repository Cell decides the pushes of a server that has approvals.
-    state.actions_approvals = Approvals::of(Policy {
-        repository: Uuid::nil(),
-        epoch: 0,
-        reference: String::new(),
-        workflows: Vec::new(),
-    });
+    // Only direct pushes take the provider lease that pauses this test.
+    let direct = super::fence::hold_refs(&server, &repo)
+        .await
+        .unwrap()
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/team/repo.git", listener.local_addr().unwrap());
     let http = tokio::spawn(axum::serve(listener, router(server.clone())).into_future());
@@ -260,6 +256,7 @@ async fn a_push_publishes_while_a_full_server_makes_room_for_other_cells() {
     };
     let push = ["push", &url, "main"];
     tokio::join!(success(path, &push), make_room);
+    drop(direct);
     let tip = success(path, &["rev-parse", "HEAD"]).await;
     let published = success(path, &["ls-remote", &url, "refs/heads/main"]).await;
     assert!(published.starts_with(&tip));

@@ -420,18 +420,6 @@ impl Approvals {
         self.policies.get(&repository).cloned()
     }
 
-    /// Lets tests of a publication start runs without a signed document.
-    #[cfg(test)]
-    pub fn of(policy: Policy) -> watch::Receiver<Arc<Self>> {
-        let policies = [(policy.repository, Arc::new(policy))].into();
-        let approvals = Default::default();
-        watch::channel(Arc::new(Self {
-            approvals,
-            policies,
-        }))
-        .1
-    }
-
     pub(super) fn ids(&self) -> impl Iterator<Item = &String> {
         self.approvals.keys()
     }
