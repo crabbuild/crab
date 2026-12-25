@@ -51,6 +51,15 @@ export function isNativeAgentCommand(command: string): boolean {
   return command === executable || command.startsWith(`${executable} `);
 }
 
+export async function replaceEditorText(page: Page, text: string) {
+  // Monaco selects its keymap from the browser UA. Playwright WebKit
+  // advertises macOS even when the test runner runs on Linux.
+  const modifier = await page.evaluate(() => navigator.userAgent.includes("Macintosh") ? "Meta" : "Control");
+  await page.keyboard.press(modifier + "+a");
+  await page.keyboard.insertText(text);
+  await page.keyboard.press(modifier + "+s");
+}
+
 export async function call(page: Page, method: string, params: unknown): Promise<Record<string, unknown>> {
   return page.evaluate(async ({ method, params }) => {
     const bridge = (window as unknown as { crab: { rpc: (method: string, params: unknown) => Promise<Record<string, unknown>> } }).crab;

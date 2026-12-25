@@ -704,7 +704,7 @@ test("workspace sidebar filters, pins, remembers recents and restores collapse a
     await region().getByRole("button", { name: "Collapse workspace", exact: true }).click();
     await expect(region().getByRole("button", { name: "Expand workspace", exact: true })).toBeVisible();
     await expect.poll(() => page.evaluate(() => Object.entries(localStorage).some(([key, value]) => key.startsWith("crab.workspaceSidebar.") && JSON.parse(value).collapsed === true))).toBe(true);
-    await application.close();
+    await application.close({ persist: true });
     application = await launch();
     page = await application.firstWindow();
     page.on("pageerror", error => console.error("Renderer failure:", error.stack));
@@ -729,7 +729,7 @@ test("workspace sidebar filters, pins, remembers recents and restores collapse a
     });
     expect(flushed.saved).toContain(flushed.visible);
     await page.screenshot({ path: test.info().outputPath("workspace-sidebar-compact.png") });
-    await application.close();
+    await application.close({ persist: true });
     application = await launch();
     page = await application.firstWindow();
     await page.setViewportSize({ width: 880, height: 560 });
@@ -1024,9 +1024,13 @@ exit 1
     await expect(page.getByRole("button", { name: "Pin in split" })).toBeVisible();
     await page.keyboard.press("Escape");
     await reviewTask.click();
-    await expect(page.getByRole("dialog", { name: /audit/ })).toContainText("Checks unverified");
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("dialog", { name: /audit/ })).toBeHidden();
+    const changes = page.getByRole("complementary", { name: "Agent changes" });
+    await expect(changes).toContainText(job.branch);
+    await expect(changes).toContainText("added");
+    await expect(page.getByRole("region", { name: "Agent diff" })).toBeVisible();
+    await changes.getByRole("button", { name: "Hide agent changes" }).click();
+    await expect(changes).toBeHidden();
+    await page.getByRole("button", { name: "Back to parent terminal" }).click();
     await command("peek audit", "peek");
     expect(await read("peek")).toEqual({ opened: job.runId });
     await expect(page.getByRole("dialog", { name: /audit/ })).toContainText("Pin in split");
@@ -1057,9 +1061,9 @@ exit 1
     expect(await read("review")).toEqual({ opened: job.runId });
     const review = page.getByRole("dialog", { name: /audit/ });
     await expect(review).toContainText("Checks unverified");
-    await review.getByText("file", { exact: true }).click();
+    await review.getByRole("button", { name: "file", exact: true }).click();
     await expect(review.locator("diffs-container")).toContainText("Inspect");
-    await review.getByText("added", { exact: true }).click();
+    await review.getByRole("button", { name: "added", exact: true }).click();
     await expect(review.locator("diffs-container")).toContainText("new version");
     const details = review.getByText("Run details", { exact: true });
     await expect(review.getByText(job.cwd, { exact: true })).toBeHidden();
@@ -1121,7 +1125,7 @@ exit 1
     await expect(page.locator('[data-program-state="error"]')).toBeVisible();
 
     await command("run --bg --name quiet --shared --model fixture codex 'Check file'", "quiet");
-    await expect(dialog).toContainText("codex (fixture)");
+    await expect(dialog).toContainText("Codex (fixture)");
     await dialog.getByRole("button", { name: "Confirm" }).click();
     await read("quiet");
     await command("wait quiet", "quiet-status");
@@ -1159,12 +1163,12 @@ exit 1
     await expect(page.getByText("busy", { exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "Agent runs" }).click();
     await page.getByRole("button", { name: "Review changes for audit" }).click();
-    await expect(review.getByText("added", { exact: true })).toBeVisible();
+    await expect(review.getByRole("button", { name: "added", exact: true })).toBeVisible();
     await review.getByRole("button", { name: "Close", exact: true }).click();
     await command("history", "retained");
     expect(await read("retained")).toEqual([expect.objectContaining({ runId: job.runId, exitCode: 0, reported: true })]);
     await command("continue " + job.runId + " 'Follow up'", "continued");
-    await expect(dialog).toContainText("existing worktree");
+    await expect(dialog).toContainText("Existing worktree");
     await dialog.getByRole("button", { name: "Confirm" }).click();
     expect(await read("continued")).toMatchObject({ cwd: job.cwd, branch: job.branch, base: job.base });
     await command("wait audit", "follow-up");

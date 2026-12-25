@@ -14,6 +14,7 @@ the command used to generate it in an empty directory.
 ffmpeg -f lavfi -i testsrc2=size=160x90:rate=5 -t 4 -c:v libvpx-vp9 -b:v 30k -an seek.webm
 ```
 
-The test adds the Void inside the WebM Segment. Audio fixtures are sparse
-stereo PCM WAV files generated at 48 kHz. See also the
+The test moves the index into ffmpeg’s reserved space and inserts a 240 MiB
+Void before the video frames. Audio fixtures are sparse stereo PCM WAV files
+generated at 48 kHz. See also the
 [playback recovery test](../../e2e/media-state-recovery.spec.ts).

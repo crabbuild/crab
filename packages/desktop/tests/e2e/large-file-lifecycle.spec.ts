@@ -5,7 +5,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, rmSync, utimesSync } from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
-import { answerConfirmation, call, packagedExecutable } from "./packaged-app";
+import { answerConfirmation, call, packagedExecutable, replaceEditorText } from "./packaged-app";
 import type { ChunkDiffMetrics } from "../../src/ipc";
 import type { FileTransferActivity, FileTransferSource } from "../../services/file-transfers";
 
@@ -174,8 +174,8 @@ test("whole-file restoration protects literal selections, staging and pending ed
     const editor = page.locator(".monaco-editor .view-lines");
     await expect(editor).toContainText("INDEX_NOTE");
     chmodSync(source, 0o500);
-    await editor.click(); await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-    await page.keyboard.insertText("PENDING_EDITOR_DRAFT"); await page.keyboard.press(process.platform === "darwin" ? "Meta+S" : "Control+S");
+    await editor.click();
+    await replaceEditorText(page, "PENDING_EDITOR_DRAFT");
     await expect(page.getByRole("button", { name: "Retry saving", exact: true })).toBeVisible();
     chmodSync(source, 0o700);
     writeFileSync(path.join(source, "note.md"), "EXTERNAL_DISK_EDIT\n");

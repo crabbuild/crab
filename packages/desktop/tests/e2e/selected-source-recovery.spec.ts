@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type { AgentEvent } from "../../src/ipc";
-import { isNativeAgentCommand, call, packagedExecutable } from "./packaged-app";
+import { isNativeAgentCommand, call, packagedExecutable, replaceEditorText } from "./packaged-app";
 
 for (const target of ["text preview", "Markdown editor", "pending text", "pending Markdown", "notebook preview", "Changes file", "text diff", "LFS diff", "notebook diff"] as const) test(`${target} recaptures its selection after same-ID native repair`, async () => {
   test.skip(process.platform === "win32", "Requires POSIX process enumeration");
@@ -108,13 +108,9 @@ for (const target of ["text preview", "Markdown editor", "pending text", "pendin
         });
       }, path.join(source, file));
       await page.locator(".monaco-editor .view-lines").click();
-      await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-      await page.keyboard.insertText("FIRST_UNACKNOWLEDGED_BUFFER");
-      await page.keyboard.press(process.platform === "darwin" ? "Meta+S" : "Control+S");
+      await replaceEditorText(page, "FIRST_UNACKNOWLEDGED_BUFFER");
       await expect.poll(() => application!.evaluate(() => (globalThis as typeof globalThis & { selectedSave: { hits: number } }).selectedSave.hits)).toBeGreaterThan(0);
-      await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-      await page.keyboard.insertText("PENDING_BUFFER_SURVIVES_REPAIR");
-      await page.keyboard.press(process.platform === "darwin" ? "Meta+S" : "Control+S");
+      await replaceEditorText(page, "PENDING_BUFFER_SURVIVES_REPAIR");
       await call(page, "ping", {});
       expect(await application.evaluate(() => (globalThis as typeof globalThis & { selectedSave: { hits: number } }).selectedSave.hits)).toBe(1);
     }
