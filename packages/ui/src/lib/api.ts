@@ -198,6 +198,8 @@ export interface Timing {
 export interface Loaded<T> {
   data?: T;
   error?: string;
+  code?: string;
+  revision?: string | number;
   status?: number;
   unavailable?: boolean;
   loading: boolean;
@@ -398,6 +400,7 @@ export class RequestFailure extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -431,10 +434,11 @@ async function parseResponse<T>(
     throw new Error(`Server returned invalid JSON (${response.status})`);
   }
   if (!response.ok) {
-    const failure = body as { error?: { message?: string } };
+    const failure = body as { error?: { message?: string; code?: string } };
     throw new RequestFailure(
       failure.error?.message ?? `Request failed (${response.status})`,
       response.status,
+      failure.error?.code,
     );
   }
   return body as T;
@@ -670,6 +674,7 @@ export function useRequest<T>(
         last = result.data;
         setState({
           ...result,
+          revision,
           loading: false,
           url: address,
           repositoryId,
@@ -694,6 +699,8 @@ export function useRequest<T>(
             loading: false,
             error: error instanceof Error ? error.message : "Request failed",
             status: error instanceof RequestFailure ? error.status : undefined,
+            code: error instanceof RequestFailure ? error.code : undefined,
+            revision,
             unavailable: denied,
             url: address,
             repositoryId,

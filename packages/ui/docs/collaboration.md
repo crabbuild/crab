@@ -116,6 +116,17 @@ and ambiguous parent links are omitted. PR details search beyond the list
 page in up to four batches of 50 results. A partial stack means the search
 hit a limit. See the [navigation tests](../tests/browser/pulls/stack.e2e.ts).
 
+### Merge a stack
+
+1. Merge `docs` into `main`. Choose **Delete branch** and confirm that
+   `guide` will move to `main`, or wait for automatic branch deletion.
+2. If you keep `docs`, use **Change base** on the child PR to select `main`.
+   **Merge into docs anyway** updates only `docs`.
+3. Check the target on the child PR. If the merge panel lists conflicting
+   files, choose **Resolve conflicts** or resolve them in Git and push the
+   updated branch. Binary and structural conflicts require Git.
+4. Merge the child and verify its changes on `main`.
+
 ### Review changes
 
 - Choose eligible people or teams in **Reviewers**. Team rows show pending

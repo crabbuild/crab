@@ -1,5 +1,7 @@
 import { Author } from "@/components/discussion/author";
 import { endpoint, useLocation, type Repository } from "@/lib/api";
+import type { BranchPreview } from "./branch-update";
+import { Checkbox } from "@/components/ui/checkbox";
 import { PullReadinessControl } from "./readiness";
 import { Failure } from "@/components/discussion/failure";
 import { useSubmission } from "@/components/discussion/hooks";
@@ -53,10 +55,17 @@ export type MergeStatusIcon =
   | "ready"
   | "blocked";
 
+export type MergeStatus = {
+  label: string;
+  tone: MergeStatusTone;
+  icon: MergeStatusIcon;
+};
+
 export function mergeStatusSummary(
   pull: PullRequest,
   repo: Pick<Repository, "archived">,
-): { label: string; tone: MergeStatusTone; icon: MergeStatusIcon } {
+  { conflict, parent, baseError }: BranchPreview,
+): MergeStatus {
   if (pull.merge)
     return { label: "Merged · Merge details", tone: "merged", icon: "merge" };
   if (pull.state === "closed")
@@ -75,6 +84,18 @@ export function mergeStatusSummary(
     return { label: "In merge queue", tone: "pending", icon: "pending" };
   if (!pull.branches_available)
     return { label: "Cannot merge", tone: "blocked", icon: "blocked" };
+  if (conflict === "checking")
+    return {
+      label: "Checking for conflicts",
+      tone: "pending",
+      icon: "pending",
+    };
+  if (conflict === "conflict")
+    return { label: "Merge conflicts", tone: "blocked", icon: "blocked" };
+  if (conflict)
+    return { label: "Review comparison", tone: "muted", icon: "blocked" };
+  if (parent || baseError)
+    return { label: "Review base branch", tone: "muted", icon: "blocked" };
   const ready =
     pull.merge_requirements.satisfied &&
     (pull.merge_queue_required ||
@@ -87,6 +108,7 @@ export function mergeStatusSummary(
 }
 
 export function MergePanel({
+  comparison,
   repo,
   pull,
   csrf,
@@ -94,6 +116,7 @@ export function MergePanel({
   active = true,
   jumpTick = 0,
 }: {
+  comparison: BranchPreview;
   repo: Repository;
   pull: PullRequest;
   csrf: string;
@@ -156,6 +179,12 @@ export function MergePanel({
   const method = confirmation?.method ?? selectedMethod;
   const bypassOptions = pull.merge_requirements.bypass_options ?? [];
   const bypassIds = bypassOptions.map(({ id }) => id);
+  const { conflict, preview, parent, baseError, checkingBase, checkBase } =
+    comparison;
+  const [accepted, setAccepted] = useState<string>();
+  const needsReview = parent?.token ?? (baseError ? pull.base_ref : undefined);
+  const blocked =
+    !!conflict || checkingBase || (!!needsReview && accepted !== needsReview);
   const bypassing = Boolean(confirmation?.bypass_rulesets?.length);
   const staleConfirmation =
     confirmation &&
@@ -190,10 +219,22 @@ export function MergePanel({
     <HeadBranch repo={repo} pull={pull} csrf={csrf} onChanged={refresh} />
   );
 
+  function confirm(method: MergeMethod, bypass: boolean) {
+    setAccepted(undefined);
+    checkBase();
+    setConfirmation({
+      method,
+      version: pull.version,
+      base_oid: pull.base_oid,
+      head_oid: pull.head_oid,
+      ...(bypass ? { bypass_rulesets: bypassIds } : {}),
+    });
+  }
+
   async function merge() {
     // A pending publication must replay the exact original submission, even if
     // current branch tips or the form have changed since the first attempt.
-    if (!pending && (!confirmation || staleConfirmation)) return;
+    if (!pending && (!confirmation || staleConfirmation || blocked)) return;
     const input = pending
       ? {
           version: pending.pull_version,
@@ -324,6 +365,9 @@ export function MergePanel({
   // Pull eligibility and protection can refresh before the repository catalog.
   const ready =
     requirements.satisfied &&
+    !conflict &&
+    !needsReview &&
+    !staleConfirmation &&
     !unavailable &&
     (queueRequired ||
       !requirements.linear_history_required ||
@@ -332,7 +376,7 @@ export function MergePanel({
     (method) => !pull.merge_methods.includes(method),
   );
   const StatusIcon =
-    pending || queued
+    pending || queued || conflict === "checking"
       ? ClockIcon
       : ready
         ? CheckCircleFillIcon
@@ -375,6 +419,16 @@ export function MergePanel({
               "In the merge queue"
             ) : unavailable ? (
               "This pull request cannot be merged"
+            ) : conflict === "checking" ? (
+              "Checking for conflicts…"
+            ) : conflict === "conflict" ? (
+              "This pull request has merge conflicts"
+            ) : conflict ? (
+              "Review the branch comparison"
+            ) : needsReview ? (
+              "Review the base branch before merging"
+            ) : staleConfirmation ? (
+              "Review the updated merge requirements"
             ) : queueRequired ? (
               "Merge queue required"
             ) : ready ? (
@@ -390,6 +444,23 @@ export function MergePanel({
               "The queue tests this pull request against the latest base before merging."
             ) : pending ? (
               "Retry to confirm the outcome of the original merge."
+            ) : conflict === "conflict" ? (
+              preview.data?.conflicts?.length ? (
+                <>
+                  <span className="break-all">
+                    {preview.data.conflicts.map((file) => file.path).join(", ")}
+                  </span>{" "}
+                  {preview.data.conflicts.length === 1 ? "has" : "have"}{" "}
+                  conflicts. Choose Resolve conflicts below or update the branch
+                  with Git.
+                </>
+              ) : (
+                "Resolve the conflicts with Git and push the updated branch."
+              )
+            ) : conflict === "changed" ? (
+              "The comparison changed. Refresh before merging."
+            ) : conflict === "unknown" ? (
+              "Crab could not check for conflicts. Refresh the comparison before merging."
             ) : queueRequired ? (
               <>
                 Pull requests to <code>{branch(pull.base_ref)}</code> merge
@@ -403,6 +474,32 @@ export function MergePanel({
               </>
             )}
           </p>
+          {parent ? (
+            <p className="merge-blocked-note" role="alert">
+              <Link
+                className="underline"
+                href={repoHref(repo, {
+                  view: "pulls",
+                  pull: String(parent.pull),
+                })}
+              >
+                #{parent.pull}
+              </Link>{" "}
+              merged into <code>{branch(parent.base_ref)}</code>. This merge
+              will only update <code>{branch(pull.base_ref)}</code>.{" "}
+              {pull.can_change_base && (
+                <>
+                  Use Change base to target{" "}
+                  <code>{branch(parent.base_ref)}</code>.
+                </>
+              )}
+            </p>
+          ) : baseError ? (
+            <p className="merge-blocked-note" role="alert">
+              Crab could not verify the parent pull request. Check the target
+              branch before merging.
+            </p>
+          ) : null}
           {!unavailable && requirements.protected && (
             <p className="protected-branch-note">
               <ShieldLockIcon />{" "}
@@ -508,17 +605,8 @@ export function MergePanel({
                 <div className="merge-method-row">
                   <Button
                     variant="default"
-                    onClick={() =>
-                      setConfirmation({
-                        method: selectedMethod,
-                        version: pull.version,
-                        base_oid: pull.base_oid,
-                        head_oid: pull.head_oid,
-                        ...(!pull.can_merge
-                          ? { bypass_rulesets: bypassIds }
-                          : {}),
-                      })
-                    }
+                    disabled={!!conflict}
+                    onClick={() => confirm(selectedMethod, !pull.can_merge)}
                   >
                     {pull.can_merge
                       ? mergeMethod(method).action
@@ -566,15 +654,8 @@ export function MergePanel({
                   {pull.can_merge && bypassOnly && bypassIds.length > 0 && (
                     <Button
                       variant="outline"
-                      onClick={() =>
-                        setConfirmation({
-                          method: bypassOnly,
-                          version: pull.version,
-                          base_oid: pull.base_oid,
-                          head_oid: pull.head_oid,
-                          bypass_rulesets: bypassIds,
-                        })
-                      }
+                      disabled={!!conflict}
+                      onClick={() => confirm(bypassOnly, true)}
                     >
                       Merge with ruleset bypass
                     </Button>
@@ -623,6 +704,19 @@ export function MergePanel({
                         : "The merge options or branch tips changed. Cancel and review them again."}
                     </p>
                   )}
+                  {!pending && needsReview && (
+                    <label className="flex items-center gap-2">
+                      <Checkbox
+                        checked={accepted === needsReview}
+                        onCheckedChange={(checked) =>
+                          setAccepted(
+                            checked === true ? needsReview : undefined,
+                          )
+                        }
+                      />
+                      Merge into {branch(pull.base_ref)} anyway
+                    </label>
+                  )}
                   <div className="merge-method-row">
                     <Button
                       type="submit"
@@ -630,7 +724,8 @@ export function MergePanel({
                       disabled={
                         mutation.pending ||
                         (!pending &&
-                          (staleConfirmation ||
+                          (blocked ||
+                            staleConfirmation ||
                             (createsMessage && !message.trim())))
                       }
                     >
@@ -646,7 +741,10 @@ export function MergePanel({
                       <Button
                         variant="outline"
                         disabled={mutation.pending}
-                        onClick={() => setConfirmation(undefined)}
+                        onClick={() => {
+                          mutation.reset();
+                          setConfirmation(undefined);
+                        }}
                       >
                         Cancel
                       </Button>

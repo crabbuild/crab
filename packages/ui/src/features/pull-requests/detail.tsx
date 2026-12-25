@@ -14,6 +14,7 @@ import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { PullChecks } from "./candidate-checks";
 import { waitingForChecks } from "./required-checks";
 import { ChangeBase } from "./change-base";
+import { useBranchPreview } from "./branch-update";
 import { EditPullRequest } from "./edit";
 import type { CodeThemes } from "@/lib/code-theme";
 import { DiscussionMetadata } from "@/components/discussion/metadata";
@@ -214,6 +215,7 @@ export function PullDetail({
     setEpoch((value) => value + 1);
   }
   const data = pull.unavailable ? undefined : (current ?? pull.data);
+  const comparison = useBranchPreview(repo, publicReader ? undefined : data);
   useItemTitle(data?.title);
   const suggestions = useSuggestionBatch(repo, number, data, csrf, account);
   const thread = Number(url.searchParams.get("thread"));
@@ -254,7 +256,7 @@ export function PullDetail({
     );
   const reviewRevision = `${data.version}:${data.head_oid}`;
   const canShowStack = data.state === "open" && !!data.head_ref;
-  const mergeStatus = mergeStatusSummary(data, repo);
+  const mergeStatus = mergeStatusSummary(data, repo, comparison);
   const MergeJumpIcon = mergeJumpIcons[mergeStatus.icon];
   const checksCount = data.merge_requirements.checks.length;
   const canShowDescriptionDrawer =
@@ -683,6 +685,8 @@ export function PullDetail({
               <div hidden={tab !== "conversation"}>
                 <div className="discussion-detail-layout">
                   <PullConversation
+                    comparison={comparison}
+                    mergeStatus={mergeStatus}
                     comment={comment}
                     active={tab === "conversation"}
                     refreshing={pull.loading || Boolean(pull.error)}

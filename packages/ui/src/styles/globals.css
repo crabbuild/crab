@@ -3602,10 +3602,8 @@ html:has(.change-workspace-full) {
 .required-checks li.expected svg {
   color: var(--warning);
 }
-.merge-footer .notice {
-  margin-bottom: 0;
-  padding: --spacing(3);
-  min-height: 0;
+.merge-footer > [data-slot="alert"] {
+  margin-top: --spacing(3);
 }
 @media (max-width: 640px) {
   .pull-title h2 {

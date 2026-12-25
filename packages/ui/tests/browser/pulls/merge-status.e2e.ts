@@ -436,7 +436,14 @@ test("repository merge methods govern the picker and a pending rebase retains it
     panel.getByRole("textbox", { name: /commit message/ }),
   ).toHaveCount(0);
   await panel.getByRole("button", { name: "Confirm merge" }).click();
-  await expect(panel.getByRole("alert")).toBeVisible();
+  const warning = panel.getByRole("alert");
+  await expect(warning).toBeVisible();
+  const actions = panel.locator(".merge-method-row");
+  const bottom = await actions.evaluate(
+    (el) => el.getBoundingClientRect().bottom,
+  );
+  const top = await warning.evaluate((el) => el.getBoundingClientRect().top);
+  expect(top - bottom).toBeGreaterThanOrEqual(12);
   await page.reload();
   await panel.getByRole("button", { name: "Retry merge" }).click();
   await expect(panel).toContainText("rebased changes through");
