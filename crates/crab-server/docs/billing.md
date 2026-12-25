@@ -943,6 +943,95 @@ matching resolved notification before collection resumes. Keep `result.json`
 with the build and rendered rules. Repeat the exercise through the target
 cluster's discovery, ingress, real test webhook and on-call route before cutover.
 
+## Compare capacity reservations with Cellar
+
+The [native Billing Cell](../src/cells/billing/mod.rs) is compiled only in tests.
+PostgreSQL remains authoritative. The comparison creates synthetic payers and
+uses a disposable PostgreSQL 17 container and a local Cellar node with object
+durability. It needs Docker and the embedded UI build. It uses no Stripe account.
+
+Run from the repository root.
+
+```sh
+python3 crates/crab-server/tests/qualify_billing_capacity.py
+```
+
+Each row measures 512 operations after 32 warmups. Egress reserves 8 MiB.
+An upload reserves 2 GiB, shrinks to 16 MiB and releases the ticket.
+These are capacity decisions. The benchmark transfers no payload data.
+The runner rotates three configurations through three rounds. Each comparison
+uses a new database and pairs Cellar with PostgreSQL. It records host load
+at the start of each run where available. Raw latencies are in microseconds.
+To pass, one concurrent configuration must match or improve throughput and
+p50, p95 and p99 latency in every workload using the three-run medians.
+
+| Configuration | In-flight groups | WAL truncation threshold |
+| --- | ---: | ---: |
+| Serial | 1 | 128 pages |
+| Concurrent | 2 | 128 pages |
+| Concurrent with longer WAL | 2 | 2,048 pages |
+
+The [batch worker](../src/cells/billing/batch.rs) combines up to 32 pending
+reservations in one shared capacity Cell. Payer keys isolate limits and tickets.
+Each member keeps its own receipt so a retry can arrive alone or in a new
+group. Callers await the durable reply before submitting a dependent step.
+Cellar serializes SQL mutations and replica uploads for each Cell. A second
+independent group can enter while the first waits for durability.
+
+Raising the write-ahead log (WAL) threshold defers blocking truncations that
+can capture a full database image. It allows more temporary disk use.
+Passive checkpoints and object durability remain enabled. The runner first
+checks recovery after an abrupt process exit with the local replica removed.
+These fixed thresholds reproduce the original experiment. The server uses
+4,096 pages. Only the benchmark and crash fixture override that setting.
+
+Each `group` line includes warmups. Divide requests by commits to get the
+mean batch size. Mean times per batch cover routing into the Cell, the
+transaction and the wait for Cellar's durability proof. A commit count
+does not measure bucket requests. The local fixture makes no cloud calls.
+
+### Local batching results
+
+These results predate the upgrade to Cellar 0.4.0. Rerun the comparison
+before drawing conclusions about the current SDK.
+
+Each pair shows median **Cellar / PostgreSQL** operations per second.
+The shared 12-core Mac was running other VMs and builds. One-minute load
+averages ranged from 12.34 to 17.42 at startup. Each comparison used
+Cellar 0.2.6 with a SQLite development bucket and a fresh PostgreSQL 17.12
+container with eight connections. Compare within each pair because host
+load varied between runs.
+
+| Operation | Clients | Payers | Serial | Concurrent | Concurrent with longer WAL |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Egress | 1 | 1 | 374.5 / 155.0 | 383.5 / 279.5 | 447.5 / 250.7 |
+| Egress | 8 | 1 | 1144.7 / 624.1 | 2036.5 / 831.3 | 1040.8 / 871.6 |
+| Egress | 8 | 8 | 1487.0 / 840.5 | 635.1 / 932.8 | 2058.2 / 640.3 |
+| Upload | 1 | 1 | 94.0 / 47.1 | 100.8 / 64.9 | 106.8 / 82.9 |
+| Upload | 8 | 1 | 466.9 / 228.6 | 405.4 / 246.5 | 571.4 / 441.6 |
+| Upload | 8 | 8 | 376.5 / 327.8 | 293.6 / 312.3 | 503.2 / 264.3 |
+
+**Neither concurrent configuration reached parity.** With the longer WAL,
+Cellar had higher median throughput in all six workloads but missed two
+latency checks. Single-client egress p50 was 2.058 ms versus 1.961 ms.
+With eight clients sharing a payer, egress p99 was 48.056 ms versus
+45.264 ms.
+
+For eight-payer uploads, the median of per-run mean waits for the output
+gate was 2.83 ms for serial submissions, 6.41 ms for concurrent submissions
+and 3.48 ms with concurrency and the longer WAL. The last configuration
+ranged from 366.6 to 515.5 cycles/s versus PostgreSQL's 102.3 to 383.2.
+It won two of the three runs. The shared host limits attribution.
+
+The [recovery test](../src/cells/billing/tests.rs) replayed all 64
+acknowledged tickets with their original revisions after the process
+exited without shutdown and the local replica was moved aside.
+
+This local comparison excludes remote object storage and peer handoff.
+Before cutover, also verify multipart recovery, storage claims, transfers,
+month close, Stripe reconciliation and ledger restore against the current
+billing fixtures. Keep the existing ledger until those checks pass.
+
 ## Verify against Stripe test mode
 
 The ignored tests use a disposable PostgreSQL database, a test API key and a

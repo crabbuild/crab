@@ -1,0 +1,141 @@
+//! Payer-scoped capacity reservations. Reserved bytes are never invoice quantities.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::{
+    Error, Result,
+    application::{
+        Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
+    },
+};
+
+pub(super) mod batch;
+mod egress;
+mod uploads;
+
+pub(crate) use egress::{ReserveEgress, SetEgress};
+pub(crate) use uploads::{ConfigureUploads, Release, Reserve, Resize};
+
+pub(in crate::cells) const CLASS: &str = "Billing";
+pub(in crate::cells) const NAMESPACE: &str = "BILLING";
+
+pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> Result<()> {
+    let exists = context.query(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='billing_identity'",
+        &[],
+    )?;
+    if exists.rows.is_empty() {
+        if !create {
+            return Err(Error::NotInitialized);
+        }
+        context.install_schema(include_str!("schema.sql"))?;
+        context.query(
+            "INSERT INTO billing_identity(singleton, format) VALUES (1, 1)",
+            &[],
+        )?;
+        return Ok(());
+    }
+    let rows = context.query("SELECT format FROM billing_identity WHERE singleton=1", &[])?;
+    match rows.rows.first().map(Vec::as_slice) {
+        Some([SqlValue::Integer(1)]) => Ok(()),
+        _ => Err(Error::SchemaUnavailable),
+    }
+}
+
+fn key(payer: Uuid) -> Result<SqlValue> {
+    if payer.is_nil() {
+        return Err(Error::Invalid("missing billing payer"));
+    }
+    Ok(SqlValue::Blob(payer.as_bytes().to_vec()))
+}
+
+pub(crate) struct Inspect;
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Capacity {
+    pub bytes_per_second: Option<i64>,
+    pub max_concurrent: Option<i64>,
+    pub staging_bytes: Option<i64>,
+    pub active: i64,
+    pub reserved: i64,
+}
+
+impl Read for Inspect {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 1;
+    type Input = Uuid;
+    type Output = Capacity;
+
+    fn execute(context: &mut Transaction<'_>, payer: Uuid) -> Result<Capacity> {
+        let result = context.query(
+            "SELECT bytes_per_second, max_concurrent, staging_bytes,
+             (SELECT count(*) FROM billing_uploads WHERE organization=?1),
+             (SELECT coalesce(sum(reserved_bytes),0) FROM billing_uploads WHERE organization=?1)
+             FROM (SELECT ?1 AS organization) LEFT JOIN billing_payers USING(organization)",
+            &[key(payer)?],
+        )?;
+        let Some(
+            [
+                rate,
+                slots,
+                bytes,
+                SqlValue::Integer(active),
+                SqlValue::Integer(reserved),
+            ],
+        ) = result.rows.first().map(Vec::as_slice)
+        else {
+            return Err(Error::Invalid("billing capacity missing"));
+        };
+        let limit = |value: &SqlValue| match value {
+            SqlValue::Null => Ok(None),
+            SqlValue::Integer(n) if *n > 0 => Ok(Some(*n)),
+            _ => Err(Error::Invalid("invalid billing capacity")),
+        };
+        Ok(Capacity {
+            bytes_per_second: limit(rate)?,
+            max_concurrent: limit(slots)?,
+            staging_bytes: limit(bytes)?,
+            active: *active,
+            reserved: *reserved,
+        })
+    }
+}
+
+pub(in crate::cells) fn dispatch_read(
+    context: &mut Transaction<'_>,
+    operation: u32,
+    input: Value,
+) -> Result<Value> {
+    match operation {
+        Inspect::ID => invoke_read::<Inspect>(context, input),
+        _ => Err(Error::Invalid("unknown billing query")),
+    }
+}
+
+pub(in crate::cells) fn dispatch_mutation(
+    context: &mut Transaction<'_>,
+    operation: u32,
+    input: Value,
+) -> Result<MutationResult<Value>> {
+    let result = match operation {
+        SetEgress::ID => invoke_mutation::<SetEgress>(context, input),
+        ReserveEgress::ID => invoke_mutation::<ReserveEgress>(context, input),
+        ConfigureUploads::ID => invoke_mutation::<ConfigureUploads>(context, input),
+        Reserve::ID => invoke_mutation::<Reserve>(context, input),
+        Resize::ID => invoke_mutation::<Resize>(context, input),
+        Release::ID => invoke_mutation::<Release>(context, input),
+        _ => Err(Error::Invalid("unknown billing command")),
+    }?;
+    if matches!(result, MutationResult::Success(_)) {
+        context.query(
+            "UPDATE billing_identity SET app_revision=app_revision+1 WHERE singleton=1",
+            &[],
+        )?;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests;
