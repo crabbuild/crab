@@ -45,7 +45,9 @@ async fn upload_limits_serialize_growth_across_workers_and_isolate_payers() {
             .await
             .unwrap();
     }
-    let second = Billing::open(&restoration::billing_config()).await.unwrap();
+    let second = Billing::open(&restoration::billing_config(), billing.cells.clone())
+        .await
+        .unwrap();
     let tracker = &h.server.receives;
     let mut attempts = stream::iter(0..32)
         .map(|i| {
@@ -599,7 +601,9 @@ async fn reviewed_upload_recovery_holds_multipart_bytes_until_s3_cleanup() {
     .error_for_status()
     .unwrap();
 
-    let crashed = Billing::open(&restoration::billing_config()).await.unwrap();
+    let crashed = Billing::open(&restoration::billing_config(), billing.cells.clone())
+        .await
+        .unwrap();
     let reserve = |size| crashed.reserve_upload(&h.server.receives, payer, repo.id, size);
     let plain = reserve(10).await.unwrap().unwrap();
     let part = reserve(20).await.unwrap().unwrap();

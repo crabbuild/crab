@@ -1,0 +1,176 @@
+use super::*;
+use crate::cells::{Address, billing::ledger};
+use tower::ServiceExt;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL with a test merchant"]
+async fn stage_paused_billing_ledger_and_verify_repeated_copy() {
+    let h = restoration::billing_harness().await;
+    let billing = h.server.billing.as_ref().unwrap();
+    let path = "/internal/billing/stage-cellar";
+    let management = crate::server::management::router(h.server.clone(), axum::Router::new());
+    let stage = || {
+        management
+            .clone()
+            .oneshot(axum::http::Request::post(path).body(Body::empty()).unwrap())
+    };
+    assert_eq!(stage().await.unwrap().status(), StatusCode::CONFLICT);
+    query("UPDATE crab_billing_merchant SET collection_paused=true")
+        .execute(&billing.pool)
+        .await
+        .unwrap();
+    query(
+        "INSERT INTO crab_billing_webhooks(event,kind,stripe_object)
+           SELECT 'evt_'||i,'invoice.paid','in_'||i FROM generate_series(1,260) i",
+    )
+    .execute(&billing.pool)
+    .await
+    .unwrap();
+    let response = stage().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let first: ledger::Manifest = serde_json::from_slice(&body).unwrap();
+    assert_eq!(first.tables, 50);
+    assert!(first.rows >= 261);
+    let again = billing.stage_cellar().await.unwrap();
+    assert!(again.generation > first.generation);
+    assert_eq!(again.digest, first.digest);
+    query("UPDATE crab_billing_webhooks SET processed=true WHERE event='evt_2'")
+        .execute(&billing.pool)
+        .await
+        .unwrap();
+    let changed = billing.stage_cellar().await.unwrap();
+    assert_ne!(changed.digest, first.digest);
+    assert_eq!(
+        billing
+            .cells
+            .query::<ledger::Current>(Address::Billing, None, ())
+            .await
+            .unwrap()
+            .output,
+        Some(changed)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL with a test merchant"]
+async fn signed_checkout_redelivery_keeps_one_completed_event() {
+    let h = restoration::billing_harness().await;
+    let billing = h.server.billing.as_ref().unwrap();
+    let secret =
+        std::fs::read_to_string(restoration::billing_config().stripe_webhook_secret_file).unwrap();
+    let ts = now();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "id":"evt_fixture","livemode":false,"type":"checkout.session.completed",
+        "created":ts,"data":{"object":{"id":"cs_test_unrelated"}}
+    }))
+    .unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.trim().as_bytes()).unwrap();
+    mac.update(format!("{ts}.").as_bytes());
+    mac.update(&body);
+    let signature = format!("t={ts},v1={:x}", mac.finalize().into_bytes());
+    let send = |header: &str| {
+        h.http
+            .post(format!("{}/api/billing/stripe/webhook", h.origin))
+            .header("stripe-signature", header)
+            .body(body.clone())
+            .send()
+    };
+    assert!(send("invalid").await.unwrap().status().is_client_error());
+    send(&signature).await.unwrap().error_for_status().unwrap();
+    query("DELETE FROM crab_billing_webhooks WHERE event='evt_fixture'")
+        .execute(&billing.pool)
+        .await
+        .unwrap();
+    let worker =
+        crate::billing::Billing::open(&restoration::billing_config(), billing.cells.clone())
+            .await
+            .unwrap();
+    worker.consume_event(&h.server).await.unwrap();
+    let pending = billing
+        .cells
+        .query::<crate::cells::billing::payments::Pending>(
+            Address::Billing,
+            None,
+            (0, String::new(), i64::MAX),
+        )
+        .await
+        .unwrap();
+    assert!(pending.output.is_empty());
+    for _ in 0..2 {
+        send(&signature).await.unwrap().error_for_status().unwrap();
+        billing.consume_event(&h.server).await.unwrap();
+    }
+    let rows: Vec<bool> =
+        query_scalar("SELECT processed FROM crab_billing_webhooks WHERE event='evt_fixture'")
+            .fetch_all(&billing.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, [true]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL with a test merchant"]
+async fn restored_postgres_cannot_restart_a_staged_invoice_attempt() {
+    use crate::billing::{UsageRow, write};
+    use crate::cells::billing::payments::{Journal, Operation, Seal};
+
+    let h = restoration::billing_harness().await;
+    let billing = h.server.billing.as_ref().unwrap();
+    let payer = Uuid::now_v7();
+    query("UPDATE crab_billing_merchant SET collection_paused=true")
+        .execute(&billing.pool)
+        .await
+        .unwrap();
+    query("INSERT INTO crab_billing_accounts(organization,authorizing_actor,setup_attempt,created_at,plan_revision)
+           VALUES($1,$1,$1,0,1)").bind(payer).execute(&billing.pool).await.unwrap();
+    let usage = UsageRow {
+        period_start: 0,
+        period_end: 1,
+        active_start: 0,
+        active_end: 1,
+        stored_byte_seconds: "9".repeat(38),
+        downloaded_bytes: 0,
+        measured_through: 1,
+    };
+    query("INSERT INTO crab_billing_periods(organization,period_start,period_end,active_start,active_end,stored_byte_seconds,downloaded_bytes,measured_through,coverage_digest)
+           VALUES($1,0,1,0,1,$2::text::numeric,0,1,repeat('b',64))")
+        .bind(payer).bind(&usage.stored_byte_seconds).execute(&billing.pool).await.unwrap();
+    query("INSERT INTO crab_billing_invoice_operations(organization,period_start,step,request_digest,started_at)
+           VALUES($1,0,'draft',repeat('a',64),NOW()-INTERVAL '2 days')")
+        .bind(payer).execute(&billing.pool).await.unwrap();
+    billing.stage_cellar().await.unwrap();
+    query("DELETE FROM crab_billing_invoice_operations WHERE organization=$1")
+        .bind(payer)
+        .execute(&billing.pool)
+        .await
+        .unwrap();
+    let seal = |row| {
+        write::<Seal>(
+            &billing.cells,
+            (payer, "cus_test".into(), "b".repeat(64), row),
+        )
+    };
+    assert_eq!(
+        seal(usage.clone()).await.unwrap().output.as_ref(),
+        Some(&usage)
+    );
+    let mut changed = usage;
+    changed.downloaded_bytes = 1;
+    assert_eq!(seal(changed).await.unwrap().output, None);
+    let dispatch = |digest| {
+        write::<Journal>(
+            &billing.cells,
+            Operation {
+                payer,
+                period: 0,
+                step: "draft".into(),
+                digest,
+                started: now(),
+                receipt: None,
+            },
+        )
+    };
+    assert_eq!(dispatch("c".repeat(64)).await.unwrap().output, None);
+    assert_eq!(dispatch("a".repeat(64)).await.unwrap().output, Some(false));
+}

@@ -76,7 +76,7 @@ async fn shared_egress_paces_http_and_catalog_across_pools_but_charges_only_deli
     // This independent instance opens its own PostgreSQL connections after the
     // limit is set. A process-local permit would give each pool a fresh window.
     let second = Arc::new(
-        super::super::Billing::open(&restoration::billing_config())
+        super::super::Billing::open(&restoration::billing_config(), billing.cells.clone())
             .await
             .unwrap(),
     );

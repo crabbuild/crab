@@ -29,6 +29,7 @@ mod egress;
 mod import_cutover;
 mod inception;
 mod ledger_restore;
+mod migration;
 mod monitoring;
 mod restoration;
 mod s3_clock;
@@ -885,7 +886,7 @@ async fn exercise_retired_payloads(
         super::history_retirement::require_idle(&h.server, id).await,
         Err(crate::app::Error::Conflict)
     ));
-    let replacement = super::Billing::open(&restoration::billing_config())
+    let replacement = super::Billing::open(&restoration::billing_config(), billing.cells.clone())
         .await
         .unwrap();
     for _ in 0..2 {
@@ -1519,7 +1520,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
         "line-downloads",
         "finalize",
     ] {
-        let worker = super::Billing::open(&restoration::billing_config())
+        let worker = super::Billing::open(&restoration::billing_config(), billing.cells.clone())
             .await
             .unwrap();
         worker.stripe.lose_reply_for(format!("{intent}-{step}"));

@@ -15,7 +15,6 @@ use std::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-#[cfg(test)]
 use super::billing;
 use super::{
     Address, Error, Result, actions, catalog, directory, organization, package_registry,
@@ -776,7 +775,6 @@ impl Cell for ApplicationCell {
                     Address::Organization(id) => {
                         organization::initialize(&transaction, id, create)?
                     }
-                    #[cfg(test)]
                     Address::Billing => billing::initialize(&transaction, create)?,
                     Address::Tenant(id) => tenant::initialize(&transaction, id, create)?,
                     Address::Directory => directory::initialize(
@@ -916,7 +914,6 @@ fn execute(context: &mut Transaction<'_>, request: Request) -> Result<Reply> {
             Address::Organization(_) => {
                 organization::dispatch_read(context, request.operation, request.input)?
             }
-            #[cfg(test)]
             Address::Billing => {
                 billing::dispatch_read(context, request.operation, request.input)?
             }
@@ -985,7 +982,6 @@ fn execute(context: &mut Transaction<'_>, request: Request) -> Result<Reply> {
         Address::Organization(_) => {
             organization::dispatch_mutation(application, request.operation, request.input)
         }
-        #[cfg(test)]
         Address::Billing => {
             billing::dispatch_mutation(application, request.operation, request.input)
         }
@@ -1047,7 +1043,6 @@ fn command_receipts(target: Address) -> &'static str {
         Address::Catalog(_) => "catalog_command_receipts",
         Address::XetIndex(_) => "xet_index_command_receipts",
         Address::PackageRegistryCatalog => "package_registry_catalog_command_receipts",
-        #[cfg(test)]
         Address::Billing => "billing_command_receipts",
         Address::PackageRegistry(_) => "registry_command_receipts",
     }
@@ -1095,7 +1090,6 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
         Address::Organization(_) => {
             "SELECT app_revision FROM organization_identity WHERE singleton = 1"
         }
-        #[cfg(test)]
         Address::Billing => "SELECT app_revision FROM billing_identity WHERE singleton = 1",
         Address::Tenant(_) => "SELECT app_revision FROM tenant_identity WHERE singleton = 1",
         Address::Catalog(_) => return catalog::revision(context),
@@ -1169,7 +1163,6 @@ pub(crate) fn compiled_with_xet_limit(
         }))
     })
     .map_err(Error::sdk)?;
-    #[cfg(test)]
     let registry = registry
         .cell(billing::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {

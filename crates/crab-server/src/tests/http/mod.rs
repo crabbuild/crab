@@ -705,15 +705,7 @@ impl Harness {
         let unprepared_directory = auth_files
             .as_ref()
             .is_some_and(|files| files.unprepared_directory);
-        let billing = match auth_files.as_ref().and_then(|files| files.billing.clone()) {
-            Some(mut config) => {
-                config.public_url = Url::parse(&origin).unwrap();
-                Some(Arc::new(
-                    crate::billing::Billing::open(&config).await.unwrap(),
-                ))
-            }
-            None => None,
-        };
+        let billing_config = auth_files.as_ref().and_then(|files| files.billing.clone());
         let auth = if let Some(auth_files) = auth_files {
             let auth_config = if github {
                 crate::OidcConfig {
@@ -836,6 +828,17 @@ impl Harness {
                 runtime = Some(cells as Arc<dyn crate::cells::runtime::TestShutdown>);
                 client
             }
+        };
+        let billing = match billing_config {
+            Some(mut config) => {
+                config.public_url = Url::parse(&origin).unwrap();
+                Some(Arc::new(
+                    crate::billing::Billing::open(&config, client.clone())
+                        .await
+                        .unwrap(),
+                ))
+            }
+            None => None,
         };
         client
             .repository(repository.id)

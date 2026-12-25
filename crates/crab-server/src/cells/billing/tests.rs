@@ -709,3 +709,107 @@ async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
     )
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_import_does_not_publish_or_accept_stale_writers() {
+    let runtime = start().await;
+    let client = &runtime.client;
+    let target = Address::Billing;
+    client.initialize(target).await.unwrap();
+    let begin = || client.command::<ledger::Begin>(target, identity(), "acct_fixture".into());
+    let original = begin().await.unwrap().output;
+    let manifest = ledger::Manifest {
+        generation: original,
+        tables: 1,
+        rows: 0,
+        parts: 0,
+        bytes: 0,
+        digest: String::new(),
+    };
+    client
+        .command::<ledger::Publish>(target, identity(), manifest)
+        .await
+        .unwrap();
+    let pending = begin().await.unwrap().output;
+    let append = || {
+        client.command::<ledger::Append>(
+            target,
+            identity(),
+            (
+                pending,
+                0,
+                vec![ledger::Part {
+                    relation: "merchant".into(),
+                    key: "1".into(),
+                    part: 0,
+                    payload: "{}".into(),
+                }],
+            ),
+        )
+    };
+    append().await.unwrap();
+    assert!(append().await.is_err());
+    let retry = begin().await.unwrap();
+    assert!(retry.output > pending);
+    assert!(append().await.is_err());
+    let current = client
+        .query::<ledger::Current>(target, Some(retry.receipt), ())
+        .await
+        .unwrap();
+    assert_eq!(current.output.unwrap().generation, original);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_event_identity_and_paid_invoices_survive_replay() {
+    let runtime = start().await;
+    let client = &runtime.client;
+    let target = Address::Billing;
+    client.initialize(target).await.unwrap();
+    let event = |created, processed| {
+        client.command::<payments::RecordEvent>(
+            target,
+            identity(),
+            payments::Event {
+                id: "evt_test".into(),
+                kind: "invoice.paid".into(),
+                object: "in_test".into(),
+                created,
+                processed,
+            },
+        )
+    };
+    assert!(event(1, false).await.unwrap().output);
+    assert!(event(1, true).await.unwrap().output);
+    assert!(event(1, false).await.unwrap().output);
+    assert!(!event(2, false).await.unwrap().output);
+    let payer = Uuid::now_v7();
+    let pay = |status: &str, total| {
+        client.command::<payments::Reconcile>(
+            target,
+            identity(),
+            payments::Payment {
+                payer,
+                period: 1,
+                invoice: Some("in_test".into()),
+                total,
+                status: status.into(),
+                next: None,
+                issue: None,
+                issue_at: 0,
+            },
+        )
+    };
+    for (status, total, accepted) in [
+        ("open", 12, true),
+        ("uncollectible", 12, true),
+        ("paid", 12, true),
+        ("open", 12, false),
+        ("paid", 13, false),
+        ("void", 12, false),
+        ("paid", 12, true),
+    ] {
+        assert_eq!(pay(status, total).await.unwrap().output, accepted);
+    }
+    runtime.shutdown().await.unwrap();
+}

@@ -49,7 +49,9 @@ async fn storage_limits_serialize_claims_and_block_publication_without_blocking_
         configure(before + 8).await.unwrap().status(),
         StatusCode::OK
     );
-    let second = Billing::open(&restoration::billing_config()).await.unwrap();
+    let second = Billing::open(&restoration::billing_config(), billing.cells.clone())
+        .await
+        .unwrap();
     let (left, right) = tokio::join!(
         billing.protect_lfs_uploads(&repo, &[([1; 32], 8)]),
         second.protect_lfs_uploads(&repo, &[([2; 32], 8)])
