@@ -19,6 +19,7 @@ The CLI and repository HTTP server have separate release workflows.
   alpha rebuilds leave it unchanged. Keep checkout-only mounts out of the package.
 - `.github/workflows/http-server-release.yml` handles `crab-server-v*` tags.
   Qualified server releases are disabled pending [native Cellar qualification](crates/crab-server/CELLAR.md).
+  For isolated runner trials, [package and authenticate offline Actions media](crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
   A CLI release does not require a server tag or a server version bump.
 
 The steps below apply to the CLI. Local release tooling only builds artifacts.

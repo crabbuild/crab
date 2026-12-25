@@ -10,7 +10,10 @@ use crate::{
     },
     app::{self, Result},
     cells::repository::{
-        integrations::Provider,
+        actions::{
+            gate::{Comparison, Evidence, Parents},
+            queue::{Publication, Request},
+        },
         required_checks::{Get, Input, Reports, Run, Status},
     },
     repository::Repository,
@@ -25,6 +28,15 @@ pub(super) struct RequiredCheck {
 }
 
 impl RequiredCheck {
+    pub(super) fn waiting_for_workflow(&self) -> bool {
+        self.report.workflow_id.is_some()
+            && matches!(self.state(), None | Some(StatusState::Pending))
+    }
+
+    pub(super) fn queue_request(&self) -> Option<&Request> {
+        self.report.request.as_deref()
+    }
+
     pub(super) fn state(&self) -> Option<StatusState> {
         self.report.state
     }
@@ -52,6 +64,8 @@ impl RequiredCheck {
 
 #[derive(Serialize)]
 struct Report {
+    #[serde(skip)]
+    request: Option<Box<Request>>,
     state: Option<StatusState>,
     description: Option<String>,
     target_url: Option<String>,
@@ -61,11 +75,18 @@ struct Report {
     run_status: Option<CheckStatus>,
     conclusion: Option<CheckConclusion>,
     provider: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workflow_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actions_run_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tested_sha: Option<String>,
 }
 
 impl Report {
     fn waiting(provider: &'static str, description: Option<&str>) -> Self {
         Self {
+            request: None,
             state: None,
             description: description.map(str::to_owned),
             target_url: None,
@@ -75,6 +96,9 @@ impl Report {
             run_status: None,
             conclusion: None,
             provider,
+            workflow_id: None,
+            actions_run_id: None,
+            tested_sha: None,
         }
     }
 
@@ -90,16 +114,12 @@ impl Report {
         })
     }
 
-    fn run(run: &Run, provider: Option<Provider>) -> Result<Self> {
+    fn run(run: &Run, provider: &'static str, strict: bool) -> Result<Self> {
         let status = checks::check_status(run.status)?;
         let conclusion = run.conclusion.map(checks::check_conclusion).transpose()?;
         let evidence = run.evidence.as_ref();
         Ok(Self {
-            state: Some(checks::requirement_state(
-                provider.is_some(),
-                status,
-                conclusion,
-            )),
+            state: Some(checks::requirement_state(strict, status, conclusion)),
             description: evidence.and_then(|evidence| evidence.description.clone()),
             target_url: evidence.and_then(|evidence| evidence.target_url.clone()),
             author: evidence.map(|evidence| evidence.author.clone()),
@@ -107,7 +127,7 @@ impl Report {
             run_id: Some(run.number),
             run_status: Some(status),
             conclusion,
-            provider: provider.map_or("crab_check_run", Provider::id),
+            ..Self::waiting(provider, None)
         })
     }
 
@@ -125,13 +145,67 @@ pub(super) async fn load(
     server: &Server,
     repo: &Repository,
     rule: &BranchProtection,
-    pull: u64,
+    pull: &super::PullRequest,
+    base: Option<&str>,
     head: &str,
-    candidate: Option<&str>,
+    target: super::MergeCheckTarget<'_>,
 ) -> Result<(Vec<RequiredCheck>, Option<Vec<RequiredCheck>>)> {
-    if rule.required_checks.is_empty() && rule.required_integrations.is_empty() {
+    let candidate = match target {
+        super::MergeCheckTarget::Queue(oid) => oid,
+        super::MergeCheckTarget::Tested(oid) => Some(oid),
+        super::MergeCheckTarget::Head(_) => None,
+    };
+    if rule.required_checks.is_empty()
+        && rule.required_integrations.is_empty()
+        && rule.required_workflows.is_empty()
+    {
         return Ok((vec![], candidate.map(|_| vec![])));
     }
+    // One selected-ref read covers every required workflow. The final
+    // publication pass observes both tips under the comparison leases.
+    let comparison = if !rule.required_workflows.is_empty()
+        && pull.head_repository.is_none()
+        && let Some(base) = base
+    {
+        let mut names =
+            std::collections::BTreeSet::from([pull.base_ref.clone(), pull.head_ref.clone()]);
+        let queued = matches!(target, super::MergeCheckTarget::Queue(_));
+        let name = crate::git::receive::merge_candidate_ref(pull.number);
+        if queued && candidate.is_some() {
+            names.insert(name.clone());
+        }
+        let live = repo.ref_view_for_refs(&names).await?;
+        // In a speculative window the prefix may be the preceding candidate.
+        // PR evidence always covers the real branch, queue evidence the prefix.
+        if live.head() == pull.base_ref
+            && let Some(branch) = live.refs().get(&pull.base_ref)
+            && (queued || branch == base)
+            && live
+                .refs()
+                .get(&pull.head_ref)
+                .is_some_and(|oid| oid == head)
+        {
+            Parents::capture(&live, &pull.base_ref, &pull.head_ref).map(|parents| Comparison {
+                parents,
+                queue: candidate
+                    .filter(|oid| queued && live.refs().get(&name).is_some_and(|v| v == *oid))
+                    .and_then(|oid| {
+                        Some(Publication {
+                            commit: oid.to_owned(),
+                            transaction: live.visible_ref_transactions().get(&name)?.clone(),
+                            prefix: base.to_owned(),
+                        })
+                    }),
+                base: branch.clone(),
+                epoch: repo.ownership_epoch,
+                version: pull.version,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let cell = app::repository_cell(server, repo)?;
     let reports = app::query_output(
         cell.client
@@ -140,7 +214,9 @@ pub(super) async fn load(
                 None,
                 Input {
                     head: head.to_owned(),
-                    pull,
+                    pull: pull.number,
+                    comparison,
+                    workflows: rule.required_workflows.clone(),
                     candidate: candidate.map(str::to_owned),
                     contexts: rule.required_checks.clone(),
                     connections: if crate::api::integrations::shared_key(server).is_some() {
@@ -180,7 +256,7 @@ fn evaluate(rule: &BranchProtection, reports: Reports) -> Result<Vec<RequiredChe
             .runs
             .iter()
             .find(|run| statuses::same_context(&run.name, context))
-            .map(|run| Report::run(run, None))
+            .map(|run| Report::run(run, "crab_check_run", false))
             .transpose()?;
         // All reported sources must pass. Keep the strongest blocker in the
         // published summary fields and expose the other source as evidence.
@@ -205,7 +281,7 @@ fn evaluate(rule: &BranchProtection, reports: Reports) -> Result<Vec<RequiredChe
         let (context, report) = if let Some(connection) = connection {
             let provider = connection.provider;
             match &connection.run {
-                Some(run) => (run.name.clone(), Report::run(run, Some(provider))?),
+                Some(run) => (run.name.clone(), Report::run(run, provider.id(), true)?),
                 None => (
                     connection.name.clone(),
                     Report::waiting(
@@ -228,6 +304,37 @@ fn evaluate(rule: &BranchProtection, reports: Reports) -> Result<Vec<RequiredChe
             report,
             additional_report: None,
             integration: Some(*id),
+        });
+    }
+    for id in &rule.required_workflows {
+        let mut context = format!("Crab Actions / {id}");
+        let mut report = match reports.workflows.get(id) {
+            Some(Evidence::Current { run, merge, check }) => {
+                context = check.name.clone();
+                let mut report = Report::run(check, "crab_actions", true)?;
+                report.actions_run_id = Some(*run);
+                report.tested_sha = Some(merge.clone());
+                report
+            }
+            Some(Evidence::Needed(request)) => Report {
+                request: Some(request.clone()),
+                ..Report::waiting(
+                    "crab_actions",
+                    Some("Waiting for the queue worker to request checks."),
+                )
+            },
+            Some(Evidence::Blocked(reason)) => Report::waiting("crab_actions", Some(reason)),
+            None => Report::waiting(
+                "crab_actions",
+                Some("An exact candidate workflow result is required."),
+            ),
+        };
+        report.workflow_id = Some(*id);
+        required.push(RequiredCheck {
+            context,
+            report,
+            additional_report: None,
+            integration: None,
         });
     }
     Ok(required)

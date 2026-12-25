@@ -257,6 +257,11 @@ impl Repository {
             && root.store.bucket_identity() == self.layout.store().bucket_identity()
     }
 
+    /// The address of this repository, `owner/name`.
+    pub(crate) fn full_name(&self) -> String {
+        format!("{}/{}", self.config.owner, self.config.name)
+    }
+
     pub(crate) fn is_personal(&self) -> bool {
         self.personal_namespace.is_some()
             || (self.organization.is_none()
@@ -992,9 +997,13 @@ impl Repository {
     ) -> Result<RemoteGitRepository> {
         // Native Git and mutation validation must not depend on optional browse
         // indexes or pay their origin requests on the foreground push path.
-        self.open_capsule_repository(server, options, cancellation)
-            .await
-            .map(|(_, repository)| repository)
+        self.open_capsule_repository(
+            server,
+            options.without_ref_namespace(crate::git::ACTIONS_EVENTS),
+            cancellation,
+        )
+        .await
+        .map(|(_, repository)| repository)
     }
 
     async fn open_browse(
@@ -1012,7 +1021,9 @@ impl Repository {
                 layout.clone(),
                 identity.clone(),
                 Arc::clone(&server.runtime),
-                server.options,
+                server
+                    .options
+                    .without_ref_namespace(crate::git::ACTIONS_EVENTS),
                 2 * 1024 * 1024 * 1024,
                 cancellation,
                 None,

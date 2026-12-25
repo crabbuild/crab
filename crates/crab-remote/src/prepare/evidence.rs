@@ -559,7 +559,11 @@ impl Source<'_> {
     }
 
     /// List `added` and all that the priors reach, sorted.
-    fn everything(&mut self, added: &[ObjectId], maximum: usize) -> Result<Vec<ObjectId>> {
+    pub(super) fn everything(
+        &mut self,
+        added: &[ObjectId],
+        maximum: usize,
+    ) -> Result<Vec<ObjectId>> {
         // Listing a closure reads the whole checkpoint, so later refs reuse it.
         self.load_checkpoint()?;
         let mut objects = added.to_vec();

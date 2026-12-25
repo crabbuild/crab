@@ -276,7 +276,8 @@ fn validate_report(
 
 fn run_view(run: &CheckRun) -> Value {
     let integration = run.integration();
-    json!({
+    let native = run.author.issuer == crate::cells::repository::ACTIONS_CHECK_ISSUER;
+    let mut view = json!({
         "id":run.number,
         "head_sha":run.oid,
         "name":run.name,
@@ -292,7 +293,12 @@ fn run_view(run: &CheckRun) -> Value {
         "completed_at":run.completed_at,
         "created_at":run.created_at,
         "updated_at":run.updated_at,
-    })
+    });
+    if native {
+        view["provider"] = json!("crab_actions");
+        view["actions_run_id"] = json!(run.author.subject);
+    }
+    view
 }
 
 fn detail_view(run: &CheckRun, output: &CheckOutput) -> Result<Value> {

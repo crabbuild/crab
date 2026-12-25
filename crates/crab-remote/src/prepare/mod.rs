@@ -98,6 +98,14 @@ pub struct Options<P> {
     /// Inspect this tip's changed paths even if it already has a visibility proof.
     pub inspect_visible_tip: Option<ObjectId>,
     pub subtree: Option<receive_plan::SubtreeObserver>,
+    /// Report whether this branch keeps the directory.
+    pub watched_directory: Option<receive_plan::WatchedDirectory>,
+    /// Refs to create at a previous tip on rewrite or deletion, keyed by
+    /// the created name and pointing to the original branch or tag name.
+    ///
+    /// Every created ref stores the complete object list of its history, so
+    /// the plan adds none for a branch that still reaches its previous commit.
+    pub retained_tips: BTreeMap<String, String>,
     /// Let evidence build on another ref's current tip instead of copying its closure.
     ///
     /// Only [`CapsuleArtifacts::commit_logged`] publishes such evidence. Its log must
@@ -1050,6 +1058,7 @@ struct Source<'a> {
     priors: Vec<Known>,
     inspect_visible_tip: Option<ObjectId>,
     subtree: Option<receive_plan::SubtreeObserver>,
+    watched_directory: Option<receive_plan::WatchedDirectory>,
     reads: Reads<'a>,
 }
 
@@ -1128,6 +1137,10 @@ impl GraphSource for Source<'_> {
 
     fn subtree(&mut self) -> Option<&mut receive_plan::SubtreeObserver> {
         self.subtree.as_mut()
+    }
+
+    fn watched_directory(&self) -> Option<&receive_plan::WatchedDirectory> {
+        self.watched_directory.as_ref()
     }
 
     fn trusted_kinds(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<Option<Kind>>> {
@@ -1252,7 +1265,7 @@ pub async fn prepare_capsule_with_commit_observer(
     visibility: impl Into<VisibilityReconciliation>,
     space: ScratchSpace,
     input: Option<impl BufRead + Send + 'static>,
-    updates: Vec<RefUpdate>,
+    mut updates: Vec<RefUpdate>,
     visibility_bases: BTreeMap<String, (String, ObjectId)>,
     cancel: &CancellationToken,
     options: Options<impl Fn(&str) -> RefPolicy + Send + 'static>,
@@ -1272,6 +1285,7 @@ pub async fn prepare_capsule_with_commit_observer(
         cancel,
         move |source, base, flag, cancel| {
             source.subtree = options.subtree;
+            source.watched_directory = options.watched_directory;
             let incoming = match input {
                 None => IncomingPack::empty(&space),
                 Some(mut input) => {
@@ -1293,11 +1307,12 @@ pub async fn prepare_capsule_with_commit_observer(
             let (plan, visibility, lenders) = plan_refs(
                 &incoming,
                 base,
-                &updates,
+                &mut updates,
                 &visibility_bases,
                 source,
                 &options.policy,
                 options.graph,
+                &options.retained_tips,
                 &mut commit_observer,
                 options.borrow_closures,
                 cancel,
@@ -1392,7 +1407,7 @@ pub async fn plan_verified(
     repository: RemoteGitRepository,
     visibility: impl Into<VisibilityReconciliation>,
     received: receive_plan::VerifiedObjects,
-    updates: Vec<RefUpdate>,
+    mut updates: Vec<RefUpdate>,
     cancel: &CancellationToken,
     options: Options<impl Fn(&str) -> RefPolicy + Send + 'static>,
 ) -> Result<(ValidatedRefUpdates, BTreeMap<String, GitVisibilityEdit>)> {
@@ -1406,14 +1421,16 @@ pub async fn plan_verified(
         cancel,
         move |source, base, _, cancel| {
             source.subtree = options.subtree;
+            source.watched_directory = options.watched_directory;
             let (plan, visibility, _) = plan_refs(
                 &received,
                 base,
-                &updates,
+                &mut updates,
                 &BTreeMap::new(),
                 source,
                 &options.policy,
                 options.graph,
+                &options.retained_tips,
                 &mut None,
                 false,
                 cancel,
@@ -1522,6 +1539,7 @@ async fn with_source<T: Send + 'static>(
             priors: Vec::new(),
             inspect_visible_tip,
             subtree: None,
+            watched_directory: None,
             reads: Reads {
                 handle: handle.clone(),
                 cancel: &cancel,
@@ -1566,21 +1584,37 @@ type RefPlan = (
 fn plan_refs<R: receive_plan::Received>(
     incoming: &R,
     base: &BTreeMap<String, ObjectId>,
-    updates: &[RefUpdate],
+    updates: &mut Vec<RefUpdate>,
     visibility_bases: &BTreeMap<String, (String, ObjectId)>,
     source: &mut Source<'_>,
     policy: &impl Fn(&str) -> RefPolicy,
     limits: GraphLimits,
+    retained_tips: &BTreeMap<String, String>,
     commit_observer: &mut Option<(String, Box<receive_plan::CommitObserver<'static>>)>,
     borrow_closures: bool,
     cancel: &CancellationToken,
 ) -> Result<RefPlan> {
     let started = Instant::now();
     let mut received = ReceivedGraph::new(incoming);
-    let plan =
+    let mut plan =
         receive_plan::validate(&mut received, base, updates, policy, source, limits, || {
             cancel.is_cancelled()
         })?;
+    // Validate only what was asked for. A previous commit is already published,
+    // and damage in it must not refuse the update that repairs or removes it.
+    for (name, reference) in retained_tips {
+        let reached =
+            plan.refs().contains_key(reference) && !plan.rewritten_refs().contains(reference);
+        let Some(tip) = source.refs.find(reference).filter(|_| !reached) else {
+            continue;
+        };
+        plan.retain_tip(name, tip.target, tip.peeled)?;
+        updates.push(RefUpdate {
+            name: name.clone(),
+            old: None,
+            new: Some(tip.target),
+        });
+    }
     tracing::info!(
         phase = "graph",
         objects = incoming.objects().count(),
@@ -1633,6 +1667,11 @@ fn plan_refs<R: receive_plan::Received>(
             observer.map(|(_, observe)| observe.as_mut()),
         )?;
         let described = match proof {
+            // A private root can outlive every public ref in this transaction.
+            // Keep its own closure even when a sibling just published the same tip.
+            RefVisibility::Additive { added } if retained_tips.contains_key(&update.name) => {
+                tip.list(source.everything(&added, limits.max_graph_steps)?)
+            }
             RefVisibility::Additive { added } => {
                 source.describe(&mut received, tip, added, borrow_closures, limits)?
             }

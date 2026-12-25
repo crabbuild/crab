@@ -292,6 +292,7 @@ struct Session {
     rules: Arc<RefPolicy>,
     /// Whether pull requests of the repository can merge automatically.
     auto_merge: bool,
+    tracks_workflows: bool,
     pin: LogPin,
     /// Pushes that rely on `pin` for objects they upload or build on.
     turns: TaskTracker,
@@ -648,6 +649,19 @@ impl PushLog {
         });
     }
 
+    /// An alarm can deliver an event after Append commits but before Slot::accept
+    /// updates the owner's view. Wait for that writer before checking ownership
+    /// and recovering any uninstalled entries left by a handoff.
+    pub(crate) async fn published(
+        &self,
+        server: &Server,
+        repo: &Repository,
+        reference: &str,
+    ) -> crate::Result<()> {
+        drop(self.tips.of(reference).read_owned().await);
+        server.catch_up(repo).await
+    }
+
     /// Time of the latest Git read since the session was requested.
     fn last_read(&self) -> Option<Instant> {
         lock(&self.reads)[FREQUENT_READS - 1]
@@ -806,10 +820,13 @@ impl PushLog {
         } else {
             Some(self.hold_tips(&refs, hold, cancel).await?)
         };
+        let publishing = server.cells().and_then(|client| client.publishing(repo.id));
         let Some((session, protection)) = self.join(server, repo, epoch, cancel).await? else {
             return Ok(None);
         };
         Ok(Some(Turn {
+            events: Default::default(),
+            _publishing: publishing,
             log: Arc::clone(self),
             view: session.view(),
             opened: Instant::now(),
@@ -966,10 +983,11 @@ impl PushLog {
                 view,
                 Arc::new(rules),
                 admission.auto_merge,
+                admission.actions.workflows,
             )))
         }
         .await;
-        let (state, view, rules, auto_merge) = match session {
+        let (state, view, rules, auto_merge, tracks_workflows) = match session {
             Ok(Some(session)) => session,
             other => {
                 pin.release().await;
@@ -983,6 +1001,7 @@ impl PushLog {
             placement: repo.identity.placement_generation(),
             rules,
             auto_merge,
+            tracks_workflows,
             pin,
             turns: TaskTracker::new(),
             view: Mutex::new(Arc::new(view)),
@@ -1134,6 +1153,8 @@ async fn wait<T>(work: impl Future<Output = T>, cancel: Option<&CancellationToke
 
 /// One admitted push. Dropping it without an append leaves no trace.
 pub(super) struct Turn {
+    pub(super) events: crate::cells::repository::git_publication::Events,
+    _publishing: Option<crate::cells::loaded::Publishing>,
     log: Arc<PushLog>,
     session: Arc<Session>,
     /// Refs that the push builds on.
@@ -1154,6 +1175,10 @@ pub(super) struct Turn {
 }
 
 impl Turn {
+    pub(super) fn tracks_workflows(&self) -> bool {
+        self.session.tracks_workflows
+    }
+
     /// GC admission for objects that the push uploads.
     pub(super) fn writers(&self) -> GcWriters {
         self.session.pin.writers()
@@ -1374,6 +1399,8 @@ impl Turn {
             granted = Some(current);
             let submission = Submission {
                 authority: current,
+                events: self.events.clone(),
+                replaces: !replaced.is_empty(),
                 request: self.request.clone(),
                 transaction: transaction.clone(),
                 entry: entry.clone(),

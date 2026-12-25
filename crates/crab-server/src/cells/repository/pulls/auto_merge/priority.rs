@@ -83,7 +83,12 @@ pub(super) fn move_front(
     if !job.enabled(&configured, rule) {
         return Ok(Rejected(Outcome::Disabled));
     }
-    let Some(front) = front(context, &job.base_ref)? else {
+    let window = window::pulls(
+        context,
+        &job.base_ref,
+        usize::from(configured.merge_queue_builds),
+    )?;
+    let Some(&front) = window.first() else {
         return Err(Error::Invalid("Merge queue is missing its first entry"));
     };
     let front_pull = if front == pull.number {
@@ -101,6 +106,12 @@ pub(super) fn move_front(
         return Ok(Rejected(Outcome::MergePending));
     }
     if front != pull.number {
+        // A new order fences every prior test, including the candidate
+        // falling out of the build window. Stop its sandbox before it loses
+        // its place in the worker's next scan.
+        for number in window {
+            crate::cells::repository::actions::queue::invalidate(context, number)?;
+        }
         let sequence = allocate_sequence(context)?;
         context.delete_document(&queue_key(&job.base_ref, queue))?;
         let prioritized = QueueEntry {

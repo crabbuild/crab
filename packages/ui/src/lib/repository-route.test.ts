@@ -31,6 +31,17 @@ describe("GitHub repository addresses", () => {
   it("keeps Security under Settings", () => {
     expect(repositoryRoute(url("/team/repo.name/security"))).toBeNull();
   });
+  it("round trips native run links and rejects malformed run paths", () => {
+    const run = "01941d40-a8b2-74ee-b639-8d0671d97033";
+    for (const params of [{ view: "actions" }, { view: "actions", run }]) {
+      expect(repositoryRoute(url(repoHref(repo, params)))).toMatchObject(
+        params,
+      );
+    }
+    expect(
+      repositoryRoute(url("/team/repo.name/actions/runs/invalid")),
+    ).toBeNull();
+  });
   it.each([
     [
       { view: "issue-views" },

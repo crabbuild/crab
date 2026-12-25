@@ -62,7 +62,7 @@ impl RemoteGitSnapshot {
                 });
             }
             let trees = operation
-                .read_comparison_trees(commits.iter().map(|commit| commit.tree).collect())
+                .read_trees(commits.iter().map(|commit| commit.tree).collect())
                 .await?;
             next = commits
                 .last()

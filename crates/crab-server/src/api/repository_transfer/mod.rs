@@ -31,7 +31,7 @@ use crate::{
         },
     },
     repository::{access, settings},
-    server::Server,
+    server::{Server, management::action_sources},
 };
 
 pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
@@ -596,10 +596,11 @@ async fn decide(
     let (record, offer) = published.transfer(id).ok_or(Error::NotFound)?;
     let result = View::new(record, offer, now, source, !source);
     if offer.state == OfferState::Accepted {
-        server
-            .install_catalog(published)
-            .await
-            .map_err(|error| Error::RepositorySetup(Box::new(error)))?;
+        let owned = vec![(record.id, record.ownership_epoch)];
+        let installed = server.install_catalog(published).await;
+        // The catalog holds the transfer even if this host cannot load it yet.
+        action_sources::claim(&server, owned);
+        installed.map_err(|error| Error::RepositorySetup(Box::new(error)))?;
         settings::Authority::settled().await;
     }
     Ok(Json(result))

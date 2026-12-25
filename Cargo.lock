@@ -228,6 +228,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2350,6 +2356,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "cellar-container"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6257783aabb45d68d71888347d5b74c0a6fdf7c157aabef6b0192d964acc7208"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "cellar-egress",
+ "cellar-ltx",
+ "cellar-main",
+ "chrono",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "hyper 1.13.0",
+ "hyper-util",
+ "libc",
+ "nix 0.31.3",
+ "object_store 0.12.5",
+ "rand 0.8.6",
+ "rustls 0.23.40",
+ "serde",
+ "serde_json",
+ "sha1 0.10.6",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "cellar-egress"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3673,6 +3713,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "cellar-container",
  "cellar-main",
  "chacha20poly1305",
  "clap",
@@ -3698,6 +3739,8 @@ dependencies = [
  "flate2",
  "fs4",
  "futures-util",
+ "github-actions-expressions",
+ "github-actions-models",
  "gix-attributes",
  "gix-diff",
  "gix-glob",
@@ -3765,6 +3808,7 @@ dependencies = [
  "urlencoding",
  "uuid",
  "x509-cert",
+ "yaml-rust2",
  "zip 6.0.0",
  "zstd 0.13.3",
 ]
@@ -5946,6 +5990,30 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "github-actions-expressions"
+version = "1.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "477b9df66a59613cf925c556a6dc406b6a3c74f2effafa5a24c8a25ccd38ddde"
+dependencies = [
+ "serde_json",
+ "subfeature",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "github-actions-models"
+version = "1.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00e28b0739c4b7e35cdebd1909af9bac8311ac3a9283f8f41d11763e78da5851"
+dependencies = [
+ "indexmap 2.14.0",
+ "self_cell",
+ "serde",
+ "tracing",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -8215,6 +8283,12 @@ dependencies = [
  "pkg-config",
  "vcpkg",
 ]
+
+[[package]]
+name = "libyaml-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
 
 [[package]]
 name = "linux-raw-sys"
@@ -11423,6 +11497,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "self_cell"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12230,6 +12310,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "subfeature"
+version = "1.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "814d68b91393720fbd278cf00d5942972ccce4a0e6b8f54824b11a3518c1f67f"
+dependencies = [
+ "memchr",
+ "regex",
+ "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -14500,6 +14592,29 @@ name = "xmlparser"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
+
+[[package]]
+name = "yaml-rust2"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a8af4469040402b7fe43c26575bab9a3069f0717c4a2931ecf4fb8728ee4cec"
+dependencies = [
+ "arraydeque",
+ "hashlink 0.12.2",
+]
+
+[[package]]
+name = "yaml_serde"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33b729a08a9a6be689bbad3e2bf8015926db54b6622cc89c3a5f7dc174b9e918"
+dependencies = [
+ "indexmap 2.14.0",
+ "itoa",
+ "libyaml-rs",
+ "ryu",
+ "serde",
+]
 
 [[package]]
 name = "yamux"

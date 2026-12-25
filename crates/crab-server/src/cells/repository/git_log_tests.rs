@@ -156,6 +156,8 @@ impl Owner {
         let submission = Submission {
             authority: Authority::begin(),
             request: request(plan),
+            events: Default::default(),
+            replaces: false,
             transaction,
             entry: Entry {
                 placement: 1,
@@ -277,6 +279,8 @@ impl Owner {
             }),
             materialized: false,
             policy: None,
+            push: None,
+            kept: Default::default(),
             billing_owner: None,
             billing_acknowledged_at_ms: None,
             billing_sequence: None,
@@ -284,7 +288,7 @@ impl Owner {
         };
         let attempt = decision.attempt;
         let client = &self.cell.client;
-        let input = (granted, decision);
+        let input = (granted, decision, Default::default());
         let command = client.command::<Decide>(self.cell.target, identity(), input);
         if !command.await.unwrap().output {
             return false;
@@ -298,6 +302,103 @@ impl Owner {
         }
         true
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_replay_before_installation_charges_the_workflow_once() {
+    use crate::cells::{
+        directory::IdentityKey,
+        repository::actions::{self, publication::Continuity, push, tests::SetQueue},
+    };
+    let owner = Owner::start().await;
+    let binding = || actions::Binding {
+        repository: owner.cell.target,
+        owner_epoch: 1,
+        actor: IdentityKey {
+            issuer: "urn:crab:test".into(),
+            subject: "alice".into(),
+        },
+        submission: Uuid::now_v7(),
+        fingerprint: "a".repeat(64),
+    };
+    let path = ".github/workflows/ci.yml";
+    let source =
+        "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo hi}]}}";
+    let intent = actions::Intent {
+        schedule: None,
+        short_queue: false,
+        short_source: false,
+        binding: binding(),
+        generation: 1,
+        head: (MAIN.into(), oid(0)),
+        paths: [path.into()].into(),
+        reference: MAIN.into(),
+        path: path.into(),
+        commit: oid(0),
+        revision: None,
+        plan: crate::actions::plan::fixture(source).unwrap(),
+        full_name: "team/private".into(),
+    };
+    assert!(matches!(
+        owner.write::<actions::Reserve>(intent).await,
+        actions::Decision::Reserved(_)
+    ));
+    let (mut group, _) = owner.prepare(1, 64).await;
+    let event = binding();
+    let submission = &mut group.pushes[0];
+    submission.events.push = Some(Box::new(push::Push {
+        binding: event.clone(),
+        origin: push::Origin {
+            plan: submission.transaction.plan_id().unwrap().into(),
+            previous: Some(oid(0)),
+            comparison: None,
+        },
+        reference: MAIN.into(),
+        commit: oid(1),
+        tag_oid: None,
+        workflows: [path.into()].into(),
+        refusable: true,
+    }));
+    submission.events.observed.continuity = Some(Continuity {
+        epoch: 1,
+        reference: MAIN.into(),
+        before: oid(0),
+        after: oid(1),
+    });
+    let bytes = serde_json::to_vec(&group).unwrap();
+    let fresh = || serde_json::from_slice::<Group>(&bytes).unwrap();
+    owner.write::<SetQueue>(Some(100)).await;
+    assert_eq!(owner.append(fresh()).await, Outcome::Busy);
+    assert!(
+        owner
+            .read::<actions::Submission>(event.clone())
+            .await
+            .is_none()
+    );
+    assert!(owner.load(0).await.entries.is_empty());
+
+    owner.write::<SetQueue>(Some(99)).await;
+    let mut group = fresh();
+    group.pushes[0].authority = Authority::begin();
+    let request = identity();
+    let bytes = serde_json::to_vec(&group).unwrap();
+    for _ in 0..2 {
+        let input = serde_json::from_slice(&bytes).unwrap();
+        let result = owner
+            .cell
+            .client
+            .command::<Append>(owner.cell.target, request, input)
+            .await
+            .unwrap();
+        assert_eq!(result.output, [Outcome::Accepted { sequence: 1 }]);
+    }
+    assert_eq!(owner.load(0).await.entries.len(), 1);
+    assert!(matches!(
+        owner.read::<actions::Submission>(event).await,
+        Some(actions::Decision::Conflict)
+    ));
+    assert!(owner.read::<push::QueueFull>(1).await);
+    assert!(!owner.read::<push::QueueFull>(0).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

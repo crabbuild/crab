@@ -111,6 +111,18 @@ pub trait GraphSource {
     fn subtree(&mut self) -> Option<&mut SubtreeObserver> {
         None
     }
+
+    /// Optional directory to compare before and after the update of one branch.
+    fn watched_directory(&self) -> Option<&WatchedDirectory> {
+        None
+    }
+}
+
+/// A directory of one branch, named by its path components from the root.
+#[derive(Clone)]
+pub struct WatchedDirectory {
+    pub reference: String,
+    pub path: &'static [&'static [u8]],
 }
 
 type VisitSubtreeFile =
@@ -134,15 +146,27 @@ pub struct PointerDependency {
     pub pointer: PointerKind,
 }
 
+/// Comparison origin for a newly introduced linear history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchBase {
+    /// The history starts at a root commit.
+    Empty,
+    /// First parent already visible before the publication.
+    Commit(ObjectId),
+}
+
 /// Candidate refs after exact comparisons and graph checks, without publication.
 #[derive(Debug)]
 pub struct ValidatedRefUpdates {
     refs: BTreeMap<String, ObjectId>,
     peeled: BTreeMap<String, ObjectId>,
+    tag_commits: BTreeMap<String, ObjectId>,
     pointers: Vec<PointerDependency>,
     changed_path_hashes: BTreeSet<[u8; 32]>,
+    creation_bases: BTreeMap<String, BranchBase>,
     linear_history: BTreeMap<String, bool>,
     rewritten_refs: BTreeSet<String>,
+    keeps_watched_directory: bool,
 }
 
 impl ValidatedRefUpdates {
@@ -156,6 +180,11 @@ impl ValidatedRefUpdates {
         &self.peeled
     }
 
+    /// Returns the commit behind a changed lightweight or annotated tag, if any.
+    pub fn tag_commit(&self, reference: &str) -> Option<ObjectId> {
+        self.tag_commits.get(reference).copied()
+    }
+
     /// Returns pointers in inspected objects, including imported thin-pack bases.
     pub fn pointers(&self) -> &[PointerDependency] {
         &self.pointers
@@ -166,6 +195,11 @@ impl ValidatedRefUpdates {
         &self.changed_path_hashes
     }
 
+    /// Return a new branch's proven base, or None for an ambiguous or absent introduction.
+    pub fn creation_base(&self, reference: &str) -> Option<BranchBase> {
+        self.creation_bases.get(reference).copied()
+    }
+
     /// Reports whether each inspected ref introduces zero merge commits.
     pub fn linear_history(&self) -> &BTreeMap<String, bool> {
         &self.linear_history
@@ -174,6 +208,34 @@ impl ValidatedRefUpdates {
     /// Returns existing refs whose new targets do not fast-forward.
     pub fn rewritten_refs(&self) -> &BTreeSet<String> {
         &self.rewritten_refs
+    }
+
+    /// Reports whether the watched branch has the same directory after its update.
+    ///
+    /// Also false if no update was compared, or if one of its trees cannot be read.
+    pub fn keeps_watched_directory(&self) -> bool {
+        self.keeps_watched_directory
+    }
+
+    /// Retains a published tip together with its validated peel, without rereading it.
+    ///
+    /// Browse indexes need the commit behind an annotated tag even after its deletion.
+    pub fn retain_tip(
+        &mut self,
+        name: &str,
+        target: ObjectId,
+        peeled: Option<ObjectId>,
+    ) -> Result<()> {
+        if self.refs.insert(name.to_owned(), target).is_some() {
+            return Err(ReceivePlanError::Stale {
+                name: name.to_owned(),
+            });
+        }
+        crate::refname::validate_ref_namespace(self.refs.keys().map(String::as_str))?;
+        if let Some(peeled) = peeled {
+            self.peeled.insert(name.to_owned(), peeled);
+        }
+        Ok(())
     }
 }
 
@@ -341,8 +403,10 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
     validator.check_received()?;
     let mut roots = Vec::new();
     let mut peeled = BTreeMap::new();
+    let mut tag_commits = BTreeMap::new();
     let mut linear_history = BTreeMap::new();
     let mut rewritten_refs = BTreeSet::new();
+    let mut keeps_watched_directory = false;
     let mut inspected_trees = HashSet::new();
     for update in updates {
         let Some(new) = update.new else { continue };
@@ -372,12 +436,25 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
             }
             current = validator.target(current)?;
         }
+        let kind = validator.kind(current)?;
+        if kind == Kind::Commit && update.name.starts_with("refs/tags/") {
+            tag_commits.insert(update.name.clone(), current);
+        }
         if current != new {
             peeled.insert(update.name.clone(), current);
         }
-        if validator.source.subtree().is_some() && validator.kind(current)? == Kind::Commit {
+        if validator.source.subtree().is_some() && kind == Kind::Commit {
             let tree = validator.commit_tree(current)?;
             validator.inspect_subtree(tree, &mut inspected_trees)?;
+        }
+        if let Some(old) = update.old
+            && let Some(watched) = validator.source.watched_directory()
+            && watched.reference == update.name
+        {
+            let path = watched.path;
+            // The caller looks itself after an unknown answer. Damage in the
+            // old commit must not refuse the update that repairs it.
+            keeps_watched_directory = validator.same_entry(old, new, path).unwrap_or(false);
         }
         if rule.inspect_linear_history {
             linear_history.insert(
@@ -386,13 +463,19 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
             );
         }
     }
-    let changed_path_hashes =
-        validator.changed_path_hashes(updates, &rewritten_refs, &mut inspected_trees)?;
+    let mut creation_bases = BTreeMap::new();
+    let changed_path_hashes = validator.changed_path_hashes(
+        updates,
+        &rewritten_refs,
+        &mut inspected_trees,
+        &mut creation_bases,
+    )?;
     // Comparing trees shows which of their entries a checked tree already holds.
     validator.connected(roots)?;
     Ok(ValidatedRefUpdates {
         refs,
         peeled,
+        tag_commits,
         pointers: validator
             .pointers
             .into_iter()
@@ -403,8 +486,10 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
             })
             .collect(),
         changed_path_hashes,
+        creation_bases,
         linear_history,
         rewritten_refs,
+        keeps_watched_directory,
     })
 }
 

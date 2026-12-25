@@ -9,6 +9,87 @@ fn local_config(storage_url: &str) -> Config {
     .unwrap()
 }
 
+const ENROLLMENT: &str = r#"
+        release_key = "release"
+        server_source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        catalog = "catalog"
+        catalog_signature = "catalog.sig"
+        issuer = "issuer"
+        approvals = "approvals"
+        signing_key = "signer"
+    "#;
+
+#[test]
+fn only_local_enrollment_reserves_sandbox_capacity() {
+    let mut config = local_config("s3://bucket/repositories");
+    assert_eq!(config.cells.local_action_slots(), 0);
+    for (placement, local) in [
+        ("", 1),
+        ("placement = 'local'\nslots = 2", 2),
+        ("placement = 'remote'\nslots = 2", 0),
+    ] {
+        config.cells.actions_executor =
+            Some(toml::from_str(&format!("{ENROLLMENT}{placement}")).unwrap());
+        assert_eq!(config.cells.local_action_slots(), local, "{placement}");
+    }
+    assert!(
+        toml::from_str::<ActionsExecutorConfig>(&format!("{ENROLLMENT}placement = 'auto'"))
+            .is_err()
+    );
+}
+
+#[test]
+fn actions_slots_stay_within_repository_capacity() {
+    let mut config = local_config("s3://bucket/repositories");
+    for slots in [0, 1, 2, 3] {
+        config.cells.actions_executor = Some(ActionsExecutorConfig {
+            slots,
+            ..toml::from_str(ENROLLMENT).unwrap()
+        });
+        assert_eq!(
+            validate_cells(&config.cells, config.management_listen, &"a".repeat(40)).is_ok(),
+            matches!(slots, 1 | 2)
+        );
+    }
+}
+
+#[test]
+fn both_actions_placements_require_the_exact_server_build() {
+    let mut config = local_config("s3://bucket/repositories");
+    let listen = config.management_listen;
+    assert!(validate_cells(&config.cells, listen, "unknown").is_ok());
+    for placement in [ActionsPlacement::Local, ActionsPlacement::Remote] {
+        for (pin, build, valid) in [
+            ("a".repeat(40), "a".repeat(40), true),
+            ("a".repeat(40), "b".repeat(40), false),
+            ("unknown".into(), "unknown".into(), false),
+            ("a".repeat(64), "a".repeat(64), false),
+        ] {
+            config.cells.actions_executor = Some(ActionsExecutorConfig {
+                placement,
+                server_source: pin,
+                ..toml::from_str(ENROLLMENT).unwrap()
+            });
+            assert_eq!(
+                validate_cells(&config.cells, listen, &build).is_ok(),
+                valid,
+                "{placement:?} {build}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn runner_refuses_missing_enrollment_before_accessing_storage() {
+    let config = local_config("s3://bucket/repositories");
+    assert!(matches!(
+        crate::runner(config).await,
+        Err(Error::Config(
+            "runner requires a local cells.actions_executor enrollment"
+        ))
+    ));
+}
+
 #[test]
 fn signing_region_is_explicit_and_s3_only() {
     for (url, region, valid) in [

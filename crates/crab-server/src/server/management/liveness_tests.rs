@@ -4,6 +4,45 @@ use cellar::sdk::{ExecutionDomain, ShutdownMode};
 use futures_util::FutureExt;
 use tower::ServiceExt;
 
+#[test]
+fn explicit_node_fence_survives_a_racing_failure_and_cleanup_timeout() {
+    use crate::server::{serving_result, serving_shutdown};
+    use cellar::sdk::{FenceReason, NodeOutcome};
+
+    let fence = NodeOutcome::Fenced {
+        code: 3,
+        reason: FenceReason::NodeLeaseExpired,
+    };
+    for (primary, cells) in [
+        (Err(crate::Error::CellStopped(fence.clone())), Ok(())),
+        (
+            Err(crate::Error::Config("background task stopped")),
+            serving_shutdown(fence.clone()),
+        ),
+    ] {
+        let result = serving_result(primary, cells, Err(crate::Error::ShutdownTimeout));
+        assert!(matches!(result, Err(crate::Error::CellStopped(outcome)) if outcome == fence));
+    }
+}
+
+#[test]
+fn a_failed_drain_without_a_fence_cannot_authorize_a_restart() {
+    use crate::server::{serving_result, serving_shutdown};
+    use cellar::sdk::NodeOutcome;
+
+    let cells = serving_shutdown(NodeOutcome::Cancelled);
+    assert!(matches!(
+        serving_result(Ok(()), cells, Ok(())),
+        Err(crate::Error::Cell(_))
+    ));
+    let primary = Err(crate::Error::Config("listener failed"));
+    let timeout = Err(crate::Error::ShutdownTimeout);
+    assert!(matches!(
+        serving_result(primary, Ok(()), timeout),
+        Err(crate::Error::ShutdownTimeout)
+    ));
+}
+
 async fn probe(server: &Arc<Server>, path: &str) -> StatusCode {
     super::super::router(Arc::clone(server), Router::new())
         .oneshot(Request::get(path).body(Body::empty()).unwrap())

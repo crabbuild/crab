@@ -384,6 +384,11 @@ jobs:
 
       - name: Exercise CDN delivery through both service interfaces
         env:
+          # The cold server test build must fit alongside the gateway artifacts.
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
+          CARGO_INCREMENTAL: 0
+          CARGO_BUILD_JOBS: "2"
           CARGO_TARGET_DIR: ${{ runner.temp }}/provider-cdn-features
           GIT_SHA: ${{ github.sha }}
           RUST_MIN_STACK: "8388608"

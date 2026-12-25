@@ -105,11 +105,22 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | --- | --- |
 | `src/cells/runtime.rs` | Native runtime. |
 | `src/cells/client.rs` | Authority-checked `CellClient` and target-bound read receipts. `src/cells/timing.rs` measures local SQL command phases outside durable receipts. |
+| `src/cells/loaded.rs` | Keeps a Cell loaded on a server at its Cell limit: sandboxes, runs with active jobs, and repositories that this server publishes to. |
+| `src/cells/network.rs`, `src/cells/network.cjs` | Carries connections of Actions jobs to the servers named in their approval, over a container exec. The host checks the name and opens every connection. |
+| `src/cells/turns.rs` | Shares the sandboxes of a server between the Actions runs of all its repositories, in the order of their requests. |
 | `src/cells/recent.rs` | Access answers that pushes of the same moment share, and the time that each may still rely on one. |
 | `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
+| `cells/approvals.rs` | The signed approvals in the directory of an operator, also while they change: which ones this server uses, which runs they cover, which workflows an event starts and what the jobs may reach and show. |
+| `cells/enrollment.rs`, `cells/application/action_dispatch.rs`, `cells/sandbox.rs`, `cells/shell.cjs` | Signed release catalog and executor key, granted job dispatch, sandbox registration and step observations. |
+| `cells/checkout.rs` | Builds the commit of a job as one Git pack on the host of its sandbox, with the history that its checkout asks for, and writes it there over a container exec. The commits of shared actions go the same way, once this server has checked that the job can read them. The executor signs a ticket that names the sandbox and the commits. |
+| `actions/plan/composite.rs`, `actions/plan/script.rs` | Composite and JavaScript actions: their definitions in the approved plan, the order of their steps and `post` programs in a job, and the inputs, status and outputs of each open action. |
+| `actions/imports.rs` | Finds the actions that a plan takes from other repositories of this server, and decides whether its jobs or its reader can use them. |
+| `actions/plan/cache.rs`, `cells/repository/actions/cache.rs`, `cells/application/artifact_transfer.rs` | Native cache inputs, job home isolation, attempt-local selection, repository quota, signed publication, restore holds and retirement-gated eviction. `cells/repository/actions/caches.rs` lists and removes published entries for writers. |
+| `actions/plan/artifact.rs`, `cells/action_artifacts.rs`, `cells/application/artifact_transfer.rs`, `cells/application/artifact.cjs` | Artifact selection and workspace or temporary directory boundaries, attempt-scoped reservations and expiry, verified ZIP transfers. |
+| `cells/repository/actions/`, `cells/actions.rs`, `cells/application/action_recovery.rs`, `cells/executor.rs`, `cells/enrollment.rs`, `cells/watchdog.rs`, `cells/action_logs.rs`, `cells/action_output.rs`, `server/management/action_sources.rs`, `server/management/action_pulls.rs` | Manual source reservations, signed push and PR opening, reopen and ref update reservations, policy-triggered refresh, signed queue candidate reservations and retirement, native required workflow selection in the final merge snapshot, catalog pin checks, workflow identities at Git publication, receipt-confirmed admission, the Repository start and job update queue, paginated run history and terminal receipts, signed release and executor approvals, executor reports, host lease enforcement, worker-loss guards, loaded Cells for running sandboxes, reasons for jobs that lose theirs, verified object-backed log pages and shared output cleanup, catalog-backed retirement, alarm-driven source expiry, per-attempt ActionRun receipts and deadline delivery. `cells/repository/actions/captures.rs` settles manual and scheduled requests whose Git publication was never confirmed. `cells/repository/actions/schedules.rs` arms the shared alarm from signed UTC cron lines and hands due events to the same Git capture as dispatch. `cells/repository/actions/skips.rs` keeps the reason for each event that starts no run. `cells/repository/actions/groups.rs` decides who holds each concurrency group and who waits for it. `cells/repository/actions/lines.rs` counts the events and runs that rely on each branch or private root and retires a root after the last of them. One event starts a run for each approved workflow, and all of them share its commit. Repository Actions and issue transfers share one alarm via `repository::schedule`. |
 | `cells/repository/git_log.rs` | Durable push log: entries, leaves, sessions, request receipts and the time limit on a push's authority. |
 | `cells/repository/deploy_tokens/` | Deploy-token ledger and atomic issue/revoke security outbox. |
 | `cells/repository/file_commands/` | Compact UUID-bound file reservations and frozen author, time, and ref metadata. `api/contents/` hashes bytes and builds Git. `git/receive/` owns publication proof. |
@@ -337,6 +348,7 @@ submissions before HTTP effects.
 
 | Owner path | Owns |
 | --- | --- |
+| `api/actions.rs`, `actions/` | Workflow discovery, source locations, bounded expression evaluation, frozen dependency scheduling, event previews, authorized manual planning, trusted pushes and same-repository PR test merges. Execution defaults off. Enrolled hosts can run approved plans. Writers can page through job logs, which show only the text that the signed approval allows. Approved automatic runs can publish advisory checks. |
 | `cells/repository/integrations/mod.rs` | CI connections, separate repository target and credential documents, bounded run history and required connections. |
 | `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, exact-SHA confirmation, and check and advisory review reports. |
 | `api/integrations/` | CI connection settings, credentials, run history, and retry. `outbound.rs` owns outbound webhook settings. |
@@ -476,7 +488,7 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Git receive and publication
 
 - Git receive validation, publication outcome, and protocol acknowledgement are distinct steps. Trace validate/publish and fault tests before changing error mapping. Source: `crates/crab-server/src/git/receive/mod.rs`.
-- A push of up to 256 branches or tags commits in the push log. Its receipt, webhooks, pull request updates, issue closures and push hints commit in that same `Append`. Every other ref write is a direct publication. See [the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
+- An eligible push of up to 256 branches or tags commits in the push log. Its receipt, webhooks, pull request updates, Actions reservations, issue closures and push hints commit in that same `Append`. Changes that need private roots or workflow discovery retry directly after settlement. Every other ref write is a direct publication. See [the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
 - A direct publication, and every other writer that holds ref leases, starts with `fence::hold_refs` or `Fence::start_for`. Both settle the log first. Writing the origin beside an open session forks the ref chain.
 - Read refs, roots and leaves of a managed repository through `push_log.capture()` and what derives from it. `Repository.layout` is the origin alone. It lacks accepted pushes until the worker installs them, and names them by run afterwards.
 - Only the owner shows an accepted push before the origin has it. Background work that acts on refs runs on the owner, through `Server::owned_repositories` or `local_repository_owner`. A handler that decides something from another repository's refs calls `Server::catch_up` on it first. Forks need neither: their pushes are direct and they open no session.
@@ -484,6 +496,11 @@ These are the cross-path rules. Read them before changing any owner above.
 - Pushes and reads of an open push log session continue one opened Git view. Take it from `PushLog::git_view` or `Turn::git_view`, and never change a view in place.
 - Direct Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
 - Their branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
+- An Actions push event needs no private root while its branch reaches its commit. `cells/repository/actions/lines.rs` tracks the branches with such events. If a publication rewrites or deletes one, `git/receive/action_push.rs` derives a root for the previous tip from the public update and immutable plan. Each created ref stores the object list of its whole history and leaves its head object behind, so never add one for a commit that another ref keeps. For direct publication require one Git transaction and a durable publication decision before handing off the event or the root. Keep private edits out of user commands and webhook payloads. Read a command's receipt through `requested_edits`, because it also names these roots.
+- Every publication through `git/receive/publish.rs` that moves the trusted branch is a push event, also a merge by hand, auto-merge or the queue. Imports and mirror syncs publish separately and start no run. Only a full queue may refuse a Git push or file command for its run (`Push::refusable`). Return that refusal as `Rejected(false)`, because an error keeps the garbage collection pins of the publication. Any other command is already committed to its result, so it completes and loses the run instead.
+- Pushes that Actions observes can share a publication decision. The command that deletes it hands over the event and the pull request refresh of each member with the transaction of its own branch. A refused event would reject the pushes of all members, so `git/receive/batch.rs` makes grouped events not refusable. A push that keeps a previous tip for Actions stays alone, because its transaction also creates the private root.
+- `cells/repository/actions/publication.rs` keeps the workflow identities of the default branch. Receive validation compares the workflow directories of its old and new commit. If every member of a decision keeps them, completion moves the known head without a look at the new commit. Any other publication, also one that saw another commit there, reads the published directory before its decision is deleted.
+- Cellar gives a Cell a new epoch each time it loads it, and the Repository Cell refuses a decision from an earlier epoch. `cells/loaded.rs` therefore keeps the Cell loaded while this server publishes to the repository.
 - Browser uploads stage large files through `git::lfs::upload_object` before `api/contents/` builds the pointers and tracking rules. Browser file reservations contain metadata only. Resolve uncertain publication from the original Git plan and committed transaction proof retained through GC. See [browser file command persistence](CELLAR.md#browser-file-command-persistence).
 - Recent-push intent recording is advisory for Git receive. `api/pulls/recent_pushes.rs` checks committed receipts and live ref transactions before offering comparison links.
 - Fork sync runs under the upstream ref lease. Copy receipts bind the requested tip and expected absence to a submission UUID.
@@ -529,13 +546,14 @@ These are the cross-path rules. Read them before changing any owner above.
 - A merge-when-ready request waits outside the queue index. The worker rechecks its exact head and current eligibility under the ref and ruleset leases.
 - The Cell allocates the queue position and transitions the active request together.
 - The discussion index captures queue membership in the same admission or removal transaction. Format 18 preparation backfills from active jobs.
-- An administrator priority change advances the branch queue's order revision in the same Cell transaction as the move.
+- An administrator priority change advances the branch queue's order revision and cancels obsolete native runs in the same Cell transaction. Read the old build window before the move so the displaced candidate cannot escape cancellation.
 - Candidate sources, CI admission, and begin-merge compare the order revision. A stale worker cannot publish or remove an entry for a superseded order.
 - A pending publication prevents reordering until it settles.
 - The CI build prefix must connect current candidate refs to the live base.
 - Settings revisions bind queue entries to their effective merge method, including after removal of an exact branch override.
 - Linear candidates carry source comparison metadata on their tip. Git receive owns the reserved ref and leases the target, prospective parent, and PR head.
 - Merge admission reads active providers and their exact-commit results from one snapshot.
+- `cells/repository/checks/native.rs` owns native Actions check versions. Keep them separate from name-only requirements and external connections. Only the attempt holding the slot can update it.
 - A pipeline result passes only after the trusted step confirms the run target's exact SHA through `/ci/runs/`. The pipeline engine, not an adapter, decides outcomes and never starts a second build after a lost create reply.
 - Required checks evaluate a SARIF upload's conclusion through the existing provider policy.
 - Code-scanning evidence and its pointer commit with the immutable check. Scan comparisons are read-only and bind two exact SHAs.
@@ -629,6 +647,8 @@ These are the cross-path rules. Read them before changing any owner above.
 - An import job binds visibility and fork branch selection to the import intent.
 - `api/catalog.rs` reserves browser-created organization repositories under the organization policy lease.
 - Repository transfer: the incoming view reads pending offers from the current catalog. It applies recipient and organization-owner checks independently of source access.
+- An accepted transfer or a restore reports its ownership epoch to the Repository Cell, which fences the former owner's Actions runs. The next Git publication or approved pull request event repeats a lost report. Source, cache and output cleanup accept every earlier ownership epoch.
+- A deleted repository refuses Git publications. `server/management/action_sources.rs` reports the deletion, and the Repository Cell stops waking for Actions work that needs one until a restore. Outputs still expire through the catalog tombstone.
 - Membership departure: owners remove or convert members. A member may remove only themselves (`Departure::is_self_removal`) and read only their own member record.
 - Rejoining consumes the archived grants after exact invitation consent. Compare repository ownership epochs and preserve newer direct grants.
 - Only recipient acceptance may reactivate eligible manual team edges.
@@ -848,6 +868,7 @@ are in `crab/scripts/check-crate-interface-builds.py` and
 
 Dedicated and explicitly ignored qualifications:
 
+- Native Actions engine and Cellar qualification live in `tests/actions/`. Follow the [runner plan](../../crab/docs/architecture/crab-actions-runner.md#phase-0-results-and-remaining-gates). The Linux test needs a disposable daemon and must run serially.
 - Image/service proof: `.github/workflows/http-server-container.yml`. Native fetch proof: `.github/workflows/git-protocol-v2-partial-clone.yml`.
 - Browser UI changes require their own frontend checks.
 - `api::organizations::tests::browser` requires `agent-browser` and built embedded UI assets. It drives two real OIDC sessions through invitation, consent, and removal against isolated native Cells.

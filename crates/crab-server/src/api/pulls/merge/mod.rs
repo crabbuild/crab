@@ -632,20 +632,8 @@ pub(super) async fn receipt_proven(
     let Some(plan) = &record.publication_plan else {
         return Ok(false);
     };
-    let Some(receipt) = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
-        &repo.store,
-        &repo.layout,
-        plan,
-    )
-    .await
-    .map_err(|error| map_receive(error.into()))?
-    else {
+    let Some(edit) = super::git::committed_edit(repo, plan).await? else {
         return Ok(false);
-    };
-    let [edit] = receipt.transaction().edits() else {
-        return Err(Error::CellContract(
-            "pull request receipt has unexpected ref edits",
-        ));
     };
     if edit.ref_name() != pull.base_ref
         || edit.expected_old() != Some(record.base_oid.as_str())

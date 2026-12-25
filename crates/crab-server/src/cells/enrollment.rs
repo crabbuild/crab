@@ -1,0 +1,315 @@
+//! Operator authority for pinned workflows and a Cellar executor.
+use super::{
+    Error, Result,
+    action_logs::Visible,
+    actions::Run,
+    approvals::{Directory, Terms, hex},
+};
+use crate::{ActionsExecutorConfig, actions::plan::Plan};
+use cellar::sdk::{Application, DeploymentGraph, ExternalNodeServices};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+// The scheduler and the local Cellar resource profile share this bound.
+// Retained output keeps a slot occupied through confirmed retirement.
+pub(crate) fn executor_memory_bytes(slots: u8) -> u64 {
+    u64::from(slots) * (4 << 30)
+}
+
+pub(crate) fn has_executor_memory(memory: u64, slots: u8) -> bool {
+    // Cellar accounts for the entire reservation. Keep at least 1 GiB
+    // for the server below the high watermark on both host and cgroup.
+    cellar::sdk::PressureConfig::from_limits(Some(memory), None)
+        .high_bytes
+        .is_some_and(|high| high >= executor_memory_bytes(slots) + (1 << 30))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    digest: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    schema: String,
+    source: String,
+    expires: i64,
+    platform: String,
+    inventory_sha256: String,
+    labels: Vec<String>,
+    image_sha256: String,
+    manifest: Descriptor,
+    image: String,
+    fence_sha256: String,
+    fence_manifest: Descriptor,
+    fence_image: String,
+}
+
+fn architecture() -> Result<&'static str> {
+    match std::env::consts::ARCH {
+        "aarch64" => Ok("arm64"),
+        "x86_64" => Ok("amd64"),
+        _ => Err(Error::Invalid("Unsupported Actions architecture")),
+    }
+}
+
+fn image(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|s| hex(s, 64))
+}
+
+impl Descriptor {
+    fn valid(&self) -> bool {
+        image(&self.digest) && (1..=1024 * 1024).contains(&self.size)
+    }
+}
+
+fn public(key: &str) -> Result<VerifyingKey> {
+    let key = blake3::Hash::from_hex(key).map_err(Error::sdk)?;
+    VerifyingKey::from_bytes(key.as_bytes()).map_err(Error::sdk)
+}
+
+async fn signed(
+    path: &std::path::Path,
+    signature: &std::path::Path,
+    signer: &VerifyingKey,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await.map_err(Error::sdk)?;
+    let mut bytes = Vec::new();
+    file.take(16385)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(Error::sdk)?;
+    if bytes.len() > 16384 {
+        return Err(Error::Invalid("Oversized Actions document"));
+    }
+    let signature = tokio::fs::read(signature).await.map_err(Error::sdk)?;
+    let signature = Signature::from_slice(&signature).map_err(Error::sdk)?;
+    signer
+        .verify_strict(&bytes, &signature)
+        .map_err(Error::sdk)?;
+    Ok(bytes)
+}
+
+pub(crate) struct Enrollment {
+    // The server owns the Cell node. A strong reference here would keep
+    // both alive during shutdown. Until installation checkout fails closed.
+    pub server: Arc<std::sync::OnceLock<std::sync::Weak<crate::server::Server>>>,
+    /// Operators can change these while the server runs.
+    pub approvals: Arc<Directory>,
+    slots: u8,
+    /// Every repository can use all slots, so their runs take turns.
+    pub turns: super::turns::Turns,
+    executor: String,
+    image: String,
+    fence_image: String,
+    pub key: SigningKey,
+    /// Cancel this before stopping the node. Cellar waits for the events that
+    /// keep the Cells of running sandboxes loaded.
+    pub closing: tokio_util::sync::CancellationToken,
+}
+
+impl Enrollment {
+    pub async fn load(config: &ActionsExecutorConfig) -> Result<Self> {
+        let signer = public(&config.release_key)?;
+        let release = signed(&config.catalog, &config.catalog_signature, &signer).await?;
+        let secret = tokio::fs::read(&config.signing_key)
+            .await
+            .map_err(Error::sdk)?;
+        let key = SigningKey::from_pkcs8_der(&secret).map_err(Error::sdk)?;
+        let executor = blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string();
+        let catalog: Catalog = serde_json::from_slice(&release)?;
+        let expires_ms = catalog.expires.checked_mul(1000).ok_or(Error::Expired)?;
+        if key.verifying_key() == signer
+            || catalog.schema != "crab.actions.v2"
+            || !hex(&catalog.source, 40)
+            || catalog.source != config.server_source
+            || catalog.platform != format!("linux/{}", architecture()?)
+            || catalog.labels != ["ubuntu-24.04", "ubuntu-latest"]
+            || catalog.inventory_sha256 != crate::actions::plan::inventory_digest()
+            || !hex(&catalog.image_sha256, 64)
+            || !hex(&catalog.fence_sha256, 64)
+            || !catalog.manifest.valid()
+            || !catalog.fence_manifest.valid()
+            || !image(&catalog.image)
+            || !image(&catalog.fence_image)
+            || catalog.image == catalog.fence_image
+        {
+            return Err(Error::Invalid("Invalid Actions release catalog"));
+        }
+        let issuer = public(&config.issuer)?;
+        if issuer == signer || issuer == key.verifying_key() {
+            return Err(Error::Invalid(
+                "The issuer of Actions approvals needs a key of its own",
+            ));
+        }
+        if !config.valid_slots() {
+            return Err(Error::Invalid("Actions slots must be 1 or 2"));
+        }
+        // The deployment authority can approve an image with more tools than
+        // the released one, and then vouches for it. A Cell class has a single
+        // image, so all approvals must name the one that this server starts with.
+        let own = config.image.as_ref();
+        if own.is_some_and(|own| !image(own) || *own == catalog.fence_image) {
+            return Err(Error::Invalid("Invalid Actions runner image"));
+        }
+        let image = own.unwrap_or(&catalog.image).clone();
+        if image != catalog.image {
+            tracing::info!(%image, "Actions jobs run in an approved image that is not part of the release");
+        }
+        let terms = Terms {
+            issuer,
+            catalog_sha256: format!("{:x}", Sha256::digest(&release)),
+            executor: executor.clone(),
+            image: image.clone(),
+            fence_image: catalog.fence_image.clone(),
+            slots: config.slots,
+            expires_ms,
+        };
+        Ok(Self {
+            server: Default::default(),
+            approvals: Arc::new(Directory::open(config.approvals.clone(), terms).await?),
+            slots: config.slots,
+            turns: super::turns::Turns::new(config.slots),
+            executor,
+            image,
+            fence_image: catalog.fence_image,
+            key,
+            closing: Default::default(),
+        })
+    }
+
+    /// The approval that covers this run of a plan for the longest time, and
+    /// its end.
+    pub fn approve(&self, run: &Run, plan: &Plan, now: i64) -> Option<(String, i64)> {
+        let approvals = self.approvals.current();
+        approvals.approve(run, &plan.labels(), now)
+    }
+
+    /// When the approval of this run ends, if it still covers the run.
+    pub fn authorized_until(&self, run: &Run, now: i64) -> Option<i64> {
+        self.approvals.current().authorized_until(run, now)
+    }
+
+    pub fn authorizes(&self, run: &Run, now: i64) -> bool {
+        self.authorized_until(run, now).is_some()
+    }
+
+    // The catalog records a deletion or transfer before the Repository Cell
+    // hears of it. A job that nobody drives loses its lease. Before the server
+    // is attached, the steps that need it refuse on their own.
+    pub fn installed(&self, run: &Run) -> bool {
+        let Some(server) = self.server.get().and_then(std::sync::Weak::upgrade) else {
+            return true;
+        };
+        let repo = server.repositories.by_id(run.key.repository);
+        repo.is_some_and(|repo| repo.ownership_epoch == run.owner_epoch)
+    }
+
+    /// Whether this run must end, because its approval has expired or is gone or
+    /// its repository has a newer owner. A deleted repository has none yet.
+    pub fn revoked(&self, run: &Run, now: i64) -> bool {
+        let server = self.server.get().and_then(std::sync::Weak::upgrade);
+        let repo = server.and_then(|server| server.repositories.by_id(run.key.repository));
+        !self.authorizes(run, now) || repo.is_some_and(|r| r.ownership_epoch > run.owner_epoch)
+    }
+
+    pub fn slots(&self) -> u8 {
+        self.slots
+    }
+
+    pub fn executor(&self) -> &str {
+        &self.executor
+    }
+
+    pub(super) fn visible(&self, run: &Run) -> Visible {
+        self.approvals.current().visible(run)
+    }
+
+    /// The proxy for the jobs of this run, if its approval opens any server.
+    pub(super) fn proxy(&self, run: &Run) -> Option<&'static str> {
+        let approvals = self.approvals.current();
+        let network = approvals.network(run.enrollment.as_ref()?)?;
+        (!network.is_empty()).then_some(super::network::PROXY)
+    }
+
+    pub async fn install(
+        &self,
+        services: &mut ExternalNodeServices,
+        graph: &mut DeploymentGraph,
+        application: Arc<dyn Application>,
+        local: bool,
+    ) -> Result<Arc<dyn Application>> {
+        if !local {
+            super::sandbox::declare(graph);
+            return Ok(super::sandbox::application(
+                application,
+                Arc::new(Remote(super::sandbox::configuration())),
+            ));
+        }
+        if !cfg!(target_os = "linux") {
+            return Err(Error::Invalid(
+                "Actions execution requires Linux with runsc",
+            ));
+        }
+        services.containers = Some(
+            super::sandbox::engine(
+                graph,
+                self.image.clone(),
+                self.fence_image.clone(),
+                super::sandbox::Resources {
+                    instance: "compute-2",
+                    slots: u64::from(self.slots()),
+                    memory_bytes: executor_memory_bytes(self.slots()),
+                },
+            )
+            .map_err(Error::sdk)?,
+        );
+        let executor = super::watchdog::Watchdog::install(
+            self.approvals.clone(),
+            self.key.verifying_key(),
+            &self.image,
+            &self.fence_image,
+            architecture()?,
+            self.slots(),
+            self.server.clone(),
+            self.closing.clone(),
+        )
+        .await?;
+        Ok(super::sandbox::application(application, executor))
+    }
+}
+
+// Cellar reads the parent's executor digest and native capacity requirement
+// to authorize placement. A controller never owns an engine, even for cleanup.
+struct Remote(String);
+
+impl cellar::sdk::containers::SandboxExecutor for Remote {
+    fn configuration_digest(&self) -> &str {
+        &self.0
+    }
+
+    fn requires_native_capacity(&self) -> bool {
+        true
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        _: cellar::sdk::Context,
+        _: String,
+        _: serde_json::Value,
+    ) -> cellar::sdk::HandlerFuture<serde_json::Value> {
+        use cellar::sdk::containers::{SandboxFailure, SandboxFailureKind};
+        Box::pin(async {
+            Err(SandboxFailure {
+                kind: SandboxFailureKind::Refused,
+            }
+            .into())
+        })
+    }
+}

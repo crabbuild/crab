@@ -571,6 +571,10 @@ impl HubError {
                 ..
             })
             | ReceiveError::Staging(local_disk::Error::Busy(_)) => Self::unavailable(),
+            ReceiveError::ActionsQueueFull => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::git::receive::ACTIONS_QUEUE_FULL,
+            ),
             ReceiveError::TooLarge => {
                 Self::new(StatusCode::PAYLOAD_TOO_LARGE, "The commit is too large")
             }

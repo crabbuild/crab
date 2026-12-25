@@ -221,6 +221,7 @@ impl ReplaceInput {
                 entry.ruleset.valid()
                     && entry.repositories.valid()
                     && entry.ruleset.required_integrations.is_empty()
+                    && entry.ruleset.required_workflows.is_empty()
                     && ids.insert(entry.ruleset.id)
                     && names.insert(entry.ruleset.name.to_lowercase())
             })

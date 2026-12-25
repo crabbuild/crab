@@ -295,6 +295,8 @@ pub struct StorageConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CellsConfig {
+    /// Optional signed approval for the dedicated Actions sandbox.
+    pub actions_executor: Option<ActionsExecutorConfig>,
     pub data_dir: PathBuf,
     pub local_disk_limit_bytes: u64,
     pub peer_advertise: Url,
@@ -307,6 +309,55 @@ pub struct CellsConfig {
     pub peer_ca: PathBuf,
     #[serde(default)]
     pub durability: CellDurabilityMode,
+}
+
+impl CellsConfig {
+    pub(crate) fn local_action_slots(&self) -> u8 {
+        self.actions_executor
+            .as_ref()
+            .filter(|executor| executor.placement == ActionsPlacement::Local)
+            .map_or(0, |executor| executor.slots)
+    }
+}
+
+/// Whether this peer advertises native sandbox capacity.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionsPlacement {
+    #[default]
+    Local,
+    Remote,
+}
+
+/// Local trust root and key material for one signed Actions deployment.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionsExecutorConfig {
+    #[serde(default)]
+    pub placement: ActionsPlacement,
+    #[serde(default = "default_actions_slots")]
+    pub slots: u8,
+    pub release_key: String,
+    pub server_source: String,
+    pub catalog: PathBuf,
+    pub catalog_signature: PathBuf,
+    pub issuer: String,
+    /// The directory of the documents that the issuer signed. The server
+    /// follows its changes.
+    pub approvals: PathBuf,
+    /// The image that jobs run in, if it is not the one of the release.
+    pub image: Option<String>,
+    pub signing_key: PathBuf,
+}
+
+pub(crate) fn default_actions_slots() -> u8 {
+    1
+}
+
+impl ActionsExecutorConfig {
+    pub(crate) fn valid_slots(&self) -> bool {
+        (1..=crate::cells::actions::JOB_LIMIT).contains(&usize::from(self.slots))
+    }
 }
 
 /// Proof required before the Cell runtime acknowledges a mutation.
@@ -374,6 +425,9 @@ pub struct BranchProtection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub required_integrations: Vec<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub required_workflows: Vec<uuid::Uuid>,
 }
 
 /// A provider subject's explicit repository permission.
@@ -555,7 +609,11 @@ impl Config {
                 ));
             }
         }
-        validate_cells(&self.cells, self.management_listen)?;
+        validate_cells(
+            &self.cells,
+            self.management_listen,
+            env!("CRAB_SERVICE_SOURCE_SHA"),
+        )?;
         validate_import(&self.import)?;
         let storage = crab_git::url::ObjectUrl::parse(&self.storage.url)
             .map_err(|_| Error::Config("storage.url must be a valid raw cloud URL"))?;
@@ -776,7 +834,29 @@ fn root_url(url: &Url) -> bool {
         && url.password().is_none()
 }
 
-fn validate_cells(cells: &CellsConfig, management_listen: SocketAddr) -> Result<()> {
+fn validate_cells(
+    cells: &CellsConfig,
+    management_listen: SocketAddr,
+    build_source: &str,
+) -> Result<()> {
+    // Enrollment independently matches the signed catalog to this pin. A
+    // controller without Docker must run the same revision as its runners.
+    if let Some(executor) = &cells.actions_executor {
+        if !executor.valid_slots() {
+            return Err(Error::Config("cells.actions_executor.slots must be 1 or 2"));
+        }
+        // service_metadata emits lowercase hex (40 or 64 digits) or "unknown".
+        if build_source.len() != 40 {
+            return Err(Error::Config(
+                "Actions requires crab-server built with GIT_SHA set to the full 40-digit server commit",
+            ));
+        }
+        if executor.server_source != build_source {
+            return Err(Error::Config(
+                "cells.actions_executor.server_source must match the crab-server build revision",
+            ));
+        }
+    }
     if !cells.data_dir.is_absolute()
         || !cells.peer_certificate.is_absolute()
         || !cells.peer_private_key.is_absolute()
@@ -932,6 +1012,7 @@ pub(crate) fn valid_branch_protections(rules: &[BranchProtection]) -> bool {
                 rule.require_up_to_date || rule.require_merge_queue,
                 &rule.required_checks,
                 &rule.required_integrations,
+                &rule.required_workflows,
             )
             && protected.insert(&rule.branch)
     })
@@ -942,11 +1023,18 @@ pub(crate) fn valid_protection_requirements(
     require_up_to_date: bool,
     required_checks: &[String],
     required_integrations: &[uuid::Uuid],
+    required_workflows: &[uuid::Uuid],
 ) -> bool {
     let mut checks = HashSet::new();
-    let mut integrations = HashSet::new();
+    let valid_ids = |ids: &[uuid::Uuid]| {
+        let mut unique = HashSet::new();
+        ids.len() <= 16 && ids.iter().all(|id| !id.is_nil() && unique.insert(id))
+    };
     approvals <= 20
-        && (!require_up_to_date || !required_checks.is_empty() || !required_integrations.is_empty())
+        && (!require_up_to_date
+            || !required_checks.is_empty()
+            || !required_integrations.is_empty()
+            || !required_workflows.is_empty())
         && required_checks.len() <= 50
         && required_checks.iter().all(|check| {
             check.trim() == check
@@ -955,10 +1043,8 @@ pub(crate) fn valid_protection_requirements(
                 && !check.chars().any(char::is_control)
                 && checks.insert(check.to_lowercase())
         })
-        && required_integrations.len() <= 16
-        && required_integrations
-            .iter()
-            .all(|id| !id.is_nil() && integrations.insert(id))
+        && valid_ids(required_integrations)
+        && valid_ids(required_workflows)
 }
 
 pub(crate) const DEFAULT_REPOSITORY_BRANCH: &str = "main";

@@ -1,11 +1,13 @@
 use std::{sync::Arc, time::Duration};
 
+use crab_metadata::capsule_protocol::{CapsuleRefEdit, resolve_capsule_plan_receipt};
 use crab_remote_git::{RemoteGitRepository, RepositoryOptions};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
     app::{Error, Result},
+    git::receive::requested_edits,
     repository::Repository,
     server::Server,
 };
@@ -56,26 +58,34 @@ where
     .await
 }
 
+/// Finds the edit of a command that moved exactly one ref.
+pub(super) async fn committed_edit(
+    repository: &Repository,
+    plan_id: &str,
+) -> Result<Option<CapsuleRefEdit>> {
+    let receipt = resolve_capsule_plan_receipt(&repository.store, &repository.layout, plan_id)
+        .await
+        .map_err(|error| super::merge::map_receive(error.into()))?;
+    let Some(receipt) = receipt else {
+        return Ok(None);
+    };
+    let edits = receipt.transaction().edits();
+    let [edit] = requested_edits(repository.id, plan_id, edits)[..] else {
+        return Err(Error::CellContract(
+            "Pull request publication receipt has unexpected ref edits",
+        ));
+    };
+    Ok(Some(edit.clone()))
+}
+
 pub(super) async fn committed_branch_edit(
     repository: &Repository,
     plan_id: &str,
     branch: Option<&str>,
     previous: Option<&str>,
 ) -> Result<Option<String>> {
-    let receipt = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
-        &repository.store,
-        &repository.layout,
-        plan_id,
-    )
-    .await
-    .map_err(|error| super::merge::map_receive(error.into()))?;
-    let Some(receipt) = receipt else {
+    let Some(edit) = committed_edit(repository, plan_id).await? else {
         return Ok(None);
-    };
-    let [edit] = receipt.transaction().edits() else {
-        return Err(Error::CellContract(
-            "Branch publication receipt has unexpected ref edits",
-        ));
     };
     // A replay can arrive after the pull's head branch has been switched or
     // deleted. The request-bound receipt remains proof of the original edit.

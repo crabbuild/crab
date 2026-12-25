@@ -21,7 +21,7 @@ use crate::{
         },
     },
     repository::settings::{Authority, RulesetScope, with_ruleset_lease},
-    server::Server,
+    server::{Server, management::action_sources},
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
@@ -520,10 +520,19 @@ async fn finish_rejoin(
         .map_err(app::repository_access_error)?;
     if forks_restored {
         let (document, _) = catalog.load().await.map_err(app::repository_access_error)?;
-        server
-            .install_catalog(document)
-            .await
-            .map_err(|error| Error::RepositorySetup(Box::new(error)))?;
+        let owned = document
+            .repositories
+            .iter()
+            .filter(|record| {
+                record.organization_id() == Some(organization)
+                    && record.fork_owner.as_ref() == Some(&rejoin.identity)
+            })
+            .map(|record| (record.id, record.ownership_epoch))
+            .collect();
+        let installed = server.install_catalog(document).await;
+        // The catalog holds the restore even if this host cannot load it yet.
+        action_sources::claim(server, owned);
+        installed.map_err(|error| Error::RepositorySetup(Box::new(error)))?;
     }
     Ok(accepted)
 }

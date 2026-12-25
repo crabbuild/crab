@@ -33,6 +33,48 @@ pub(crate) use head_branch::authorize_pull_branch;
 pub(crate) use head_branch::stacked as stacked_pulls;
 mod branch_update;
 pub(super) mod candidate;
+
+// Workflow testing always uses a two-parent merge, independent of the
+// configured publication strategy or a prepared queue candidate. Nothing is
+// returned when either tip has moved.
+pub(crate) async fn action_merge(
+    server: &Server,
+    repo: &Repository,
+    origin: &crate::cells::repository::actions::pull::Origin,
+) -> Result<Option<merge::tree::Plan>> {
+    let git = git::PullGit::open(server, repo, None).await?;
+    if git.tips(&origin.base_ref, &origin.head_ref)
+        != Some((origin.base_oid.clone(), origin.head_oid.clone()))
+    {
+        return Ok(None);
+    }
+    let actor = Identity {
+        issuer: "urn:crab:actions".into(),
+        subject: repo.id.to_string(),
+        name: "Crab Actions".into(),
+    };
+    let strategy = merge::tree::Strategy {
+        method: MergeMethod::MergeCommit,
+        actor: &actor,
+        message: &format!(
+            "Test merge for pull request #{} version {}",
+            origin.number, origin.version
+        ),
+        seconds: 0,
+        allow_empty_rebase: false,
+    };
+    merge::build_merge_plan(
+        &git,
+        &server.cancellation,
+        statuses::parse_oid(&origin.base_oid)?,
+        statuses::parse_oid(&origin.head_oid)?,
+        strategy,
+        None,
+    )
+    .await
+    .map(Some)
+}
+
 pub(crate) use candidate::authorize_merge_candidate;
 mod codeowners;
 pub(crate) use branch_update::authorize_branch_update;
@@ -439,6 +481,7 @@ struct MergeRequirements {
     unresolved_conversations: Option<u64>,
     head_up_to_date: Option<bool>,
     checks_satisfied: bool,
+    refreshing_workflow: bool,
     checks: Vec<RequiredCheck>,
     candidate_checks: Option<Vec<RequiredCheck>>,
     satisfied: bool,
@@ -578,7 +621,7 @@ async fn requirements(
     let protection = policy.protection.as_ref();
     let outcomes = match protection {
         Some(rule) => tokio::try_join!(
-            required_checks::load(server, repo, rule, pull.number, head_oid, tested_oid),
+            required_checks::load(server, repo, rule, pull, base_oid, head_oid, target),
             async {
                 if rule.require_conversation_resolution {
                     review_threads::storage::unresolved_conversations(server, repo, pull.number)
@@ -672,6 +715,15 @@ async fn requirements(
     requirements.last_push_approval = last_push_approval;
     requirements.satisfied &=
         last_push_approval.is_none_or(|status| matches!(status, last_push::Report::Approved));
+    // A predecessor landing can invalidate only the PR workflow. Keep the
+    // existing queue deadline while it refreshes, without relaxing any
+    // review or other check requirement for admission or publication.
+    requirements.refreshing_workflow = requirements.satisfied
+        && !requirements.checks_satisfied
+        && requirements.checks.iter().all(|check| {
+            check.state() == Some(StatusState::Success) || check.waiting_for_workflow()
+        });
+    requirements.satisfied &= requirements.checks_satisfied;
     Ok(requirements)
 }
 
@@ -789,6 +841,7 @@ fn merge_requirements(
             unresolved_conversations: None,
             head_up_to_date: None,
             checks_satisfied: true,
+            refreshing_workflow: false,
             checks,
             candidate_checks: None,
             satisfied: true,
@@ -837,7 +890,8 @@ fn merge_requirements(
         checks_satisfied,
         checks,
         candidate_checks: None,
-        satisfied: reviews_satisfied && checks_satisfied,
+        refreshing_workflow: false,
+        satisfied: reviews_satisfied,
     }
 }
 
@@ -1452,14 +1506,14 @@ async fn edit(
                     &target,
                     number,
                     change,
-                    available.contains(&number),
+                    available.get(&number).cloned(),
                 )
                 .await
             },
         )
         .await?
     } else {
-        storage::update_pull(&server, &repo, number, change, false).await?
+        storage::update_pull(&server, &repo, number, change, None).await?
     };
     if references_changed {
         crate::repository::development_references::refresh(&server, &repo, number).await;

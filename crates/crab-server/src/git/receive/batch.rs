@@ -42,6 +42,11 @@ impl Queue {
         self.preparing.receiver_count() > 1
     }
 
+    #[cfg(test)]
+    pub(crate) async fn waiting(&self) -> usize {
+        self.ready.lock().await.len()
+    }
+
     // Rejection or cancellation drops interest without an async cleanup.
     pub(crate) fn prepare(&self) -> Candidate<'_> {
         Candidate {
@@ -185,7 +190,13 @@ async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>
         };
         // The pin passes on to the next writer if the one that named it has left.
         first.member.decision.attempt = pin.attempt;
-        let members = proposals.iter().map(|p| p.member.clone()).collect();
+        let mut members: Vec<_> = proposals.iter().map(|p| p.member.clone()).collect();
+        if members.len() > 1 {
+            // Queue pressure on one branch must not reject unrelated pushes.
+            for push in members.iter_mut().filter_map(|m| m.decision.push.as_mut()) {
+                push.refusable = false;
+            }
+        }
         let identity = crate::app::mutation_identity()?;
         accepted = client
             .command::<DecideBatch>(repo.id, identity, (granted, members))

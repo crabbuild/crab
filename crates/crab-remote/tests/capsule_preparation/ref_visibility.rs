@@ -324,6 +324,198 @@ async fn moved_tag_extends_its_own_closure_instead_of_walking_history() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retained_tip_is_created_only_after_its_ref_stops_reaching_it() {
+    let (layout, _) = layout().await;
+    let directory = tempfile::tempdir().unwrap();
+    let commit_file = |message| {
+        git(
+            directory.path(),
+            &["commit", "--allow-empty", "-m", message],
+        );
+        let tip = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"])).unwrap();
+        gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap()
+    };
+    git(directory.path(), &["init", "-b", "main"]);
+    let first = commit_file("first");
+    for name in ["refs/heads/main", "refs/heads/deleted", "refs/tags/moved"] {
+        publish(&layout, directory.path(), name).await;
+    }
+    let second = commit_file("second");
+    let retained = [
+        ("refs/kept/main", "refs/heads/main"),
+        ("refs/kept/deleted", "refs/heads/deleted"),
+        ("refs/kept/moved", "refs/tags/moved"),
+        ("refs/kept/missing", "refs/heads/missing"),
+    ];
+    let (prepared, view, runtime, leases) = prepare_updates(
+        &layout,
+        directory.path(),
+        None,
+        &[
+            ("refs/heads/main", Some(second)),
+            ("refs/heads/deleted", None),
+            ("refs/tags/moved", Some(second)),
+        ],
+        retained
+            .map(|(name, reference)| (name.to_owned(), reference.to_owned()))
+            .into(),
+        None,
+    )
+    .await;
+    let planned = prepared.plan().refs().clone();
+    commit(prepared, view, runtime, leases).await;
+
+    let root = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
+    let limits = crab_read::capsule_protocol::CapsuleReadLimits {
+        max_capsule_bytes: LIMIT,
+        max_frontier_bytes: LIMIT,
+    };
+    let view = crab_read::capsule_protocol::open_git_view_from_root(&layout, root, limits)
+        .await
+        .unwrap();
+    let expected = [
+        ("refs/heads/main", second),
+        ("refs/kept/deleted", first),
+        ("refs/kept/moved", first),
+        ("refs/tags/moved", second),
+    ];
+    let published = view
+        .refs()
+        .iter()
+        .map(|(name, oid)| (name.as_str(), oid.clone()));
+    assert_eq!(
+        planned,
+        expected.map(|(name, oid)| (name.into(), oid)).into()
+    );
+    assert_eq!(
+        published.collect::<Vec<_>>(),
+        expected.map(|(name, oid)| (name, oid.to_string()))
+    );
+    assert_eq!(
+        committed_evidence(&layout, "refs/kept/moved").await,
+        (true, None, objects(directory.path(), &["HEAD^"])),
+        "a retained tip stores its own complete list",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_an_annotated_tag_retains_its_object_and_peeled_commit() {
+    let (layout, _) = layout().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    git(path, &["init", "-b", "main"]);
+    git(path, &["commit", "--allow-empty", "-m", "release"]);
+    git(path, &["tag", "-a", "v1", "-m", "release"]);
+    let oid = |name| {
+        let value = String::from_utf8(git(path, &["rev-parse", name])).unwrap();
+        gix_hash::ObjectId::from_hex(value.trim().as_bytes()).unwrap()
+    };
+    let (tag, kept) = ("refs/tags/v1", "refs/kept/v1");
+    let (prepared, view, runtime, leases) =
+        prepare_update(&layout, path, None, tag, Some(oid(tag))).await;
+    commit(prepared, view, runtime, leases).await;
+    let (prepared, view, runtime, leases) = prepare_updates(
+        &layout,
+        path,
+        None,
+        &[(tag, None)],
+        [(kept.into(), tag.into())].into(),
+        None,
+    )
+    .await;
+    assert_eq!(prepared.plan().refs()[kept], oid(tag));
+    assert_eq!(prepared.plan().peeled()[kept], oid("HEAD"));
+    commit(prepared, view, runtime, leases).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_without_a_pack_retains_the_tip_of_its_ref() {
+    let (layout, _) = layout().await;
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "-b", "main"]);
+    let [deleted, kept] = ["refs/heads/deleted", "refs/kept/deleted"];
+    for name in ["refs/heads/main", deleted] {
+        git(directory.path(), &["commit", "--allow-empty", "-m", name]);
+        publish(&layout, directory.path(), name).await;
+    }
+    let tip = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"])).unwrap();
+    let tip = gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap();
+    let (prepared, view, runtime, leases) = prepare_updates(
+        &layout,
+        directory.path(),
+        None,
+        &[(deleted, None)],
+        [(kept.to_owned(), deleted.to_owned())].into(),
+        None,
+    )
+    .await;
+    assert_eq!(prepared.plan().refs()[kept], tip);
+    commit(prepared, view, runtime, leases).await;
+    assert_eq!(
+        committed_evidence(&layout, kept).await,
+        (true, None, objects(directory.path(), &["HEAD"])),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn damage_in_a_previous_commit_cannot_refuse_its_repair_or_removal() {
+    let (layout, _) = layout().await;
+    let directory = tempfile::tempdir().unwrap();
+    let table = directory.path().join(".tables/orders");
+    let commit_table = |content: &str| {
+        std::fs::create_dir_all(table.parent().unwrap()).unwrap();
+        std::fs::write(&table, content).unwrap();
+        git(directory.path(), &["add", ".tables"]);
+        git(directory.path(), &["commit", "-m", content]);
+        let tip = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"])).unwrap();
+        gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap()
+    };
+    git(directory.path(), &["init", "-b", "main"]);
+    let damaged = commit_table("damaged");
+    // These publish without the inspection, as a client that writes to storage
+    // itself does.
+    for name in ["refs/heads/main", "refs/heads/deleted"] {
+        publish(&layout, directory.path(), name).await;
+    }
+    let repaired = commit_table("repaired");
+    let inspection = crab_git::receive_plan::SubtreeObserver {
+        root: b".tables",
+        max_file_bytes: 1024,
+        visit_directory: |_| Ok(()),
+        visit: Box::new(|_, _, content| match content {
+            b"damaged" => Err("The table cannot be read".into()),
+            _ => Ok(()),
+        }),
+    };
+    let retained = [
+        ("refs/kept/main", "refs/heads/main"),
+        ("refs/kept/deleted", "refs/heads/deleted"),
+    ];
+    let (prepared, view, runtime, leases) = prepare_updates(
+        &layout,
+        directory.path(),
+        None,
+        &[
+            ("refs/heads/main", Some(repaired)),
+            ("refs/heads/deleted", None),
+        ],
+        retained
+            .map(|(name, reference)| (name.to_owned(), reference.to_owned()))
+            .into(),
+        Some(inspection),
+    )
+    .await;
+    let expected = [
+        ("refs/heads/main".to_owned(), repaired),
+        ("refs/kept/deleted".to_owned(), damaged),
+    ];
+    assert_eq!(prepared.plan().refs(), &expected.into());
+    commit(prepared, view, runtime, leases).await;
+}
+
 /// Commits one file in each of ten directories, then publishes `main`.
 ///
 /// Walking ten batches exceeds the helper's 1024-step graph budget; walking
@@ -366,11 +558,21 @@ async fn publish(
     directory: &std::path::Path,
     name: &str,
 ) {
-    let cancel = CancellationToken::new();
     let tip = String::from_utf8(git(directory, &["rev-parse", "HEAD"])).unwrap();
     let tip = gix_hash::ObjectId::from_hex(tip.trim().as_bytes()).unwrap();
     let (prepared, view, runtime, leases) =
         prepare_update(layout, directory, None, name, Some(tip)).await;
+    commit(prepared, view, runtime, leases).await;
+}
+
+/// Commits a prepared publication and requires a committed outcome.
+async fn commit(
+    prepared: crab_remote::prepare::Prepared,
+    view: crab_read::capsule_protocol::CapsuleRepositoryView,
+    runtime: Arc<crab_remote_git::RemoteGitRuntime>,
+    leases: crab_remote::publication::PublicationLeases,
+) {
+    let cancel = CancellationToken::new();
     let artifacts = prepared
         .upload_capsule(&view, proof_limits(), &cancel)
         .await

@@ -1,0 +1,35 @@
+on: [push, workflow_dispatch]
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p dist/sub
+          printf artifact > dist/sub/note
+          chmod 755 dist/sub/note
+          printf excluded > dist/.ignore
+          head -c 300000 /dev/zero > dist/data
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with: {name: bundle, path: dist, if-no-files-found: error, retention-days: 1}
+      - run: test -n "${{ steps.upload.outputs.artifact-digest }}"
+      - uses: actions/upload-artifact@v4
+        id: duplicate
+        continue-on-error: true
+        with: {name: bundle, path: dist/data}
+      - run: test "${{ steps.duplicate.outcome }}" = failure
+  check:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        id: download
+        with: {name: bundle, path: out}
+      - run: |
+          test ! -e dist
+          test ! -e out/.ignore
+          test ! -x out/sub/note
+          test "$(cat out/sub/note)" = artifact
+          test "${{ steps.download.outputs.download-path }}" = "$GITHUB_WORKSPACE/out"
+          head -c 300000 /dev/zero | cmp - out/data

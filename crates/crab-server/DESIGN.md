@@ -970,6 +970,7 @@ proofs bypass this cache.
 
 Imports, organization billing, branch creation or deletion, tags, HEAD
 changes, API writes and multi-ref requests keep individual publication turns.
+So does a rewrite that has to keep the previous tip for Actions.
 
 1. Writers retain exclusive ref leases and GC protection. They read
    LFS locks once and individually check authorization, paths and rulesets
@@ -1001,7 +1002,8 @@ changes, API writes and multi-ref requests keep individual publication turns.
    repairs a missing marker only from a matching committed coordinator.
    A verified immutable marker needs no second conditional create.
    One Cellar command records
-   the activation and a cleanup token and clears the pending decision.
+   the activation and a cleanup token, hands the Actions event of each member
+   to planning and clears the pending decision.
    Only then can the server delete the decision pins, repository first.
    The next completion must acknowledge that exact token. A cold owner
    retries both deletes from the saved identity. A lost acknowledgement

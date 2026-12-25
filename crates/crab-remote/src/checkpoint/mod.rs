@@ -610,7 +610,9 @@ async fn checkpoint_publication_from_view(
             .map(Box::new),
     );
     checkpoint_phase("catalog", started);
-    publish_checkpoint(
+    // A foreground push still holds its generation and GC leases. Pin the
+    // publication separately so their futures do not carry the entire root CAS.
+    Box::pin(publish_checkpoint(
         layout,
         view,
         catalog,
@@ -618,7 +620,7 @@ async fn checkpoint_publication_from_view(
         maximum_scratch_bytes,
         cancel,
         observer,
-    )
+    ))
     .await
 }
 

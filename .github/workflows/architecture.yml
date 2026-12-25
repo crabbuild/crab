@@ -325,6 +325,7 @@ jobs:
           done
           run_test cargo test -p crab-server --locked --example qualify_http_load
           for test in \
+            iceberg::supervised_server_rejoins_after_storage_lease_fencing \
             file_recovery::rustfs_file_commands_recover_exact_commits_after_reply_loss_restart_and_branch_advance \
             release_recovery::rustfs_release_asset_recovers_exact_bytes_and_cancels_discovered_pending_after_restart \
             scim::rustfs_scim_revocation_reaches_both_serving_processes_and_survives_restart \

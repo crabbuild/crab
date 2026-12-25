@@ -1,3 +1,4 @@
+mod actions;
 mod activity;
 mod archive;
 pub(crate) mod artifact_content;
@@ -61,8 +62,10 @@ pub(crate) mod read_admission;
 mod representation;
 mod response_json;
 pub(crate) mod revalidation;
+pub(crate) use actions::{scheduled, settle_capture as settle_action_capture};
 pub(crate) use branches::branch_ref;
 pub(crate) use integrations::{Pipelines, pipelines};
+pub(crate) use pulls::action_merge;
 pub(crate) use pulls::authorize_merge_publication;
 pub(crate) use pulls::authorize_suggestion_publication;
 pub(crate) use pulls::{
@@ -659,6 +662,60 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
         .merge(releases::routes(Arc::clone(&server)))
         .merge(pulls::routes(Arc::clone(&server)))
         .merge(statuses::routes(Arc::clone(&server)))
+        .route(
+            "/api/repos/{owner}/{name}/actions/workflows/{workflow}/plan",
+            axum::routing::post(actions::preview)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/workflows/{workflow}/dispatch",
+            axum::routing::post(actions::dispatch)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/submissions/{submission}",
+            axum::routing::get(actions::receipt),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/runs/{run}/rerun",
+            axum::routing::post(actions::rerun).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/runs/{run}/cancel",
+            axum::routing::post(actions::cancel),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/runs/{run}/artifacts/{artifact}",
+            axum::routing::get(actions::artifact),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/runs/{run}/jobs/{job}/logs",
+            axum::routing::get(actions::logs),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/runs",
+            axum::routing::get(actions::history),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/skipped",
+            axum::routing::get(actions::skipped),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/caches",
+            axum::routing::get(actions::caches),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/caches/{cache}",
+            axum::routing::delete(actions::remove_cache),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/runs/{run}",
+            axum::routing::get(actions::run),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/actions/workflows",
+            axum::routing::get(actions::workflows),
+        )
         .route(
             "/api/repos/{owner}/{name}/code-search",
             axum::routing::get(code_search::search),

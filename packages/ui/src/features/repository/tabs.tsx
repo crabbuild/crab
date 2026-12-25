@@ -9,6 +9,7 @@ import {
   GitPullRequestIcon,
   IssueOpenedIcon,
   ProjectIcon,
+  WorkflowIcon,
   TableIcon,
 } from "@primer/octicons-react";
 import {
@@ -34,6 +35,7 @@ const tabs = [
   { view: "code", label: "Code", Icon: CodeIcon },
   { view: "issues", label: "Issues", Icon: IssueOpenedIcon },
   { view: "pulls", label: "Pull requests", Icon: GitPullRequestIcon },
+  { view: "actions", label: "Actions", Icon: WorkflowIcon },
   { view: "projects", label: "Projects", Icon: ProjectIcon },
   { view: "datasets", label: "Datasets", Icon: DatabaseIcon },
   { view: "tables", label: "Tables", Icon: TableIcon },
@@ -112,7 +114,7 @@ export function RepositoryTabs({
           {tabs.map(({ view, label, Icon }) => {
             if (
               repo.public_read_only &&
-              (view === "projects" || view === "settings")
+              (view === "actions" || view === "projects" || view === "settings")
             )
               return null;
             const current = active === view;
@@ -138,7 +140,9 @@ export function RepositoryTabs({
                 }
               >
                 <Icon aria-hidden="true" />
-                {compact && view === "pulls" ? "Pulls" : label}
+                <span className="max-[440px]:sr-only">
+                  {compact && view === "pulls" ? "Pulls" : label}
+                </span>
               </Link>
             );
           })}

@@ -15,7 +15,10 @@ pub(in crate::api::pulls) async fn capture(
         return Ok(None);
     }
     let actor = app::actor(publisher)?;
-    if principal(server, source, &actor).await?.is_none() {
+    if app::durable_writer(server, source, actor.clone())
+        .await?
+        .is_none()
+    {
         return Ok(None);
     }
     let names = [reference.to_owned()].into();
@@ -35,27 +38,6 @@ pub(in crate::api::pulls) async fn capture(
             ref_transaction: transaction.clone(),
             actor: (&actor).into(),
         }))
-}
-
-async fn principal(
-    server: &Server,
-    repo: &Repository,
-    actor: &Identity,
-) -> Result<Option<Principal>> {
-    let local = Principal::local();
-    let principal = if server.auth.is_none() && local.identity().as_ref() == Some(actor) {
-        local.scoped_to_repository(Some(repo.id))
-    } else {
-        Principal::auto_merge(repo.id, actor.clone())
-    };
-    match app::membership(server, &principal, repo).await {
-        Ok(grant) => Ok(grant
-            .principal
-            .can_write(repo.id)
-            .then_some(grant.principal)),
-        Err(Error::NotFound) => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 pub(in crate::api::pulls) async fn pending(
@@ -111,7 +93,7 @@ async fn apply(server: &Arc<Server>, upstream: &Arc<Repository>, job: &CleanupJo
         return Ok(());
     }
     let actor = storage::from_author(cleanup.actor.clone());
-    let Some(principal) = principal(server, &source, &actor).await? else {
+    let Some(principal) = app::durable_writer(server, &source, actor.clone()).await? else {
         return Ok(());
     };
     let pull = associated_pull(server, upstream, &source, job.pull).await?;

@@ -289,6 +289,8 @@ pub(crate) struct Group {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Submission {
     pub(crate) authority: Authority,
+    pub(crate) events: git_publication::Events,
+    pub(crate) replaces: bool,
     /// Digest of the client's request. A client that lost its reply repeats it.
     pub(crate) request: String,
     pub(crate) transaction: CapsuleTransaction,
@@ -364,6 +366,57 @@ fn validate(input: &Submission) -> Result<()> {
         decode_leaf(&accepted.leaf, &input.leaf)?;
     }
     Ok(())
+}
+
+impl Submission {
+    fn publish_actions(&self, context: &mut Transaction<'_>) -> Result<bool> {
+        use super::actions::{lines, publication, push, refresh};
+        let observed = &self.events.observed;
+        let branch = self.events.push.as_deref();
+        let events = branch.into_iter().chain(&observed.tags);
+        let edits = self.transaction.edits();
+        let has_events = branch.is_some() || !observed.tags.is_empty();
+        // Recheck holders at commit. A rewrite or tag replacement can retire
+        // a tip needed by an event accepted after this session opened.
+        if self.replaces && (has_events || lines::has_open(context)?) {
+            return Ok(false);
+        }
+        if !publication::append(context, edits, observed.continuity.as_ref(), has_events)? {
+            return Ok(false);
+        }
+        if !has_events && observed.pulls.is_none() {
+            return Ok(true);
+        }
+        let invalid = || Error::Invalid("incompatible Git log event");
+        let transaction = self.transaction.id().map_err(|_| invalid())?;
+        if let Some(changes) = &observed.pulls {
+            let attempt = Uuid::now_v7();
+            refresh::capture(context, attempt, changes.clone())?;
+            refresh::published(context, attempt, &transaction)?;
+        }
+        for event in events {
+            let moved = edits.iter().any(|edit| {
+                edit.ref_name() == event.reference
+                    && edit.expected_old() == event.origin.previous.as_deref()
+                    && edit.new_oid() == Some(event.tag_oid.as_deref().unwrap_or(&event.commit))
+                    && edit.peeled_oid().or(edit.new_oid()) == Some(event.commit.as_str())
+            });
+            if !moved || self.transaction.plan_id() != Some(&event.origin.plan) {
+                return Err(invalid());
+            }
+            if !push::reserve(context, event)? {
+                return Ok(false);
+            }
+            push::published(
+                context,
+                event.clone(),
+                transaction.clone(),
+                true,
+                &Default::default(),
+            )?;
+        }
+        Ok(true)
+    }
 }
 
 impl State {
@@ -473,6 +526,11 @@ impl Mutation for Append {
                 Outcome::Busy
             } else {
                 granted = Some(granted.map_or(authority, |earlier| earlier.min(authority)));
+                // A direct retry settles the log first. Roll back the whole
+                // group, including reservations made by earlier members.
+                if !push.publish_actions(context)? {
+                    return refuse(Outcome::Busy);
+                }
                 let sequence = state.record(context, push)?;
                 Outcome::Accepted { sequence }
             });

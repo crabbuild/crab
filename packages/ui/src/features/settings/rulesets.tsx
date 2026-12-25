@@ -1,3 +1,4 @@
+import { RequiredWorkflows } from "./required-workflows";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
 import { FieldSelect } from "@/components/ui/field-select";
@@ -55,6 +56,7 @@ interface Ruleset {
   require_linear_history?: boolean;
   required_checks: string[];
   required_integrations: string[];
+  required_workflows?: string[];
   bypass_actors?: BypassGrant[];
   review_dismissal?: ReviewDismissalActor[];
   repositories?: RepositoryTarget;
@@ -132,6 +134,7 @@ const pullRules = {
   require_merge_queue: false,
   required_checks: [],
   required_integrations: [],
+  required_workflows: undefined,
   review_dismissal: undefined,
 };
 
@@ -425,6 +428,7 @@ function RulesetSummary({
           rule.require_last_push_approval ||
           rule.require_conversation_resolution ||
           rule.required_checks.length > 0 ||
+          !!rule.required_workflows?.length ||
           rule.required_integrations.length > 0) && (
           <li>Require a pull request before updating</li>
         )}
@@ -452,6 +456,11 @@ function RulesetSummary({
           <li>
             Required checks{" "}
             <span className="break-all">{rule.required_checks.join(", ")}</span>
+          </li>
+        )}
+        {!!rule.required_workflows?.length && (
+          <li>
+            Required Crab Actions workflows · {rule.required_workflows.length}
           </li>
         )}
         {rule.required_integrations.length > 0 && (
@@ -513,7 +522,9 @@ function RulesetForm({
   const branch = rule.target === "branch";
   const requiredChecks = lineValues(checks);
   const hasRequiredChecks =
-    requiredChecks.length > 0 || rule.required_integrations.length > 0;
+    requiredChecks.length > 0 ||
+    rule.required_integrations.length > 0 ||
+    !!rule.required_workflows?.length;
   const requiresPull =
     rule.require_pull_request ||
     rule.require_merge_queue ||
@@ -776,6 +787,17 @@ function RulesetForm({
               />{" "}
               Require conversation resolution
             </label>
+            {repo && !organization && (
+              <RequiredWorkflows
+                repo={repo}
+                selected={rule.required_workflows}
+                disabled={saving}
+                queued={rule.require_merge_queue}
+                onChange={(ids) =>
+                  change({ required_workflows: ids.length ? ids : undefined })
+                }
+              />
+            )}
             <label className="grid gap-1">
               Required check names
               <Textarea

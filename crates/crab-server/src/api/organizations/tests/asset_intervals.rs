@@ -144,6 +144,8 @@ pub(super) async fn verify_checkpoint_receipt(
         }),
         materialized: false,
         policy: None,
+        push: None,
+        kept: Default::default(),
         billing_owner: None,
         billing_acknowledged_at_ms: None,
         billing_sequence: None,
@@ -155,7 +157,7 @@ pub(super) async fn verify_checkpoint_receipt(
                 .command::<Decide>(
                     repository.id,
                     crate::app::mutation_identity().unwrap(),
-                    (None, attempted.clone())
+                    (None, attempted.clone(), Default::default())
                 )
                 .await
                 .unwrap()
@@ -281,7 +283,7 @@ pub(super) async fn verify_checkpoint_receipt(
                 .command::<Decide>(
                     repository.id,
                     crate::app::mutation_identity().unwrap(),
-                    (None, attempted)
+                    (None, attempted, Default::default())
                 )
                 .await
                 .unwrap()

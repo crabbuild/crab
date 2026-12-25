@@ -16,6 +16,25 @@ async fn repository_deep_links_allow_dots_but_unknown_assets_are_not_html() {
             StatusCode::OK,
         ),
         ("/team/repo.name/issues/1", StatusCode::OK),
+        ("/team/repo.name/actions", StatusCode::OK),
+        (
+            "/team/repo.name/actions/runs/01941d40-a8b2-74ee-b639-8d0671d97033",
+            StatusCode::OK,
+        ),
+        ("/team/repo.name/actions/runs", StatusCode::NOT_FOUND),
+        (
+            "/team/repo.name/actions/runs/invalid",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/team/repo.name/actions/runs/01941d40a8b274eeb6398d0671d97033",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/team/repo.name/actions/runs/01941d40-a8b2-74ee-b639-8d0671d97033/logs",
+            StatusCode::NOT_FOUND,
+        ),
+        ("/api/repos/actions", StatusCode::NOT_FOUND),
         ("/team/repo.name/milestones/1", StatusCode::OK),
         ("/team/repo.name/milestones/new", StatusCode::OK),
         ("/team/repo.name/pull/2/files", StatusCode::OK),

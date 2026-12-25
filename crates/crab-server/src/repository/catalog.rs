@@ -50,6 +50,21 @@ impl RepositorySet {
             .cloned()
     }
 
+    /// Finds a repository by a name that a person wrote, in any case.
+    pub(crate) fn named(&self, owner: &str, name: &str) -> Option<Arc<Repository>> {
+        let current = self
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut repositories = current.by_name.values();
+        repositories
+            .find(|repo| {
+                repo.config.owner.eq_ignore_ascii_case(owner)
+                    && repo.config.name.eq_ignore_ascii_case(name)
+            })
+            .cloned()
+    }
+
     pub(crate) fn by_id(&self, id: Uuid) -> Option<Arc<Repository>> {
         let current = self
             .current
@@ -287,9 +302,8 @@ pub(crate) async fn materialize_record(
     catalog: &CatalogStore,
     record: &crate::catalog::CatalogRecord,
 ) -> Result<Repository> {
-    let prefix = catalog.root().repository_prefix(&record.prefix)?;
-    let layout = catalog.root().repository_layout(prefix.clone());
-    let root = crab_metadata::capsule_protocol::load_root(&layout)
+    let mut repository = describe_record(catalog, record)?;
+    let root = crab_metadata::capsule_protocol::load_root(&repository.layout)
         .await
         .map_err(|source| crate::Error::Settings {
             source: Box::new(source),
@@ -302,10 +316,20 @@ pub(crate) async fn materialize_record(
         .ok_or(crate::Error::Config(
             "catalog repository HEAD must name a branch",
         ))?;
-    let entry = record.runtime_config(catalog.root(), default_branch)?;
+    repository.config.default_branch = default_branch.to_owned();
+    Ok(repository)
+}
+
+// Only Git knows the default branch. Storage cleanup does not need it.
+pub(crate) fn describe_record(
+    catalog: &CatalogStore,
+    record: &CatalogRecord,
+) -> Result<Repository> {
+    let prefix = catalog.root().repository_prefix(&record.prefix)?;
+    let layout = catalog.root().repository_layout(prefix.clone());
     let mut repository = Repository::new(
         record.id,
-        entry.clone(),
+        record.runtime_config(catalog.root(), "main")?,
         layout,
         RepositoryIdentity::new(
             catalog.root().provider_namespace.clone(),

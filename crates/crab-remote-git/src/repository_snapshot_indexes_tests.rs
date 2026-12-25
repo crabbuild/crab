@@ -649,6 +649,42 @@ async fn released_manifest_graph_remains_usable_for_metadata_membership() {
 }
 
 #[tokio::test]
+async fn hidden_namespace_excludes_symbolic_head_and_indexed_revision_roots() {
+    let fixture = open_fixture(1, None).await;
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let cancel = CancellationToken::new();
+    for paged in [false, true] {
+        let snapshot = snapshot_with_read_indexes(&fixture, paged).await;
+        let repository = RemoteGitRepository::from_snapshot(
+            fixture.layout.clone(),
+            &snapshot,
+            RepositoryIdentity::new("memory", "org/repo", 1).unwrap(),
+            runtime.clone(),
+            RepositoryOptions::default().without_ref_namespace("refs/heads"),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(repository.commit_graph_available());
+        assert_eq!(repository.refs(), &RepositoryRefs::default());
+        let operation = repository
+            .operation(crate::OperationKind::Resolve, &cancel)
+            .await
+            .unwrap();
+        let result = repository
+            .resolve(&Revision::Commit(ObjectId::Sha1([0x11; 20])), &operation)
+            .await;
+        assert!(matches!(
+            operation.finish(result).await,
+            Err(Error::Revision {
+                reason: RevisionError::NotReachable
+            })
+        ));
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn captured_tip_membership_avoids_ancestry_reads_and_retains_admission() {
     let fixture = open_fixture(1, None).await;
     let snapshot = snapshot_with_read_indexes(&fixture, true).await;

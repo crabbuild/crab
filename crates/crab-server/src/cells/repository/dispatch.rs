@@ -36,6 +36,26 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
+        || id == actions::Prepare::ID
+        || id == actions::CancelRun::ID
+        || id == actions::permits::ExecutorPermit::ID
+        || id == actions::publication::Published::ID
+        || id == actions::publication::Owned::ID
+        || id == actions::publication::Deleted::ID
+        || id == actions::cache::Reserve::ID
+        || id == actions::cache::Find::ID
+        || id == actions::cache::Collect::ID
+        || id == actions::caches::Remove::ID
+        || id == actions::captures::Settle::ID
+        || id == actions::reports::Report::ID
+        || id == actions::push::Resolve::ID
+        || id == actions::lines::Removed::ID
+        || id == actions::queue::Request::ID
+        || id == actions::pull::Resolve::ID
+        || id == actions::refresh::Advance::ID
+        || id == actions::refresh::Approved::ID
+        || id == actions::schedules::Refuse::ID
+        || id == actions::Finish::ID
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
         || id == file_commands::Freeze::ID
@@ -355,6 +375,61 @@ pub(in crate::cells) fn dispatch_mutation(
         dataset_jobs::ExpireLease::ID => {
             invoke_mutation::<dataset_jobs::ExpireLease>(context, input)
         }
+        actions::publication::Published::ID => {
+            invoke_mutation::<actions::publication::Published>(context, input)
+        }
+        actions::publication::Owned::ID => {
+            invoke_mutation::<actions::publication::Owned>(context, input)
+        }
+        actions::publication::Deleted::ID => {
+            invoke_mutation::<actions::publication::Deleted>(context, input)
+        }
+        #[cfg(test)]
+        actions::cache::Exercise::ID => invoke_mutation::<actions::cache::Exercise>(context, input),
+        actions::cache::Find::ID => invoke_mutation::<actions::cache::Find>(context, input),
+        actions::cache::Collect::ID => invoke_mutation::<actions::cache::Collect>(context, input),
+        actions::cache::Reserve::ID => invoke_mutation::<actions::cache::Reserve>(context, input),
+        actions::caches::Remove::ID => invoke_mutation::<actions::caches::Remove>(context, input),
+        actions::captures::Settle::ID => {
+            invoke_mutation::<actions::captures::Settle>(context, input)
+        }
+        actions::reports::Report::ID => invoke_mutation::<actions::reports::Report>(context, input),
+        actions::permits::ExecutorPermit::ID => {
+            invoke_mutation::<actions::permits::ExecutorPermit>(context, input)
+        }
+        #[cfg(test)]
+        actions::refresh::Exercise::ID => {
+            invoke_mutation::<actions::refresh::Exercise>(context, input)
+        }
+        actions::refresh::Advance::ID => {
+            invoke_mutation::<actions::refresh::Advance>(context, input)
+        }
+        actions::schedules::Refuse::ID => {
+            invoke_mutation::<actions::schedules::Refuse>(context, input)
+        }
+        actions::refresh::Approved::ID => {
+            invoke_mutation::<actions::refresh::Approved>(context, input)
+        }
+        actions::queue::Request::ID => invoke_mutation::<actions::queue::Request>(context, input),
+        actions::pull::Resolve::ID => invoke_mutation::<actions::pull::Resolve>(context, input),
+        actions::push::Resolve::ID => invoke_mutation::<actions::push::Resolve>(context, input),
+        actions::lines::Removed::ID => invoke_mutation::<actions::lines::Removed>(context, input),
+        actions::Prepare::ID => invoke_mutation::<actions::Prepare>(context, input),
+        actions::Reserve::ID => invoke_mutation::<actions::Reserve>(context, input),
+        #[cfg(test)]
+        actions::tests::Exercise::ID => invoke_mutation::<actions::tests::Exercise>(context, input),
+        #[cfg(test)]
+        actions::tests::SetQueue::ID => invoke_mutation::<actions::tests::SetQueue>(context, input),
+        #[cfg(test)]
+        actions::tests::Rely::ID => invoke_mutation::<actions::tests::Rely>(context, input),
+        #[cfg(test)]
+        actions::tests::Settle::ID => invoke_mutation::<actions::tests::Settle>(context, input),
+        #[cfg(test)]
+        actions::skips::Exercise::ID => invoke_mutation::<actions::skips::Exercise>(context, input),
+        actions::rerun::Rerun::ID => invoke_mutation::<actions::rerun::Rerun>(context, input),
+        actions::Admit::ID => invoke_mutation::<actions::Admit>(context, input),
+        actions::CancelRun::ID => invoke_mutation::<actions::CancelRun>(context, input),
+        actions::Finish::ID => invoke_mutation::<actions::Finish>(context, input),
         file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
         file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),
         file_commands::Freeze::ID => invoke_mutation::<file_commands::Freeze>(context, input),
@@ -730,6 +805,23 @@ pub(in crate::cells) fn dispatch_read(
         dataset_jobs::Due::ID => invoke_read::<dataset_jobs::Due>(context, input),
         dataset_jobs::Checkpoints::ID => invoke_read::<dataset_jobs::Checkpoints>(context, input),
         dataset_jobs::GetJob::ID => invoke_read::<dataset_jobs::GetJob>(context, input),
+        actions::publication::Tracking::ID => {
+            invoke_read::<actions::publication::Tracking>(context, input)
+        }
+        actions::gate::Available::ID => invoke_read::<actions::gate::Available>(context, input),
+        actions::GetState::ID => invoke_read::<actions::GetState>(context, input),
+        actions::Receipt::ID => invoke_read::<actions::Receipt>(context, input),
+        actions::Submission::ID => invoke_read::<actions::Submission>(context, input),
+        actions::History::ID => invoke_read::<actions::History>(context, input),
+        actions::caches::List::ID => invoke_read::<actions::caches::List>(context, input),
+        actions::push::QueueFull::ID => invoke_read::<actions::push::QueueFull>(context, input),
+        actions::skips::List::ID => invoke_read::<actions::skips::List>(context, input),
+        actions::rerun::Attempt::ID => invoke_read::<actions::rerun::Attempt>(context, input),
+        actions::Lookup::ID => invoke_read::<actions::Lookup>(context, input),
+        actions::permits::Authority::ID => {
+            invoke_read::<actions::permits::Authority>(context, input)
+        }
+        actions::permits::Active::ID => invoke_read::<actions::permits::Active>(context, input),
         file_commands::GetState::ID => invoke_read::<file_commands::GetState>(context, input),
         file_commands::Get::ID => invoke_read::<file_commands::Get>(context, input),
         deploy_tokens::GetAuditStatus::ID => {

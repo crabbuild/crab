@@ -8,7 +8,7 @@ use crate::CellsConfig;
 pub(crate) struct IdentityFiles {
     _directory: TempDir,
     pub(crate) certificate: std::path::PathBuf,
-    private_key: std::path::PathBuf,
+    pub(crate) private_key: std::path::PathBuf,
     pub(crate) other_key: std::path::PathBuf,
     pub(crate) ca: std::path::PathBuf,
 }
@@ -79,6 +79,7 @@ impl IdentityFiles {
 
     pub(crate) fn config(&self, endpoint: Url) -> CellsConfig {
         CellsConfig {
+            actions_executor: None,
             data_dir: self._directory.path().join("cells"),
             local_disk_limit_bytes: 32 * 1024 * 1024 * 1024,
             peer_advertise: endpoint,

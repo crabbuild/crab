@@ -1,0 +1,19 @@
+name: Record
+description: Record a job's inputs and expose a value to the next step
+inputs:
+  value:
+    description: Captured output of prepare
+    required: true
+  variant:
+    description: Selected matrix leg
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VALUE: ${{ inputs.value }}
+        VARIANT: ${{ inputs.variant }}
+      run: |
+        echo "$VALUE $VARIANT" >> "$EFFECTS"
+        echo "RECORDED=$VARIANT" >> "$GITHUB_ENV"

@@ -1080,6 +1080,8 @@ pub(super) async fn publish_updates(
                     },
                     inspect_visible_tip: None,
                     subtree: Some(crate::iceberg::publication_observer(server, repository)),
+                    watched_directory: None,
+                    retained_tips: BTreeMap::new(),
                     borrow_closures: false,
                 },
             )

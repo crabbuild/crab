@@ -10,6 +10,7 @@ use uuid::Uuid;
 )]
 pub(crate) enum Address {
     Repository(Uuid),
+    ActionRun(super::actions::Key),
     Directory,
     Organization(Uuid),
     Tenant(Uuid),
@@ -23,6 +24,7 @@ impl Address {
     pub(crate) fn name(self) -> String {
         match self {
             Self::Repository(id) => id.to_string(),
+            Self::ActionRun(key) => key.name(),
             Self::Directory => "directory".into(),
             Self::Organization(id) => id.to_string(),
             Self::Tenant(id) => id.to_string(),
@@ -36,6 +38,7 @@ impl Address {
     pub(crate) fn class(self) -> &'static str {
         match self {
             Self::Repository(_) => super::repository::CLASS,
+            Self::ActionRun(_) => super::actions::CLASS,
             Self::Directory => super::directory::CLASS,
             Self::Organization(_) => super::organization::CLASS,
             Self::Tenant(_) => super::tenant::CLASS,
@@ -49,6 +52,7 @@ impl Address {
     pub(crate) fn namespace(self) -> &'static str {
         match self {
             Self::Repository(_) => super::repository::NAMESPACE,
+            Self::ActionRun(_) => super::actions::NAMESPACE,
             Self::Directory => super::directory::NAMESPACE,
             Self::Organization(_) => super::organization::NAMESPACE,
             Self::Tenant(_) => super::tenant::NAMESPACE,
@@ -62,6 +66,7 @@ impl Address {
     pub(crate) fn path(self) -> String {
         match self {
             Self::Repository(id) => format!("/repositories/{id}"),
+            Self::ActionRun(key) => format!("/action-runs/{}", key.name()),
             Self::Directory => "/directory".into(),
             Self::Organization(id) => format!("/organizations/{id}"),
             Self::Tenant(id) => format!("/tenants/{id}"),
@@ -73,6 +78,9 @@ impl Address {
     }
 
     pub(crate) fn parse(path: &str) -> super::Result<Self> {
+        if let Some(name) = path.strip_prefix("/action-runs/") {
+            return super::actions::Key::parse(name).map(Self::ActionRun);
+        }
         if path == "/directory" {
             return Ok(Self::Directory);
         }

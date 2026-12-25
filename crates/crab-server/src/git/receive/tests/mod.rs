@@ -194,6 +194,78 @@ async fn native_http_push_publishes_exact_objects_and_rejects_rewrites_atomicall
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn action_source_serializes_with_git_before_taking_the_policy_lease() {
+    let (store, gate) = hold_policy_lease("source/team/repo");
+    let server = catalogued_server(StorageRoot::memory(store, "source")).await;
+    let repo = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    let source =
+        super::ActionSource::capture(&repo, uuid::Uuid::now_v7(), &"a".repeat(40)).unwrap();
+    gate.arm();
+    let capture = source.with_leases(&server, &repo, Default::default(), |_, _| async { Ok(()) });
+    let observe = async {
+        gate.reached().await;
+        let excluded = repo.git_publication.try_lock().is_err();
+        gate.resume();
+        excluded
+    };
+    let (result, excluded) = tokio::join!(capture, observe);
+    result.unwrap();
+    assert!(excluded && repo.git_publication.try_lock().is_ok());
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_publishes_while_a_full_server_makes_room_for_other_cells() {
+    use crate::cells::runtime::TestRuntime;
+    use uuid::Uuid;
+
+    let (store, gate) = faults::hold_ref_lease("full/team/repo", "refs/heads/main");
+    let root = StorageRoot::memory(store, "full");
+    let mut server = catalogued_server_on(root, TestRuntime::start_full(2).await).await;
+    let repo = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    let client = server.cells().unwrap().clone();
+    let owner = client.repository_owner(repo.id).await.unwrap();
+    let state = Arc::get_mut(&mut server).unwrap();
+    state.route_test_repository_owners(owner.node);
+    // Only direct pushes take the provider lease that pauses this test.
+    let direct = super::fence::hold_refs(&server, &repo)
+        .await
+        .unwrap()
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/team/repo.git", listener.local_addr().unwrap());
+    let http = tokio::spawn(axum::serve(listener, router(server.clone())).into_future());
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path();
+    success(path, &["init", "-b", "main", "--object-format=sha1", "."]).await;
+    success(path, &["commit", "--allow-empty", "-m", "base"]).await;
+
+    gate.arm();
+    let make_room = async {
+        gate.reached().await;
+        for _ in 0..4 {
+            client.initialize(Uuid::now_v7()).await.unwrap();
+        }
+        gate.resume();
+    };
+    let push = ["push", &url, "main"];
+    tokio::join!(success(path, &push), make_room);
+    drop(direct);
+    let tip = success(path, &["rev-parse", "HEAD"]).await;
+    let published = success(path, &["ls-remote", &url, "refs/heads/main"]).await;
+    assert!(published.starts_with(&tip));
+    http.abort();
+    let _ = http.await;
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn disjoint_pushes_publish_while_a_reader_fetches_the_previous_tip() {
     let (store, gate) = hold_policy_lease("concurrent/team/repo");
     let server = catalogued_server(StorageRoot::memory(store, "concurrent")).await;
@@ -424,6 +496,14 @@ async fn rustfs_server() -> Arc<Server> {
 }
 
 async fn catalogued_server(root: StorageRoot) -> Arc<Server> {
+    let cells = crate::cells::runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
+    catalogued_server_on(root, cells).await
+}
+
+async fn catalogued_server_on(
+    root: StorageRoot,
+    cells: Arc<crate::cells::runtime::TestRuntime>,
+) -> Arc<Server> {
     fixtures::init_test_tracing();
     let catalog = CatalogStore::new(root);
     let record = catalog
@@ -437,7 +517,6 @@ async fn catalogued_server(root: StorageRoot) -> Arc<Server> {
         )
         .await
         .unwrap();
-    let cells = crate::cells::runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
     cells
         .client
         .repository(record.id)
@@ -1406,6 +1485,8 @@ async fn exercise_group(recover: bool) {
             placement: repo.identity.placement_generation(),
             update: cell::Update::Capsule(prepared.coordinated_publication().unwrap()),
             materialized: false,
+            push: None,
+            kept: BTreeMap::new(),
             billing_owner: None,
             billing_acknowledged_at_ms: None,
             billing_sequence: None,
@@ -1447,6 +1528,7 @@ async fn exercise_group(recover: bool) {
             },
             transaction: plans[index].1.clone(),
             decision: decisions[index].clone(),
+            observed: Default::default(),
         }
     };
     let recent = async || {
@@ -1727,6 +1809,12 @@ async fn exercise_group(recover: bool) {
             Some(format!("{i:040x}"))
         );
     }
+    let refused = async |second| {
+        let request = crate::app::mutation_identity().unwrap();
+        let members = vec![member(0), second];
+        let decided = client.command::<cell::DecideBatch>(repo.id, request, (None, members));
+        decided.await.is_err()
+    };
     // Isolate each violation from the others, including when there are no hints.
     for (plan, edit, mismatched_id) in [(1, 0, false), (0, 1, false), (2, 1, true)] {
         let mut second = member(1);
@@ -1740,16 +1828,43 @@ async fn exercise_group(recover: bool) {
         if !mismatched_id && let cell::Update::Capsule(capsule) = &mut second.decision.update {
             capsule.transaction_id = second.transaction.id().unwrap();
         }
-        assert!(
-            client
-                .command::<cell::DecideBatch>(
-                    repo.id,
-                    crate::app::mutation_identity().unwrap(),
-                    (None, vec![member(0), second]),
-                )
-                .await
-                .is_err()
-        );
+        assert!(refused(second).await);
+    }
+    // The events that rely on a kept tip have to learn about its root.
+    let mut keeping = member(1);
+    keeping.hints = Default::default();
+    let root = crate::cells::repository::actions::lines::Root {
+        repository: repo.id,
+        name: crate::git::actions_root(Uuid::now_v7(), crate::git::ACTIONS_PREVIOUS),
+        commit: format!("{:040x}", 12),
+    };
+    keeping.decision.kept = [("refs/heads/topic-2".into(), root)].into();
+    assert!(refused(keeping).await);
+    // An event has to name the branch and the commit of its own transaction.
+    for (branch, commit) in [(3, 2), (2, 3)] {
+        use crate::cells::repository::actions::{Binding, push};
+        let mut second = member(1);
+        second.hints = Default::default();
+        second.decision.push = Some(Box::new(push::Push {
+            binding: Binding {
+                repository: repo.id,
+                owner_epoch: repo.ownership_epoch,
+                actor: actor.clone(),
+                submission: Uuid::now_v7(),
+                fingerprint: push::digest([]),
+            },
+            origin: push::Origin {
+                plan: plans[1].0.clone(),
+                previous: Some(format!("{:040x}", 12)),
+                comparison: None,
+            },
+            reference: format!("refs/heads/topic-{branch}"),
+            commit: format!("{commit:040x}"),
+            tag_oid: None,
+            workflows: Default::default(),
+            refusable: false,
+        }));
+        assert!(refused(second).await);
     }
     assert!(pending().await.is_empty());
     fixtures::close(&server).await;

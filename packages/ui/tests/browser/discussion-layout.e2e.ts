@@ -116,6 +116,11 @@ test("discussion groups keep one frame on hover and row controls align with the 
     await expectAlignment();
   }
   await page.setViewportSize({ width: 390, height: 844 });
+  // Wait for the desktop sidebar to switch to the mobile disclosure before
+  // comparing title and control positions across separate layout reads.
+  await expect(
+    page.getByRole("button", { name: "Issue navigation", exact: true }),
+  ).toHaveAttribute("aria-expanded", "false");
   expect(
     await title.evaluate((element) => element.getClientRects().length),
   ).toBeGreaterThan(1);

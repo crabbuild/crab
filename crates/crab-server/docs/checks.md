@@ -63,7 +63,7 @@ Status limits include 1,000 submissions per commit, 128 retained contexts, 140 d
 | `GET /api/repos/{owner}/{name}/commits/{sha}/check-runs/{id}` | Read one run |
 | `PATCH /api/repos/{owner}/{name}/commits/{sha}/check-runs/{id}` | Update a run created by the same identity |
 
-Runs progress from `queued` to `in_progress` to `completed`. Completed runs require one conclusion: `success`, `neutral`, `skipped`, `failure`, `cancelled`, `timed_out`, or `action_required`. Completed runs cannot reopen.
+Runs progress from `queued` to `in_progress` to `completed`. Completed runs require one of `success`, `neutral`, `skipped`, `failure`, `cancelled`, `timed_out`, or `action_required`. The reporting API cannot reopen completed runs or update server-owned [Actions checks](#native-push-checks).
 
 Each output can contain:
 
@@ -393,6 +393,1377 @@ A `2xx` response confirms delivery.
   work asynchronously, return `202` or `204` within the 8-second request
   timeout, and reconcile current branch/PR state against Crab's API when
   ordering matters.
+
+## Inspect native workflow sources
+
+Signed-in readers can request
+`GET /api/repos/{owner}/{name}/actions/workflows`. Crab reads direct
+`.yml` and `.yaml` children of `.github/workflows/` from a single default
+branch snapshot. The response identifies the commit and lists each path,
+Git object ID (`oid`) and source diagnostic. An empty repository has a null
+commit. Repeating the request after a push reflects additions and removals.
+
+The listing reports `not_regular_file`, `workflow_too_large` (over 64 KiB)
+or `not_git_text` for individual files. A non-UTF-8 workflow path, more than
+32 paths or over 1 MiB of combined source produces a top-level diagnostic
+and an empty list. Check that diagnostic before interpreting an empty list.
+No links are followed and no large-file pointers are hydrated.
+
+For writers, `dispatch_forms` maps each manual workflow path to its
+`inputs` declarations at that commit. Numeric defaults appear as decimal
+strings for exact display. Submit edited numbers as JSON numbers and omit
+unchanged defaults. An empty input map means the workflow needs no
+arguments. Invalid declarations or YAML return an `invalid` reason
+for that path. Workflows without a manual
+trigger have no form. Read-only callers receive an empty map.
+
+This preview reports `execution_enabled: false`. A null source diagnostic
+does not certify workflow syntax or compatibility. Discovery starts no jobs,
+contacts no external workflow service and creates no required checks.
+
+### Preview a push or pull request
+
+POST to `/api/repos/{owner}/{name}/actions/workflows/{filename}/plan` with
+the usual browser mutation headers. The preview reads the default-branch
+definition. Add `?ref=refs%2Fheads%2Fnext` to read the one on the branch `next`,
+for example to approve a new version before you merge it. Supplied event facts
+have no authority to enqueue a run or set a
+check. For example, a pull request preview can send
+
+```json
+{"event":"pull_request","base":"main","activity":"opened","changed_paths":["src/lib.rs"]}
+```
+
+For a push use `"event":"push"` and `"branch":"main"` in place of the
+pull request event, base and activity. Supply the complete changed-path
+list when the workflow filters paths. The preview accepts up to 300 paths.
+Each branch or path filter accepts up to 256 patterns, including up to
+64 with wildcards. Use literal names, `*`, `**`, `?`, `+`, sets such as `[0-9]`
+and ordered `!` exclusions. They [select the same names as on GitHub](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#filter-pattern-cheat-sheet).
+Each pattern is limited to 256 bytes after removing the exclusion prefix.
+A push workflow that filters only by `tags` starts no run for a branch.
+To preview a [tag push](#pushed-tags), send `{"event":"tag","tag":"v1.0.0"}`.
+Branch-only filters exclude tags. Path filters do not apply to tags.
+To review a manual dispatch on the default branch, send
+`{"event":"workflow_dispatch","inputs":{"lane":"blue"}}`. Omit `inputs`
+when the workflow needs none. This uses the same input validation,
+defaults and plan digest as manual dispatch. No run, queue slot or
+source refs are created.
+
+The response includes `repository`, `owner_epoch`, the definition
+`commit`, `matched`, the planned `jobs` and `plan_digest`. A supported
+event with no match returns an empty job list and a null digest.
+`shared_actions` lists each [action of another repository](#actions-of-other-repositories)
+with the ID of its `repository`, its `commit` and whether it is `private`.
+`runner_labels` lists the [runner labels](#runner-labels) that an approval must name.
+`unset` names each secret, variable and token that the workflow reads but that
+Crab does not have. They are [empty in a run](#values-of-a-run).
+Preview always reports `execution_enabled: false`. Review the source
+and the [signed approval scope](../CELLAR.md) before enabling execution.
+Unsupported patterns or a missing comparison return 422.
+
+For an invalid action input, preview and manual dispatch return 422
+with the workflow path, input line and a suggested correction. For
+example, `ref: main` for a checkout points to the `ref` line. A missing
+Node version points to `with` or, when absent, `uses`. No run is queued
+on rejection.
+
+### Supported actions
+
+Crab runs these actions itself. It never downloads one from GitHub, and it
+looks for [all others](#actions-of-other-repositories) on this server.
+
+| Action | Tags | Inputs |
+| --- | --- | --- |
+| `actions/checkout` | `v4` to `v7` | `path`, `persist-credentials`, [`fetch-depth` and `ref`](#checkout-and-history) |
+| `actions/setup-node` | `v4` to `v7` | [Those of `v4`](#nodejs-versions) |
+| `actions/cache`, `actions/cache/restore`, `actions/cache/save` | `v4` to `v6` | See [dependency caches](#dependency-caches) |
+| `actions/upload-artifact` | `v4` to `v7` | See [workflow artifacts](#workflow-artifacts) |
+| `actions/download-artifact` | `v4` to `v8` | See [workflow artifacts](#workflow-artifacts) |
+
+All tags of an action behave alike. The releases since `v4` changed the
+JavaScript runtime and inputs that Crab refuses or does not need. An exact
+release such as `v4.2.2` returns 422. A full commit SHA works only for the
+checkout and setup-node revisions in the
+[qualification inventory](../tests/actions/inputs.sha256).
+
+The qualified job image has Bash, Git, Python 3, Perl, `curl`, `jq`, `tar`
+and `unzip`, but no compiler and no `make`. Unlike on GitHub, `node` and
+`npm` exist only after `actions/setup-node`.
+
+### Node.js versions
+
+`actions/setup-node` runs the original program of release `v4.4.0`, which the
+job image contains. Set `node-version` or `node-version-file`.
+
+| Request | Result |
+| --- | --- |
+| Node.js 22, or a range that includes it such as `>=20` | Version 22 from the image, without a network |
+| Another version | A download from `nodejs.org`, or from the server in `mirror`. The jobs need an [approval for this server](#network-access) and about 400 MB of [disk](../CELLAR.md#disk-space-for-jobs) |
+| An alias such as `lts/*` | A failure, because only GitHub's API can resolve it |
+| `cache` | A warning in the log. Use [`actions/cache`](#dependency-caches) instead |
+
+Newer releases also cache packages without being asked. Crab never does.
+
+### Runner labels
+
+All jobs run in the Linux image of the server. A job for `ubuntu-latest` or
+`ubuntu-24.04` needs nothing else. For any other label, such as `ubuntu-22.04`
+or `[self-hosted, big]`, the
+[signed approval must name it](../CELLAR.md#runner-labels).
+
+Labels for Windows and macOS return 422, and so do runner groups. Crab then
+runs no job of this workflow, because the missing ones would go unnoticed.
+
+### Checkout and history
+
+`actions/checkout` brings the commit under test. Set `fetch-depth` if a job
+needs more, for example to compare a pull request with its base:
+
+```yaml
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 0
+- run: git diff --stat "origin/$GITHUB_BASE_REF...HEAD"
+```
+
+| `fetch-depth` | What the job gets |
+| --- | --- |
+| Not set, or `1` | The commit, without its history |
+| A larger number | That many commits, counted from the commit under test |
+| `0` | The whole history, all branches as `origin/<branch>` and all tags |
+
+A push run checks out its branch. A pull request run checks out its test merge,
+without a branch. The remote `origin` names the address of the repository if
+Crab knows its public address. A job has no credentials for it, and it reaches
+the server only as an [approved server](#network-access).
+
+A job always gets the commit of its run, even if the branch has moved since. The
+input `ref` can only repeat that, as `${{ github.ref }}` or `${{ github.sha }}`.
+The latter checks out the commit without a branch.
+
+### Local actions
+
+A step can use an action of the same repository, either a composite or a
+[JavaScript action](#javascript-actions). Its path starts with `./`, and
+`actions/checkout` must be the first step of the job:
+
+```yaml
+steps:
+  - uses: actions/checkout@v7
+  - id: setup
+    uses: ./.github/actions/setup
+    with:
+      lane: blue
+  - run: echo "${{ steps.setup.outputs.version }}"
+```
+
+Crab reads `action.yml`, or else `action.yaml`, from this folder of the commit.
+These rules apply to the steps of a composite action:
+
+| Topic | Rule |
+| --- | --- |
+| Log and limits | Each step of an action has its own place in the log, such as `setup / Install`. It counts toward the 48 steps of the job |
+| `run` | Needs its own `shell`, `bash` or `sh`. The `defaults.run` of the workflow do not apply |
+| `uses` | The [supported actions](#supported-actions) other than checkout, and more actions. Workflows and actions can use each other up to ten levels deep |
+| Expressions | `inputs`, `steps` and `success()` or `failure()` belong to the action. `job.status` stays that of the job. `needs` is not available |
+| Files | `${{ github.action_path }}` and `GITHUB_ACTION_PATH` name the folder of the action |
+
+The signed approval covers the `action.yml` of local actions like the workflow
+file. A pull request that changes one starts no run. An action does not start if
+an earlier step changed this file in the workspace.
+
+Docker actions return 422, and so does `timeout-minutes` on a step that uses a
+composite action.
+
+### Actions of other repositories
+
+A step can also use an action of another repository on the same server. Name the
+repository, the folder of the action and a revision:
+
+```yaml
+steps:
+  - uses: team/tools/lint@v1
+    with:
+      level: strict
+```
+
+Leave out the folder if the action is at the root. For an action from GitHub,
+first [import or mirror](repository-apis.md#start-an-import) its repository
+under the same name.
+
+| Topic | Rule |
+| --- | --- |
+| Revision | A tag, else a branch, or the full SHA of a commit on one of them |
+| Access | Each job can use public repositories and its own. The [signed approval](../CELLAR.md#actions-of-private-repositories) must name a private one |
+| Files | The whole repository at that commit, outside the workspace. The job needs no checkout |
+| `uses` in the action | Supported actions other than checkout, and more actions of other repositories. A path such as `./setup` returns 422 |
+| Other rules | As for [local actions](#local-actions), with the same limits |
+
+Crab looks up the revision when it plans a run, and a rerun keeps that commit.
+If a tag or branch moves, new runs use its new commit, so their plan needs a new
+approval. Keep old commits of a shared action on a branch or tag. A job fails if
+its action no longer exists.
+
+### JavaScript actions
+
+Crab runs the `main` program of a JavaScript action in its step, and the `post`
+program at the end of the job. With one you can set up another language, for
+example with `actions/setup-python` or `actions/setup-go` after you
+[mirror their repositories](#actions-of-other-repositories).
+
+| Topic | Rule |
+| --- | --- |
+| Programs | Built files that the repository contains, such as `dist/index.js`. A `pre` program returns 422 |
+| Node.js | `node24` runs with version 24. `node20` and older ones run with version 20 |
+| `post` | Runs if `main` started, also after a failure unless `post-if` excludes it, but not in a cancelled run. The last action cleans up first. It counts toward the 48 steps |
+| Downloads | Without a network, an action only finds tools that the [runner image](../CELLAR.md#tools-for-jobs) has in `RUNNER_TOOL_CACHE`. Else its servers need an [approval](#network-access) |
+| GitHub | There is no token, API or cache service. An input default of `${{ github.token }}` or `${{ github.server_url }}` is empty |
+| Results | Only from the [step command files](#step-command-files). An old action that prints `::set-output` or `::save-state` sets nothing |
+
+The approval covers the commit of an action from another repository, and so its
+programs. For a local action it covers only `action.yml`. A pull request can
+change the programs, as it can change a script.
+
+### Planning conditions
+
+The Rust planner reads one YAML document from the captured commit. It
+rejects duplicate keys, YAML tags, merge keys (`<<`), more than 16,384 YAML
+events and nesting beyond 32 levels. An alias counts like a copy of the value
+that it repeats. Text inside a shell script stays literal YAML. The planner
+validates expressions in that text without executing commands or reading a
+workspace.
+
+The planner checks every job and step `if` before admitting any
+matrix leg. Supported operations include `!`, `&&`, `||`, parentheses,
+`==` and `!=`. Numbers also support `<`, `<=`, `>` and `>=`. Use single quotes for
+strings. Equality ignores string case and applies Actions numeric
+coercion across primitive types, so `'22' == 22` is true. `contains`, `startsWith`
+and `endsWith` ignore case too. They accept strings, integers and booleans, and
+treat an empty property as an empty string.
+Expressions are limited to 16 KiB, 256 evaluation nodes per template and 24 levels of nesting.
+Unsupported functions and unknown names return 422.
+
+Use `fromJSON` to parse a single value, or a list or mapping of up to 256
+values, from at most 16 KiB. A mapping can contain lists. Use ASCII strings in
+a list. A name or an index selects one part, as in
+`fromJSON('{"arm": "ubuntu-24.04"}')[matrix.target]`. A missing part is empty.
+
+`contains(fromJSON('["push","pull_request"]'), github.event_name)` compares
+whole strings, ignoring case. Arrays evaluate as true, including empty arrays.
+`join(fromJSON('["a","b"]'), '-')` yields `a-b`. The separator defaults to a
+comma. A single string passes through unchanged. Use ASCII strings and
+separators, with a 16 KiB result limit.
+
+A single expression preserves its type. Interpolation converts primitive
+values to text. Only `toJSON` can use `inputs`, `matrix`, `strategy` or `needs`
+as a whole. Use `format('ubuntu-{0}', matrix.os)`, `toJSON(inputs.build)`,
+`case(inputs.test, 'ci', 'dev')` or a literal index such as
+`matrix['node-version']`. Validate every branch, including unused operands.
+Runtime outputs remain unknown until their producer settles.
+
+- The planner checks run names, environments, working directories, bash
+  and sh defaults, job outputs and direct reusable workflow output links.
+  The stored job records its effective `contents_read` and `continue_on_error`.
+- The `permissions` of a job replace those of its workflow. Use `read` or `none`
+  for any scope, or `read-all`. Only `contents` makes a difference, because jobs
+  have no token. `write` returns 422, and so does a called workflow that asks
+  for `contents: read` if its caller has none.
+- The `with` values of a local reusable workflow can use job outputs and the
+  values of the run. The called jobs wait for them. The run ends as an
+  invalid workflow if such a value does not have the declared type. Use
+  `fromJSON` to turn an output into a number or a boolean.
+- After expansion, use `strategy.job-index`, `job-total`, `max-parallel`
+  and `fail-fast` under the `strategy` context. Step expressions can refer
+  to `env` entries, runner properties, `job.status` and `hashFiles`.
+  Only the isolated Linux profile supplies `runner.temp`. Runtime values
+  cannot select a runner. The internal results path evaluates job outputs using signed
+  observations. It accepts up to 32 `hashFiles` patterns and reads only the
+  files that they can match. The public API accepts no result submissions.
+- Private step preparation uses the captured workflow, matrix leg, settled
+  dependency outputs and observations for preceding named steps. It
+  resolves environment entries in workflow, job, prior environment file
+  and step order. After failure, steps without an explicit status check
+  are skipped. Preparing a step grants no launch authority.
+
+- Conditions, concurrency groups, environment values, steps and job outputs
+  can use [the values of their run](#values-of-a-run), such as its commit or
+  pull request number. Planning checks their names and types. The `strategy`
+  of a job, its `runs-on` and step timeouts need values that planning already
+  knows, such as `${{ fromJSON(inputs.versions) }}` for a list in a matrix.
+- `runner.temp` and `RUNNER_TEMP` point to a fresh directory shared by
+  steps in one job. Checkout and `hashFiles` use the workspace.
+- Job conditions can use typed inputs and direct dependencies.
+  `!contains(needs.*.result, 'failure')` checks those dependencies as a
+  group. A root job has an empty result list. A fully skipped matrix or
+  local workflow contributes one `skipped` result. Results that depend on
+  running a job stay unknown. Matrix values become available after the
+  job condition. A property that only other matrix legs declare is empty.
+  The planner checks step references against earlier step IDs.
+- A skipped prerequisite skips its dependents by default, even with
+  `if: true`. An explicit status call overrides the implicit `success()`.
+  `success()` and `failure()` cover every job before this one, not only those
+  in `needs`, so a failure or a skip reaches the end of a chain of jobs.
+  For example, `always() && needs.build.result == 'skipped'` queues a
+  report when its only prerequisite was skipped. A pending dependency
+  still blocks the report. When a replacement cancels the last remaining
+  leg, its group contributes `cancelled`. The same rules apply again to
+  all downstream jobs, including cleanup with `always()`.
+- Step timeouts and `continue-on-error` can use expressions over known
+  values. Every leg must resolve to a supported value.
+- For the `persist-credentials` input of `actions/checkout` use a boolean
+  or the string `true` or `false`. It defaults to `true`. For `path` use a
+  relative Linux workspace path such as `packages/web`. Planning rejects
+  parent traversal, empty path components, `.git`, backslashes, colons,
+  control characters and surrounding whitespace. One invalid matrix value
+  rejects the workflow.
+  Another `repository`, `token` or [`ref`](#checkout-and-history) remains
+  unsupported.
+
+#### Values of a run
+
+| Event | Properties of `github` |
+| --- | --- |
+| All | `event_name`, `ref`, `ref_name`, `ref_type`, `repository`, `repository_owner`, `run_attempt`, `run_id`, `sha`, `workflow`, `workspace`, and `full_name`, `name` and `owner.login` of `event.repository` |
+| Push | `event.ref`, `event.after`, and `event.before`, which is all zeros for a new branch |
+| Schedule | `event.schedule`, the exact UTC cron line that started this run |
+| Manual run | `event.ref`, and each input as text in `event.inputs` |
+| Pull request | `base_ref`, `head_ref`, `event.action`, `event.number`, and `number`, `base.ref`, `base.sha`, `base.repo.full_name`, `head.ref`, `head.sha`, `head.repo.full_name` and `head.repo.fork` of `event.pull_request` |
+| Merge group | `event.action`, and `base_ref`, `base_sha`, `head_ref` and `head_sha` of `event.merge_group` |
+
+A property of another event is empty, as on GitHub, and so is an input that only
+another trigger of the workflow declares. Any other name returns 422, for example
+`github.actor` or `github.run_number`.
+
+Jobs have no secrets, configuration variables or token yet. `secrets.NAME`,
+`vars.NAME` and `github.token` are empty, like a name that nobody has set on
+GitHub. Check `unset` in the [preview](#preview-a-push-or-pull-request) to see
+which ones a workflow reads. It can pass `secrets: inherit` to a called
+workflow, or secrets that are empty.
+
+`github.sha` is the tested merge for a pull request and the candidate for a
+merge group. A rerun keeps the original commit and repository name, even if
+the branch moved or the repository was renamed. Attempts start at `1`. Keep
+the decimal run ID as text to preserve every digit. Use the UUID for HTTP
+routes.
+
+Every command starts with the variables of the runner image, such as `PATH`,
+and also receives these. A step cannot replace one that starts with `GITHUB_`
+or `RUNNER_`.
+
+| Variables | Value |
+| --- | --- |
+| `CI` | `true`, unless the workflow sets another value |
+| `GITHUB_ACTIONS` | `true` |
+| `GITHUB_JOB` | The job ID in the workflow file |
+| `GITHUB_BASE_REF`, `GITHUB_HEAD_REF` | The branch names of a pull request. Empty for other events. |
+| `GITHUB_EVENT_NAME`, `GITHUB_REF`, `GITHUB_REF_NAME`, `GITHUB_REF_TYPE`, `GITHUB_REPOSITORY`, `GITHUB_REPOSITORY_OWNER`, `GITHUB_RUN_ATTEMPT`, `GITHUB_RUN_ID`, `GITHUB_SHA`, `GITHUB_WORKFLOW`, `GITHUB_WORKSPACE` | The `github` property of the same name |
+| `RUNNER_ARCH`, `RUNNER_ENVIRONMENT`, `RUNNER_OS`, `RUNNER_TEMP`, `RUNNER_TOOL_CACHE` | The runner |
+| `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY` | [Step command files](#step-command-files) |
+
+### Run directories
+
+The enrolled Linux runner can check out a repository under a subdirectory.
+Set `defaults.run.working-directory` at workflow or job level. Job settings
+override workflow settings. A step can override either, including with
+`.` to run at the workspace root.
+
+```yaml
+on: workflow_dispatch
+permissions: {contents: read}
+defaults:
+  run:
+    working-directory: project
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: project, persist-credentials: false}
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: test -d project
+        working-directory: ${{ github.workspace }}
+```
+
+The checkout must come first. Only checkout creates its destination.
+Shell steps require an existing directory. Use a relative path or
+prefix it with `${{ github.workspace }}` in a job default or step.
+The relative part allows up to 16 components of at most 255 bytes
+each, with 512 bytes total. A link must lead to a directory inside the
+workspace. Avoid the reserved components listed above. A step can use an
+earlier step output for its directory. Crab validates the expanded value
+before launching the command. An unusable directory fails the step.
+
+The default shell runs Bash with `-e`. Explicit `shell: bash` also
+enables `pipefail` and skips startup profiles. Explicit `shell: sh` uses
+`sh -e`. Another shell such as `pwsh` returns 422, unless a condition such as
+`if: runner.os == 'Windows'` can skip the step. The step fails if it does start.
+Changing directories leaves `GITHUB_WORKSPACE` unchanged.
+Artifact paths and `hashFiles` patterns still start at that root.
+
+### Scheduled runs
+
+Use five cron fields in UTC. This workflow runs at 05:30 Monday to Friday.
+
+```yaml
+on:
+  schedule:
+    - cron: '30 5 * * 1-5'
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ github.event.schedule }}"
+```
+
+1. Push the file to `.github/workflows/`. Choose **Schedule preview** under
+   **Workflow event**, then **Preview jobs**. The plan endpoint accepts
+   `{"event":"schedule"}` and returns the cron lines in `times`.
+2. Have an operator [sign the selected lines and plan](../CELLAR.md#actions-executor-enrollment).
+   Each line must match the file exactly. Weekdays run from Sunday (0) to
+   Saturday (6). Month and weekday names such as `JAN` and `MON` also work.
+3. At the next selected minute, open **Actions** and filter by **Schedule**.
+   Check the branch, commit and cron line in the run. A scheduled run uses
+   the tip of the approved branch and shares the cache of pushes under the
+   same approval. It publishes no commit check.
+
+Crab starts at most one event per line in five minutes. After downtime,
+one event covers missed times for that line. The repository alarm retries
+a pending event every 30 seconds for up to an hour, then logs a warning.
+See [skipped events](#find-out-why-no-run-started) for a rejected plan.
+
+### Trusted branch pushes
+
+A [signed executor approval](../CELLAR.md#actions-executor-enrollment)
+with `trusted_branch.on_push` set to `true` opts one repository, branch
+and workflow into automatic execution. Only use a branch where every
+writer is trusted to run arbitrary code. The workflow must be present
+on the default branch and match the signed push plan. No external
+webhook subscription or GitHub access is required.
+
+With approvals for several workflows of the branch, a push starts one run
+for each that it matches. Every run takes a place in the Actions queue.
+
+Every update of that branch through the server counts as a push, except an
+import or a mirror sync.
+
+| Update | If the Actions queue is full |
+| --- | --- |
+| Git push, browser file edit, S3, Hugging Face or table write | Crab refuses it. Retry after some runs finish |
+| Merged pull request, also by auto-merge or the merge queue | It completes without a run |
+| Committed review suggestion, pull request branch update or fork sync | It completes without a run |
+| Restored branch or branch created from an issue | It completes without a run |
+
+A merge runs the merged code, even if the pull request came from a fork.
+
+An existing repository needs its
+[Actions state prepared](#queue-a-manual-run-for-planning) first. Until then,
+updates complete without a run and the server logs a warning.
+
+Crab plans from the pushed commit even if another push has moved the
+branch. If a force push or a deletion removes commits that a run still
+needs, Crab keeps them under a private ref until the last of these runs
+expires.
+
+If the definition has changed, the plan cannot be approved or the event
+does not match, Crab starts no job. Look
+for admitted runs under **Actions**. For other pushes,
+[read the recorded reason](#find-out-why-no-run-started). Use the push
+preview above to compare a changed digest.
+
+For `paths` and `paths-ignore`, Crab compares the two published trees.
+An edit reverted in the same push does not count. Moving a file counts
+both names. For a new branch, Crab compares against the parent of the
+oldest newly introduced commit, or an empty tree for a new root history.
+The preview's `changed_paths` list never supplies evidence for execution.
+
+Crab skips a filtered run if the new history has no proven boundary
+(for example, a merge or a branch pointing at an existing commit), the
+comparison exceeds its read budget, a path is not UTF-8 or more than
+300 file names changed. It never runs against a truncated list.
+Workflows without path filters do not require a comparison.
+
+Automatic push capture excludes imports and ref deletion.
+Direct object-store writes bypass the server.
+
+### Pushed tags
+
+1. Define the workflow on the default branch and the release commit.
+   To select version tags, use `on: {push: {tags: ['v*']}}`.
+2. In **Actions**, choose **Tag push preview** and enter the short tag
+   name. Have the operator [sign the tag approval](../CELLAR.md#actions-executor-enrollment).
+3. Push the lightweight or annotated tag with Git. Open **Actions** and
+   verify the push run shows `refs/tags/<name>` and the tagged commit.
+
+Crab checks out the commit with a detached HEAD. The job sees
+`github.ref_type` set to `tag`, the short `github.ref_name` and a commit
+SHA even for annotated tags. Tags pointing to trees or blobs start no run.
+Like [GitHub](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push),
+a push of more than three tags starts no tag runs.
+
+### Public repositories
+
+The same signed scopes apply to private and public repositories.
+Making a repository public grants no authority to start a job.
+Trust every same-repository writer whose commits the approval selects.
+Pull requests from forks never start jobs. A merge into a trusted branch
+can start its own push run. Jobs receive no credentials or write token.
+
+### Pull request openings
+
+A [signed approval](../CELLAR.md#actions-executor-enrollment)
+with `trusted_branch.on_pull_request` enables the `opened` activity,
+including draft PRs. Use only in repositories where **all branch writers
+are trusted to run code**. The base must be the approved default branch.
+Forks are excluded.
+
+To run the same workflow on pushes and PRs, sign both event plans in
+one approval. Set both event flags and put the push preview digest in
+`trusted_branch.push_plan_digest`. The PR preview digest stays in
+`plan_digest`. A push check reports on the pushed commit. A PR check
+reports on the proposed head and identifies the tested merge. Only
+the matching PR comparison can satisfy a required PR workflow.
+
+The default approval covers openings only. To also run on updates,
+sign the policy with `trusted_branch.include_updates` set to `true`.
+The workflow's existing branch, activity and path filters still apply.
+
+- Reopening uses `reopened` with the current branch tips.
+- A new head commit or switching the head branch uses `synchronize`.
+- Crab also uses `synchronize` when retargeting onto the approved branch
+  or when that branch advances. This extension tests the new merge even
+  if the proposal itself is unchanged. Target-only edits do not count
+  toward the workflow's path filter.
+- A [new or changed approval](../CELLAR.md#change-approvals) tests every open
+  pull request again, also with `synchronize`. Results of the former approval
+  no longer count for a required workflow.
+
+Crab records both tips for each comparison. A worker
+builds a private two-parent merge and checks the current PR and branch
+tips before admission. Conflicts, stale comparisons and a changed
+workflow or called workflow cannot start a job. A full Actions queue
+skips admission without blocking PR creation. A run requires a matching
+signed plan. Path filters use the common ancestor and proposed head with
+the same 300-path limit as push filters. Title, label and review edits
+do not cancel a waiting run. If no run appears,
+[read the recorded reason](#find-out-why-no-run-started).
+
+If a branch moves while Crab prepares the test merge, the newest event
+tests the new tips. An approval for openings follows a moved base, but
+not commits pushed later. A pull request that misses an update during a
+pending merge is tested again if that merge is abandoned.
+
+The checkout and `github.sha` use the tested merge commit. `github.ref` is
+`refs/pull/<number>/merge`. It is only a workflow context value. Git clients
+cannot fetch a public branch with that name. See
+[all values of a pull request run](#values-of-a-run).
+
+Open the PR’s **Checks** tab to follow the run on the proposed head.
+The check summary names the tested merge and both parents. The run links
+back to the PR. A later base change can make this comparison stale.
+For the same proposed head, the new run updates the existing check.
+Compare both parents before relying on a result. A result is advisory
+until a repository administrator [requires its workflow](#require-a-crab-actions-workflow).
+
+### Native push checks
+
+An approved automatic push reserves a check for the exact commit before
+any jobs start. On a pull request with that head commit, open **Checks**
+and choose **View workflow run** to see the corresponding attempt.
+The check API identifies these reports with `provider: "crab_actions"`
+and `actions_run_id`. The name and author are display labels. Manual
+dispatch, filtered-out pushes and unapproved definitions create no check.
+
+The first executor claim marks the check in progress. The final check
+waits for the Repository to confirm sandbox retirement, so job details
+can finish first. A cancelled run, expired approval or replaced workflow
+identity cannot publish success. Republishing the same commit on the
+same branch under the same workflow identity, plan and approval uses the
+same check number. The Actions tab retains the separate attempts.
+
+If all 100 check slots for a commit are occupied and a new slot is
+needed, the Actions tab shows `check_limit`. No job starts and existing
+checks stay intact. The Git push has already completed.
+
+Push checks are advisory. They cover the pushed branch tip only.
+Neither push nor PR runs satisfy a required check.
+
+### Browse native runs
+
+Open **Actions**, select a workflow and open **Run workflow**. Writers
+can use **Manual dispatch** when the workflow declares `workflow_dispatch`.
+Choose a branch under **Use workflow from**. Changing branches reloads
+the input definitions and clears edits. Review the displayed commit and
+defaults before submitting. Crab supports strings, numbers, booleans and
+choices. A manual
+input without a type is a string. Select **Preview jobs** to check the
+dependencies and plan digest, then **Run workflow** to submit.
+
+API clients can select the branch with `?ref=refs%2Fheads%2Frelease`
+on both `GET /api/repos/{owner}/{name}/actions/workflows` and
+`POST /api/repos/{owner}/{name}/actions/workflows/{filename}/plan`.
+Omitting the query uses the default branch. Dispatch still verifies the
+selected branch tip and requires the path on the default branch.
+
+Use **Workflow event** to preview a push, pull request or merge queue
+candidate without submitting a run. Enter the pushed branch or the base
+branch. For pull requests select the activity. For path filters list
+changed paths relative to the repository root, one per line. Changing
+any field clears the previous preview.
+
+If preview flags a `uses` line, check the action name and revision
+separately. A missing action needs support in Crab Server. A missing
+revision means Crab recognizes the action but cannot run that exact tag
+or commit. Crab never fetches missing actions from GitHub. Ask the server
+administrator to verify support before retrying.
+
+Only writers can dispatch. Keep secrets out of workflow inputs. This tab
+saves the submitted JSON, commit, workflow path and submission ID in
+session storage. It also saves the submission ID under a hash of the
+account and repository in local storage. The workflow path, commit and
+inputs stay in the tab. Both saves must succeed before dispatch.
+
+After a lost reply, return to **Actions** in the same tab and account.
+Choose the **Unconfirmed** workflow and review the saved branch and JSON.
+Use **Retry submission**
+to send the original request. Reloading never starts a run. Even if the
+file disappeared, Crab can return a run it already accepted. A confirmed
+run opens its detail page and clears the saved request.
+
+If you closed the tab, open **Actions** in the same browser profile with
+the original account. Choose **Check submission** to find an accepted
+run. This reads a receipt without resending inputs or starting another run.
+If the receipt is missing, the original request may still finish. Check
+again before starting another run.
+
+**Forget submission** clears the saved request and ID. **Forget ID**
+clears only the cross-tab reminder. Neither cancels a run. If you clear
+all browser storage, check run history before submitting again.
+
+API clients can look up a dispatch or rerun with
+`GET /api/repos/{owner}/{name}/actions/submissions/{submission_id}`.
+HTTP 200 returns `submission_id` and the original `key` with `repository`,
+`run` and `attempt`. The original writer needs current write access.
+A missing receipt, another actor or a previous ownership epoch returns
+404. A 404 does not prove rejection.
+
+Open a run and select a job. Follow **Needs** to inspect a prerequisite
+or **Needed by** to see which jobs depend on it. Each selection opens the
+job in the displayed attempt.
+Writers can page through [the output](#execution-logs) and request
+cancellation.
+A queued run without approval cannot start. Dispatch does not enable
+automatic push or pull request execution or publish a required check.
+
+`GET /api/repos/{owner}/{name}/actions/runs` returns `runs` in descending
+run UUID order and `next`. Pass the last page's non-null `next` as
+`before` to continue. The optional `limit` accepts 1–20 and defaults to 20.
+Select a workflow or **All workflows**. Filter by event, status or branch
+and search for a title, workflow path or commit prefix. The URL keeps the filters
+when you choose **Older runs**. The API accepts `workflow` (full path),
+`event`, `status`, `branch` (short name or full ref) and `q` (search).
+Open **Actor and date filters** to match the recorded account by its
+current handle (`actor`, case-insensitive, optional `@`). The filter
+excludes runs with unavailable profiles. The `from` and `to` dates use
+`YYYY-MM-DD` and include both UTC days by attempt queue time.
+Filters apply to a single index page. Follow `next` even on an empty page.
+
+The response excludes prior ownership epochs. Each summary includes
+the trigger (`push`, `pull_request`, `merge_group` or `workflow_dispatch`),
+workflow path, ref, exact commit, admission time, finish time when available,
+attempt, status and execution eligibility. New runs include the commit
+title and Git author name. For signed-in viewers, Crab looks up the account
+recorded at admission. A pull request can show the pull author. The public
+handle and photo are independent of the unverified Git author. When a
+profile is unavailable, Crab shows the author’s initials.
+
+Under **Public profile**, choose **Edit Actions photo** to upload, preview
+or remove a picture. The browser converts a PNG, JPEG or WebP of at most
+5 MiB to a 40 × 40 square. Only the RGB pixels are saved. Changes appear
+on prior runs after refresh. Without a photo, Crab uses the profile avatar.
+
+`executing` means the executor holds a claim.
+A terminal outcome appears in history after the Repository accepts the
+retirement receipt, which can follow the job detail update.
+
+### Find out why no run started
+
+Crab records a reason when a push, pull request or schedule covered by the signed
+approval starts no run. **Actions** shows recent ones above the run list to
+everyone who can read the repository. If the workflow is required, the pull
+request's merge panel also shows the reason.
+
+Scripts read them from `GET /api/repos/{owner}/{name}/actions/skipped`.
+
+Each entry in `events` has an `id`, `trigger`, workflow `path`, `reference`,
+`commit`, `pull` number or null, `skipped_ms`, `code`, `reason` and
+`remediation`. The newest comes first. If an event skipped several workflows,
+each has an entry with the same `id`. Match on `code` in scripts, because
+the text can change.
+
+| `code` | Cause | Next step |
+| --- | --- | --- |
+| `filtered` | The event, branch, activity or path filters do not match | Check the filters under `on` |
+| `unsupported` | Crab cannot run part of the workflow. `source` has its `path` and `line` | Follow `remediation` |
+| `executor` | A job has steps that the executor cannot run | Use at most 48 steps, with those of composite actions and `post` programs. Put `actions/checkout` first and allow `contents: read` |
+| `unapproved` | No current signed approval covers the plan and its [runner labels](#runner-labels) | Ask the administrator to sign it again |
+| `definition` | The pull request changes the workflow, or a workflow or local action that it uses | Merge that change first |
+| `conflict` | The pull request conflicts with its base | Resolve the conflict and push |
+| `comparison` | The changed paths have no proven base or exceed the limits | Change fewer files at once or remove the path filters |
+| `merge_limit` | The test merge exceeds the read limits | Update the head branch from its base, or split the pull request |
+| `missing` | The selected revision has no workflow at the approved path | Restore the file |
+| `queue_full` | The repository queue was full | Cancel or wait for queued runs, then update the branch or pull request |
+| `archived` | The repository is archived | Unarchive it, then push or reopen the pull request |
+
+Once the administrator adds a new approval, Crab tests the open pull
+requests again if it [includes updates](#pull-request-openings). It also runs
+the last push that it skipped as `unapproved` or for an action that its jobs
+could not read, unless the branch has moved since. A push that replaced commits
+of the branch is not repeated. Push again to start its run.
+
+Crab keeps the last 50 pushes and the latest reason for up to 50 pull
+requests. For schedules it keeps the latest refusal per workflow until the
+next capture. The list leaves out events that a newer one replaced, forks, and
+events without a signed approval. It also leaves out a push or file edit
+that Crab refused because the queue was full.
+
+### Queue a manual run for planning
+
+Writers can submit a workflow that declares `workflow_dispatch` to
+`POST /api/repos/{owner}/{name}/actions/workflows/{filename}/dispatch`.
+Use the direct filename including its extension. Supply the standard browser
+mutation headers and a JSON body of at most 16 KiB.
+
+```json
+{
+  "submission_id": "781afcb0-1432-4b16-8c1c-7243f813b777",
+  "expected_commit": "09a64d917fb1f534c3250fcf4e8f5105bd6a67e3",
+  "ref": "refs/heads/main",
+  "inputs": {}
+}
+```
+
+Use a new submission UUID and the full current commit of the selected branch.
+Omit `ref` for the default branch. The path must also exist on the default
+branch. A moved branch or a changed request under the same submission ID
+returns 409. A new dispatch holds a temporary read claim while it plans.
+Before accepting, Crab locks the selected and default branches and checks
+both tips, the default branch name and the writer's current access again.
+A change during planning returns 409 even if the selected branch stayed
+at the requested commit but the default branch moved. Retry an uncertain
+submission with the original body to recover the captured attempt.
+If publication returns 503 with `actions_source_pending`, reuse that
+submission ID. Its reservation counts toward quota but cannot start jobs
+or displace another run before Git confirms the capture.
+A planning rejection returns 422 with `path`, `reason`, `remediation` and
+`line` when available. A full queue returns 429.
+
+Crab also settles an interrupted request that is never retried. The first
+check comes after one minute. Each later one waits as long as the request
+already has, up to one hour. The leases of a crashed server last up to five
+minutes, so the check after eight minutes usually settles its requests.
+
+| Capture | Result |
+| --- | --- |
+| Published | The run keeps the request time and its queue deadline. It ends instead of replacing a run that was requested later in the same [concurrency group](#concurrency). |
+| Published, but the requester lost write access or the repository was transferred | The run never starts and ends as `timed_out` after its queue deadline. Access that comes only from a sign-in group cannot be confirmed without the requester, so it counts as lost. |
+| Never published | The reservation is released, and the submission ID can be used again. |
+
+HTTP 202 records the intent. Read `run.key.run` from the response and poll
+`GET /api/repos/{owner}/{name}/actions/runs/{run}`. During durable delivery
+the status is `pending`. A run that waits for its
+[concurrency group](#concurrency) is `pending` too. Once stored, the run
+shows queued, blocked and skipped jobs with their dependencies. If conditions
+skip every job, the run ends as `skipped` at once. It joins no concurrency
+group and cannot satisfy a [required workflow](#require-a-crab-actions-workflow).
+
+The run detail lists expanded job IDs in `reserved_jobs` when job rows
+are available. Enrolled jobs run one at a time by default. Two can overlap
+with [two signed executor slots](../CELLAR.md#concurrent-jobs). With an
+enrolled executor, planning-only jobs get no reservation. Without one, up
+to two of them hold one.
+When a slot returns, waiting attempts take turns, one job at a time.
+Reservations survive a restart. `permits_pending` is true while a queued
+run has reservations that its ActionRun has yet to record. A confirmed
+permit still leaves the job `queued`. It grants no credentials or permission
+to start a sandbox. `executor_jobs` lists jobs with outstanding executor
+claims. These remain charged during cleanup, even after cancellation.
+
+On a temporary 503, the server can [repeat a run metadata read](../CELLAR.md#receipts-and-retries)
+once. The run detail handler rechecks the authorized repository and
+owner epoch after each read. If polling still returns 503, keep the
+original run ID and poll again after backoff. Do not resubmit the workflow.
+
+Crab records the selected commit under a hidden Git ref. The workflow and
+its local workflow calls come from the same revision. The default branch
+determines eligibility. HTTP 202 includes `run.event` and
+`run.source_transaction`. The ref outlives the temporary read claim, branch
+movement and cancellation. Retaining Git objects alone cannot guarantee a
+checkout of Xet or LFS data.
+
+A run keeps its commit until `run.source_expires_ms` (30 days after admission)
+or until it has ended, if that is later. Its detail then changes `source` from
+`"retained"` to `"expired"`, and it cannot be rerun. The submission receipt
+stays. Once every run of an event has expired, a worker verifies and removes
+the event's ref. A failed removal is due again after an hour. Cleanup never
+scans idle repositories. Git GC still applies its normal grace period.
+
+**Execution is off by default.** A run ends as `timed_out` if no job
+starts within an hour, or six hours after admission once one has started.
+The signed approval's expiry ends it earlier. No merge check is issued.
+[Executor enrollment](../CELLAR.md#actions-executor-enrollment) lets an
+operator authorize a specific commit and expanded plan for up to 48
+steps per job. An authorized submission returns `execution_enabled: true`.
+Each job starts with an empty workspace. A first `actions/checkout`
+step can populate it from Crab, with [history](#checkout-and-history) on
+request. The commit can have 100,000 files and folders, 64 MiB per file and
+256 MiB compressed. A longer history can have 400,000 Git objects. Git data and
+files must fit on the [disk of the job](#step-results-and-time-limits).
+Symbolic links stay links. Submodules are left out. See the
+[evidence limits](../CELLAR.md#step-execution) for `hashFiles`.
+`actions/setup-node` selects [Node.js](#nodejs-versions).
+Steps share files, environment updates and outputs. Jobs receive no Git
+credentials and reach only [approved servers](#network-access). The enrolled
+executor can renew a running
+job beyond its initial minute within the approved deadlines. On loss of
+renewal the collector stops every process of the job. At lease expiry
+the live worker independently signals the bound container through Docker. A manual submission
+outside the signed approval stays in the planning queue. Replacing the
+approval cancels the unfinished runs of the previous one. A branch approval
+can cover later commits under the same signed plan and ownership epoch. Discovery and
+preview always return `execution_enabled: false`.
+
+Preview and manual admission resolve `actions/checkout` and `actions/setup-node`
+at `v4` or the corresponding full commit SHA in the
+[qualification inventory](../tests/actions/inputs.sha256). For other tags
+and actions the plan records the digest of Crab's implementation. A new reservation
+checks the inventory digest, revision and archive SHA-256 before charging
+quota. Replaying the same submission keeps its original pins. Execution also requires
+an independent release signature binding that inventory to the server
+source, platform, runner and fence images, plus a deployment approval.
+
+#### Step results and time limits
+
+A failed step fails its job unless it sets `continue-on-error: true`.
+Later steps run only if their condition allows it, for example
+`if: always()`.
+
+| In a step | Result |
+| --- | --- |
+| The command returns a nonzero status or a signal ends it | The step fails with that status |
+| `timeout-minutes` passes (default 60) | Its processes stop and the step fails |
+| An expression, command file or working directory is unusable | The step fails and its log gives the reason |
+| The command leaves a server in the background | Later steps can use the server, which ends with the job |
+
+All steps of a job share these limits.
+
+| When a job | Result |
+| --- | --- |
+| Runs for 30 minutes, or for its own `timeout-minutes` | The job ends as `cancelled` |
+| Writes more files than its [disk](../CELLAR.md#disk-space-for-jobs) holds, including the checkout | Commands fail with a full disk. Later steps can delete files. |
+| Has 400 processes | Commands and steps that need another process fail |
+| Uses more than 4 GiB of memory | The job fails |
+| Gets no sandbox within a minute, or loses it | The job fails |
+
+A `timeout-minutes` above 60 counts as 60.
+A job that ends early runs no further step, not even with `if: always()`.
+The last line of its log gives the reason.
+
+#### Network access
+
+A job reaches no server unless the operator
+[approved it for the workflow](../CELLAR.md#network-access-for-jobs). If there
+are any, each step finds an HTTPS proxy for them in `HTTPS_PROXY`. Curl, Git,
+npm and Python use it without changes. For `fetch` and `https` in Node 22, set
+`NODE_USE_ENV_PROXY: 1`.
+
+The proxy refuses other servers with status 403. Plain HTTP and tools that
+ignore the proxy fail as on a computer without a network.
+
+#### Step command files
+
+A shell step can update later steps in its job. Append one absolute
+Linux directory per line to `GITHUB_PATH`. The last entry takes
+precedence. Repeating a directory moves it to the front. Empty lines
+are ignored. Relative paths, colons and control characters are rejected.
+
+Write `NAME=value` to `GITHUB_ENV` for a later environment variable
+or to `GITHUB_OUTPUT` for a named step output. For multiline values,
+choose a delimiter that does not occur on a line by itself in the data.
+Use only non-secret values. Each file is limited to 16 KiB of UTF-8.
+All steps of a job share another 16 KiB for environment values, outputs
+and results. Its [job outputs](../CELLAR.md#step-execution) can take 2 KiB.
+They can read `env` values of the workflow, the job and `GITHUB_ENV`, but
+not those of a single step. A malformed entry or an exceeded limit fails
+the step.
+
+Steps can also write to `GITHUB_STEP_SUMMARY` and `GITHUB_STATE`. Crab
+discards the summary, so the run page shows none. Only the `post` program of
+the same [JavaScript action](#javascript-actions) gets the state.
+
+```yaml
+steps:
+  - id: prepare
+    run: |
+      echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      printf 'targets<<END\nlinux\narm64\nEND\n' >> "$GITHUB_OUTPUT"
+  - env:
+      TARGETS: ${{ steps.prepare.outputs.targets }}
+    run: printf '%s\n' "$TARGETS"
+```
+
+#### Rerun or cancel a workflow
+
+1. In **Actions**, open a completed run and choose **Re-run jobs**.
+   Write access and retained source are required. A run with execution
+   disabled stays disabled.
+2. Check that the attempt number increased and the commit stayed the same.
+   Use **Previous attempt** and **Latest attempt** to compare job results.
+   Both attempts share the original source expiration date.
+
+For a failed run, **Re-run failed jobs** retries the failed jobs
+and their dependents, including downstream cleanup steps. Other successful
+jobs keep their evaluated outputs and link to the original logs. Their
+sealed artifacts retain the original expiry. Choose **Re-run jobs** if
+you need to refresh expired artifacts or repeat independent cancelled jobs.
+
+If the response is lost, reload the same tab. If the old attempt is still
+current, choose the same rerun option again. Crab reuses the saved submission ID
+for that account, repository, run, attempt and rerun option. Closing the tab or clearing
+session storage discards the ID. Check the latest attempt before retrying.
+
+For an API rerun, send a fresh UUID and the displayed attempt number to
+`POST /api/repos/{owner}/{name}/actions/runs/{run}/rerun`.
+
+```json
+{"submission_id":"f33b6a2b-64a8-4883-9e01-0169cc993129","expected_attempt":1}
+```
+
+Add `"failed_only": true` for **Re-run failed jobs**, or `"job": "test[1]"`
+for **Re-run job** on a completed successful or failed run.
+Use the exact expanded job ID. Crab reruns the selected job and its
+dependents, preserving independent failures, outputs and original logs.
+A skipped job or a job blocked by matrix fail-fast cannot run independently.
+Omit both fields for the whole workflow. Changing scope or job requires a
+fresh submission ID.
+
+HTTP 202 returns the same `run.key.run` and a new `run.key.attempt`.
+Retry an uncertain submission with the same body and account. A competing
+submission for the same attempt returns 409. Refresh the run before trying
+again. HTTP 429 means the repository queue is full.
+
+Crab reuses the captured inputs, workflow, action pins and commit even if
+the branch moved. It refuses a new attempt while cleanup is outstanding,
+after source expiry or if workflow identity, catalog or required executor
+approval changed.
+
+A new attempt of a push, pull request or merge group run reports through the
+original check. Crab returns 409 once the run no longer owns that check, so an
+old result cannot replace a newer one.
+
+| Run | A rerun is refused after |
+| --- | --- |
+| Push | Another run of the same plan starts for that branch and commit |
+| Pull request | The pull request closes, a merge starts, its branches change or a newer event replaces the run |
+| Merge group | The candidate leaves the queue or is rebuilt |
+
+Title, review and draft edits do not matter. A run that ended with
+`check_limit` never owned a check and cannot be rerun.
+
+A failed candidate at the front of the merge queue leaves the queue at once.
+Queue the pull request again. A failed candidate further back can be rerun
+while it waits. The queue's check timeout still counts from the first attempt.
+
+Add `?attempt=N` to a run or artifact URL to read a specific attempt.
+Omit it for the latest. Send `attempt=N` on **every** log page and cancellation
+request. Omitting it on these two routes selects attempt 1, so an old cursor
+or delayed cancellation cannot affect a newer attempt.
+
+Writers can cancel an active run with
+`POST /api/repos/{owner}/{name}/actions/runs/{run}/cancel?attempt=N`
+(no body). A superseded attempt number returns 409.
+HTTP 202 means cancellation is pending. Poll the same run until it leaves
+`cancelling`. Cancellation includes blocked jobs. A timeout that already
+committed still wins. Repeating the request after the terminal receipt
+returns 204. Unknown runs and runs from a previous ownership epoch return
+404. A writer cancellation leaves the run's `superseded_by` empty.
+
+#### Runs after a repository transfer
+
+A transfer starts a new ownership epoch. Runs of the former owner are no
+longer listed and cannot start another job.
+
+| Work of the former owner | Result |
+| --- | --- |
+| Running job | Loses its lease and stops within about a minute |
+| Queued run | Ends as `cancelled` once the running jobs have stopped. A planning-only run ends at its queue deadline. |
+| Push or pull request without a run | Starts no run |
+| Source, cache, log or artifact | Is removed on its usual schedule. A cache counts toward the repository limits until then. |
+
+An executor approval names one ownership epoch. Sign a new one before the new
+owner's workflows can run.
+
+#### Runs of a deleted repository
+
+[Deleting a repository](repository-apis.md#delete-and-restore-an-organization-repository)
+stops its Actions work.
+
+| Work of the deleted repository | Result |
+| --- | --- |
+| Running job | Loses its lease and stops within about a minute |
+| Queued run | Starts no job and ends at its queue deadline or earlier |
+| Push, pull request or manual request without a run | Waits for a restore, then starts no run |
+| Private source refs | Stay until a restore, then are removed on their usual schedule |
+| Cache, log or artifact | Is removed on its usual schedule |
+
+A deletion starts a new ownership epoch, as a transfer does. A restore keeps
+that epoch. Runs from before the deletion are no longer listed, and executor
+approvals need a new signature.
+
+#### Workflow artifacts
+
+Open **Actions → Artifacts** to browse each run's latest attempt, five runs
+per page. Filter the page by archive name, title, workflow path or commit.
+Sort by size or expiration, copy a SHA-256 digest, or download a ZIP.
+Open an individual run to browse earlier attempts. Archives expire on their
+original schedule.
+Check the ZIP against the displayed SHA-256. Repository readers can fetch
+the same bytes with
+`GET /api/repos/{owner}/{name}/actions/runs/{run}/artifacts/{artifact}?attempt=N`.
+The server-relative `artifact-url` output includes the producing attempt.
+Keep the query string when sharing a link. After a rerun, an unqualified
+request searches only the latest attempt. A mismatched artifact ID and
+attempt return 404 even if the new upload has the same name.
+
+Access is checked again after reading the object. Expired uploads disappear
+from the run. Artifacts contain the original files without log redaction.
+Keep credentials and other private data out of the upload path.
+
+The [two-job example](../tests/actions/artifacts.yml) uploads `dist` and
+restores its contents under `out` in a dependent job. Both steps run
+locally on an approved executor.
+
+| Action | Supported inputs | Outputs |
+| --- | --- | --- |
+| `actions/upload-artifact` | One or more file, directory or pattern lines in `path`, optional `name` (default `artifact`) | `artifact-id`, server-relative `artifact-url`, `artifact-digest` |
+| `actions/download-artifact` | One `name` from this attempt, optional destination `path` (default workspace) | `download-path` |
+
+Use relative paths or paths under `${{ github.workspace }}` or `${{ runner.temp }}`.
+The [temporary directory example](../tests/actions/artifact-context.yml)
+names the upload with its run ID and attempt and passes that name to
+the next job through a job output. Crab checks names and paths again
+after expanding expressions.
+
+An upload accepts up to 64 pattern lines and 4 KiB of input under one
+root. Use `*` within a path component, `**` as a complete component and
+`!` to exclude a match. Later matches take precedence. For example,
+`dist/**` followed by `!dist/private/**` keeps the paths relative to
+`dist`. Only inclusion lines determine the common directory.
+Downloads take one destination directory.
+
+Uploads skip hidden files unless `include-hidden-files` is true. An empty
+selection defaults to `if-no-files-found: warn`. Use `error` to fail or
+`ignore` to skip the warning. `retention-days` sets how long the server keeps
+an artifact. More than 30 count as 30, and so does 0 or no value. A step
+expression may supply the number
+as an integer or decimal digits. Crab rejects invalid literals during planning
+and fails an invalid expanded value before reading files.
+
+The [rerun example](../tests/actions/artifact-rerun.yml) sets
+`retention-days` to `${{ github.run_attempt }}`. The first upload expires
+after one day and the second after two. Each deadline starts at upload.
+An expired ZIP returns 404 even while deletion is pending. Job logs and
+other attempts keep their own deadlines.
+
+Names are immutable within an attempt and limited to 128 bytes. Each
+upload accepts up to 1,024 regular files, 16 KiB of selected path names
+and 16 MiB of content. Keep the search root narrow. The runner visits at
+most 2,048 entries and returns up to 64 KiB of encoded inventory.
+Each attempt allows 64 reservations and 1 GiB of ZIPs. Restoring can replace regular
+files in the destination. Character classes, `?`, links, `.git`, SHA-pinned
+artifact actions and cross-run downloads are outside this profile.
+
+#### Dependency caches
+
+The [two-job workflow](../tests/actions/cache.yml) uses three local cache
+actions without contacting GitHub.
+
+| Action | When it reads or saves |
+| --- | --- |
+| `actions/cache` | Restore now and save on job success after a miss or prefix match |
+| `actions/cache/restore` | Restore or look up a key without scheduling a save |
+| `actions/cache/save` | Snapshot the files at this step, before later steps can change them |
+
+All three require `path` and `key`. Choose paths under one root, either the
+workspace, `runner.temp` or the private job home. Use `~/` for paths
+such as `~/.npm`. This root stays fixed even if a step changes `HOME`.
+Use a nonempty key of up to 512 bytes. Keys cannot contain commas or control
+characters. For restores, list up to nine prefixes under `restore-keys`,
+one per line. The key itself is the first prefix, as on GitHub. The last
+column applies only to the combined action.
+
+| Match | `cache-hit` | After a successful job |
+| --- | --- | --- |
+| Exact key | `true` | Keep the original entry |
+| Newest entry under the first matching prefix | `false` | Try to save under the requested key |
+| Miss | Unset | Try to save under the requested key |
+
+Set `lookup-only: true` to skip the download. Set `fail-on-cache-miss: true`
+to fail the step on a miss. A required miss never schedules a save.
+The standalone restore exposes the requested `cache-primary-key` even
+on a miss. On a hit it also exposes `cache-matched-key`. Pass the primary
+key to the save step and skip saving on an exact hit.
+
+Crab publishes both kinds of save only after the executor signs a successful
+job result. An explicit save followed by a failed or cancelled job cannot
+populate a future cache. Saves accept only `key` and `path`.
+Plan for a cold cache on every run. Concurrent saves keep the first
+published entry. An exhausted quota skips the save. So does a selection
+that is empty or holds links, special files, more than 1,024 files or more
+than 16 MiB. The step then succeeds with a warning in its log.
+
+The event and branch of a run decide which entries it can use:
+
+| Run | Saves | Restores |
+| --- | --- | --- |
+| Push | For its branch | Those of its branch |
+| Pull request, merge group | Nothing | Those that pushes to its base branch saved |
+| Manual run | For manual runs of its branch | Those of manual runs of its branch |
+
+So an earlier commit of a pull request cannot influence a required check. Entries
+also belong to one workflow, signed approval, runner architecture and path input.
+A renewed approval keeps its entries. Any other change of it causes a miss, and
+so does a transfer of the repository.
+
+Cache only disposable regular files. Hidden files are included. Never
+cache credentials. The artifact path patterns, file limits and attempt
+quota above apply. Caches preserve regular files' read, write and execute
+permissions, including executable tools. Special mode bits, links and
+cross-OS archives are unsupported. Public artifact transfers always use
+`0644`. Caches stay out of artifact lists and downloads.
+
+Entries expire seven days after reservation. A hit updates recency without
+extending expiry. Each repository can reserve 512 entries or 5 GiB of ZIPs,
+whichever comes first. Crab starts evicting least recently used entries when
+fewer than 16 slots or 16 maximum-size ZIPs remain available.
+
+Cleanup waits for the producing attempt to retire and for current restore
+holds to end. Abandoned saves and losing writers become eligible immediately
+after retirement. Deletion closes the entry to new readers. Quota remains
+charged through retries until storage deletion and billing cleanup succeed.
+If no entry is safe to evict, a new save may be skipped at the hard limit.
+
+Writers can see and remove saved entries under **Caches** in **Actions**, or
+list them with
+`GET /api/repos/{owner}/{name}/actions/caches`. Each entry in `caches` has an
+`id`, `key`, ZIP `bytes`, `last_used_ms`, `expires_ms` and the `run` that saved
+it, or null if that run is gone. `usage` counts every reservation toward the
+limits, including unfinished saves and pending deletes. Entries are newest
+first. Pass a non-null `next` as `before` to continue. The optional `limit`
+accepts 1–20 and defaults to 20. Readers get 403, because a key can contain
+step output that logs redact.
+
+To save a key again before it expires, remove its entry with
+`DELETE /api/repos/{owner}/{name}/actions/caches/{id}`. HTTP 204 means later
+jobs miss and can save the key. Restores that already selected the entry
+finish normally. Repeating the request returns 404.
+
+#### Execution logs
+
+Open a run in **Actions** to see its summary, job graph and artifacts.
+Use the plus and minus buttons to zoom and the percentage to reset.
+Job durations measure the time from executor claim through release.
+**Annotations** links each failed job to its workflow definition at the
+run commit when the source position is available. Choose **View logs** to
+inspect a job. The log of a running step gains its new lines within seconds.
+Choose **Follow output** to stay at its end. For repository writers, visible
+error commands such as
+`::error file=src/lib.rs,line=12,col=4::Unexpected value` link to the
+reported source line in the same revision. Only a repository-relative
+path and a positive line number produce a link. A reported location is
+a claim by the workflow. Crab does not fetch the file until you open it.
+
+The [signed executor approval](../CELLAR.md#actions-executor-enrollment)
+decides what logs show. Without either option every line reads
+`[redacted]`.
+
+| Approval | Text in the log |
+| --- | --- |
+| `log_text` | All output, as a terminal would show it |
+| `log_lines` | Up to 16 exact lines. All others read `[redacted]`. |
+
+With `log_text`, Crab removes terminal control characters and keeps the last
+state of a line that redraws itself, such as a progress bar. It cuts a line
+after 4,096 characters and marks it with `[cut]`.
+
+To hide a value, print an `add-mask` command before the value appears. Logs
+then show `***` in its place for the rest of the job.
+
+```sh
+echo "::add-mask::$value"
+```
+
+A mask covers logs only. Step outputs, caches and artifacts keep the value.
+
+Expand a step to inspect its output. **Jump to failure** opens a page
+with a nonzero exit code. UTC timestamps mark when the runner received
+each complete line, including redacted lines. **Search job** and **Download job log**
+read all pages of a sealed job in order, up to 64 pages. Searches count
+all matching lines and display 100 links at a time. Downloads include UTC times
+where recorded. A rejected or incomplete read discards the entire result.
+The in-step search and **Download page** cover the displayed page only. Select another step to jump to
+its first page. Writers can choose **Follow
+output** once the first page arrives. The viewer keeps the last page
+visible until the next one arrives. Use **Pause** to read at your own pace
+or **Previous** to review earlier output. If collection ends early, the
+viewer marks the log incomplete.
+
+Repository writers can read one page at a time with
+`GET /api/repos/{owner}/{name}/actions/runs/{run}/jobs/{job}/logs?cursor=0`.
+URL-encode the expanded ID from `jobs[].id` as one path segment.
+For example, `build[0]` becomes `build%5B0%5D`. Continue with the returned
+`next` cursor. A page contains `job`, `cursor`, `next`, `step`, `open`,
+`complete`, `eof`, `expires_ms` and the job log's current `sha256`. The
+`steps` list contains pairs of zero-based step index and first page cursor.
+`labels` provides static step names, action references or step IDs when
+available. `failures` maps a step index to the page cursor and exit code.
+Each stream’s `times_ms` contains one Unix millisecond timestamp per line.
+`step.recorded_ms` is the separate page time.
+The `annotations` map records the first page cursor for each of up to 50
+visible error commands of at most 512 bytes. Redaction applies before indexing.
+
+A step can span multiple pages. Group them by the zero-based `step.index`
+and append each stream in `step.part` order. A page is full at 256 lines on
+either stream or about 31 KiB of text. A full page has `partial: true`, even
+if the command is still running. The final page of the step has
+`partial: false` and includes the exit code, or null for a skipped step.
+Byte counts are per page and stream. Each stream accepts 4 MiB per step.
+The two streams share 16 MiB across the job, including redacted bytes.
+Exceeding either limit fails the step.
+
+A job has at most 64 pages, and every later step keeps one of them. A step
+can fill half of the other free pages, and the last step all of them. Without
+`log_text` it can fill at most eight. The last page of a longer step keeps the
+approved lines and the newest others. Crab adds two kinds of lines of its own.
+
+| Line | Meaning |
+| --- | --- |
+| `[N lines not recorded]` first in a stream | The stream had more lines than the pages hold |
+| `Error: …` or `Warning: …` last in `stderr` | Why Crab failed the step or skipped a cache or artifact |
+
+Each page becomes visible after Crab verifies its contents in
+repository storage. If a page is missing or fails verification, the
+request fails. Retry the same cursor. A failed read cannot establish EOF.
+
+Unknown jobs, missing logs and positions past the current end return 404.
+At the current end, `step` is null. Visible lines of a page that is not
+complete appear in `open` within about three seconds. This grows to 36
+seconds in a job that has run for an hour. `open` has the fields of `step`
+and the step's `label`. Read the same cursor again until `step` replaces it.
+The complete page repeats these lines. The last page that a step can fill
+has no live view.
+
+A drained terminal stream seals the
+log (`complete`). The final page then has `eof: true`. Cancellation or
+collection failure can leave an incomplete log. Its last lines stay in
+`open`. If the job reached its time limit or lost its runner, `open` ends
+with that reason, even without other output. Check the run state before
+polling again.
+
+After retirement and terminal delivery, ActionRun sets `expires_ms` to
+30 days after acknowledgement, independently of source expiry. At that
+deadline reads return `expired: true`, the digest, completeness and page
+count. The cleanup alarm deletes the stored pages and frame checkpoints.
+A `purged: true` receipt confirms deletion of the job's published pages
+and any outstanding upload, including storage accounting release. The run
+result stays available.
+
+#### Concurrency
+
+Workflow and ordinary job `concurrency` accept a string or a mapping such as
+
+```yaml
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+```
+
+Here a new commit cancels the older run of the same pull request, while
+pushes to a branch run one after another.
+
+A group can use inputs and [the values of its run](#values-of-a-run). It needs
+up to 1,024 bytes without control characters. An empty group returns 422, for
+example `${{ github.head_ref }}` on a push. Add a fallback, such as
+`${{ github.head_ref || github.run_id }}`.
+
+Group names are case-insensitive across workflows in the same repository
+and ownership epoch. Include the workflow name to keep distinct workflows
+in separate groups.
+
+With the default `queue: single`, one run or job holds a group and at most
+one other waits for it. The newer run's `cancel-in-progress` decides what
+happens to an older one.
+
+| The older run or job | `false` (default) | `true` |
+| --- | --- | --- |
+| Holds the group | Finishes first | Is cancelled |
+| Waits for the group | Is replaced | Is replaced |
+
+In every case the next run starts only after the holder's sandbox is gone,
+so two deployments in the same group never overlap.
+
+Runs compete in the order Crab received their events, even if planning
+finishes in another order. An older run that joins late is cancelled instead
+of replacing a newer one. As on GitHub, a job with `needs` joins its group
+when it is ready, so a slow older run can still deploy after a newer one.
+Put the whole workflow in a group to prevent that.
+
+Work that the enrolled executor cannot start, such as a planning-only run,
+never replaces work it can start. As a holder with nothing running, it
+always gives way.
+
+A waiting run is `pending` and names the holder in `waiting_for`. For job
+groups, `waiting_jobs` maps each waiting job to the run that holds its
+group. A run that waits for its workflow group claims no job group yet.
+Waiting does not extend the [queue deadline](#queue-a-manual-run-for-planning).
+A run that has waited for an hour ends as `timed_out`, so use
+`cancel-in-progress: true` for runs that take most of an hour.
+
+Poll a replaced run for `superseded_by` and `cancelling`, then `cancelled`
+once its slot is released. A timeout that committed first remains
+`timed_out`. Retrying a submission does not claim the group again. The
+planner freezes a boolean or boolean expression for `cancel-in-progress`.
+
+Job groups also accept matrix values, for example
+`concurrency: build-${{ matrix.variant }}`. Only queued jobs take a slot.
+A replacement cancels the displaced leg and records the replacing run in
+that job's `superseded_by`. In an otherwise ready matrix of ordinary
+jobs, the next blocked leg can now enter the `max-parallel` window.
+Only then does it claim its concurrency group. When all
+prerequisites have been cancelled or skipped, jobs that require implicit
+success are skipped, including dependent local workflow calls. If no work
+remains, the run concludes as `cancelled`. Explicit status checks such as
+`always()` are evaluated again once prerequisites settle. If several ready
+legs share a group, the first runs, the last one in expansion order waits
+and those between are cancelled. With `cancel-in-progress: true`, or
+without an approved executor, only the last one stays queued.
+Use different groups for a workflow and its jobs. A collision within that
+run, concurrency on a reusable workflow call or called workflow root, and
+`queue: max` are rejected.
+
+After the first reservation the Git publication fence tracks default-branch
+workflow names. Removing and later restoring a file assigns a new workflow
+ID. A failed or incomplete publication listing also retires prior IDs.
+This tracking does not enqueue push events.
+
+New repositories start prepared. For an existing repository use the
+management listener's `GET /internal/repositories/{owner}/{name}/actions-state`.
+If outdated, POST `{"version":0}` there before dispatch. Ordinary requests
+never install missing repository state. Preparing an existing Actions
+ledger adds the open PR indexes without resetting the queue or workflow
+identities. Use fresh development Cells if you ran the unreleased
+PR-opening prototype. It stored PR events without the activity field.
+Upgrade all serving peers together before enabling updates.
 
 ## Connect a CI pipeline
 
@@ -1292,7 +2663,87 @@ The server integration tests cover the Crab side with real Git and provider
 API doubles. Run the same flow against the actual provider before enabling it
 for a protected branch.
 
+## Require a Crab Actions workflow
+
+This development profile supports up to 16 signed workflows on the
+default branch of a repository. Enable [PR updates](#pull-request-openings) only when
+every same-repository branch writer is trusted. Forks, other target
+branches and manually prepared candidates cannot satisfy this requirement.
+For a merge queue, also [enroll the queue plan](#test-a-merge-queue-candidate-with-crab-actions).
+
+1. Run the workflow on a same-repository PR. Confirm that the merge
+   and both parents are correct and that the run finished successfully.
+2. In **Settings → Branches**, edit the default branch rule. Select
+   **Require a Crab Actions workflow**, check the approved path and save.
+   Repository branch rulesets provide the same control. Limit the pattern
+   to the approved branch.
+3. Wait for a fresh result. In the pull request's merge panel, follow
+   **Tested merge** to see the exact run. A policy change or a new
+   approval can trigger one test merge per open PR on the enrolled branch.
+
+Administrators can read `pull_request_workflows` on
+`GET /api/repos/{owner}/{name}/actions/workflows`. The `id`, `path` and
+`reference` of each entry identify a registered workflow under an active
+signed approval. Supply the UUIDs in `required_workflows` on the complete,
+versioned branch protection or repository ruleset replacement. The
+server combines requirements by UUID. Removing and restoring a workflow
+at the same path assigns a new identity. Review the new definition and
+replace the saved UUID before relying on its results.
+
+The required report uses `provider: "crab_actions"` and `workflow_id`.
+A selected attempt includes `actions_run_id` and `tested_sha` for the
+private two-parent merge. `head_sha` still identifies the proposed head.
+A waiting report explains when approval, a matching identity or a current
+comparison is missing, or [why no run started](#find-out-why-no-run-started).
+Only a completed successful run with confirmed
+executor retirement can satisfy the rule. A changed target, head,
+approval or workflow requirement invalidates prior evidence. A disabled
+worker or a workflow that started no run can leave a requirement waiting
+for a new eligible run. A run whose conditions skipped every job tested
+nothing and blocks the merge. Give the workflow one job that always runs.
+
+### Test a merge queue candidate with Crab Actions
+
+The workflow must request checks on both events. For example, a workflow
+with these triggers can use the same checkout and test steps for each.
+
+```yaml
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+```
+
+1. Preview both events for the default branch. Have the operator
+   [sign both plan digests](../CELLAR.md#actions-executor-enrollment).
+   Verify as a repository administrator that the workflow has `merge_group`
+   set to true under `pull_request_workflows` in the workflow list.
+2. Require the workflow on the target branch and enable the merge queue.
+   Wait for the PR checks to pass, then enqueue the PR.
+3. In **Actions**, open the **Merge queue** run. Check the exact candidate
+   SHA and the commit it builds on. When the queue builds ahead, that
+   commit can be another PR's candidate. The candidate API reports
+   `required_checks` with its own `actions_run_id` and `tested_sha`.
+
+The queue requests a run only after verifying the published candidate.
+The checkout and `github.sha` use that commit. `github.ref` identifies
+`refs/crab/merge-queue/{number}`. A different candidate, order, test
+attempt or workflow policy requires fresh evidence. A missing queue
+approval leaves the required candidate check waiting. A successful head
+check alone cannot authorize publication.
+
+When an administrator moves a PR to the front, Crab requests cancellation
+of the previous order's native queue runs, including work pushed outside
+the build window. An active job retains its executor slot until the
+sandbox retires. The promoted PR needs a new successful check on its
+replacement commit. Repeating the same priority request does not cancel
+the new run.
+
 ## Evaluate required checks
+
+Native Actions checks stay separate from both named contexts and CI
+connections. Adding the workflow's display name as a required context
+would allow a user-reported check with that name to satisfy the rule.
 
 For each named Crab context, the latest commit status and latest Crab check run must
 both pass when both exist. A single existing report can satisfy the rule. The
@@ -1309,6 +2760,7 @@ and missing connection results block merge.
 | Status `pending`, or run `queued` or `in_progress` | Pending and blocks merge |
 | Status `success` | Success |
 | Named Crab check run conclusion `success`, `neutral`, or `skipped` | Success |
+| Required native workflow with confirmed success on the current comparison | Success |
 | Required provider connection conclusion `success` | Success |
 | Missing, `failure`, `error`, or any other completed run conclusion | Unsuccessful and blocks merge |
 
@@ -1318,7 +2770,7 @@ describe the strongest blocker and `additional_report` contains the other
 report. A missing named result accepts a Crab commit status or check run.
 Candidate requirements use the same report shape.
 
-The server reads the named statuses, check runs, and provider-bound results for
+The server reads named statuses, check runs, native workflows and provider results for
 the head and any tested candidate in one Repository Cell transaction. A new head
 starts with missing checks. Publication refreshes required checks immediately
 before attempting the ref edit. A recorded receipt proves a previous publication

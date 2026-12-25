@@ -259,7 +259,7 @@ pub(super) async fn update_pull(
     repo: &Repository,
     number: u64,
     input: PullEdit,
-    reopen_available: bool,
+    reopen_comparison: Option<crate::cells::repository::collaboration::creation::Comparison>,
 ) -> Result<PullRequest> {
     let routed = app::repository_cell(server, repo)?;
     match crate::app::command_output(
@@ -276,7 +276,7 @@ pub(super) async fn update_pull(
                     title: input.title,
                     body: input.body,
                     state: input.state,
-                    reopen_available,
+                    reopen_comparison,
                     label_ids: input.label_ids,
                     assignees: input.assignees,
                 },

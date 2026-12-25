@@ -254,6 +254,8 @@ pub(crate) enum Error {
     AttachmentAdmission(#[source] crate::transfer_admission::Error),
     #[error("Release tag publication failed")]
     Release(#[source] Box<crate::git::receive::ReceiveError>),
+    #[error("Actions source publication failed")]
+    ActionSource(#[source] Box<crate::git::receive::ReceiveError>),
     #[error("Pull request merge failed")]
     Merge(#[source] Box<crate::git::receive::ReceiveError>),
     #[error("Pull request merge object construction failed")]
@@ -352,6 +354,7 @@ impl IntoResponse for Error {
                     | Self::MergeObject(_)
                     | Self::InitialCommit(_)
                     | Self::InitialCommitObject(_)
+                    | Self::ActionSource(_)
                     | Self::Release(_)
                     | Self::ReleaseAssetIo(_)
                     | Self::ReleaseAssetCoordination(_)
@@ -997,6 +1000,11 @@ impl IntoResponse for Error {
                 "merge_failed",
                 "The merge may have completed. Reload the pull request before retrying the same submission",
             ),
+            Self::ActionSource(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "actions_source_pending",
+                "Retry the same request to confirm the workflow source transaction",
+            ),
             Self::Release(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "release_failed",
@@ -1558,6 +1566,32 @@ pub(crate) fn actor(principal: &Principal) -> Result<Identity> {
     let mut identity = principal.identity().ok_or(Error::Forbidden)?;
     identity.name = identity.name.chars().take(160).collect();
     Ok(identity)
+}
+
+/// Current write access of a stored account, or `None` once it has lost it.
+pub(crate) async fn durable_writer(
+    server: &Server,
+    repo: &Repository,
+    actor: Identity,
+) -> Result<Option<Principal>> {
+    let local = Principal::local();
+    let operator = server.auth.is_none()
+        && local.identity().is_some_and(|operator| {
+            operator.issuer == actor.issuer && operator.subject == actor.subject
+        });
+    let principal = if operator {
+        local.scoped_to_repository(Some(repo.id))
+    } else {
+        Principal::auto_merge(repo.id, actor)
+    };
+    match membership(server, &principal, repo).await {
+        Ok(grant) => Ok(grant
+            .principal
+            .can_write(repo.id)
+            .then_some(grant.principal)),
+        Err(Error::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn number(value: u64) -> Result<u64> {

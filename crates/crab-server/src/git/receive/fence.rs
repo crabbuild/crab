@@ -5,6 +5,7 @@ use crab_write::capsule_protocol::{
     ActivationObserver, PublicationAuthority, PublicationDecision, RootSnapshot,
     coordinated_transaction, materialize_coordinated_repair, open_root, retarget_head,
 };
+use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -41,6 +42,11 @@ pub(crate) struct Fence {
     pub(super) epoch: u64,
     pub(super) preflight: Option<Box<crate::repository::settings::RefPolicy>>,
     pub(super) policy: Option<git_publication::PolicyVersion>,
+    pub(super) events: git_publication::Events,
+    pub(super) interest: git_publication::Interest,
+    /// Previous tips that this publication keeps under a private root.
+    pub(super) kept: BTreeMap<String, crate::cells::repository::actions::lines::Root>,
+    _publishing: Option<crate::cells::loaded::Publishing>,
     /// Whose access has to be current when the Cell decides. Only a push has one.
     pub(super) pusher: Option<Principal>,
     attempt: Uuid,
@@ -132,6 +138,7 @@ impl Fence {
         cancel: &CancellationToken,
         native: bool,
     ) -> Result<Option<Self>> {
+        let publishing = server.cells().and_then(|client| client.publishing(repo.id));
         let Some(epoch) = owner_epoch(server, principal, repo).await? else {
             return Ok(None);
         };
@@ -139,7 +146,7 @@ impl Fence {
         // Everything below reads and writes the origin, so it needs every
         // accepted push there first.
         let direct = repo.push_log.settle(server, repo, epoch).await?;
-        let preflight = if native {
+        let (preflight, interest) = if native {
             let admission = client
                 .query::<git_publication::Admit>(repo.id, None, ())
                 .await
@@ -153,30 +160,38 @@ impl Fence {
             }
             // The owner sweep reaps displaced pins independently of traffic.
             // Pending decisions still block new publication until recovered.
+            let mut interest = admission.actions;
             if admission.pending {
                 // A local leader may still be publishing. Recovery rereads
                 // the decision after that leader has released its turn.
                 let _turn = super::publish::publication_turn(repo, cancel).await?;
-                recover(server, repo, cancel).await?;
+                interest = recover(server, repo, cancel).await?;
             }
             repo.git_activations.select(&repo.layout, admission.recent);
-            Some(Box::new(crate::repository::settings::assemble_ref_policy(
+            let policy = crate::repository::settings::assemble_ref_policy(
                 repo,
                 admission.protections,
                 admission.rulesets,
                 Default::default(),
-            )?))
+            )?;
+            (Some(Box::new(policy)), interest)
         } else {
-            recover_and_reap(server, repo, epoch, cancel).await?;
-            None
+            // Both Git and Actions run recovery before acquiring their plan
+            // and ref leases. Wait for any local publisher to finish first.
+            let _turn = super::publish::publication_turn(repo, cancel).await?;
+            (None, recover_and_reap(server, repo, epoch, cancel).await?)
         };
         Ok(Some(Self {
             epoch,
             preflight,
             policy: None,
-            pusher: None,
+            events: Default::default(),
+            interest,
+            kept: BTreeMap::new(),
             attempt: Uuid::now_v7(),
             ticket: None,
+            _publishing: publishing,
+            pusher: None,
             _direct: Some(direct),
         }))
     }
@@ -273,6 +288,8 @@ impl Fence {
             update,
             materialized: false,
             policy: self.policy,
+            push: self.events.push.clone(),
+            kept: self.kept.clone(),
             billing_owner,
             billing_acknowledged_at_ms: None,
             billing_sequence: None,
@@ -283,6 +300,7 @@ impl Fence {
                 hints,
                 transaction: prepared.transaction().clone(),
                 decision,
+                observed: self.events.observed.clone(),
             };
             let pusher = self.pusher.clone();
             return ticket
@@ -299,7 +317,7 @@ impl Fence {
                 }
             };
             let identity = crate::app::mutation_identity().map_err(authority)?;
-            let input = (granted, decision.clone());
+            let input = (granted, decision.clone(), self.events.observed.clone());
             accepted = client
                 .command::<git_publication::Decide>(repo.id, identity, input)
                 .await
@@ -351,8 +369,8 @@ async fn recover_and_reap(
     repo: &Repository,
     epoch: u64,
     cancel: &CancellationToken,
-) -> Result<()> {
-    recover(server, repo, cancel).await?;
+) -> Result<git_publication::Interest> {
+    let interest = recover(server, repo, cancel).await?;
     match PublicationPin::displaced(
         repo.store.inner(),
         repo.layout.global_prefix(),
@@ -370,7 +388,7 @@ async fn recover_and_reap(
             tracing::warn!(repository = %repo.id, %error, "Could not list displaced Git publication pins")
         }
     }
-    Ok(())
+    Ok(interest)
 }
 
 pub(crate) async fn retarget(
@@ -385,9 +403,14 @@ pub(crate) async fn retarget(
         epoch: parent.epoch,
         preflight: None,
         policy: None,
-        pusher: None,
+        events: Default::default(),
+        interest: Default::default(),
+        kept: BTreeMap::new(),
         attempt: Uuid::now_v7(),
         ticket: None,
+        // The parent keeps the Cell loaded.
+        _publishing: None,
+        pusher: None,
         _direct: None,
     });
     if let Some(fence) = &fence
@@ -407,11 +430,13 @@ pub(crate) async fn retarget(
     Ok(())
 }
 
+/// Finishes the pending publication. The returned branches include the one of
+/// the event that it finished.
 pub(crate) async fn recover(
     server: &Server,
     repo: &Repository,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<git_publication::Interest> {
     let client = server.cells().ok_or_else(unavailable)?;
     if let Some(billing) = &server.billing
         && repo.owning_organization().is_some()
@@ -432,10 +457,11 @@ pub(crate) async fn recover(
         retire_completed(repo, cleanup).await?;
     }
     match recovery.pending.as_slice() {
-        [] => Ok(()),
-        [one] => recover_one(server, repo, one.clone(), cancel).await,
-        group => Box::pin(recover_group(server, repo, group, cancel)).await,
+        [] => {}
+        [one] => recover_one(server, repo, one.clone(), cancel).await?,
+        group => Box::pin(recover_group(server, repo, group, cancel)).await?,
     }
+    Ok(recovery.actions)
 }
 
 async fn recover_group(
@@ -534,6 +560,8 @@ pub(super) async fn finish_published(
     members: &[git_publication::Decision],
 ) -> Result<()> {
     let first = members.first().ok_or_else(unavailable)?;
+    // This completion also releases the decision, so observe the final tree now.
+    track_workflows(server, repo, first.attempt).await?;
     let completion = git_publication::Completion::Published {
         attempts: members.iter().map(|member| member.attempt).collect(),
         retired: *repo.retired_git_pin.borrow(),
@@ -609,6 +637,7 @@ async fn finish_group(
     // The ordered decision owns one domain-wide pair until all members
     // are durably materialized, including after owner replacement.
     let first = members.first().ok_or_else(unavailable)?;
+    track_workflows(server, repo, first.attempt).await?;
     retire_pin(repo, pin(first)).await.map_err(authority)?;
     client
         .command::<Finish>(
@@ -833,6 +862,91 @@ async fn recover_head(
     .await
 }
 
+// The pending decision still excludes another visible publication. Check
+// just the old default ref before opening any Git packs or reading a tree.
+async fn workflow_snapshot(
+    server: &Server,
+    repo: &Repository,
+    previous: (String, String),
+) -> Result<Option<crate::cells::repository::actions::publication::Snapshot>> {
+    use crate::cells::repository::actions::publication::Snapshot;
+    use crab_remote_git::{OperationKind, RepositoryOptions, Revision};
+    if !previous.0.is_empty() {
+        let refs = repo.ref_view_for_refs(&[previous.0.clone()].into()).await?;
+        if refs.head() == previous.0 && refs.refs().get(&previous.0) == Some(&previous.1) {
+            return Ok(None);
+        }
+    }
+    let options = RepositoryOptions::default().without_ref_namespace(crate::git::ACTIONS_EVENTS);
+    let (_, git) = repo
+        .open_capsule_repository(server, options, &server.cancellation)
+        .await?;
+    let generation = git.generation();
+    let Some(head) = git.refs().head.as_ref() else {
+        return Ok(Some(Snapshot {
+            generation,
+            head: Default::default(),
+            paths: Default::default(),
+        }));
+    };
+    let operation = git
+        .operation(OperationKind::Tree, &server.cancellation)
+        .await?;
+    let outcome = async {
+        let snapshot = git
+            .snapshot(&Revision::Reference(head.name.clone()), &operation)
+            .await?;
+        crate::actions::published_paths(&snapshot, &operation).await
+    }
+    .await;
+    let paths = operation
+        .finish(outcome)
+        .await?
+        .ok_or(ReceiveError::Request("Incomplete workflow directory"))?;
+    Ok(Some(Snapshot {
+        generation,
+        head: (head.name.clone(), head.target.to_string()),
+        paths,
+    }))
+}
+
+// Call after provider publication, while this attempt still fences the
+// Repository. Releasing the decision first could miss a deleted workflow.
+async fn track_workflows(server: &Server, repo: &Repository, attempt: Uuid) -> Result<()> {
+    use crate::cells::repository::actions::publication::{Published, Tracking};
+    let client = server.cells().ok_or_else(unavailable)?;
+    let Some(previous) = client
+        .query::<Tracking>(repo.id, None, (attempt, repo.ownership_epoch))
+        .await
+        .map_err(authority)?
+        .output
+    else {
+        return Ok(());
+    };
+    // Reading a tree needs far more stack than the leases nested around it.
+    let snapshot = match Box::pin(workflow_snapshot(server, repo, previous)).await {
+        Ok(None) => return Ok(()),
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(repository=%repo.id,%error,"Workflow continuity could not be confirmed");
+            None
+        }
+    };
+    client
+        .command::<Published>(
+            repo.id,
+            crate::app::mutation_identity()?,
+            Published {
+                attempt,
+                epoch: repo.ownership_epoch,
+                snapshot,
+            },
+        )
+        .await
+        .map_err(authority)?;
+    Ok(())
+}
+
 async fn finish(
     server: &Server,
     repo: &Repository,
@@ -861,6 +975,7 @@ async fn finish(
             .await
             .map_err(authority)?;
     }
+    track_workflows(server, repo, pin.attempt).await?;
     retire_pin(repo, pin).await.map_err(authority)?;
     client
         .command::<git_publication::Finish>(

@@ -4,6 +4,12 @@ Cellar is the Cell runtime embedded in `crab-server`. The server uses the
 published [`cellar-main = 0.4.0`](https://crates.io/crates/cellar-main/0.4.0)
 SDK, imported as `cellar`.
 
+The matching `cellar-container` adapter supports
+[native Actions qualification](../../crab/docs/architecture/crab-actions-runner.md#cellar-qualification)
+and signed executor enrollment. By default the serving node installs
+no container engine or execution class. The CLI and
+management route report the SDK version selected in the workspace lockfile.
+
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
 manages leases, activation, replication, recovery and eviction. It keeps each
 Cell's SQLite database and LTX log on local disk and publishes them to object
@@ -61,6 +67,7 @@ The compiled application binds these Cell classes:
 | Binding | Cell | Owns |
 |---|---|---|
 | `REPOSITORIES` | One native `Repository` Cell per catalog UUID | Repository collaboration records |
+| `ACTION_RUNS` | One native `ActionRun` per repository UUID, run UUID and attempt | Frozen manual, push or pull request plan, job states, cancellation and queue expiry |
 | `DIRECTORY` | One shared native `Directory` Cell | Private qualified account keys and chosen public actor profiles |
 | `ORGANIZATIONS` | Independent native `Organization` Cells | Explicit membership, invitation and team authority |
 | `CATALOG_PARTITIONS` | Name, UUID, prefix, decision, and audit partitions | Repository placement, lifecycle, grants and audit state |
@@ -68,6 +75,811 @@ The compiled application binds these Cell classes:
 
 Repository grants remain in the catalog. Team grants resolve against current
 Organization membership.
+
+The Repository reserves a queue slot and freezes each manual submission
+before publishing the Git roots. A reservation has no groups, deadline or
+start delivery. After verifying both edits in the Capsule plan receipt,
+the server submits the binding, selected commit and transaction ID.
+The Repository converts that reservation into a run and start delivery
+atomically. Lost replies reuse the original intent. A different actor,
+payload, commit or conflicting confirmed transaction cannot replace it.
+A pending capture remains charged until confirmed.
+
+The single Repository alarm selects the earlier of the
+next issue-transfer and Actions deadlines. Each delivery writes a retry
+before contacting another Cell. An identical start can recover a lost
+reply without replacing the original plan or resetting its deadlines.
+The receiving ActionRun initializes its own schema only on a start command.
+The Repository replaces pending workflow and queued job group owners
+atomically with admission. Each run tracks its remaining slots by digest.
+Replacements and job results share one pending update per run. A writer
+cancellation or workflow replacement supersedes the whole batch. The
+first whole-run request owns the cause. Only a replacement sets the
+run's `superseded_by`. If a batch changes during delivery,
+the acknowledgement re-arms the merged scope. The Repository defers
+cancellation until the old start is acknowledged, so
+a lost start reply cannot send cancellation to an uninitialized ActionRun.
+The captured plan records the condition, inputs, dependency ranges and
+matrix legs for every job and nested call. Admission and ActionRun use the
+same scheduler. ActionRun commits a replacement, dependent skips, ready
+cleanup jobs and matrix refill in one transaction. A completed group of
+skipped and cancelled legs contributes one result. A partial group waits.
+Re-evaluation reads the saved plan and job rows without reopening Git.
+The reply identifies the attempt and the queued job indexes. Only the
+current delivery can reconcile those indexes with Repository reservations.
+The ledger rotates waiting attempts after each grant. With an enrolled
+executor, permits go only to runs that its approval covers, up to the
+signed `compute-2` slot limit. Without one, up to two planning permits
+show which jobs would run next. When all slots are occupied, the next job
+waits until retirement releases capacity. Building ahead in the merge
+queue does not add sandbox slots. A reservation arms the same
+Repository alarm for delivery of the attempt's complete permit set.
+ActionRun checks the immutable run, queued job indexes and deadline before
+saving the set. Repeating a grant leaves the revision unchanged. A stale
+grant cannot shrink that set or restore a cancelled leg. Acknowledgement
+clears only the matching retry and job set. Cancellation preempts grant
+delivery, then reissues any surviving grants after acknowledgement.
+Group displacement and writer cancellation retain existing reservations
+until ActionRun confirms removal or delivers a terminal receipt. The ledger
+counts the union of queued reservations and executor claims. The private
+executor command binds an acknowledged job to the frozen run, executor and
+manifest before open. A second request reconciles the same name. Release
+requires proof that a revoked claim never started, a permanent open
+refusal before provider submission or a later Deleted record for the same
+catalog generation. A terminal receipt retries while any claim remains.
+
+A typed Cellar `Capacity` refusal during open keeps the charge and the original
+60-second lease. The next alarm rechecks Repository authority, records
+consumption of the refusal and checks the local permit after the write
+is durable. Only an unchanged first-generation reservation can retry
+the start. Each retry needs a fresh refusal. If the reply is lost, the
+parent can only inspect an existing reservation. Waiting for capacity
+does not renew the lease or increase idle fleet sampling.
+
+On a partial cancellation ActionRun schedules
+retirement for the cancelled grants. On timeout or terminal delivery it
+checks every active claim for that attempt. Only the original parent can
+read its Cellar catalog, stop that generation or recover its exact
+tombstone. For a ready child the parent first requests managed cancellation
+of execution `job` with the assignment's manifest digest. This fences a
+late submit. Even a lost cancel reply proceeds to destroy. Once a claim
+binds a child, only a matching Deleted checkpoint releases capacity.
+A missing record, changed generation or unconfirmed destroy retains the
+charge and the alarm retry.
+The parent records entry into the open operation before calling Cellar.
+An assignment binds only the first generation under `SANDBOXES`. After
+a lost start reply, a live lease lets the alarm inspect the original
+reservation. Recovery requires Cellar to report a ready child and a
+running provider. The alarm records that allocation and checks authority
+again before submission. It never starts a replacement to resolve a
+reservation. Cleanup can bind the same generation after revocation.
+
+An open intent can survive a crash before Cellar reserves a child.
+ActionRun rechecks the job permit after persisting the intent. Each
+activation serializes this last check and open against partial cleanup.
+After durable revocation, a cancelled job cannot regain a permit. If
+the open is still in flight, cleanup retries. Otherwise the parent can
+release an unbound claim when the matching name is absent. This relies
+on Cellar fencing retired activations and persisting the reservation
+before any provider request. Sibling jobs retain catalog access.
+
+A run ends as `cancelled` as soon as no host can continue it. That
+happens when its approval is [replaced or removed](#change-approvals), or
+when the repository has a newer owner. The ActionRun alarm ends a run that holds a permit. The
+Repository ends the others when their lease expires or when they would
+get the next free slot.
+
+When the whole run has ended and the matching name is absent, ActionRun
+closes its catalog permanently. It waits for Cellar to confirm that
+every child has retired, then checks the name again. A failed checkpoint
+or concurrent reservation keeps the claim pending.
+
+A run that opens no claim within an hour ends as `timed_out`. After its
+first claim only the run deadline counts, six hours after admission.
+Neither outlives the signed approval, and a later renewal does not move them.
+Opening a claim starts a 60-second lease capped by the job timeout and
+the run deadline. The trusted assignment contains a hex Ed25519
+public key. Each heartbeat or completion signs the domain, bound permit
+including the exact ready allocation, sequence, absolute expiry in Unix
+milliseconds and optional result. A renewal cannot outlive the signed
+expiry, the 60-second window or the original deadlines.
+Sequence numbers start at one and advance by one. A stale sequence,
+changed assignment, expired lease or cancelled job cannot renew it.
+One ordered deadline key per leased job shares the Repository alarm.
+Expiry queues cancellation and retirement while keeping the executor charge.
+The durable job result is limited to 2 KiB.
+Only a trusted executor may supply non-secret output data and workspace
+digests. They stay in private Cell storage. Run detail exposes job states only.
+
+The private ActionRun step read requires the exact attempt and a held
+grant of a run that has not expired. It evaluates a zero-based step against
+the frozen plan, prior job results and up to 32 KiB of caller observations.
+A skipped step returns null. This read changes no state and grants no
+execution authority. The executor must check the Repository lease before
+dispatch, including while revocation is in transit to ActionRun.
+
+### Private Actions runners
+
+**Qualification only.** On Cellar 0.2.4, losing a running peer left
+the API holding a sandbox in `deleting`. The [0.3.0 runner restart trial](../../crab/docs/architecture/crab-actions-runner.md#private-peer-interruption-and-recovery)
+recovered on two VMs sharing one physical host. Keep the claim until
+the original deletion is proven. Before deploying separate roles,
+qualify cancellation, cold replay, peer interruption and runner loss on [independent API and runner VMs](../../crab/docs/architecture/crab-actions-runner.md#independent-api-and-runner-vms)
+with `--api-host` and a pinned private SSH alias.
+
+Use only trusted fleet members. The runner is a privileged Cellar peer
+with access to repository data and the executor signing key. Jobs run
+inside its sandbox. Keep the peer listener private and require mTLS.
+Keep the engine socket off the remote API host and out of every job.
+
+| Command | `cells.actions_executor.placement` | Listeners and execution |
+| --- | --- | --- |
+| `serve` | `"remote"` | Public application and private management. Routes through Cellar without local sandbox capacity. |
+| `runner` | `"local"` | Private management and peer traffic only. Provides one or two sandbox slots. |
+| `serve` | `"local"` | Combined server and executor. Requires a qualified engine. |
+
+1. Complete [enrollment](#actions-executor-enrollment) on both peers.
+   Use the same storage root, signed documents and executor identity.
+   Give each peer its own `cells.data_dir`, `management_listen` and
+   `cells.peer_advertise`. Install images only on local executors.
+2. Set `placement = "remote"` inside the API's `[cells.actions_executor]`
+   table. Set `placement = "local"` on the runner. Local is the default.
+   The runner reads the standard server config but leaves `listen`
+   unbound. Omit S3, S3 gateway and Hugging Face listener settings.
+3. Start `crab-server --config runner.toml runner` on the executor.
+   Run `crab-server --config runner.toml healthcheck` there to check
+   readiness. Add `--liveness` to check the native runtime separately.
+   Readiness alone cannot prove that capacity is available.
+4. Start `crab-server --config api.toml serve` on the API host.
+   Submit an approved workflow. Verify the expected job logs and
+   terminal result, then check that `executor_jobs` is empty. Check
+   [capacity](docs/limits.md#resource-and-lifecycle-limits) on each peer.
+
+### Actions executor enrollment
+
+Omit `cells.actions_executor` to disable execution. The first profile is
+for operator-reviewed, non-secret jobs on dedicated Linux hosts. Each
+workflow needs a signed approval of its own. A server reads up to 256
+approvals from one directory and [follows its changes](#change-approvals)
+while it runs. Events can start up to 16 workflows of a repository.
+
+Build every participating server and runner from the same trusted
+revision. After [building the UI](README.md#from-source), run from a
+clean release checkout. Use a base configuration without enrollment to
+inspect the binary before adding the executor settings.
+
+```sh
+GIT_SHA="$(git rev-parse HEAD)" cargo build -p crab-server --release --locked
+./target/release/crab-server --config /path/to/server.toml cells runtime
+```
+
+Compare `build.source_revision` with the full commit in the trusted
+release record. Docker builds must supply the same `GIT_SHA` build
+argument. The embedded revision is a build input. Verify binary or
+image provenance independently before installation.
+
+A peer providing capacity needs a local Docker socket, runsc with a
+[size for the disk of a job](#disk-space-for-jobs), a pinned unprivileged
+runner image and the Cellar fence image. To give jobs more tools, use
+[an own runner image](#tools-for-jobs).
+Before enabling the executor, [verify both OCI archives and the action
+inventory](../../crab/docs/architecture/crab-actions-runner.md#offline-release-catalog-verification)
+with the independent Ed25519 release key. Use `--install-socket /var/run/docker.sock`
+on a drained host to import the selected images and check their Docker IDs.
+Hosts without a source checkout can use the
+[standalone offline installer](../../crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
+Keep the verified receipt. The runner image must provide `/usr/bin/env`,
+`/usr/bin/prlimit`, `/bin/bash`, `/bin/sh`, `/bin/sleep`,
+`/probe/runtime/bin/node` and a writable `/tmp/job`. Its user must be
+`65534:65534`, because jobs run as that user. Do not set an entrypoint. Crab
+runs `/bin/sleep` to keep the sandbox for the longest job, and an entrypoint
+would replace it. Checkout needs `/usr/bin/git`. For Node jobs install
+the pinned setup-node distribution and Node 22.24.0 cache as in
+[`install_inputs.sh`](tests/actions/install_inputs.sh) under `/probe`.
+Use identical approvals, credentials, architecture
+and image IDs on every participating peer. Drain claims before removing the
+profile. Never give a job the Docker socket or host keys.
+
+1. [Preview the manual workflow](docs/checks.md#preview-a-push-or-pull-request)
+   on the default branch. Review the exact YAML, local calls, commit,
+   inputs and jobs. Check in `unset` which secrets and variables the workflow
+   expects, because they are empty in a run. Record `repository`,
+   `owner_epoch`, `commit` and `plan_digest`. Preview does not reserve a run
+   or publish Git roots.
+   For a nondefault branch, submit through the
+   [manual API](docs/checks.md#queue-a-manual-run-for-planning)
+   with execution disabled, record the corresponding run fields and
+   cancel the planning run.
+2. For each workflow the deployment authority signs the exact bytes of one
+   UTF-8 JSON object with Ed25519. Use only these fields.
+
+   | Field | Required value |
+   | --- | --- |
+   | `profile` | `crab-steps-v6` |
+   | `slots` | Optional integer, 1 or 2. Defaults to 1. Match [the configured capacity](#concurrent-jobs) on every peer. |
+   | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
+   | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Logs redact all others. Defaults to empty. |
+   | `log_text` | Optional boolean. `true` shows [all output](docs/checks.md#execution-logs) to everyone who can write to the repository. Cannot be combined with `log_lines`. Defaults to `false`. |
+   | `network` | Optional list of up to 16 [servers that the jobs can reach](#network-access-for-jobs). Defaults to none. |
+   | `actions` | Optional list of up to 16 private repositories whose [actions the jobs can use](#actions-of-private-repositories). Defaults to none. |
+   | `runner_labels` | Optional list of up to 16 further [runner labels](#runner-labels). Defaults to none. |
+   | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
+   | `plan_digest` | Reviewed 64-digit plan digest. For a trusted branch also [`any`](#approve-every-version-of-a-workflow). |
+   | `commit` or `trusted_branch` | Exactly one source scope. Use the reviewed 40-digit lowercase Git ID for a single commit. |
+   | `executor` | Lowercase hex Ed25519 public key for the runner, distinct from the issuer |
+   | `image` | Immutable Docker ID of the runner image, `sha256:` plus 64 hex digits. The image that the server uses: the one of the catalog or [an own image](#tools-for-jobs). |
+   | `fence_image` | Immutable Docker ID of the fence image in the catalog |
+   | `expires_ms` | Absolute expiry in Unix milliseconds, no later than the catalog expiry |
+
+   To authorize successive commits on a trusted branch, replace the
+   `commit` field with an explicit scope such as
+   `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml"}`.
+   This trusts **all code pushed to that branch**, including changes to
+   scripts and dependencies that the workflow runs. Use only with trusted
+   writers. The grant follows the exact ref name even after branch
+   recreation. It never grants a required check. The branch reference
+   accepts no globs or tags. The signed plan still binds workflow contents, local calls,
+   inputs, ref, event, matrix and action pins.
+
+   For automatic execution, preview the push event instead with
+   `{"event":"push","branch":"main"}`. Review the default branch
+   at the returned commit. Sign its matching digest with
+   `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_push":true}`.
+   Only use this for a workflow present on the default branch. It selects
+   one workflow and one branch. It cannot approve manual submissions, which
+   need a second approval of the same workflow.
+   Merging a pull request into that branch also starts the workflow, even
+   if the commits come from a fork. A repository from before native Actions
+   starts no automatic runs until you
+   [prepare its state](docs/checks.md#queue-a-manual-run-for-planning).
+   Omitting all automatic triggers leaves the branch policy manual. For a workflow
+   with `paths` or `paths-ignore`, include a matching `changed_paths`
+   list in the preview. Automatic runs derive the actual paths from Git.
+   See
+   [trusted branch pushes](docs/checks.md#trusted-branch-pushes).
+
+   For [tag pushes](docs/checks.md#pushed-tags), sign a separate approval.
+   **Every writer of a matching tag can select commits outside the branch.**
+   Preview `{"event":"tag","tag":"v1.0.0"}`, review the source and sign
+   its `plan_digest` with
+   `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","tags":["v*"]}`.
+   Keep the trusted branch for workflow identity. Use up to 16 positive
+   patterns against short tag names. Each exact digest covers only the
+   previewed tag name. Leave out branch, PR and schedule triggers.
+
+   To test newly opened same-repository pull requests, preview
+   `{"event":"pull_request","base":"main","activity":"opened"}`
+   and sign its digest with
+   `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_pull_request":true}`.
+   Include matching paths in the preview when required.
+   **This allows arbitrary code from every same-repository PR head.**
+   Enable only where all branch writers are trusted to execute code.
+   The selected workflow and called workflows must match the default
+   branch. See [pull request openings](docs/checks.md#pull-request-openings).
+
+   For a workflow with both `push` and `pull_request`, preview each
+   event on the same branch and review both plans. Keep the PR digest
+   in `plan_digest`. Set both `on_push` and `on_pull_request` to `true`
+   and put the push digest in `trusted_branch.push_plan_digest`.
+   This extra field is required only for the combined approval and is
+   rejected for single-event approvals. All event digests must differ.
+   A push-only approval keeps its push digest in `plan_digest`.
+
+   To include updates, prepare the repository through the
+   [Actions state endpoint](docs/checks.md#queue-a-manual-run-for-planning),
+   then add `"include_updates":true` inside `trusted_branch` and sign the
+   new document. This requires `on_pull_request`. It covers reopening,
+   head changes and fresh comparisons against a changed default branch.
+   Confirm the workflow's `types` filter allows the desired activities.
+   Each default branch push and each new approval can request a new sandbox
+   for every open, matching same-repository PR. Budget capacity before
+   opting in.
+
+   For a required workflow that also declares `merge_group`, use the
+   **Merge queue preview** or submit `{"event":"merge_group","base":"main"}`
+   to the same plan endpoint. Verify the jobs and sign the matching
+   digest as `trusted_branch.merge_group_plan_digest`. Keep the PR digest
+   in `plan_digest`. Queue enrollment requires both `on_pull_request` and
+   `include_updates`. The executor checks the event-specific digest at
+   admission and renewal. A PR-only approval cannot launch a candidate.
+   See [queue checks](docs/checks.md#test-a-merge-queue-candidate-with-crab-actions).
+
+   To [schedule a workflow](docs/checks.md#scheduled-runs), preview
+   `{"event":"schedule"}` on the trusted branch. Review the commit and
+   jobs. Copy the desired UTC lines from `times` into the signed scope,
+   for example
+   `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","schedule":["30 5 * * 1-5"]}`.
+   The file must also exist on the default branch. Sign the digest in
+   `plan_digest` for a schedule alone. When the same approval includes a
+   push or pull request, keep its existing digests and add the schedule
+   digest as `trusted_branch.schedule_plan_digest`. Each workflow can have
+   up to 16 distinct lines across its approvals. A renewal preserves a
+   pending time on the same branch. Remove the line to stop future runs.
+
+   Sign one document per workflow to run several. The automatic ones of a
+   repository must name its current `owner_epoch` and the same branch. An event
+   starts one run for each approved workflow that it matches. The runs share
+   the executor slots and the repository queue.
+
+3. Put each document into one directory as `NAME.json` and its detached
+   64-byte signature beside it as `NAME.sig`. In `[cells.actions_executor]`
+   name this directory and the trusted issuer's 64-digit hex public key.
+
+   ```toml
+   approvals = "/etc/crab/approvals"
+   issuer = "..."
+   ```
+
+   Set `signing_key` to the private executor key path (PKCS#8 DER).
+   Set `catalog` and `catalog_signature`
+   to the release JSON and raw 64-byte signature paths. Pin `release_key`
+   to the independent 64-digit hex public key and `server_source` to the
+   deployed build's 40-digit lowercase Git commit from trusted build records.
+   Keep the release and issuer private keys offline. Startup checks the
+   catalog, its signature and that the three keys differ. A document that the
+   server cannot use approves nothing, and the server log names the reason.
+   Both placements reject an unknown or mismatched build revision
+   before opening storage. Local executors also check Docker image IDs,
+   OS and architecture. If the revisions differ, drain the deployment
+   and install the matching binary, catalog and approvals together.
+4. Push a new commit to the approved branch or, for manual execution,
+   submit with a new submission ID. Check `run.enrollment` for the name of
+   its approval and `executor_jobs` for active claims. The name is a SHA-256
+   of all fields except `expires_ms`. Approval
+   applies to every matching submission until expiry. A changed plan or
+   ownership epoch requires fresh review. Commit-scoped approvals also
+   require a new signature for each new commit. Replaying a submission
+   keeps the original captured commit and approval decision.
+
+The ActionRun alarm advances both granted jobs concurrently. It alternates
+that work with pending retirements, saving the next turn before executor
+I/O. A failed open leaves the sibling in progress. Partial retirement
+excludes an in-flight open for the same job. A confirmed reservation can
+proceed to open and submission in the same alarm. Each launch rechecks
+the Repository grant, owner, signed policy, allocation and lease after
+open and before submission.
+The `crab-steps-v6` profile runs up to 48 steps in a shared workspace.
+Use fresh development Cells. Drain peers and sign a new approval before
+enabling v6. It increases checkout limits and allows bounded renewal
+during staging. Earlier approvals cannot enable these changes.
+
+#### Change approvals
+
+A server looks at its approvals every five seconds. It uses a change once two
+looks in a row agree, without a restart. Make the same change on every peer.
+
+| Change | Effect |
+| --- | --- |
+| A new approval | Its runs can start. Crab runs the last push that no approval covered. If the new one includes pull request updates, it also tests the open pull requests again. |
+| The same document with another `expires_ms` | Unfinished runs and results stay valid. |
+| Any other change of a document, or its removal | Unfinished runs of the old approval end as `cancelled` and lose their sandboxes. The runs of other approvals stay. |
+
+To change a workflow without a gap:
+
+1. Push the new version to another branch and
+   [preview it there](docs/checks.md#preview-a-push-or-pull-request) for the
+   events of the trusted branch.
+2. Sign an approval for these plans and add it beside the current one. Both can
+   name the same workflow.
+3. Merge the change. Its push already runs under the new approval.
+4. Remove the old approval.
+
+A push without an approval of its plan starts no run. Crab
+[lists it](docs/checks.md#find-out-why-no-run-started) as `unapproved` and runs
+it once an approval covers it, if its commit is still the tip of the branch.
+A push that replaced commits of the branch needs another push instead.
+
+A push starts nothing and is not listed if no current approval names its
+workflow file. The server log warns about an approval that has expired when the
+server reads it.
+
+A Kubernetes ConfigMap can hold the directory. Mount it without `subPath`,
+because Kubernetes does not update such a mount.
+
+#### Approve every version of a workflow
+
+A plan digest covers one version of a workflow, so each edit of the file needs a
+new signature. For a workflow that changes often, a trusted branch can approve
+all versions of one file instead. Use `any` in place of a digest:
+
+| Field | Approves with `any` |
+| --- | --- |
+| `plan_digest` | The only event, or pull requests if enabled, otherwise pushes |
+| `trusted_branch.push_plan_digest` | Its pushes, if it also covers pull requests |
+| `trusted_branch.merge_group_plan_digest` | Its merge queue candidates |
+| `trusted_branch.schedule_plan_digest` | Its schedule, if the approval also covers pushes or pull requests |
+
+**Whoever can change this file on the trusted branch then decides which jobs run
+and which steps they have.** A manual run can also use any inputs. The approval
+still fixes the file, the branch, the events, the servers that jobs can reach,
+the runner image and its labels, and the visible log text. A pull request still
+runs the version of its base branch, not its own.
+
+#### Tools for jobs
+
+The released runner image has Git, Node, Python and common shell tools, but no
+compiler. To give jobs more tools, build an own image from it:
+
+```dockerfile
+ARG RUNNER
+FROM ${RUNNER}
+USER 0
+RUN apt-get update && apt-get install --yes --no-install-recommends build-essential
+USER 65534:65534
+```
+
+1. Build it on a host that has the released image. `RUNNER` is the `image` of the
+   verified receipt.
+
+   ```sh
+   docker build --provenance=false --build-arg RUNNER=sha256:... --tag crab-runner-tools .
+   docker image inspect --format '{{.Id}}' crab-runner-tools
+   ```
+
+2. Copy it to each peer with sandboxes, for example with `docker save` and
+   `docker load`, and check that the ID is the same there.
+3. Set `image` in `[cells.actions_executor]` to this ID on every peer. Name it
+   in every approval, sign them again and restart the peers.
+
+Jobs cannot install packages, so install every tool while you build the image.
+Steps start with the variables that its `ENV` instructions set, for example a
+longer `PATH`. Only `HOME` and `TMPDIR` belong to the job.
+**Crab trusts this image.** Its Node runtime reports the results of the steps, so
+a changed one could report a failed job as successful. Keep `/probe` as released.
+A server with sandboxes does not start if the image sets an entrypoint or another
+user. Rebuild the image for each release.
+
+#### Runner labels
+
+A server has one runner image. Jobs for `ubuntu-latest` and `ubuntu-24.04` run
+in it, because the released image is an Ubuntu 24.04. To run jobs with other
+labels there too, name up to 16 labels in the approval of the workflow:
+
+```json
+"runner_labels": ["ubuntu-22.04", "self-hosted"]
+```
+
+The preview of a plan lists the labels that it needs as `runner_labels`. The
+image, processors, memory and disk of a job stay the same, so first check that
+its commands work there. Crab refuses labels for Windows and macOS.
+
+#### Network access for jobs
+
+A sandbox has no network. To let the jobs of a workflow download their
+dependencies, name each server in the approval of the workflow.
+
+```json
+"network": [
+  {"host": "registry.npmjs.org"},
+  {"host": "npm.example.com", "port": 8443, "address": "10.1.2.3"}
+]
+```
+
+| Field | Value |
+| --- | --- |
+| `host` | Full host name in lowercase, without wildcards. GitHub's hosts are refused. |
+| `port` | Defaults to 443. The server must use TLS. |
+| `address` | IP address of a private server. Without it, `host` must resolve to a public address. |
+
+Jobs use an HTTPS proxy in their sandbox. It passes each request to
+`crab-server`, which opens the connection from the Docker host. The firewall
+and resolver of that host apply. Crab compares the host, the port and the
+server name in the TLS handshake with the approval. It cannot see what a
+connection carries, so every approved server can receive whatever the job can
+read. Approve a mirror only if it does not fetch from GitHub on demand.
+
+The server log names the first 16 refused or failed connections of each job.
+
+#### Actions of private repositories
+
+Jobs can use [actions of other repositories](docs/checks.md#actions-of-other-repositories)
+on this server. To let the jobs of a workflow use those of private ones, name up
+to 16 repository IDs in the approval of the workflow:
+
+```json
+"actions": ["0199a7c4-5d2e-7c31-9b0a-6f1d2e3c4b5a"]
+```
+
+The preview of a plan lists the actions that it uses, with these IDs, as
+`shared_actions`. It shows a private repository only to people who can read it.
+
+**The jobs can then copy these repositories into artifacts and logs for everyone
+who can read the repository of the workflow.**
+
+A plan digest covers the exact commit of each action. With `any`, whoever can
+move the tag or branch behind an action also decides what the jobs run.
+
+#### Disk space for jobs
+
+The disk of a job holds its checkout, dependencies, build output and temporary
+files. Its size is part of the `runsc` registration on each peer that provides
+capacity. Choose at least 128 MiB. For example, this gives each job 16 GiB:
+
+```sh
+sudo runsc install -- --overlay2=root:self,size=17179869184
+sudo systemctl reload docker
+docker info --format '{{json .Runtimes.runsc.Args}}'
+```
+
+The last command must print this one `--overlay2` argument. The server checks it
+before each sandbox starts and refuses any other overlay. A job takes space on
+the disk with Docker's data as it writes, up to the full size, and releases it at
+its end. Keep that much free for each slot. If the disk of the host is full,
+all of its jobs and containers fail.
+
+#### Concurrent jobs
+
+One slot is the default. To allow two independent jobs to overlap,
+drain the deployment, include `"slots":2` in every approval before signing
+and set `slots = 2` in `[cells.actions_executor]` on every peer.
+A server ignores an approval with another number. Each slot reserves one
+`compute-2` sandbox.
+
+| Slots | Docker CPUs | Reserved memory | Minimum effective memory | Minimum resident Cells |
+| --- | --- | --- | --- | --- |
+| 1 | 2 | 4 GiB | 6,400 MiB | 25 |
+| 2 | 4 | 8 GiB | 11,520 MiB | 27 |
+
+All repositories of a server share its slots. A job that finds none free
+waits, and its time limit starts only when it gets one. The next free slot
+goes to the job that has waited longest. A run still ends if it cannot start
+within an hour.
+
+With remote placement, each API peer runs at most `slots` jobs at a time and
+knows only its own. If two API peers share one runner, a job can fail because
+the runner has no capacity.
+
+A run and its job each take one resident Cell and keep it until the job
+ends. Repositories that receive a push keep up to a quarter of all Cells
+until it is complete. At the minimum only a few remain for other work, so the
+server loads those Cells again and again. Give a server with several active
+repositories more memory. With 10 GiB and one slot it keeps 72 Cells.
+
+Run `cells capacity --json` and check `admission.actions_slots` and
+`admission.max_active_cells` after descriptor limits. Remote API peers
+reserve zero local slots. The Docker host and local server must each
+leave 1 GiB below Cellar's 80% memory watermark after reservations.
+Provision extra headroom for the host, daemon and load.
+Startup and each sandbox start check Docker's CPU count, memory, the registered
+`runsc` overlay and both signed image IDs and platforms. These three
+local Docker reads run concurrently with a three-second timeout each.
+If a host loses capacity after enrollment, restore its registration or
+verified images. A pre-start refusal can retry on the original lease.
+It cannot block cancellation or destruction. A failure after provider
+submission still requires reconciliation. The executor never retries
+an ambiguous create.
+
+The job command sets both guest process limits to 400 with
+`prlimit --nproc=400:400` before launching the collector. The unprivileged
+job and its steps inherit the limit. A missing or failing `prlimit`
+prevents workflow code from starting. Keep the 1,024-task host cgroup
+limit. It also charges gVisor threads and helper processes. See the
+[PID pressure trials](../../crab/docs/architecture/crab-actions-runner.md#guest-and-host-process-limits).
+
+Cellar reserves one encrypted output spool per configured host slot.
+Each holds at most 8 MiB of ciphertext and 4,096 frames. An exited
+container can release compute while its unread output still occupies
+a slot. Retire the child and release all readers to return that slot.
+
+Only an explicit Cellar capacity refusal before execution submission
+allows another launch attempt. The ActionRun keeps the original staged
+command and expiry, then rechecks Repository authority on the next
+dispatch alarm. It consumes the retry permission durably before calling
+Cellar. An uncertain reply leaves the job in observation and cleanup.
+The retry does not repeat checkout, transfer artifacts or renew the lease.
+
+The standalone `basic` pressure probe has its own smaller limits.
+This profile still needs disk and PID qualification.
+
+#### Step execution
+
+The parent evaluates each step with the latest
+observations and rechecks the grant before releasing the next instruction.
+The shell receives a clean environment plus evaluated workflow values.
+If an expression in `env`, `if`, `run` or `with` fails, only that step
+fails, with the reason in its log.
+A skipped named step records a skipped outcome. A later successful cleanup
+cannot reverse an earlier failure. The collector and commands share
+the sandbox filesystem and user. Treat every step as trusted, including
+code it loads from the checkout. Observations are unsuitable as proof
+against an adversarial workflow.
+
+An alarm drives the jobs of a run every three seconds. Each alarm costs
+requests to object storage, so its turn goes on while a job moves: it reads
+output, records pages and releases the next step without another alarm. After
+progress it looks again within 100 ms, then after twice that time and so on,
+until the next alarm takes over. A short step is therefore recorded soon after
+it ends, and a long one costs one look every three seconds.
+
+- A leading `actions/checkout` with contents read permission installs
+  the approved commit. The server that runs the sandbox builds a pack from
+  the retained commit and its tree and writes it to the disk of the job. Git
+  verifies each object there. `fetch-depth` adds history, and `0` also adds
+  all branches and tags. Private refs and credentials never enter the job. A
+  commit can have 100,000 files and folders, 64 MiB per file and a 256 MiB
+  pack. A longer history can have 400,000 objects. Symbolic links stay links
+  and submodules are left out. Checkout leaves LFS and Xet pointers intact.
+- `actions/setup-node` with `node-version: 22` runs the installed
+  JavaScript action offline. The next shell uses its selected Node binary.
+- The two [native artifact actions](docs/checks.md#workflow-artifacts)
+  use the parent for repository storage. The sandbox receives only bounded
+  chunks and step outputs. Sign the updated plan digest before enabling
+  these actions. Only upload files suitable for all repository readers.
+- Use `with.path` to put the leading checkout under the workspace.
+  Later checkouts remain unsupported. Nested directories count toward
+  the workspace depth and entry limits.
+- Each shell starts in the workspace or its resolved `working-directory`.
+  The collector checks the directory before launch and the child inherits
+  it. A missing directory fails the step. Paths, precedence and shell
+  options are in the [workflow guide](docs/checks.md#run-directories).
+
+Cellar 0.3.0 limits `container.exec_output` to 64 KiB. Uploads use
+64 KiB reads. Restores send up to 128 KiB per command through bounded
+arguments. The parent assembles and verifies a complete stored ZIP under
+transfer admission. Budget 16 MiB of file data plus up to 128 KiB of ZIP
+overhead per archive, with additional memory for copies during assembly.
+The collector visits at most 1,024 paths. Its JSON inventory must fit in
+64 KiB. The parent selects names under one root before requesting hashes
+and file bytes. Selected names total at most 16 KiB. A nonempty selection
+requires two sandbox calls for inventory and hashes, then one per 64 KiB
+of content. Files in the job temporary directory live separately from
+step instructions, lease messages and staged chunks.
+The object-store fixture measured one PUT and one verification GET per
+new ZIP, one GET per restore or browser download, and one DELETE per
+collection attempt. No LIST or per-file object request is needed. Retries,
+billing and Cell metadata add separate work.
+
+The ActionRun persists the reservation before writing the ZIP and seals
+it before exposing it. After retirement its alarm collects unfinished
+uploads and expired ZIPs, independently of log expiry. Failed deletion
+or a lost reply leaves the key for retry. Ownership changes block cleanup
+until the original ownership record can be reconciled.
+
+Opening, checkout and collection count toward the 60-second lease.
+The parent asks for the commit until its host has written it. During other
+transfers it rechecks authority before every eight chunks, and always before
+launch. With at most 30 seconds left it can renew after an answer of the
+host, up to four times across retries. A commit that needs longer fails the
+job with a reason. Only the fixed staging helpers run before the host guard
+is armed.
+
+After submission, renewal with at most 30 seconds left requires the
+parent to observe a running, uncancelled execution. It signs the next
+sequence, waits for the Repository to commit the expiry, then delivers
+that signed expiry to the matching sandbox. A retry reads the committed
+sequence and resends any unconfirmed expiry. Renewal cannot extend the
+original job, run or approval deadlines. A missing submit reply
+alone cannot authorize renewal.
+
+The collector checks its local deadline every 200 ms during a command.
+It uses the later of wall time and startup wall time plus monotonic elapsed
+time. A valid renewal must arrive before the five-second collection margin.
+Expiry or invalid evidence stops every process of the job and prevents a
+success report.
+
+Each command leads its own session, so the collector can also find a
+background process that changed its group. A step that reaches its own time
+limit loses its session and fails. Processes that a finished step leaves
+behind serve the next steps and end with the job. Once the main process of
+a step has exited, the collector waits up to five seconds for its output.
+
+Before submission, the worker host independently verifies the signed
+deadline, child scope, Cellar labels, running container and runner image.
+It binds a monotonic timer to that full container ID. Without renewal
+the host sends SIGKILL through the local engine, including when the
+collector stalls or descendants change process groups. The parent asks
+Cellar to persist cancellation and route it to the execution host. Once
+Cellar records deletion intent, the host closes renewal and signals the
+bound container before provider teardown. Retirement still requires the
+matching catalog tombstone.
+
+Each active container also has a separate local guard process. The worker
+starts the same executable through `/proc/self/exe` in a new process
+group with an empty environment. A private pipe carries only the full
+container ID and a disarm byte. The guard must acknowledge startup before
+submission. Worker death closes the pipe. The surviving guard then requests
+SIGKILL for that ID and retries engine failures every three seconds.
+It never deletes a container, renews a lease or changes the ledger.
+If the guard exits first, the worker refuses further renewals and
+requests a stop for the bound container immediately. The worker checks
+the original guard identity before disarming a timer. A late process
+exit cannot disarm the next lease.
+Reserve one process per active allocation. Keep clocks synchronized.
+Stopping the entire service control group can also stop its guards.
+Simultaneous loss of both processes or the host requires external fencing.
+After a worker crash, the Repository lease and normal retirement path
+still decide the job outcome. No command is resubmitted.
+The [process recovery trials](../../crab/docs/architecture/crab-actions-runner.md#power-loss-and-storage-isolation)
+cover a reboot with intact disks and loss of the storage connection
+on one host. A [separate trial](../../crab/docs/architecture/crab-actions-runner.md#restore-a-completed-run-from-object-storage)
+restores completed jobs, log pages and artifact downloads into an empty
+Cellar directory. [Replacement after disk loss](../../crab/docs/architecture/crab-actions-runner.md#replacement-after-disk-loss)
+requires external fencing. The probe can preserve the peer address or
+change it with `--new-peer` while retaining the same signed executor
+approval. Automatic takeover remains unqualified.
+
+[Job logs](docs/checks.md#execution-logs) stream one page when either
+pipe reaches 256 complete lines or both hold about 31 KiB of text. The
+final page includes both remaining streams. A job stores up to 64 pages.
+In a longer step the final page keeps approved lines and the newest
+others, and says how many it left out. Each pipe accepts 4 MiB per step.
+The job shares 16 MiB across all steps and both pipes. Crossing either
+limit fails the step. Managed evidence has a separate 3 MiB and
+2,048 frame ceiling per job, counted before acknowledgement. Crossing it
+fails collection. Earlier pages stay available as incomplete evidence.
+These limits do not bound Cellar's host-wide spool.
+
+Without `log_text` the collector sends only byte counts, times and indexes
+into the approved lines. Other lines become `[redacted]`. The observed
+line order and counts remain visible. With `log_text` it sends the text
+and hides only the values that a step names with `add-mask`. Keep secrets
+out of the job in both cases, including approved literals.
+
+Use fresh development Cells for the object-backed log format. The
+ActionRun manifest references immutable pages under `actions/logs/v1/`
+in repository storage. Back up and restore both roots together. A
+missing page causes a read error. The log deadline is independent of
+source and artifact retention. Leave deletion to the ActionRun alarm,
+which also releases storage charges. See the
+[request budget](../../crab/docs/architecture/crab-actions-runner.md#execution-logs)
+for storage operations and limits.
+
+Use [step command files](docs/checks.md#step-command-files) only for
+non-secret data. Each file accepts at most 16 KiB of UTF-8. A malformed
+entry, a symbolic link or an attempt to update `GITHUB_*`, `RUNNER_*` or
+`NODE_OPTIONS` through `GITHUB_ENV` fails the step and discards what it
+tried to pass on. Search paths stay in the sandbox and expire with the job.
+
+The [native artifact pin](src/actions/plan/catalog.rs) includes the
+collector source. Before changing it, drain affected jobs and retain
+the original deployment for reruns that still need that pin. A new
+deployment rejects reruns if the saved implementation digest differs.
+
+The collector reads workspace files only if the next step or the job
+outputs use `hashFiles`. Each literal pattern gives it a start directory and
+a path ending. A computed pattern needs every file. A linked file counts as
+its target's content. The walk skips Git metadata and linked directories.
+
+| Evidence | Limit |
+| --- | --- |
+| One inventory | 262,144 visited entries, 160 matching files, 52 MiB of content |
+| One observation | 32 KiB |
+| Step outcomes, outputs, environment and runner data of a job | 16 KiB |
+| Job outputs | 2 KiB |
+
+Without complete evidence only the `hashFiles` call fails. Job outputs are
+evaluated when the job ends, and its file digests are then discarded.
+The server checkpoints each managed frame before acknowledgement
+and signs the result only after observing termination and a drained cursor.
+Invalid or missing evidence cannot report success. Lease loss triggers cleanup.
+
+### Actions source cleanup
+
+The private source cleanup command fences one finished manual run after
+its retention deadline. It keeps the original admission and a permanent
+deletion receipt. Retry a deleting run by its original ID to reconcile
+the Capsule plan.
+
+Terminal delivery writes an ordered expiry key in the Repository. The
+shared alarm picks the earliest transfer, delivery or source deadline.
+It rearms one due cleanup for an hour later before sending its run key
+to the server's bounded channel. A single worker starts after repository
+verification, rechecks the current owner and runs the same publication
+as the private route. A full channel or lost delivery leaves the durable
+retry in place. Confirmation removes the current wake in the same
+transaction as the tombstone. There is no periodic repository scan.
+A run without a job to start never takes a concurrency group. It ends as
+`skipped`, or as `invalid_workflow` if its own values break an expression.
+The first committed terminal state survives retries.
+The run retries its receipt until the Repository releases its queue charge.
+Only the current owner can clear the group. No execution class is registered.
+
+Prepare existing repositories through the private
+[`actions-state` route](docs/checks.md#queue-a-manual-run-for-planning).
+Deploy the class and namespace together on all peers before dispatch.
+Use fresh development Cells for this revision. The unreleased Repository
+ledger and run entries now include capacity state. Frozen plans include
+ready matrix ranges and their digest changes with that representation.
 
 `cells/schema.sql` owns the canonical repository domain tables.
 `cells/repository/search/index/schema.sql` owns the derived discussion index.
@@ -133,7 +945,17 @@ Organization membership.
   without duplicating application writes.
 - A second failure stays pending. Admission closure and terminal request errors
   do not trigger replay.
-- Reads keep Cellar's native routing policy.
+- The Actions repository run lookup and ActionRun inspection may each
+  repeat one identical read after a one-second delay. This applies only
+  to HTTP 503 without `x-cellar-overload` or `Retry-After`. Admission
+  must remain open. Both attempts share the original 30-second budget
+  and the same minimum revision. A second refusal reaches the caller.
+  Other reads keep Cellar's native routing policy.
+- For an unavailable reply, `cell_ingress_unavailable` identifies the
+  Cell class, operation, HTTP status, elapsed time, overload and retry
+  headers, and whether this was a replay. It omits request and response
+  bodies. For run detail, check Repository operation 6102 and ActionRun
+  operation 1 separately.
 
 ### Time budgets
 
@@ -943,6 +1765,14 @@ The branch protection codec keeps existing settings and provider-only records.
   deletion blocked for protected branches. The settings mutation leases affected
   refs when the effective deletion permission changes. No SQL preparation is
   required.
+- Exact branch rules with native Actions requirements use format 109.
+  Upgrade serving peers and the embedded UI together before writing
+  `required_workflows`. Use fresh development Cells for the unreleased
+  PR event format with parent ref transactions and a policy revision.
+  Prepare the Actions indexes and provision a signed PR approval with
+  updates before requiring the first workflow. A missing executor,
+  expired approval or retired identity blocks merges. See
+  [required workflows](docs/checks.md#require-a-crab-actions-workflow).
 - Before protections are saved, HTTP composition supplies the configured initial
   branch classification. The command prefers stored rules from its own
   transaction. An empty saved set overrides the initial policy.

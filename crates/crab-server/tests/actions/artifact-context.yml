@@ -1,0 +1,81 @@
+on: [push, workflow_dispatch]
+permissions: {}
+env:
+  BUILD_ID: ${{ github.run_id }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ATTEMPT: ${{ github.run_attempt }}
+    outputs:
+      bundle: bundle-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - id: produce
+        run: |
+          test "$BUILD_ID" = "$GITHUB_RUN_ID"
+          test "$ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+          test "$RUNNER_TEMP" = "${{ runner.temp }}"
+          for _ in {1..512}; do echo private; done
+          echo 'build ready'
+          mkdir -p "$RUNNER_TEMP/dist/sub"
+          mkdir -p "$HOME/.local/bin"
+          printf '#!/bin/sh\nprintf artifact\n' > "$HOME/.local/bin/build-note"
+          chmod +x "$HOME/.local/bin/build-note"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          printf 'LIST<<END\none\ntwo\nEND\n' >> "$GITHUB_ENV"
+          printf 'note<<END\none\ntwo\nEND\n' >> "$GITHUB_OUTPUT"
+          printf excluded > "$RUNNER_TEMP/dist/sub/notebook"
+          printf hidden > "$RUNNER_TEMP/dist/.data"
+          printf ignored > "$RUNNER_TEMP/dist/unused"
+          head -c 300000 /dev/zero > "$RUNNER_TEMP/dist/data"
+          echo 'bad=../lease' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        id: refused
+        continue-on-error: true
+        with:
+          name: refused
+          path: ${{ runner.temp }}/${{ steps.produce.outputs.bad }}
+          if-no-files-found: ignore
+      - uses: actions/setup-node@v4
+        id: tools
+        with: {node-version: 22}
+      - env:
+          NOTE: ${{ steps.produce.outputs.note }}
+        run: |
+          test "${{ steps.refused.outcome }}" = failure
+          test "$LIST" = "$(printf 'one\ntwo')"
+          test "$NOTE" = "$LIST"
+          test "$(node --version)" = "${{ steps.tools.outputs.node-version }}"
+          test "$(command -v node)" = "${PATH%%:*}/node"
+          build-note > "$RUNNER_TEMP/dist/sub/note"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/dist/*data
+            ${{ runner.temp }}/dist/**/note*
+            !${{ runner.temp }}/dist/sub/notebook
+          if-no-files-found: error
+  check:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        id: download
+        with:
+          name: ${{ needs.build.outputs.bundle }}
+          path: ${{ runner.temp }}/restored
+      - run: |
+          test "$BUILD_ID" = "$GITHUB_RUN_ID"
+          test ! -e "$RUNNER_TEMP/dist"
+          test -z "$LIST"
+          if command -v build-note; then exit 1; fi
+          case "$PATH" in *"$HOME/.local/bin"*|*"$RUNNER_TOOL_CACHE/node/"*) exit 1;; esac
+          test ! -e "$GITHUB_WORKSPACE/restored"
+          test "${{ steps.download.outputs.download-path }}" = "$RUNNER_TEMP/restored"
+          cd "$RUNNER_TEMP/restored"
+          test ! -e sub/notebook
+          test ! -e unused
+          test ! -e .data
+          test "$(cat sub/note)" = artifact
+          head -c 300000 /dev/zero | cmp - data

@@ -191,6 +191,8 @@ pub(crate) struct Ruleset {
     pub required_checks: Vec<String>,
     pub required_integrations: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_workflows: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bypass_actors: Vec<BypassGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_dismissal: Option<Vec<ReviewDismissalActor>>,
@@ -210,6 +212,7 @@ impl Ruleset {
             || self.require_conversation_resolution
             || !self.required_checks.is_empty()
             || !self.required_integrations.is_empty()
+            || !self.required_workflows.is_empty()
     }
 
     pub(crate) fn allows_bypass(&self, context: BypassContext<'_>, pull: bool) -> bool {
@@ -301,6 +304,7 @@ impl Ruleset {
                 self.require_up_to_date || self.require_merge_queue,
                 &self.required_checks,
                 &self.required_integrations,
+                &self.required_workflows,
             )
     }
 }
@@ -541,6 +545,15 @@ impl Mutation for ReplaceRulesets {
         }
         if current.rulesets == input.rulesets {
             return Ok(MutationResult::Success(Saved(current)));
+        }
+        let native = |r: &&Ruleset| !r.required_workflows.is_empty();
+        if !current
+            .rulesets
+            .iter()
+            .filter(native)
+            .eq(input.rulesets.iter().filter(native))
+        {
+            super::super::actions::refresh::requirements_changed(context)?;
         }
         let updated = Rulesets {
             version: current.version + 1,

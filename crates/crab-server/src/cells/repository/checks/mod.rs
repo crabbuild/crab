@@ -1,4 +1,5 @@
 mod codec;
+pub(super) mod native;
 pub(crate) mod required;
 pub(crate) mod scans;
 pub(in crate::cells::repository) mod summary;
@@ -159,6 +160,18 @@ impl Mutation for CreateCheckRun {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
+        if input.author.issuer == native::ISSUER {
+            return Err(crate::cells::Error::RequestConflict);
+        }
+        Self::create(context, input)
+    }
+}
+
+impl CreateCheckRun {
+    fn create(
+        context: &mut Transaction<'_>,
+        input: CreateCheckRunInput,
+    ) -> crate::cells::Result<MutationResult<CreateCheckRunOutcome>> {
         validate_author(&input.author)?;
         validate_oid(&input.oid)?;
         validate_name(&input.name)?;
@@ -307,7 +320,9 @@ impl Mutation for UpdateCheckRun {
         let Some(current) = load_current_check(context, &input.oid, input.number)? else {
             return Ok(MutationResult::Rejected(UpdateCheckRunOutcome::NotFound));
         };
-        if !same_author(&current.run.author, &input.actor) {
+        if current.run.author.issuer == native::ISSUER
+            || !same_author(&current.run.author, &input.actor)
+        {
             return Ok(MutationResult::Rejected(UpdateCheckRunOutcome::Forbidden));
         }
         if current.run.version != input.version {

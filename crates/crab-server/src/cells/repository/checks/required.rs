@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -9,7 +9,7 @@ use super::{
 use crate::cells::{
     Result,
     application::{Read, Transaction},
-    repository::{CLASS, CommitStatusRecord, ListCommitStatuses, integrations},
+    repository::{CLASS, CommitStatusRecord, ListCommitStatuses, actions::gate, integrations},
 };
 
 #[derive(Deserialize, Serialize)]
@@ -18,6 +18,8 @@ pub(crate) struct Input {
     pub pull: u64,
     pub candidate: Option<String>,
     pub contexts: Vec<String>,
+    pub workflows: Vec<Uuid>,
+    pub comparison: Option<gate::Comparison>,
     pub connections: Vec<Uuid>,
     /// Operator pipeline bindings and revisions installed for the repository.
     pub pipelines: Vec<(Uuid, [u8; 32])>,
@@ -27,6 +29,8 @@ pub(crate) struct Input {
 pub(crate) struct Reports {
     pub statuses: Vec<Status>,
     pub runs: Vec<Run>,
+    /// By workflow. Each one that the request names has an entry.
+    pub workflows: BTreeMap<Uuid, gate::Evidence>,
     pub connections: Vec<integrations::RequiredConnection>,
 }
 
@@ -156,7 +160,10 @@ fn reports(
         .into_iter()
         .filter(|run| {
             let name = run.name.to_lowercase();
-            integrations::check_connection(&run.author.issuer, &run.author.subject).is_none()
+            // Native checks cannot satisfy a name-only requirement, even when
+            // a user deliberately picks the same context as the workflow.
+            run.author.issuer != super::native::ISSUER
+                && integrations::check_connection(&run.author.issuer, &run.author.subject).is_none()
                 && names.contains(&name)
                 && seen.insert(name)
         })
@@ -164,9 +171,16 @@ fn reports(
         .collect();
         (statuses, runs)
     };
+    // PR test merges and exact prospective candidates are distinct targets. A
+    // candidate needs its own execution evidence.
+    let mut workflows = BTreeMap::new();
+    for id in &input.workflows {
+        workflows.insert(*id, gate::select(context, input, *id, candidate)?);
+    }
     Ok(Reports {
         statuses,
         runs,
+        workflows,
         connections: integrations::required_connections(
             context,
             oid,

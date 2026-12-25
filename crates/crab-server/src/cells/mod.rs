@@ -1,16 +1,26 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Version of the Cellar runtime this server links, as reported to operators.
-/// Keep it in step with the `cellar-main` pin in the workspace manifest.
-pub const CELLAR_VERSION: &str = "0.4.0";
+pub const CELLAR_VERSION: &str = env!("CRAB_CELLAR_VERSION");
 
+pub(crate) mod action_artifacts;
+pub(crate) mod action_logs;
+pub(crate) mod action_output;
+pub(crate) mod actions;
 mod address;
 pub(crate) use address::Address;
 pub(crate) mod application;
+pub(crate) mod approvals;
 pub(crate) mod catalog;
+mod checkout;
 mod client;
 pub(crate) mod directory;
+pub(crate) mod enrollment;
+pub(crate) use enrollment::{executor_memory_bytes, has_executor_memory};
+mod executor;
 mod initializer;
+pub(crate) mod loaded;
+mod network;
 pub(crate) mod organization;
 pub(crate) mod package_registry;
 pub(crate) mod package_registry_catalog;
@@ -20,7 +30,11 @@ mod records;
 mod timing;
 pub(crate) use timing::CommandTiming;
 pub(crate) mod runtime;
+mod sandbox;
 pub(crate) mod tenant;
+mod turns;
+mod watchdog;
+pub use watchdog::actions_guard;
 pub(crate) mod xet_index;
 pub(crate) use initializer::{wait_for_lease_expiry, with_maintenance};
 pub(crate) mod repository;

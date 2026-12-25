@@ -26,6 +26,7 @@ use crate::{
     transfer_admission::GIT_WAIT,
 };
 
+mod action_push;
 pub(crate) mod batch;
 pub(crate) mod fence;
 mod fork_lfs;
@@ -35,9 +36,10 @@ mod publish;
 mod push_attribution;
 pub(crate) mod push_log;
 mod recent_pushes;
+pub(crate) use action_push::{confirm_push, requested_edits};
 pub(crate) use fork_sync::{merge_fork_head, synchronize_fork};
 pub(crate) use publish::file_command_committed;
-pub(crate) use publish::repository_options;
+pub(crate) use publish::{ActionSource, repository_options};
 mod validate;
 
 const MAX_BODY: u64 = 8 * 1024 * 1024 * 1024;
@@ -55,6 +57,8 @@ pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(30 * 60);
 /// keep the place and the disk space that other pushes need.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const MAX_POINTER_DEPENDENCIES: usize = 1024;
+pub(crate) const ACTIONS_QUEUE_FULL: &str =
+    "The Actions queue is full; retry after some workflow runs finish or are cancelled";
 pub(crate) const READ_ONLY_MIRROR: &str =
     "This repository is a read-only mirror; its branches and tags follow the upstream";
 const REF_UPDATE_BUDGET: Duration = Duration::from_secs(30);
@@ -75,6 +79,10 @@ pub(crate) enum ReceiveError {
     RefRule(&'static str),
     #[error("changed path is locked by another user")]
     Locked,
+    /// Nothing was published. Unlike a rule, the queue clears by itself, so no
+    /// caller may store this refusal as the result of a request.
+    #[error("{}", ACTIONS_QUEUE_FULL)]
+    ActionsQueueFull,
     #[error("repository is archived and read-only")]
     Archived,
     #[error("Git transfers are busy")]
@@ -393,6 +401,66 @@ pub(crate) async fn publish_suggestion_objects(
     .await
 }
 
+async fn generated_pack(
+    server: &Server,
+    objects: Vec<(gix_object::Kind, Vec<u8>)>,
+    base_pack: Option<crab_remote_git::GeneratedPack>,
+    cancel: &CancellationToken,
+) -> Result<(
+    crate::local_disk::StagingReservation,
+    BufReader<std::fs::File>,
+)> {
+    if base_pack
+        .as_ref()
+        .is_some_and(|pack| pack.size() > MAX_BODY)
+    {
+        return Err(ReceiveError::TooLarge);
+    }
+    // The pack holds only these objects and the base pack, so reserve
+    // their size, not the receive limit; capsule scratch grows the
+    // reservation as it needs. An 8 GiB reservation per browser edit
+    // would starve concurrent publications of local staging.
+    let raw = objects
+        .iter()
+        .map(|(_, data)| data.len() as u64)
+        .chain(base_pack.as_ref().map(|pack| pack.size()))
+        .fold(0u64, u64::saturating_add);
+    let reserved = raw
+        .saturating_add(raw / 64)
+        .saturating_add(GENERATED_PACK_OVERHEAD);
+    let staging = &server.local_staging;
+    let reservation = staging.reserve(reserved, cancel)?;
+    let file = staging.file().await?;
+    let packing_cancel = cancel.clone();
+    let (pack, size) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let output = BufWriter::new(file.as_file());
+        let inputs = objects
+            .iter()
+            .map(|(kind, data)| Ok((*kind, data.len() as u64, data.as_slice())));
+        let cancelled = || packing_cancel.is_cancelled();
+        if let Some(pack) = base_pack {
+            let mut input = BufReader::new(std::fs::File::open(pack.path())?);
+            crab_git::pack_writer::append_objects(
+                output,
+                &mut input,
+                pack.size(),
+                inputs,
+                MAX_BODY,
+                cancelled,
+            )?;
+        } else {
+            crab_git::pack_writer::write_pack(output, inputs, MAX_BODY, cancelled)?;
+        }
+        let mut pack = file.into_file();
+        let size = pack.stream_position()?;
+        pack.rewind()?;
+        Ok((BufReader::new(pack), size))
+    })
+    .await??;
+    staging.resize(&reservation, size)?;
+    Ok((reservation, pack))
+}
+
 async fn publish_generated_objects(
     server: Arc<Server>,
     principal: Principal,
@@ -501,54 +569,8 @@ async fn publish_generated_objects(
                     }
                     _ => (objects, None, None),
                 };
-                if base_pack
-                    .as_ref()
-                    .is_some_and(|pack| pack.size() > MAX_BODY)
-                {
-                    return Err(ReceiveError::TooLarge);
-                }
-                // The pack holds only these objects and the base pack, so reserve
-                // their size, not the receive limit; capsule scratch grows the
-                // reservation as it needs. An 8 GiB reservation per browser edit
-                // would starve concurrent publications of local staging.
-                let raw = objects
-                    .iter()
-                    .map(|(_, data)| data.len() as u64)
-                    .chain(base_pack.as_ref().map(|pack| pack.size()))
-                    .fold(0u64, u64::saturating_add);
-                let reserved = raw
-                    .saturating_add(raw / 64)
-                    .saturating_add(GENERATED_PACK_OVERHEAD);
-                let staging = &worker_server.local_staging;
-                let reservation = staging.reserve(reserved, &worker_cancel)?;
-                let file = staging.file().await?;
-                let packing_cancel = worker_cancel.clone();
-                let (pack, size) = tokio::task::spawn_blocking(move || -> Result<_> {
-                    let output = BufWriter::new(file.as_file());
-                    let inputs = objects
-                        .iter()
-                        .map(|(kind, data)| Ok((*kind, data.len() as u64, data.as_slice())));
-                    let cancelled = || packing_cancel.is_cancelled();
-                    if let Some(pack) = base_pack {
-                        let mut input = BufReader::new(std::fs::File::open(pack.path())?);
-                        crab_git::pack_writer::append_objects(
-                            output,
-                            &mut input,
-                            pack.size(),
-                            inputs,
-                            MAX_BODY,
-                            cancelled,
-                        )?;
-                    } else {
-                        crab_git::pack_writer::write_pack(output, inputs, MAX_BODY, cancelled)?;
-                    }
-                    let mut pack = file.into_file();
-                    let size = pack.stream_position()?;
-                    pack.rewind()?;
-                    Ok((BufReader::new(pack), size))
-                })
-                .await??;
-                staging.resize(&reservation, size)?;
+                let (reservation, pack) =
+                    generated_pack(&worker_server, objects, base_pack, &worker_cancel).await?;
                 publish::publish_pack(
                     &worker_server,
                     &principal,
@@ -628,6 +650,7 @@ impl IntoResponse for ReceiveError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Git transfers are busy; retry shortly",
             ),
+            Self::ActionsQueueFull => (StatusCode::TOO_MANY_REQUESTS, ACTIONS_QUEUE_FULL),
             Self::Request(message) => (StatusCode::BAD_REQUEST, message),
             Self::DefaultBranchChanged
             | Self::BranchChanged
@@ -712,6 +735,7 @@ pub(crate) async fn advertise(
     let refs = Arc::unwrap_or_clone(advertised)
         .entries
         .into_iter()
+        .filter(|reference| !super::actions_event_ref(&reference.name))
         .map(|reference| (reference.name, reference.target))
         .collect();
     // Smart HTTP wraps the receive advertisement in a service announcement.

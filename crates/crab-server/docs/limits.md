@@ -5,6 +5,25 @@ and a resident-cell limit derived from process memory and file descriptors.
 `cells capacity --json` reports the startup resource and admission envelope; it
 is not a throughput or production-scale qualification.
 
+With a [local Actions executor](../CELLAR.md#concurrent-jobs),
+Crab reserves 4 GiB per sandbox slot before sizing resident Cells, Git
+caches, Hub writes, dataset projections and Iceberg queries. The reported
+memory limit still describes the host or cgroup. Cellar includes the
+container reservation in its pressure measurements. Admission fails if
+less than 1 GiB remains below the high watermark after that charge.
+One slot needs at least 25 resident Cells and two need 27. Allow 17 row
+partitions, three catalog indexes, the directory, package registry,
+repository and a run and sandbox per slot. A running sandbox keeps its
+Cell loaded until the job ends. Larger workloads reload the other Cells
+more often. Check capacity under representative load.
+An API peer with `placement = "remote"` makes no sandbox reservation.
+It still needs capacity for repository, catalog and workflow operations.
+Each added runner participates in fleet replication and refreshes the
+catalog after a five-second delay. An unchanged catalog costs 17 Cell
+head reads per refresh, up to 12,240 per hour per runner. These are
+Cell calls. Object-store traffic depends on residency, replication and
+catalog changes. Measure those separately before scaling the fleet.
+
 ## Locate the limit for a file
 
 | Operation | Bound | What happens |

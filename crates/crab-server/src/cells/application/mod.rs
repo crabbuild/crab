@@ -12,10 +12,15 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{
-    Address, Error, Result, catalog, directory, organization, package_registry,
+    Address, Error, Result, actions, catalog, directory, organization, package_registry,
     package_registry_catalog, repository, tenant, timing, xet_index,
 };
 
+mod action_dispatch;
+#[cfg(test)]
+mod action_output_tests;
+mod action_recovery;
+mod artifact_transfer;
 mod catalog_recovery;
 mod dataset_recovery;
 mod issue_transfer_recovery;
@@ -52,6 +57,7 @@ pub(crate) struct Transaction<'a> {
     storage: &'a Storage,
     now_ms: i64,
     owner_epoch: Option<u64>,
+    pub(super) executor: Option<&'a super::enrollment::Enrollment>,
 }
 
 impl<'a> Transaction<'a> {
@@ -60,11 +66,17 @@ impl<'a> Transaction<'a> {
             storage,
             now_ms,
             owner_epoch: None,
+            executor: None,
         }
     }
 
     pub(crate) fn now_ms(&self) -> i64 {
         self.now_ms
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait(&mut self, ms: i64) {
+        self.now_ms += ms;
     }
 
     pub(crate) fn owner_epoch(&self) -> Result<u64> {
@@ -83,6 +95,7 @@ impl<'a> Transaction<'a> {
                     storage,
                     now_ms: self.now_ms,
                     owner_epoch: self.owner_epoch,
+                    executor: self.executor,
                 };
                 let result = operation(&mut application)?;
                 if matches!(result, MutationResult::Rejected(_)) {
@@ -113,6 +126,21 @@ impl<'a> Transaction<'a> {
 
     pub(crate) fn delete_document(&self, key: &str) -> Result<bool> {
         self.storage.delete(key).map_err(Error::sdk)
+    }
+
+    /// Deletes values without decoding them, so that a large one cannot stop
+    /// the cleanup of the others. Returns their number.
+    pub(in crate::cells) fn delete_first(&self, prefix: &str, limit: usize) -> Result<usize> {
+        let options = cellar::sdk::storage::ListOptions {
+            prefix: Some(prefix.to_owned()),
+            limit: Some(limit),
+            ..Default::default()
+        };
+        let values = self.storage.list(&options).map_err(Error::sdk)?;
+        for (key, _) in &values {
+            self.delete_document(key)?;
+        }
+        Ok(values.len())
     }
 
     pub(in crate::cells) fn set_alarm(&self, deadline: Option<i64>) -> Result<()> {
@@ -284,6 +312,9 @@ pub(crate) trait Mutation {
 }
 
 pub(crate) trait Read {
+    // Only cheap, side-effect-free snapshots can opt into a second
+    // ingress call. Other reads retain Cellar's native routing policy.
+    const RETRY_UNAVAILABLE: bool = false;
     const CLASS: &'static str;
     const ID: u32;
     type Input: DeserializeOwned + Serialize;
@@ -408,9 +439,22 @@ async fn request_bytes(
     Ok(bytes)
 }
 
+pub(crate) struct RepositoryHost {
+    pub(super) executor: Option<Arc<super::enrollment::Enrollment>>,
+    pub(super) publications: Arc<super::loaded::Publications>,
+    pub(super) local: Arc<LocalOwner>,
+    pub source_work: tokio::sync::mpsc::Sender<crate::cells::repository::actions::push::Work>,
+}
+
+#[derive(Default)]
 struct ApplicationCell {
+    // Retirement must exclude an in-flight open for the same job, even
+    // after its slot is reassigned. Independent jobs can open together.
+    opening: Vec<tokio::sync::Mutex<()>>,
+    // Keeps an ActionRun loaded while its jobs run.
+    running: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     class: &'static str,
-    owner: Option<Arc<LocalOwner>>,
+    owner: Option<Arc<RepositoryHost>>,
     database_budget: Option<u64>,
 }
 
@@ -487,7 +531,13 @@ impl Cell for ApplicationCell {
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == repository::CLASS => {
-                    issue_transfer_recovery::alarm(&context).await?;
+                    let transfers = issue_transfer_recovery::alarm(&context).await;
+                    action_recovery::repository(&context, self.owner.as_deref()).await?;
+                    transfers?;
+                    return Ok(Output::Done);
+                }
+                Invocation::Alarm { .. } if self.class == actions::CLASS => {
+                    action_recovery::run(&context, &self).await?;
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == catalog::CLASS => {
@@ -497,7 +547,18 @@ impl Cell for ApplicationCell {
                 _ => return Ok(Output::Done),
             };
             let body = request_bytes(&context, request.body).await?;
+            if body.is_empty() {
+                // This call only kept the Cell loaded until now.
+                let response = cellar::sdk::http::Response::new(204, Vec::new(), Vec::new());
+                return Ok(Output::Http(response.into_http(&context)?));
+            }
             let request: Request = serde_json::from_slice(&body)?;
+            if let (Address::Repository(id), Some(owner), Some(identity)) =
+                (request.target, &self.owner, context.identity())
+                && let Err(error) = owner.publications.keep(id, identity)
+            {
+                tracing::warn!(repository = %id, %error, "Repository Cell can be unloaded during a publication");
+            }
             if request.operation == REPOSITORY_OWNER {
                 let owner = self.owner.as_ref().ok_or(Error::Unavailable)?;
                 let identity = context.identity().ok_or(Error::Unavailable)?;
@@ -511,7 +572,7 @@ impl Cell for ApplicationCell {
                 }
                 context.invocation_authority()?;
                 let proof = OwnerProof {
-                    node: owner.node.clone(),
+                    node: owner.local.node.clone(),
                     epoch: identity.epoch,
                 };
                 let reply = Reply {
@@ -521,7 +582,7 @@ impl Cell for ApplicationCell {
                 };
                 // A peer's lookup is unknown here and waits for the reply.
                 let lookup: Option<Uuid> = serde_json::from_value(request.input)?;
-                if let Some(waiting) = lookup.and_then(|id| owner.lookups().remove(&id)) {
+                if let Some(waiting) = lookup.and_then(|id| owner.local.lookups().remove(&id)) {
                     let _ = waiting.send(proof);
                 }
                 return Ok(Output::Http(
@@ -553,9 +614,15 @@ impl Cell for ApplicationCell {
                     storage,
                     now_ms,
                     owner_epoch: context.identity().map(|identity| identity.epoch),
+                    executor: self.owner.as_ref().and_then(|h| h.executor.as_deref()),
                 };
                 let create = request.operation == INITIALIZE && request.mutation.is_none();
                 match request.target {
+                    Address::ActionRun(key) => actions::initialize(
+                        &transaction,
+                        key,
+                        request.operation == actions::Start::ID && request.mutation.is_some(),
+                    )?,
                     Address::Repository(id) => repository::initialize(
                         &transaction,
                         id,
@@ -717,6 +784,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
                 request.operation,
                 request.input.clone(),
             )?,
+            Address::ActionRun(key) => {
+                actions::read(context, key, request.operation, request.input.clone())?
+            }
             Address::PackageRegistry(_) => {
                 package_registry::dispatch_read(context, request.operation, request.input.clone())?
             }
@@ -735,6 +805,7 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
     }
     let receipts = match request.target {
         Address::Repository(_) => "repository_command_receipts",
+        Address::ActionRun(_) => "action_run_receipts",
         Address::Directory => "directory_command_receipts",
         Address::Organization(_) => "organization_command_receipts",
         Address::Tenant(_) => "tenant_command_receipts",
@@ -804,6 +875,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
             request.operation,
             request.input.clone(),
         ),
+        Address::ActionRun(key) => {
+            actions::write(application, key, request.operation, request.input.clone())
+        }
         Address::PackageRegistry(_) => package_registry::dispatch_mutation(
             application,
             request.operation,
@@ -835,6 +909,7 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
         Address::Repository(_) => {
             "SELECT app_revision FROM repository_identity WHERE singleton = 1"
         }
+        Address::ActionRun(_) => "SELECT app_revision FROM action_run_identity WHERE singleton = 1",
         Address::Directory => "SELECT app_revision FROM directory_identity WHERE singleton = 1",
         Address::Organization(_) => {
             "SELECT app_revision FROM organization_identity WHERE singleton = 1"
@@ -867,14 +942,15 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
     }
 }
 
-pub(crate) fn compiled(owner: Option<Arc<LocalOwner>>) -> Result<Arc<dyn Application>> {
+pub(crate) fn compiled(owner: Option<Arc<RepositoryHost>>) -> Result<Arc<dyn Application>> {
     compiled_with_xet_limit(owner, xet_index::INDEX_BYTES)
 }
 
 pub(crate) fn compiled_with_xet_limit(
-    owner: Option<Arc<LocalOwner>>,
+    owner: Option<Arc<RepositoryHost>>,
     xet_limit: u64,
 ) -> Result<Arc<dyn Application>> {
+    let run_owner = owner.clone();
     let registry = Registry::new(|context, event| {
         Box::pin(async move {
             let Invocation::Fetch(mut request) = event else {
@@ -899,15 +975,14 @@ pub(crate) fn compiled_with_xet_limit(
         Ok(Arc::new(ApplicationCell {
             class: repository::CLASS,
             owner: owner.clone(),
-            database_budget: None,
+            ..Default::default()
         }))
     })
     .map_err(Error::sdk)?
     .cell(directory::CLASS, |_, _| {
         Ok(Arc::new(ApplicationCell {
             class: directory::CLASS,
-            owner: None,
-            database_budget: None,
+            ..Default::default()
         }))
     })
     .map_err(Error::sdk)?;
@@ -915,48 +990,54 @@ pub(crate) fn compiled_with_xet_limit(
         .cell(tenant::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: tenant::CLASS,
-                owner: None,
-                database_budget: None,
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
         .cell(organization::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: organization::CLASS,
-                owner: None,
-                database_budget: None,
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
         .cell(catalog::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: catalog::CLASS,
-                owner: None,
-                database_budget: None,
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
         .cell(xet_index::CLASS, move |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: xet_index::CLASS,
-                owner: None,
                 database_budget: Some(xet_limit),
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
         .cell(package_registry_catalog::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: package_registry_catalog::CLASS,
-                owner: None,
-                database_budget: None,
+                ..Default::default()
+            }))
+        })
+        .map_err(Error::sdk)?
+        .cell(actions::CLASS, move |_, _| {
+            Ok(Arc::new(ApplicationCell {
+                class: actions::CLASS,
+                owner: run_owner.clone(),
+                opening: (0..actions::MAX_JOBS)
+                    .map(|_| tokio::sync::Mutex::new(()))
+                    .collect(),
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
         .cell(package_registry::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: package_registry::CLASS,
-                owner: None,
-                database_budget: None,
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?;

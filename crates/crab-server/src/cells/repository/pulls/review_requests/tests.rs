@@ -316,7 +316,7 @@ async fn requests_require_triage_authority_and_an_open_unarchived_pull() {
         title: None,
         body: None,
         state: Some(PullState::Closed),
-        reopen_available: false,
+        reopen_comparison: None,
         label_ids: None,
         assignees: None,
     };

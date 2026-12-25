@@ -71,7 +71,8 @@ pub(crate) async fn serve(request: Request) -> Response {
                 || (components.len() == 3
                     && matches!(
                         components[2],
-                        "code-search"
+                        "actions"
+                            | "code-search"
                             | "fork-compare"
                             | "forks"
                             | "projects"
@@ -85,6 +86,8 @@ pub(crate) async fn serve(request: Request) -> Response {
                 )
                 || matches!(components.as_slice(), [_, _, "projects", id]
                     if uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil()))
+                || matches!(components.as_slice(), [_, _, "actions", "runs", id]
+                    if id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
                 || matches!(
                     components[2],
                     "tree"

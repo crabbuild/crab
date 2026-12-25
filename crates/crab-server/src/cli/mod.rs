@@ -68,6 +68,8 @@ impl Arguments {
 enum Command {
     /// Run the public application and private management listeners.
     Serve,
+    /// Run a private Actions executor with the management and Cellar peer listener.
+    Runner,
     /// Supervise a standalone serving process and replace it after lease fencing.
     #[cfg(unix)]
     Supervise,
@@ -662,6 +664,7 @@ pub(super) async fn run() -> crab_server::Result<()> {
             }
             crab_server::serve(config).await
         }
+        Command::Runner => crab_server::runner(config).await,
         #[cfg(unix)]
         Command::Supervise => supervise::run(path, &config).await,
         Command::Healthcheck { liveness } => healthcheck(&config, liveness).await,

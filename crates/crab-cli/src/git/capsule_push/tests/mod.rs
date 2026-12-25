@@ -1609,7 +1609,47 @@ async fn advertised_sibling_dependencies_survive_ref_deletion_and_checkpoint() {
     }
 }
 
-#[tokio::test]
+// The long round trips also drive staging, repack and GC. Poll each push on
+// its own worker stack and join before inspecting store traffic or admission.
+async fn push_main(
+    config: &PushConfig,
+    router: &crate::storage::StoreLayout,
+    advertised: Option<crab_read::capsule_protocol::CapsuleRefView>,
+    staging: Option<&Arc<StagingAreaReadOnly>>,
+    cancel: &CancellationToken,
+) -> Result<(
+    PushResult,
+    Option<crab_read::capsule_protocol::CapsuleRefView>,
+)> {
+    let config = config.clone();
+    let router = router.clone();
+    let staging = staging.cloned();
+    let cancel = cancel.clone();
+    tokio::spawn(async move {
+        let spec = PushSpec {
+            force: false,
+            src: "refs/heads/main".to_owned(),
+            dst: "refs/heads/main".to_owned(),
+        };
+        run(
+            &config,
+            &[spec],
+            router.store(),
+            &router,
+            advertised,
+            &[],
+            staging.as_ref(),
+            None,
+            None,
+            &cancel,
+        )
+        .await
+    })
+    .await
+    .expect("join push")
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn real_git_incremental_push_round_trips_with_bounded_requests() {
     let _git_env = crate::test::git_repo::CleanGitEnvGuard::new();
     let source = tempfile::tempdir().expect("source repository");
@@ -1649,11 +1689,6 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         git_dir: Some(source.path().join(".git")),
         ..PushConfig::default()
     };
-    let spec = PushSpec {
-        force: false,
-        src: "refs/heads/main".to_owned(),
-        dst: "refs/heads/main".to_owned(),
-    };
 
     // Keep the Git budget independent of the repository claim. The coordination
     // tests measure its 4 GETs, 2 HEADs and 4 PUTs. First use also creates
@@ -1675,15 +1710,10 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
     };
     backend.reset();
     let before_first = observer.count();
-    let (result, committed) = run(
+    let (result, committed) = push_main(
         &config,
-        std::slice::from_ref(&spec),
-        &store,
         &router,
         Some(initial_view.into()),
-        &[],
-        None,
-        None,
         None,
         &CancellationToken::new(),
     )
@@ -1716,20 +1746,9 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         .expected_refs
         .insert("refs/heads/main".to_owned(), Some(first.clone()));
     backend.reset();
-    let (result, committed) = run(
-        &config,
-        &[spec],
-        &store,
-        &router,
-        None,
-        &[],
-        None,
-        None,
-        None,
-        &CancellationToken::new(),
-    )
-    .await
-    .expect("incremental push");
+    let (result, committed) = push_main(&config, &router, None, None, &CancellationToken::new())
+        .await
+        .expect("incremental push");
     assert!(result.all_ok());
     assert!(committed.is_none());
     // Count below the storage facade so direct admission, cleanup and any
@@ -1784,19 +1803,10 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
     config
         .expected_refs
         .insert("refs/heads/main".to_owned(), Some(second.clone()));
-    let (result, _) = run(
+    let (result, _) = push_main(
         &config,
-        &[PushSpec {
-            force: false,
-            src: "refs/heads/main".to_owned(),
-            dst: "refs/heads/main".to_owned(),
-        }],
-        &store,
         &router,
         Some(checkpoint_view.into()),
-        &[],
-        None,
-        None,
         None,
         &CancellationToken::new(),
     )
@@ -1887,27 +1897,11 @@ async fn xet_push_defers_checkpointing_and_releases_admission() {
         git_dir: Some(source.path().join(".git")),
         ..Default::default()
     };
-    let spec = PushSpec {
-        force: false,
-        src: "refs/heads/main".to_owned(),
-        dst: "refs/heads/main".to_owned(),
-    };
     let cancel = CancellationToken::new();
     let push = async |staging: Option<&Arc<StagingAreaReadOnly>>| {
-        let (result, _) = run(
-            &config,
-            std::slice::from_ref(&spec),
-            &store,
-            &router,
-            None,
-            &[],
-            staging,
-            None,
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap();
+        let (result, _) = push_main(&config, &router, None, staging, &cancel)
+            .await
+            .unwrap();
         assert!(result.all_ok());
     };
     let stage = async |bytes: &[u8], message: &str| {

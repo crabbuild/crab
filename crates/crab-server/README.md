@@ -114,6 +114,9 @@ npm run build --prefix packages/ui
 cargo build -p crab-server --release --locked
 ```
 
+For [native Actions qualification](CELLAR.md#actions-executor-enrollment),
+build from a clean checkout with `GIT_SHA` set to the full server commit.
+
 Write a configuration from the
 [development example](docs/development.md#configure-one-storage-root).
 Choose one `s3://`, `gs://`, or `az://` storage root and set up ambient

@@ -53,6 +53,7 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, '_, R, S, C> {
         updates: &[RefUpdate],
         rewritten_refs: &BTreeSet<String>,
         inspected_trees: &mut HashSet<ObjectId>,
+        creation_bases: &mut BTreeMap<String, BranchBase>,
     ) -> Result<BTreeSet<[u8; 32]>> {
         let mut paths = BTreeSet::new();
         let mut tips = Vec::new();
@@ -94,10 +95,23 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, '_, R, S, C> {
 
         // A final-tree comparison misses a changed path reverted by a later commit
         // in the same push. Inspect every commit until committed visibility begins.
+        // Parents come first. Remember a boundary only along a single-parent
+        // chain, since a merge has no unique introduction to compare with.
+        let mut bases = HashMap::new();
         for oid in self.new_commits(tips)? {
             let commit = self.commit(oid)?;
             let tree = self.commit_tree(oid)?;
             self.inspect_subtree(tree, inspected_trees)?;
+            let mut links = parents(&commit);
+            let base = match (links.next(), links.next()) {
+                (None, _) => Some(BranchBase::Empty),
+                (Some(parent), None) => bases
+                    .get(&parent)
+                    .copied()
+                    .unwrap_or(Some(BranchBase::Commit(parent))),
+                _ => None,
+            };
+            bases.insert(oid, base);
             if parents(&commit).next().is_none() {
                 self.compare_trees(None, tree, &mut paths)?;
             }
@@ -108,6 +122,18 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, '_, R, S, C> {
                     parent: Some(parent),
                 };
                 self.compare_trees(Some(old), tree, &mut paths)?;
+            }
+        }
+        for update in updates {
+            if update.old.is_none()
+                && update.name.starts_with("refs/heads/")
+                && let Some(base) = update
+                    .new
+                    .and_then(|oid| bases.get(&oid))
+                    .copied()
+                    .flatten()
+            {
+                creation_bases.insert(update.name.clone(), base);
             }
         }
         Ok(paths)
@@ -159,6 +185,38 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, '_, R, S, C> {
         let node = self.load_linked(oid, proven || self.proven_kind(&oid).is_some())?;
         same_kind(oid, Kind::Tree, node.kind)?;
         Ok(node)
+    }
+
+    // Both commits usually share a tree near the root, so this reads little
+    // that the inspection of the changed paths does not read as well.
+    pub(super) fn same_entry(
+        &mut self,
+        old: ObjectId,
+        new: ObjectId,
+        path: &[&[u8]],
+    ) -> Result<bool> {
+        let mut old = self.commit_tree(old)?;
+        let mut new = self.commit_tree(new)?;
+        for name in path {
+            if old == new {
+                return Ok(true);
+            }
+            let left = self.tree(old, false)?;
+            let before = left.entries().find(|entry| entry.name == *name);
+            let right = self.tree(new, false)?;
+            let after = right.entries().find(|entry| entry.name == *name);
+            match (before, after) {
+                (None, None) => return Ok(true),
+                (Some(before), Some(after)) if before.mode == after.mode => {
+                    if !before.is_tree() {
+                        return Ok(before.oid == after.oid);
+                    }
+                    (old, new) = (before.oid, after.oid);
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(old == new)
     }
 
     pub(super) fn inspect_subtree(

@@ -318,6 +318,8 @@ impl Session {
             &cancel,
             crab_remote::prepare::Options {
                 inspect_visible_tip: None,
+                watched_directory: None,
+                retained_tips: Default::default(),
                 subtree: None,
                 borrow_closures: self.borrows,
                 layout: self.layout.clone(),

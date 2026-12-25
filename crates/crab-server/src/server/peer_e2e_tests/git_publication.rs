@@ -211,7 +211,7 @@ async fn git_publication_decisions_survive_handoff_and_reject_displaced_epoch() 
                 .command::<cell::Decide>(
                     repository,
                     crate::app::mutation_identity().unwrap(),
-                    (None, stale.clone()),
+                    (None, stale.clone(), Default::default()),
                 )
                 .await
                 .unwrap()

@@ -175,11 +175,13 @@ impl Host {
             .with_graceful_shutdown(stopped.cancelled_owned())
             .await
         });
-        let mut budget = crate::server::capacity::CellRuntimeBudget::from_resources(
+        let mut budget = crate::server::capacity::CellCapacityReport::from_resources(
             crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes)
                 .unwrap(),
+            config.cells.local_action_slots(),
         )
-        .unwrap();
+        .unwrap()
+        .admission;
         budget.max_active_cells = options.open_cells.unwrap_or(budget.max_active_cells);
         let cells = crate::cells::runtime::start_with_buckets(
             &config,

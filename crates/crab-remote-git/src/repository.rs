@@ -208,6 +208,7 @@ impl Default for OperationLimits {
 /// Validated behavior and resource limits for opening a repository.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct RepositoryOptions {
+    hidden_namespace: Option<&'static str>,
     object: ObjectLimits,
     operation: OperationLimits,
 }
@@ -217,7 +218,21 @@ impl RepositoryOptions {
     pub fn new(object: ObjectLimits, operation: OperationLimits) -> Result<Self> {
         validate_object_limits(object)?;
         validate_operation_limits(operation)?;
-        Ok(Self { object, operation })
+        Ok(Self {
+            object,
+            operation,
+            hidden_namespace: None,
+        })
+    }
+
+    /// Exclude a full ref name and its descendants from listing and revision roots.
+    ///
+    /// This scopes ordinary resolution only. The caller still owns authorization
+    /// for retained snapshots and physical object or pack access.
+    #[must_use]
+    pub const fn without_ref_namespace(mut self, name: &'static str) -> Self {
+        self.hidden_namespace = Some(name);
+        self
     }
 
     /// Return per-object resource limits.
@@ -476,7 +491,7 @@ impl RemoteGitRepository {
         let CapturedRepository {
             digest,
             generation,
-            refs,
+            mut refs,
             packs,
             snapshot,
         } = captured;
@@ -521,6 +536,18 @@ impl RemoteGitRepository {
         // Journal commits can change inventory without incrementing the base
         // generation. In particular, an old cached miss must not hide a new pack.
         let identity = identity.captured(&digest);
+        // Bind the graph and the graphless walk to the same visible roots.
+        // The authenticated inventory and its validation digest stay intact.
+        if let Some(namespace) = options.hidden_namespace {
+            let visible = |name: &str| {
+                !name
+                    .strip_prefix(namespace)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+            };
+            refs.entries.retain(|entry| visible(&entry.name));
+            refs.head = refs.head.filter(|head| visible(&head.name));
+            refs.unborn_head = refs.unborn_head.filter(|name| visible(name));
+        }
         let pointer_catalog = lookup_sources.pointer_catalog.clone();
         let pointer_intent_unavailable = lookup_sources.pointer_intent_unavailable;
         let reader = Arc::new(RemoteGitReader::new(
