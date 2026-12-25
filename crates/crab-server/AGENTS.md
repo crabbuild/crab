@@ -111,7 +111,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/recent.rs` | Access answers that pushes of the same moment share, and the time that each may still rely on one. |
 | `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
 | `src/cells/address.rs` | Identifies native targets. Commands and reads declare their native class. |
-| `src/cells/billing/` | Payer capacity commands under qualification. Run `tests/qualify_billing_capacity.py` to compare against PostgreSQL. Production requests still use `src/billing/`. |
+| `src/cells/billing/` | Staged billing ledger, Stripe receipts and sealed usage. PostgreSQL remains authoritative. Run `tests/qualify_billing_capacity.py` before moving payer reservations. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
 | `cells/approvals.rs` | The signed approvals in the directory of an operator, also while they change: which ones this server uses, which runs they cover, which workflows an event starts and what the jobs may reach and show. |

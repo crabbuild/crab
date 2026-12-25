@@ -11,7 +11,6 @@ mod address;
 pub(crate) use address::Address;
 pub(crate) mod application;
 pub(crate) mod approvals;
-#[cfg(test)]
 pub(crate) mod billing;
 pub(crate) mod catalog;
 mod checkout;

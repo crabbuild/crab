@@ -16,7 +16,7 @@ pub(super) struct Stripe {
     http: Client,
     api_key: String,
     webhook_key: String,
-    account: String,
+    pub(super) account: String,
     account_verified: tokio::sync::OnceCell<()>,
     #[cfg(test)]
     lost_reply_key: std::sync::Mutex<Option<String>>,

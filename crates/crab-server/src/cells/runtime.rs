@@ -403,7 +403,6 @@ pub(super) const CELL_BINDINGS: &[(&str, &str)] = &[
     (directory::NAMESPACE, directory::CLASS),
     (organization::NAMESPACE, organization::CLASS),
     (tenant::NAMESPACE, tenant::CLASS),
-    #[cfg(test)]
     (super::billing::NAMESPACE, super::billing::CLASS),
     (catalog::NAMESPACE, catalog::CLASS),
     (xet_index::NAMESPACE, xet_index::CLASS),

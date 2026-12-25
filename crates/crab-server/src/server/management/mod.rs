@@ -60,6 +60,7 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
         .route("/capacity", get(render_capacity))
         .route("/integrityz", get(integrity_status))
         .route("/metrics", get(render_metrics))
+        .route("/internal/billing/stage-cellar", post(stage_cellar))
         .route(
             "/internal/billing/collection",
             get(collection_status)
@@ -206,6 +207,14 @@ async fn collection_status(
             .await
             .map_err(|error| crate::app::Error::RepositoryBilling(Box::new(error)))?,
     }))
+}
+
+async fn stage_cellar(
+    State(server): State<Arc<Server>>,
+) -> crate::app::Result<Json<crate::cells::billing::ledger::Manifest>> {
+    let _permit = admit(&server)?;
+    let billing = server.billing.as_ref().ok_or(crate::app::Error::NotFound)?;
+    Ok(Json(billing.stage_cellar().await.map_err(coverage_error)?))
 }
 
 async fn set_collection_status(

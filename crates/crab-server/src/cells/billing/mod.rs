@@ -1,4 +1,4 @@
-//! Payer-scoped capacity reservations. Reserved bytes are never invoice quantities.
+//! Durable billing ledger and payer capacity commands.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,8 +11,11 @@ use super::{
     },
 };
 
+#[cfg(test)]
 pub(super) mod batch;
 mod egress;
+pub(crate) mod ledger;
+pub(crate) mod payments;
 mod uploads;
 
 pub(crate) use egress::{ReserveEgress, SetEgress};
@@ -109,6 +112,9 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match operation {
+        payments::Pending::ID => invoke_read::<payments::Pending>(context, input),
+        ledger::Verify::ID => invoke_read::<ledger::Verify>(context, input),
+        ledger::Current::ID => invoke_read::<ledger::Current>(context, input),
         Inspect::ID => invoke_read::<Inspect>(context, input),
         _ => Err(Error::Invalid("unknown billing query")),
     }
@@ -120,6 +126,15 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     let result = match operation {
+        ledger::Begin::ID => invoke_mutation::<ledger::Begin>(context, input),
+        ledger::Append::ID => invoke_mutation::<ledger::Append>(context, input),
+        ledger::Publish::ID => invoke_mutation::<ledger::Publish>(context, input),
+        ledger::Prune::ID => invoke_mutation::<ledger::Prune>(context, input),
+        payments::BindMerchant::ID => invoke_mutation::<payments::BindMerchant>(context, input),
+        payments::RecordEvent::ID => invoke_mutation::<payments::RecordEvent>(context, input),
+        payments::Seal::ID => invoke_mutation::<payments::Seal>(context, input),
+        payments::Reconcile::ID => invoke_mutation::<payments::Reconcile>(context, input),
+        payments::Journal::ID => invoke_mutation::<payments::Journal>(context, input),
         SetEgress::ID => invoke_mutation::<SetEgress>(context, input),
         ReserveEgress::ID => invoke_mutation::<ReserveEgress>(context, input),
         ConfigureUploads::ID => invoke_mutation::<ConfigureUploads>(context, input),

@@ -943,9 +943,50 @@ matching resolved notification before collection resumes. Keep `result.json`
 with the build and rendered rules. Repeat the exercise through the target
 cluster's discovery, ingress, real test webhook and on-call route before cutover.
 
+## Stage the billing ledger in Cellar
+
+Keep PostgreSQL configured and backed up. It still owns billing accounts,
+usage capture, reservations, settlement, worker locks and owner queries.
+The [Billing Cell](../src/cells/billing/mod.rs) binds to the same test merchant.
+A webhook needs both stores before acknowledgment. At startup the worker
+restores missing pending events from Cellar without resetting existing retries.
+Collection checks sealed usage, request digests and original attempt times
+in Cellar before dispatch. A conflicting receipt or invoice holds the operation.
+Keep the Cellar root with the ledger through a restore.
+
+Use the private management listener to stage one consistent snapshot.
+Staging replaces the previous snapshot after verification, including its
+historical Stripe evidence. Never stage a restored or older database over
+the recovery copy.
+
+1. Record the current collection status. Pause collection and wait for the
+   acknowledgment. Leave any existing operator hold in place.
+2. Run the copy from a host with the server configuration and management
+   client identity.
+
+   ```sh
+   crab-server --config server.toml billing stage-cellar
+   ```
+
+3. Check the returned generation, table count, row count, parts, bytes and
+   digest. The [importer](../src/billing/migration.rs) streams all 50 tables
+   in primary-key order under repeatable read. It verifies each page from
+   Cellar before publication. On interruption, run the command again.
+   A retry starts a fresh generation. Identical source rows yield the same
+   digest. The client timeout is one hour.
+4. Resume collection only if this procedure established the hold and the
+   evidence agrees. A collection hold allows usage and payment updates.
+   Writes after the PostgreSQL snapshot require another copy.
+
+Each page holds up to 128 parts and 512 KiB before request encoding.
+Budget one Cell mutation and one verification read per page, plus generation
+management and cleanup in batches of 128 parts. Allow room for both generations
+and interrupted attempts. Replica and checkpoint traffic depends on the
+Cellar storage backend. Staging does not switch database authority.
+
 ## Compare capacity reservations with Cellar
 
-The [native Billing Cell](../src/cells/billing/mod.rs) is compiled only in tests.
+The capacity batch worker runs only in tests.
 PostgreSQL remains authoritative. The comparison creates synthetic payers and
 uses a disposable PostgreSQL 17 container and a local Cellar node with object
 durability. It needs Docker and the embedded UI build. It uses no Stripe account.
