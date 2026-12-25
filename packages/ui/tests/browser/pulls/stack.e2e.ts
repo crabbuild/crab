@@ -1,8 +1,11 @@
 import { expect, test, type Page } from "@playwright/test";
 import { mockPullRequest } from "./fixture";
-import { selectDarkTheme } from "../accessibility";
+import {
+  expectNoAccessibilityViolations,
+  selectDarkTheme,
+} from "../accessibility";
 
-async function setup(page: Page) {
+async function setup(page: Page, selectable = false) {
   const fixture = await mockPullRequest(page);
   const pull = fixture.pull();
   function item(number: number, title: string, head: string, base: string) {
@@ -58,7 +61,7 @@ async function setup(page: Page) {
           counts: { open: items.length, closed: 0, merged: 0 },
           navigation: { kind: "results" },
           repository_id: fixture.lifecycle.repositoryId,
-          can_bulk_edit: false,
+          can_bulk_edit: selectable,
         },
       });
     },
@@ -71,26 +74,34 @@ test("stack navigation preserves the list order and highlights the selected pull
 }) => {
   const searches = await setup(page);
   await page.goto("/team/project/pulls");
-  const tree = page.getByRole("navigation", { name: "Pull request stack" });
-  await expect(tree.getByRole("link")).toHaveText([
-    /Build the docs layout/,
-    /Write the setup guide/,
-    /Add copyable examples/,
-    /Document the CLI/,
-  ]);
-  await expect(tree.locator("ul ul ul > li")).toHaveText(
-    /Add copyable examples/,
-  );
-  await expect(tree.getByText("Draft")).toBeVisible();
-  await expect(page.locator(".issue-list .issue-link").first()).toHaveText(
+  const rows = page.locator(".issue-list .issue-link");
+  await expect(rows).toHaveText([
     "Update the landing page",
-  );
-  const toggle = page.getByRole("button", { name: /Stacked pull requests/ });
+    "Build the docs layout",
+    "Write the setup guide",
+    "Add copyable examples",
+    "Document the CLI",
+  ]);
+  await expect(
+    page.getByRole("link", { name: "Parent pull request #2" }),
+  ).toHaveAttribute("href", "/team/project/pull/2?stack=1");
+  await expect(page.getByText("Draft", { exact: true })).toBeVisible();
+  const toggle = page.getByRole("button", { name: /Stack of 4 pull requests/ });
   await toggle.click();
-  await expect(tree).toBeHidden();
+  await expect(rows).toHaveText([
+    "Update the landing page",
+    "Build the docs layout",
+  ]);
   await toggle.click();
   expect(searches).toHaveLength(0);
-  await tree.getByRole("link", { name: /Write the setup guide/ }).click();
+  await rows.first().focus();
+  await page.keyboard.press("j");
+  await page.keyboard.press("j");
+  await page.keyboard.press("k");
+  await expect(rows.nth(1)).toBeFocused();
+  await page.keyboard.press("j");
+  await page.keyboard.press("Enter");
+  const tree = page.getByRole("navigation", { name: "Pull request stack" });
   await expect(page).toHaveURL(/\/pull\/2\?stack=1$/);
   await expect(tree.locator('[aria-current="page"]')).toContainText(
     "Write the setup guide",
@@ -138,4 +149,114 @@ test("stack reads wait for expansion and recover from failed searches", async ({
   await expect(
     page.getByRole("navigation", { name: "Pull request stack" }),
   ).toBeVisible();
+});
+
+test("list layout keeps the original result order and persists without extra reads", async ({
+  page,
+}) => {
+  const searches = await setup(page);
+  await page.goto("/team/project/pulls");
+  const layout = page.getByRole("radiogroup", { name: "Pull request layout" });
+  await layout.getByRole("radio", { name: "List" }).click();
+  const rows = page.locator(".issue-list .issue-link");
+  await expect(rows).toHaveText([
+    "Update the landing page",
+    "Document the CLI",
+    "Add copyable examples",
+    "Write the setup guide",
+    "Build the docs layout",
+  ]);
+  await page.reload();
+  await expect(layout.getByRole("radio", { name: "List" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+  await layout.getByRole("radio", { name: "Tree" }).click();
+  await page.setViewportSize({ width: 320, height: 800 });
+  await selectDarkTheme(page);
+  await expect(rows.nth(1)).toHaveText("Build the docs layout");
+  await expectNoAccessibilityViolations(page);
+  expect(
+    await page
+      .locator(".issue-list")
+      .evaluate((list) => list.scrollWidth <= list.clientWidth),
+  ).toBe(true);
+  expect(searches).toHaveLength(0);
+});
+
+test("preview reads only the selected PR and returns focus on Escape", async ({
+  page,
+}) => {
+  await setup(page);
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (/\/pulls\/\d+$/.test(path)) reads.push(path);
+  });
+  await page.goto("/team/project/pulls");
+  const button = page.getByRole("button", { name: "Preview pull request #4" });
+  await expect(button).toBeVisible();
+  expect(reads).toEqual([]);
+  await button.click();
+  const preview = page.getByRole("dialog", { name: "Preview pull request #4" });
+  await expect(preview).toContainText("Document the CLI");
+  await expect(preview.getByText("Draft · Merge requirements")).toBeVisible();
+  await expect
+    .poll(() =>
+      preview
+        .locator(".pull-overview-card")
+        .evaluate((card) => card.scrollHeight <= card.clientHeight),
+    )
+    .toBe(true);
+  await page.setViewportSize({ width: 320, height: 620 });
+  await button.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await expect
+    .poll(() =>
+      preview.evaluate((el) => {
+        const bounds = el.getBoundingClientRect();
+        return (
+          bounds.top >= 0 &&
+          bounds.bottom <= innerHeight &&
+          el.scrollWidth <= el.clientWidth
+        );
+      }),
+    )
+    .toBe(true);
+  expect(reads).toEqual(["/api/repos/team/project/pulls/4"]);
+  await page.keyboard.press("Escape");
+  await expect(button).toBeFocused();
+  await expect(
+    page.getByRole("link", { name: "Files changed in pull request #4" }),
+  ).toHaveAttribute("href", "/team/project/pull/4/files");
+});
+
+test("bulk selection follows visible stacks and skips folded children", async ({
+  page,
+}) => {
+  await setup(page, true);
+  const selections: string[][] = [];
+  await page.route("**/discussions/selection?**", (route) => {
+    const ids = new URL(route.request().url()).searchParams
+      .get("items")!
+      .split(",")
+      .map((item) => item.split(":")[1]);
+    selections.push(ids);
+    return route.fulfill({ json: { items: [] } });
+  });
+  await page.goto("/team/project/pulls");
+  const stack = page.getByRole("button", { name: /Stack of 4 pull requests/ });
+  await stack.click();
+  const all = page.getByRole("checkbox", {
+    name: "Select all visible pull requests",
+  });
+  await all.click();
+  await expect.poll(() => selections.at(-1)).toEqual(["5", "1"]);
+  await expect(stack).toBeDisabled();
+  await all.click();
+  await stack.click();
+  await page.getByRole("checkbox", { name: /Select pull request #1/ }).click();
+  await page
+    .getByRole("checkbox", { name: /Select pull request #3/ })
+    .click({ modifiers: ["Shift"] });
+  await expect.poll(() => selections.at(-1)).toEqual(["1", "2", "3"]);
 });

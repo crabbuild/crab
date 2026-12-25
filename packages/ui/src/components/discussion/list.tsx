@@ -166,7 +166,7 @@ export function DiscussionListControls({
       setLayout(
         width < iconRowWidth
           ? "compact"
-          : width < (view === "pulls" ? 932 : 872)
+          : width < (view === "pulls" ? 1000 + (withSelectAll ? 36 : 0) : 872)
             ? "overflow"
             : "full",
       );

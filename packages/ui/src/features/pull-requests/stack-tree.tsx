@@ -1,12 +1,11 @@
 import { useMemo } from "react";
-import { ArrowRight, Layers } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
-import { Disclosure } from "@/components/ui/collapsible";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
-import type { PullListItem, PullRequest } from "./model";
+import type { PullRequest } from "./model";
 import { branch, pullIcons, pullStatus } from "./presentation";
 import { localHead, stackLoader, stacks, type StackNode } from "./stack";
 
@@ -65,35 +64,6 @@ function StackTree({
     <nav aria-label="Pull request stack" className="pull-stack">
       <ul>{roots.map(row)}</ul>
     </nav>
-  );
-}
-
-export function PageStacks({
-  repo,
-  pulls,
-}: {
-  repo: Repository;
-  pulls: PullListItem[];
-}) {
-  const roots = stacks(pulls);
-  if (!roots.length) return null;
-  return (
-    <Disclosure
-      expanded
-      className="border-b"
-      summaryClassName="w-full px-4 py-2.5 text-sm font-medium"
-      summary={
-        <>
-          <Layers className="size-4" aria-hidden="true" />
-          Stacked pull requests
-          <span className="ml-auto text-xs font-normal text-muted-foreground">
-            On this page
-          </span>
-        </>
-      }
-    >
-      <StackTree repo={repo} roots={roots} />
-    </Disclosure>
   );
 }
 
